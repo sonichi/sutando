@@ -10,7 +10,7 @@
      the logged operator release sends it to its own stored room, once
   5. A's body cannot be read when it parks, then B parks under the same name -> A gets no
      runnable command; an empty digest, or none at all, is refused (exit 5) before any change
-  6. room-upgraded -> DM B (automatic requeue) -> 429 -> DM C  -> nothing is sent to B
+  6. room-upgraded -> DM B (automatic requeue) -> no connection -> DM C  -> nothing is sent to B
   7. a drainer parks for a moved DM while another delivers     -> DELIVERED and its receipt survive
   8. the move to undelivered/ fails while holding               -> the next pass logs the release
   9. a delivered file that cannot be archived                   -> kept hidden, archived later, never resent
@@ -62,7 +62,7 @@ def timeout(payload):
 
 
 def refused(payload):
-    raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow down", {}, io.BytesIO(b'{"error": "refused"}'))
+    raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
 
 
 def run_logged(lane, stem: str, nth: int = 0):
@@ -278,7 +278,7 @@ def automatic_requeue_is_not_a_release() -> None:
             raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 400, "upgraded", {},
                                          __import__("io").BytesIO(json.dumps(upgraded).encode()))
         if calls["n"] == 2:
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
+            raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
         return {"ok": True, "event_id": "$sent"}
     lane = pl.Lane(gb, ISO, respond)
     saved_hook, gb.OWNER_DM_UPGRADED_NOTIFY = gb.OWNER_DM_UPGRADED_NOTIFY, lambda *a: None
@@ -297,7 +297,7 @@ def automatic_requeue_is_not_a_release() -> None:
         gb.OWNER_DM_UPGRADED_NOTIFY, gb._STATE = saved_hook, saved_state
     to_b = [q for q in lane.posts if q.get("room_id") == "!DmB:ag2.space"]
     check(len(to_b) == 1 and lane.posts[-1].get("room_id") == "!DmB:ag2.space" and calls["n"] == 2,
-          f"6. after the automatic requeue to B and a 429, nothing more goes to B once the DM is C "
+          f"6. after the automatic requeue to B and a lost connection, nothing more goes to B once the DM is C "
           f"({[q.get('room_id') for q in lane.posts]})")
 
 
@@ -504,7 +504,7 @@ def retained_claim_survives_next_drain() -> None:
         calls["n"] += 1
         if calls["n"] == 1:
             (lane.results / "proactive-14r.txt").write_text("body B\n", encoding="utf-8")
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
+            raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
         return {"ok": True, "event_id": f"$e{calls['n']}"}
     lane.respond = respond
     lane.write("proactive-14r.txt", "body A\n")

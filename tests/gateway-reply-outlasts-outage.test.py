@@ -117,8 +117,11 @@ class OutageTest(unittest.TestCase):
             raise TimeoutError("cut")
         if trouble == "no id":
             return {"ok": True}
+        if trouble == "offline":
+            raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
         if trouble:
-            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b'{"error": "refused"}'))
+            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(
+                b'{"error": "send failed: sender is not in this room (HTTP 403)"}'))
         return {"event_id": f"$event{len(self.server.dms)}"}
 
     def room_seen(self, room, _timeout):
@@ -492,7 +495,7 @@ class OutageTest(unittest.TestCase):
 
     def test_neither_the_file_nor_the_outbox_ever_holds_the_room_or_the_question(self):
         self.lose()
-        self.server.dm_trouble = 429
+        self.server.dm_trouble = "offline"
         self.drain(3)
         held = [i["payload"] for i in outbox.list_items(gw._proactive_outbox_root())] + self.notices()
         self.assertTrue(held)
@@ -541,8 +544,8 @@ class OutageTest(unittest.TestCase):
 
     def test_a_refused_notice_is_owed_again_and_only_a_confirmed_one_is_told(self):
         self.lose()
-        self.server.dm_trouble = 413
-        self.drain(3)
+        self.server.dm_trouble = 403
+        self.drain(8)
         self.assertEqual((self.server.dms, self.state_of()), ([], None))
         self.restart()
         self.server.dm_trouble = None

@@ -66,9 +66,10 @@ DEAD_LETTER_ATTEMPTS = 9
 # A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
 SIGN_IN_REFUSAL_ATTEMPTS = 9
 
-# The only answers that prove a room send was refused before anything was posted, and only from the gateway
-# itself (`_gateway_refused`). Any other can come from a hop in between after the message went on.
-NOT_ACCEPTED_STATUSES = frozenset({400, 401, 403, 404, 405, 411, 413, 414, 415, 422, 426, 429, 431})
+# The two refusals of a room send this trusts, word for word as the gateway gives them: before
+# it reads the message, and the message op when the homeserver answered that the sender is not in the room.
+SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
+NOT_IN_ROOM_REFUSED = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
 
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
@@ -237,16 +238,13 @@ def room_refused_sender(e: urllib.error.HTTPError) -> bool:
     return is_room_membership_refusal(e.code, _error_body(e))
 
 
-def _gateway_refused(e: urllib.error.HTTPError) -> bool:
-    """Whether this is the gateway's own refusal of a room send: a listed status with a body in its form, a
-    JSON object that names its `error`. It signs nothing, so a hop that writes the same form passes for it."""
-    if e.code not in NOT_ACCEPTED_STATUSES:
-        return False
+def _answer(e: urllib.error.HTTPError) -> tuple:
+    """(status, parsed body), the body None when it is no JSON. The gateway signs nothing, so a hop that writes
+    a refusal word for word like it passes for it."""
     try:
-        body = json.loads(_error_body(e))
+        return e.code, json.loads(_error_body(e))
     except (ValueError, RecursionError):
-        return False
-    return isinstance(body, dict) and isinstance(body.get("error"), str) and bool(body["error"].strip())
+        return e.code, None
 
 
 def _never_connected(exc: BaseException) -> bool:
@@ -282,25 +280,23 @@ class AG2SpaceRoomMessageProvider:
             resp = (self._send(room, body, idempotency_key, thread_root) if thread_root
                     else self._send(room, body, idempotency_key))
         except urllib.error.HTTPError as e:
-            if not _gateway_refused(e):
-                raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
-            if room_refused_sender(e):
+            answer = _answer(e)
+            if answer == SIGN_IN_REFUSED:
+                raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
+                                             SIGN_IN_REFUSAL_ATTEMPTS) from e
+            if answer == NOT_IN_ROOM_REFUSED:
                 # Membership is not a credential; a few sends cover a join still landing.
                 raise ProviderBoundedRefused(
                     f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
                     ROOM_REFUSAL_ATTEMPTS) from e
-            if e.code in (401, 403):
-                raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
-                                             SIGN_IN_REFUSAL_ATTEMPTS) from e
-            if e.code == 429:
-                raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
-            raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
+            # Any other answer can come from a hop in between after the message went on.
+            raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
             if _never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
         if room_response_refused(resp):
-            raise ProviderPermanentRefused(f"gateway declined {item_id}: {str(resp)[:200]}")
+            raise ProviderIndeterminate(f"accepted with an error for {item_id}: {str(resp)[:200]}")
         receipt = classify_response(200, resp, id_keys=("event_id",))
         event_id = resp.get("event_id") if isinstance(resp, dict) else None
         if not (receipt.outcome is OutboxOutcome.CONFIRMED and isinstance(event_id, str)

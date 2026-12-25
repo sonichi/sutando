@@ -84,7 +84,7 @@ def guarded_park_and_release() -> None:
 
 def held_while_claimed() -> None:
     def refuse(payload):
-        raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
+        raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
     lane = pl.Lane(gb, ISO, refuse)
     lane.write("proactive-claimed.txt", "nudge\n")
     lane.drain()
@@ -244,8 +244,11 @@ def bridge_edges() -> None:
         gb.TASKS_DIR = saved_tasks
 
     def refuse(code):
+        said = "unauthorized" if code == 401 else "send failed: sender is not in this room (HTTP 403)"
+
         def respond(payload):
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(b'{"error": "refused"}'))
+            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {},
+                                         io.BytesIO(json.dumps({"error": said}).encode()))
         return respond
 
     lane = pl.Lane(gb, ISO, refuse(401))
@@ -257,7 +260,7 @@ def bridge_edges() -> None:
         check(e.code == 401 and lane.where("proactive-auth") == "pending",
               f"an auth refusal reaches the poll loop and the file waits ({lane.where('proactive-auth')})")
 
-    lane = pl.Lane(gb, ISO, refuse(429))
+    lane = pl.Lane(gb, ISO, refuse(403))
     lane.write("proactive-stuck.txt", "nudge\n")
     real = Path.rename
     real_noreplace = gb.undelivered_quarantine.rename_noreplace
@@ -274,7 +277,7 @@ def bridge_edges() -> None:
     check(any("could not be handed back" in m for m in lane.logs), "a failed hand-back is logged loudly")
     check(gb._payload_room("not json") is None, "an unreadable stored payload names no room")
 
-    lane = pl.Lane(gb, ISO, refuse(429))
+    lane = pl.Lane(gb, ISO, refuse(403))
     lane.write("proactive-torn.txt", "nudge\n")
     lane.drain()
     [torn] = lane.items()
@@ -284,7 +287,7 @@ def bridge_edges() -> None:
           f"an item record corrupt before the pass is parked, not sent again ({len(lane.posts)} POSTs, "
           f"{lane.where('proactive-torn')})")
 
-    lane = pl.Lane(gb, ISO, refuse(429))
+    lane = pl.Lane(gb, ISO, refuse(403))
     lane.write("proactive-moved.txt", "nudge\n")
     lane.drain()
     lane.owner_dm = "!Moved:ag2.space"

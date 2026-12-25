@@ -1130,15 +1130,16 @@ again, and no read the bridge may use returns a mark it could put into the event
 - **Only a Matrix event id confirms.** It is recorded on the item (`provider_ref`) before
   the item is marked delivered; the file is then archived. A bare `{"ok": true}` never
   confirms, and there is no setting that trusts it.
-- **An uncertain send is parked, never resent.** A timeout, a 408, 425 or 5xx, any other status not
-  listed in `NOT_ACCEPTED_STATUSES` (`delivery_core/provider_ag2space.py`), a listed one whose body is not
-  the gateway's (a JSON object that names its `error`), a redirect, an accept with no event
+- **An uncertain send is parked, never resent.** A timeout, any error status (a 429 too) other
+  than the two refusals below, a redirect, an accept with no event
   id, or a process that died after the send began leaves the item `PARKED`
   (`outcome-unknown`) and moves the file to `results/undelivered/`. The log names the
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.
   A process that died after the event id was recorded settles the item as delivered.
-- **A send that surely never left** (a refused connection, an unknown host, the gateway's own 429) is tried again for
-  up to 24 hours. A refused sign-in ends after 9 tries; hours without a connection are not counted.
+- **A send that surely never left** (a refused connection, an unknown host) is tried again for up to 24 hours.
+  Two refusals are trusted, each only word for word (`delivery_core/provider_ag2space.py`): a 401 `unauthorized`,
+  given before the message is read, is tried 9 times, so a renewed sign-in delivers it; the 403 that says the
+  sender is not in the room is tried 5 times, for a join still landing. Hours without a connection are not counted.
 - **The owner is told.** A message that was parked as uncertain or given up on, and a file that did
   not go out below its message, are told in the notice about lost replies, with its rules: once, only to
   the owner the message was queued for, never quoting a text or a file's name, and with a link to the room

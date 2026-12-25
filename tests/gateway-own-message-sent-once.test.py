@@ -35,7 +35,13 @@ ISO = pl.scratch("gw-own-message-")
 NAME, BODY = "proactive-1.txt", "Good morning, here is your brief."
 
 
-def http(code, body=b'{"error": "refused"}'):
+OFFLINE = urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+# The gateway's own words, from its room-message handler. A change there makes such an answer unclear, never a copy.
+KNOWN = {401: {"error": "unauthorized"}, 403: {"error": "send failed: sender is not in this room (HTTP 403)"}}
+
+
+def http(code, body=None):
+    body = json.dumps(KNOWN.get(code, {"error": "refused"})).encode() if body is None else body
     return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(body))
 
 
@@ -62,15 +68,15 @@ class OwnMessage(unittest.TestCase):
         answer = self.answers.pop(0) if self.answers else "ok"
         if self.forgets:
             self.keys.clear()
-        if answer in (429, 422) or answer == "lost before":
-            raise http(answer) if answer != "lost before" else http(502)
+        if answer in (*KNOWN, "lost before", "offline"):
+            raise OFFLINE if answer == "offline" else http(502 if answer == "lost before" else answer)
         if payload["dedupe_key"] not in self.keys:
             self.keys[payload["dedupe_key"]] = f"${len(self.room)}"
             self.room.append(payload["body"])
         if answer == "died":
             raise Stopped
         if str(answer).endswith(" after") and answer != "lost after":
-            raise http(int(answer.split()[0]), b"")
+            raise http(int(answer.split()[0]), b'{"error": "rate limit exceeded"}')
         if answer == "lost after":
             raise urllib.error.URLError(TimeoutError("timed out"))
         return {"ok": True} if answer == "no id" else {"ok": True, "event_id": self.keys[payload["dedupe_key"]]}
@@ -117,7 +123,7 @@ class OwnMessage(unittest.TestCase):
 
     def test_a_message_that_may_have_arrived_is_sent_once_and_told_once(self):
         for answer, copies in (("lost before", 0), ("lost after", 1), ("408 after", 1), ("302 after", 1), ("429 after", 1),
-                               ("401 after", 1), ("no id", 1)):
+                               ("401 after", 1), ("403 after", 1), ("no id", 1)):
             with self.subTest(answer):
                 self.setUp()
                 self.answers = [answer]
@@ -144,22 +150,27 @@ class OwnMessage(unittest.TestCase):
         self.assertEqual((len(self.lane.posts), len(self.room)), (2, 2))
         self.assertEqual([e["state"] for e in gb._load_lost_replies().values()], ["unknown"])
 
-    def test_a_clear_refusal_is_tried_again_and_arrives_once(self):
-        self.answers = [429] * 5
-        self.write()
-        self.drain(600)
-        self.assertEqual((self.room, self.lane.where("proactive-1")), ([BODY], "archived"))
-        self.assertIsNone(self.told())
+    def test_no_connection_and_each_known_refusal_are_tried_again_and_arrive_once(self):
+        for answer in ("offline", *KNOWN):
+            with self.subTest(answer):
+                self.setUp()
+                self.answers = [answer] * 4
+                self.write()
+                for _ in range(120):
+                    with contextlib.suppress(urllib.error.HTTPError):       # a refused sign-in wakes the recovery
+                        self.drain(5)
+                self.assertEqual((self.room, self.lane.where("proactive-1")), ([BODY], "archived"))
+                self.assertIsNone(self.told())
 
     def test_an_unclear_answer_after_refusals_ends_it(self):
-        self.answers = [429, 429, "lost after"]
+        self.answers = ["offline", "offline", "lost after"]
         self.write()
         self.drain(3600, 30)
         self.assertEqual((len(self.room), len(self.lane.posts), self.item()["reason"]), (1, 3, "outcome-unknown"))
         self.assertIn("I couldn't confirm that", self.told())
 
     def test_a_message_that_surely_never_arrived_is_said_so(self):
-        for answers in ([422], [429] * 9999):
+        for answers in ([403] * 9, ["offline"] * 9999):
             with self.subTest(answers=answers[0]):
                 self.setUp()
                 self.answers = answers
@@ -322,16 +333,8 @@ class OwnMessage(unittest.TestCase):
 
 # What each answer to a room send proves. `sent`: how often a server that always answers so gets the message.
 NEVER_LEFT = "no connection was made: tried again for a day"
-PASSING = "refused before anything was accepted, for now: tried again for a day"
-SIGN_IN = "refused before anything was accepted, the sign-in or the room: a few tries"
-FOR_GOOD = "refused before anything was accepted, for good: ends"
+A_FEW = "the gateway's own refusal, word for word: a few tries"
 UNCLEAR = "may have been posted: sent once, the owner is told"
-STATUSES = {
-    429: PASSING, 401: SIGN_IN, 403: SIGN_IN,
-    **dict.fromkeys((400, 404, 405, 411, 413, 414, 415, 422, 426, 431), FOR_GOOD),
-    # A hop between this computer and the server may give any of these after it passed the message on.
-    **dict.fromkeys((301, 302, 303, 304, 307, 308, 402, 406, 407, 408, 409, 410, 412, 417, 418, 421, 423, 424, 425,
-                     428, 451, 499, *range(500, 512), 520, 521, 522, 523, 524, 525, 526, 527, 530, 598, 599), UNCLEAR)}
 NETWORK = [
     (urllib.error.URLError(ConnectionRefusedError(61, "refused")), NEVER_LEFT),
     (urllib.error.URLError(socket.gaierror(8, "unknown host")), NEVER_LEFT),
@@ -361,20 +364,23 @@ class WhatAnAnswerProves(unittest.TestCase):
         except provider.ProviderIndeterminate:
             return UNCLEAR
         except provider.ProviderPermanentRefused:
-            return FOR_GOOD
+            return "ends"
         except provider.ProviderBoundedRefused:
-            return SIGN_IN
+            return A_FEW
         except provider.ProviderRefused:
-            return PASSING if isinstance(error, urllib.error.HTTPError) else NEVER_LEFT
+            return NEVER_LEFT
         return "delivered"
 
     def test_every_status(self):
         for code in range(300, 600):
-            self.assertEqual(self.verdict(http(code)), STATUSES.get(code, UNCLEAR), code)
+            self.assertEqual(self.verdict(http(code)), A_FEW if code in KNOWN else UNCLEAR, code)
             for body in (b"", b"<html>slow down</html>", b"[]", b"{", b'{"status": 429}', b'{"error": ""}',
-                         b'{"error": {"code": 1015}}', b"\xff"):
+                         b'{"error": {"code": 1015}}', b"\xff",
+                         b'{"error": "rate limit exceeded"}', b'{"error": "forbidden"}', b'{"error": "Unauthorized"}',
+                         b'{"error": "unauthorized", "request_id": "1"}', *(json.dumps(said).encode()
+                                                                            for at, said in KNOWN.items() if at != code)):
                 self.assertEqual(self.verdict(http(code, body)), UNCLEAR, (code, body))
-        self.assertEqual({c for c, v in STATUSES.items() if v != UNCLEAR}, provider.NOT_ACCEPTED_STATUSES)
+        self.assertEqual(dict((provider.SIGN_IN_REFUSED, provider.NOT_IN_ROOM_REFUSED)), KNOWN)
 
     def test_every_network_error(self):
         for error, proves in NETWORK:
@@ -397,7 +403,9 @@ class WhatAnAnswerProves(unittest.TestCase):
                 ("a redirect to a closed port", b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\n"
                                                 b"Content-Length: 0\r\n\r\n", UNCLEAR),
                 ("429 from a hop", b"HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", UNCLEAR),
-                ("429 from the gateway", REFUSED_429, PASSING)):
+                ("429 with a reason", REFUSED_429, UNCLEAR),
+                ("the gateway's refused sign-in", b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 25\r\n\r\n'
+                                                  b'{"error": "unauthorized"}', A_FEW)):
             with self.subTest(name), socket.create_server(("127.0.0.1", 0)) as server:
                 got = []
 
@@ -418,7 +426,7 @@ class WhatAnAnswerProves(unittest.TestCase):
                 self.assertEqual((len(got), self.verdict(failed.exception)), (1, proves))
 
     def test_a_redirected_post_is_never_judged_by_where_it_leads(self):
-        """Accepted, redirected, and the target refuses in the gateway's own words: still unclear. With a time
+        """Accepted, redirected, and the target refuses the sign-in in the gateway's own words: still unclear. With a time
         limit and without one, which is how a message the owner released is sent."""
         for limit in (None, 5):
             asked = []
@@ -437,7 +445,7 @@ class WhatAnAnswerProves(unittest.TestCase):
 
                 def do_GET(self, asked=asked):
                     asked.append("GET")
-                    self.wfile.write(REFUSED_429)
+                    self.wfile.write(b'HTTP/1.1 401 No\r\nContent-Length: 25\r\n\r\n{"error": "unauthorized"}')
             with self.subTest(limit=limit), http_server.HTTPServer(("127.0.0.1", 0), Server) as server:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 with mock.patch.object(gb, "URL", f"http://127.0.0.1:{server.server_port}"), \
