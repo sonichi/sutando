@@ -152,6 +152,7 @@ class OwnMessage(unittest.TestCase):
         self.drain(3 * 3600, 60)
         self.assertIsNone(self.told())
         self.assertEqual((len(self.lane.posts), len(self.room)), (3, 3))
+        self.assertEqual([("made_for" in i) for i in self.lane.items() if "lost-replies" in i["item_id"]], [False, False])
         self.assertEqual([e["state"] for e in gb._load_lost_replies().values()], ["unknown"])
 
     def test_no_connection_and_each_known_refusal_are_tried_again_and_arrive_once(self):

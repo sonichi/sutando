@@ -11116,7 +11116,8 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         _PROACTIVE_SEND.written = None if is_owner_notice(f.name) else claim.stat().st_mtime
     except OSError:
         _PROACTIVE_SEND.written = None
-    first = read_item(core.backend.root, item_id) is None
+    # An owner notice names whom it is for itself, and nothing is ever said about it.
+    first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None
     core.backend.publish(item_id, payload, **(
         {"made_for": dict(zip(("agent", "owner"), _verified_connection()))} if first else {}))
     if (read_item(core.backend.root, item_id) or {}).get("reason") == _ROOM_UPGRADED:
