@@ -20,11 +20,7 @@ TIMEOUT_S = 3.0
 REQUIRES_EXECUTE = "ACTION_REQUIRES_EXECUTE"
 # The server does not take this agent's sign-in; only a new one changes that.
 NO_SIGN_IN = "no_sign_in"
-# The sign-in got no answer.
-NOT_SIGNED_IN = "sign_in"
 SIGN_IN_REFUSED = ("http_401", "http_403", "UNAUTHORIZED", NO_SIGN_IN)
-# With these the call itself was never carried out. Not http_403: a hop after the server took the call may say that.
-NEVER_SENT = tuple(c for c in (*SIGN_IN_REFUSED, NOT_SIGNED_IN) if c != "http_403")
 # The only answers that say the server looked at the call and turned it down. Any other error, a status with no
 # answer included, may follow a call that was carried out.
 REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
@@ -32,11 +28,13 @@ REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
 
 class ActionError(Exception):
     """A call that gave no result. `transient`: unless the server refused it, it may have been carried out, or work
-    later. `code`: the server's word; `details`: what it gave with it."""
+    later. `code`: the server's word; `details`: what it gave with it.
+    `sent`: False when the sign-in failed, so the call itself was never made."""
 
-    def __init__(self, message: str, *, code: str = "", transient: bool = False, details: "Optional[dict]" = None):
+    def __init__(self, message: str, *, code: str = "", transient: bool = False, details: "Optional[dict]" = None,
+                 sent: bool = True):
         super().__init__(message)
-        self.code, self.transient, self.details = code, transient, details or {}
+        self.code, self.transient, self.details, self.sent = code, transient, details or {}, sent
 
 
 def _answer(result: dict) -> dict:
@@ -85,8 +83,8 @@ class Client:
             mint_url, self._url = mcp_auth.discover(self._relay, self._secret, self._timeout)
             self._access = mcp_auth.mint(mint_url, self._secret, self._timeout)
         except mcp_auth.McpAuthError as e:
-            raise ActionError(str(e), code=f"http_{e.status}" if e.status in (401, 403) else NOT_SIGNED_IN,
-                              transient=True) from None
+            raise ActionError(str(e), code=f"http_{e.status}" if e.status in (401, 403) else "sign_in",
+                              transient=True, sent=False) from None
 
     def _post(self, name: str, arguments: dict) -> dict:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",

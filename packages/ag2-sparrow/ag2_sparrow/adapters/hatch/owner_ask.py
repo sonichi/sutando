@@ -31,6 +31,9 @@ USED_QUIET_S = 3600.0
 # `sweep` leaves a send not confirmed alone this long: its own hold may still be running.
 RETRY_AFTER_S = 60.0
 UNCONFIRMED = ("sending", "unknown")
+# A record's `card` until it is open: whether one stands on the server. NO_ROOM: none, the limit refused it.
+# MAY_STAND: a try's outcome is not known, or an older version wrote the record without the word.
+NEVER_SENT, NO_ROOM, MAY_STAND = "never_sent", "no_room", "may_stand"
 # The server refused a new question before storing anything: the owner has as many open cards from this agent as it allows.
 NO_PLACE = "open_question_limit"
 # The server says when the next place opens; an answer may open one sooner, so a try waits no longer than this.
@@ -256,34 +259,35 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
         return None
 
 
-def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int) -> "str | None":
+def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int, first: bool = False) -> "str | None":
     """The card's question id; None when a card may stand under this id that is not known to be this one.
     After any failure the same call is made again: under its operation id the server answers with the card that
-    stands and posts no second one, so only a refusal at every try says that there is none."""
-    lost = record.get("tried", False)
+    stands and posts no second one. It looks that card up before it counts places, so the limit says that none stands;
+    a flat refusal comes before the lookup and says so only when no try was unclear. `first`: nobody waits for it yet."""
     for left in range(tries - 1, -1, -1):
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
-                for note in ("full", "unclear", "not_before"):
-                    record.pop(note, None)
+                record.update(sent_at=time.time(), repeated=record.pop("card") == MAY_STAND)
+                record.pop("not_before", None)
                 return got["question_id"]
             raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
             if e.code == NO_PLACE:
-                record.update(full=True, not_before=_next_place(e))
+                record.update(card=NO_ROOM, not_before=_next_place(e))
+                record.pop("unclear_at", None)
                 raise
-            if e.transient and not isinstance(e, _DmHeld) and e.code not in agent_actions.NEVER_SENT:
-                record["unclear"] = True  # the card may have gone out
+            if e.transient and not isinstance(e, _DmHeld) and e.sent:
+                record.setdefault("unclear_at", time.time())
+                record["card"] = MAY_STAND
             taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
             if taken and (found := _earlier(call, record)):
                 return found
-            lost = lost or (e.transient and not isinstance(e, _DmHeld))
-            record.update(_seen(record, e), tried=lost)
+            record.update(_seen(record, e))
             if not left:
-                if isinstance(e, _DmHeld) and not lost:
+                if isinstance(e, _DmHeld) and first and record["card"] == NEVER_SENT:
                     raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
-                if taken or (lost and not e.transient):
+                if taken or (record["card"] == MAY_STAND and not e.transient):
                     return None  # an earlier try may have landed, so a refusal now proves nothing about it
                 raise
         sleep(RETRY_S)
@@ -302,31 +306,34 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
+    first = record is None
     try:
         call = client(cfg)
     except NoSignIn as e:
         if record is None:
             raise
-        # The card may stand since an earlier try, so this is no "not asked".
-        task_hold.write_ask(result_dir, tid, _seen({**record, "tried": True}, e))
+        task_hold.write_ask(result_dir, tid, _seen(record, e))  # an earlier card may stand: no "not asked"
         raise agent_actions.ActionError(str(e), code=agent_actions.NO_SIGN_IN, transient=True) from None
     try:
         if record is None:
             two = _who_first(call, cfg, sleep)
             dm = dm or _find_dm(cfg, call, two["agent"], sleep, tries or TRIES)
             record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
-                      "prompt": prompt_for(fields, proposal), "at": time.time()}
-        else:
-            record = {**record, "tried": True}  # its writer may have sent it before it stopped
-        task_hold.write_ask(result_dir, tid, record)
-        question_id = _send(cfg, call, record, sleep, tries or TRIES)
+                      "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT}
+            if ahead := _waits_ahead(result_dir, tid):
+                record.update(card=NO_ROOM, not_before=ahead)
+                raise agent_actions.ActionError("an older question waits for a place", code=NO_PLACE, transient=True)
+        record.setdefault("card", MAY_STAND)
+        # Written before the call as one that may stand: this process may stop before it hears the answer.
+        task_hold.write_ask(result_dir, tid, {**record, "unclear_at": time.time(), **record, "card": MAY_STAND})
+        question_id = _send(cfg, call, record, sleep, tries or TRIES, first)
     except NotAsked:
         task_hold.drop_ask(result_dir, tid)
         raise
     except agent_actions.ActionError as e:
         if e.transient:  # whether it was sent is unknown: a repeat asks the same
             if record is not None:
-                task_hold.write_ask(result_dir, tid, {**record, "tried": True})
+                task_hold.write_ask(result_dir, tid, record)
             raise
         task_hold.drop_ask(result_dir, tid)
         raise NotAsked("the question wasn't accepted", str(e)) from None
@@ -338,12 +345,20 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
 
 
+def _waits_ahead(result_dir: Path, tid: str) -> float:
+    """When the oldest question that waits for a place is asked again, 0.0 when none waits: a new one goes behind it."""
+    now = time.time()
+    return min((r["not_before"] for t, r in task_hold.asks(result_dir).items() if t != tid and r["state"] == "sending"
+                and r.get("card") == NO_ROOM and r.get("not_before") and now - r["at"] < EXPIRES_S), default=0.0)
+
+
 def _next_place(e: agent_actions.ActionError) -> float:
     """When to ask again after a refusal for no place: when the server says, or as late as that may be."""
     latest = time.time() + NO_PLACE_WAIT_S
     try:
         said = datetime.fromisoformat(str(e.details.get("next_place_at")).replace("Z", "+00:00"))
-        return min(said.replace(tzinfo=said.tzinfo or timezone.utc).timestamp(), latest)
+        said = said.replace(tzinfo=said.tzinfo or timezone.utc).timestamp()
+        return min(said, latest) if said > time.time() else latest
     except (ValueError, OverflowError):
         return latest
 
@@ -400,7 +415,7 @@ def read_repeated(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instanc
     """Read a card that a repeat found: the owner may have answered it before, and the repeat never says so. One
     that cannot be read stays open for the next run."""
     record = task_hold.read_ask(result_dir, tid) or {}
-    if not (record.get("tried") and record["state"] == "open"):
+    if not (record.get("repeated") and record["state"] == "open"):
         return
     try:
         check(cfg, result_dir, task_dir, tid, instance)
@@ -430,7 +445,7 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
             record = _seen(record)
             task_hold.write_ask(result_dir, tid, record)
     except (agent_actions.ActionError, NotAsked):
-        if record["state"] != "open" or time.time() - record["at"] < EXPIRES_S + EXPIRES_GRACE_S:
+        if record["state"] != "open" or time.time() - record.get("sent_at", record["at"]) < EXPIRES_S + EXPIRES_GRACE_S:
             raise
         now = "expired"  # never readable, and past its own end: nobody waits on it for good
     if now == "approved" and _who(call, cfg) != {k: record[k] for k in ("agent", "owner")}:
@@ -452,9 +467,26 @@ def _end(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str
     sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
     _cli.answer_now(result_dir, task_dir, tid, instance,
                     (f"{sender} " if valid_mxid(sender) else "") + (
-                        NEVER_ASKED if record["state"] == "expired" and record.get("full") and not record.get("unclear") else ENDED[record["state"]]) + "\n")
+                        NEVER_ASKED if record["state"] == "expired" and record.get("card") in (NEVER_SENT, NO_ROOM)
+                        else ENDED[record["state"]]) + "\n")
     task_hold.write_ask(result_dir, tid, record)
     return record
+
+
+def may_stand(record: dict) -> bool:
+    """Whether an unconfirmed send may have left a card with the owner."""
+    return record["state"] in UNCONFIRMED and record.get("card", MAY_STAND) == MAY_STAND
+
+
+def not_asked_line(sender: str, e: NotAsked) -> str:
+    return ((f"{sender} " if valid_mxid(sender) else "")
+            + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+
+
+def _tell_not_asked(result_dir: Path, task_dir: Path, tid: str, e: NotAsked, instance: str) -> None:
+    """Close the item of a card that a later try found can't be sent."""
+    sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
+    _cli.answer_now(result_dir, task_dir, tid, instance, not_asked_line(sender, e))
 
 
 def answered_question(task_file: Path) -> str:
@@ -472,17 +504,21 @@ def _grant(record: dict, tid: str, task_dir: Path, result_dir: Path) -> dict:
             "result_file": str(result_dir / f"{tid}.txt")}
 
 
-def _replay(cfg: dict, result_dir: Path, asks: dict) -> None:
+def _replay(cfg: dict, result_dir: Path, task_dir: Path, instance: str, asks: dict) -> None:
     """Ask the server once, by its own operation id, which question an unconfirmed send made. Only that names it:
     another card may say the same. A failed try is not made again within RETRY_AFTER_S, so it can't stall the hook."""
-    tid = min((r.get("replayed_at", 0), t) for t, r in asks.items() if r["state"] in UNCONFIRMED)[1]
+    tid = min((r.get("replayed_at", 0), t) for t, r in asks.items() if may_stand(r))[1]
     if time.time() - asks[tid].get("replayed_at", 0) < RETRY_AFTER_S:
         return
     with task_hold.ask_lock(result_dir, tid, 0.0):
         record = task_hold.read_ask(result_dir, tid)
-        if record is not None and record["state"] in UNCONFIRMED:
+        if record is not None and may_stand(record):
             task_hold.write_ask(result_dir, tid, {**record, "replayed_at": time.time()})
-            asks[tid] = _ensure(cfg, result_dir, tid, {}, "", "", time.sleep, tries=1)
+            try:
+                asks[tid] = _ensure(cfg, result_dir, tid, {}, "", "", time.sleep, tries=1)
+            except NotAsked as e:
+                _tell_not_asked(result_dir, task_dir, tid, e, instance)
+                raise
 
 
 def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: str = "", now=time.time) -> list:
@@ -493,9 +529,9 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         return items
     by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
     unknown = any((q := answered_question(Path(i["task_file"]))) and q not in by_question for i in items)
-    if unknown and any(r["state"] in UNCONFIRMED for r in asks.values()):
+    if unknown and any(may_stand(r) for r in asks.values()):
         try:
-            _replay(cfg, result_dir, asks)
+            _replay(cfg, result_dir, task_dir, instance, asks)
             by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: an unconfirmed card could not be looked up ({diagnostics.describe(e)})", file=sys.stderr)
@@ -541,33 +577,52 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
+def _lapsed(record: dict) -> bool:
+    """Whether an unconfirmed card's seven days are over: from the first unclear try when one may stand."""
+    since = record.get("unclear_at", record["at"]) if may_stand(record) else record["at"]
+    return time.time() - since >= EXPIRES_S
+
+
 def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str) -> None:
     """Make an unconfirmed send again, or end the item once its card would have lapsed. An item whose worker
     stopped before the room heard anything is held here, which says it; a held one gets no second line."""
     record = task_hold.read_ask(result_dir, tid) or {}
-    if record.get("state") in UNCONFIRMED and time.time() - record["at"] >= EXPIRES_S:
+    if record.get("state") in UNCONFIRMED and _lapsed(record):
         with task_hold.ask_lock(result_dir, tid):
             _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
     elif task_hold.read(result_dir, tid) is None:
         _cli.hold(argparse.Namespace(result_file=str(result_dir / f"{tid}.txt"), ask=False))
     else:
-        ensure(cfg, result_dir, tid, {}, "")
+        try:
+            ensure(cfg, result_dir, tid, {}, "")
+        except NotAsked as e:
+            _tell_not_asked(result_dir, task_dir, tid, e, instance)
+            raise
 
 
 def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock=time.monotonic) -> int:
     """Read the open cards, the longest unread first, so one that lapsed or whose answer never arrived still
     ends. One that cannot be read is skipped, never waited for. A send not confirmed is first made again under
-    its own operation id."""
+    its own operation id, the oldest first: while one waits for a place, no younger one is tried for it."""
+    no_room = False
     done, until = 0, clock() + SWEEP_BUDGET_S
     waiting = sorted((r.get("read_at", 0), r["at"], tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
                      if (r["state"] == "open" or r["state"] in UNCONFIRMED
-                         and time.time() - r["at"] > RETRY_AFTER_S and time.time() >= r.get("not_before", 0)) and (task_dir / f"{tid}.txt").exists())
+                         and time.time() - r["at"] > RETRY_AFTER_S) and (task_dir / f"{tid}.txt").exists())
     for _read_at, _at, tid, before in waiting:
         if clock() >= until:
             break
         try:
             if before in UNCONFIRMED:
-                _retry(cfg, result_dir, task_dir, tid, instance)
+                record = task_hold.read_ask(result_dir, tid) or {}
+                if record.get("card") == NO_ROOM:
+                    no_room = no_room or time.time() < record.get("not_before", 0)
+                    if no_room:
+                        continue
+                try:
+                    _retry(cfg, result_dir, task_dir, tid, instance)
+                finally:
+                    no_room = no_room or (task_hold.read_ask(result_dir, tid) or {}).get("card") == NO_ROOM
             done += check(cfg, result_dir, task_dir, tid, instance)["state"] != before
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)

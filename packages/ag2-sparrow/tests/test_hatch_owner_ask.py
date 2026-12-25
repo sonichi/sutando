@@ -24,7 +24,7 @@ isolate_os_environ()
 import ssl  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ag2_sparrow import agent_actions, task_hold  # noqa: E402
+from ag2_sparrow import agent_actions, mcp_auth, task_hold  # noqa: E402
 from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, still_open, task_fields  # noqa: E402
 
 # Every request here goes over plain http to this machine, yet each builds a TLS context and reads the system's
@@ -1009,7 +1009,8 @@ class Asking(Base):
 
     def later(self, seconds):
         """The item's send is `seconds` old when the next keepawake run looks at it."""
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - seconds})
+        record, then = self.record(), time.time() - seconds
+        task_hold.write_ask(self.results, TID, {**record, **{k: then for k in ("at", "sent_at", "unclear_at") if k in record}})
         return owner_ask.sweep(self.cfg, self.results, self.tasks)
 
     def lose_answers(self, times=99, wait=0.0):
@@ -1120,10 +1121,10 @@ class NoPlace(Base):
         self.space.full = True
         code, said = self.hold()
         self.assertEqual((code, len(self.space.asks())), (cli.REPLY_POSTED, 1), said)
-        self.assertIn(cli.HOLD_FULL, next(self.results.glob("proactive-about-*")).read_text())
+        self.assertIn(cli.HOLD_LATER, next(self.results.glob("proactive-about-*")).read_text())
         self.space.full = False
         self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
-        self.assertEqual((self.space.posted, self.record()["state"], self.record().get("full")), (["q_1"], "open", None))
+        self.assertEqual((self.space.posted, self.record()["state"], self.record().get("card")), (["q_1"], "open", None))
 
     def test_with_no_room_for_seven_days_the_asker_hears_that_the_owner_was_not_asked(self):
         self.space.full = True
@@ -1138,21 +1139,23 @@ class NoPlace(Base):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
 
     def test_a_passing_failure_after_the_limit_changes_the_end_only_when_a_card_may_have_gone_out(self):
-        for code, said in ((agent_actions.NOT_SIGNED_IN, owner_ask.NEVER_ASKED), ("http_401", owner_ask.NEVER_ASKED),
-                           ("http_403", owner_ask.ENDED["expired"]), ("", owner_ask.ENDED["expired"])):
-            with self.subTest(code=code):
+        for code, sent, said in (("sign_in", False, owner_ask.NEVER_ASKED), ("http_403", False, owner_ask.NEVER_ASKED),
+                                 ("http_403", True, owner_ask.ENDED["expired"]), ("", True, owner_ask.ENDED["expired"])):
+            with self.subTest(code=code, sent=sent):
                 self.setUp()
                 self.space.full = True
                 self.hold()
-                with mock.patch.object(owner_ask, "_to_owner", side_effect=agent_actions.ActionError("down", code=code, transient=True)):
+                with mock.patch.object(owner_ask, "_to_owner", side_effect=agent_actions.ActionError(
+                        "down", code=code, transient=True, sent=sent)):
                     self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
-                self.assertTrue(self.record()["full"])
-                self.sweep_at(owner_ask.EXPIRES_S + 1)
+                self.assertEqual(self.record()["card"], owner_ask.MAY_STAND if sent else owner_ask.NO_ROOM)
+                self.sweep_at(owner_ask.EXPIRES_S + owner_ask.NO_PLACE_WAIT_S + 2)
                 self.assertEqual(self.said(), f"{ASKER} {said}\n")
 
     def test_the_server_is_asked_again_when_it_says_a_place_opens_and_at_least_every_quarter_of_an_hour(self):
         soon = owner_ask.datetime.fromtimestamp(time.time() + 300, owner_ask.timezone.utc)
-        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("?", owner_ask.NO_PLACE_WAIT_S)):
+        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("2020-01-01T00:00:00Z", owner_ask.NO_PLACE_WAIT_S),
+                            ("?", owner_ask.NO_PLACE_WAIT_S)):
             with self.subTest(full=full):
                 self.setUp()
                 self.space.full = full
@@ -1172,8 +1175,143 @@ class NoPlace(Base):
         task_hold.write_ask(self.results, old, {**task_hold.read_ask(self.results, old), "at": time.time() - 500})
         self.space.full = False
         self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
-        self.assertEqual((len(self.space.asks()), len(self.space.posted)), (4, 2))
+        self.assertEqual((len(self.space.asks()), len(self.space.posted)), (3, 2), "the new one went behind the old one unasked")
         self.assertEqual([a["operation_id"] for a in self.space.asks()[-2:]], [f"hold-{old}", f"hold-{new}"])
+
+    def only_the_question_is(self, answer):
+        """The server answers each question call with `answer(name, a)`, and everything else as before."""
+        def tool(name, a):
+            return answer(name, a) if a.get("action") == "room.question.ask" else Space.tool(self.space, name, a)
+        self.space.tool = tool
+
+    def test_a_flat_refusal_after_the_limit_never_tells_the_owner_of_a_card(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "FORBIDDEN"}))
+        for n in (1, 2):
+            self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual([a for _n, a in self.space.calls if a.get("action") == "room.message.send"], [])
+        self.assertEqual(self.said(), owner_ask.not_asked_line(ASKER, owner_ask.NotAsked("the question wasn't accepted")))
+        self.assertEqual(len(self.space.asks()), 1 + owner_ask.TRIES, "closed once, never asked again")
+
+    def test_a_lost_try_leaves_a_later_flat_refusal_open(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.only_the_question_is(lambda name, a: (False, {"code": "FORBIDDEN"}))
+        self.sweep_at(2 * owner_ask.NO_PLACE_WAIT_S)
+        self.assertEqual((self.record()["state"], self.said()), ("unknown", None), "a card may stand")
+
+    def test_a_private_chat_that_can_not_be_confirmed_later_closes_nothing(self):
+        self.space.full = True
+        self.hold()
+        self.held = "not confirmed"
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual((self.record()["card"], self.said()), (owner_ask.NO_ROOM, None))
+
+    def test_a_strange_answer_does_not_send_a_waiting_question_out_of_its_turn(self):
+        self.space.full = True
+        self.hold()
+        self.answer_task(qid="q_unknown")
+        self.items()
+        self.assertEqual(len(self.space.asks()), 1)
+
+    def test_a_try_that_gets_lost_after_the_limit_counts_its_own_seven_days(self):
+        self.space.full = True
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
+            self.space.fail = [503]
+            self.hold()
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(5 * 24 * 3600)
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertIsNone(self.said(), "a card sent on day five may stand until day twelve")
+        self.sweep_at(5 * 24 * 3600 + owner_ask.EXPIRES_S + 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
+
+    def test_one_try_a_pass_while_there_is_no_room(self):
+        self.space.full = True
+        for tid in ("task-1784700000900", "task-1784700000100"):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual(len(self.space.asks()), 2, "the first hold, and the oldest again")
+
+    def test_a_question_that_may_stand_holds_no_new_one_back(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        del self.space.tool
+        self.space.full, new = False, "task-1784700000100"
+        self.task(new, ASKER, ROOM, "Do it", tier="team")
+        self.hold(tid=new)
+        self.assertEqual(task_hold.read_ask(self.results, new)["state"], "open")
+
+    def test_a_sign_in_that_fails_for_seven_days_means_the_owner_was_never_asked(self):
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}), \
+                mock.patch.object(mcp_auth, "discover", side_effect=mcp_auth.McpAuthError("down")):
+            self.hold()
+            self.assertEqual(self.record()["card"], owner_ask.NEVER_SENT)
+            self.assertIn(cli.HOLD_LATER, next(self.results.glob("proactive-about-*")).read_text())
+            self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual((self.space.asks(), self.said()), ([], f"{ASKER} {owner_ask.NEVER_ASKED}\n"))
+
+    def test_a_process_that_stops_in_the_middle_of_a_send_leaves_a_card_that_may_stand(self):
+        with mock.patch.object(owner_ask, "_send", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.hold()
+        self.assertEqual(self.record()["card"], owner_ask.MAY_STAND)
+
+    def test_a_card_sent_on_the_sixth_day_gets_its_own_seven_days(self):
+        self.space.full = True
+        self.hold()
+        self.space.full = False
+        self.sweep_at(6 * 24 * 3600)
+        self.assertEqual(self.record()["state"], "open")
+        self.space.cut_questions = True             # one read fails, a day after the card went out
+        self.sweep_at(owner_ask.EXPIRES_S + owner_ask.EXPIRES_GRACE_S + 60)
+        self.assertEqual((self.said(), self.record()["state"]), (None, "open"))
+
+    def test_a_lost_answer_before_the_limit_does_not_hide_that_the_owner_was_never_asked(self):
+        self.space.full = True
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
+            self.space.fail = [503]
+            self.hold()
+        for n in range(1, 5):
+            self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual(self.space.posted, [])
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.NEVER_ASKED}\n")
+
+    def test_one_place_goes_to_the_oldest_question_whoever_is_due_first(self):
+        old, new = "task-1784700000900", "task-1784700000100"
+        self.space.full = True
+        for tid in (old, new):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        first = task_hold.read_ask(self.results, old)  # as if asked ten minutes before the new one
+        task_hold.write_ask(self.results, old, {**first, "at": first["at"] - 600, "not_before": first["not_before"] - 600})
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S - 599)   # still no place: the old one waits another quarter of an hour
+        self.space.full = False
+
+        def one_place(name, a):
+            got = Space.tool(self.space, name, a)
+            self.space.full = bool(self.space.posted)
+            return got
+        self.only_the_question_is(one_place)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 2)   # the new one is due, the old one not yet
+        self.sweep_at(2 * owner_ask.NO_PLACE_WAIT_S - 590)
+        self.assertEqual(list(self.space.operations), [f"hold-{old}"])
+
+    def test_the_line_in_the_room_follows_the_last_try(self):
+        self.space.full = True
+        fields = task_fields.task_fields(self.tasks / f"{TID}.txt", self.results, "")
+        with self.assertRaises(agent_actions.ActionError):    # stopped before the room heard anything
+            owner_ask.ensure(self.cfg, self.results, TID, fields, DM, PROPOSAL, sleep=lambda _s: None)
+        self.space.full, self.space.fail = False, [503] * owner_ask.TRIES
+        self.hold()
+        self.assertIn(cli.HOLD_UNCONFIRMED, next(self.results.glob("proactive-about-*")).read_text())
 
 
 class Answers(Base):
@@ -1308,7 +1446,7 @@ class Answers(Base):
         self.assertIsNone(self.said())
         self.assertEqual(self.said(second), f"{ASKER} {owner_ask.ENDED['expired']}\n")
         late = time.time() - owner_ask.EXPIRES_S - owner_ask.EXPIRES_GRACE_S - 1
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": late})
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": late, "sent_at": late})
         self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
         self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
 
