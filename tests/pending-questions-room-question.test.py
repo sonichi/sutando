@@ -23,8 +23,10 @@ isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -257,10 +259,22 @@ class Routing(_Ws):
 
 
 class TheCall(_Ws):
+    def mark(self):
+        [(_, rec)] = pqa.RoomAsks(self.ws).entries()
+        return rec["mark"]
+
+    def test_approve_beside_a_marked_no_is_exactly_approve(self):
+        """The phone app asks for a second tap on that very id and on no other."""
+        for options in ([("Decline", "leave it")], []):         # the second adds the store's own Decline
+            with self.subTest(options=options):
+                pair = self.ask(self.task(), options=options)["room_question"]["arguments"]["options"]
+                self.assertEqual((len(pair), pair[0]["id"]), (2, "approve"))
+                self.assertRegex(pair[1]["id"], r"^option-1\.[0-9a-f]{32}$")
+
     def test_default_first_then_options_targeted_at_the_owner_on_the_asking_message(self):
         call = self.ask(self.task(), options=[("Hold", "wait for the CLA"), ("Close", "")])["room_question"]
         a = call["arguments"]
-        self.assertEqual([o["id"] for o in a["options"]], ["approve", "option-1", "option-2"])
+        self.assertEqual([o["id"] for o in a["options"]], ["approve", f"option-1.{self.mark()}", f"option-2.{self.mark()}"])
         self.assertEqual([o["label"] for o in a["options"]],
                          ["Approve: merge it", "Hold: wait for the CLA", "Close"])
         self.assertEqual((a["target_members"], a["answerable_by"]), ([OWNER], "targets"))
@@ -275,7 +289,7 @@ class TheCall(_Ws):
         call = self.ask(self.task(), default_action=None, reason=None,
                         options=[("Yes", "go"), ("No", "stop")])["room_question"]
         self.assertEqual([(o["id"], o["label"]) for o in call["arguments"]["options"]],
-                         [("option-0", "Yes: go"), ("option-1", "No: stop")])
+                         [(f"option-0.{self.mark()}", "Yes: go"), (f"option-1.{self.mark()}", "No: stop")])
 
     def test_the_report_gives_the_call_and_both_follow_ups(self):
         out = self.ask(self.task())
@@ -408,7 +422,7 @@ class Answered(_Ws):
 
     def test_the_reader_cli_prints_the_choice_from_the_record(self):
         out = self.posted("rq_11")
-        self.platform.answer("rq_11", option="option-1")
+        self.platform.answer("rq_11", option=out["room_question"]["arguments"]["options"][1]["id"])
         tf = self.ws / "tasks" / "woken.txt"
         tf.write_text(task_text())
         buf = io.StringIO()
@@ -989,7 +1003,7 @@ class Edges(_Ws):
 
     def test_the_call_refuses_a_task_that_is_not_an_owner_dm_with_turn_context(self):
         with self.assertRaises(ValueError):
-            pqa.room_question_call("ask-1", "q", None, "do it", None, [], pqa.Destination(bridge="ag2space"))
+            pqa.room_question_call("ask-1", "q", None, "do it", None, [], pqa.Destination(bridge="ag2space"), "0" * 32)
 
     def test_a_question_that_cannot_be_held_is_not_asked_in_the_room(self):
         with mock.patch.object(pqa.Outbox, "save", side_effect=[OSError("disk full")] + [mock.DEFAULT] * 5):
@@ -1093,45 +1107,163 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.out = self.ask(self.task())
         self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
 
+    def unmark(self, ask_id):
+        """The ask as a version before the mark recorded it."""
+        asks = pqa.RoomAsks(self.ws)
+        asks._recs.write(ask_id, {k: v for k, v in asks.get(ask_id).items() if k not in ("mark", "choices")})
+
+    def linked(self, ask_id):
+        return (pqa.RoomAsks(self.ws).get(ask_id) or {}).get("question_id")
+
+    def test_the_mark_is_kept_before_the_call_is_handed_out_and_every_repeat_carries_it(self):
+        rec = pqa.RoomAsks(self.ws).get(self.ask_id)
+        self.assertRegex(rec["mark"], "^[0-9a-f]{32}$")
+        self.assertEqual(rec["options"], self.call["arguments"]["options"])
+        self.assertEqual(rec["choices"], {"approve": "approve", f"option-1.{rec['mark']}": "option-1"})
+        [line] = [ln for ln in pqa.report_lines(self.out) if ln.startswith("asked: NOT YET")]
+        self.assertEqual(json.loads(line.split("with exactly ", 1)[1])["arguments"]["options"], rec["options"])
+        with mock.patch.object(pqa.RoomAsks, "save", side_effect=OSError("full")):
+            self.assertIsNone(self.ask(self.task(name="task-2.txt"))["room_question"], "no call without its record")
+        self.put(self.call, "rq_1")                 # the monitor, the core and the asker may all have restarted since
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+
+    def test_every_id_is_one_the_server_takes_and_no_client_reads_a_word_in_it(self):
+        choices = [(f"Choice {i}", "") for i in range(9)]
+        ids = pqa.marked_ids("merge it", choices, "f" * 32)
+        self.assertEqual((len(ids), list(ids)[0]), (10, "approve"))
+        for sent, plain in ids.items():
+            self.assertRegex(sent, r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+            self.assertEqual(sent, plain if plain == "approve" else f"{plain}.{'f' * 32}")
+            self.assertLessEqual({w for w in re.split("[^a-z]+", sent) if len(w) > 1}, {"approve", "option", "f" * 32})
+
+    def test_two_asks_with_the_same_words_each_get_their_own_card(self):
+        """The shortest sequence that went wrong: A is recorded, then B with the same words; B's card is tapped."""
+        for ahead, same_task, a_posted, newest_first in itertools.product((-40, 0, 40, 400), (True, False), (True, False), (True, False)):
+            with self.subTest(server_ahead=ahead, same_task=same_task, a_posted=a_posted, newest_first=newest_first):
+                self.db.data.clear()
+                shutil.rmtree(self.ws / "state" / "pending-questions-outbox", ignore_errors=True)
+                self.platform.questions.clear()
+                a, b = self.ask(self.task()), self.ask(self.task(None if same_task else task_text(tid="task-other"), name="task-2.txt"))
+                for out, qid in ((a, "rq_a"), (b, "rq_b"))[0 if a_posted else 1:]:
+                    self.put(out["room_question"], qid)
+                    self._at(qid, "created_at", ahead)
+                self.platform.answer("rq_b")
+                self._at("rq_b", "accepted_at", ahead)
+                self.assertEqual(self.run_cli("--asked", a["ask_id"], "--question-id", "rq_b")[0], 1, "B's card is not A's")
+                wake = {**WAKE, "task_id": TID if same_task else "task-other", "wake_questions": ["rq_b"]}
+                entries = pqa.RoomAsks.entries
+                with mock.patch.object(pqa.RoomAsks, "entries", lambda asks: sorted(entries(asks), reverse=newest_first)):
+                    room_db.room_question_answered(self.ws, wake)
+                self.assertEqual((self.store.status_of(a["ask_id"]), self.store.status_of(b["ask_id"])), ("Open", "Answered"))
+                self.assertIsNone(self.linked(a["ask_id"]))
+                if a_posted:
+                    self.assertEqual(self.run_cli("--asked", a["ask_id"], "--question-id", "rq_a")[0], 0)
+
+    def test_the_same_question_every_day_is_linked_every_day(self):
+        for day in range(4):
+            out = self.ask(self.task(name=f"task-{day}.txt"))
+            self.put(out["room_question"], f"rq_day{day}")
+            self.assertEqual(self.run_cli("--asked", out["ask_id"], "--question-id", f"rq_day{day}")[0], 0)
+
+    def test_the_card_of_another_computer_or_of_an_ask_whose_record_is_gone_is_nobodys(self):
+        self.put(self.call, "rq_theirs")
+        self.platform.answer("rq_theirs")
+        pqa.RoomAsks(self.ws).delete(self.ask_id)       # as if asked elsewhere, or its record were lost
+        mine = self.ask(self.task(name="task-2.txt"))["ask_id"]
+        self.assertEqual(self.run_cli("--asked", mine, "--question-id", "rq_theirs")[0], 1)
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_theirs")[0], 1)
+        got = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_theirs"]})
+        self.assertTrue(got and all(not g["closed"] for g in got), got)
+        self.assertEqual((self.linked(mine), self.store.status_of(mine)), (None, "Open"))
+
+    def test_a_mark_that_is_cut_off_changed_or_not_the_records_own_links_nothing(self):
+        self.put(self.call, "rq_1")
+        options = self.platform.questions["rq_1"]["question"]["options"]
+        whole = options[1]["id"]
+        for sent in (whole[:-1], whole.split(".")[0], whole[:-1] + ("0" if whole[-1] != "0" else "1"), whole.upper(), whole + "0"):
+            options[1]["id"] = sent
+            self.refused(sent)
+        options[1]["id"] = whole
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        for change in ({"mark": None}, {"mark": rec["mark"][:-1]}, {"mark": "0" * 32}, {"mark": 7}, {"choices": None}, {"choices": {}},
+                       {"choices": {"approve": "approve"}}, {"choices": {o["id"]: "approve" for o in rec["options"]}}):
+            asks._recs.write(self.ask_id, {**rec, **change})
+            self.refused(change)
+        asks._recs.write(self.ask_id, rec)
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0, "whole again")
+
+    def test_a_tap_on_approve_counts_only_while_the_whole_marked_set_is_the_asks(self):
+        self.put(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        self.platform.answer("rq_1", option="approve")
+        options = self.platform.questions["rq_1"]["question"]["options"]
+        whole, options[1]["id"] = options[1]["id"], "option-1"
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertFalse(got["closed"])
+        self.assertIn("choices are not the ones that were asked", got["message"])
+        options[1]["id"] = whole
+        self.assertTrue(room_db.room_question_answered(self.ws, WAKE)[0]["closed"])
+
+    def test_an_answer_is_turned_back_into_a_choice_by_the_stored_ids_only(self):
+        self.put(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        sent = self.call["arguments"]["options"][1]["id"]
+        self.platform.answer("rq_1", option=sent)
+        for stray in ("option-1", "option-1." + "0" * 32):
+            self.platform.answer("rq_1", option=stray)
+            [got] = room_db.room_question_answered(self.ws, WAKE)
+            self.assertFalse(got["closed"], stray)
+            self.assertIn("is none of the choices this ask offered", got["message"])
+        self.platform.answer("rq_1", option=sent)
+        self.assertTrue(room_db.room_question_receipt(self.ws, "rq_1", DM, "option-1")["ok"])
+        self.assertFalse(room_db.room_question_receipt(self.ws, "rq_1", DM, "approve")["ok"])
+        rec = pqa.RoomAsks(self.ws).get(self.ask_id)
+        for other in ("option-1." + "0" * 32, "option-2", "approve.x"):
+            self.assertEqual(room_db._plain_choice(rec, {"option_id": other})["option_id"], other, "never cut or guessed")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertEqual((got["closed"], got["receipt"]["option_id"], got["receipt"]["option_label"]),
+                         (True, "option-1", "Hold: wait for the CLA"))
+
+    def test_an_ask_without_a_mark_is_text_only_and_a_tap_on_its_card_sends_it_at_once(self):
+        self.put(self.call, "rq_1")
+        self.unmark(self.ask_id)
+        self.journal({"record_type": "dispatch_intent", "task_id": TID, "action": "room.question.ask",
+                      "operation_id": self.call["operation_id"]})
+        self.refused("no mark, though it is the only one known here")
+        self.assertEqual(self.proactive(), [])
+        self.platform.answer("rq_1")
+        for _ in range(3):
+            [got] = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+            self.assertFalse(got["closed"])
+            self.assertIn("it was asked as text, and the answer to that counts", got["message"])
+        [name] = self.proactive()
+        self.assertTrue((self.ws / "results" / name).read_text().endswith("\nThis may already be on screen as a card.\n"))
+        self.assertEqual(self.store.status_of(self.ask_id), "Open")
+        late = self.ask(self.task(task_text(tid="task-late"), name="task-3.txt"))["ask_id"]
+        self.unmark(late)
+        self.journal({"record_type": "dispatch_intent", "task_id": "task-late", "action": "room.question.ask", "operation_id": f"pq-{late}"})
+        room_db.reconcile_room_asks(self.ws, now=time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5)
+        self.assertEqual(len(self.proactive()), 2, "without a tap, on the usual pass, whatever the journal says")
+
+    def test_an_ask_without_a_mark_is_still_linked_by_the_servers_own_operation(self):
+        self.platform.post(self.call, "rq_1")
+        self.unmark(self.ask_id)
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+
+    def test_approve_as_the_only_choice_has_no_place_for_the_mark_and_is_a_decision_card(self):
+        with mock.patch("pending_questions_store.ordered_options", lambda default, options: [("Approve", default)]):
+            out = self.ask(self.task(name="task-2.txt"), options=[])
+        self.assertIsNone(out["room_question"])
+        self.assertIn("Approve is its only choice", out["question_error"])
+        self.assertEqual((len(self.cards()), self.proactive()), (1, []))
+
     def refused(self, label, qid="rq_1"):
         """Not linked, and the owner is asked again once at most, however often the passes run."""
         rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", qid)
         self.assertEqual(rc, 1, label)
         self.assertIn("is not shown to be the question", err)
         self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], label)
-
-    def test_a_missing_or_unreadable_time_links_nothing(self):
-        self.put(self.call, "rq_1")
-        q = self.platform.questions["rq_1"]["question"]
-        whole = dict(q)
-        now = time.time()
-        bad = (None, "", "yesterday", "2026-13-99T99:99:99Z", now, int(now * 1000), True, [],
-               datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))        # the last names no zone
-        for value in bad:
-            q["created_at"] = value
-            self.refused(("created_at", value))
-        del q["created_at"]
-        self.refused("no created_at")
-        q.update(whole)
-        self.platform.answer("rq_1")
-        for value in bad:
-            q["accepted_answer"]["accepted_at"] = value
-            self.refused(("accepted_at", value))
-        del q["accepted_answer"]["accepted_at"]
-        self.refused("no accepted_at")
-        q["accepted_answer"] = None
-        self.refused("answered, and no answer")
-        q["status"], q["accepted_answer"] = "pending", {"kind": "choice", "option_id": "approve", "respondent": OWNER}
-        self.refused("an answer of no time under another status")
-        q.update(whole)
-        asks = pqa.RoomAsks(self.ws)
-        rec = asks.get(self.ask_id)
-        for value in (None, "", "soon", 5):
-            asks._recs.write(self.ask_id, {**rec, "saved_at": value})
-            self.refused(("saved_at", value))
-        asks._recs.write(self.ask_id, rec)
-        q["created_at"] = datetime.now(timezone.utc).isoformat()
-        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0, "whole again, with microseconds")
 
     def test_an_ask_that_names_no_agent_is_the_cores_own_and_without_that_links_nothing(self):
         self.put(self.call, "rq_1")
@@ -1158,8 +1290,8 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
     def test_a_question_that_cannot_be_linked_is_asked_as_text_once_and_never_in_a_loop(self):
         self.put(self.call, "rq_1")
         self.platform.answer("rq_1")
-        self.platform.questions["rq_1"]["question"]["created_at"] = None
-        self.refused("no time")
+        self.unmark(self.ask_id)
+        self.refused("no mark")
         for i in range(1, 30):
             room_db.reconcile_room_asks(self.ws, now=time.time() + i * (pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5))
             [got] = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
@@ -1245,8 +1377,7 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         q = self.platform.questions["rq_1"]["question"]
         for label, change in (("prompt", {"prompt": "Something else?"}),
                               ("target", {"target_members": ["@someone:alpha-fixture.test"]}),
-                              ("choices", {"options": [{"id": "x", "label": "X"}]}),
-                              ("created before the ask", {"created_at": "2020-01-01T00:00:00Z"})):
+                              ("choices", {"options": [{"id": "x", "label": "X"}]})):
             with self.subTest(label):
                 saved = dict(q)
                 q.update(change)
@@ -1328,17 +1459,6 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertIn("rq_nowhere is not shown to be the question", err)
         self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
 
-    def test_a_card_answered_just_before_the_ask_was_recorded_is_an_old_yes_and_refused(self):
-        self.put(self.call, "rq_1")
-        self.platform.answer("rq_1")
-        self._stamp(self.ask_id, 0)
-        self._at("rq_1", "created_at", -20)         # inside the creation allowance
-        self._at("rq_1", "accepted_at", -10)        # but answered before the ask existed
-        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
-        self.assertEqual(rc, 1)
-        self.assertIn("is not shown to be the question", err)
-        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
-
     def test_a_card_that_is_another_asks_is_refused_even_with_the_same_words(self):
         self.put(self.call, "rq_1")
         self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
@@ -1355,47 +1475,6 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.put(self.call, "rq_1")
         rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
         self.assertEqual(rc, 0, err)
-
-    def test_an_open_ask_with_the_same_words_recorded_after_the_card_is_not_its_ask(self):
-        self.put(self.call, "rq_1")
-        later = self.ask(self.task(name="task-2.txt"))
-        self._stamp(later["ask_id"], 3600)           # recorded long after the card was made
-        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
-        self.assertEqual(rc, 0, err)
-
-    def test_a_used_card_never_counts_again_whatever_the_clocks_say(self):
-        """Asked again right after the yes, or by a computer whose clock is behind the server's."""
-        self.put(self.call, "rq_old")
-        room_db.room_question_linked(self.ws, self.ask_id, "rq_old")
-        self.platform.answer("rq_old")
-        self.assertTrue(room_db.room_question_answered(self.ws, WAKE)[0]["closed"])
-        again = self.ask(self.task(name="task-2.txt"))["ask_id"]
-        for ahead in (0, 300):
-            with self.subTest(server_ahead=ahead):
-                self._at("rq_old", "created_at", ahead - 20)
-                self._at("rq_old", "accepted_at", ahead - 2)
-                self.assertEqual(self.run_cli("--asked", again, "--question-id", "rq_old")[0], 1)
-                room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_old"]})
-                self.assertIsNone(pqa.RoomAsks(self.ws).get(again)["question_id"])
-
-    def test_the_used_card_is_written_before_the_asks_own_record_goes_and_is_dropped_with_the_others(self):
-        self.put(self.call, "rq_old")
-        room_db.room_question_linked(self.ws, self.ask_id, "rq_old")
-        self.platform.answer("rq_old")
-        real = pqa.RoomAsks.delete
-        seen = []
-
-        def crash_before_delete(asks, ask_id):
-            seen.append(sorted(n for n, _ in room_db.RoomUsed(self.ws).entries()))
-            raise OSError("crash")
-        with mock.patch.object(pqa.RoomAsks, "delete", crash_before_delete):
-            with self.assertRaises(OSError):
-                room_db.room_question_answered(self.ws, WAKE)
-        self.assertEqual(seen, [[self.ask_id]], "the used card was recorded first")
-        self.assertIsNotNone(pqa.RoomAsks(self.ws).get(self.ask_id), "the crash left the ask for the next pass")
-        far = time.time() + room_db.ROOM_ASK_KEEP_SEC + 10
-        room_db.reconcile_room_asks(self.ws, now=far)
-        self.assertEqual(room_db.RoomUsed(self.ws).entries(), [], "bounded: dropped once older than any question")
 
     def test_the_woken_tasks_own_line_links_the_card_that_did_post_after_a_text(self):
         """Text went out; the first card was posted anyway and the owner tapped it. The woken task
@@ -1433,23 +1512,6 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         (rc, out, err), again = self._texted_earlier(86400)
         self.assertEqual(rc, 0, err)
         self.assertEqual(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"], "rq_again")
-
-    def test_two_asks_with_the_same_words_a_minute_apart_are_still_refused(self):
-        (rc, out, err), again = self._texted_earlier(60)
-        self.assertEqual(rc, 1)
-        self.assertIn("is not shown to be the question", err)
-        self.assertIsNone(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"])
-
-    def test_an_earlier_ask_still_waiting_is_never_passed_over(self):
-        """Not yet sent as text, so its card may still come: the newer one is not taken for it."""
-        asks = pqa.RoomAsks(self.ws)
-        rec = asks.get(self.ask_id)
-        rec["saved_at"] = pqa._iso(time.time() - 86400)
-        asks._recs.write(self.ask_id, rec)
-        again = self.ask(self.task(name="task-2.txt"))
-        self.put(again["room_question"], "rq_again")
-        rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_again")
-        self.assertEqual(rc, 1, err)
 
     def test_after_the_text_went_out_the_record_stays_so_a_tap_on_the_first_card_can_still_be_linked(self):
         self.put(self.call, "rq_1")                 # it did post; the answer was cut off

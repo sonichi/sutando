@@ -105,11 +105,15 @@ is a room question, for the core and every pool worker alike:
   platform shows that the ask's own operation posted that question, created by the agent the
   operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
   question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
-  it. The id is proven by the server's own record of that question (`room.question.inspect`: room,
-  prompt, choices, the person asked, its creator and that it was created, and answered if it was, after
-  the ask was recorded), because `operation.inspect` answers NOT_FOUND for a question card. A missing or
-  unreadable time, or an asking agent that cannot be told, links nothing: the row stays open. When
-  another open ask has the very same facts, the operation's record is needed too. After an answer that is cut off or unclear, the
+  it. The proof is the question's own record (`room.question.inspect`), because `operation.inspect`
+  answers NOT_FOUND for a question card: all of its choices' ids and labels, its room, prompt, person
+  asked and creator are the ask's. Each ask puts a mark of its own, 128 random bits, into the id of every
+  choice but `approve` (`option-1.<mark>`; the owner sees only the label), and keeps it in its record
+  before the call is printed. `approve` stays exactly that, because the phone app asks for a second tap
+  only on that id; a question with no other choice is asked as a decision card. An ask without a mark, or
+  whose asking agent cannot be told, is never linked this way: its words prove nothing, and it goes out as
+  text, at once when the owner has answered its card. The answer is turned back into the asker's choice
+  (`option-1`) by the ids the ask stored, never by cutting one. After an answer that is cut off or unclear, the
   asker repeats the same `room.question.ask` call with the same operation id: the server returns the
   question already there, and its id is the one to link (a repeat after the owner has answered still
   says `pending`; only `room.question.inspect` shows the answer). Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
@@ -139,7 +143,8 @@ is a room question, for the core and every pool worker alike:
   question, or a record that cannot be read, leaves the row open.
 - **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the
   stored operation id (`operation.inspect`, and each `room.question.ask` this host's Action journal
-  ties to the task), then closed; the woken task's own pass never turns an ask into text. A
+  ties to the task), then closed; the woken task's own pass turns an ask into text only when the owner answered a card that
+  reads as this ask's and cannot be linked to it. A
   confirmed answer is written to
   `state/pending-questions-outbox/room-answers/` before the row is touched and removed only once the
   row is closed or a local close record stands in for it; every reconcile pass applies what is held.
@@ -153,7 +158,8 @@ is a room question, for the core and every pool worker alike:
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target
   members, the respondent, the selected option id and label, and when it was accepted. It exits 0
   only when the question is answered, the respondent is one of its target members and, with
-  `--expect-option`, that option was the one selected. It reads no table cell and changes nothing.
+  `--expect-option` (the choice as asked, `approve` or `option-1`, while the ask is open), that option was
+  the one selected. It reads no table cell and changes nothing.
   The record does not carry an immutable subject (the action, repository, change, commit or acting
   agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
   the acting agent: an agent that needs those must not infer them from a receipt.

@@ -37,7 +37,6 @@ OUTBOX_DIR = "pending-questions-outbox"
 CLOSED_DIR = "closed"
 ROOM_ASKS_DIR = "room-asks"
 ROOM_ANSWERS_DIR = "room-answers"
-ROOM_USED_DIR = "room-used"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -159,7 +158,8 @@ class Outbox:
 class RoomAsks:
     """Questions handed to the asking agent to post as room questions, kept until the ask is closed
     or falls back to text. Record: {"question": {...}, "room", "operation_id", "link", "saved_at",
-    "owner", "task_id", "prompt", "options", "question_id", "linked_operation", "created_by"};
+    "owner", "task_id", "prompt", "options", "mark", "choices", "question_id", "linked_operation",
+    "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
     says posted it. The file stem is the ask id. Not a held question: nothing counts it."""
 
@@ -169,11 +169,13 @@ class RoomAsks:
 
     def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
              now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
-             prompt: Optional[str] = None, options=None) -> Path:
+             prompt: Optional[str] = None, options=None, mark: Optional[str] = None,
+             choices: Optional[dict] = None) -> Path:
         ask_id = safe_ask_id((question or {}).get("ask_id"))
         return self._recs.write(ask_id, {
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
+            "mark": mark, "choices": dict(choices or {}),
             "question_id": None, "linked_operation": None, "created_by": None,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
@@ -209,28 +211,6 @@ class RoomAsks:
 
     def entries(self) -> list:
         """(ask id, record) per readable record, by ask id."""
-        return [(name, rec) for name, rec, _ in self._recs.entries()]
-
-    def delete(self, ask_id: str) -> None:
-        self._recs.delete(safe_ask_id(ask_id))
-
-
-class RoomUsed:
-    """The question each closed ask was answered by, so no later ask with the same words takes that old
-    answer for its own, whatever the clocks say. Record: {"ask_id", "question_id", "saved_at"}; the file
-    stem is the ask id. Dropped with the other room records once older than any question could be."""
-
-    def __init__(self, workspace):
-        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_USED_DIR
-        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
-
-    def save(self, ask_id: str, question_id: str, now: Optional[float] = None) -> Path:
-        ask_id = safe_ask_id(ask_id)
-        return self._recs.write(ask_id, {
-            "ask_id": ask_id, "question_id": question_id,
-            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
-
-    def entries(self) -> list:
         return [(name, rec) for name, rec, _ in self._recs.entries()]
 
     def delete(self, ask_id: str) -> None:
