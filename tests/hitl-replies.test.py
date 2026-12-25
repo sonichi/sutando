@@ -412,6 +412,10 @@ class ReplyHandlerTests(unittest.TestCase):
         self.h.offer(event(reply_for(req, "file", revision=1), eid="$e2"))
         self.assertEqual((self.h.last_outcome, self.h.last_turn), ("duplicate", False))
         self.assertEqual(self.mgr.get(req.id).revision, 2, "the store did not move")
+        # words typed only with that second tap still go on, without a turn of the button's own
+        self.h.offer(event({**reply_for(req, "file", revision=1), "answer": "and add the log"}, eid="$e2a"))
+        self.assertEqual((self.h.last_outcome, self.h.last_turn), ("rejected", False))
+        self.assertTrue(self.h.last_words.startswith("and add the log ["), self.h.last_words)
         # a DIFFERENT action at the old revision is a stale click
         self.h.offer(event(reply_for(req, "skip", revision=1), eid="$e2b"))
         self.assertEqual((self.h.last_outcome, self.h.last_turn), ("rejected", False))
