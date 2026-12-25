@@ -97,6 +97,63 @@ class OnePass(unittest.TestCase):
             self.assertNotIn(key, text)
             self.assertIn(gap, text, "the message itself stays as it is")
 
+    def test_the_scanners_rules_find_what_their_plain_expressions_find(self):
+        pieces = ["sk-", "T3BlbkFJ", "-", "=", ".", "eyJ", " ", "//", "/", "/:_authToken=", "npm_", "M", "é"]
+        rules = [rule for _module, _name, rule in secret_scanner._LIBRARY_RULES]
+        rules += [rule for rule in secret_scanner._FULL_PATTERNS.values() if isinstance(rule, secret_scanner._OnePass)]
+        self.assertEqual(len(rules), 6)
+        plain = [re.compile(rule.pattern) for rule in rules]
+        found = [0] * len(rules)
+        for _ in range(12000):
+            text = "".join(self.pick.choice(pieces) if self.pick.random() < .5 else self.word(self.pick.choice((1, 6, 20, 21, 27, 36)), "abcdef0189")
+                           for _ in range(self.pick.randint(1, 10)))
+            for i, (rule, expression) in enumerate(zip(rules, plain)):
+                self.assertEqual(rule.findall(text), expression.findall(text), (rule.pattern, text))
+                self.assertEqual(rule.sub("[X]", text), expression.sub("[X]", text), (rule.pattern, text))
+                found[i] += bool(rule.findall(text))
+        self.assertTrue(all(found[:2]), found)
+
+    def scanned(self):
+        letters = string.ascii_letters + string.digits
+        half = lambda: self.word(20, letters)  # noqa: E731
+        yield "OpenAI Token", f"sk-{half()}T3BlbkFJ{half()}"
+        yield "OpenAI Token", f"sk-proj-{self.word(30)}{half()}T3BlbkFJ{half()}"
+        yield "NPM tokens", "//registry.example/:_authToken=npm_" + self.word(36, letters)
+        yield "JSON Web Token", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ." + self.word(43)
+
+    def test_the_scanner_finds_each_token_wherever_it_stands(self):
+        if not secret_scanner.DETECT_SECRETS_ACTIVE:
+            self.skipTest("detect-secrets is not installed")
+        from detect_secrets.plugins import jwt, npm, openai
+        for detector in (openai.OpenAIDetector, npm.NpmDetector, jwt.JwtTokenDetector):
+            self.assertIsInstance(detector.denylist[0], secret_scanner._OnePass, "the library's rule is the known one")
+        for kind, token in self.scanned():
+            for fill in ("some words ", "sk-", "eyJ", "https://a ", "x\n"):
+                around = fill * (3000 // len(fill))
+                for text in (token, f"{around} {token}", f"{token} {around}", f"{around}\n{token}\n{around}"):
+                    with self.subTest(kind, fill=fill):
+                        hits, _text = secret_scanner.scan_and_redact(text)
+                        self.assertIn((kind, text[:text.index(token)].count("\n") + 1), [(h.secret_type, h.line_number) for h in hits])
+                        self.assertNotIn(token, chat_secret_filter.filter_chat_secrets(text).text)
+
+    def test_a_rule_the_library_changed_stays_the_librarys(self):
+        if not secret_scanner.DETECT_SECRETS_ACTIVE:
+            self.skipTest("detect-secrets is not installed")
+        from detect_secrets.plugins import npm
+        newer = [re.compile("npm_new")]
+        with mock.patch.object(npm.NpmDetector, "denylist", newer):
+            secret_scanner._read_library_rules_in_one_pass()
+            self.assertIs(npm.NpmDetector.denylist, newer)
+        with mock.patch.object(secret_scanner.importlib, "import_module", side_effect=ImportError("no such detector")):
+            secret_scanner._read_library_rules_in_one_pass()
+
+    def test_long_text_goes_through_the_filter_and_the_scanner_in_one_pass(self):
+        for piece in ("sk-", "eyJ", "https://a", "npm_", "M", "a "):
+            text, began = piece * (64_000 // len(piece)), time.process_time()
+            chat_secret_filter.filter_chat_secrets(text)
+            secret_scanner.scan_secrets(text)
+            self.assertLess(time.process_time() - began, 1.5, piece)
+
     def test_long_text_of_any_one_piece_is_read_in_one_pass(self):
         pieces = list(string.printable) + [token[:n] for _name, token in self.tokens() for n in (3, 8)] + ["[ag2space-media: name=", "[AG2Space "]
         texts = [piece * (40_000 // len(piece)) for piece in pieces]
