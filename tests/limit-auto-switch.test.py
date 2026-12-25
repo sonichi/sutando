@@ -1456,6 +1456,26 @@ class AccountChange(Base):
         with mock.patch.object(self.clh, "signed_in", return_value="none"):
             self.assertFalse(las._another("a1", las.signed_in(self.ws, self.SEAT, "x")), "and an unread account is not told as a changed one")
 
+    def test_an_account_file_unreadable_for_one_moment_costs_one_try_and_no_more(self):
+        """Whether the script or the monitor met the moment, before the switch or right after it was refused."""
+        for monitor_reads in ((), (1,), (2,), (1, 2)):
+            with self.subTest(monitor_reads=monitor_reads):
+                real, looks = self.clh.signed_in, []
+
+                def once(ws, seat=None):
+                    looks.append(1)
+                    return "none" if len(looks) in monitor_reads else real(ws, seat)
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                self.setUpHere()
+                self.run = Runner(rc=[las.ACCOUNT_RC, 0])
+                self.assertEqual([self.tick(self.t), self.tick(self.t + 1, PICKER, state="running")], [las.ASKED, las.READ])
+                with mock.patch.object(self.clh, "signed_in", once):
+                    self.assertEqual(self.tick(self.t + 2, state="idle-ready"), las.HELD)
+                self.assertEqual((self.memo["tries"], self.lines()), (1, []))
+                self.assertLess(self.retried(2), 60)
+                [said] = [p.read_text() for p in self.lines()]
+                self.assertIn("so I switched it to", said, "the next good reading goes on, and says so as ever")
+
     def test_a_real_change_after_three_refused_tries_starts_fresh_for_the_new_account(self):
         self.about_to_switch(False, rc=las.ACCOUNT_RC)
         at = self.retried(3)
