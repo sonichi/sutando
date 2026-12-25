@@ -73,6 +73,15 @@ def given_up(bridge: str) -> str:
     return f"I couldn't deliver one of my messages in {bridge.capitalize()}. I still have the text, so ask me if you want it."
 
 
+def about_an_answer(what: Optional[Fate], whose: str) -> str:
+    """The same for the owner about an answer somebody else waits for: `whose` says to whom, and where."""
+    if what is Fate.PARTLY:
+        return f"Part of my answer {whose} couldn't be sent. I still have the text, so ask me if you want it."
+    if what is Fate.UNCONFIRMED:
+        return f"I couldn't confirm that my answer {whose} arrived. I still have the text, so ask me if you want it."
+    return f"I couldn't deliver my answer {whose}. I still have the text, so ask me if you want it."
+
+
 def _is_a(error: BaseException, names: frozenset) -> bool:
     return any(base.__name__ in names for base in type(error).__mro__)
 

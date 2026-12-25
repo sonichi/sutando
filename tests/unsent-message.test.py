@@ -1188,8 +1188,7 @@ class Discord(Base):
                         life(3)
                     um.tell_rest()
                     lines = [w for w in self.told() if "I couldn't confirm" in w]
-                    whys = [w for w in self.told() if "Result delivery failed" in w]
-                    self.assertEqual((len(asked), len(lines), len(whys)), (1, 1, way == "answer" and not restarted), self.told())
+                    self.assertEqual((len(asked), len(lines), len(self.told())), (1, 1, 1), self.told())
                     self.assertEqual([m for m in self.marks() if "not-sent" not in m.name], [])
 
     def test_folders_that_cannot_be_flushed_and_those_that_fail(self):
@@ -1255,7 +1254,7 @@ class Discord(Base):
 
         def write(target, words):
             wrote.append(target.name)
-            return real(target, words) if "-why" not in target.name or wrote.count(target.name) > 2 else False
+            return real(target, words) if "-owner" not in target.name or wrote.count(target.name) > 2 else False
         audit = mock.patch.object(db.result_audit, "record")
         with mock.patch.object(um, "_write_once", write), audit as rows:
             self.assertTrue(send.start())
