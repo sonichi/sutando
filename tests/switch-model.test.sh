@@ -26,10 +26,10 @@ case " $* " in *" capture-pane "*)
   [ -z "${TMUX_HOLD_AT_CAPTURE:-}" ] || : > "$TMUX_HOLD_AT_CAPTURE"
   [ -z "${TMUX_HOLD_AFTER_MODEL:-}" ] || ! grep -q -- " Enter$" "$TMUX_LOG" || : > "$TMUX_HOLD_AFTER_MODEL"
   # State-driven pane: one acceptance line per /model sent; in TMUX_DIALOG mode the
-  # newest send shows the confirm dialog until a SECOND Enter lands.
+  # newest send shows the confirm dialog from its Enter until a SECOND one lands.
   M=$(grep -c -- "-l /model" "$TMUX_LOG"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
   k=$M; dlg=""
-  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -le "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to $(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')\n     2. No, go back\n"; fi
+  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -eq "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to $(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')\n     2. No, go back\n"; fi
   [ -n "${TMUX_NO_ACCEPT:-}" ] && { k=0; dlg=""; }
   # Render what the real CLI prints for each ACCEPTED send (display name, not id);
   # TMUX_ACCEPT_AS forces a different model's line; TMUX_PERSIST_SETTINGS mimics the CLI saving the pick.
