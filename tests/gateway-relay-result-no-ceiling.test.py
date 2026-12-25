@@ -421,10 +421,9 @@ class TheRule(_Bridge):
         gw._delivery_core().backend.clock = lambda: now
         for _pass in range(8):
             self.drain()
-        waits = [line for line in self.lines if line.startswith(f"result {ask}: pending retry")]
-        self.assertEqual(len(waits), 4, "not the 1st, 2nd, 4th and 8th wait")
-        typed_waits = [line for line in self.lines if line.startswith(f"result {typed}: pending retry")]
-        self.assertEqual(len(typed_waits), 8, "a typed result's wait is no longer logged as before")
+        for tid in (ask, typed):                     # a typed result can wait for a day, so it too
+            waits = [line for line in self.lines if line.startswith(f"result {tid}: pending retry")]
+            self.assertEqual(len(waits), 4, "not the 1st, 2nd, 4th and 8th wait")
 
     def test_a_refused_payload_with_no_failed_to_swap_in_ends_at_once(self):
         for stored in ("not json", json.dumps({"body": "no id"}), json.dumps({"id": ""}), json.dumps(FAILED)):
