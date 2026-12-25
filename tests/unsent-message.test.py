@@ -1646,6 +1646,28 @@ class Rule(unittest.TestCase):
                 (Path(d) / name).write_text("words")
                 self.assertIs(um.Send(Path(d) / name, d, "slack", um.Tries()).start(), goes, name)
 
+    def test_a_line_or_an_archive_that_breaks_is_no_line_and_ends_no_loop(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            say, stop, tries = mock.Mock(side_effect=OSError("full")), mock.Mock(side_effect=RuntimeError("archive")), um.Tries()
+            send = um.Send(message, d, "slack", tries, say=say, stop=stop, about="task-1")
+            self.assertTrue(send.start())
+            self.assertFalse(send.failed(None))
+            self.assertEqual((say.call_count, stop.call_count, pr.ended_as(message), pr.is_held(message)), (1, 0, "unconfirmed", True))
+            um.tell_rest()
+            self.assertEqual(say.call_count, 1, "after its pause")
+            say.side_effect = lambda line: True
+            with mock.patch.object(tries, "due", lambda path: True):
+                um.tell_rest()
+                um.tell_rest()
+            self.assertEqual((say.call_count, stop.call_count, message.exists()), (2, 1, True))
+            pr.let_go(message)
+            um._UNTOLD[str(message)] = (send, um.Fate.UNCONFIRMED)
+            message.unlink()
+            um.tell_rest()
+            self.assertEqual(um._UNTOLD, {}, "somebody took it away")
+
     def test_whether_the_next_part_may_go(self):
         for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):
             self.assertIs(um.goes_on(error), on)
