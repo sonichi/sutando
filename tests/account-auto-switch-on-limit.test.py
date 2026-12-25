@@ -992,7 +992,7 @@ class NearestReset(Base):
     def test_the_hold_formula_gives_the_same_end_in_the_list_and_in_the_record_over_a_grid(self):
         L, WEEK5, A5 = self.L, self.WEEK5, self.A5
         fives = {"none": None, "passed": L - 400, "ahead": A5, "far ahead": L + 9 * 3600}
-        weeks = {"held": 96.0, "room": 60.0}
+        weeks = {"held": 96.0, "room": 60.0, "used up": 100.0}
         reports = {"none": None, "a": dict(week=90.0), "e": dict(week=95.0), "b": dict(week=97.0),
                    "c": dict(week=90.0, week_reset=None), "g": dict(week=90.0, lane=True)}
         rows = {"r0": None, "r1": (40, L + 3600), "r2": (100, L + 3600), "r3": (100, None)}
@@ -1109,6 +1109,19 @@ class NearestReset(Base):
                 held = ls.quota_resets(self.ws, [key("B")], self.L + 120)[1].get(key("B"))
                 rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
                 self.assertEqual(qs.project(rec, now=self.L + 120)["resumes_at"], None if held is None else int(held))
+
+    def test_a_refused_week_at_100_is_freed_by_a_report_like_one_at_96(self):
+        import quota_record as qr
+        import quota_status as qs
+        self.save("A", "B")
+        self._stored("B", week=100.0, five=self.A5)
+        at = self.L + 120
+        self.assertEqual(ls.quota_resets(self.ws, [key("B")], at)[1][key("B")], self.WEEK5)
+        self._after("B", self.L + 60, week=90.0)
+        held = ls.quota_resets(self.ws, [key("B")], at)[1][key("B")]
+        self.assertEqual(held, self.A5)
+        rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
+        self.assertEqual(qs.project(rec, now=at)["resumes_at"], int(held))
 
     def test_a_guess_that_only_the_record_holds_is_worded_as_a_guess(self):
         self.save("A", "B")

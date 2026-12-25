@@ -191,9 +191,10 @@ def quota_resets(ws: Path, keys: list, now: float, guessed=None) -> tuple:
             soonest[key] = float(ahead[0]["resets_at"])
         rec = seats.get(key)
         report_only = isinstance(rec, dict) and not quota_status._window(rec, "5h")   # a window only a report names: below
-        until = [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100
-                 and not (report_only and w is (block or {}).get("five_hour"))]
         at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
+        # A refusal with its time is decided by hold_end alone; a stored window at 100% counts for an account never refused.
+        until = [] if at is not None else [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100
+                                           and not (report_only and w is (block or {}).get("five_hour"))]
         guess_end = None
         if at is not None:
             try:
