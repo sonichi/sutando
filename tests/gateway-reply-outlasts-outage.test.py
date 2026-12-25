@@ -29,8 +29,12 @@ from ag2_sparrow import outbox, proactive_routing, remote_gateway_bridge as gw  
 from ag2_sparrow.delivery_core import provider_ag2space  # noqa: E402
 
 ROOM, OWNER_DM, TID = "!room:example.org", "!dm:example.org", "task-1"
+AGENT, OWNER, NEXT_OWNER = "@agent:example.org", "@owner:example.org", "@next:example.org"
 START = 1_800_013_800.0         # 11:50 AM UTC
 MINUTE, HOUR = 60.0, 3600.0
+
+
+VERIFIED_CONNECTION = gw._verified_connection
 
 
 class Gateway:
@@ -41,10 +45,13 @@ class Gateway:
         self.lands = False              # whether a failing request still lands
         self.dead = False
         self.posts, self.accepted = 0, {}
+        self.owner, self.members, self.dms, self.dm_trouble = OWNER, {AGENT, OWNER}, [], None
 
     def request(self, method, path, payload=None, **_kw):
         if path.endswith("/delivery"):
             return {"status": "dead", "reason": "send-failed: M_FORBIDDEN", "terminal": True}
+        if path == "/v1/agents":
+            return {"agents": [{"id": AGENT, "owner": self.owner, "owner_dm_room": OWNER_DM}]}
         self.posts += 1
         if self.down is None or self.lands:
             duplicate = payload["id"] in self.accepted
@@ -67,7 +74,7 @@ class OutageTest(unittest.TestCase):
         for d in (self.results, self.tasks, self.state):
             d.mkdir()
         self.now, self.server, self.logs = START, Gateway(), []
-        self.dm = OWNER_DM
+        self.dm, self.owner = OWNER_DM, OWNER
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         for name, value in dict(
@@ -81,18 +88,53 @@ class OutageTest(unittest.TestCase):
                 GATEWAY_INSTANCE="", _INST_SUFFIX="", _DELIVERY_CORE=None, _RELAY_CORE=None,
                 _req=self.server.request, _log=self.logs.append, _empty_is_lost=lambda: True,
                 resolve_destination=lambda audience, room_id=None: (
-                    room_id if audience == gw.CURRENT_ROOM else self.dm)).items():
+                    room_id if audience == gw.CURRENT_ROOM else self.dm),
+                _verified_connection=lambda: (AGENT, self.owner), _reenroll_identity=lambda: AGENT,
+                _hitl_owner=lambda: self.owner, refresh_routing=lambda *_a: None, _PROACTIVE_CORE=None,
+                _room_is_deliverable_here=lambda _room: True, _HOLD_BACKOFF={}, _hold_not_due=lambda _w: False,
+                _room_seen=lambda *_a: (frozenset(self.server.members), "", True),
+                _post_proactive_message=self.post_dm).items():
             stack.enter_context(patch.object(gw, name, value))
+        stack.enter_context(patch.dict(gw._ROUTING, {"owner_dm": OWNER_DM, "checked_owner": OWNER}))
         stack.enter_context(patch.object(outbox, "_activity_completed", return_value=None))
         stack.enter_context(patch.object(time, "time", lambda: self.now))
         self.stack = stack
         self.restart()
 
     def restart(self):
-        gw._DELIVERY_CORE = None
-        core = gw._delivery_core()
-        core.backend.clock = lambda: self.now
-        core.provider._sleep = lambda _s: None
+        gw._DELIVERY_CORE = gw._PROACTIVE_CORE = None
+        for core in (gw._delivery_core(), gw._delivery_core("proactive")):
+            core.backend.clock = lambda: self.now
+            core.provider._sleep = lambda _s: None
+
+    def post_dm(self, room, body, _key, _thread=None):
+        trouble = self.server.dm_trouble
+        if trouble is None or trouble in ("cut", "no id"):
+            self.server.dms.append((room, body))
+        if trouble == "cut":
+            raise TimeoutError("cut")
+        if trouble == "no id":
+            return {"ok": True}
+        if trouble:
+            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b"{}"))
+        return {"event_id": f"$event{len(self.server.dms)}"}
+
+    def lose(self, **kw):
+        """A reply given up on, and the server answering again."""
+        self.reply(**kw)
+        self.server.down = 503
+        self.run_for(25 * HOUR, [kw.get("tid", TID)], step=900.0)
+        self.polled()
+
+    def drain(self, passes=1, step=30.0):
+        for _ in range(passes):
+            gw._post_ready_results(set())
+            with contextlib.suppress(urllib.error.HTTPError):
+                gw._post_proactive()
+            self.now += step
+
+    def state_of(self, tid=TID):
+        return gw._load_lost_replies()[tid].get("state")
 
     def reply(self, body="The plan is A.", tid=TID, question="What is the plan?"):
         (self.tasks / f"{tid}.txt").write_text(
@@ -116,7 +158,7 @@ class OutageTest(unittest.TestCase):
         return self.server.accepted.get(tid, {}).get("body")
 
     def notices(self):
-        return [p.read_text() for p in sorted(self.results.glob("proactive-lost-replies-*.txt"))]
+        return [p.read_text() for p in sorted(self.results.glob("proactive-owner-notice-lost-replies-*.txt"))]
 
     def test_a_reply_arrives_once_after_an_outage_of_any_length_under_a_day(self):
         for minutes in (5, 11, 30, 180, 23 * 60):
@@ -203,7 +245,13 @@ class OutageTest(unittest.TestCase):
         self.assertTrue(notice.startswith(f"[channel: {OWNER_DM}]\n"))
         self.assertIn('my answer to "What is the plan?" in Launch, written on January 15 at 11:50 AM', notice)
         self.assertNotIn("SKILL", notice)
-        self.assertTrue(gw._load_lost_replies()[TID]["told"])
+        self.assertEqual(self.state_of(), "queued", "written is not told")
+        self.drain()
+        self.assertEqual([room for room, _ in self.server.dms], [OWNER_DM])
+        self.drain(3)
+        self.assertEqual(self.state_of(), "told")
+        self.assertNotIn("asked", gw._load_lost_replies()[TID])
+        self.assertEqual(len(self.server.dms), 1)
 
     def test_several_lost_replies_make_one_notice(self):
         tids = [f"task-{n}" for n in range(7)]
@@ -250,12 +298,10 @@ class OutageTest(unittest.TestCase):
             for _ in range(3):
                 self.polled()
                 self.run_for(MINUTE)
-                for sent in self.results.glob("proactive-lost-replies-*.txt"):
-                    self.seen = getattr(self, "seen", 0) + 1
-                    sent.unlink()
-        self.assertEqual(self.seen, 1)
+                self.drain(2)
+        self.assertEqual(len(self.server.dms), 1)
 
-    def test_replies_given_up_on_at_the_same_moment_are_all_kept_and_the_list_is_bounded(self):
+    def test_replies_given_up_on_at_the_same_moment_are_all_kept(self):
         load = gw._load_lost_replies
 
         def slow_load():
@@ -270,29 +316,144 @@ class OutageTest(unittest.TestCase):
             for t in threads:
                 t.join()
         self.assertEqual(len(gw._load_lost_replies()), 12)
-        gw._change_lost_replies({f"task-{n}": {"gave_up_at": n} for n in range(1000)})
-        self.assertEqual(set(gw._load_lost_replies()), {f"task-{n}" for n in range(1000 - gw.LOST_REPLIES_KEPT, 1000)})
 
-    def test_the_notice_goes_to_the_owner_dm_read_at_the_send_or_waits(self):
-        (self.results / "proactive-lost-replies-task-1.to-ag2space.txt").write_text(f"[channel: {ROOM}]\nlost\n")
-        sent = []
-        with patch.object(gw, "_send_proactive", lambda claim, f, envelope, *a: sent.append(envelope["room_id"])), \
-                patch.object(gw, "_room_is_deliverable_here", return_value=True), \
-                patch.object(gw, "_owner_private_binding", return_value={"agent": "a", "owner": "o"}), \
-                patch.dict(gw._ROUTING, {"owner_dm": OWNER_DM}):
-            self.dm = ""
-            gw._post_proactive()
-            self.assertEqual(sent, [])
-            self.dm = OWNER_DM
-            gw._post_proactive()
-        self.assertEqual(sent, [OWNER_DM])
+    def test_a_full_list_drops_settled_entries_and_never_one_still_owed(self):
+        kept = gw.LOST_REPLIES_KEPT
+        gw._change_lost_replies({f"done-{n}": {"gave_up_at": 5000 + n, "state": "told"} for n in range(kept)})
+        gw._change_lost_replies({f"task-{n}": {"gave_up_at": n, "asked": "Q", "room": "R", "agent": AGENT,
+                                               "owner": OWNER} for n in range(kept + 50)})
+        lost = gw._load_lost_replies()
+        self.assertEqual(set(lost), {f"task-{n}" for n in range(kept + 50)})
+        self.assertEqual(sum("asked" in e for e in lost.values()), kept)
+        self.assertNotIn("asked", lost["task-0"])
+        self.polled()
+        self.drain()
+        self.assertIn(f"- {kept + 45} more", self.server.dms[0][1])
+
+    def test_a_damaged_list_is_kept_and_the_owner_hears_of_it(self):
+        for damage in ("{", "[]", '{"a": 5}', '{"task-9": {"asked": "Q"}}'):
+            with self.subTest(damage=damage):
+                self.server.dms.clear()
+                gw.LOST_REPLIES_FILE.write_text(damage)
+                gw._load_lost_replies()
+                self.now += 60
+                self.polled()
+                self.drain(2)
+                (aside,) = self.state.glob("lost.json.damaged-*")
+                self.assertEqual(aside.read_text(), damage)
+                self.assertIn("was damaged", self.server.dms[0][1])
+                aside.unlink()
+
+    def test_a_damaged_list_that_cannot_be_kept_aside_is_not_replaced(self):
+        for broken in ({"_durable_write": lambda *_a: False}, {}):
+            gw.LOST_REPLIES_FILE.write_bytes(b"\xff{")
+            with patch.multiple(gw, **broken) if broken else patch.object(os, "link", side_effect=OSError("full")):
+                self.assertIsNone(gw._load_lost_replies())
+                self.assertFalse(gw._change_lost_replies({TID: {"gave_up_at": 1.0}}))
+            self.assertEqual(gw.LOST_REPLIES_FILE.read_bytes(), b"\xff{")
+
+    def test_the_verified_connection_is_the_owner_the_dm_was_checked_with(self):
+        with patch.object(gw, "_load_routing"):
+            self.assertEqual(VERIFIED_CONNECTION(), (AGENT, OWNER))
+
+    def test_a_notice_that_vanished_without_a_receipt_is_not_told(self):
+        self.lose()
+        gw._post_ready_results(set())
+        for path in self.results.glob("proactive-*"):
+            path.unlink()
+        with patch.object(gw, "_durable_write", return_value=False):
+            gw._tell_lost_replies()
+        self.assertEqual(self.state_of(), "queued", "an outcome that was not saved")
+        self.drain(3)
+        self.assertEqual((self.server.dms, self.state_of()), ([], "unknown"))
+
+    def test_with_the_list_unreadable_the_reply_waits_to_be_noted(self):
+        gw.LOST_REPLIES_FILE.mkdir()
+        self.lose()
+        self.assertTrue((self.results / f"{TID}.txt").exists(), "moved away with nobody to be told")
+        gw.LOST_REPLIES_FILE.rmdir()
+        self.run_for(30)
+        self.assertFalse((self.results / f"{TID}.txt").exists())
+        self.polled()
+        self.drain(2)
+        self.assertIn("What is the plan?", self.server.dms[0][1])
+
+    def test_a_notice_is_only_ever_for_the_owner_it_was_made_for(self):
+        self.lose()
+        self.owner = self.server.owner = NEXT_OWNER                     # before it is queued
+        self.server.members = {AGENT, NEXT_OWNER}
+        self.drain(3)
+        self.assertEqual((self.notices(), self.server.dms), ([], []))
+        self.owner = self.server.owner = OWNER
+        gw._post_ready_results(set())
+        self.assertEqual(len(self.notices()), 1)
+        self.owner = self.server.owner = NEXT_OWNER                     # while it is queued
+        self.drain(3)
+        self.owner = OWNER                                              # known here, not yet at the server
+        self.drain(3)
+        self.server.owner, self.server.members = OWNER, {AGENT, OWNER, NEXT_OWNER}
+        self.drain(3)
+        self.assertEqual((self.server.dms, self.state_of()), ([], "queued"))
+        self.server.members = {AGENT, OWNER}
+        self.drain(3)
+        self.assertEqual(len(self.server.dms), 1)
+        self.assertEqual(self.state_of(), "told")
+
+    def test_a_reply_lost_with_no_verified_owner_is_held(self):
+        self.owner = ""
+        self.lose()
+        self.owner = OWNER
+        self.drain(3)
+        self.assertEqual((self.server.dms, self.state_of()), ([], None))
+
+    def test_a_refused_notice_is_owed_again_and_only_a_confirmed_one_is_told(self):
+        self.lose()
+        self.server.dm_trouble = 413
+        self.drain(3)
+        self.assertEqual((self.server.dms, self.state_of()), ([], None))
+        self.restart()
+        self.server.dm_trouble = None
+        self.drain(3)
+        self.assertEqual(self.server.dms, [], "tried again at once")
+        self.now += HOUR
+        self.drain(3)
+        self.assertEqual((len(self.server.dms), self.state_of()), (1, "told"))
+
+    def test_a_notice_whose_outcome_is_not_known_is_never_told_nor_sent_again(self):
+        for trouble in ("cut", "no id", 503):
+            with self.subTest(trouble=trouble):
+                tid = f"task-{trouble}".replace(" ", "")
+                self.server.dms.clear()
+                self.lose(tid=tid)
+                self.server.dm_trouble = trouble
+                self.drain(3)
+                self.restart()
+                self.server.dm_trouble = None
+                self.now += 3 * HOUR
+                self.polled()
+                self.drain(5)
+                self.assertEqual(self.state_of(tid), "unknown")
+                self.assertLessEqual(len(self.server.dms), 1)
+
+    def test_a_crash_around_the_notice_s_file_neither_loses_nor_doubles_it(self):
+        self.lose()
+        write = gw._durable_write
+        with patch.object(gw, "_durable_write", lambda path, text: path.name.startswith("proactive-") is False
+                          and write(path, text)):
+            gw._post_ready_results(set())                               # recorded, its file never written
+        self.assertEqual((self.state_of(), self.notices()), ("queued", []))
+        self.restart()
+        self.drain(3)
+        self.assertEqual((len(self.server.dms), self.state_of()), (1, "told"))
 
     def test_a_worker_lane_names_its_worker_so_its_own_gate_claims_the_notice(self):
-        gw._change_lost_replies({TID: {"gave_up_at": self.now - 1}})
+        gw._change_lost_replies({TID: {"gave_up_at": self.now - 1, "agent": AGENT, "owner": OWNER}})
         self.polled()
         with patch.object(gw, "TASK_ADDRESSEE", lambda: "helper"):
             gw._tell_lost_replies()
-        (path,) = self.results.glob("proactive-lost-replies-*.txt")
+        (path,) = self.results.glob("proactive-owner-notice-lost-replies-*.txt")
+        self.assertEqual(proactive_routing.owner_notice_binding(path.name),
+                         proactive_routing.owner_notice_bind(AGENT, OWNER, OWNER_DM))
         self.assertTrue(proactive_routing.lane_claims_proactive(path.name, "helper"))
 
     def test_a_waiting_reply_is_not_logged_every_pass(self):

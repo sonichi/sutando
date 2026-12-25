@@ -343,7 +343,8 @@ from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
+                                is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
+                                proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from . import account_identity, team_result_guard
@@ -10782,11 +10783,11 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        if route == "send" and room_override and f.name.startswith((_OWNER_MENTION_PREFIX, _LOST_REPLIES_PREFIX)):
+        if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)
             if not room_override:
-                _held(f"owner-private {f.name}")
+                _held(f"owner-mention result {f.name}")
                 _hand_back(claim, f)
                 continue
         if route == "drop":
@@ -12123,8 +12124,9 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
                       generation=None) -> None:
     why = (f"outbox item is terminal: {record.get('reason')} after "
            f"{core.backend.attempts(item_id)} attempt(s)")
-    if record.get("reason") == "retry-window-exhausted":
-        _note_lost_reply(tid, record, generation)       # first: a crash after the move would lose it
+    if (record.get("reason") == "retry-window-exhausted" and not _note_lost_reply(tid, record, generation)
+            and result_file is not None):
+        return                          # noted first or not moved: the next pass tries both again
     if result_file is not None:
         _quarantine_undelivered(result_file, tid, why, outbox_item_id=item_id,
                                 generation=generation)
@@ -12132,45 +12134,91 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
         _log(f"result {tid}: {why} — not retrying")
 
 
-_LOST_REPLIES_PREFIX = "proactive-lost-replies-"
 LOST_REPLIES_KEPT = 200
-_LOST_REPLIES_MUTEX = threading.Lock()          # each room's delivery thread may give a reply up
+LOST_REPLIES_RETRY_S = 3600.0
+_LOST_REPLIES_MUTEX = threading.RLock()         # each room's delivery thread may give a reply up
+# An entry's `state`: absent while the owner is owed a notice. An unknown one is never sent again.
+_NOTICE_QUEUED, _NOTICE_TOLD, _NOTICE_UNKNOWN = "queued", "told", "unknown"
+# The entry that stands for a list that was damaged: no task id starts with it.
+_DAMAGED = "#damaged"
 
 
-def _load_lost_replies() -> "dict[str, dict]":
+def _read_record(path: Path, sound: "Callable[[dict], bool]", mark: "Callable[[], dict]") -> "dict | None":
+    """id -> entry; {} when there is no file, None when it cannot be read now. A damaged file is never
+    read as an empty one: it is kept as `<name>.damaged-<time>`, and `mark()` takes its place."""
     try:
-        doc = json.loads(LOST_REPLIES_FILE.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as e:
-        _log_backoff(("lost-replies",), f"lost replies not read ({diagnostics.describe(e)})")
-        return {}
-    return {k: v for k, v in doc.items() if isinstance(v, dict) and isinstance(v.get("gave_up_at"), (int, float))
-            } if isinstance(doc, dict) else {}
+        if isinstance(e, OSError):
+            _log_backoff((path.name,), f"{path.name} not read ({diagnostics.describe(e)})")
+            return None
+        text = ""
+    with contextlib.suppress(ValueError):
+        doc = json.loads(text)
+        if isinstance(doc, dict) and all(isinstance(v, dict) and sound(v) for v in doc.values()):
+            return doc
+    aside, doc = path.with_name(f"{path.name}.damaged-{time.time_ns()}"), {_DAMAGED: mark()}
+    try:
+        os.link(path, aside)
+    except OSError as e:
+        _log_backoff((path.name,), f"{path.name} is damaged and could not be set aside ({diagnostics.describe(e)})")
+        return None
+    if not _durable_write(path, json.dumps(doc)):
+        return None
+    _log(f"{path.name} was damaged; kept as {aside.name}")
+    return doc
+
+
+def _is_time(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _verified_connection() -> "tuple[str, str]":
+    """(agent, owner) as last verified, also while the server is away; "" for what is not known."""
+    _load_routing()
+    return _reenroll_identity() or "", _ROUTING.get("checked_owner") or ""
+
+
+def _load_lost_replies() -> "dict[str, dict] | None":
+    def mark() -> dict:
+        agent, owner = _verified_connection()
+        return {"gave_up_at": time.time(), "agent": agent, "owner": owner, "list_damaged": True}
+    with _LOST_REPLIES_MUTEX:
+        return _read_record(LOST_REPLIES_FILE, lambda e: _is_time(e.get("gave_up_at")), mark)
 
 
 def _change_lost_replies(entries: "dict[str, dict]") -> bool:
-    """The file's one writer: `entries` added or replaced, the newest LOST_REPLIES_KEPT kept."""
+    """The file's one writer: `entries` added or replaced. At most LOST_REPLIES_KEPT keep their details;
+    past that a settled entry goes, and one the owner is still owed stays as a bare mark."""
     with _LOST_REPLIES_MUTEX:
-        lost = {**_load_lost_replies(), **entries}
-        newest = sorted(lost.items(), key=lambda e: e[1]["gave_up_at"])[-LOST_REPLIES_KEPT:]
-        return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(newest)))
+        lost = _load_lost_replies()
+        if lost is None:
+            return False
+        newest = sorted({**lost, **entries}.items(), key=lambda e: e[1]["gave_up_at"], reverse=True)
+        settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN)
+        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("asked", "room")})
+                for n, (k, v) in enumerate((k, v) for k, v in newest if v.get("state") not in settled)]
+        done = [(k, v) for k, v in newest if v.get("state") in settled][:max(0, LOST_REPLIES_KEPT - len(owed))]
+        return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
 
 
-def _note_lost_reply(tid: str, record: dict, generation) -> None:
-    """Keep what the owner is told about a reply given up on: which question, where, and when it
-    was written. A lease close or a fold had nothing to show, so nothing was lost."""
+def _note_lost_reply(tid: str, record: dict, generation) -> bool:
+    """Keep what the owner is told about a reply given up on: which question, where, when it was written,
+    and the agent and owner it was for, as verified now. False when it could not be kept. A lease
+    close or a fold had nothing to show, so nothing was lost."""
     try:
         doc = json.loads(record.get("payload") or "")
     except (TypeError, ValueError):
         doc = {}
     if not isinstance(doc, dict) or doc.get("no_send") or doc.get("consolidated_into"):
-        return
+        return True
     # A result whose file cannot be moved comes here every pass: one retry run is told once.
     run = (record.get("retry") or {}).get("started_at")
-    known = _load_lost_replies().get(tid)
-    if known is not None and known.get("run") == run:
-        return
+    lost = _load_lost_replies()
+    if lost is not None and tid in lost and lost[tid].get("run") == run:
+        return True
     asked = room = ""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     if tfile is not None:
@@ -12181,10 +12229,17 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
             room = str(task.headers.get("room_name") or "")
         except OSError:
             pass
-    if not _change_lost_replies({tid: {
+    agent, owner = _verified_connection()
+    if lost is None or not _change_lost_replies({tid: {
             "asked": _short(asked), "room": _short(room), "gave_up_at": time.time(), "run": run,
+            "agent": agent, "owner": owner,
             "written": generation.mtime_ns / 1e9 if generation is not None else None}}):
-        _log(f"result {tid}: given up on, and the owner's notice about it could not be saved")
+        _log_backoff((tid, "lost-reply"),
+                     f"result {tid}: given up on, and the owner's notice about it could not be saved")
+        return False
+    if not (agent and owner):
+        _log(f"result {tid}: given up on with no verified owner to tell; the notice is held")
+    return True
 
 
 # One notice names this many lost replies and counts the rest.
@@ -12197,6 +12252,8 @@ def _short(text: str) -> str:
 
 
 def _lost_reply_line(entry: dict, now: float) -> str:
+    if entry.get("list_damaged"):
+        return "some earlier answers, whose list was damaged"
     asked, room = str(entry.get("asked") or ""), str(entry.get("room") or "")
     written = entry.get("written")
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
@@ -12204,28 +12261,88 @@ def _lost_reply_line(entry: dict, now: float) -> str:
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
+def _notice_outcome(entry: dict) -> "str | None":
+    """What became of the notice an entry was put in: _NOTICE_TOLD on the room's own message id only,
+    None while it is under way, "" when it certainly never left, else _NOTICE_UNKNOWN."""
+    stem = str(entry.get("notice") or "")
+    if any(RESULTS_DIR.glob(f"{glob.escape(stem)}.*")):
+        return None
+    items = [r for r in list_items(_proactive_outbox_root())
+             if str(r.get("item_id") or "").rsplit("~", 1)[0] == stem]
+    sent = next((r for r in items if r.get("status") == "DELIVERED"), None)
+    if sent is not None:
+        ref = str(sent.get("provider_ref") or "")
+        return (_NOTICE_TOLD if ref.startswith("$") and len(ref) > 1 and sent.get("destination") == entry.get("dm")
+                else _NOTICE_UNKNOWN)
+    if not items:
+        return _NOTICE_UNKNOWN if entry.get("published") else ""
+    reason = items[0].get("reason")
+    refused = items[0].get("status") == "PARKED" and not dispatch_unsettled(items[0]) and (
+        is_refused_for_good(reason) or reason in ("permanent-refusal", "retry-window-exhausted", _DESTINATION_CHANGED))
+    return "" if refused else _NOTICE_UNKNOWN
+
+
+def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
+    """Bring each queued entry to what its notice came to. False when that could not be saved."""
+    outcomes, changed = {}, {}
+    for tid, e in lost.items():
+        if e.get("state") != _NOTICE_QUEUED:
+            continue
+        name = e.get("notice")
+        if name not in outcomes:
+            outcomes[name] = _notice_outcome(e)
+        if outcomes[name] is None:
+            continue
+        if outcomes[name]:
+            changed[tid] = {k: e[k] for k in ("gave_up_at", "run") if k in e} | {"state": outcomes[name]}
+        else:
+            changed[tid] = {k: v for k, v in e.items() if k not in ("state", "notice", "dm", "published")} | (
+                {"retry_at": time.time() + LOST_REPLIES_RETRY_S} if e.get("published") else {})
+    for name, outcome in outcomes.items():
+        if outcome == _NOTICE_UNKNOWN:
+            _log(f"notice {name}: whether it reached the owner is not known; it is not sent again")
+    if changed and not _change_lost_replies(changed):
+        return False
+    lost.update(changed)
+    return True
+
+
 def _tell_lost_replies() -> None:
-    """One message to the owner about the replies given up on, once the server has answered again:
-    sent into the outage it would be lost as well."""
+    """One message to the owner about the replies given up on, once the server has answered again: sent
+    into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
+    owner and their DM, which the send checks again; told only once the room confirmed it."""
     if not LOST_REPLIES_FILE.exists():
         return
-    lost = {tid: e for tid, e in _load_lost_replies().items() if not e.get("told")}
-    if not lost:
+    lost = _load_lost_replies()
+    if not lost or not _settle_lost_notices(lost):
+        return
+    now = time.time()
+    owed = {tid: e for tid, e in lost.items() if not e.get("state") and e.get("retry_at", 0) <= now}
+    if not owed:
         return
     try:
         answered = json.loads(GATEWAY_STATUS_FILE.read_text(encoding="utf-8")).get("last_ok_ts")
     except (OSError, ValueError, AttributeError):
         return
-    if not isinstance(answered, (int, float)) or answered <= max(e["gave_up_at"] for e in lost.values()):
+    if not _is_time(answered) or answered <= max(e["gave_up_at"] for e in owed.values()):
         return
     room = resolve_destination(OWNER_PRIVATE)
-    if not room:
+    agent, owner = _verified_connection()
+    if not (room and agent and owner):
         _held("the notice about replies that were given up on")
         return
-    now, entries = time.time(), list(lost.values())
+    mine = {tid: e for tid, e in owed.items() if (e.get("agent"), e.get("owner")) == (agent, owner)}
+    if len(mine) < len(owed):
+        _log_backoff(("lost-replies-owner",), f"{len(owed) - len(mine)} notice(s) about lost replies held: "
+                     "they were for another agent or owner than the one verified now")
+    if not mine:
+        return
+    entries = sorted(mine.values(), key=lambda e: not e.get("asked"))
     lines = [_lost_reply_line(e, now) for e in entries[:LOST_REPLIES_SHOWN]]
     tail = "I still have the text, so ask me if you want it."
-    if len(entries) == 1:
+    if set(mine) == {_DAMAGED}:
+        text = "I couldn't get some answers through to the server, and my list of them was damaged."
+    elif len(entries) == 1:
         text = f"I couldn't get {lines[0]}, through to the server, so it probably never arrived. {tail}"
     else:
         more = len(entries) - len(lines)
@@ -12235,10 +12352,12 @@ def _tell_lost_replies() -> None:
                 + "\n\nI still have the texts, so ask me if you want them.")
     # A worker's own lane posts only files that carry its worker's tag.
     worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
-    name = proactive_filename(f"lost-replies-{sorted(lost)[0]}", "ag2space", worker or None)
-    if _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text)}\n"):
-        _change_lost_replies({tid: {"gave_up_at": e["gave_up_at"], "run": e.get("run"), "told": True}
-                              for tid, e in lost.items()})
+    name = owner_notice_filename(f"lost-replies-{time.time_ns()}", agent, owner, room, worker or None)
+    queued = {tid: {**e, "state": _NOTICE_QUEUED, "notice": name[:-len(".txt")], "dm": room} for tid, e in mine.items()}
+    # Recorded before it is written: a crash in between finds no file and no receipt, and queues it anew.
+    if _change_lost_replies(queued) and _durable_write(
+            RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text)}\n"):
+        _change_lost_replies({tid: {**e, "published": True} for tid, e in queued.items()})
 
 
 def _result_tier(tid: str) -> "str | None":

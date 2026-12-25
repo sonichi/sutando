@@ -1042,9 +1042,14 @@ A reply that goes out more than an hour after it was written starts with
 `(written at 7:50 PM)`, in the bridge machine's local time, with the date when that is not
 today. The stored payload stays as published; only the request carries the note. When the
 window closes without an accept, the reply's question, room and time are kept in
-`state/remote-lost-replies[.<instance>].json` (the newest 200), and once a task poll is answered
-again the owner gets one direct message naming the replies that could not be delivered. That
-message goes to the owner's DM as read at the send, or waits. A result the broker
+`state/remote-lost-replies[.<instance>].json` with the agent and owner verified then, and once a
+task poll is answered again the owner gets one direct message naming the replies that could not be
+delivered. It is an owner notice, bound to that agent, owner and DM and checked again right before
+its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
+is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
+known, which is never sent again; a definite refusal is tried again after an hour. The newest 200
+keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
+as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result the broker
 accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
 window: a resend is recognised by its id and posts nothing new. A reply already waiting when
 the bridge is updated keeps the window it started with. A later reply in the same room waits
