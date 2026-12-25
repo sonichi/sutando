@@ -30,7 +30,7 @@ import time
 import uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.process_group import popen_bound  # noqa: E402
+from _helpers.process_group import popen_bound, wait_exited  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 HELPER = REPO / "scripts" / "voice-lock.py"
@@ -461,13 +461,7 @@ def main():
         res = out_json(p)
         check("owned takeover replaced (no listener required)", p.returncode == 0 and res.get("code") == "replaced", p.stdout + p.stderr)
         parent.wait(timeout=5)
-        time.sleep(0.3)
-        alive_child = True
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            alive_child = False
-        check("whole process group terminated (worker too)", not alive_child)
+        check("whole process group terminated (worker too)", wait_exited(child_pid))
         check("owned takeover unlinked the lock", not pidfile.exists())
 
         # A caller-provided zero PGID must never target the helper's own group.

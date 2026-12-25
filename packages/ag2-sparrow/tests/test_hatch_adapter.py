@@ -30,6 +30,8 @@ from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 
+from _helpers.process_group import wait_exited  # noqa: E402
+
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
@@ -1008,8 +1010,7 @@ class HookTimeBudget(Base):
             self.fail(f"the hook outlived its {step}s step bound: the child survived SIGTERM")
         self.assertLess(time.monotonic() - start, step + 5)
         self.assertIn("SILENT", self.events_list())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(pid_file.read_text()), 0)
+        self.assertTrue(wait_exited(int(pid_file.read_text())), "the child survived its SIGKILL")
         self.assertTrue(self.lock_is_free())
 
     def test_a_child_that_outlives_the_hook_does_not_hold_its_lock(self):

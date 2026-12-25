@@ -48,6 +48,16 @@ def has_exited(pid: int) -> bool:
     return r.stdout.strip().startswith("Z") or not r.stdout.strip()
 
 
+def wait_exited(pid: int, wait_s: float = 10.0) -> bool:
+    """`has_exited`, asked again until it is true or `wait_s` is over: a kill is not seen at once."""
+    deadline = time.monotonic() + wait_s
+    while not has_exited(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def kill_group(pgid: int, wait_s: float = 2.0) -> None:
     for sig in (signal.SIGTERM, signal.SIGKILL):
         members = group_members(pgid)
