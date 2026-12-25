@@ -123,14 +123,43 @@ def was_told(path: Path) -> bool:
 
 
 def note_told(path: Path) -> None:
+    _add_to_mark(path, told=True)
+
+
+def ended_as(path: Path) -> Optional[str]:
+    """How this message was ended, for one that is ended and whose owner may not know yet: only the line is still owed."""
+    return read_note(_mark_of(path)).get("ended")
+
+
+def note_ended(path: Path, what: str) -> None:
+    _add_to_mark(path, ended=what)
+
+
+def said_already(path: Path) -> list:
+    """Which of the lines about this message are written."""
+    said = read_note(_mark_of(path)).get("said")
+    return said if isinstance(said, list) else []
+
+
+def note_said(path: Path, lines: list) -> None:
+    _add_to_mark(path, said=lines)
+
+
+def _add_to_mark(path: Path, **facts) -> None:
+    """Without them on disk the message is still never sent again; only a line may come twice."""
     mark = _mark_of(path)
+    record = read_note(mark) or {"pid": os.getpid(), "start": process_identity(os.getpid()).start_usec}
     with contextlib.suppress(OSError):
-        _write_note(mark, {**read_note(mark), "told": True}, os.replace)
+        _write_note(mark, {**record, **facts}, os.replace)
 
 
 def hold(path: Path) -> None:
     """Leave this message alone until the next start: it is not to be sent, and could not be put away."""
     _HELD.add(str(path))
+
+
+def let_go(path: Path) -> None:
+    _HELD.discard(str(path))
 
 
 def is_held(path: Path) -> bool:

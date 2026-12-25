@@ -95,7 +95,7 @@ class ReplyOutboxTest(unittest.TestCase):
         sb.ARCHIVE_RESULTS_DIR = results / "archive"
         sb.ARCHIVE_TASKS_DIR = tasks / "archive"
         sb.app = types.SimpleNamespace(client=types.SimpleNamespace(chat_postMessage=_post))
-        sb._atomic_write_pending_replies = lambda *a, **k: None
+        sb._atomic_write_pending_replies = lambda *a, **k: True
         for _k, _v in (patch or {}).items():
             setattr(sb, _k, _v)
         sb.pending_replies.clear()

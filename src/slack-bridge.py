@@ -513,15 +513,17 @@ PENDING_REPLIES_FILE = STATE_DIR / "slack-pending-replies.json"
 BOT_THREADS = BotThreadRecord(STATE_DIR / "slack-bot-threads.json")
 
 
-def _atomic_write_pending_replies(data: dict) -> None:
-    """Persist reply routing without exposing a truncated JSON file on crash."""
+def _atomic_write_pending_replies(data: dict) -> bool:
+    """Persist reply routing without exposing a truncated JSON file on crash. Whether it is on disk."""
     try:
         PENDING_REPLIES_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = PENDING_REPLIES_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(PENDING_REPLIES_FILE)
+        return True
     except Exception as e:
         print(f"  [recovery] could not persist Slack pending replies: {e}", flush=True)
+        return False
 
 
 def load_pending_replies_from_disk() -> dict:
@@ -565,10 +567,10 @@ pending_replies_lock = threading.Lock()
 _OWN_TRIES = unsent_message.Tries()
 
 
-def _set_pending_reply(task_id: str, info: dict) -> None:
+def _set_pending_reply(task_id: str, info: dict) -> bool:
     with pending_replies_lock:
         pending_replies[task_id] = info
-        _atomic_write_pending_replies(dict(pending_replies))
+        return _atomic_write_pending_replies(dict(pending_replies))
 
 
 def _dedup_recover(task_id: str, holder_id, target) -> str:
@@ -1784,16 +1786,13 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
 def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
-    def say(line: str) -> None:
+    def tell(line: str) -> bool:
+        if line not in unsent_message.SAID.values():
+            return unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
+        # Its route first: a line without one would never go out, and one that is out must not be written again.
         note = unsent_message.note_id(task_id)
-        if unsent_message.note_as_answer(RESULTS_DIR, note, line):
-            _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
-
-    def tell(line: str) -> None:
-        if line in unsent_message.SAID.values():
-            say(line)
-        else:
-            unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
+        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True}) \
+            and unsent_message.note_as_answer(RESULTS_DIR, note, line)
 
     def stop(what) -> None:
         print(f"[Slack] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -1881,6 +1880,7 @@ def result_watcher():
         try:
             # Surface tasks the core never answered (timeout → visible reply).
             _check_task_timeouts()
+            unsent_message.tell_rest()
 
             # Replies to pending tasks
             with pending_replies_lock:

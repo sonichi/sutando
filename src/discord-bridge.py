@@ -215,18 +215,19 @@ async def _note_empty_result(task_id: str, result_file) -> None:
     if not notice:
         return                                    # still inside the write window
     print(f"  {notice}", flush=True)
+    _empty_result_polls.pop(task_id, None)
+    if not unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, _delivery_failure_line(
+            pending_replies.get(task_id), task_id, pending_task_tiers.get(task_id) or "unknown", EmptyResultError(notice))):
+        return      # nobody would hear of it: it stays, and is counted anew
     # Pop every task-scoped map the normal-delivery cleanup pops, or the task
     # reports resolved while still visible to queue-health.
-    _empty_result_polls.pop(task_id, None)
-    channel = pending_replies.pop(task_id, None)  # stop re-polling it
+    pending_replies.pop(task_id, None)            # stop re-polling it
     pending_admitted_ms.pop(task_id, None)
     save_pending_replies()
     pending_reply_anchors.pop(task_id, None)      # else a stale anchor id leaks
     _progress_msgs.pop(task_id, None)             # else the placeholder never clears
-    tier = pending_task_tiers.pop(task_id, None) or "unknown"
+    pending_task_tiers.pop(task_id, None)
     pending_task_collab.pop(task_id, None)
-    unsent_message.note_as_message(RESULTS_DIR, "discord", task_id,
-                                   _delivery_failure_line(channel, task_id, tier, EmptyResultError(notice)))
     archive_file(result_file, "results", task_id)
     # Archive the SOURCE TASK too. Without this the task file sits in tasks/
     # forever: discovery re-reads it and queue health counts it as pending work.
@@ -4851,16 +4852,17 @@ def _delivery_failure_line(channel, task_id: str, task_tier: str, error: BaseExc
 def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str = "unknown") -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: who is told what, and how the pair leaves the queue. `place` is where
     it is sent; the owner always gets the failure, and one who waits elsewhere for it gets the line there."""
-    def say(line: str) -> None:
-        why = _delivery_failure_line(send.place, task_id, tier, send.error) if send.error is not None else ""
+    def say(line: str) -> bool:
+        if send.why is None:
+            send.why = _delivery_failure_line(send.place, task_id, tier, send.error) if send.error is not None else ""
+        why = send.why
         if not why:
-            result_audit.record(task_id, "failed", "discord")
+            send.once("audit", lambda: result_audit.record(task_id, "failed", "discord"))
         if tier == "owner" and isinstance(send.place, discord.DMChannel) or line not in unsent_message.SAID.values():
-            unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, f"{line}\n{why}".strip())
-            return
-        unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)
-        if why:
-            unsent_message.note_as_message(RESULTS_DIR, "discord", f"{task_id}-why", why)
+            return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, f"{line}\n{why}".strip())
+        return send.once("line", lambda: unsent_message.note_as_message(
+            RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)) and (
+                not why or send.once("why", lambda: unsent_message.note_as_message(RESULTS_DIR, "discord", f"{task_id}-why", why)))
 
     def stop(what) -> None:
         print(f"  Reply {task_id}: {what.value}, not sent again", flush=True)
@@ -4878,7 +4880,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         save_pending_replies()
     send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
                                about=task_id, remembered=token is not None)
-    send.error, send.place = None, channel
+    send.error, send.place, send.why = None, channel, None
     return send
 
 
@@ -4968,6 +4970,7 @@ async def poll_results():
         # receive any Discord message. Follow-up from PR #395 which fixed
         # the analogous telegram-bridge case (heartbeat written before the
         # API call, so DNS-error zombies stayed "fresh" for 32h).
+        unsent_message.tell_rest()
         now = time.time()
         if now - last_heartbeat >= 60 and client.is_ready():
             try:
@@ -6019,9 +6022,11 @@ def _put_old_away(old: list) -> None:
     from hashlib import sha256
     n, calls = len(old), all(f.name.startswith(("task-", "question-")) for f in old)
     what = f"{n} answer{'s' * (n > 1)} from a call" if calls else f"{n} message{'s' * (n > 1)}"
-    unsent_message.note_as_message(
-        RESULTS_DIR, "discord", f"old-{sha256(' '.join(sorted(f.name for f in old)).encode()).hexdigest()[:16]}",
-        f"{what} {'are' if n > 1 else 'is'} older than a day and {'were' if n > 1 else 'was'}n't sent; ask me for {'them' if n > 1 else 'it'}.")
+    line = (f"{what} {'are' if n > 1 else 'is'} older than a day and {'were' if n > 1 else 'was'}n't sent; "
+            f"ask me for {'them' if n > 1 else 'it'}.")
+    names = sha256(" ".join(sorted(f.name for f in old)).encode()).hexdigest()[:16]
+    if not unsent_message.note_as_message(RESULTS_DIR, "discord", f"old-{names}", line):
+        return      # not told, so not put away: the next pass finds them again
     for f in old:
         print(f"  [dm-fallback] {f.name} is older than a day; kept, not sent", flush=True)
         unsent_message.keep(f, RESULTS_DIR)

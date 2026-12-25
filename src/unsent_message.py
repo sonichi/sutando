@@ -21,6 +21,7 @@ which is written before the send: the message is UNCONFIRMED. So is one that bro
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import glob
 import json
@@ -278,7 +279,8 @@ class Send:
       `undelivered/`;
     - `closed(what)` is told that a claim was moved there;
     - `busy()` lets go of a message that another running bridge is sending;
-    - `say(line)` queues the line where an answer was asked for. Without it, it goes to `channel`, else to the owner;
+    - `say(line)` queues the line where an answer was asked for, and answers whether it is on disk, its route included.
+      Without it, it goes to `channel`, else to the owner;
     - `remembered`: the bridge's outbox knows of a delivery by itself."""
 
     def __init__(self, message: Path, results_dir: Path, bridge: str, tries: Tries, *, again: Callable = lambda: None,
@@ -287,6 +289,7 @@ class Send:
         self.message, self.results_dir, self.bridge, self.tries = Path(message), Path(results_dir), bridge, tries
         self.again, self.stop, self.closed, self.busy, self.say = again, stop, closed, busy, say
         self.channel, self.about, self.remembered, self.begun = channel, about or Path(message).name, remembered, False
+        self._said: list = []
 
     def start(self, marks_itself: bool = False) -> bool:
         """Ask before the first byte: True to go on and post it. Else it was dealt with here. `marks_itself`: whoever is
@@ -321,16 +324,24 @@ class Send:
 
     def end(self, what: Fate) -> bool:
         """Not sent again: kept, said once, taken out of the queue, and its mark last. False when it could not be taken
-        out; its mark then holds it back, and the next start tries once more, without a second line."""
+        out; its mark then holds it back, and the next start tries once more, without a second line.
+
+        While the line cannot be written, the message stays where it is, ended and not yet told: its mark says so, and
+        only the line is tried again (`tell_rest`, or the next start)."""
+        with contextlib.suppress(ValueError):
+            what = Fate(proactive_recovery.ended_as(self.message) or what)
         if self.stop is not None and not is_note(self.about):
             keep(self.message, self.results_dir)
         if not is_note(self.about) and not proactive_recovery.was_told(self.message):
-            line = SAID.get(what) or given_up(self.bridge)
-            if self.say is not None:
-                self.say(line)
-            else:
-                note_as_message(self.results_dir, self.bridge, self.about, line, self.channel if what in SAID else None)
+            proactive_recovery.note_ended(self.message, what.value)
+            if not self._tell(what):
+                print(f"  [unsent] {self.message.name}: ended, and the line about it is not written yet", flush=True)
+                self.tries.over(self.message, what)
+                proactive_recovery.hold(self.message)
+                _UNTOLD[str(self.message)] = (self, what)
+                return False
             proactive_recovery.note_told(self.message)
+        proactive_recovery.let_go(self.message)
         if self.stop is not None:
             self.stop(what)
             if os.path.lexists(self.message):
@@ -341,6 +352,27 @@ class Send:
         else:
             return False
         self._forget()
+        return True
+
+    def _tell(self, what: Fate) -> bool:
+        line = SAID.get(what) or given_up(self.bridge)
+        try:
+            if self.say is not None:
+                return self.say(line) is True
+            return note_as_message(self.results_dir, self.bridge, self.about, line, self.channel if what in SAID else None)
+        except Exception as e:  # noqa: BLE001 - not written is not told, whatever the reason
+            print(f"  [unsent] the line about {self.message.name} was not written: {e}", flush=True)
+            return False
+
+    def once(self, name: str, write: Callable) -> bool:
+        """For a `say` of several steps: one that is done is not done again when a later one fails."""
+        done = [*proactive_recovery.said_already(self.message), *self._said]
+        if name in done:
+            return True
+        if write() is False:
+            return False
+        self._said.append(name)
+        proactive_recovery.note_said(self.message, [*done, name])
         return True
 
     def done(self) -> None:
@@ -354,3 +386,20 @@ class Send:
     def _forget(self) -> None:
         self.tries.forget(self.message)
         proactive_recovery.clear_send(self.message)
+
+
+# Ended here, and the line about it could not be written yet.
+_UNTOLD: dict = {}
+
+
+def tell_rest() -> None:
+    """Called on every pass of a bridge's loop: the lines that are still owed, each after its pause."""
+    for name, (send, what) in list(_UNTOLD.items()):
+        if not os.path.lexists(send.message):
+            del _UNTOLD[name]
+        elif send.tries.due(send.message):
+            del _UNTOLD[name]
+            try:
+                send.end(what)
+            except Exception as e:  # noqa: BLE001 - it is still held; the next start goes on with it
+                print(f"  [unsent] {send.message.name} was not put away: {e}", flush=True)

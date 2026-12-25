@@ -120,6 +120,8 @@ class Base(unittest.TestCase):
         self.now, self.end, self.pace = 1_800_000_000.0, 0.0, 1.0
         self.chat, self.tried = [], 0       # what a person sees, as (place, thread, text or "file name")
         self.broken = lambda kind, what: None
+        self.route_is_kept = True   # whether Slack's list of routes can be written
+        um._UNTOLD.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
@@ -171,6 +173,7 @@ class Base(unittest.TestCase):
         """The process that sent is gone: its marks name one that has ended."""
         gone = subprocess.Popen([sys.executable, "-c", ""])
         gone.wait()
+        um._UNTOLD.clear(), pr._HELD.clear()        # it knew these only itself
         for mark in self.marks():
             mark.write_text(json.dumps({**json.loads(mark.read_text()), "pid": gone.pid}))
         for claim in self.results.glob(".outbox*/.claims/*.claim"):
@@ -184,6 +187,17 @@ class Base(unittest.TestCase):
         note = pr.note_beside(message, ".json")
         note.parent.mkdir(exist_ok=True)
         note.write_text(json.dumps({"bridge": getattr(self, "name", "discord"), "pid": other.pid, "start": pr.process_identity(other.pid).start_usec}))
+
+    @contextlib.contextmanager
+    def no_line_can_be_written(self, nor_a_mark=False):
+        """The disk is full for the lines about messages; with `nor_a_mark` also for what is added to a mark."""
+        def full(*_a, **_k):
+            raise OSError(errno.ENOSPC, "no space left")
+        real = um._write_once
+        with mock.patch.object(um, "_write_once", lambda target, words: False), \
+                mock.patch.object(pr, "_add_to_mark", (lambda *a, **k: None) if nor_a_mark else pr._add_to_mark):
+            yield
+        self.assertIs(um._write_once, real)
 
     def said(self):
         return [what for _, _, what in self.chat]
@@ -212,7 +226,7 @@ class Slack:
             files_upload_v2=lambda channel, filename, thread_ts=None, **_: self.send(channel, thread_ts, "file", filename),
             conversations_open=lambda users: {"channel": {"id": "D0OWNER"}})
         for p in (mock.patch.object(sb, "app", types.SimpleNamespace(client=client)),
-                  mock.patch.object(sb, "_atomic_write_pending_replies", lambda *a: None),
+                  mock.patch.object(sb, "_atomic_write_pending_replies", lambda *a: self.route_is_kept),
                   mock.patch.object(sb, "_other_bridges_configured", lambda: False)):
             p.start()
             self.addCleanup(p.stop)
@@ -570,6 +584,36 @@ class Chat:
                     self.restart()
                 self.assertEqual((self.said(), len([k for k in self.kept() if "The answer" in k])), ([um.given_up(self.name)], 1), "not sent, kept, and the line goes out without a mark")
 
+    def test_a_message_that_ended_is_told_even_if_the_line_could_not_be_written_at_first(self):
+        """Never sent again meanwhile, whether the bridge goes on or starts anew; then one line, and it is put away."""
+        for own in (False, True):
+            for restarted in (False, True):
+                for nor_a_mark in (False, True):
+                    for error, line in ((TIMEOUT, UNSURE), (self.refusal(), um.given_up(self.name))):
+                        with self.subTest(own_message=own, restarted=restarted, nor_a_mark=nor_a_mark, error=repr(error)):
+                            self.setUp()
+                            tries = []
+                            self.broken = lambda kind, what, error=error, tries=tries: tries.append(1) or error if what == "The answer" else None
+                            self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                            with self.no_line_can_be_written(nor_a_mark):
+                                self.run_for(1500)
+                                offered = len(tries)
+                                self.assertEqual((self.said(), len(self.marks())), ([], 1), "ended, not told, and held by its mark")
+                                self.assertTrue([f for f in os.listdir(self.results) if f in ("task-1.txt", f"proactive-brief.to-{self.name}.sending")])
+                                if restarted:
+                                    self.bridge_died()
+                                    self.restart()
+                                    self.run_for(300)
+                            self.run_for(900)
+                            if restarted and nor_a_mark:
+                                line = UNSURE           # how it ended is not on disk then; that it may have arrived is safe to say
+                            self.assertEqual((self.said(), len(tries), self.marks()), ([line], offered, []))
+                            self.assertEqual(len([k for k in self.kept() if "The answer" in k]), 1)
+                            self.bridge_died()
+                            self.restart()
+                            self.run_for(900)
+                            self.assertEqual((self.said(), len(tries)), ([line], offered), "nor later")
+
     def test_a_refusal_and_then_an_unclear_part_leave_one_copy(self):
         """The first part is refused, the next one is taken and the answer to it is lost: nothing more is sent."""
         long = "a" * 3990 + "\n" + "b" * 3990 + "\n" + "c" * 3990
@@ -617,6 +661,24 @@ class Chat:
 
 class SlackChat(Chat, Slack, Base):
     name = "slack"
+
+    def test_a_line_whose_route_cannot_be_kept_is_not_written_and_not_forgotten(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.setUp()
+                self.answer("task-1", "The answer")
+                self.broken = lambda kind, what: TIMEOUT if what == "The answer" else None
+                self.route_is_kept = False
+                self.run_for(120)
+                self.assertEqual((self.said(), len(self.marks()), list(self.results.glob("note-*"))), ([], 1, []))
+                if restarted:
+                    self.bridge_died()
+                    self.restart()
+                    self.run_for(120)
+                    self.assertEqual(self.said(), [])
+                self.route_is_kept = True
+                self.run_for(600)
+                self.assertEqual((self.said(), self.tried, self.marks()), ([UNSURE], 2, []))
 
     def test_an_own_message_whose_dm_cannot_be_opened_is_given_up_on_too(self):
         for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
@@ -852,6 +914,83 @@ class Discord(Base):
     @staticmethod
     def _raise(error):
         raise error
+
+    def test_a_message_that_ended_is_told_even_if_the_line_could_not_be_written_at_first(self):
+        for way in self.ROUTES:
+            for restarted in (False, True):
+                with self.subTest(way=way, restarted=restarted):
+                    self.setUp()
+                    self.way(way)
+                    asked = []
+                    self.broken = lambda kind, what, asked=asked: asked.append(1) or TIMEOUT if what == "The answer" else None
+
+                    def script(argv, asked=asked, **_):
+                        if "The answer" not in to_send(argv).read_text():
+                            return subprocess.CompletedProcess(argv, 0, "", "")
+                        asked.append(1)
+                        return subprocess.CompletedProcess(argv, 4, "", "")
+
+                    def life(passes, start=True, way=way, script=script):
+                        if way == "own":
+                            db._recover_orphan_sending_files() if start else None
+                            self.own("OUTCOME_UNKNOWN", passes=passes, broken=self.broken)
+                        else:
+                            self.life(way, passes, script)
+                    with self.no_line_can_be_written():
+                        life(3)
+                        self.assertEqual((len(asked), self.told(), len(self.marks())), (1, [], 1))
+                        if restarted:
+                            self.bridge_died()
+                            self.now += 900
+                            life(3)
+                            self.assertEqual((len(asked), self.told()), (1, []))
+                    self.now += 900         # the outbox frees a dead bridge's claim after a while
+                    if restarted:
+                        self.bridge_died()
+                        life(3)
+                    um.tell_rest()
+                    lines = [w for w in self.told() if "I couldn't confirm" in w]
+                    whys = [w for w in self.told() if "Result delivery failed" in w]
+                    self.assertEqual((len(asked), len(lines), len(whys)), (1, 1, way == "answer" and not restarted), self.told())
+                    self.assertEqual([m for m in self.marks() if "not-sent" not in m.name], [])
+
+    def test_two_lines_about_one_answer_are_each_written_once(self):
+        """Asked in a channel: a line there, and one for the owner. The second cannot be written at first."""
+        self.way("answer")
+        send = db._answer_send("task-1", types.SimpleNamespace(id=99), self.results / "task-1.txt", tier="team")
+        send.error = TIMEOUT
+        real, wrote = um._write_once, []
+
+        def write(target, words):
+            wrote.append(target.name)
+            return real(target, words) if "-why" not in target.name or wrote.count(target.name) > 2 else False
+        audit = mock.patch.object(db.result_audit, "record")
+        with mock.patch.object(um, "_write_once", write), audit as rows:
+            self.assertTrue(send.start())
+            self.assertFalse(send.failed(um.Fate.UNCONFIRMED))
+            for _ in range(3):
+                self.now += 70
+                um.tell_rest()
+        self.assertEqual(([wrote.count(n) for n in dict.fromkeys(wrote)], rows.call_count, self.marks(), um._UNTOLD), ([1, 3], 1, [], {}))
+
+    def test_an_empty_answer_and_old_ones_stay_until_their_line_is_written(self):
+        for n in (1, 2):
+            (self.tasks / f"task-{n}.txt").write_text(f"id: task-{n}\nsource: voice\naccess_tier: owner\ntask: hi\n")
+            (self.results / f"task-{n}.txt").write_text(f"answer {n}")
+            os.utime(self.results / f"task-{n}.txt", (self.now - 90_000,) * 2)
+        with self.no_line_can_be_written():
+            self.life("script", 3)
+            self.assertEqual((self.said(), self.kept(), self.left()), ([], [], ["task-1.txt", "task-2.txt"]))
+        self.life("script", 3)
+        self.assertEqual((self.said(), len(self.kept()), len(self.told())), ([], 2, 1))
+        self.setUp()
+        self.way("answer", "")
+        with self.no_line_can_be_written(), mock.patch.object(db.result_router, "note_empty_result", lambda *a: "empty"):
+            self.answers(3)
+        self.assertEqual((self.told(), self.left()), ([], ["task-1.txt"]))
+        with mock.patch.object(db.result_router, "note_empty_result", lambda *a: "empty"):
+            self.answers(3)
+        self.assertEqual((len(self.told()), (self.results / "task-1.txt").exists()), (1, False))
 
     def test_other_exit_codes_of_the_script_are_unclear(self):
         for code in (1, 2, -9, 77):

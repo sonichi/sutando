@@ -486,11 +486,10 @@ _TRIES = unsent_message.Tries()
 def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue. `routes`
     is the bridge's list of answers it waits for; the chat of one that is tried again goes back into it."""
-    def say(line: str) -> None:
+    def say(line: str) -> bool:
         if line in unsent_message.SAID.values():
-            unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), line)
-        else:
-            unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
+            return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), line)
+        return unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
 
     def stop(what) -> None:
         print(f"[Telegram] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -1211,6 +1210,7 @@ def main():  # pragma: no cover
         # Check for results to send back (includes any orphaned-by-restart
         # routing recovered from the task files themselves — see
         # _gather_pending_task_ids for why this must run every tick).
+        unsent_message.tell_rest()
         for task_id in _gather_pending_task_ids(pending_replies, RESULTS_DIR, TASKS_DIR):
             result_file = RESULTS_DIR / f"{task_id}.txt"
             if result_file.exists() and not proactive_recovery.is_held(result_file) and _TRIES.due(result_file):
