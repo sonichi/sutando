@@ -489,8 +489,15 @@ def _broker_tid(local_tid: str) -> str:
 
 def _valid_local_tid(tid: str) -> bool:
     """A safe LOCAL id: either a plain wire-valid id (primary/legacy) or a
-    named-instance encoding, judged by the rule every local consumer shares."""
-    return _valid_tid(tid) or local_task_protocol.valid_local_task_id(tid)
+    named-instance encoding, judged by the rule every local consumer shares; or a later
+    run (`<id>~~<n>`) of either, whatever the broker's id starts with (a voice ask's is `ask-`)."""
+    if not isinstance(tid, str):
+        return False
+    try:
+        first, _seq = local_task_protocol.split_run_id(tid)
+    except ValueError:
+        return False
+    return _valid_tid(first) or local_task_protocol.valid_local_task_id(first)
 
 
 def _task_pending(tid: str) -> bool:
