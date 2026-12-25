@@ -1625,13 +1625,16 @@ def hold(args) -> int:
         body = prefix + HOLD_UNCONFIRMED + "\n"
     try:
         with delivery_destination.send_lock(result_dir):
-            return _hold_under_lock(result_dir, tid, body,
+            code = _hold_under_lock(result_dir, tid, body,
                                     lambda: _lane_snapshot(cfg, instance) == snap)
     except delivery_destination.SendLockUnavailable as e:
         print(f"NOT confirmed: the hold-line send lock was not taken ({diagnostics.describe(e)}); "
               f"no hold recorded and {tid} still reads task-not-picked-up. Run hold again",
               file=sys.stderr)
         return REPLY_UNCONFIRMED
+    if code == REPLY_POSTED:
+        owner_ask.read_repeated(cfg, result_dir, task_dir, tid, instance)
+    return code
 
 
 def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, fields: dict,

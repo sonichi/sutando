@@ -213,25 +213,29 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
 
 
 def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int) -> "str | None":
-    """The card's question id; None when a card may stand under this id that is not known to be this one."""
+    """The card's question id; None when a card may stand under this id that is not known to be this one.
+    After any failure the same call is made again: under its operation id the server answers with the card that
+    stands and posts no second one, so only a refusal at every try says that there is none."""
     lost = record.get("tried", False)
     for left in range(tries - 1, -1, -1):
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
                 return got["question_id"]
-            raise agent_actions.ActionError("room.question.ask named no question")
+            raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
-            if e.code in ("CONFLICT", "conflict", "http_409"):
-                return _earlier(call, record)
-            if not e.transient and lost:
-                return None  # an earlier try may have landed, so a refusal now proves nothing about it
+            taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
+            if taken and (found := _earlier(call, record)):
+                return found
             lost = lost or (e.transient and not isinstance(e, _DmHeld))
-            if not left and not lost:
-                # An id with no server part whose room nobody can read may be the front of one that was cut.
-                cut = ":" not in record["room"] and str(e).startswith(DM_UNSEEN)
-                raise NotAsked(DM_INCOMPLETE if cut else "I can't confirm that our direct chat is private", str(e)) from None
-            if not (e.transient and left):
+            record["tried"] = lost
+            if not left:
+                if isinstance(e, _DmHeld) and not lost:
+                    # An id with no server part whose room nobody can read may be the front of one that was cut.
+                    cut = ":" not in record["room"] and str(e).startswith(DM_UNSEEN)
+                    raise NotAsked(DM_INCOMPLETE if cut else "I can't confirm that our direct chat is private", str(e)) from None
+                if taken or (lost and not e.transient):
+                    return None  # an earlier try may have landed, so a refusal now proves nothing about it
                 raise
         sleep(RETRY_S)
     raise AssertionError("unreachable")  # pragma: no cover
@@ -317,6 +321,18 @@ def _read_again(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance:
     record = {**record, "read_at": time.time()}
     task_hold.write_ask(result_dir, tid, record)
     return _check(cfg, result_dir, task_dir, tid, record, instance)
+
+
+def read_repeated(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> None:
+    """Read a card that a repeat found: the owner may have answered it before, and the repeat never says so. One
+    that cannot be read stays open for the next run."""
+    record = task_hold.read_ask(result_dir, tid) or {}
+    if not (record.get("tried") and record["state"] == "open"):
+        return
+    try:
+        check(cfg, result_dir, task_dir, tid, instance)
+    except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+        print(f"NOTE hold: the card of {tid} could not be read yet ({diagnostics.describe(e)})", file=sys.stderr)
 
 
 def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:
