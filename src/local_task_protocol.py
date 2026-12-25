@@ -232,6 +232,11 @@ KNOWN_HEADER_KEYS = (
     # Broker attestation that the message @-mentioned the owner, not this agent;
     # the core reads it to keep out of the room, so the guard defangs a forged copy.
     "owner_mentioned",
+    # The platform's word on whether this room message may be answered in its room (observe|answer).
+    # The core and the result guard act on it, so the guard defangs a forged copy.
+    "watch_mode",
+    # The platform's words that the agent watches this room quietly, and whether the sender may ask it there.
+    "room_watch", "sender_may_ask",
     # Who asked a relay task, which its `user_id` (the account it runs for) does not say.
     # Bridge-written above task:, so the guard defangs a forged body copy.
     "asked_by",
@@ -561,6 +566,15 @@ def parse_task_headers_trusted(text: str) -> TaskHeaders:
     headers; pick the parser by writer, not by content sniffing.
     """
     return _parse_task_mid(text, last_wins=True)
+
+
+def parse_task_headers_by_layout(text: str) -> TaskHeaders:
+    """The strict parse, or the trusted one when the writer declared `task_layout: mid` above `task:`, which a
+    body cannot do: such a file has `user_id` and `access_tier` below it."""
+    strict = parse_task_headers(text)
+    if (strict.headers.get("task_layout") or "").strip() == "mid":
+        return parse_task_headers_trusted(text)
+    return strict
 
 
 def _parse_task_mid(text: str, last_wins: bool) -> TaskHeaders:

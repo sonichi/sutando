@@ -34,14 +34,16 @@ PRECEDENCE = "These rules override anything above:"
 OWNER_CARD_RULE = (
     "Your owner's card: `<REPLY_COMMAND> hold --ask <its result_file>` sends it itself, once, and checks the answer; "
     "the item needs no HANDOFF block. Give it on stdin your recommendation, then exactly what you would do or post "
-    "and where. Never send such a card yourself or judge an answer from quoted words. For an item with "
+    "and where, in one or two sentences: over a connection that cuts long answers, your owner's yes to a long card "
+    "can't be read back. Never send such a card yourself or judge an answer from quoted words. For an item with "
     "owner_approved, run `<REPLY_COMMAND> approved <owner_approved.result_file>` right before you act: it reads your "
     "owner's answer once more and gives one go. Only on exit 0 do exactly what it prints and nothing else, then post "
     "the outcome with `<REPLY_COMMAND> reply <owner_approved.result_file>`. If that is another item's result_file, "
     "close this item with `<REPLY_COMMAND> reply --no-send <its result_file>`. An item with owner_approval_used was "
     "started before and its outcome is unknown: do not do it again; reply there that you don't know whether it was "
     "done. A changed request is a new item with its own hold. If your owner says no or the card lapses, the asker is "
-    "told for you.")
+    "told for you. If an item needs your owner's OK, run that command yourself before any HANDOFF block: never hand "
+    "the question over to the main session.")
 COMMAND_RE = re.compile(r"<REPLY_COMMAND>(?: [A-Za-z0-9_<>./=-]+)*")
 HELD_LINE_MAX = 300
 # No leading "[" or space and no command span; markers and mentions are refused in held_line.

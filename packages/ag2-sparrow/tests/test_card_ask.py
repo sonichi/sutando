@@ -338,6 +338,14 @@ class Desk(unittest.TestCase):
                     self.assertEqual(self.task(" ".join(said.splitlines()), tier=tier, kind="room"), "")
         self.assertEqual((self.offers(), self.written, self.by_card), ((0, [0, 0]), [], []))
 
+    def test_a_message_that_is_only_read_is_not_answered(self):
+        said = "@agent-a:example.org what account are you on?"
+        for extra in ("room_watch: observe\n", "room_watch: observe\nsender_may_ask: false\n", "watch_mode: observe\n"):
+            for tier in ("team", "guest", "owner"):
+                self.assertEqual(self.task(said, tier=tier, kind="room", extra=extra), "", (tier, extra))
+        self.assertEqual(self.written, [])
+        self.assertEqual(self.answered(said, "team", extra="room_watch: observe\nsender_may_ask: true\n"), card_desk.ACCOUNT_OWNER_ONLY)
+
     def test_a_question_after_a_mention_is_answered(self):
         self.model.current_name = lambda: "Opus"
         said_of = {"account": (card_desk.ACCOUNT_OWNER_ONLY, card_desk.ACCOUNT_OWNER_ONLY_ZH),

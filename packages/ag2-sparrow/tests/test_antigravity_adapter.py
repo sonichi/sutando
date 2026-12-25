@@ -2042,7 +2042,8 @@ class GatewayMediaMarkerTest(unittest.TestCase):
     def test_a_relay_redirect_off_origin_is_not_followed(self):
         body = "[ag2space-media: %s/v1/media/s.space/bounce mime=text/plain name=a.txt] hi" % self.base
         out = self.fetch(body)
-        self.assertEqual(out["body"], body)
+        self.assertEqual(out["body"], body + "\n\nNote: an attachment named \"a.txt\" couldn't be downloaded; "
+                         "ask the sender to resend it if you need it.")
         self.assertEqual(out["attachments"], "")
         self.assertEqual([p for p, _ in self.seen], ["/relay/v1/media/s.space/bounce"],
                          "one GET, the redirect not followed")

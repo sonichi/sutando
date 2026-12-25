@@ -1053,6 +1053,30 @@ itself. A host can move that job to sparrowd. Nothing changes until the opt-in f
 - Each restart raises the wrapper's alert, within the same deliberate-restart window and cooldown.
   There are two exceptions: a poll stall (rc 69), and a start that failed before any bridge ran
   (rc 78, for example a named primary with no recorded agent).
+- The worker's launcher refuses a start (rc 78) for several reasons: a named primary with no recorded
+  agent, a lane already running under an alias, a supervisor outside sparrowd, an eviction that did
+  not complete, or a launch record that could not be written while an earlier record is still at its
+  path. No bridge is started, the worker retries with backoff and no alert is sent. While it waits,
+  health-check's gateway-bridge check warns that sparrowd could not start its core bridge. The reason
+  is the launcher's latest `[sparrow-core-bridge]` line in the log sparrowd writes to
+  (`logs/remote-gateway-bridge.log` when startup launched it).
+- For the launch-record reason the line reads `lane <name> not started: the launch record <path> was
+  not written ... and the earlier one could not be removed ...` (or names the records lock). The earlier
+  record is left byte for byte. To fix it, make `<workspace>/state` and
+  `<workspace>/state/connections-launch` owned and writable by the user the engine runs as (a folder
+  restored from a backup or created from an elevated session is the usual cause); on Windows, also
+  close whatever holds the old record open. The next retry then starts the lane. Until then `status`
+  still shows the earlier record.
+- While the opt-in file is there, health-check's `--fix` does nothing to the gateway bridge, whatever
+  its check row said earlier: it does not restart the gateway's launchd job, kill that job's child,
+  evict a bridge or spawn one. It reads the file's presence itself before each of those acts. Only a
+  file proven absent under a workspace folder that exists counts as "not opted in", and only then does
+  it restart as it did before (through launchd where this checkout owns the job, else directly). A
+  workspace or `state` folder it cannot read, a missing workspace, or a `core.enabled` that is a folder
+  or a link to nothing counts as unknown, and unknown refuses like opted in. The launchd job is
+  refused too because its wrapper reads the file with the wrapper library's check, which takes all of
+  those unknowns for "not set" and would then start a bare bridge. sparrowd's own scan uses that same
+  check. The reads are not a lock: a change between the last read and the act is not excluded.
 - One supervisor per bridge. A stray bridge of this checkout whose parent is gone is evicted. A
   bridge that another live process keeps (an app's keepalive, the gate-off wrapper) is refused, and
   the worker retries until that supervisor is gone.

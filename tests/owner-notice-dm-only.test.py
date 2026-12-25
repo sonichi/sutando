@@ -19,6 +19,7 @@ unbound room: the place a destination inferred from activity would be.
   g) receipts: an unknown outcome and a lost receipt are held on every pass and never queued
      again; a run that died before its file was written resumes the same name; only a
      receipt that says nothing was delivered lets the next run queue anew
+  o) a note from a watched room (skills/room-observe) goes this way, and is over only on the receipt
 
 Loads src/remote-gateway-bridge.py in-process with an isolated workspace and a fake `_req`.
 Run: python3 tests/owner-notice-dm-only.test.py
@@ -199,6 +200,27 @@ def main() -> int:
     mod._post_proactive()
     check(gw.rooms() == [DM_A], f"a) the notice is posted to the owner DM and not the shared room: {gw.rooms()}")
     check(state == "pending" and notify(ws, "a1") == "sent", "a) queued is pending; sent only after the receipt")
+
+    print("o) a note from a watched room (skills/room-observe) is over only when the DM has its event id")
+    spec = importlib.util.spec_from_file_location("observe_state", REPO / "skills" / "room-observe" / "scripts" / "observe_state.py")
+    observe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observe)
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    batch, _ = observe.report(ws, SHARED, {"event": "$m1", "summary": "asks for you", "sender": "Sam", "owner": OWNER_A}, 600, 1000.0)
+    first = observe.deliver(ws, batch["claim"], "One waits", 1000.0)
+    gw.registry_down = True
+    mod._post_proactive()
+    down = observe.deliver(ws, batch["claim"], "One waits", 5000.0)
+    check(first.startswith("queued") and down.startswith("queued") and gw.posts == [],
+          f"o) queued, and still open while the send cannot be made ({first} / {down})")
+    gw.registry_down = False
+    reread(mod)
+    mod._post_proactive(); mod._post_proactive()
+    done = observe.deliver(ws, batch["claim"], "One waits", 5001.0)
+    after = observe.deliver(ws, batch["claim"], "One waits", 5002.0)
+    mod._post_proactive()
+    check((done, after) == ("delivered 1", "unknown") and gw.rooms() == [DM_A] and "asks for you" in gw.posts[0]["body"],
+          f"o) posted once, to the owner DM, and only then reported: {gw.rooms()} ({done} / {after})")
 
     print("b) no owner DM")
     gw = Gateway(); gw.rows[AGENT_A]["owner_dm_room"] = ""
