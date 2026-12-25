@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -56,6 +57,24 @@ _MXID = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9.-]+(?::\d{1,5})?")
 # Parsing has one owner, so the identity tiers cannot disagree with the credential tiers.
 unquote_env = _sources.unquote
 file_value = _sources.config_from_files
+
+# Matrix user id: @localpart:server_name (DNS name, IPv4 or [IPv6], optional :port).
+# fullmatch only: `$` would also match before a trailing newline.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
+                     rf"{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?")
+
+
+def valid_mxid(value: str) -> bool:
+    m = MXID_RE.fullmatch(value or "")
+    if m is None:
+        return False
+    if m["ipv6"] is not None:
+        try:
+            ipaddress.IPv6Address(m["ipv6"])
+        except ValueError:
+            return False
+    return m["port"] is None or 0 < int(m["port"]) <= 65535
 
 
 def env_files(paths) -> list:
