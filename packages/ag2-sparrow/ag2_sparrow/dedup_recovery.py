@@ -90,8 +90,12 @@ _ASKED_DIR = ".asked-again"
 
 def _may_ask_again(results_dir: Path, task_id: str, task_text) -> bool:
     """Whether this line may ask for the message once more. Each resend is a task of its own, so this alone ends a
-    circle with an agent nobody knows to be one. What cannot be noted is not asked."""
-    key = hashlib.sha256("\n".join(asker_and_place(task_text)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    circle with an agent nobody knows to be one. What cannot be noted is not asked. A task that does not name both the
+    asker and the place could be anybody's, so it is not counted."""
+    who, place = asker_and_place(task_text)
+    if not who or not place:
+        return True
+    key = hashlib.sha256(f"{who}\n{place}".encode("utf-8", "surrogatepass")).hexdigest()[:32]
     folder, now = results_dir / _ASKED_DIR, time.time()
     note = folder / key
     try:

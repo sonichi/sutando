@@ -519,7 +519,7 @@ def asker_and_place(task_text: str | None) -> tuple[str, str]:
     text = task_text or ""
     who, room = _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
     place = task_channel_id(text) or (room.group(1) if room else "")
-    return (who.group(1) if who else task_user_id(text) or ""), f"{task_source(text) or ''} {place}"
+    return (who.group(1) if who else task_user_id(text) or ""), place and f"{task_source(text) or ''} {place}"
 
 
 def asker_is_agent(task_text: str | None) -> bool:
