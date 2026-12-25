@@ -217,7 +217,7 @@ class Gate(unittest.TestCase):
                         members={"!here:x": ["@bob-stand:x", "@erin-stand:x"],
                                  "!r:x": ["@alice-stand:x", "@bob-stand:x", "@erin-stand:x"]})
         rc, err = self._run(gh, ("--room", "!here:x"), reviewers="alice,bob,erin")
-        self.assertIn("alice: NOT REACHABLE in !here:x", err)
+        self.assertIn("alice: NOT REACHABLE in the --room given", err)
         self.assertEqual(gh.mentions, [], "the non-owners must not be asked alone")
         self.assertEqual(rc, 8, err)
         self.assertIn("no asked reviewer (bob-gh, erin-gh)", err)

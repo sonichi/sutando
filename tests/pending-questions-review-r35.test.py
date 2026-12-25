@@ -474,7 +474,7 @@ class ManifestContract(unittest.TestCase):
         cmd = [sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "resolve", "--workspace", str(ws)]
         r = subprocess.run(cmd + ["ask-never-existed"], capture_output=True, text=True, timeout=120, env=ENV)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("no held question ask-never-existed", r.stdout)
+        self.assertIn("no held question (what was given)", r.stdout)
         r = subprocess.run(cmd + [held["ask_id"], "--answered"], capture_output=True, text=True, timeout=120, env=ENV)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("recorded locally as Answered", r.stdout)
