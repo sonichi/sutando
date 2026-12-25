@@ -1152,6 +1152,18 @@ class DroppedConnectionTest(unittest.TestCase):
         errors = [m for m in loop.logs if m.startswith("poll network error")]
         self.assertIn("1 consecutive", errors[1], "the good poll reset the counter")
 
+    def test_every_poll_tells_the_receipt_which_rooms_are_watched(self):
+        """The 👀 receipt waits on this: the tasks of each poll, and whether it was answered or timed out."""
+        watched = {"id": "t1", "channel_id": "!r:hs", "channel_kind": "room", "watch_mode": "observe", "mentions_you": "false"}
+        outcomes = [None, TimeoutError("The read operation timed out"), None]
+        with _Loop(self.gw, poll_raises=outcomes, advance=1.0) as loop, \
+                patch.object(self.gw._WATCHED_ROOMS, "heard") as heard:
+            loop.served = [[watched]]
+            loop._alive = [True] * 3 + [False]
+            loop.run()
+        self.assertEqual([(list(c.args[0]), c.args[1]) for c in heard.call_args_list],
+                         [([watched], True), ([], False), ([], True)])
+
     def test_a_grace_timeout_after_an_outage_is_not_the_recovery(self):
         import urllib.error
         outcomes = [urllib.error.URLError("no route"),

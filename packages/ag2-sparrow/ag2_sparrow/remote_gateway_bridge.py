@@ -349,6 +349,7 @@ from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
 from . import health_command, installed_package
+from . import default_observer
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -13071,6 +13072,10 @@ def _settle_proactive_room() -> None:
         _log("proactive room: another bridge is primary — this one carries no proactive room")
 
 
+# Told of every poll by the loop; the 👀 receipt reads it, so it leaves no mark in a room watched quietly.
+_WATCHED_ROOMS = default_observer.RoomWatch()
+
+
 def _react_sender(timeout: int = 10):
     """The 👀 receipt's room-verb call. Lives here because the room-verb
     endpoint surface is frozen to this adapter edge, not to sparrow modules."""
@@ -13129,14 +13134,14 @@ def _maybe_start_event_channel() -> None:
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on
-        # would react in shared rooms. Wrapped OUTERMOST, chain-transparent.
+        # would react in shared rooms; never in one watched quietly. Wrapped OUTERMOST, chain-transparent.
         if (str(os.environ.get("SPARROW_OBSERVE_REACT", "")).strip().lower()
                 in ("1", "true", "yes", "on")):
             mxid = os.environ.get("AGENT_MXID") or os.environ.get("AGENT_ID")
             if mxid:
                 from .default_observer import ReactObserverHandler
                 handler = ReactObserverHandler(handler, _react_sender(), mxid,
-                                               log=_log)
+                                               log=_log, watch=_WATCHED_ROOMS)
             else:
                 _log("react-observer: AGENT_MXID/AGENT_ID unset — observed-receipt off")
         consumer = EventConsumer(inbox, handler)
@@ -13796,6 +13801,7 @@ def main() -> int | None:
             added = False
             pending_ack = []
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
+            _WATCHED_ROOMS.heard(tasks, answered)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.
