@@ -241,6 +241,29 @@ class StillOpen(unittest.TestCase):
                         self.assertEqual((code, self.lines()), (cli.REPLY_POSTED, [self.body(still_open.WAIT_LINE, sender)]), said)
                         self.assertFalse((self.results / f"{tid}.txt").exists(), "the item stays open")
 
+    def test_a_message_nobody_can_parse_stays_open_and_stops_nobody_elses_line(self):
+        deep = "[" * 60000
+        for n, (name, text, extra) in enumerate((
+                ("a broken link", f"[x](http://[broken) {still_open.WAIT_LINE}", ""),
+                ("a broken link in HTML", f'<a href="http://[broken">x</a> {still_open.WAIT_LINE}', ""),
+                ("a host that is none", f"[x](http://a\u2100b.org/) {still_open.WAIT_LINE}", ""),
+                ("a character number too long to read", f"&#{'9' * 5000}; {still_open.WAIT_LINE}", ""),
+                ("a quote nested too deep", f"[s.space reply context; x] {deep}", ""),
+                ("a reply nested too deep", f"[s.space reply context; x] {deep}", "reply_to_event: $q\n"))):
+            for sender in (ASKER, self.PERSON):
+                with self.subTest(name, sender=sender):
+                    self.clear()
+                    late, (bad, after) = still_open.OVERDUE_S + 60, (f"task-178495{n}000{k}{len(sender):02}" for k in (1, 2))
+                    self.task(bad, sender=sender, text=text, extra=extra, age=late + 60)
+                    self.task(after, sender="@lee:example.org", age=late)
+                    self.assertEqual(self.sweep(), 2)
+                    self.assertEqual(sum("@lee:example.org" in line for line in self.lines()), 1)
+                    self.assertEqual({i["task_id"] for i in still_open.list_open_tasks(self.tasks, self.results)}, {bad, after})
+                    self.clear()
+                    self.task(bad, sender=sender, text=text, extra=extra)
+                    self.assertEqual((self.wait(bad)[0], len(self.lines())), (cli.REPLY_POSTED, 1))
+                    self.assertFalse((self.results / f"{bad}.txt").exists(), "not closed")
+
     def test_a_senders_name_counts_for_its_own_address_alone(self):
         for n, (to, name, bare) in enumerate(((ASKER, "Dot", True), (ASKER, "Muse Agent", False), (AGENT, "Dot", False), (AGENT, "Muse Agent", True))):
             with self.subTest(to=to, name=name):

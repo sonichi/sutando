@@ -128,15 +128,16 @@ def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> str:
 
 def _line_in(task_file: Path, result_dir: Path) -> "tuple[str, bool]":
     """(what a message says when it is one of these lines and nothing else but a mention before it, True); ("", False)
-    for any other. A member link before the line whose label is not known to be a name is the sender's own words:
-    then (the whole message, False), so that two agents whose names nobody here knows stop repeating it too."""
-    words = " ".join(_SHAPING.sub("", html.unescape(own_words(task_file))).split())
+    for any other, one that cannot be parsed included. A member link before the line whose label is not known to be a
+    name is the sender's own words: then (the whole message, False), so that two agents whose names nobody here knows
+    stop repeating it too."""
     try:
+        words = " ".join(_SHAPING.sub("", html.unescape(own_words(task_file))).split())
         h = task_io.attested_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
-    except OSError:
+        names = {**task_hold.agent_name(result_dir), h.get("user_id") or "": h.get("sender_name") or ""}
+        rest, mention = _lead_mention(words, {_called(who): name for who, name in names.items()})
+    except (OSError, ValueError):  # a link or a character number nobody can read
         return "", False
-    names = {**task_hold.agent_name(result_dir), h.get("user_id") or "": h.get("sender_name") or ""}
-    rest, mention = _lead_mention(words, {_called(who): name for who, name in names.items()})
     line = _plain(rest)
     return ("", False) if line not in _LINES else (line, True) if mention else (_plain(words), False)
 
