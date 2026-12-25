@@ -207,7 +207,7 @@ def main() -> int:
     texts = [t for _c, t in posts]
     check("e) clean prose is delivered to the guild", (GUILD, "weekly summary") in posts, repr(posts))
     check("e) the refusal notice names no local path",
-          any("report.png" in t for t in texts) and not any("/Users/" in t for t in texts), repr(posts))
+          "I couldn't attach a file to this message." in texts and not any("report" in t for t in texts) and not any("/Users/" in t for t in texts), repr(posts))
 
     sendable = lambda p: (db._ATTACH_SEND, p)  # noqa: E731
     chart = Path(tempfile.mkdtemp(prefix="proactive-destguard-file-")) / "chart.png"
@@ -225,12 +225,12 @@ def main() -> int:
                       classify=refused)
     texts = [t for _c, t in posts]
     check("g) dm-fallback: clean prose is delivered and its refusal notice names no path",
-          (GUILD, "weekly summary") in posts and any("report.png" in t for t in texts)
+          (GUILD, "weekly summary") in posts and "I couldn't attach a file to this message." in texts and not any("report" in t for t in texts)
           and not any("/Users/" in t for t in texts), repr(posts))
 
     src = (REPO / "src" / "discord-bridge.py").read_text()
     check("the bridge delegates to the shared guard and notice policy",
-          "guard_proactive_for_destination(" in src and "attachment_notice_name(" in src)
+          "guard_proactive_for_destination(" in src and "file_left_out_line(" in src)
     check("no redirect target's refusal notice interpolates the raw path",
           'target_ch, f"(file not allowed: {fpath})")' not in src and '_put(f"(file not allowed: {fpath})")' not in src
           and '.send(f"(file not allowed: {fpath})")' not in src)

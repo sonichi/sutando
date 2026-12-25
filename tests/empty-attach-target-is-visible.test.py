@@ -67,7 +67,7 @@ def main() -> int:
     dblock = discord[discord.find("# Send files (allowlist-gated"):][:1400]
     check("elif not fpath:" in dblock,
           "3) discord-bridge branches on an empty target BEFORE the isfile test")
-    check("no path" in dblock and "await _say(" in dblock.split("elif not fpath:")[1][:400],
+    check("NO_FILE_NAMED" in dblock and "await _say(" in dblock.split("elif not fpath:")[1][:400],
           "3) and that branch sends to the channel, not just print()")
     check(dblock.find("elif not fpath:") < dblock.find("elif not os.path.isfile(fpath):"),
           "3) ordering: the empty case is decided before the prose-quotation case")

@@ -51,6 +51,7 @@ USAGE = "Usage: python3 src/dm-result.py 'text' | --file path"
 # roots that discord-bridge had; the shared import fixes that drift.
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
+from policy.egress.result import NOT_ALLOWED, file_left_out_line  # noqa: E402
 from policy.egress.attachment import (  # noqa: E402
     is_path_sendable as _is_path_sendable,
     SEND_ALLOWED_PREFIXES as _SEND_ALLOWED_PREFIXES,
@@ -242,7 +243,7 @@ def send_dm(text: str, ended: "list | None" = None, begin=lambda: None) -> bool:
 
     # Tell the RECIPIENT, not just the log. The comment that used to sit here
     # claimed "same security signal as discord-bridge", and that parity did not
-    # exist: discord-bridge.py sends `(file not allowed: <path>)` into the
+    # exist: discord-bridge.py sends a line about it into the
     # channel, while this path logged to stderr only. So an attachment could
     # silently never arrive — body delivered, task archived, nothing anywhere
     # telling the recipient a file was meant to be there.
@@ -260,16 +261,8 @@ def send_dm(text: str, ended: "list | None" = None, begin=lambda: None) -> bool:
     #     meant to attach and the policy refused. That one the recipient needs.
     blocked = [p for p in rejected_files if os.path.isfile(p)]
     if blocked:
-        # The path itself is NOT echoed. discord-bridge prints it, but a
-        # rejected marker is by definition outside the allowlist and could be
-        # attacker-chosen if a marker ever reaches a result body from untrusted
-        # input. The count plus the reason tells the recipient an attachment was
-        # dropped without echoing an arbitrary string back out; paths stay in
-        # stderr above.
-        plural = "" if len(blocked) == 1 else "s"
-        notice = ("_({} attachment{} not sent — outside the send allowlist; "
-                  "path{} in the dm-result log)_").format(
-                      len(blocked), plural, plural)
+        # Neither path nor name: the marker could have come from untrusted input. Both are in stderr above.
+        notice = file_left_out_line(None, NOT_ALLOWED, False)
         clean_text = f"{clean_text}\n\n{notice}" if clean_text else notice
 
     # An all-marker / all-whitespace body becomes empty after strip.

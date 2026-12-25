@@ -173,7 +173,7 @@ from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
     engage_rulebook,
 )
-from policy.egress.result import (attachment_notice_name, collaborator_attachments_allowed,  # noqa: E402
+from policy.egress.result import (NO_FILE_NAMED, NOT_ALLOWED, collaborator_attachments_allowed, file_left_out_line,  # noqa: E402
                                   guard_proactive_for_destination, guard_result_for_tier,
                                   request_words, resolve_route_tier)
 
@@ -5298,9 +5298,7 @@ async def poll_results():
                         elif not fpath:
                             # EMPTY target = malformed, not a prose quotation.
                             # Unsurfaced, a file-only result retires with no output.
-                            await _say(
-                                channel,
-                                "(a file marker in this reply had no path — nothing attached)")
+                            await _say(channel, NO_FILE_NAMED)
                             print("  [file marker with EMPTY path — malformed, surfaced]", flush=True)
                         elif not os.path.isfile(fpath):
                             # Prose-quoted `[file:/path]` substrings extract
@@ -5308,7 +5306,9 @@ async def poll_results():
                             # operator visibility; don't surface to the user.
                             print(f"  [file marker, file not found — likely a prose quotation]: {fpath}", flush=True)
                         else:
-                            await _say(channel, f"(file not allowed: {fpath})")
+                            await _say(channel, file_left_out_line(
+                                fpath, NOT_ALLOWED, _guard_tier == "owner" and channel is send.place
+                                and isinstance(channel, discord.DMChannel)))
                             print(f"  REJECTED file (not in allowlist): {fpath}", flush=True)
 
                     # Mark delivered BEFORE the archive runs. If we
@@ -5770,10 +5770,7 @@ async def poll_proactive():
                                                 flush=True,
                                             )
                                         elif _outcome == _ATTACH_EMPTY:
-                                            await discord_one_try.post(
-                                                _target_ch,
-                                                "(a file marker in this reply had no path"
-                                                " — nothing attached)")
+                                            await discord_one_try.post(_target_ch, NO_FILE_NAMED)
                                             print("  [proactive channel-redirect] file marker "
                                                   "with EMPTY path — malformed, surfaced",
                                                   flush=True)
@@ -5782,7 +5779,7 @@ async def poll_proactive():
                                             # here reads as a successful attach.
                                             await discord_one_try.post(
                                                 _target_ch,
-                                                f"(file not allowed: {attachment_notice_name(fpath, _dest_tier)})")
+                                                file_left_out_line(fpath, NOT_ALLOWED, _dest_tier == "owner"))
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
                                                 f"(not in allowlist): {fpath}",
@@ -5848,7 +5845,7 @@ async def poll_proactive():
                                 # See poll_results — log only, no user noise.
                                 print(f"  [proactive] file marker, file not found: {fpath}", flush=True)
                             else:
-                                await discord_one_try.post(dm, f"(file not allowed: {fpath})")
+                                await discord_one_try.post(dm, file_left_out_line(fpath, NOT_ALLOWED, True))
                                 _sent_any = True  # pragma: no cover
                                 print(f"  [proactive] REJECTED file: {fpath}", flush=True)
                         print(f"  [proactive] sent to {owner_id}: {clean_text[:80]}")
@@ -6144,14 +6141,11 @@ async def _forward(f: Path, size: int) -> None:
                             # See poll_results — log only, no user noise.
                             print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
                         elif _outcome == _ATTACH_EMPTY:
-                            await _put(
-                                "(a file marker in this reply had no path"
-                                " — nothing attached)")
+                            await _put(NO_FILE_NAMED)
                             print("  [dm-fallback channel-redirect] file marker with "
                                   "EMPTY path — malformed, surfaced", flush=True)
                         elif _outcome == _ATTACH_REFUSED:
-                            await _put("(file not allowed: "
-                                f"{attachment_notice_name(fpath, _fb_tier)})")
+                            await _put(file_left_out_line(fpath, NOT_ALLOWED, _fb_tier == "owner"))
                             print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
                 except Exception as e:
                     print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)

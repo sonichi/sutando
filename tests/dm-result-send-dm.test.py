@@ -442,7 +442,7 @@ def test_blocked_attachment_is_announced_to_the_recipient():
             msg_calls = [c for c in transport.calls if "/messages" in c["url"]]
             assert len(msg_calls) == 1
             body = msg_calls[0]["body"]["content"]
-            assert "not sent" in body, (
+            assert "I couldn't attach a file to this message." in body, (
                 f"a blocked attachment must be announced; body was {body!r}")
             assert "Here you go:" in body, "the real body must survive"
             assert real_but_blocked not in body, (
@@ -480,7 +480,7 @@ def test_missing_path_stays_silent_like_discord_bridge():
         msg_calls = [c for c in transport.calls if "/messages" in c["url"]]
         assert len(msg_calls) == 1
         body = msg_calls[0]["body"]["content"]
-        assert "not sent" not in body, (
+        assert "couldn't attach" not in body, (
             f"a non-existent path is a prose quotation — no notice; got {body!r}")
 
     _with_access_json(

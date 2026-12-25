@@ -88,6 +88,7 @@ RESULTS_DIR = REPO / "results"
 # Discord would happily send was silently dropped from a Telegram reply.
 # Telegram inherits the complete canonical policy with no extra roots.
 from policy.egress.attachment import is_path_sendable as _is_path_sendable  # noqa: E402
+from policy.egress.result import NO_FILE_NAMED, NOT_ALLOWED, file_left_out_line  # noqa: E402
 
 
 # --- Config loading (independent of _is_path_sendable above) ---
@@ -267,6 +268,16 @@ def _resolve_proactive_owner_id(env_override: str | None, access_data: dict) -> 
     if tofu_owner is not None and tofu_owner in allow_list:
         return str(tofu_owner)
     return str(allow_list[0])
+
+
+def _owner_reads_alone(chat_id) -> bool:
+    """A private chat has its person's id, a group has another one."""
+    try:
+        access = json.loads(ACCESS_FILE.read_text())
+    except (OSError, ValueError):
+        access = {}
+    owner = _resolve_proactive_owner_id((config_get_env_first("SUTANDO_DM_OWNER_ID", "") or "").strip(), access)
+    return owner is not None and str(chat_id) == str(owner)
 
 
 def tofu_onboard(sender_id, username):
@@ -462,12 +473,12 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
             else:
                 print(f"  Send file failed: {fpath}", flush=True)
         elif os.path.isfile(fpath):
-            say(f"(file access denied: {fpath})")
+            say(file_left_out_line(fpath, NOT_ALLOWED, _owner_reads_alone(chat_id)))
             print(f"  BLOCKED file: {fpath}")
         elif not fpath:
             # An EMPTY target is malformed, not a prose quotation — surface it,
             # or a file-only result is retired with zero user-visible output.
-            say("(a file marker in this reply had no path — nothing attached)")
+            say(NO_FILE_NAMED)
             print("  file marker with EMPTY path — malformed, surfaced", flush=True)
         else:
             # Prose-quoted `[file:/path]` substrings extract as markers

@@ -100,6 +100,17 @@ def main() -> int:
           and name("/tmp/run/out.log", None) == "out.log"
           and name("", "other") == "(unnamed file)")
 
+    line = guard.file_left_out_line
+    check("a line about a file that is left out never has its folder; its name is only for the owner alone",
+          line("/Users/someone/x/a  report.png", guard.NOT_ALLOWED, True) == "I couldn't attach a report.png: I'm not allowed to send it."
+          and line("C:\\Users\\someone\\report.png", guard.NOT_FOUND, True) == "I couldn't attach report.png: I can't find it."
+          and line("/Users/someone/x/report.png", guard.NOT_ALLOWED, False) == "I couldn't attach a file to this message."
+          and line(None, guard.NOT_FOUND, False) == "I couldn't attach a file to this message.")
+    inside = ("team", "tier", "marker", "non-owner", "suppress", "record", "withheld", "review", "deliver", "path", "allowlist")
+    for text in (guard.TEAM_LEAK_RESULT, guard.TEAM_LEAK_RESULT_MARKER, guard.TEAM_LEAK_RESULT_UNSAVED,
+                 guard.TEAM_SUPPRESS_RESULT, guard.NO_FILE_NAMED):
+        check(f"no internal word in {text[:40]!r}", not [w for w in inside if w in text.lower()])
+
     print()
     if FAILURES:
         print(f"FAIL — {len(FAILURES)} check(s)")
