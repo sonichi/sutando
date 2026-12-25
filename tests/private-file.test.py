@@ -1021,7 +1021,21 @@ class UnlistedNames(Case):
         self.assertEqual((done, len(win.set), err), (private_file.Repair(removed=(GROUP,)), 1, ""))
         self.assertEqual(self.modes(*names), [0o600] * 3)
         self.assertEqual(win.asked, [[str(self.app / n) for n in (
-            "workspace/.codex-sutando", "sparrow/agents/one/codex-home", "sparrow/agents/two/codex-home")]])
+            "workspace/.codex-sutando", "workspace", "sparrow/agents/one", "sparrow/agents/two",
+            "sparrow/agents/one/codex-home", "sparrow/agents/two/codex-home")]])
+
+    def test_every_folder_the_app_keeps_a_credential_in_can_hold_the_second_name(self):
+        for names in (("channels/ag2space/.env", "workspace/agents/helper.bridge/channels/ag2space/.env"),
+                      ("workspace/.claude-sutando/.credentials.json", "sparrow/agents/one/claude-config/.credentials.json"),
+                      ("workspace/state/agent-api.token", "workspace/state/metering/relay-token"),
+                      ("accounts/codex/0123.json", "accounts/codex-local/fedc/0123.json", "sparrow/agents/one/mcp.json"),
+                      ("onboarding/device-secret", "cloud-ssh/token.made-up", "connect-delivery/primary.json",
+                       "workspace/agent-instances/one/config.env", "workspace/.env")):
+            with self.subTest(names=names):
+                first = self.file(*names)
+                done, win, err = self.run_repair(first)
+                self.assertEqual((done, len(win.set), err), (private_file.Repair(removed=(GROUP,)), 1, ""))
+                self.assertEqual(self.modes(*names), [0o600] * len(names))
 
     def test_a_name_in_a_folder_that_is_not_a_sign_in_folder_leaves_the_file_alone_and_says_so(self):
         names = ("channels/ag2space/.env", "engine/copy/.env")
@@ -1041,12 +1055,15 @@ class UnlistedNames(Case):
 
     def test_sign_in_folders_are_the_files_own_then_the_ones_found_by_listing(self):
         for folder in ("channels/ag2space", "channels/other", "sparrow/agents/b/codex-home",
-                       "sparrow/agents/a/codex-home", "sparrow/agents/c/not-codex", "workspace/state/auth"):
+                       "sparrow/agents/a/codex-home", "sparrow/agents/c/not-codex", "workspace/state/auth",
+                       "workspace/agents/seat.bridge/channels/ag2space", "workspace/agents/seat.bridge/channels/other",
+                       "workspace/agents/not-a-seat/channels/ag2space", "sparrow/agents/a/claude-config", "engine/copy"):
             (self.app / folder).mkdir(parents=True)
         own = self.app / "channels" / "ag2space" / ".env"
         self.assertEqual(private_file.sign_in_folders(own, [str(self.app), ""]), [str(self.app / f) for f in (
-            "channels/ag2space", "channels/other", "workspace/state/auth", "sparrow/agents/a/codex-home",
-            "sparrow/agents/b/codex-home")])
+            "channels/ag2space", "channels/other", "workspace/agents/seat.bridge/channels/ag2space", "workspace",
+            "workspace/state", "workspace/state/auth", "sparrow/agents/a", "sparrow/agents/b", "sparrow/agents/c",
+            "sparrow/agents/a/codex-home", "sparrow/agents/b/codex-home", "sparrow/agents/a/claude-config")])
         self.assertEqual(private_file.sign_in_folders(own, []), [str(own.parent)])
 
     def test_the_answer_windows_gives_for_a_files_names_is_read_entry_by_entry(self):

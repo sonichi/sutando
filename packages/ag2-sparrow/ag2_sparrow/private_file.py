@@ -31,9 +31,14 @@ PROBLEMS_NAME = "private-file-problems.jsonl"
 PROBLEMS_KEPT = 50
 APP_DATA_ENV = "SUTANDO_APP_SUPPORT"
 CREATE_TRIES = 8
-# Where the app keeps sign-in files under its data folder: the folders a second name can be in.
-SIGN_IN_FOLDERS = ("channels/*", "workspace/.claude-sutando/channels/*", "workspace/.codex-sutando",
-                   "workspace/state/auth", "sparrow/agents/*/codex-home")
+# Every folder the app keeps a credential file in, under its data folder: where a second name
+# of one can be. Kept the same as the list of files the app repairs when it starts.
+SIGN_IN_FOLDERS = (
+    "channels/*", "workspace/.claude-sutando/channels/*", "workspace/agents/*.bridge/channels/ag2space",
+    "workspace", "workspace/state", "workspace/state/auth", "workspace/state/metering",
+    "workspace/agent-instances/*", "workspace/.codex-sutando", "workspace/.claude-sutando",
+    "onboarding", "cloud-ssh", "connect-delivery", "accounts/codex", "accounts/codex-local/*",
+    "sparrow/agents/*", "sparrow/agents/*/codex-home", "sparrow/agents/*/claude-config")
 NO_ROOT = "the app's data folder is not known"
 UNLISTED = "Windows would not list its names here, and not all were found in the app's sign-in folders"
 
