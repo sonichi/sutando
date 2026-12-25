@@ -353,6 +353,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`tmux_probe.py`** — Tri-state tmux session probe shared by every core-liveness reader.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
 - **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
+- **`tried_time.py`** — How long a message has been tried: the one rule for every sender that gives a message up after some time.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.
@@ -396,6 +397,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
+- **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
 - **`worker_lane.py`** — A pool worker's own agent served by a gateway bridge: the wiring every bridge entry point installs.
 - **`workspace_default.py`** — Canonical workspace-directory resolution for Sutando services.

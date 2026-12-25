@@ -142,14 +142,16 @@ class OwnMessage(unittest.TestCase):
                 self.assertEqual([e["state"] for e in gb._load_lost_replies().values()], ["told"])
                 self.assertEqual(len(self.lane.posts), 2, "something was said about the notice")
 
-    def test_the_notice_itself_is_sent_once_when_it_stays_unclear(self):
+    def test_the_notice_itself_is_sent_once_more_when_it_stays_unclear(self):
         self.answers = ["lost after"] * 9
         self.write()
         self.drain(60)
-        self.assertIsNotNone(self.told())
+        self.assertTrue(self.told().startswith("I couldn't confirm"))
+        self.drain(3 * 3600, 60)
+        self.assertTrue(self.told().startswith("You may have read this already"))
         self.drain(3 * 3600, 60)
         self.assertIsNone(self.told())
-        self.assertEqual((len(self.lane.posts), len(self.room)), (2, 2))
+        self.assertEqual((len(self.lane.posts), len(self.room)), (3, 3))
         self.assertEqual([e["state"] for e in gb._load_lost_replies().values()], ["unknown"])
 
     def test_no_connection_and_each_known_refusal_are_tried_again_and_arrive_once(self):
@@ -172,7 +174,7 @@ class OwnMessage(unittest.TestCase):
         self.assertIn("I couldn't confirm that", self.told())
 
     def test_a_message_that_surely_never_arrived_is_said_so(self):
-        for answers in ([401] * 9, ["offline"] * 9999):
+        for answers in ([401] * 9999, ["offline"] * 9999):
             with self.subTest(answers=answers[0]):
                 self.setUp()
                 self.answers = answers
@@ -183,19 +185,6 @@ class OwnMessage(unittest.TestCase):
                 self.assertEqual(self.lane.where("proactive-1"), "undelivered")
                 self.assertRegex(self.told(), r"I couldn't get one of my messages, .*, through to the server, so it "
                                               r"probably never arrived\.\n\nI still have the text")
-
-    def test_hours_without_a_network_leave_a_refusal_its_tries(self):
-        down = [True]
-        self.lane.respond = lambda _p: (_ for _ in ()).throw(
-            urllib.error.URLError(ConnectionRefusedError(61, "refused")) if down[0] else http(401))
-        self.write()
-        self.drain(3 * 3600, 60)
-        down[0], before = False, len(self.lane.posts)
-        for _ in range(40):
-            with contextlib.suppress(urllib.error.HTTPError):
-                self.drain(900, 900)
-        self.assertEqual(len(self.lane.posts) - before, provider.SIGN_IN_REFUSAL_ATTEMPTS)
-        self.assertEqual(self.item()["reason"], "permanent-refusal")
 
     def test_a_room_is_linked_only_for_an_owner_shown_to_be_in_it_and_nothing_is_quoted(self):
         room = "!Elsewhere:ag2.space"
@@ -215,7 +204,7 @@ class OwnMessage(unittest.TestCase):
     def test_a_file_for_a_room_the_owner_is_not_in_is_only_counted(self):
         room = "!Elsewhere:ag2.space"
         self.rooms = {room: (pl.AGENT,)}
-        for reason, words in (("HTTP 502", "I couldn't confirm that a file for one of my messages, written "),
+        for reason, words in ((gb._MAYBE_SENT, "I couldn't confirm that a file for one of my messages, written "),
                               ("HTTP 413", "I couldn't send a file for one of my messages, written ")):
             with self.subTest(reason), mock.patch.object(gb, "_upload_attachment", lambda *_a: (False, reason)), \
                     mock.patch.object(gb, "_guard_proactive_for_room", lambda _n, _t, body, _r: (body, False)):
@@ -245,16 +234,28 @@ class OwnMessage(unittest.TestCase):
         self.assertIn("- One of my answers\n- One of my messages\n\nI still have the texts", lost)
         self.assertIn("- One of my messages\n- 2 files for one of my messages", unclear)
 
-    def test_a_note_that_cannot_be_kept_leaves_the_file_waiting_and_unsent(self):
-        self.answers = ["lost after"] * 999
-        self.write()
-        with mock.patch.object(gb, "_change_lost_replies", return_value=False):
-            self.drain(1500)
-        self.assertEqual(self.lane.where("proactive-1"), "pending")
-        sent = len(self.lane.posts)
-        self.drain(60)
-        self.assertEqual((self.lane.where("proactive-1"), len(self.lane.posts)), ("undelivered", sent))
-        self.assertIn("one of my messages", self.told())
+    def test_a_list_that_cannot_be_used_holds_no_message_and_the_owner_is_told_later(self):
+        """Unreadable or unwritable: the message is set aside at once, and a restart does not forget it."""
+        read, write = gb._read_record, gb._durable_write
+        def unreadable(path, *a):
+            return None if path == gb.LOST_REPLIES_FILE else read(path, *a)
+        def unwritable(path, text):
+            return False if path == gb.LOST_REPLIES_FILE else write(path, text)
+        for broken in (mock.patch.object(gb, "_read_record", unreadable), mock.patch.object(gb, "_durable_write", unwritable)):
+            with self.subTest(broken.new.__name__):
+                self.setUp()
+                self.answers = ["lost after"]
+                self.write()
+                with broken:
+                    self.drain(60)
+                    self.assertEqual((self.lane.where("proactive-1"), len(self.lane.posts)), ("undelivered", 1))
+                    gb._LOST_UNSAVED.clear()                            # the process ends; its file stays
+                    gb._LOST_UNSAVED_READ = False
+                    gb._keep_lost("later", {"own": True, "gave_up_at": self.now, "agent": "", "owner": ""}, "later")
+                self.assertIn("one of my messages", self.told())
+                self.assertEqual(set(gb._load_lost_replies()) - {"later"}, {self.item()["item_id"].replace("~", "-")})
+                self.assertIn("later", gb._load_lost_replies())
+                self.assertEqual(len(self.lane.posts), 1)
 
     def test_a_stop_in_the_middle_of_the_send(self):
         for down in (400, 3000):
@@ -281,7 +282,7 @@ class OwnMessage(unittest.TestCase):
         self.assertRegex(self.room[0], r"\A\(written (at|on) .+\)\n\n" + BODY)
 
     def test_a_file_that_did_not_go_out_is_named(self):
-        for reason, words in (("HTTP 502", r"I couldn't confirm that a file for one of my messages, written .*, arrived\."),
+        for reason, words in ((gb._MAYBE_SENT, r"I couldn't confirm that a file for one of my messages, written .*, arrived\."),
                               ("HTTP 413", r"I couldn't send a file for one of my messages, written ")):
             with self.subTest(reason), mock.patch.object(gb, "_upload_attachment", lambda *_a: (False, reason)):
                 self.setUp()
@@ -320,24 +321,9 @@ class OwnMessage(unittest.TestCase):
             self.drain(5)
         self.assertEqual(self.room, [BODY])
 
-    def test_the_core_module_counts_refusals_the_same_way(self):
-        spec = importlib.util.spec_from_file_location("core_outbox", Path(gb.__file__).parents[3] / "src" / "outbox.py")
-        core = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {"core_outbox": core}), \
-                mock.patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
-            spec.loader.exec_module(core)
-        for module in (core, outbox):
-            root = Path(tempfile.mkdtemp(dir=ISO))
-            module._write_item(root, "i", {"item_id": "i", "status": "READY"})
-            self.assertEqual((module.note_refusal(root, "i"), module.note_refusal(root, "i")), (1, 2))
-            module.park_item(root, "i", "permanent-refusal")
-            self.assertTrue(module.requeue_item_with_epoch(root, "i", reset_attempts=True))
-            self.assertNotIn("refusals", module.read_item(root, "i"))
-
 
 # What each answer to a room send proves. `sent`: how often a server that always answers so gets the message.
-NEVER_LEFT = "no connection was made: tried again for a day"
-A_FEW = "the gateway's own refusal, word for word: a few tries"
+NEVER_LEFT = "no connection was made, or the gateway's own refusal, word for word: tried again for a day"
 UNCLEAR = "may have been posted: sent once, the owner is told"
 NETWORK = [
     (urllib.error.URLError(ConnectionRefusedError(61, "refused")), NEVER_LEFT),
@@ -369,15 +355,13 @@ class WhatAnAnswerProves(unittest.TestCase):
             return UNCLEAR
         except provider.ProviderPermanentRefused:
             return "ends"
-        except provider.ProviderBoundedRefused:
-            return A_FEW
         except provider.ProviderRefused:
             return NEVER_LEFT
         return "delivered"
 
     def test_every_status(self):
         for code in range(300, 600):
-            self.assertEqual(self.verdict(http(code)), A_FEW if code in KNOWN else UNCLEAR, code)
+            self.assertEqual(self.verdict(http(code)), NEVER_LEFT if code in KNOWN else UNCLEAR, code)
             for body in (b"", b"<html>slow down</html>", b"[]", b"{", b'{"status": 429}', b'{"error": ""}',
                          b'{"error": {"code": 1015}}', b"\xff",
                          b'{"error": "rate limit exceeded"}', b'{"error": "forbidden"}', b'{"error": "Unauthorized"}',
@@ -409,7 +393,7 @@ class WhatAnAnswerProves(unittest.TestCase):
                 ("429 from a hop", b"HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", UNCLEAR),
                 ("429 with a reason", REFUSED_429, UNCLEAR),
                 ("the gateway's refused sign-in", b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 25\r\n\r\n'
-                                                  b'{"error": "unauthorized"}', A_FEW)):
+                                                  b'{"error": "unauthorized"}', NEVER_LEFT)):
             with self.subTest(name), socket.create_server(("127.0.0.1", 0)) as server:
                 got = []
 

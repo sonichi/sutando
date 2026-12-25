@@ -52,7 +52,8 @@ class DesignAClaimBackend:
     def __init__(self, root: Path, reclaim_ttl_s: float = 300.0,
                  retry_schedule: Optional[outbox.RetrySchedule] = None,
                  clock=time.time, republish_delivered: bool = True,
-                 replace_refused: Optional[Callable[[str], Optional[str]]] = None):
+                 replace_refused: Optional[Callable[[str], Optional[str]]] = None,
+                 marks_refused: bool = True):
         self.root = Path(root)
         self.reclaim_ttl_s = reclaim_ttl_s
         self.retry_schedule = retry_schedule
@@ -61,6 +62,7 @@ class DesignAClaimBackend:
         # Opt-in: a payload refused for good is replaced once by `replace_refused(stored)` and
         # retried as any failure is; with no replacement left it parks as `refused_for_good()`.
         self.replace_refused = replace_refused
+        self.marks_refused = marks_refused      # False: such a park keeps the refusal's own reason
 
     def publish(self, item_id: str, payload: bytes, *,
                 republish_delivered: Optional[bool] = None,
@@ -182,7 +184,7 @@ class DesignAClaimBackend:
             elif terminal_reason and (self.replace_refused is None
                                       or not self._replace_refused_locked(item_id)):
                 outbox.note_attempt(self.root, item_id)
-                outbox.park_item(self.root, item_id, terminal_reason if self.replace_refused is None
+                outbox.park_item(self.root, item_id, terminal_reason if self.replace_refused is None or not self.marks_refused
                                  else refused_for_good(terminal_reason))
             else:
                 if self.retry_schedule is not None:
@@ -225,10 +227,6 @@ class DesignAClaimBackend:
         mark = d.get("dispatching")
         interrupted = isinstance(mark, dict) and mark.get("incarnation") != token.incarnation
         return (ref if isinstance(ref, str) and ref else None), interrupted
-
-    def note_refusal(self, item_id: str) -> int:
-        with outbox._item_lock(self.root, item_id):
-            return outbox.note_refusal(self.root, item_id)
 
     def _replace_refused_locked(self, item_id: str) -> bool:
         """Under the item lock and the claim: the replacement becomes the stored payload, once.

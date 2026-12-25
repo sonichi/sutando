@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 59 of them, including outbox.py and its
+canonical for those modules — currently 62 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -80,6 +80,8 @@ MAP = {
     # outbox core + its transport seam: src-canonical like send_failure_policy,
     # so the coverage gate (source = src) can see them.
     "src/outbox.py": "outbox.py",
+    # how long a message has been tried, asleep not counted: outbox imports it
+    "src/tried_time.py": "tried_time.py",
     "src/outbox_adapter.py": "outbox_adapter.py",
     # operator recovery surface; src-canonical for the same reason as outbox.py
     "src/outbox_cli.py": "outbox_cli.py",

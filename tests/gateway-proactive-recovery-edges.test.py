@@ -30,7 +30,6 @@ Run: python3 tests/gateway-proactive-recovery-edges.test.py
 """
 from __future__ import annotations
 
-import io
 import sys
 from pathlib import Path
 
@@ -143,6 +142,7 @@ def past_the_deadline(with_receipt: bool) -> None:
     die_as_restart(lane, item_id)
     backend = lane.backend()
     backend.clock = lambda: 1_000_000.0 + 86_500
+    spend(lane, item_id, 86_400.0)
     lane.respond = lambda payload: {"ok": True, "event_id": "$again"}
     for _ in range(3):
         lane.drain()
@@ -151,6 +151,14 @@ def past_the_deadline(with_receipt: bool) -> None:
     check((item.get("status"), item.get("reason")) == want and len(lane.posts) == posts,
           f"2. {label}: {want} after a restart past the deadline, no new POST "
           f"({item.get('status')}, {item.get('reason')}, {len(lane.posts) - posts} new)")
+
+
+def spend(lane, item_id: str, seconds: float) -> None:
+    """As if the item had been tried for `seconds`: only time spent trying counts."""
+    root = lane.results / ".outbox-ag2space-proactive"
+    item = vendored.read_item(root, item_id)
+    item["retry"]["spent_s"] = seconds
+    vendored._write_item(root, item_id, item)
 
 
 def crash_after_final_refusal() -> None:
@@ -162,7 +170,8 @@ def crash_after_final_refusal() -> None:
     for t in (0, 2, 6, 14):
         now[0] = 2_000_000.0 + t
         lane.drain()
-    now[0] = 2_000_000.0 + 86_401
+    now[0] = 2_000_000.0 + 30
+    spend(lane, gb._proactive_item_id("proactive-3", "three"), 86_399.0)
     real = vendored.clear_dispatching
 
     def die(*a, **k):

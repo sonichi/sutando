@@ -110,6 +110,20 @@ with tempfile.TemporaryDirectory() as td:
     check(5 <= sends <= 30,
           f"backoff honoured: {sends} sends across ~600 one-second passes")
 
+# ── a computer asleep past the window: set aside at the next claim, not sent late ───
+with tempfile.TemporaryDirectory() as td:
+    rd = Path(td) / "results"
+    rd.mkdir()
+    clock = [1000.0]
+    srd.result_backend(rd).clock = lambda: clock[0]
+    for _ in range(5):
+        srd.failed(rd, srd.claim_for_send(rd, "task-asleep"))
+        clock[0] += 31
+    check(not srd.is_parked(rd, "task-asleep"), "five refusals in the window: still tried")
+    clock[0] += 9 * 3600
+    check(srd.claim_for_send(rd, "task-asleep") is None and srd.is_parked(rd, "task-asleep"),
+          "nine hours asleep: the window is wall-clock time, so the claim sets it aside unsent")
+
 # ── three-state mapping for Slack send outcomes ────────────────────────────
 r = srd.receipt_for_send(True, _Resp(200, {"ok": True, "ts": "111.222"}))
 check(r.outcome is RO.CONFIRMED and r.receipt_id == "111.222",

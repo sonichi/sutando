@@ -35,7 +35,19 @@ START = 1_800_013_800.0         # 11:50 AM UTC
 MINUTE, HOUR = 60.0, 3600.0
 
 
-VERIFIED_CONNECTION = gw._verified_connection
+VERIFIED_CONNECTION, REQ = gw._verified_connection, gw._req
+
+
+# The beginning of a real block page, as seen once; the rest of that page is assumed to change nothing.
+REAL_PAGE = (b'<!DOCTYPE html>\n<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->\n'
+             b'<!--[if IE 7]>    <html class="no-js ie7 oldie" lang="en-US"> <![endif]-->\n'
+             b'<!--[if IE 8]>    <html class="no-js ie8 oldie" lang="en-US"> <![endif]-->\n'
+             b'<!--[if gt IE 8]><!--> <html class="no-js" lang="en-US"> <!--<![endif]-->\n<head>\n'
+             b'<title>Attention Required! | Cloudflare</title>\n')
+
+
+def block_page(page=REAL_PAGE, code=403):
+    return urllib.error.HTTPError("https://gateway.invalid", code, "x", {"CF-RAY": "8f2c1a9b7d3e4f50-LAX"}, io.BytesIO(page))
 
 
 class Gateway:
@@ -44,7 +56,7 @@ class Gateway:
     def __init__(self):
         self.down = None                # an HTTP code, "timeout" or "empty"
         self.lands = False              # whether a failing request still lands
-        self.dead = False
+        self.dead, self.blocks = False, ("curl",)
         self.posts, self.accepted = 0, {}
         self.rooms = {ROOM: {AGENT, OWNER, "@guest:example.org"}}
         self.owner, self.members, self.dms, self.dm_trouble = OWNER, {AGENT, OWNER}, [], None
@@ -55,13 +67,18 @@ class Gateway:
         if path == "/v1/agents":
             return {"agents": [{"id": AGENT, "owner": self.owner, "owner_dm_room": OWNER_DM}]}
         self.posts += 1
-        if self.down is None or self.lands:
+        passes = self.down == "filter" and not any(w in payload["body"] for w in self.blocks)
+        if self.down is None or self.lands or passes:
             duplicate = payload["id"] in self.accepted
             self.accepted.setdefault(payload["id"], dict(payload))
         if self.down == "timeout":
             raise TimeoutError("cut")
         if self.down == "empty":
             return {}
+        if self.down == "filter" and any(w in payload["body"] for w in self.blocks):
+            raise block_page()
+        if self.down == "filter":
+            return {"ok": True, "duplicate": False}
         if self.down:
             raise urllib.error.HTTPError("https://gateway.invalid", self.down, "x", {}, io.BytesIO(b"{}"))
         return {"ok": True, "duplicate": duplicate, **({"delivery_readable": True} if self.dead else {})}
@@ -85,7 +102,8 @@ class OutageTest(unittest.TestCase):
                 _STATE=self.state, DEDUP_ALIAS_FILE=self.state / "aliases.json",
                 TASK_ROOMS_FILE=self.state / "rooms.json", TASK_MEDIA_FILE=self.state / "media.json",
                 INFLIGHT_FILE=self.state / "inflight.json", ACK_FIRST_FILE=self.state / "ack-first.json",
-                LOST_REPLIES_FILE=self.state / "lost.json",
+                _LOST_UNSAVED={}, _LOST_UNSAVED_READ=False, _BLOCKED_FOR_GOOD={}, _FILE_CORE=None,
+                LOST_REPLIES_FILE=self.state / "lost.json", BLOCKED_ANSWERS_FILE=self.state / "blocked.json",
                 GATEWAY_STATUS_FILE=self.state / "status.json",
                 GATEWAY_INSTANCE="", _INST_SUFFIX="", _DELIVERY_CORE=None, _RELAY_CORE=None,
                 _req=self.server.request, _log=self.logs.append, _empty_is_lost=lambda: True,
@@ -104,7 +122,7 @@ class OutageTest(unittest.TestCase):
         self.restart()
 
     def restart(self):
-        gw._DELIVERY_CORE = gw._PROACTIVE_CORE = None
+        gw._DELIVERY_CORE = gw._PROACTIVE_CORE = gw._FILE_CORE = None
         for core in (gw._delivery_core(), gw._delivery_core("proactive")):
             core.backend.clock = lambda: self.now
             core.provider._sleep = lambda _s: None
@@ -132,7 +150,7 @@ class OutageTest(unittest.TestCase):
         """A reply given up on, and the server answering again."""
         self.reply(**kw)
         self.server.down = 503
-        self.run_for(25 * HOUR, [kw.get("tid", TID)], step=900.0)
+        self.run_for(27 * HOUR, [kw.get("tid", TID)], step=900.0)
         self.polled()
 
     def drain(self, passes=1, step=30.0):
@@ -176,7 +194,7 @@ class OutageTest(unittest.TestCase):
                     tid = f"task-{minutes}{trouble}{lands}".lower()
                     self.reply(tid=tid)
                     self.server.down, self.server.lands, self.server.posts = trouble, lands, 0
-                    self.run_for(minutes * MINUTE, [tid], step=60.0)
+                    self.run_for(minutes * MINUTE, [tid], step=60.0 if minutes < 600 else 300.0)
                     self.restart()
                     self.server.down, back = None, self.now
                     while (self.results / f"{tid}.txt").exists() and self.now - back < HOUR:
@@ -185,6 +203,38 @@ class OutageTest(unittest.TestCase):
                     self.assertIn("The plan is A.", self.text(tid))
                     self.assertEqual(outbox.item_status(self.results / ".outbox", tid), "DELIVERED")
         self.assertEqual(self.notices(), [])
+
+    def test_a_reply_outlasts_days_asleep(self):
+        for trouble, lands in ((503, False), ("timeout", True)):
+            with self.subTest(trouble=trouble):
+                tid = f"task-asleep{lands}".lower()
+                self.reply(tid=tid)
+                self.server.down, self.server.lands = trouble, lands
+                self.run_for(5 * MINUTE, [tid], step=1.0)
+                self.now += 72 * HOUR
+                self.restart()
+                self.run_for(MINUTE, [tid], step=1.0)
+                self.server.down = None
+                self.run_for(16 * MINUTE, [tid], step=15.0)
+                self.assertEqual(outbox.item_status(self.results / ".outbox", tid), "DELIVERED")
+                self.assertIn("(written on January 15 at 11:50 AM)" if not lands else "The plan is A.", self.text(tid))
+                self.now = START
+        self.polled()
+        self.drain(2)
+        self.assertEqual((self.notices(), self.server.dms), ([], []))
+
+    def test_awake_all_day_without_a_connection_it_ends_after_a_day_and_the_owner_hears_once(self):
+        self.reply()
+        self.server.down = 503
+        self.run_for(23 * HOUR, step=120.0)
+        self.assertTrue((self.results / f"{TID}.txt").exists())
+        self.run_for(1.5 * HOUR, step=120.0)
+        self.assertFalse((self.results / f"{TID}.txt").exists())
+        self.server.down = None
+        for _ in range(3):
+            self.polled()
+            self.drain(2)
+        self.assertEqual(len(self.server.dms), 1)
 
     def test_the_pauses_grow_to_fifteen_minutes(self):
         self.reply()
@@ -288,11 +338,15 @@ class OutageTest(unittest.TestCase):
         (entry,) = gw._load_lost_replies().values()
         self.assertEqual(gw._lost_reply_line(entry, self.now), "one of my answers")
 
-    def test_a_note_that_cannot_be_saved_is_logged(self):
+    def test_a_note_that_cannot_be_kept_anywhere_is_logged_and_still_told_without_a_restart(self):
         self.reply()
         with patch.object(gw, "_durable_write", return_value=False):
             gw._note_lost_reply(TID, {"payload": "{}"}, None)
-        self.assertIn("could not be saved", self.logs[-1])
+            gw._note_lost_reply(TID, {"payload": "{}"}, None)
+        (line,) = [m for m in self.logs if "could not take it" in m]
+        self.assertIn("unless the bridge restarts first", line)
+        gw._save_unsaved_lost()
+        self.assertIn(TID, gw._load_lost_replies())
 
     def test_the_core_module_words_a_late_reply_the_same_way(self):
         spec = importlib.util.spec_from_file_location("core_outbox", REPO / "src" / "outbox.py")
@@ -380,18 +434,45 @@ class OutageTest(unittest.TestCase):
             gw._tell_lost_replies()
         self.assertEqual(self.state_of(), "queued", "an outcome that was not saved")
         self.drain(3)
-        self.assertEqual((self.server.dms, self.state_of()), ([], "unknown"))
-
-    def test_with_the_list_unreadable_the_reply_waits_to_be_noted(self):
-        gw.LOST_REPLIES_FILE.mkdir()
-        self.lose()
-        self.assertTrue((self.results / f"{TID}.txt").exists(), "moved away with nobody to be told")
-        gw.LOST_REPLIES_FILE.rmdir()
-        self.run_for(30)
-        self.assertFalse((self.results / f"{TID}.txt").exists())
+        self.assertEqual((self.server.dms, self.state_of()), ([], None), "told again before the server answered")
         self.polled()
-        self.drain(2)
-        self.assertIn(LINK, self.server.dms[0][1])
+        self.drain(3)
+        ((_room, text),) = self.server.dms
+        self.assertTrue(text.startswith("You may have read this already, I couldn't confirm"), text)
+
+    def test_with_the_list_unusable_the_reply_is_kept_aside_at_once_and_told_once_the_list_works(self):
+        write = gw._durable_write
+        for case in ("unreadable", "unwritable"):
+            for restart in (False, True):
+                with self.subTest(case=case, restart=restart):
+                    tid = f"task-{case}{restart}".lower()
+                    self.server.dms.clear()
+                    broken = case == "unwritable"
+                    if not broken:
+                        gw.LOST_REPLIES_FILE.unlink(missing_ok=True)
+                        gw.LOST_REPLIES_FILE.mkdir()
+                    with patch.object(gw, "_durable_write", lambda path, text, broken=broken: (
+                            not (broken and path == gw.LOST_REPLIES_FILE) and write(path, text))):
+                        self.lose(tid=tid)
+                        self.run_for(MINUTE, [tid])
+                        self.assertFalse((self.results / f"{tid}.txt").exists())
+                        self.assertEqual(len(list((self.results / "undelivered").glob(f"{tid}-*"))), 1)
+                        self.assertEqual(len([m for m in self.logs if tid in m and "could not take it" in m]), 1)
+                    if not broken:
+                        gw.LOST_REPLIES_FILE.rmdir()
+                    if restart:
+                        gw._LOST_UNSAVED.clear()
+                        gw._LOST_UNSAVED_READ = False
+                    self.polled()
+                    self.drain(3)
+                    self.assertEqual((len(self.server.dms), self.state_of(tid)), (1, "told"))
+                    self.assertEqual(gw._unsaved_lost_file().read_text(), "{}")
+        gw._LOST_UNSAVED_READ = False
+        for text in ("{", "[]", '{"task-x": {}}', '{"task-x": 1}'):
+            gw._unsaved_lost_file().write_text(text)
+            gw._save_unsaved_lost()
+            gw._LOST_UNSAVED_READ = False
+        self.assertNotIn("task-x", gw._load_lost_replies())
 
     def test_a_notice_is_only_ever_for_the_owner_it_was_made_for(self):
         self.lose()
@@ -421,7 +502,7 @@ class OutageTest(unittest.TestCase):
         self.owner = self.server.owner = NEXT_OWNER
         self.server.members = {AGENT, NEXT_OWNER}
         self.restart()
-        self.run_for(25 * HOUR, step=900.0)
+        self.run_for(27 * HOUR, step=900.0)
         self.polled()
         self.drain(3)
         self.assertEqual((self.server.dms, self.notices(), self.state_of()), ([], [], None))
@@ -536,40 +617,70 @@ class OutageTest(unittest.TestCase):
         self.server.down = 503
         self.run_for(MINUTE)
         self.owner = OWNER
-        self.run_for(25 * HOUR, step=900.0)
+        self.run_for(27 * HOUR, step=900.0)
         self.polled()
         self.drain(3)
         self.assertEqual((self.server.dms, self.state_of()), ([], None))
         self.assertNotIn("What is the plan?", gw.LOST_REPLIES_FILE.read_text())
 
-    def test_a_refused_notice_is_owed_again_and_only_a_confirmed_one_is_told(self):
+    def test_a_notice_refused_for_a_day_is_written_once_and_then_ended(self):
         self.lose()
         self.server.dm_trouble = 401
         self.drain(30)
-        self.assertEqual((self.server.dms, self.state_of()), ([], None))
+        self.assertEqual((self.server.dms, self.state_of()), ([], "queued"))
         self.restart()
+        self.drain(320, step=300.0)
+        self.assertEqual((self.server.dms, self.state_of()), ([], "refused"))
+        kept = gw._load_lost_replies()[TID]
+        self.assertEqual((kept["room"], kept["event_id"], kept["written"]), ("Launch", ASKED, START))
+        self.assertEqual(len(outbox.list_items(gw._proactive_outbox_root())), 1)
+        self.assertEqual(len(list((self.results / "undelivered").glob("proactive-owner-notice-*"))), 1)
+        self.assertEqual(self.notices(), [])
         self.server.dm_trouble = None
+        self.lose(tid="task-2")
         self.drain(3)
-        self.assertEqual(self.server.dms, [], "tried again at once")
-        self.now += HOUR
-        self.drain(3)
-        self.assertEqual((len(self.server.dms), self.state_of()), (1, "told"))
+        self.assertEqual((len(self.server.dms), self.state_of("task-2"), self.state_of()), (1, "told", "refused"))
 
-    def test_a_notice_whose_outcome_is_not_known_is_never_told_nor_sent_again(self):
-        for trouble in ("cut", "no id", 503):
-            with self.subTest(trouble=trouble):
-                tid = f"task-{trouble}".replace(" ", "")
-                self.server.dms.clear()
-                self.lose(tid=tid)
-                self.server.dm_trouble = trouble
-                self.drain(3)
-                self.restart()
-                self.server.dm_trouble = None
-                self.now += 3 * HOUR
-                self.polled()
-                self.drain(5)
-                self.assertEqual(self.state_of(tid), "unknown")
-                self.assertLessEqual(len(self.server.dms), 1)
+    def test_a_notice_whose_dm_moved_before_the_send_is_written_for_the_new_one(self):
+        entry = {"state": "queued", "notice": "proactive-owner-notice-x", "dm": "!old:example.org", "published": True}
+        item = {"item_id": "proactive-owner-notice-x~1", "status": "PARKED", "reason": gw._DESTINATION_CHANGED}
+        with patch.object(gw, "list_items", lambda _root: [item]):
+            self.assertEqual(gw._notice_outcome(entry), "")
+            self.assertEqual(gw._notice_outcome({**entry, "dm": OWNER_DM}), "refused")
+
+    def test_a_notice_whose_outcome_is_not_known_is_sent_once_more_and_says_so(self):
+        for again in (False, True):
+            for trouble in ("cut", "no id", 503):
+                with self.subTest(trouble=trouble, again=again):
+                    tid = f"task-{trouble}{again}".replace(" ", "").lower()
+                    self.server.dms.clear()
+                    self.server.dm_trouble = None
+                    self.lose(tid=tid)
+                    self.server.dm_trouble = trouble
+                    self.drain(3)
+                    self.restart()
+                    if not again:
+                        self.server.dm_trouble = None
+                    seen = len(self.server.dms)
+                    for _ in range(4):
+                        self.now += HOUR
+                        self.polled()
+                        self.drain(3)
+                    self.assertEqual(self.state_of(tid), "unknown" if again else "told")
+                    self.assertLessEqual(len(self.server.dms), 2)
+                    if not again:
+                        self.assertTrue(self.server.dms[seen][1].startswith("You may have read this already"))
+                        self.assertIn("one of my answers in Launch", self.server.dms[seen][1])
+
+    def test_an_entry_nobody_can_be_told_about_asks_the_server_nothing(self):
+        with patch.object(gw, "_verified_connection", lambda: ("", "")):
+            self.lose()
+        with patch.object(gw, "resolve_destination", side_effect=AssertionError):
+            self.polled()
+            gw._tell_lost_replies()
+            gw._change_lost_replies({TID: {"gave_up_at": 1.0, "agent": AGENT, "owner": NEXT_OWNER}})
+            gw._tell_lost_replies()
+        self.assertEqual(self.server.dms, [])
 
     def test_a_crash_around_the_notice_s_file_neither_loses_nor_doubles_it(self):
         self.lose()
@@ -628,6 +739,10 @@ class OutageTest(unittest.TestCase):
         self.run_for(20 * MINUTE)
         self.assertEqual(self.server.posts, provider_ag2space.DEAD_LETTER_ATTEMPTS)
         self.assertEqual(outbox.item_status(self.results / ".outbox", TID), "PARKED")
+        self.polled()
+        self.drain(3)
+        ((_room, text),) = self.server.dms
+        self.assertIn("I couldn't get one of my answers", text)
 
     def test_sends_no_server_recognises_keep_the_short_window(self):
         self.assertEqual(gw._delivery_core("withheld").backend.retry_schedule, outbox.RetrySchedule())

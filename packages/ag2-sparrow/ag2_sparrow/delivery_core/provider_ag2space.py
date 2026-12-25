@@ -62,9 +62,6 @@ CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 # resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
 DEAD_LETTER_ATTEMPTS = 9
 
-# A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
-SIGN_IN_REFUSAL_ATTEMPTS = 9
-
 # The one refusal of a room send this trusts, word for word: the gateway gives it before it reads the message.
 # A refusal it words after its own post to the homeserver is no receipt that nothing was posted.
 SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
@@ -92,6 +89,20 @@ def _settled_result_code(e: urllib.error.HTTPError) -> "str | None":
     return code if code in SETTLED_RESULT_CODES[e.code] else ""
 
 
+FILTER_PAGE_MARKS = (b"<title>attention required! | cloudflare</title>", b"you have been blocked", b"cf-error-details",
+                     b"error code 1020")
+
+
+def filter_page(e: BaseException) -> bool:
+    """Whether a content filter in front of the gateway refused this request: a 403 whose body is Cloudflare's
+    own HTML block page. The request never reached the gateway, so its sign-in is not in question."""
+    if not (isinstance(e, urllib.error.HTTPError) and e.code == 403):
+        return False
+    room_refused_sender(e)                      # buffers the body
+    page = e.sparrow_body.getvalue().lstrip().lower()
+    return page.startswith((b"<!doctype html", b"<html")) and any(mark in page for mark in FILTER_PAGE_MARKS)
+
+
 class AG2SpaceResultProvider:
     """``request``: ``(method, path, payload_dict) -> parsed-json dict``,
     raising urllib errors on failure — the bridge's ``_req`` signature."""
@@ -104,8 +115,11 @@ class AG2SpaceResultProvider:
                  sleep: Callable[[float], None] = time.sleep,
                  read_back: bool = True,
                  empty_is_lost: Callable[[], bool] = lambda: False,
-                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope):
+                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope,
+                 blocked: Callable[..., bool] = lambda _item_id, _envelope, _error: False):
         self._request = request
+        # Told of each block page an answer got; True: its text is what is blocked, so it is given up.
+        self._blocked = blocked
         self._empty_is_lost = empty_is_lost
         # The envelope as it leaves now, from the stored one, which stays as it was published.
         self._at_send = at_send
@@ -146,6 +160,10 @@ class AG2SpaceResultProvider:
         try:
             resp = self._request("POST", RESULTS_PATH, self._at_send(item_id, envelope)) or {}
         except urllib.error.HTTPError as e:
+            if filter_page(e):
+                if self._blocked(item_id, envelope, e):
+                    raise ProviderPermanentRefused(f"a filter in front of the gateway blocks {item_id}") from e
+                raise ProviderIndeterminate(f"a filter in front of the gateway blocked {item_id}: HTTP 403") from e
             settled = _settled_result_code(e)
             if settled:
                 # The task closed or moved on server-side: nothing is left to deliver.
@@ -245,10 +263,41 @@ def _answer(e: urllib.error.HTTPError) -> tuple:
         return e.code, None
 
 
-def _never_connected(exc: BaseException) -> bool:
+def never_connected(exc: BaseException) -> bool:
     """A failure urllib can only raise before the request was written: no connection was made."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+class AG2SpaceRoomFileProvider:
+    """Uploads one file into a room through the injected `upload(room, path) -> (ok, reason)`. The server gives every
+    upload a new event and recognises no repeat, so one that may have landed is never sent again."""
+
+    capabilities = ProviderCapabilities(reconcile_capable=False, idempotent_send=False)
+
+    def __init__(self, upload: "Callable[[str, str], tuple[bool, str]]", nothing_sent: "tuple[str, ...]", unclear: str):
+        self._upload, self._nothing_sent, self._unclear = upload, nothing_sent, unclear
+
+    def deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
+        try:
+            file = json.loads(payload.decode("utf-8"))
+            room, path = file["room_id"], file["path"]
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
+            raise ProviderPermanentRefused(f"malformed file item {item_id}: {e}") from e
+        try:
+            ok, reason = self._upload(room, path)
+        except Exception as e:  # noqa: BLE001 — the request may have left, whatever broke while its answer was read
+            raise ProviderIndeterminate(f"upload of {item_id} broke: {type(e).__name__}") from e
+        if ok:
+            return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED, destination=room)
+        if reason in self._nothing_sent:
+            raise ProviderRefused(reason)
+        if reason == self._unclear:
+            raise ProviderIndeterminate(reason)
+        raise ProviderPermanentRefused(reason, reason=f"refused: {reason}")
+
+    def reconcile(self, attempt: DeliveryAttempt) -> Optional[DeliveryReceipt]:
+        return None
 
 
 class AG2SpaceRoomMessageProvider:
@@ -280,12 +329,11 @@ class AG2SpaceRoomMessageProvider:
         except urllib.error.HTTPError as e:
             answer = _answer(e)
             if answer == SIGN_IN_REFUSED:
-                raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
-                                             SIGN_IN_REFUSAL_ATTEMPTS) from e
+                raise ProviderRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}") from e
             # Any other answer can come from a hop in between after the message went on.
             raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
-            if _never_connected(e):
+            if never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
         if room_response_refused(resp):

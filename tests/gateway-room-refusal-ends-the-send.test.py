@@ -30,8 +30,8 @@ from _helpers.hermetic_env import isolated_child_env
 gb, _IMPORT_READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 
 from _helpers import proactive_lane as pl
-from ag2_sparrow.delivery_core import ProviderBoundedRefused, ProviderIndeterminate, ProviderPermanentRefused, ProviderRefused
-from ag2_sparrow.delivery_core.provider_ag2space import SIGN_IN_REFUSAL_ATTEMPTS, AG2SpaceRoomMessageProvider
+from ag2_sparrow.delivery_core import ProviderIndeterminate, ProviderRefused
+from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceRoomMessageProvider
 import importlib.util
 import shlex
 import subprocess
@@ -147,9 +147,8 @@ def provider() -> None:
         return None
 
     got = deliver(refuse(401, {"error": "unauthorized"}))
-    check(isinstance(got, ProviderBoundedRefused) and not isinstance(got, ProviderPermanentRefused)
-          and got.attempts == SIGN_IN_REFUSAL_ATTEMPTS,
-          f"a refused sign-in gets a bounded budget ({type(got).__name__}: {got})")
+    check(type(got) is ProviderRefused,
+          f"a refused sign-in is tried again ({type(got).__name__}: {got})")
     for code, body in ((403, NOT_IN_ROOM), (403, {"error": "unauthorized"}), (401, NOT_IN_ROOM), (403, {"error": "not a room member"})):
         got = deliver(refuse(code, body))
         check(isinstance(got, ProviderIndeterminate), f"HTTP {code} {body} proves nothing ({type(got).__name__})")
@@ -241,17 +240,15 @@ def a_quarantined_result_names_no_workspace_path() -> None:
               f"and the shell expands it to this workspace's outbox and results ({argv})")
 
 
-def a_refused_sign_in_reaches_the_auth_path_and_stays_bounded() -> None:
+def a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out() -> None:
     lane = pl.Lane(gb, ISO, refuse(401, {"error": "unauthorized"}))
     lane.write("proactive-bare403.txt", "nudge\n")
     raised, parked = scan_for_an_hour(lane, "proactive-bare403")
-    check(raised == len(lane.posts) - 1 >= 1,
-          f"a refused sign-in reaches the auth path on each send but the last ({raised}/{len(lane.posts)})")
-    check(len(lane.posts) == SIGN_IN_REFUSAL_ATTEMPTS,
-          f"and is bounded by its own count ({len(lane.posts)} sends in an hour of scans)")
-    check(lane.where("proactive-bare403") == "undelivered"
-          and [p.get("reason") for p in parked] == ["permanent-refusal"],
-          f"then parks ({lane.where('proactive-bare403')}, {[p.get('reason') for p in parked]})")
+    check(raised == len(lane.posts) >= 1,
+          f"a refused sign-in reaches the auth path on each send ({raised}/{len(lane.posts)})")
+    check(len(lane.posts) <= 12, f"and is spaced out ({len(lane.posts)} sends in an hour of scans)")
+    check(lane.where("proactive-bare403") == "pending" and not parked,
+          f"and waits for a renewed sign-in ({lane.where('proactive-bare403')}, {[p.get('reason') for p in parked]})")
 
 
 def another_403_is_sent_once() -> None:
@@ -269,7 +266,7 @@ def main() -> int:
     a_room_refusal_is_sent_once()
     a_logged_command_names_no_home_path()
     a_quarantined_result_names_no_workspace_path()
-    a_refused_sign_in_reaches_the_auth_path_and_stays_bounded()
+    a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out()
     another_403_is_sent_once()
     return check.exit_code()
 

@@ -10512,7 +10512,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
     # On EACCES glob yields nothing and is_dir() either answers False or raises,
     # by version; iterdir raises on all, and only ENOENT means "nothing to park".
     try:
-        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox"))
+        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox")
+                       and not p.name.startswith(".outbox-result-files"))       # each answer names its own
     except FileNotFoundError:
         roots = []
     except OSError as exc:
@@ -10543,6 +10544,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             continue
         for d in outbox.list_items(root, status="PARKED"):
             iid = str(d.get("item_id") or "?")
+            if d.get("item_id") and outbox.closed_without_it(root, iid):
+                continue
             gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
             parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
         for d in outbox.list_items(root, status="QUEUED"):

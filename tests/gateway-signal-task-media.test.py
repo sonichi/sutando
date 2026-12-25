@@ -562,7 +562,7 @@ class TaskMediaRoute(unittest.TestCase):
                 with patch.object(mod, "_req", side_effect=one):
                     mod._post_ready_results(inflight)
                 body = [p for p in posts if p[0] == "/v1/results"][0][1]["body"]
-                self.assertIn(f"[attachment not sent: {fpath} ({needle}", body)
+                self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} ({needle}", body)
                 self.assertNotIn(tid, inflight, "a reported refusal still delivers")
 
     # -- 7. instance isolation ---------------------------------------------- #
