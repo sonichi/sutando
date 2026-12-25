@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 63 of them, including outbox.py and its
+canonical for those modules — currently 66 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -79,6 +79,8 @@ MAP = {
     # send_failure_policy.resolve_failed_send imports it; vendoring one without
     # the other ships a copy that dies on first call (ModuleNotFoundError).
     "src/proactive_recovery.py": "proactive_recovery.py",
+    # what a bridge does with its command line; the bridge asks it when a launcher starts it
+    "src/bridge_args.py": "bridge_args.py",
     # outbox core + its transport seam: src-canonical like send_failure_policy,
     # so the coverage gate (source = src) can see them.
     "src/outbox.py": "outbox.py",
@@ -91,7 +93,12 @@ MAP = {
     "src/undelivered_quarantine.py": "undelivered_quarantine.py",
     # the destined-proactive filename grammar every bridge and the voice drain read
     "src/proactive_routing.py": "proactive_routing.py",
+    # which tasks were only read; every sender that knows its task asks it
+    "src/watched_tasks.py": "watched_tasks.py",
     # task ordering (urgent > normal > low, FIFO within a tier) for every inbox consumer
+    # The notes for the owner about rooms an agent only reads, and the one way such a note is sent.
+    "src/owner_notice.py": "owner_notice.py",
+    "src/room_observe.py": "room_observe.py",
     "src/task_priority.py": "task_priority.py",
     "src/agent_turn.py": "agent_turn.py",
     # the one reader of a number from untrusted JSON

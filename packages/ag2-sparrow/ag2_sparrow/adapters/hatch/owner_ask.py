@@ -17,7 +17,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ... import _dirs, agent_actions, delivery_destination, diagnostics, gateway_instance, proactive_routing, task_hold
+from ... import (_dirs, agent_actions, delivery_destination, diagnostics, gateway_instance, proactive_routing, task_hold,
+                 watched_tasks)
 from . import cli as _cli, still_open
 from .task_fields import task_fields, valid_mxid
 
@@ -65,6 +66,17 @@ class NotAsked(Exception):
     def __init__(self, why: str, detail: str = ""):
         super().__init__(detail or why)
         self.why = why
+
+
+def read_only(cfg: dict, tid: str) -> "bool | None":
+    """Whether `tid` is of a message that was only read; None when that cannot be told."""
+    return watched_tasks.only_read(Path(cfg.get("STATE_DIR") or _dirs.state_dir()),
+                                   Path(cfg.get("TASK_DIR") or _dirs.task_dir()), tid)
+
+
+def only_read(cfg: dict, tid: str) -> bool:
+    """Whether nobody may be asked or told about `tid`: its message was only read, or that cannot be told."""
+    return read_only(cfg, tid) is not False
 
 
 class NoSignIn(NotAsked):
@@ -306,6 +318,12 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
+    known = read_only(cfg, tid)
+    if known is None:  # not "not asked": that would close an item that may be addressed to the agent
+        raise agent_actions.ActionError("the message's task file cannot be read", code="TASK_UNREADABLE", transient=True)
+    if known:
+        task_hold.drop_ask(result_dir, tid)
+        raise NotAsked("the message was only sent to me to read", watched_tasks.REFUSED)
     first = record is None
     try:
         call = client(cfg)
@@ -483,8 +501,10 @@ def not_asked_line(sender: str, e: NotAsked) -> str:
             + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
 
 
-def _tell_not_asked(result_dir: Path, task_dir: Path, tid: str, e: NotAsked, instance: str) -> None:
-    """Close the item of a card that a later try found can't be sent."""
+def _tell_not_asked(cfg: dict, result_dir: Path, task_dir: Path, tid: str, e: NotAsked, instance: str) -> None:
+    """Close the item of a card that a later try found can't be sent. Nobody hears of a message that was only read."""
+    if only_read(cfg, tid):
+        return
     sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
     _cli.answer_now(result_dir, task_dir, tid, instance, not_asked_line(sender, e))
 
@@ -517,7 +537,7 @@ def _replay(cfg: dict, result_dir: Path, task_dir: Path, instance: str, asks: di
             try:
                 asks[tid] = _ensure(cfg, result_dir, tid, {}, "", "", time.sleep, tries=1)
             except NotAsked as e:
-                _tell_not_asked(result_dir, task_dir, tid, e, instance)
+                _tell_not_asked(cfg, result_dir, task_dir, tid, e, instance)
                 raise
 
 
@@ -596,7 +616,7 @@ def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str)
         try:
             ensure(cfg, result_dir, tid, {}, "")
         except NotAsked as e:
-            _tell_not_asked(result_dir, task_dir, tid, e, instance)
+            _tell_not_asked(cfg, result_dir, task_dir, tid, e, instance)
             raise
 
 
@@ -640,7 +660,7 @@ def _tell_refused(cfg: dict, result_dir: Path, task_dir: Path, instance: str) ->
     for all of it. The items stay open, since a card may stand and its answer counts once the sign-in works."""
     late = {tid: r for tid, r in task_hold.asks(result_dir).items()
             if (r["state"] == "open" or r["state"] in UNCONFIRMED) and (task_dir / f"{tid}.txt").exists()
-            and not _cli.task_settled(result_dir, tid) and _refused_long(r)}
+            and not _cli.task_settled(result_dir, tid) and _refused_long(r) and not only_read(cfg, tid)}
     # A listener that is not connected can't send the line; the health check already says why.
     up = late and _cli.check_sparrow(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance=instance)[0] == _cli.SPARROW_OK
     if up and not any(r.get("owner_told") for r in late.values()):

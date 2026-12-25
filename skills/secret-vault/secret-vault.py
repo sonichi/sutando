@@ -26,6 +26,7 @@ _SRC = os.path.join(os.path.dirname(__file__), "..", "..", "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
+from quiet_args import unsaid, why
 from vault_intercept import delete_vault_key, get_vault_key, list_vault_keys, set_vault_key
 
 
@@ -42,7 +43,7 @@ def cmd_get(key: str) -> None:
     try:
         print(get_vault_key(key))
     except KeyError as e:
-        print(str(e), file=sys.stderr)
+        print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
 
 
@@ -57,7 +58,7 @@ def cmd_set(key: str) -> None:
     try:
         set_vault_key(key, value)
     except (ValueError, RuntimeError) as e:
-        print(str(e), file=sys.stderr)
+        print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
     print(f"stored '{key}'")
 
@@ -68,7 +69,7 @@ def cmd_delete(key: str) -> None:
     try:
         delete_vault_key(key)
     except ValueError as e:
-        print(str(e), file=sys.stderr)
+        print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
     print(f"deleted '{key}'")
 
@@ -78,11 +79,11 @@ def cmd_env(keys: list[str], cmd: list[str]) -> None:
         print("vault env: missing command after --", file=sys.stderr)
         sys.exit(1)
     env = os.environ.copy()
-    for k in keys:
+    for n, k in enumerate(keys, 1):
         try:
             env[k] = get_vault_key(k)
         except KeyError:
-            print(f"vault env: key '{k}' not found — aborting", file=sys.stderr)
+            print(f"vault env: key {n} of {len(keys)} not found — aborting", file=sys.stderr)
             sys.exit(1)
     # exec, don't fork-and-wait — `env`-style wrappers replace themselves.
     #
@@ -103,9 +104,8 @@ def cmd_env(keys: list[str], cmd: list[str]) -> None:
         os.execvpe(cmd[0], cmd, env)
     except OSError as e:
         # Reached only when exec itself fails (command not found, not executable).
-        # subprocess.run() raised here too, so this stays a non-zero exit — but say
-        # which command failed rather than surfacing a bare traceback.
-        print(f"vault env: cannot execute {cmd[0]!r}: {e}", file=sys.stderr)
+        # subprocess.run() raised here too, so this stays a non-zero exit, not a bare traceback.
+        print(f"vault env: cannot execute the command after -- ({why(e)})", file=sys.stderr)
         sys.exit(127)
 
 
@@ -153,7 +153,7 @@ def main() -> None:
         cmd_env(rest[:sep], rest[sep + 1:])
 
     else:
-        print(f"vault: unknown subcommand '{sub}'", file=sys.stderr)
+        print("vault: unknown subcommand", file=sys.stderr)      # not the word: it may be the secret
         print("Usage: vault.py list | get KEY | set KEY | delete KEY | env KEY... -- CMD", file=sys.stderr)
         sys.exit(1)
 

@@ -17,12 +17,14 @@ gate the actual write, so an under-privileged caller gets a clean error.
 from __future__ import annotations
 
 try:
-    from _gateway import gateway, http_json
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
+    from receipt import classify
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import gateway, http_json
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
+    from receipt import classify
 
 POLICY_TYPE = "space.ag2.policy"
 VALID_TIERS = ("owner", "guest")
@@ -38,6 +40,16 @@ def current_policy(events: "list | None") -> dict:
             c = ev.get("content")
             return dict(c) if isinstance(c, dict) else {}
     return {}
+
+
+def _says_the_policy(got) -> bool:
+    """Whether an op:get_state reply shows the policy, or that there is none: writing on anything less loses it."""
+    if not isinstance(got, dict) or got.get("ok") is False or got.get("errcode"):
+        return False
+    events = got.get("events")
+    return isinstance(events, list) and all(
+        isinstance(ev, dict) and (ev.get("type") != POLICY_TYPE or str(ev.get("state_key") or "") != ""
+                                  or isinstance(ev.get("content"), dict)) for ev in events)
 
 
 def build_grant_content(current: "dict | None", *, tiers: "dict | None" = None,
@@ -76,11 +88,16 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         read_payload["agent_mxid"] = agent_mxid
     try:
         _s, got = http_json("POST", f"{base}/v1/room", headers, read_payload)
+    except HTTPError as e:
+        return {"ok": False, "reason": f"read current policy failed: {degrade_reason_from(e)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"read current policy failed: {e}"}
     if isinstance(got, dict) and got.get("error"):
-        return {"ok": False, "reason": got["error"]}
-    cur = current_policy((got or {}).get("events"))
+        return {"ok": False, "reason": server_words(got)}
+    if not _says_the_policy(got):
+        return {"ok": False, "reason": "read current policy failed: the answer does not say what the policy is; "
+                                       "nothing was written"}
+    cur = current_policy(got["events"])
     content = build_grant_content(cur, tiers=tiers, default_tier=default_tier,
                                   authoritative=authoritative, revoke=revoke)
     write_payload = {"op": "state", "room_id": room_id, "type": POLICY_TYPE,
@@ -89,12 +106,18 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         write_payload["agent_mxid"] = agent_mxid
     try:
         _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
+    except HTTPError as e:
+        return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e, write=True)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"policy write failed: {e}"}
     if isinstance(res, dict) and res.get("error"):
-        return {"ok": False, "reason": res["error"], "content": content}
-    return {"ok": True, "room_id": room_id, "content": content,
-            "event_id": (res or {}).get("event_id") if isinstance(res, dict) else None}
+        return {"ok": False, "reason": server_words(res), "content": content}
+    if isinstance(res, dict) and (res.get("ok") is False or res.get("errcode")):
+        return {"ok": False, "reason": f"policy write failed: {res.get('errcode') or 'the server declined it'}",
+                "content": content}
+    _state, event_id, unconfirmed = classify(res)
+    return {"ok": True, "room_id": room_id, "content": content, "event_id": event_id,
+            **({"reason": unconfirmed} if unconfirmed else {})}
 
 
 def parse_tier_pairs(pairs: "list | None") -> dict:
