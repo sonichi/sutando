@@ -408,6 +408,24 @@ class LongPollTimeoutTest(unittest.TestCase):
         self.assertEqual(loop.polls, [f"/v1/tasks?wait={self.gw.POLL_WAIT}"
                                       "&capabilities=voice-outcome-v1"] * 2)
 
+    def test_both_polls_name_every_contract_and_keep_them_when_asking_for_one_task(self):
+        # What a poll leaves out the broker holds back: such a task would just never arrive.
+        words = "&capabilities=voice-outcome-v1&capabilities=" + self.gw.OBSERVE_CAPABILITY
+        for one, tail in ((False, ""), (True, "&max_tasks=1")):
+            with self.subTest(tail or "all"), patch.object(self.gw, "OBSERVE_PLAYBOOK_INSTALLED", lambda: True):
+                with _Loop(self.gw, poll_raises=None, advance=1.0) as loop, \
+                        patch.dict(self.gw._CUT_POLLS, {"until": loop.clock.now + 60 if one else 0.0}), \
+                        patch.object(self.gw, "_CUT_POLLS_READ", Mock(is_set=lambda: True)):
+                    loop.run()
+                    self.assertEqual(loop.polls, [f"/v1/tasks?wait={self.gw.POLL_WAIT}{words}{tail}"])
+                    asked = []
+                    with patch.object(self.gw, "_req", lambda m, path, *a, **k: asked.append(path) or {"tasks": []}), \
+                            patch.object(self.gw, "_outbound_once", lambda *a: None), \
+                            patch.object(self.gw, "_pass_heartbeat", lambda *a: None):
+                        self.gw._serve_once(9.0)
+                    polls = [p for p in asked if p.startswith("/v1/tasks?")]
+                    self.assertEqual([p.partition("&")[2] for p in polls], [(words + tail)[1:]])
+
 
 class AckFirstInTheLoopTest(unittest.TestCase):
     """What `main()` itself does for a relay ask served with `ack_first`."""
