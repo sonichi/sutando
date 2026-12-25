@@ -13,6 +13,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -22,6 +23,11 @@ from pathlib import Path
 from unittest import mock
 
 SRC = Path(__file__).resolve().parent.parent / "src"
+# Before a bridge is loaded: it reads its channel's settings then.
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ccd-refused-")
+_CHANNEL = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "channels" / "discord"
+_CHANNEL.mkdir(parents=True)
+(_CHANNEL / "access.json").write_text('{"allowFrom": []}')
 sys.path[:0] = [str(SRC), str(SRC.parent / "packages" / "ag2-sparrow")]
 import quiet_args  # noqa: E402
 from ag2_sparrow.adapters.claude_code.shape import LOCAL as CLAUDE_LOCAL  # noqa: E402
