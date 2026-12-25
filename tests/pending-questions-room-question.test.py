@@ -28,7 +28,9 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -68,18 +70,21 @@ class Platform:
 
     def __init__(self):
         self.questions, self.operations, self.down, self.calls = {}, {}, False, []
+        # The real server answers NOT_FOUND to operation.inspect for a question card.
+        self.operations_known = True
 
-    def post(self, call, qid, op=None):
+    def post(self, call, qid, op=None, created_at=None):
         a = call["arguments"]
         self.questions[qid] = {"room_id": call["room_id"], "event_id": "$question", "can_answer": False, "question": {
             "scope": "room", "version": 1, "question_id": qid, "prompt": a["prompt"], "options": a["options"],
             "target_members": a["target_members"], "allow_free_text": True, "status": "pending",
             "response_mode": "first", "answerable_by": "targets", "revision": 1, "created_by": AGENT,
-            "created_at": "2026-12-13T00:00:00Z", "expires_at": "2026-12-14T00:00:00Z", "accepted_answer": None}}
+            "created_at": created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "expires_at": "2026-12-14T00:00:00Z", "accepted_answer": None}}
         op = op or call["operation_id"]
-        self.operations[op] = {"operation_id": op, "action": "room.question.ask", "room_id": call["room_id"],
-                               "status": "succeeded", "result": {"question_id": qid},
-                               "binding": {"actor": AGENT}}
+        if self.operations_known:
+            self.operations[op] = {"operation_id": op, "action": "room.question.ask", "room_id": call["room_id"],
+                                   "status": "succeeded", "result": {"question_id": qid},
+                                   "binding": {"actor": AGENT}}
 
     def answer(self, qid, option="approve", by=OWNER, status="answered"):
         q = self.questions[qid]["question"]
@@ -1073,6 +1078,85 @@ class Edges(_Ws):
             rc, out = self.run_cli("--asked", a, "--question-id", "rq_1")
         self.assertEqual(rc, 0)
         self.assertIn("room database: room database unreachable", out)
+
+
+class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
+    """The real server holds a question card's operation nowhere `operation.inspect` reads, so the
+    question itself, by `room.question.inspect`, is the proof that this ask posted it."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.ask(self.task())
+        self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+
+    def put(self, call, qid):
+        self.platform.operations_known = False
+        self.platform.post(call, qid)
+
+    def test_all_went_well_the_asked_command_links_it_by_the_question_itself(self):
+        self.put(self.call, "rq_1")
+        rc, out, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("is room question rq_1", out)
+        self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_1")
+        self.assertIn("room question rq_1 for ag2space", self.row()["body"])
+        self.assertEqual(self.proactive(), [])
+
+    def test_a_question_that_is_not_this_asks_is_still_refused(self):
+        self.put(self.call, "rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        for label, change in (("prompt", {"prompt": "Something else?"}),
+                              ("target", {"target_members": ["@someone:alpha-fixture.test"]}),
+                              ("choices", {"options": [{"id": "x", "label": "X"}]}),
+                              ("created before the ask", {"created_at": "2020-01-01T00:00:00Z"})):
+            with self.subTest(label):
+                saved = dict(q)
+                q.update(change)
+                rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+                self.assertEqual(rc, 1)
+                self.assertIn("is not shown to be the question", err)
+                self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+                q.clear()
+                q.update(saved)
+
+    def test_two_open_asks_with_the_same_facts_cannot_be_told_apart_by_the_question_alone(self):
+        other = self.ask(self.task(name="task-2.txt"))
+        self.put(other["room_question"], "rq_theirs")
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_theirs")
+        self.assertEqual(rc, 1)
+        self.assertIn("is not shown to be the question", err)
+
+    def test_the_answer_was_cut_the_repeat_names_the_question_and_text_is_never_sent_beside_it(self):
+        """The call posted and its answer was cut. The same call again returns the question that is
+        there; linking it needs no operation record, and no text goes out."""
+        self.put(self.call, "rq_1")
+        self.assertIn("the very same call again with the same operation_id", "\n".join(pqa.report_lines(self.out)))
+        rc, out, _ = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.proactive(), [])
+        rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "the answer was cut")
+        self.assertEqual(rc, 1)
+        self.assertIn("is not asked again as text", err)
+        self.assertEqual(self.proactive(), [])
+
+    def test_the_asker_died_before_it_posted_the_ask_goes_out_as_text_after_the_grace(self):
+        later = time.time() + room_db.core_ask.ROOM_QUESTION_LINK_GRACE_SEC + 5
+        self.assertEqual([v for _, v, _ in room_db.reconcile_room_asks(self.ws, now=later)], ["text"])
+        self.assertEqual(len(self.proactive()), 1)
+
+    def test_the_owner_tapped_between_the_post_and_the_link_the_answer_is_still_taken_from_the_record(self):
+        self.put(self.call, "rq_1")
+        self.platform.answer("rq_1", option="approve", by=OWNER)
+        rc, out, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, err)
+        # What a repeat of the ask would say is the stored `pending`; the record says answered.
+        rcpt = room_q.inspect_question(self.ws, DM, "rq_1")[1]
+        self.assertEqual(rcpt["status"], "answered")
+        self.assertEqual(rcpt["respondent"], OWNER)
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertEqual((got["question_id"], got["closed"]), ("rq_1", True), got)
+        self.assertEqual(got["receipt"]["option_id"], "approve")
+        self.assertEqual(self.store.status_of(self.ask_id), "Answered")
 
 
 if __name__ == "__main__":

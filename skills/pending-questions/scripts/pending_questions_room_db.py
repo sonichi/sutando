@@ -622,6 +622,44 @@ def _reconcile_now(ws: Path, out: dict) -> None:
         out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
 
 
+CREATED_SKEW_SEC = 300.0
+
+
+def _operation_unknown_to_server(ws: Path, rec: dict) -> bool:
+    """The server holds no record of the ask's operation (NOT_FOUND), which is all it says of a
+    question card's. Any record there, or one that cannot be read, is not this case: the operation
+    then has to prove the question, as before."""
+    state, _, why = room_q.lookup_operation(ws, rec["room"], rec["operation_id"])
+    return state == room_q.ABSENT and why != "the operation was never dispatched"
+
+
+def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
+    """The question `only` as this ask's own, by the server's record of that question alone: its
+    room, prompt, choices and the person asked are the ask's, its creator is the agent the ask
+    was made as (when the ask names one), and it was created no earlier than the ask was recorded.
+    The server answers NOT_FOUND to `operation.inspect` for a question card, so its operation
+    cannot always be read. None when it is not shown, or when another open ask has the same facts
+    and so the facts cannot tell which of them it is."""
+    room = rec["room"]
+    state, rcpt, _ = room_q.inspect_question(ws, room, only)
+    if state != room_q.FOUND:
+        return None
+    asker = (rec.get("question") or {}).get("asked_by")
+    if room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
+                         options=rec["options"], creator=asker or None):
+        return None
+    made, saved = _epoch_of(rcpt.get("created_at")), _epoch(rec.get("saved_at"))
+    if made is not None and saved and made < saved - CREATED_SKEW_SEC:
+        return None                             # asked before this ask was recorded
+    facts = (room, rec.get("owner"), rec.get("prompt"), room_q.choices(rec["options"]))
+    for _, other in RoomAsks(ws).entries():
+        if other.get("operation_id") != rec["operation_id"] and (
+                other.get("room"), other.get("owner"), other.get("prompt"),
+                room_q.choices(other.get("options"))) == facts:
+            return None
+    return {"question_id": only, "operation": rec["operation_id"], "created_by": rcpt.get("created_by")}
+
+
 def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     """The question this ask's own operation posted, by the platform's records: (FOUND, {question_id,
     operation, created_by}), (ABSENT, None) when the platform holds no such operation and this
@@ -632,6 +670,9 @@ def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     room, tid = rec.get("room"), str(rec.get("task_id") or "")
     if not all(isinstance(rec.get(k), str) and rec[k] for k in ASK_FACTS) or not isinstance(rec.get("options"), list):
         return room_q.UNKNOWN, None             # an ask record that cannot bind a question binds none
+    if only is not None and _operation_unknown_to_server(ws, rec):
+        if (found := _inspected_question(ws, rec, only)) is not None:
+            return room_q.FOUND, found
     journal = room_q.asks_in_journal(ws, tid) if tid else {}
     absent = journal is not None
     for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):

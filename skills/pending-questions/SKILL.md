@@ -105,7 +105,13 @@ is a room question, for the core and every pool worker alike:
   platform shows that the ask's own operation posted that question, created by the agent the
   operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
   question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
-  it. Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
+  it. The id is proven by the server's own record of that question (`room.question.inspect`: room,
+  prompt, choices, the person asked, its creator and that it was created after the ask was recorded),
+  because `operation.inspect` answers NOT_FOUND for a question card; when another open ask has the very
+  same facts, the operation's record is needed too. After an answer that is cut off or unclear, the
+  asker repeats the same `room.question.ask` call with the same operation id: the server returns the
+  question already there, and its id is the one to link (a repeat after the owner has answered still
+  says `pending`; only `room.question.inspect` shows the answer). Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
   same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
   such question; a question that did post is linked instead; an outcome that cannot be told leaves
   the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the

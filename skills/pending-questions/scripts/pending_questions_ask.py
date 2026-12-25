@@ -886,10 +886,12 @@ def report_lines(out: dict) -> list:
         call = json.dumps(out["room_question"], ensure_ascii=False)
         lines.append(f"asked: NOT YET — post it now as a room question for {out['where']}: call your s-space "
                      f"MCP tool room.action.execute with exactly {call}")
-        lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>; "
-                     f"if the call is refused or the tool is unavailable: python3 scripts/ask-owner.py "
-                     f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM, once "
-                     "the platform shows no question was posted)")
+        lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>. "
+                     "If the answer is cut off or unclear, make the very same call again with the same "
+                     "operation_id: the server returns the question that is there (it posts no second one) and "
+                     "its question_id. Only if that repeat is itself refused, or the tool is unavailable: "
+                     f"python3 scripts/ask-owner.py --not-asked {out['ask_id']} --why '<the error>' (asks it "
+                     "as text in the same DM, once the platform shows no question was posted)")
         lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
                      "and the marker lines every result for the owner carries (it is not posted while the "
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
