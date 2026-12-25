@@ -269,6 +269,8 @@ itself. While the menu is read it is marked as Sutando's own (`src/self_opened_g
 menu that cannot be read (a window under about 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
 session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
 owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
+A switch that is refused five times, for example because of unsent text in the input box, is told to the owner once per
+limit, since no card follows once the menu has taken the refusal off the screen.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
