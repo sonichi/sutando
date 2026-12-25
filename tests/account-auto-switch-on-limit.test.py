@@ -478,6 +478,31 @@ class NearestReset(Base):
         self._used_up_stays()
         self.assertEqual(ls.quota_resets(self.ws, [key("B"), key("C")], T0 + 60)[1].keys(), {key("B")})
 
+    def report(self, which, percent, at, refused_at=None):
+        import quota_record as qr
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [{
+            "kind": "weekly_all", "percent": percent, "resets_at": qr.iso(T0 + 86400)}]}})
+
+        def build(seed):
+            rec = qr.record_from_usage_report(seed, week, T0 + at, 1800)
+            return qr.record_with_rate_limit(rec, T0 + refused_at) if refused_at is not None else rec
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_an_account_refused_after_its_report_is_not_chosen(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=96.0)
+        self.report("B", 97, -30, refused_at=-10)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def test_one_point_less_does_not_make_a_used_up_account_usable(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=100.0)
+        self.report("B", 99, -30)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)

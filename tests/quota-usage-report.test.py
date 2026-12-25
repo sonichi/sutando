@@ -385,6 +385,20 @@ class TwoReadingsOfTheWeek(unittest.TestCase):
             with self.subTest(key=key[0]):
                 self.assertEqual(qs.project(qs.record_for_seat(rec, key), now=T0 + 60)["seven_day"]["used_pct"], want)
 
+    def test_a_refusal_after_the_report_still_lasts_until_the_week_ends(self):
+        rec = qr.record_from_statusline({}, _line(96, five=40), T0 - 600, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(97), T0, 1800)
+        rec = qr.record_with_rate_limit(rec, T0 + 300)
+        self.assertEqual(qs.project(rec, now=T0 + 400)["resumes_at"], int(WEEK))
+
+    def test_a_models_own_used_up_week_keeps_the_later_time(self):
+        rec = qr.record_from_statusline({}, _line(60, five=20), T0 - 7200, by_reply=True)
+        rec = qr.record_with_rate_limit(rec, T0 - 7000)
+        lanes = qr.lanes_from_usage_report(_report([
+            {"kind": "weekly_all", "percent": 61, "resets_at": _iso(WEEK)}, _model("Fable", 100)]))
+        rec = qr.record_from_usage_report(rec, lanes, T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["resumes_at"], int(WEEK))
+
     def test_after_the_week_resets_the_new_weeks_report_is_shown(self):
         rec = qr.record_from_statusline({}, _line(99, reset=T0 + 100), T0 - 1000, by_reply=True)
         rec = qr.record_from_usage_report(rec, _week(2, T0 + 100 + 7 * 86400), T0 + 200, 1800)

@@ -120,6 +120,9 @@ def limited(ws: Path, now: Optional[float] = None) -> dict:
 RESET_WINDOWS = ("seven_day", "five_hour")
 
 
+REPORT_CLEARS_WEEK_PCT = 95.0  # a report clears a stored used-up week only at or below this
+
+
 def quota_resets(ws: Path, keys: list, now: float) -> tuple:
     """({key: its next reset}, {key: refused or used up until}) for the saved sign-ins `keys`, from the
     entry the quota record keeps for each login (the key is that login's digest). Unread is ({}, {})."""
@@ -128,7 +131,10 @@ def quota_resets(ws: Path, keys: list, now: float) -> tuple:
         import quota_status
         from workspace_default import status_read_path
         payload = quota_record.read(status_read_path(quota_record.QUOTA_FILE, ws))
-        blocks = {k: quota_status.project(quota_status.record_for_seat(payload, k), now) for k in keys}
+        seats = {k: quota_status.record_for_seat(payload, k) for k in keys}
+        blocks = {k: quota_status.project(r, now) for k, r in seats.items()}
+        stored = {k: quota_status.project({a: b for a, b in r.items() if a != "usage_report"}, now)
+                  for k, r in seats.items() if isinstance(r, dict)}
     except Exception:  # noqa: BLE001 - no reading: the order without it
         return {}, {}
     soonest, full = {}, {}
@@ -140,6 +146,11 @@ def quota_resets(ws: Path, keys: list, now: float) -> tuple:
         until = [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100]
         resumes = block.get("resumes_at") if block and block.get("limit_state") == "rejected" else None
         until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
+        old = ((stored.get(key) or {}).get("seven_day")) or {}
+        shown = (block or {}).get("seven_day") or {}
+        if (old.get("used_pct") or 0) >= 100 and isinstance(old.get("resets_at"), int) and old["resets_at"] > now \
+                and (shown.get("used_pct") or 0) > REPORT_CLEARS_WEEK_PCT:
+            until.append(float(old["resets_at"]))
         if until:
             full[key] = max(until)
     return soonest, full

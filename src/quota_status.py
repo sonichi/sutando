@@ -190,6 +190,17 @@ def _fresher_week(record: dict, win: Optional[dict], at: float, since: Optional[
     return rep if held is None or read > held else win
 
 
+def _report_clears_limit(record: dict, at: float, since: Optional[float]) -> bool:
+    """Whether the usage report was read after the refusal that stands, and no model's own week in it is
+    used up; a refusal of unknown time, or one newer than the report, stands."""
+    own = _own_report(record, at)
+    read = own[1] if own else None
+    if read is None or any(lane["used_pct"] >= 100 for lane, _r, fresh in _model_lanes(record, at, since) if fresh):
+        return False
+    refused = qa.parse_when(record.get("exhausted_since"))
+    return refused is not None and read > refused
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -229,7 +240,7 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     state = _limit_state(record)
     block = {"v": VERSION, **windows, "limit_state": state}
     if state != "allowed":
-        replaced = week is not own and week["used_pct"] < 100  # a limit stored for the figure it replaced
+        replaced = week is not own and week["used_pct"] < 100 and _report_clears_limit(record, at, since)
         block["resumes_at"] = _resumes_at(record, {k: w for k, w in windows.items() if not (
             replaced and k == "seven_day")}, at, own["resets_at"] if replaced and own else None)
     block["last_checked"] = _epoch(qa.observed_at(record))
