@@ -14288,6 +14288,9 @@ def run_all_checks() -> list[dict]:
             except OSError:
                 pass
 
+        if name == "slack-bridge" and status == "ok" and (WORKSPACE_DIR / "state" / "slack-may-post-twice.txt").exists():
+            status, detail = "warn", ("the installed slack_sdk may post a message twice after a cut connection; "
+                                      "install the version the bridge knows, or report it")
         _bridge_row = {"name": name, "status": status, "detail": detail}
         if bridge_veto:
             _bridge_row["restart_veto"] = bridge_veto

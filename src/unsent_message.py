@@ -60,8 +60,8 @@ SAID = {
     Fate.UNCONFIRMED: "I couldn't confirm that my last message arrived. If you don't see it, ask me for it again.",
 }
 
-_NO_ROUTE = frozenset({errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN,
-                       errno.EADDRNOTAVAIL})
+# Only connecting ends this way. "No route" does too, but it can also come after the message was written.
+_NOT_CONNECTED = frozenset({errno.ECONNREFUSED, errno.EADDRNOTAVAIL})
 # By name, so that no bridge's library is imported here: aiohttp's connect errors, and refusals without a status.
 _NEVER_CONNECTED = frozenset({"ClientConnectorError", "ConnectionTimeoutError"})
 _SAID_NO = frozenset({"ProviderSendFailed", "RateLimited"})
@@ -76,12 +76,22 @@ def _is_a(error: BaseException, names: frozenset) -> bool:
     return any(base.__name__ in names for base in type(error).__mro__)
 
 
+def _while_connecting(error: BaseException) -> bool:
+    """Whether Python's own HTTP client was still connecting, the TLS handshake included; it sends nothing before."""
+    at = error.__traceback__
+    while at is not None:
+        if at.tb_frame.f_code.co_name == "connect" and at.tb_frame.f_globals.get("__name__") == "http.client":
+            return True
+        at = at.tb_next
+    return False
+
+
 def never_connected(error: Optional[BaseException]) -> bool:
-    """Whether no connection was made, so nothing can have arrived. An ordinary timeout is not one: it may come after
-    the send."""
+    """Whether no connection was made, so nothing can have arrived."""
     for _ in range(4):
-        if (isinstance(error, (socket.gaierror, ssl.SSLCertVerificationError)) or isinstance(error, BaseException) and _is_a(error, _NEVER_CONNECTED)
-                or isinstance(error, OSError) and error.errno in _NO_ROUTE):
+        if isinstance(error, (socket.gaierror, ssl.SSLCertVerificationError)) or isinstance(error, BaseException) and (
+                _is_a(error, _NEVER_CONNECTED) or _while_connecting(error)
+                or isinstance(error, OSError) and error.errno in _NOT_CONNECTED):
             return True
         error = getattr(error, "reason", None)
         if not isinstance(error, BaseException):
@@ -117,6 +127,12 @@ def outranks(before: Optional[BaseException], error: Optional[BaseException], fa
     """Which of two errors of one message counts: the first, unless a later one leaves open whether it arrived."""
     fate_of = fate_of or (lambda e: fate(0, e))
     return error if before is None or (error is not None and fate_of(error) is Fate.UNCONFIRMED) else before
+
+
+def goes_on(error: Optional[BaseException], shown: int = 0, fate_of=None) -> bool:
+    """Whether something more may be sent after a part failed with `error`: only after a plain no, or no failure at
+    all. After anything else the part may have arrived, or nobody is there."""
+    return (fate_of(error) if fate_of and error is not None else fate(shown, error)) is Fate.REFUSED
 
 
 class Tries:
@@ -245,7 +261,8 @@ def note_as_answer(results_dir: Path, note: str, words: str) -> bool:
 
 def note_as_message(results_dir: Path, bridge: str, about: str, words: str, channel: Optional[str] = None) -> bool:
     """Queue the line as a message of the bridge's own: to `channel`, else to the owner."""
-    key = re.sub(r"[^A-Za-z0-9_~-]", "_", Path(about).name.split(".")[0].removeprefix("proactive-"))[:80]
+    name = re.sub(r"(\.to-[a-z0-9]+)?(\.sending.*|\.txt)?$", "", Path(about).name).removeprefix("proactive-")
+    key = re.sub(r"[^A-Za-z0-9_~-]", "_", name)[:80]
     lead = f"[channel: {channel}]\n" if channel else ""
     return _write_once(Path(results_dir) / proactive_filename(f"{_PROACTIVE_NOTE[len('proactive-'):]}{key}", bridge),
                        lead + words)
@@ -271,9 +288,16 @@ class Send:
         self.again, self.stop, self.closed, self.busy, self.say = again, stop, closed, busy, say
         self.channel, self.about, self.remembered, self.begun = channel, about or Path(message).name, remembered, False
 
-    def start(self) -> bool:
-        """Ask before the first byte: True to go on and post it. Else it was dealt with here."""
-        state = proactive_recovery.begin(self.message, self.bridge)
+    def start(self, marks_itself: bool = False) -> bool:
+        """Ask before the first byte: True to go on and post it. Else it was dealt with here. `marks_itself`: whoever is
+        about to post it, another process, places the mark. The line about another message goes out without one if it
+        must: twice does no harm, silence does."""
+        if marks_itself:
+            state = proactive_recovery.begun_by_another(self.message) or proactive_recovery.SENDING
+        else:
+            state = proactive_recovery.begin(self.message, self.bridge)
+        if state == proactive_recovery.NO_MARK and is_note(self.about):
+            state = proactive_recovery.SENDING
         self.begun = state == proactive_recovery.SENDING
         if state == proactive_recovery.CUT_OFF:
             self.end(Fate.UNCONFIRMED)

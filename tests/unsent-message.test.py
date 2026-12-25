@@ -22,9 +22,11 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -79,6 +81,21 @@ ODD = type("ReplyWasNoReply", (Exception,), {})("a broken answer, of a kind nobo
 
 
 one, discord_client = importlib.import_module("discord_one_try"), importlib.import_module("channels.discord.client")
+
+
+def to_send(argv) -> Path:
+    """The file dm-result.py is given, with its mark placed as the script does it before its first byte."""
+    path = Path(argv[argv.index("--file") + 1])
+    if "--marks" in argv and pr.begin(path, "discord") != pr.SENDING:
+        raise AssertionError(f"{path.name} is being sent already")
+    return path
+
+
+def while_connecting(error):
+    """`error` as Python's HTTP client raises it when it cannot connect."""
+    with mock.patch.object(socket, "create_connection", side_effect=error), contextlib.suppress(OSError):
+        urllib.request.urlopen("http://127.0.0.1:9/")
+    return urllib.error.URLError(error)
 
 
 def http(code):
@@ -311,7 +328,7 @@ class Chat:
 
     def test_no_network_is_waited_out_and_the_message_comes_once(self):
         for error in (OFFLINE, urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
-                      OSError(errno.ENETUNREACH, "unreachable")):
+                      while_connecting(OSError(errno.ENETUNREACH, "unreachable")), while_connecting(TimeoutError("timed out"))):
             def check(own, error=error):
                 self.assertEqual((self.said(), self.kept(), self.left()), (["The answer"], [], []), repr(error))
             self.both("The answer", lambda kind, what, error=error: error if self.now < self.start + 3 * 3600 else None, check, 4 * 3600)
@@ -548,7 +565,7 @@ class Chat:
                 for _ in range(26):
                     self.run_for(3600)
                     self.restart()
-                self.assertEqual((self.said(), len([k for k in self.kept() if "The answer" in k])), ([], 1), "not sent, kept, and the line waits")
+                self.assertEqual((self.said(), len([k for k in self.kept() if "The answer" in k])), ([um.given_up(self.name)], 1), "not sent, kept, and the line goes out without a mark")
 
     def test_a_refusal_and_then_an_unclear_part_leave_one_copy(self):
         """The first part is refused, the next one is taken and the answer to it is lost: nothing more is sent."""
@@ -801,7 +818,9 @@ class Discord(Base):
                 asyncio.run(db.poll_dm_fallback())
 
     def script(self, argv, **_):
-        self.send(4242, None, "text", Path(argv[-1]).read_text())
+        if (self.results / pr._MARKS).is_file():
+            return subprocess.CompletedProcess(argv, 6, "", "its send could not be noted")
+        self.send(4242, None, "text", to_send(argv).read_text())
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def test_an_error_nobody_knows_ends_it_on_every_way(self):
@@ -816,7 +835,7 @@ class Discord(Base):
                         return ODD
                     return None
                 self.broken = broken
-                odd = lambda argv, **_: self.script(argv) if "The answer" not in Path(argv[-1]).read_text() else (  # noqa: E731
+                odd = lambda argv, **_: self.script(argv) if "The answer" not in Path(argv[3]).read_text() else (  # noqa: E731
                     self.chat.append((0, None, "The answer")) or subprocess.CompletedProcess(argv, 1, "", "Traceback"))
                 if way == "own":
                     with mock.patch.object(db.discord_proactive_send, "deliver_text", side_effect=lambda *a: self._raise(ODD) if broken("text", a[2]) else self.chat.append((0, None, a[2]))):
@@ -850,7 +869,11 @@ class Discord(Base):
                 self.now += 90_000
                 self.life(way, 1 if way == "own" else 3)
                 self.assertEqual((self.said(), message.exists(), len([k for k in self.kept() if "The answer" in k])), ([], False, 1))
-                self.assertIn("couldn't deliver", self.told()[0])
+                self.assertIn("older than a day" if way in ("script", "channel") else "couldn't deliver", self.told()[0])
+                if way == "own":
+                    (self.results / "undelivered").chmod(0o755)
+                    self.life(way, 3)
+                    self.assertIn(um.given_up("discord"), self.said(), "the line goes out without a mark")
 
     def test_what_another_running_bridge_sends_is_left_alone(self):
         for way in self.ROUTES:
@@ -886,7 +909,7 @@ class Discord(Base):
             os.utime(self.results / f"task-{n}.txt", (self.now - 100,) * 2)
 
         def script(argv, **_):
-            words = Path(argv[-1]).read_text()
+            words = to_send(argv).read_text()
             if words == "answer 1":
                 stuck.wait(30)
             sent.append(words)
@@ -970,7 +993,7 @@ class Discord(Base):
             os.utime(self.result, (self.now - 100,) * 2)
 
         def script(argv, **_):
-            if "The answer" not in Path(argv[-1]).read_text():
+            if "The answer" not in Path(argv[3]).read_text():
                 return subprocess.CompletedProcess(argv, 0, "", "")
             at.append(self.now)
             return subprocess.CompletedProcess(argv, 5 if fails == "refused" else 6, "", "")
@@ -1014,9 +1037,10 @@ class Discord(Base):
                     with self.subTest(way=way, fails=fails, nap=nap):
                         at = self.discord_tries(way, fails, limit + 1800, 120 if fails == "refused" else 1200, nap)
                         tried = at[-1] - at[0] - nap
-                        self.assertTrue(limit - 120 <= tried <= limit + 300, tried)
+                        old = way in ("script", "channel") and (nap or fails == "offline")     # a day old: not sent any more
+                        self.assertTrue((tried <= limit + 300) if old else limit - 120 <= tried <= limit + 300, tried)
                         self.assertEqual((len(self.told()), self.told()[0].split("\n")[0], [k for k in self.kept() if "The answer" in k] != []),
-                                         (1, um.given_up("discord"), True))
+                                         (1, "1 answer from a call is older than a day and wasn't sent; ask me for it." if old else um.given_up("discord"), True))
                         self.assertNotIn("The answer", self.said())
 
     def test_a_channel_that_may_have_it_is_not_followed_by_the_dm(self):
@@ -1026,13 +1050,37 @@ class Discord(Base):
         self.assertEqual((self.said().count("The brief"), len([k for k in self.kept() if "The brief" in k])), (1, 1))
         self.assertEqual([w for w in self.told() if w != "The brief"], [UNSURE])
 
-    def test_a_result_voice_was_left_to_take_is_put_away_after_a_day(self):
-        self.result.write_text("Here it is")
-        os.utime(self.result, (self.now - 90_000,) * 2)
-        with mock.patch.object(db.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "voice connected, skipping DM", "")), \
-                self.assertRaises(Stop):
-            asyncio.run(db.poll_dm_fallback())
-        self.assertEqual((self.left(), len(list((self.results / "archive").rglob("task-1*")))), ([], 1), "kept in the archive, not deleted")
+    def test_forwarded_answers_older_than_a_day_are_kept_and_told_in_one_line(self):
+        for n, line in ((1, "1 answer from a call is older than a day and wasn't sent; ask me for it."),
+                        (3, "3 answers from a call are older than a day and weren't sent; ask me for them.")):
+            with self.subTest(n=n):
+                self.setUp()
+                for k in range(1, n + 1):
+                    (self.tasks / f"task-{k}.txt").write_text(f"id: task-{k}\nsource: voice\naccess_tier: owner\ntask: hi\n")
+                    (self.results / f"task-{k}.txt").write_text(f"[channel: 123456789012345678]\nanswer {k}" if k == 2 else f"answer {k}")
+                for name, words in (("task-8.txt", "[no-send]"), ("task-9.txt", "")):
+                    (self.tasks / name).write_text("id: x\nsource: voice\ntask: hi\n")
+                    (self.results / name).write_text(words)
+                for f in self.results.glob("task-*.txt"):
+                    os.utime(f, (self.now - 90_000,) * 2)
+                self.life("script", 4)
+                self.assertEqual((self.said(), [w.strip() for w in self.told()], len(self.kept())), ([], [line], n))
+                self.assertEqual([f for f in self.left() if f.startswith("task")], [])
+
+    def test_a_forwarded_answer_cut_off_during_the_voice_check_stays_for_voice(self):
+        self.way("script")
+
+        def killed(argv, **_):      # voice is asked first, and nothing is noted before
+            raise Stop
+        self.life("script", 3, killed)
+        self.assertEqual((self.marks(), self.left()), ([], ["task-1.txt"]))
+        self.life("script", 3)
+        self.assertEqual((self.said(), self.kept()), (["The answer"], []))
+
+    def test_an_answer_another_process_sends_is_left_alone(self):
+        self.way("script")
+        self.life("script", 3, lambda argv, **_: self.another_bridge_sends(Path(argv[3])) or subprocess.CompletedProcess(argv, 7, "", ""))
+        self.assertEqual((self.told(), self.kept(), len(self.marks())), ([], [], 1), "its mark is not this bridge's to remove")
 
     def test_an_own_message_with_no_answer_is_not_tried_again(self):
         (self.results / "proactive-brief.to-discord.txt").write_text("The brief")
@@ -1051,9 +1099,6 @@ class Discord(Base):
         self.passes = 0
         with mock.patch.object(db.subprocess, "run") as script:
             self.forward("[channel: 123456789012345678]\nHere it is")
-            self.passes = 0
-            self.now += 60
-            self.forward("Here it is")
         self.assertEqual((self.said(), script.called, self.result.exists()), ([], False, True))
 
     def test_a_forwarded_answer_leaves_no_mark_when_nothing_went_out(self):
@@ -1076,7 +1121,7 @@ class Discord(Base):
                     self.setUp()
                     if text == "Here it is":
                         def script(argv, **_):
-                            self.send(4242, None, "text", "Here it is")
+                            self.send(4242, None, "text", to_send(argv).read_text())
                     else:
                         script = None
                     self.dies_after = "Here it is"
@@ -1135,6 +1180,30 @@ class DmResult(unittest.TestCase):
                 self.assertFalse(dm.send_dm("hello"))
         self.assertIs(db.DM_RESULT[dm.NOT_OFFERED], um.Fate.NO_CONNECTION)
 
+    def test_the_bridges_mark_is_placed_after_voice_was_asked_and_before_the_first_byte(self):
+        dm = load("dm-result")
+        yes = types.SimpleNamespace(outcome=dm.DeliveryOutcome.CONFIRMED, detail="")
+        for voice, before, code, marks, posts in ((True, None, None, 0, 0), (False, None, 0, 1, 1), (False, "mark", 7, 1, 0), (False, "in the way", 6, 0, 0)):
+            with self.subTest(voice=voice, before=before), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "task-1.txt"
+                path.write_text("The answer")
+                if before == "in the way":
+                    (Path(d) / pr._MARKS).write_text("x")
+                elif before:
+                    pr.begin(path, "discord")
+                seen = []
+                client = types.SimpleNamespace(send_message=lambda *a, seen=seen, d=d: seen.append(len(list((Path(d) / pr._MARKS).glob("*.json")))) or yes)
+                with mock.patch.multiple(dm, _load_token=lambda: "t", _resolve_owner_id=lambda t: "1", _open_dm_channel=lambda *a: "2",
+                                         _client=lambda t, client=client: client, voice_connected=lambda voice=voice: voice), \
+                        mock.patch.object(sys, "argv", ["dm-result.py", "--file", str(path), "--marks"]), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        got = dm.main()
+                    except SystemExit as e:
+                        got = e.code
+                self.assertEqual((got, len(list((Path(d) / pr._MARKS).glob("*.json"))), seen), (code, marks, [1] * posts))
+        self.assertEqual(dm.NOT_MINE, db.DM_RESULT_NOT_MINE)
+
     def test_a_connection_that_was_never_made_is_a_plain_no(self):
         def refuse(*_a, **_k):
             raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
@@ -1148,6 +1217,41 @@ class DmResult(unittest.TestCase):
         with self.assertRaises(ConnectionRefusedError) as never:
             db.discord_proactive_send.deliver_text(types.SimpleNamespace(deliver=lambda *a: receipt), "2", "x", "id", lambda text: [text])
         self.assertIs(um.fate(0, never.exception), um.Fate.NO_CONNECTION)
+
+
+class Phase(unittest.TestCase):
+    """Real connections of Python's own client, as Slack's and Telegram's bridges use it, to servers that misbehave."""
+    def asked(self, scheme, serve, timeout=5):
+        import threading
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def one_client():
+            with contextlib.suppress(OSError):
+                client, _ = server.accept()
+                with client:
+                    serve(client)
+        thread = threading.Thread(target=one_client, daemon=True)
+        thread.start()
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{scheme}://127.0.0.1:{server.getsockname()[1]}/", data=b"hello"), timeout=timeout)
+        except Exception as e:      # noqa: BLE001 - which it is, is the question
+            return um.fate(0, e)
+        self.fail("it was answered")
+
+    def test_which_errors_come_before_anything_was_sent(self):
+        import threading
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        cut = lambda c: c.recv(65536) and c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")  # noqa: E731
+        for name, scheme, serve, want in (
+                ("no TLS there", "https", lambda c: c.recv(10) and c.sendall(b"HTTP/1.1 400 no\r\n\r\n"), um.Fate.NO_CONNECTION),
+                ("cut in the handshake", "https", cut, um.Fate.NO_CONNECTION),
+                ("a handshake nobody answers", "https", lambda c: hold.wait(3), um.Fate.NO_CONNECTION),
+                ("taken, then cut", "http", cut, um.Fate.UNCONFIRMED),
+                ("taken, never answered", "http", lambda c: c.recv(65536) and hold.wait(3), um.Fate.UNCONFIRMED)):
+            with self.subTest(name):
+                self.assertIs(self.asked(scheme, serve, 1), want)
 
 
 class OneTry(unittest.TestCase):
@@ -1349,9 +1453,70 @@ class Rule(unittest.TestCase):
         for error, want in ((ODD, f.UNCONFIRMED), (ValueError("x"), f.UNCONFIRMED), (TIMEOUT, f.UNCONFIRMED), (answered(502), f.UNCONFIRMED),
                             (answered(408), f.UNCONFIRMED), (answered(429), f.REFUSED), (answered(413), f.REFUSED), (said_no, f.REFUSED),
                             (OFFLINE, f.NO_CONNECTION), (reached, f.NO_CONNECTION), (slow, f.NO_CONNECTION),
-                            (OSError(errno.EHOSTDOWN, "x"), f.NO_CONNECTION), (ssl.SSLCertVerificationError(1, "x"), f.NO_CONNECTION)):
+                            (OSError(errno.EHOSTUNREACH, "x"), f.UNCONFIRMED), (OSError(errno.ENETDOWN, "x"), f.UNCONFIRMED),
+                            (while_connecting(OSError(errno.ENETDOWN, "x")), f.NO_CONNECTION), (while_connecting(TimeoutError()), f.NO_CONNECTION),
+                            (OSError(errno.EADDRNOTAVAIL, "x"), f.NO_CONNECTION), (ssl.SSLCertVerificationError(1, "x"), f.NO_CONNECTION)):
             self.assertIs(um.fate(0, error), want, repr(error))
             self.assertIs(um.fate(1, error), f.PARTLY)
+
+    def test_a_mark_whose_sender_cannot_be_told_counts_for_ten_minutes(self):
+        unknown = types.SimpleNamespace(state=pr.OwnerState.UNKNOWN, start_usec=None)
+        alive = types.SimpleNamespace(state=pr.OwnerState.ALIVE, start_usec=77)
+        for name, who, kill, record, age, live in (
+                ("its start cannot be read", unknown, None, {"start": 5}, 60, True),
+                ("nor can it later", unknown, None, {"start": 5}, 601, False),
+                ("the clock was set back", unknown, None, {"start": 5}, -601, False),
+                ("another user's process", unknown, PermissionError, {"start": 5}, 1, False),
+                ("our own, with another start", alive, None, {"start": 5}, 1, False),
+                ("our own", alive, None, {"start": 77}, 90_000, True),
+                ("the mark names no start", alive, None, {}, 60, True),
+                ("nor does it later", alive, None, {}, 601, False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                message = Path(d) / "task-1.txt"
+                message.write_text("The answer")
+                claim = Path(d) / "proactive-brief.to-slack.sending"
+                claim.write_text("The brief")
+                for path in (message, claim):
+                    mark = pr.note_beside(path, ".json")
+                    mark.parent.mkdir(exist_ok=True)
+                    mark.write_text(json.dumps({"bridge": "slack", "pid": 4242, **record}))
+                    os.utime(mark, (time.time() - age,) * 2)
+                with mock.patch.object(pr, "process_identity", lambda pid: who), mock.patch.object(pr.os, "kill", mock.Mock(side_effect=kill)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(pr.begun_by_another(message), pr.BUSY if live else pr.CUT_OFF)
+                    self.assertEqual(pr.begin(message, "slack"), pr.BUSY if live else pr.CUT_OFF)
+                    pr.recover_orphan_sending_files(Path(d), "slack")
+                self.assertEqual(claim.exists(), live, "kept and told at the start")
+
+    def test_a_mark_that_names_a_system_process_holds_nothing(self):
+        """The real pid 1: on a Mac its start cannot be read, and it is not our user's."""
+        with tempfile.TemporaryDirectory() as d:
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            pr.note_beside(message, ".json").parent.mkdir()
+            pr.note_beside(message, ".json").write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5}))
+            self.assertEqual(pr.begin(message, "slack"), pr.CUT_OFF)
+
+    def test_the_line_goes_out_without_a_mark(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            (Path(d) / pr._MARKS).write_text("in the way")
+            for name, goes in (("proactive-not-sent-x.to-slack.sending", True), ("note-x.txt", True), ("proactive-x.to-slack.sending", False)):
+                (Path(d) / name).write_text("words")
+                self.assertIs(um.Send(Path(d) / name, d, "slack", um.Tries()).start(), goes, name)
+
+    def test_whether_the_next_part_may_go(self):
+        for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):
+            self.assertIs(um.goes_on(error), on)
+            if not isinstance(error, urllib.error.HTTPError):
+                self.assertIs(srd.goes_on(error), on)
+        self.assertFalse(um.goes_on(None, 1))
+
+    def test_two_lines_about_two_messages_with_a_dot_in_their_ids(self):
+        with tempfile.TemporaryDirectory() as d:
+            for about in ("task-1712.5", "task-1712.6", "proactive-brief.to-slack.sending"):
+                um.note_as_message(d, "slack", about, "words")
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["proactive-not-sent-brief.to-slack.txt",
+                             "proactive-not-sent-task-1712_5.to-slack.txt", "proactive-not-sent-task-1712_6.to-slack.txt"])
 
     def test_slacks_errors_that_may_have_been_carried_out(self):
         for name, want in (("internal_error", um.Fate.UNCONFIRMED), ("fatal_error", um.Fate.UNCONFIRMED), ("channel_not_found", um.Fate.REFUSED)):

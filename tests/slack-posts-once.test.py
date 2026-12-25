@@ -8,7 +8,9 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
 import importlib.util
+import io
 import json
 import socket
 import struct
@@ -57,7 +59,7 @@ class PostsOnce(unittest.TestCase):
         self.client = WebClient(token="made-up", base_url=f"http://127.0.0.1:{server.server_port}/api/")
 
     def test_a_cut_connection(self):
-        srd.ask_slack_once(self.client)
+        self.assertTrue(srd.ask_slack_once(self.client), "this slack_sdk has no handler the bridge knows: it may post twice")
         with self.assertRaises(Exception) as cut:
             self.client.chat_postMessage(channel="C1", text="hi")
         self.assertEqual(self.asked, ["chat.postMessage"])
@@ -78,9 +80,19 @@ class PostsOnce(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     def test_the_bridge_asks_for_it_when_it_builds_its_client(self):
-        self.assertIn('_srd.ask_slack_once(getattr(built, "client", None))', (REPO / "src" / "slack-bridge.py").read_text())
-        srd.ask_slack_once(types.SimpleNamespace())
-        srd.ask_slack_once(None)
+        self.assertIn('_srd.note_repeats(STATE_DIR, _srd.ask_slack_once(getattr(built, "client", None)))', (REPO / "src" / "slack-bridge.py").read_text())
+        self.assertFalse(srd.ask_slack_once(None))
+
+    def test_a_client_that_may_post_twice_is_said_loudly(self):
+        with tempfile.TemporaryDirectory() as d:
+            for once in (False, False, True, True):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    srd.note_repeats(Path(d), once)
+                self.assertEqual(("WARNING" in out.getvalue(), (Path(d) / srd.MAY_REPEAT).exists()), (not once, not once))
+            with contextlib.redirect_stdout(io.StringIO()):
+                srd.note_repeats(Path(d) / "nowhere", False)
+        self.assertIn(f'"{srd.MAY_REPEAT}"', (REPO / "src" / "health-check.py").read_text())
 
     def test_only_the_calls_that_post_lose_the_second_try(self):
         """With a stand-in for the library's handler, so it also runs where slack_sdk is missing."""
@@ -92,14 +104,15 @@ class Wiring(unittest.TestCase):
         modules = {"slack_sdk": types.ModuleType("slack_sdk"), "slack_sdk.http_retry": types.ModuleType("slack_sdk.http_retry"),
                    "slack_sdk.http_retry.builtin_handlers": types.SimpleNamespace(ConnectionErrorRetryHandler=Again)}
         with mock.patch.dict(sys.modules, modules):
-            srd.ask_slack_once(client)
-            srd.ask_slack_once(types.SimpleNamespace())
+            self.assertTrue(srd.ask_slack_once(client))
+            for unknown in (types.SimpleNamespace(), types.SimpleNamespace(retry_handlers=[object()])):
+                self.assertFalse(srd.ask_slack_once(unknown))
         self.assertEqual((client.retry_handlers[0], len(client.retry_handlers)), (other, 2))
         for call, again in (("chat.postMessage", False), ("files.completeUploadExternal", False), ("conversations.open", True)):
             request = types.SimpleNamespace(url=f"https://slack.example/api/{call}?x=1")
             self.assertIs(client.retry_handlers[1]._can_retry(state=None, request=request), again, call)
         with mock.patch.dict(sys.modules, {**modules, "slack_sdk.http_retry.builtin_handlers": None}):
-            srd.ask_slack_once(client)
+            self.assertFalse(srd.ask_slack_once(client))
 
 
 if __name__ == "__main__":

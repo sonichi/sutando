@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +32,8 @@ _OWN = ("proactive-", "briefing-", "insight-", "friction-")
 
 _MARKS = ".may-have-arrived"
 _HELD: "set[str]" = set()
+# Longer than any send takes; a mark that names nobody who can be looked at counts for no longer.
+SENDING_AT_MOST_S = 600.0
 
 
 def note_beside(path: Path, suffix: str) -> Path:
@@ -58,7 +61,7 @@ def begin(path: Path, bridge: str) -> str:
         _write_note(mark, {"bridge": bridge, "pid": os.getpid(), "start": me.start_usec}, os.link)
     except FileExistsError:
         record = read_note(mark)
-        return BUSY if _sender_is_live(record) and record.get("pid") != os.getpid() else CUT_OFF
+        return BUSY if _sender_is_live(mark, record) and record.get("pid") != os.getpid() else CUT_OFF
     except OSError as exc:
         print(f"  [unsent] {Path(path).name}: its send could not be noted, so it waits: {exc}", flush=True)
         return NO_MARK
@@ -66,6 +69,19 @@ def begin(path: Path, bridge: str) -> str:
         clear_send(path)
         return GONE
     return SENDING
+
+
+def begun_by_another(path: Path) -> str:
+    """BUSY, CUT_OFF or NO_MARK as in `begin`, for a message whose mark another process places when it posts; "" when
+    none has begun."""
+    mark = _mark_of(path)
+    try:
+        os.lstat(mark)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError:
+        return NO_MARK
+    return BUSY if _sender_is_live(mark, read_note(mark)) else CUT_OFF
 
 
 def _write_note(note: Path, record: dict, place) -> None:
@@ -130,14 +146,34 @@ def read_note(mark: Path) -> dict:
         return {}
 
 
-def _sender_is_live(record: dict) -> bool:
-    """Whether the bridge that began the send still runs. A pid given to another process since is not it."""
-    if not isinstance(record.get("pid"), int):
+def _is_anothers(pid: int) -> bool:
+    """Whether another user's process has this pid now: no bridge of ours."""
+    if os.name == "nt":
         return False
-    now = process_identity(record["pid"])
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _sender_is_live(mark: Path, record: dict) -> bool:
+    """Whether the bridge that began the send still runs. A pid given to another process since is not it. Where that
+    cannot be told, the mark counts for as long as a send can take, and no longer."""
+    pid = record.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    now = process_identity(pid)
     if now.state == OwnerState.DEAD:
         return False
-    return None in (now.start_usec, record.get("start")) or now.start_usec == record["start"]
+    if None not in (now.start_usec, record.get("start")):
+        return now.start_usec == record["start"]
+    try:
+        return not _is_anothers(pid) and abs(time.time() - mark.stat().st_mtime) < SENDING_AT_MOST_S
+    except OSError:
+        return False
 
 
 def claim_for_delivery(path: Path, recipient: Optional[object]) -> Optional[Path]:
@@ -224,7 +260,7 @@ def _sweep_marks(results_dir: Path) -> None:
     for mark in marks:
         claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
         answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
-        if not claimed and not answer and not _sender_is_live(read_note(mark)):
+        if not claimed and not answer and not _sender_is_live(mark, read_note(mark)):
             mark.unlink(missing_ok=True)
 
 
@@ -255,7 +291,7 @@ def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> 
         except OSError as exc:
             print(f"  [startup] leaving {orphan.name}: whether its send began cannot be looked up ({exc})", flush=True)
             continue
-        if record is not None and _sender_is_live(record):
+        if record is not None and _sender_is_live(_mark_of(orphan), record):
             print(f"  [startup] leaving {orphan.name}: a running bridge is sending it", flush=True)
             continue
         if record is not None:

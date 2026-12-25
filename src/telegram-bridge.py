@@ -437,7 +437,7 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     # Send text (if any remains after extracting file refs)
     if clean_text:
         for piece in chunks:
-            if not say(piece) and unsent_message.fate(0, error) is not Fate.REFUSED:
+            if not say(piece) and not unsent_message.goes_on(error):
                 break       # it may have arrived, or nobody is there: nothing more is sent after it
         try:
             import outbox_log
@@ -452,7 +452,7 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
 
     # Send files (allowlist-gated; see _is_path_sendable)
     for fpath in files:
-        if unsent_message.fate(0, error) is not Fate.REFUSED:
+        if not unsent_message.goes_on(error):
             break
         fpath = fpath.strip()
         if _is_path_sendable(fpath):

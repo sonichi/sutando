@@ -169,6 +169,7 @@ def _open_dm_channel(owner_id: str, token: str) -> str:
 # What became of the message, as an exit code for the bridge that called (its DM_RESULT). Any other code, a crash of
 # this script's among them, leaves that open.
 PARTLY_SENT, UNCONFIRMED, REFUSED, NOT_OFFERED = 3, 4, 5, 6
+NOT_MINE = 7        # another process is sending it, or took it away: leave it alone
 
 
 def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
@@ -185,8 +186,9 @@ def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
     return False
 
 
-def send_dm(text: str, ended: "list | None" = None) -> bool:
-    """Send text to the resolved owner's Discord DM; `ended` as in `_break_off`."""
+def send_dm(text: str, ended: "list | None" = None, begin=lambda: None) -> bool:
+    """Send text to the resolved owner's Discord DM; `ended` as in `_break_off`. `begin` is asked right before the first
+    byte; when it answers with an exit code, nothing is sent."""
     # This sender only ever opens the owner's DM, so a [channel:] redirect names a
     # destination it cannot reach; refusing beats misrouting the body silently.
     redirects = [a.value for a in parse_markers(text).actions if a.kind == "redirect"]
@@ -285,6 +287,12 @@ def send_dm(text: str, ended: "list | None" = None) -> bool:
     # across boundaries.
     client = _client(token)
     chunks = list(_chunk_for_discord(clean_text)) if clean_text else []
+    refused = begin()
+    if refused is not None:
+        print("dm-result: its send could not be noted, or has begun elsewhere. Not sending.", file=sys.stderr)
+        if ended is not None:
+            ended.append(refused)
+        return False
     for i, chunk in enumerate(chunks):
         receipt = client.send_message(channel_id, {"content": chunk})
         if receipt.outcome is not DeliveryOutcome.CONFIRMED:
@@ -358,6 +366,8 @@ def main():
     # Still honor the two conventional help flags before any voice/network
     # checks: otherwise `--help` is interpreted as message text and delivered
     # to the owner's DM.
+    def begin():
+        return None
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
         print(USAGE)
         return
@@ -366,7 +376,14 @@ def main():
         if len(sys.argv) < 3:
             print("Usage: python3 src/dm-result.py --file path", file=sys.stderr)
             sys.exit(1)
-        text = Path(sys.argv[2]).read_text().strip()
+        path = Path(sys.argv[2])
+        text = path.read_text().strip()
+        if sys.argv[3:] == ["--marks"]:      # for the bridge: its mark, placed only once voice has not taken it
+            import proactive_recovery
+
+            def begin():
+                state = proactive_recovery.begin(path, "discord")
+                return {proactive_recovery.SENDING: None, proactive_recovery.NO_MARK: NOT_OFFERED}.get(state, NOT_MINE)
     else:
         text = " ".join(sys.argv[1:])
 
@@ -392,7 +409,7 @@ def main():
 
     print("dm-result: voice client disconnected, sending to Discord DM")
     ended: list = []
-    if send_dm(text, ended):
+    if send_dm(text, ended, begin):
         sys.exit(0)
     else:
         sys.exit(ended[0] if ended else UNCONFIRMED)

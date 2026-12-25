@@ -4853,6 +4853,8 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
     it is sent; the owner always gets the failure, and one who waits elsewhere for it gets the line there."""
     def say(line: str) -> None:
         why = _delivery_failure_line(send.place, task_id, tier, send.error) if send.error is not None else ""
+        if not why:
+            result_audit.record(task_id, "failed", "discord")
         if tier == "owner" and isinstance(send.place, discord.DMChannel) or line not in unsent_message.SAID.values():
             unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, f"{line}\n{why}".strip())
             return
@@ -4873,6 +4875,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
     def busy() -> None:
         let_go()
         pending_replies[task_id] = channel
+        save_pending_replies()
     send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
                                about=task_id, remembered=token is not None)
     send.error, send.place = None, channel
@@ -5074,7 +5077,7 @@ async def poll_results():
                     # plan; Discord only routes the re-ask or sends its report.
                     if _skip.value == "deduped":
                         _act, _delivered = "defer", None
-                        send = _answer_send(task_id, channel, result_file)
+                        send = _answer_send(task_id, channel, result_file, tier=_guard_tier)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
                             if _act == "requeue":
@@ -5256,7 +5259,7 @@ async def poll_results():
                                 # Only after a plain no: after anything else the first may be there.
                                 _http_exc = getattr(discord, "HTTPException", None)
                                 if ref is None or _http_exc is None or not isinstance(e, _http_exc) \
-                                        or unsent_message.fate(0, e) is not Fate.REFUSED:
+                                        or not unsent_message.goes_on(e):
                                     raise
                                 print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
                                 await _say(channel, chunk)
@@ -5803,7 +5806,7 @@ async def poll_proactive():
                                     send.done()
                                     continue
                                 except Exception as _exc:
-                                    if unsent_message.fate(_sent_any or getattr(_exc, "sent_chunks", 0), _exc) is not Fate.REFUSED:
+                                    if not unsent_message.goes_on(_exc, _sent_any or getattr(_exc, "sent_chunks", 0)):
                                         send.channel = str(_target_id)
                                         raise       # some of it is there, or may be: not once more into the DM
                                     print(
@@ -5975,6 +5978,7 @@ def _orphan_channel_target(task_id: str):
 # dm-result.py's exit codes for a message that must not be sent again.
 # What dm-result.py's exit code says; any other leaves open what became of the message.
 DM_RESULT = {3: Fate.PARTLY, 4: Fate.UNCONFIRMED, 5: Fate.REFUSED, 6: Fate.NO_CONNECTION}
+DM_RESULT_NOT_MINE = 7
 _TRIES = unsent_message.Tries()
 # How long the next forwarded answer waits for this one, so that they arrive in order; a stuck one is left behind.
 FORWARD_TURN_S = 15.0
@@ -5995,7 +5999,37 @@ def _forwarded_send(result_file: Path) -> "unsent_message.Send":
                                stop=lambda _what: _put_away_forwarded(result_file))
 
 
-MAX_UNCLAIMED_AGE_SECONDS = 86400  # a result voice was left to take, and did not
+MAX_FORWARD_AGE_S = 86400.0
+
+
+def _too_old(f: Path, age: float) -> bool:
+    """Whether this answer was left lying for over a day: nobody wants it out of the blue. One that is not for sending
+    at all, or whose send has begun, is dealt with as any other."""
+    if age <= MAX_FORWARD_AGE_S or f.name in _FORWARDS or proactive_recovery.begun_by_another(f):
+        return False
+    try:
+        text = f.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return bool(text) and not has_skip_action(parse_markers(text).actions)
+
+
+def _put_old_away(old: list) -> None:
+    """Keep them, and tell the owner in one line for all. The line first: it may come twice, but not never."""
+    from hashlib import sha256
+    n, calls = len(old), all(f.name.startswith(("task-", "question-")) for f in old)
+    what = f"{n} answer{'s' * (n > 1)} from a call" if calls else f"{n} message{'s' * (n > 1)}"
+    unsent_message.note_as_message(
+        RESULTS_DIR, "discord", f"old-{sha256(' '.join(sorted(f.name for f in old)).encode()).hexdigest()[:16]}",
+        f"{what} {'are' if n > 1 else 'is'} older than a day and {'were' if n > 1 else 'was'}n't sent; ask me for {'them' if n > 1 else 'it'}.")
+    for f in old:
+        print(f"  [dm-fallback] {f.name} is older than a day; kept, not sent", flush=True)
+        unsent_message.keep(f, RESULTS_DIR)
+        _put_away_forwarded(f)
+        if os.path.lexists(f):
+            proactive_recovery.hold(f)
+        else:
+            _TRIES.forget(f)
 
 
 def _forwarded(name: str, job) -> None:
@@ -6004,7 +6038,7 @@ def _forwarded(name: str, job) -> None:
         print(f"  [dm-fallback] {name}: {job.exception()}", flush=True)
 
 
-async def _forward(f: Path, size: int, age: float) -> None:
+async def _forward(f: Path, size: int) -> None:
     """Forward one phone or voice answer, to the channel it names or to the owner's DM."""
     # Discord rejects empty content with HTTP 400. Retrying never
     # succeeds — drop it.
@@ -6138,7 +6172,7 @@ async def _forward(f: Path, size: int, age: float) -> None:
             print(f"  [dm-fallback channel-redirect] write-back failed on {f.name}: {e}", flush=True)
 
     # One path for the voice check and the DM. sys.executable: under launchd a bare python3 may be another one, or missing.
-    if not send.start():
+    if not send.start(marks_itself=True):
         return
     try:
         # stdin=DEVNULL: under launchd fd 0 may be invalid, and a child Python then dies at its start.
@@ -6147,7 +6181,7 @@ async def _forward(f: Path, size: int, age: float) -> None:
         # Off the loop, or the heartbeat starves. Each request in the script ends by itself (30 s).
         result = await asyncio.to_thread(  # pragma: no cover
             subprocess.run,
-            [sys.executable, str(_DM_RESULT_SCRIPT), "--file", str(f)],
+            [sys.executable, str(_DM_RESULT_SCRIPT), "--file", str(f), "--marks"],
             capture_output=True, text=True, timeout=300,
             stdin=subprocess.DEVNULL,
         )
@@ -6161,10 +6195,6 @@ async def _forward(f: Path, size: int, age: float) -> None:
         # dm-result.py prints "voice connected, skipping" when voice is up.
         # In that case we leave the file alone for voice-agent to pick up.
         if "skipping DM" in stdout:
-            proactive_recovery.clear_send(f)
-            if age > MAX_UNCLAIMED_AGE_SECONDS:
-                print(f"  [dm-fallback] {f.name} was left to voice for a day; put away", flush=True)
-                _put_away_forwarded(f)
             return
         print(f"  [dm-fallback] sent {f.name} via dm-result.py", flush=True)
         _task_id = f.stem
@@ -6178,6 +6208,8 @@ async def _forward(f: Path, size: int, age: float) -> None:
         if _result_text and _task_id.startswith("task-"):
             # Off the loop: urlopen blocks for up to 2 s.
             await asyncio.to_thread(notify_agent_api_task_done, _task_id, _result_text)
+    elif result.returncode == DM_RESULT_NOT_MINE:
+        print(f"  [dm-fallback] {f.name}: another process is sending it, or took it", flush=True)
     else:
         print(f"  [dm-fallback] dm-result.py failed on {f.name}: {(result.stderr or '').strip()[:200]}", flush=True)
         send.failed(DM_RESULT.get(result.returncode))
@@ -6203,7 +6235,7 @@ async def poll_dm_fallback():
     from proactive_routing import fallback_claims_name as _routing_fallback_claims  # noqa: E402
     while True:
         try:
-            now = time.time()
+            now, old = time.time(), []
             for f in RESULTS_DIR.iterdir():
                 if f.suffix != ".txt":
                     continue
@@ -6242,13 +6274,18 @@ async def poll_dm_fallback():
                     continue
                 if f.name in _FORWARDS:
                     continue
+                if _too_old(f, age):
+                    old.append(f)
+                    continue
                 if len(_FORWARDS) >= FORWARDS_MAX:
                     break
-                job = _FORWARDS[f.name] = asyncio.ensure_future(_forward(f, st.st_size, age))
+                job = _FORWARDS[f.name] = asyncio.ensure_future(_forward(f, st.st_size))
                 job.add_done_callback(functools.partial(_forwarded, f.name))
                 done, _ = await asyncio.wait({job}, timeout=FORWARD_TURN_S)
                 if done:
                     job.result()
+            if old:
+                _put_old_away(old)
         except Exception as e:
             print(f"  [dm-fallback] poll error: {e}")
         await asyncio.sleep(30)

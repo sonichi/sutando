@@ -83,8 +83,8 @@ def outranks(before: "Optional[BaseException]", error: "Optional[BaseException]"
 
 
 def goes_on(error: "Optional[BaseException]") -> bool:
-    """Whether the next part may still be sent after this one failed: only when the server said no to it."""
-    return error is None or fate(receipt_for_error(error)) is Fate.REFUSED
+    """`unsent_message.goes_on`, read by what Slack's errors mean."""
+    return unsent_message.goes_on(error, fate_of=lambda e: fate(receipt_for_error(e)))
 
 
 def due_at(results_dir: Path, task_id: str) -> Optional[float]:
@@ -187,19 +187,39 @@ def fate_of_parked(results_dir: Path, task_id: str) -> Fate:
     return {_PARTLY_SENT: Fate.PARTLY, "outcome-unknown": Fate.UNCONFIRMED}.get(reason, Fate.REFUSED)
 
 
-def ask_slack_once(client) -> None:
+def ask_slack_once(client) -> bool:
     """Slack's client by itself posts again after a cut connection, though the first post may have arrived. It keeps
-    that for everything but the calls that post a message or publish a file."""
+    that for everything but the calls that post a message or publish a file. False when the client no longer has the
+    handler this replaces: then it may still post twice."""
     try:
         from slack_sdk.http_retry.builtin_handlers import ConnectionErrorRetryHandler
-    except ImportError:         # a stand-in client, as in tests
-        return
+    except ImportError:
+        return False
 
     class NotForPosts(ConnectionErrorRetryHandler):
         def _can_retry(self, *, state, request, response=None, error=None) -> bool:
             if request.url.split("?")[0].endswith(("/chat.postMessage", "/files.completeUploadExternal")):
                 return False
             return super()._can_retry(state=state, request=request, response=response, error=error)
-    if not hasattr(client, "retry_handlers"):
-        return
-    client.retry_handlers = [h for h in client.retry_handlers if not isinstance(h, ConnectionErrorRetryHandler)] + [NotForPosts()]
+    known = getattr(client, "retry_handlers", None)
+    if not isinstance(known, list) or not any(isinstance(h, ConnectionErrorRetryHandler) for h in known):
+        return False
+    client.retry_handlers = [h for h in known if not isinstance(h, ConnectionErrorRetryHandler)] + [NotForPosts()]
+    return True
+
+
+MAY_REPEAT = "slack-may-post-twice.txt"
+
+
+def note_repeats(state_dir: Path, once: bool) -> None:
+    """Said at every start in the log, and in `state/` for the health check, while the client may post twice."""
+    note = Path(state_dir) / MAY_REPEAT
+    try:
+        if once:
+            note.unlink(missing_ok=True)
+            return
+        print("[Slack] WARNING: this slack_sdk has no retry handler the bridge knows, so its client may post a message twice "
+              "after a cut connection", flush=True)
+        note.write_text("the installed slack_sdk may post a message twice after a cut connection\n", encoding="utf-8")
+    except OSError as e:
+        print(f"[Slack] {note.name} not updated: {e}", flush=True)

@@ -716,7 +716,7 @@ def _build_app(app_cls=App):
         if _slack_auth_error(e):
             exit_auth_rejected("slack", "SLACK_BOT_TOKEN")
         raise
-    _srd.ask_slack_once(getattr(built, "client", None))
+    _srd.note_repeats(STATE_DIR, _srd.ask_slack_once(getattr(built, "client", None)))
     return built
 
 
@@ -2038,7 +2038,7 @@ def result_watcher():
                             what = _srd.fate(_srd.receipt_for_error(e)) if not send.begun else None
                         # Slack mostly refuses WITHOUT raising. Released or put away, never deleted: pollers scan
                         # `.txt`, so a deleted claim is a message no bridge can ever retry.
-                        if not send.failed(what) and what not in (unsent_message.Fate.REFUSED, unsent_message.Fate.NO_CONNECTION):
+                        if not send.failed(what) and send.begun and what not in (unsent_message.Fate.REFUSED, unsent_message.Fate.NO_CONNECTION):
                             mark_proactive_delivered(STATE_DIR, delivery_id)
 
             # Written ONLY while the socket is up and not churning: this thread is independent
