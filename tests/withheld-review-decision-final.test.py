@@ -965,7 +965,7 @@ for label in ("other-outcome", "gone"):
     path, rid = new_review(f"task-post-{label}")
     claimed = dict(guard.claim_withheld_decision(path, dict(NO)))
 
-    def post_then_change(method, url, payload=None, timeout=35, _path=path, _label=label):
+    def post_then_change(method, url, payload=None, timeout=35, _path=path, _label=label, **_kw):
         answer = fake_req(method, url, payload, timeout)
         if url == "/v1/room" and payload.get("room_id") == SHARED and not stage.get(_label):
             current = json.loads(_path.read_text())
@@ -1187,7 +1187,7 @@ check(first is True and len(shared_posts()) - before == 1 and record["status"] =
 
 def http_error(code):
     def raise_it():
-        raise urllib.error.HTTPError("http://relay.invalid/v1/room", code, "refused", {}, None)
+        raise urllib.error.HTTPError("http://relay.invalid/v1/room", code, "refused", {}, io.BytesIO(b'{"error": "refused"}'))
     return raise_it
 
 
@@ -1252,7 +1252,7 @@ def unreadable_once(candidate, _path=path):
     return real_read(candidate)
 
 
-def confirm_then_bump(method, url, payload=None, timeout=35, _path=path, _room_req=room_req):
+def confirm_then_bump(method, url, payload=None, timeout=35, _path=path, _room_req=room_req, **_kw):
     answer = _room_req(method, url, payload, timeout)
     if url == "/v1/room" and (payload or {}).get("room_id") == SHARED:
         bridge._resolve_review_card(_path, json.loads(_path.read_text()))
@@ -1295,7 +1295,7 @@ for stage, expected_posts in (("before-claim", 1), ("before-post", 1), ("after-p
     path, rid, claimed, room_req = release(f"crash-{stage}", lambda: {"event_id": "$c"})
     crashed = []
 
-    def crashing_req(method, url, payload=None, timeout=35, _stage=stage, _room_req=room_req):
+    def crashing_req(method, url, payload=None, timeout=35, _stage=stage, _room_req=room_req, **_kw):
         if url == "/v1/room" and (payload or {}).get("room_id") == SHARED and not crashed:
             if _stage == "before-post":
                 crashed.append(True)
@@ -1737,7 +1737,7 @@ live = directory / "wr_0000000000000000.json"
 live.write_text(json.dumps({**base_record, **NO, "dm_event_id": "$card-refused"}))
 
 
-def refused_edit(method, url, payload=None, timeout=35):
+def refused_edit(method, url, payload=None, timeout=35, **_kw):
     if url == "/v1/room" and (payload or {}).get("op") == "edit":
         return {"ok": False, "error": "refused", "event_id": "$diagnostic"}
     return fake_req(method, url, payload, timeout)

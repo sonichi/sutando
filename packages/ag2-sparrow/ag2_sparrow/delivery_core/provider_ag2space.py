@@ -66,8 +66,8 @@ DEAD_LETTER_ATTEMPTS = 9
 # A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
 SIGN_IN_REFUSAL_ATTEMPTS = 9
 
-# The only answers that prove a room send was refused before anything was posted. Every other one, a 408 or
-# a 425 included, can come from a hop in between after the message went on, so it proves nothing.
+# The only answers that prove a room send was refused before anything was posted, and only from the gateway
+# itself (`_gateway_refused`). Any other can come from a hop in between after the message went on.
 NOT_ACCEPTED_STATUSES = frozenset({400, 401, 403, 404, 405, 411, 413, 414, 415, 422, 426, 429, 431})
 
 # Readable send failures remembered per process; older rids are parked by then.
@@ -220,9 +220,8 @@ def room_response_refused(resp) -> bool:
                                            or resp.get("errcode"))
 
 
-def room_refused_sender(e: urllib.error.HTTPError) -> bool:
-    """The room, not the bearer, refused this send: the 403's own body says so. The body is
-    read once and kept on the error, so every later reader of it sees the same bytes."""
+def _error_body(e: urllib.error.HTTPError) -> bytes:
+    """The error's body, read once and kept on the error, so every later reader of it sees the same bytes."""
     buffered = getattr(e, "sparrow_body", None)
     if buffered is None:
         try:
@@ -230,7 +229,24 @@ def room_refused_sender(e: urllib.error.HTTPError) -> bool:
         except Exception:  # noqa: BLE001 - an unreadable body names no room refusal
             buffered = io.BytesIO()
         e.sparrow_body = buffered
-    return is_room_membership_refusal(e.code, buffered.getvalue())
+    return buffered.getvalue()
+
+
+def room_refused_sender(e: urllib.error.HTTPError) -> bool:
+    """The room, not the bearer, refused this send: the 403's own body says so."""
+    return is_room_membership_refusal(e.code, _error_body(e))
+
+
+def _gateway_refused(e: urllib.error.HTTPError) -> bool:
+    """Whether this is the gateway's own refusal of a room send: a listed status with a body in its form, a
+    JSON object that names its `error`. It signs nothing, so a hop that writes the same form passes for it."""
+    if e.code not in NOT_ACCEPTED_STATUSES:
+        return False
+    try:
+        body = json.loads(_error_body(e))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(body, dict) and isinstance(body.get("error"), str) and bool(body["error"].strip())
 
 
 def _never_connected(exc: BaseException) -> bool:
@@ -266,7 +282,7 @@ class AG2SpaceRoomMessageProvider:
             resp = (self._send(room, body, idempotency_key, thread_root) if thread_root
                     else self._send(room, body, idempotency_key))
         except urllib.error.HTTPError as e:
-            if e.code not in NOT_ACCEPTED_STATUSES:
+            if not _gateway_refused(e):
                 raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
             if room_refused_sender(e):
                 # Membership is not a credential; a few sends cover a join still landing.

@@ -30,6 +30,7 @@ Run: python3 tests/gateway-proactive-recovery-edges.test.py
 """
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def timeout(payload):
 
 
 def refused(payload):
-    raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow down", {}, None)
+    raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow down", {}, io.BytesIO(b'{"error": "refused"}'))
 
 
 def run_logged(lane, stem: str, nth: int = 0):
@@ -277,7 +278,7 @@ def automatic_requeue_is_not_a_release() -> None:
             raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 400, "upgraded", {},
                                          __import__("io").BytesIO(json.dumps(upgraded).encode()))
         if calls["n"] == 2:
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, None)
+            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
         return {"ok": True, "event_id": "$sent"}
     lane = pl.Lane(gb, ISO, respond)
     saved_hook, gb.OWNER_DM_UPGRADED_NOTIFY = gb.OWNER_DM_UPGRADED_NOTIFY, lambda *a: None
@@ -503,7 +504,7 @@ def retained_claim_survives_next_drain() -> None:
         calls["n"] += 1
         if calls["n"] == 1:
             (lane.results / "proactive-14r.txt").write_text("body B\n", encoding="utf-8")
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, None)
+            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
         return {"ok": True, "event_id": f"$e{calls['n']}"}
     lane.respond = respond
     lane.write("proactive-14r.txt", "body A\n")

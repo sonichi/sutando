@@ -152,7 +152,7 @@ def provider() -> None:
     check(isinstance(got, ProviderBoundedRefused) and not isinstance(got, ProviderPermanentRefused)
           and got.attempts == ROOM_REFUSAL_ATTEMPTS and "!gone:s" in str(got),
           f"the provider gives a room refusal a bounded budget, naming the room ({type(got).__name__}: {got})")
-    got = deliver(refuse(403))
+    got = deliver(refuse(403, {"error": "unauthorized"}))
     check(isinstance(got, ProviderRefused) and not isinstance(got, ProviderPermanentRefused),
           f"a 403 that names no room refusal is still refused for now ({type(got).__name__})")
     got = deliver(refuse(401, NOT_IN_ROOM))
@@ -261,7 +261,7 @@ def a_join_landing_on_the_third_send_delivers() -> None:
 
 
 def another_403_keeps_its_handling_and_stays_bounded() -> None:
-    lane = pl.Lane(gb, ISO, refuse(403))
+    lane = pl.Lane(gb, ISO, refuse(403, {"error": "unauthorized"}))
     lane.write("proactive-bare403.txt", "nudge\n")
     raised, parked = scan_for_an_hour(lane, "proactive-bare403")
     check(raised == len(lane.posts) - 1 >= 1,

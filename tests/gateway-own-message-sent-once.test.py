@@ -4,9 +4,11 @@ keeps the keys of messages in memory, so one that may have arrived is sent once 
 also told of one that was refused, and of a file below it that did not go out."""
 from __future__ import annotations
 
+import io
 import contextlib
 import errno
 import http.client as http_client
+import http.server as http_server
 import importlib.util
 import json
 import socket
@@ -33,8 +35,8 @@ ISO = pl.scratch("gw-own-message-")
 NAME, BODY = "proactive-1.txt", "Good morning, here is your brief."
 
 
-def http(code):
-    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, None)
+def http(code, body=b'{"error": "refused"}'):
+    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(body))
 
 
 class Stopped(BaseException):
@@ -67,8 +69,8 @@ class OwnMessage(unittest.TestCase):
             self.room.append(payload["body"])
         if answer == "died":
             raise Stopped
-        if answer == "408 after":
-            raise http(408)
+        if str(answer).endswith(" after") and answer != "lost after":
+            raise http(int(answer.split()[0]), b"")
         if answer == "lost after":
             raise urllib.error.URLError(TimeoutError("timed out"))
         return {"ok": True} if answer == "no id" else {"ok": True, "event_id": self.keys[payload["dedupe_key"]]}
@@ -114,7 +116,8 @@ class OwnMessage(unittest.TestCase):
         return item
 
     def test_a_message_that_may_have_arrived_is_sent_once_and_told_once(self):
-        for answer, copies in (("lost before", 0), ("lost after", 1), ("408 after", 1), ("no id", 1)):
+        for answer, copies in (("lost before", 0), ("lost after", 1), ("408 after", 1), ("302 after", 1), ("429 after", 1),
+                               ("401 after", 1), ("no id", 1)):
             with self.subTest(answer):
                 self.setUp()
                 self.answers = [answer]
@@ -345,6 +348,9 @@ NETWORK = [
         json.JSONDecodeError("no JSON", "", 0)))]
 
 
+REFUSED_429 = b'HTTP/1.1 429 Slow\r\nContent-Length: 17\r\n\r\n{"error": "slow"}'
+
+
 class WhatAnAnswerProves(unittest.TestCase):
     def verdict(self, error):
         def send(*_a):
@@ -365,6 +371,9 @@ class WhatAnAnswerProves(unittest.TestCase):
     def test_every_status(self):
         for code in range(300, 600):
             self.assertEqual(self.verdict(http(code)), STATUSES.get(code, UNCLEAR), code)
+            for body in (b"", b"<html>slow down</html>", b"[]", b"{", b'{"status": 429}', b'{"error": ""}',
+                         b'{"error": {"code": 1015}}', b"\xff"):
+                self.assertEqual(self.verdict(http(code, body)), UNCLEAR, (code, body))
         self.assertEqual({c for c, v in STATUSES.items() if v != UNCLEAR}, provider.NOT_ACCEPTED_STATUSES)
 
     def test_every_network_error(self):
@@ -387,7 +396,8 @@ class WhatAnAnswerProves(unittest.TestCase):
                 ("half an answer", b'HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{"ok"', UNCLEAR),
                 ("a redirect to a closed port", b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\n"
                                                 b"Content-Length: 0\r\n\r\n", UNCLEAR),
-                ("429", b"HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", PASSING)):
+                ("429 from a hop", b"HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", UNCLEAR),
+                ("429 from the gateway", REFUSED_429, PASSING)):
             with self.subTest(name), socket.create_server(("127.0.0.1", 0)) as server:
                 got = []
 
@@ -406,6 +416,35 @@ class WhatAnAnswerProves(unittest.TestCase):
                     gb._post_room_message("!r:x", "b", "i#0", None, time.monotonic() + 5)
                 thread.join(5)
                 self.assertEqual((len(got), self.verdict(failed.exception)), (1, proves))
+
+    def test_a_redirected_post_is_never_judged_by_where_it_leads(self):
+        """Accepted, redirected, and the target refuses in the gateway's own words: still unclear. With a time
+        limit and without one, which is how a message the owner released is sent."""
+        for limit in (None, 5):
+            asked = []
+
+            class Server(http_server.BaseHTTPRequestHandler):
+                def log_message(self, *_a):
+                    pass
+
+                def do_POST(self, asked=asked):
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    asked.append("POST")
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_GET(self, asked=asked):
+                    asked.append("GET")
+                    self.wfile.write(REFUSED_429)
+            with self.subTest(limit=limit), http_server.HTTPServer(("127.0.0.1", 0), Server) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                with mock.patch.object(gb, "URL", f"http://127.0.0.1:{server.server_port}"), \
+                        mock.patch.object(gb, "TOKEN", "invented"), self.assertRaises(Exception) as failed:
+                    gb._post_room_message("!r:x", "b", "i#0", None, limit and time.monotonic() + limit)
+                server.shutdown()
+                self.assertEqual((asked, self.verdict(failed.exception)), (["POST"], UNCLEAR))
 
 
 if __name__ == "__main__":

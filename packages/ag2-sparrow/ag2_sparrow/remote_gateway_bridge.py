@@ -1278,11 +1278,12 @@ _DEFINITE_PUBLISH_FAILURES = ("permanent-refusal", "max-attempts", "retry-window
 def _post_room_message(room: str, body: str, dedupe_key: str, thread_root: "str | None" = None,
                        deadline: "float | None" = None) -> dict:
     """The room-message send for an outbox provider: one /v1/room message POST, done by
-    `deadline` (time.monotonic()) when one is given."""
+    `deadline` (time.monotonic()). Always one: the request that has none follows a redirect."""
     return _req("POST", "/v1/room", {"op": "message", "room_id": room, "body": body,
                                      "dedupe_key": dedupe_key,
                                      **({"thread_root": thread_root} if thread_root else {})},
-                timeout=_ROOM_POST_TIMEOUT_S, **({"deadline": deadline} if deadline is not None else {}))
+                timeout=_ROOM_POST_TIMEOUT_S,
+                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
 
 
 def _record_release_receipt(item_id: str, event_id: str) -> None:

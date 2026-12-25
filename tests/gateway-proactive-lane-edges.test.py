@@ -6,6 +6,7 @@ Run: python3 tests/gateway-proactive-lane-edges.test.py
 """
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def guarded_park_and_release() -> None:
 
 def held_while_claimed() -> None:
     def refuse(payload):
-        raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, None)
+        raise urllib.error.HTTPError("https://gw.example/relay/v1/room", 429, "slow", {}, io.BytesIO(b'{"error": "refused"}'))
     lane = pl.Lane(gb, ISO, refuse)
     lane.write("proactive-claimed.txt", "nudge\n")
     lane.drain()
@@ -244,7 +245,7 @@ def bridge_edges() -> None:
 
     def refuse(code):
         def respond(payload):
-            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, None)
+            raise urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(b'{"error": "refused"}'))
         return respond
 
     lane = pl.Lane(gb, ISO, refuse(401))

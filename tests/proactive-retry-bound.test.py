@@ -13,6 +13,7 @@ cannot reset it.
   4. a permanent 4xx parks on the first attempt
   5. the vendored resolve_failed_send still runs (other bridges use it)
 """
+import io
 import socket
 import sys
 import tempfile
@@ -37,7 +38,7 @@ def raising(exc):
 
 
 def http(code):
-    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, None)
+    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(b'{"error": "refused"}'))
 
 
 def one(exc, stem):
