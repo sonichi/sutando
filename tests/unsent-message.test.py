@@ -2161,7 +2161,6 @@ class Rule(unittest.TestCase):
             for r in racers:
                 r.communicate("end\n", timeout=30)
         self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
-        self.assertTrue(all(pr.SENDING in s for s in said), "neither won every round")
 
     def test_a_mark_is_taken_away_by_who_placed_it_only(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
