@@ -124,20 +124,23 @@ class _OpenAIKeys(_OnePass):
 
 
 class _NpmTokens(_OnePass):
-    """At most one in a line: from its first `//` to its end, by the last setting that holds a token."""
+    """At most one in a line: from its first `//` to its end, by the last setting that holds a token. The scan hands
+    over single lines; in a text with line breaks a token may stand on the line after its setting, so there the
+    pattern itself reads."""
     pattern = r"\/\/.+\/:_authToken=\s*((npm_.+)|([A-Fa-f0-9-]{36})).*"
     _SETTING = re.compile(r"(?=\/:_authToken=\s*(?:npm_.|[A-Fa-f0-9-]{36}))")
     _REST = re.compile(r"\/:_authToken=\s*((npm_.+)|([A-Fa-f0-9-]{36})).*")
 
     def matches(self, text: str):
-        at = 0
-        for line in text.split("\n"):
-            first = line.find("//")
-            last = next(iter(reversed([m.start() for m in self._SETTING.finditer(line)])), -1) if first >= 0 else -1
-            if last >= first + 3:
-                rest = self._REST.match(line, last)
-                yield at + first, at + rest.end(), rest.groups("")
-            at += len(line) + 1
+        if "\n" in text:
+            for m in re.finditer(self.pattern, text):
+                yield m.start(), m.end(), m.groups("")
+            return
+        first = text.find("//")
+        settings = [m.start() for m in self._SETTING.finditer(text)] if first >= 0 else []
+        if settings and settings[-1] >= first + 3:
+            rest = self._REST.match(text, settings[-1])
+            yield first, rest.end(), rest.groups("")
 
 
 # The library's rule for each of these detectors, word for word, and the one that takes its place.
@@ -151,13 +154,16 @@ _LIBRARY_RULES = (
 
 
 def _read_library_rules_in_one_pass() -> None:
-    """Only a rule that is exactly the known one is replaced: a library that changes a rule keeps its own."""
+    """Only a rule that is exactly the known one is replaced: a library that changes a rule, or how it holds its
+    rules, keeps its own."""
     for module, name, rule in _LIBRARY_RULES:
         try:
             detector = getattr(importlib.import_module(f"detect_secrets.plugins.{module}"), name)
         except (ImportError, AttributeError):
             continue
-        if [(r.pattern, getattr(r, "flags", 0)) for r in detector.denylist] == [(rule.pattern, re.compile("").flags)]:
+        held = getattr(detector, "denylist", None)
+        if (isinstance(held, list) and len(held) == 1 and isinstance(held[0], re.Pattern)
+                and (held[0].pattern, held[0].flags) == (rule.pattern, re.compile("").flags)):
             detector.denylist = [rule]
 
 

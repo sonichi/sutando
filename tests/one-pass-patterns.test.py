@@ -98,7 +98,7 @@ class OnePass(unittest.TestCase):
             self.assertIn(gap, text, "the message itself stays as it is")
 
     def test_the_scanners_rules_find_what_their_plain_expressions_find(self):
-        pieces = ["sk-", "T3BlbkFJ", "-", "=", ".", "eyJ", " ", "//", "/", "/:_authToken=", "npm_", "M", "é"]
+        pieces = ["sk-", "T3BlbkFJ", "-", "=", ".", "eyJ", " ", "\n", "//", "/", "/:_authToken=", "npm_", "M", "é"]
         rules = [rule for _module, _name, rule in secret_scanner._LIBRARY_RULES]
         rules += [rule for rule in secret_scanner._FULL_PATTERNS.values() if isinstance(rule, secret_scanner._OnePass)]
         self.assertEqual(len(rules), 6)
@@ -112,6 +112,15 @@ class OnePass(unittest.TestCase):
                 self.assertEqual(rule.sub("[X]", text), expression.sub("[X]", text), (rule.pattern, text))
                 found[i] += bool(rule.findall(text))
         self.assertTrue(all(found[:2]), found)
+
+    def test_a_token_on_the_line_after_its_setting_is_found(self):
+        rule, plain = secret_scanner._NpmTokens(), re.compile(secret_scanner._NpmTokens.pattern)
+        setting, token = "//registry.example/:_authToken=", "npm_" + "a1" * 18
+        for text in (f"{setting}\n{token}", f"{setting} \n\t{token} x\n{setting}{token}", f"a\n{setting}{token}\nb", f"//\n/:_authToken={token}", "a\nb"):
+            with self.subTest(text):
+                self.assertEqual(rule.findall(text), plain.findall(text))
+                self.assertEqual(rule.sub("[X]", text), plain.sub("[X]", text))
+        self.assertEqual(len(rule.findall(f"{setting}\n{token}")), 1)
 
     def scanned(self):
         letters = string.ascii_letters + string.digits
@@ -140,10 +149,18 @@ class OnePass(unittest.TestCase):
         if not secret_scanner.DETECT_SECRETS_ACTIVE:
             self.skipTest("detect-secrets is not installed")
         from detect_secrets.plugins import npm
-        newer = [re.compile("npm_new")]
-        with mock.patch.object(npm.NpmDetector, "denylist", newer):
+        known = secret_scanner._NpmTokens.pattern
+        rule = re.compile(known)
+        for held in ([re.compile("npm_new")], [re.compile(known, re.I)], [re.compile(known.encode())], [], [rule, rule], [rule, re.compile("x")],
+                     (rule,), {"a": rule}, iter([rule]), rule, [known], [None], [object()], known, None, 5, property(lambda self: [rule])):
+            with self.subTest(repr(held)[:60]), mock.patch.object(npm.NpmDetector, "denylist", held):
+                secret_scanner._read_library_rules_in_one_pass()
+                self.assertIs(vars(npm.NpmDetector)["denylist"], held)
+        with mock.patch.object(npm.NpmDetector, "denylist", [rule]):
             secret_scanner._read_library_rules_in_one_pass()
-            self.assertIs(npm.NpmDetector.denylist, newer)
+            self.assertIsInstance(npm.NpmDetector.denylist[0], secret_scanner._NpmTokens, "the known shape is replaced")
+        with mock.patch.object(secret_scanner.importlib, "import_module", return_value=mock.Mock(spec=[])):
+            secret_scanner._read_library_rules_in_one_pass()
         with mock.patch.object(secret_scanner.importlib, "import_module", side_effect=ImportError("no such detector")):
             secret_scanner._read_library_rules_in_one_pass()
 
