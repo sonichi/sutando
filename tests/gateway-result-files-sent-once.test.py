@@ -177,6 +177,46 @@ class SentOnce(unittest.TestCase):
         self.passes(300, step=300.0)
         self.assertIn("[attachment not sent: plan.txt (the server could not be reached)]", self.server.replies[TID])
 
+    def test_the_wait_for_a_file_ends_after_a_day_of_trying_however_often_the_bridge_restarts(self):
+        for every in (6, 20):
+            for list_works in (True, False):
+                with self.subTest(restart_every=every, list_works=list_works):
+                    tid = f"task-restarts{every}{list_works}".lower()
+                    self.reply(tid=tid)
+                    self.server.upload = urllib.error.URLError(ConnectionRefusedError())
+                    start, writes = self.now, gw._durable_write
+                    kept = (lambda path, text, ok=list_works, writes=writes: (
+                        (ok or path != gw.RESULT_FILES_FILE) and writes(path, text)))
+                    with patch.object(gw, "_durable_write", kept):
+                        while tid not in self.server.replies and self.now - start < 10 * 86400:
+                            self.passes(every * 12, step=300.0, tid=tid)
+                            self.restart()
+                    self.assertIn("[attachment not sent: plan.txt", self.server.replies[tid])
+                    self.assertTrue(24 <= (self.now - start) / 3600 <= 24 + 2 * every, (self.now - start) / 3600)
+
+    def test_several_files_share_one_day(self):
+        self.reply()
+        other = self.file.with_name("table.csv")
+        other.write_text("1")
+        path = self.results / f"{TID}.txt"
+        path.write_text(path.read_text() + f"\n[file: {other}]")
+        os.utime(path, (self.now, self.now))
+        self.server.upload, start = urllib.error.URLError(ConnectionRefusedError()), self.now
+        while TID not in self.server.replies and self.now - start < 5 * 86400:
+            self.passes(12, step=300.0)
+            self.restart()
+        self.assertEqual(self.server.replies[TID].count("attachment not sent"), 2)
+        self.assertLess(self.now - start, 27 * 3600)
+
+    def test_a_damaged_wait_starts_again_and_a_new_text_waits_anew(self):
+        digest = "d" * 64
+        for wait in ("x", [1, 2], [1, 2, "3", 4], None):
+            gw.RESULT_FILES_FILE.write_text(json.dumps({TID: {"at": 1, "files": {}, "result": digest, "wait": wait}}))
+            self.assertIsNone(gw._upload_wait(TID, digest))
+        self.assertTrue(gw._note_result_file(TID, digest, "/x", None, (1, 5.0, 9.0, 4.0)))
+        self.assertEqual(gw._upload_wait(TID, digest), (1, 5.0, 9.0, 4.0))
+        self.assertIsNone(gw._upload_wait(TID, "e" * 64))
+
     def test_no_note_names_a_local_path(self):
         self.server.upload = http_error(413)
         self.reply()

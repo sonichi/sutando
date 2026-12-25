@@ -11075,8 +11075,8 @@ _FILE_STARTED, _FILE_SENT = "started", "sent"
 _RESULT_FILES_MUTEX = threading.Lock()
 _RESULT_FILES_KEPT_S = 30 * 86400.0
 _RESULT_FILES_KEPT = 1000
-# tid -> (failed connections, when the next upload may be tried, time spent trying, when that was counted).
-# In memory: a restart counts anew, which can only lead to more tries.
+# tid -> (failed connections, when the next upload may be tried, time spent trying, when that was counted): what
+# the list keeps as the entry's `wait`, for all files of a result together.
 _UPLOAD_WAITS: "dict[str, tuple[int, float, float, float]]" = {}
 
 
@@ -11128,9 +11128,18 @@ def _pruned_result_files(doc: dict, now: float, tid: str) -> dict:
     return {**live, **dict(closed[:max(0, _RESULT_FILES_KEPT - 1 - len(live))])}
 
 
-def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None") -> bool:
-    """Durably record `outcome` for one file; None takes the mark back (nothing was sent). False when it could
-    not be: also for a new result while the list is full of open ones, whose entries are never dropped."""
+def _upload_wait(tid: str, digest: str) -> "tuple | None":
+    """How long this result has waited for its files, as the list keeps it over restarts."""
+    with _RESULT_FILES_MUTEX:
+        entry = (_load_result_files() or {}).get(tid) or {}
+    wait = entry.get("wait") if entry.get("result") == digest else None
+    return tuple(wait) if isinstance(wait, list) and len(wait) == 4 and all(map(_is_time, wait)) else None
+
+
+def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None", wait: "tuple | None" = None) -> bool:
+    """Durably record `outcome` for one file; None takes the mark back (nothing was sent). `wait`: how long the
+    result has waited by now, else what is kept stays. False when it could not be: also for a new result while
+    the list is full of open ones, whose entries are never dropped."""
     with _RESULT_FILES_MUTEX:
         now, held = time.time(), _load_result_files()
         if held is None:
@@ -11139,12 +11148,14 @@ def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None") -
         if tid not in doc and len(doc) >= _RESULT_FILES_KEPT:
             return False
         entry = doc.get(tid) or {}
-        files = dict(entry["files"]) if entry.get("result") == digest else {}
+        same = entry.get("result") == digest
+        files = dict(entry["files"]) if same else {}
         files.pop(path, None)
         if outcome is not None:
             files[path] = outcome
-        doc[tid] = {"result": digest, "at": now, "files": files}
-        if not files:
+        waited = list(wait) if wait else entry.get("wait") if same else None
+        doc[tid] = {"result": digest, "at": now, "files": files, **({"wait": waited} if waited else {})}
+        if not files and not waited:
             del doc[tid]
         return _durable_write(RESULT_FILES_FILE, json.dumps(doc, sort_keys=True))
 
@@ -11161,31 +11172,32 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
     """("ok"|"note"|"defer", reason) for one file of a result, sent to the room at most once. The
     mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
     now, first = time.time(), _first_send_attempt(tid, rfile)
-    failures, due, spent, counted = _UPLOAD_WAITS.get(tid, (0, now, 0.0, now))
+    failures, due, spent, counted = _UPLOAD_WAITS.get(tid) or _upload_wait(tid, digest) or (0, now, 0.0, now)
     if now < due and due - now <= REPLY_RETRY.max_delay_s:
         return "defer", _NOT_CONNECTED
     spent += counted_gap(counted, now, due - counted)
-    waits = spent < REPLY_RETRY.window_s                # else the text goes without the file
-    _UPLOAD_WAITS[tid] = (failures, now, spent, now)
+    # A list that cannot be used keeps no sum over a restart: the reply's age ends the wait then, asleep or not.
+    young = first is not None and now - first < REPLY_RETRY.window_s
     files = _result_files(tid, digest, first)
     if files is None:
-        return ("defer", "what became of it could not be read") if waits else ("note", _MAYBE_SENT)
+        return ("defer", "what became of it could not be read") if young else ("note", _MAYBE_SENT)
     known = files.get(path)
     if known == _FILE_SENT:
         return "ok", ""
     if known is not None:
         return "note", _MAYBE_SENT if known == _FILE_STARTED else known
     if not _note_result_file(tid, digest, path, _FILE_STARTED):
-        return "defer" if waits else "note", "its upload could not be recorded first"
+        return "defer" if young else "note", "its upload could not be recorded first"
     ok, reason = _upload_attachment(room, path)
     if not ok and reason == _NOT_CONNECTED:
-        _note_result_file(tid, digest, path, None)
-        if waits:
-            _UPLOAD_WAITS[tid] = (failures + 1, now + min(
-                REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)), spent, now)
+        wait = (failures + 1, now + min(REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)),
+                spent, now)
+        kept = _note_result_file(tid, digest, path, None, wait)
+        if spent < REPLY_RETRY.window_s if kept else young:     # else the text goes without the file
+            _UPLOAD_WAITS[tid] = wait
             return "defer", reason
-    _UPLOAD_WAITS.pop(tid, None)
-    _note_result_file(tid, digest, path, _FILE_SENT if ok else reason)
+    _UPLOAD_WAITS[tid] = (0, now, spent, now)
+    _note_result_file(tid, digest, path, _FILE_SENT if ok else reason, _UPLOAD_WAITS[tid] if spent else None)
     return ("ok", "") if ok else ("note", reason)
 
 
