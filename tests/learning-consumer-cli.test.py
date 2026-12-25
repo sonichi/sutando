@@ -51,10 +51,10 @@ row={'person_key':'person','scope':scope,'receipt_digest':digest,
 output.write_text(json.dumps({'schema':1,'proposals':[row]}))
 ''')
 
-    def call(self, mode):
+    def call(self, mode, timeout=None):
         config = {'consumer_argv': [sys.executable, str(self.consumer), mode], 'consumer_prompt': 'Fixture only',
                   'bootstrap_ms': 0, 'capabilities': {s: [sys.executable, str(self.cap), s] for s in ['prod','dev']},
-                  'proposal_stores': {'person': 'adapter-id'}, 'consumer_timeout': 0.1 if mode=='timeout' else 3}
+                  'proposal_stores': {'person': 'adapter-id'}, 'consumer_timeout': timeout or (0.1 if mode=='timeout' else 3)}
         if hasattr(self, 'checker'):
             config['proposal_check_argv'] = self.checker
         if hasattr(self, 'readback'):
@@ -71,15 +71,15 @@ output.write_text(json.dumps({'schema':1,'proposals':[row]}))
         child_pid = self.root / 'child.pid'
         late = self.root / 'late-write'
         child = self.root / 'child.py'
-        child.write_text("import signal,time,pathlib\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(1)\npathlib.Path(" + repr(str(late)) + ").write_text('late')\ntime.sleep(20)\n")
+        child.write_text("import signal,time,pathlib\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(1.5)\npathlib.Path(" + repr(str(late)) + ").write_text('late')\ntime.sleep(20)\n")
         # Write-then-rename: a timeout between create and write must never leave an empty pid file.
         self.consumer.write_text("import os,subprocess,sys,pathlib,time\np=subprocess.Popen([sys.executable," + repr(str(child)) + "],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\npathlib.Path(" + repr(str(child_pid) + '.tmp') + ").write_text(str(p.pid))\nos.replace(" + repr(str(child_pid) + '.tmp') + "," + repr(str(child_pid)) + ")\ntime.sleep(20)\n")
         self.configure_readback('same')
-        result, state = self.call('timeout')
-        pid = int(child_pid.read_text()) if child_pid.exists() else None
+        # 0.5 s leaves room to spawn the descendant and publish its pid before the timeout fires.
+        result, state = self.call('timeout', timeout=0.5)
+        self.assertTrue(child_pid.exists(), 'consumer timed out before it spawned the descendant')
+        pid = int(child_pid.read_text())
         def cleanup():
-            if pid is None:
-                return
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -91,7 +91,7 @@ output.write_text(json.dumps({'schema':1,'proposals':[row]}))
         self.consumer.write_text('import sys;sys.exit(0)')
         _, next_state = self.call('missing')
         self.assertEqual(next_state['phase'], 'consumer_exited')
-        time.sleep(1.2)
+        time.sleep(1.7)
         self.assertFalse(late.exists(), 'timed-out descendant wrote after readback and next dispatch')
 
     def test_dispatcher_cancellation_stops_child_before_failed_readback(self):
