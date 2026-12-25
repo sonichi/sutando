@@ -1122,16 +1122,13 @@ class NoPlace(Base):
         self.assertEqual((code, len(self.space.asks())), (cli.REPLY_POSTED, 1), said)
         self.assertIn(cli.HOLD_FULL, next(self.results.glob("proactive-about-*")).read_text())
         self.space.full = False
-        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_ask, "RETRY_AFTER_S", 0.0):
-            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
         self.assertEqual((self.space.posted, self.record()["state"], self.record().get("full")), (["q_1"], "open", None))
 
     def test_with_no_room_for_seven_days_the_asker_hears_that_the_owner_was_not_asked(self):
         self.space.full = True
         self.hold()
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - owner_ask.EXPIRES_S - 1})
-        with contextlib.redirect_stderr(io.StringIO()):
-            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
         self.assertIn(owner_ask.NEVER_ASKED, self.said())
 
     def sweep_at(self, later):
@@ -1141,24 +1138,26 @@ class NoPlace(Base):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
 
     def test_a_passing_failure_after_the_limit_changes_the_end_only_when_a_card_may_have_gone_out(self):
-        for code, said in ((agent_actions.NOT_SIGNED_IN, owner_ask.NEVER_ASKED), ("", owner_ask.ENDED["expired"])):
+        for code, said in ((agent_actions.NOT_SIGNED_IN, owner_ask.NEVER_ASKED), ("http_401", owner_ask.NEVER_ASKED),
+                           ("http_403", owner_ask.ENDED["expired"]), ("", owner_ask.ENDED["expired"])):
             with self.subTest(code=code):
                 self.setUp()
                 self.space.full = True
                 self.hold()
                 with mock.patch.object(owner_ask, "_to_owner", side_effect=agent_actions.ActionError("down", code=code, transient=True)):
-                    self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                    self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
                 self.assertTrue(self.record()["full"])
                 self.sweep_at(owner_ask.EXPIRES_S + 1)
                 self.assertEqual(self.said(), f"{ASKER} {said}\n")
 
     def test_the_server_is_asked_again_when_it_says_a_place_opens_and_at_least_every_quarter_of_an_hour(self):
         soon = owner_ask.datetime.fromtimestamp(time.time() + 300, owner_ask.timezone.utc)
-        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("?", 60)):
+        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("?", owner_ask.NO_PLACE_WAIT_S)):
             with self.subTest(full=full):
                 self.setUp()
                 self.space.full = full
                 self.hold()
+                self.assertAlmostEqual(self.record()["not_before"], time.time() + waits, delta=5)
                 self.sweep_at(waits - 5)
                 self.assertEqual(len(self.space.asks()), 1)
                 self.sweep_at(waits + 5)
@@ -1172,7 +1171,8 @@ class NoPlace(Base):
             self.hold(tid=tid)
         task_hold.write_ask(self.results, old, {**task_hold.read_ask(self.results, old), "at": time.time() - 500})
         self.space.full = False
-        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual((len(self.space.asks()), len(self.space.posted)), (4, 2))
         self.assertEqual([a["operation_id"] for a in self.space.asks()[-2:]], [f"hold-{old}", f"hold-{new}"])
 
 

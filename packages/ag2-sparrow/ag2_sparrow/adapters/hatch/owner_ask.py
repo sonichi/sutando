@@ -339,13 +339,13 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
 
 
 def _next_place(e: agent_actions.ActionError) -> float:
-    """When to ask again after a refusal for no place."""
+    """When to ask again after a refusal for no place: when the server says, or as late as that may be."""
     latest = time.time() + NO_PLACE_WAIT_S
     try:
         said = datetime.fromisoformat(str(e.details.get("next_place_at")).replace("Z", "+00:00"))
         return min(said.replace(tzinfo=said.tzinfo or timezone.utc).timestamp(), latest)
     except (ValueError, OverflowError):
-        return 0.0
+        return latest
 
 
 def _tell_owner(cfg: dict, call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:

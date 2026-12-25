@@ -23,8 +23,8 @@ NO_SIGN_IN = "no_sign_in"
 # The sign-in got no answer.
 NOT_SIGNED_IN = "sign_in"
 SIGN_IN_REFUSED = ("http_401", "http_403", "UNAUTHORIZED", NO_SIGN_IN)
-# With these the call itself was never carried out.
-NEVER_SENT = (*SIGN_IN_REFUSED, NOT_SIGNED_IN)
+# With these the call itself was never carried out. Not http_403: a hop after the server took the call may say that.
+NEVER_SENT = tuple(c for c in (*SIGN_IN_REFUSED, NOT_SIGNED_IN) if c != "http_403")
 # The only answers that say the server looked at the call and turned it down. Any other error, a status with no
 # answer included, may follow a call that was carried out.
 REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
