@@ -30,6 +30,10 @@ class Gone(Exception):
     """A list that was read shows that the thing is not there."""
 
 
+class Out(Gone):
+    """This agent is not in the room itself."""
+
+
 class Unreadable(Exception):
     """The server refused the read, or its answer lacks what the card must say: whether the thing is there is not known."""
 
@@ -122,7 +126,7 @@ def _rooms(call: agent_actions.Client) -> dict:
 def _mine(call: agent_actions.Client, room: str) -> dict:
     rows = _rooms(call)
     if room not in rows:
-        raise Gone("this agent is not in the room")
+        raise Out("this agent is not in the room")
     return rows
 
 

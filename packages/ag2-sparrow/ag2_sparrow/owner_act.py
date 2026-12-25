@@ -11,7 +11,7 @@ import time
 
 from . import agent_actions, diagnostics, owner_question, owner_request, owner_target, task_hold
 from .agent_identity import valid_mxid
-from .owner_target import Gone, Seen, Unfit, Unreadable
+from .owner_target import Gone, Out, Seen, Unfit, Unreadable
 
 ACTIONS = {"remove": "room.commons.pages.remove", "rename": "room.commons.pages.rename", "send": "room.message.send"}
 # The Actions layer knows an operation id for 24 hours (the homeserver behind it a transaction for about 30 minutes);
@@ -28,6 +28,8 @@ CONFLICT = ("CONFLICT", "conflict", "http_409")
 
 YES = "My owner said yes"
 GONE = f"{YES}, but it is no longer there, so I haven't done anything."
+OUT = f"{YES}, but I'm no longer in that room, so I haven't sent it."
+LEFT = f"{YES}, but they are no longer in our chat, so I haven't sent it."
 NAMED = f"{YES}, but the page already has that name, so there was nothing to do."
 CHANGED = "It changed after my owner said yes, so I haven't done it. I'm asking them again."
 CHANGED_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. I'm asking them again."
@@ -136,8 +138,8 @@ class _Pass:
             return owner_question._end(self.host, self.tid, {**record, "state": "unused"})
         try:
             seen = self._look()
-        except Gone:
-            return self._end("not_done", GONE)
+        except Gone as e:
+            return self._end("not_done", OUT if isinstance(e, Out) else LEFT if self.act["do"] == "send" else GONE)
         except Unfit:
             return self._changed(None)
         if self._already_named(seen):

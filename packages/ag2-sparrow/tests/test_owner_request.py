@@ -437,6 +437,20 @@ class AfterAStop(World):
             self.one(do)
             self.to_lin(act.CHANGED_UNSURE, SAID[do])
 
+    def test_21_out_of_the_room_of_a_send_during_the_stop(self):
+        for where in ("before", "after"):
+            with self.subTest(where):
+                self.approved("send")
+                self.stopped(where)
+                calls = len(self.sent_calls)
+                del self.rooms[TEAM]["members"][AGENT]
+                self.later(130)
+                self.later(act.REPEAT_S)
+                self.to_lin(act.UNSURE)
+                self.assertEqual(len(self.sent_calls), calls)
+            self.doCleanups()
+            self.setUp()
+
     def test_21_gone_during_the_stop(self):
         for do in self.each("remove", "rename"):
             self.approved(do)
@@ -696,7 +710,7 @@ class AfterTheYes(World):
 
     def test_15_gone_and_14_already_named(self):
         for do, how, line in (("remove", lambda: self.pages[ROOM].pop(0), act.GONE), ("rename", lambda: self.pages[ROOM].pop(0), act.GONE),
-                              ("send", lambda: self.rooms.pop(TEAM), act.GONE),
+                              ("send", lambda: self.rooms.pop(TEAM), act.OUT),
                               ("rename", lambda: self.pages[ROOM][0].update(title="Notes 2026"), act.NAMED)):
             with self.subTest(do, line=line):
                 self.ask(block(do))
@@ -746,7 +760,8 @@ class AfterTheYes(World):
         self.passes(2)
         self.to_lin(act.CHANGED_END)
         self.assertEqual((self.sent_calls, len(self.cards())), ([], 1))
-        for name, members, lines in (("the two", {AGENT: "Blue", PAT: "Pat"}, [SAID["send"]]), ("left", {AGENT: "Blue"}, [act.GONE])):
+        for name, members, lines in (("the two", {AGENT: "Blue", PAT: "Pat"}, [SAID["send"]]), ("left", {AGENT: "Blue"}, [act.LEFT]),
+                                     ("we left", {PAT: "Pat"}, [act.OUT])):
             with self.subTest(name):
                 self.doCleanups()
                 self.setUp()
