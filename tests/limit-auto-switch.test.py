@@ -293,6 +293,7 @@ class Monitor(Base):
     ASKED = "\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231m%s\x1b[39m"
     OWN = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[38;5;211m%s\x1b[39m"
     PRINTED = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[39m%s"
+    OLDER = "You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
     LIMIT = "You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"
 
     def drawn(self, *rows, box=""):
@@ -314,11 +315,15 @@ class Monitor(Base):
 
     def test_the_effort_level_drawn_over_the_box_hides_no_refusal(self):
         effort, line = " " * 60 + "● high · /effort\n", "─" * 40 + "\n"
-        for said, read in (("  ⎿  You've hit your usage limit · resets 3am\n", M.refused_turn),
-                           ("⏺ You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\n",
-                            M.fable_refusal)):
-            pane = "❯ go on\n" + said + "✻ Brewed for 0s · done 3:51 PM\n" + effort + line + "❯ \n" + line + "  ⏵⏵ bypass permissions on\n"
-            self.assertTrue(read(pane), said)
+        pane = ("❯ go on\n  ⎿  You've hit your usage limit · resets 3am\n✻ Brewed for 0s · done 3:51 PM\n" + effort + line + "❯ \n"
+                + line + "  ⏵⏵ bypass permissions on\n")
+        self.assertTrue(M.refused_turn(pane))
+        for mark in (self.OWN, self.OWN.replace("⎿", "⏺")):
+            pane, styled = self.drawn(self.ASKED % "go on", mark % self.OLDER, "✻ Brewed for 0s · done 3:51 PM",
+                                      " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
+            self.assertEqual(M.fable_refusal(pane, styled), self.OLDER)
+            self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[3], "fable-limit-refused")
+            self.assertIsNone(M.fable_refusal(pane), "without its colours")
         pane, styled = self.drawn(self.ASKED % "go on", self.OWN % self.LIMIT, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
         self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
 
@@ -345,8 +350,35 @@ class Monitor(Base):
                 self.assertIsNone(M.refused_turn(pane, styled))
                 self.assertFalse(M.limit_under_left_continue(*self.drawn(*rows, box="continue")))
                 self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[0], "idle-ready")
+                if what == "nothing asked":
+                    continue        # a worker's turn opens on no prompt row: the older words under it are a real refusal
+                # The older words, which the monitor answers with a switch of its own.
+                pane, styled = self.drawn(*(r.replace(self.LIMIT, self.OLDER) for r in rows))
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[::3], ("idle-ready", None))
         pane, styled = self.drawn(self.ASKED % "count to three", self.OWN % self.LIMIT, box="a draft")
         self.assertIsNone(M.refused_turn(pane, styled), "a draft in the box")
+
+    def test_a_quoted_limit_menu_or_wait_line_over_an_empty_box_is_no_gate(self):
+        """A dialog takes the input box's place, and the wait line stands under the box."""
+        menu = ("What do you want to do?\n     ❯ 1. Stop and wait for limit to reset\n     2. Wait here, then continue "
+                "automatically at 3am\n     enter to confirm · esc to cancel")
+        wait = "Usage limit reached · Continuing automatically at 8:40pm · esc to cancel"
+        offer = "You've reached your Fable limit\n  ❯ Switch to Opus and continue\n  Enter to confirm · Esc to cancel"
+        for said in (menu, wait, offer):
+            for row in (self.PRINTED % said, "⏺ " + said):
+                pane, styled = self.drawn(self.ASKED % "show me", row)
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[::3], ("idle-ready", None), row)
+        live = "❯ show me\n  ⎿  You've hit your usage limit\n" + "─" * 40 + "\n  " + menu + "\n"
+        self.assertTrue(M.is_usage_limit(*M._live_gate(live)))
+        pane, _ = self.drawn(self.ASKED % "show me", "⏺ Hello.")
+        self.assertEqual(M._live_gate(pane + "\n  ⚠ " + wait)[0], "usage-limit")
+
+    def test_an_error_colour_is_a_colour_and_no_grey(self):
+        for fg, error in {None: 0, "31": 1, "91": 1, "33": 1, "37": 0, "90": 0, "5;211": 1, "5;231": 0, "5;245": 0, "5;9": 1,
+                          "2;255;107;128": 1, "2;150;150;150": 0}.items():
+            self.assertEqual(M._is_error_colour(fg), bool(error), fg)
+        cells, fg = M._text_colours("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md", None)
+        self.assertEqual((cells, fg), ([("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")], "31"))
 
     def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
         import core_limit_hold
@@ -362,8 +394,9 @@ class Monitor(Base):
             return mock.Mock(code=code)
 
         def step(said=limit, box="continue", seat=None, **k):
-            return M.left_continue_step(self.ws, "/s.sock", "sutando-core", pane.format(said=said, box=box),
-                                        k.pop("runtime", "claude"), seat, **k)
+            shown = pane.format(said=said, box=box)
+            return M.left_continue_step(self.ws, "/s.sock", "sutando-core", shown, k.pop("runtime", "claude"), seat,
+                                        styled=shown.replace(said, "\x1b[38;5;211m" + said + "\x1b[39m"), **k)
         kept = self.ws / "state" / core_limit_hold.ACCOUNT_CONTINUE_FILE
         kept.parent.mkdir(exist_ok=True)
 

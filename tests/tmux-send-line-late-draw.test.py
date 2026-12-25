@@ -24,7 +24,7 @@ SENDER = os.environ.get("SEND_LINE_UNDER_TEST") or str(REPO / "scripts" / "tmux-
 PANE = r'''
 import json, os, select, sys, termios, time, tty
 d = sys.argv[1]; say = json.load(open(d + "/say.json"))
-FABLE = "  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
+FABLE = "  ⎿  \x1b[38;5;211mYou've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\x1b[39m"
 REFUSED = ["❯ check the inbox", "  ⎿  You've hit your usage limit · resets 3am", "✻ Cooked for 0s · done 1:53 PM"]
 # Claude Code 2.1.353's own screen once its limit menu is closed: the limit named by the model, no completion line.
 if say.get("limit") == "own": REFUSED = REFUSED[:1] + ["  ⎿ \xa0\x1b[38;5;211mYou've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)\x1b[39m"]
