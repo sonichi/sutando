@@ -575,8 +575,8 @@ def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> 
     requeue path re-asks at most once (`dedup_requeue_count >= 1` -> report),
     and a spurious re-ask costs a message where a missed one costs the answer.
     """
-    if not holder_task_text:
-        return None
+    if not holder_task_text or not deduped_user_id:
+        return None                 # who is not named, on either side, proves nothing
     m = _TASK_USER_RE.search(holder_task_text)
     if not m:
         return None

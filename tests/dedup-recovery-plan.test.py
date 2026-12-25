@@ -273,6 +273,23 @@ class PlanTest(unittest.TestCase):
                 os.utime(note, (time.time() - age,) * 2)
                 self.assertEqual(self._asks(sp, f"task-later-{n}", *ann), asked, age)
 
+    def test_a_sender_that_is_not_named_is_not_somebody_else(self):
+        """Telegram's tasks from before the update do not say who sent them. Two known senders are told apart."""
+        for asker, other, same in (("", "5", True), ("5", "", True), ("", "", True), ("5", "5", True), ("5", "6", False)):
+            for chat, count in (("5", 0), ("5", 1), ("-100", 0), ("-100", 1)):
+                with self.subTest(asker=asker, other=other, chat=chat, count=count), tempfile.TemporaryDirectory() as td:
+                    sp = _Space(td)
+                    sp.holder("the full answer")
+                    for tid, who, more in ((HOLDER, other, ""), (TID, asker, f"dedup_requeue_count: {count}\n")):
+                        (sp.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\n"
+                                                             + (f"user_id: {who}\n" if who else "") + f"{more}task: hi\n")
+                    action, said = plan_dedup_recovery(sp.results, sp.tasks, TID, HOLDER, chat, NEW)
+                    if same:
+                        self.assertEqual((action, said), ("honour", None))
+                    else:
+                        self.assertEqual(action, "report" if count else "requeue")
+                        self.assertTrue(not count or "from somebody else" in said, said)
+
     def test_unknown_holder_is_requeued(self):
         with tempfile.TemporaryDirectory() as td:
             sp = _Space(td); sp.orig()
