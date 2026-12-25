@@ -459,10 +459,10 @@ class OutageTest(unittest.TestCase):
                     self.polled()
                     self.drain(3)
                     self.assertEqual((len(self.server.dms), self.state_of(tid)), (1, "told"))
-                    self.assertEqual(list(self.state.glob("lost.json.unsaved-*")), [])
+                    self.assertEqual(gw._unsaved_lost_file().read_text(), "{}")
         gw._LOST_UNSAVED_READ = False
-        for text in ("{", "[]", '{"id": "task-x", "entry": {}}'):
-            gw._unsaved_lost_file("task-x").write_text(text)
+        for text in ("{", "[]", '{"task-x": {}}', '{"task-x": 1}'):
+            gw._unsaved_lost_file().write_text(text)
             gw._save_unsaved_lost()
             gw._LOST_UNSAVED_READ = False
         self.assertNotIn("task-x", gw._load_lost_replies())

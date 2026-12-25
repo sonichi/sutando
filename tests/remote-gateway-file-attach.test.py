@@ -17,6 +17,7 @@ Run: python3 tests/remote-gateway-file-attach.test.py
 """
 from __future__ import annotations
 
+import io
 import importlib.util
 import json
 import os
@@ -211,7 +212,7 @@ class FileAttachTests(unittest.TestCase):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
             self.assertFalse(ok); self.assertIn("may have been sent", reason)
             with patch.object(self.mod, "_req",
-                              side_effect=urllib.error.HTTPError("u", 413, "big", {}, None)):
+                              side_effect=urllib.error.HTTPError("u", 413, "big", {}, io.BytesIO(b'{"error": "media exceeds the limit"}'))):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
             self.assertFalse(ok); self.assertIn("HTTP 413", reason)
             with patch.object(self.mod, "_req",

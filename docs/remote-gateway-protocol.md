@@ -1063,7 +1063,7 @@ opens only what the server lets its reader see. It is an owner notice, bound to 
 its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
 is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
 known, or `refused` when it was refused: neither is sent or written again. When the list cannot take an entry,
-the answer is still set aside at once, and the entry waits in `<name>.unsaved-<hash>` beside it. The newest 200
+the answer is still set aside at once, and the entry waits in `<name>.unsaved` beside it. The newest 200
 keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
 as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result whose text a
 content filter in front of the gateway refuses (Cloudflare's own 403 block page, three times, with a poll answered

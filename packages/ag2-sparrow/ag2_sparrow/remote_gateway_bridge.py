@@ -12480,7 +12480,7 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
 
 
 LOST_REPLIES_KEPT = 200
-# Entries the list could not take: kept here, and each in a file of its own beside the list, until it can.
+# Entries the list could not take: kept here, and in a file beside the list, until it can.
 _LOST_UNSAVED: "dict[str, dict]" = {}
 _LOST_UNSAVED_READ = False
 _LOST_REPLIES_MUTEX = threading.RLock()         # each room's delivery thread may give a reply up
@@ -12546,26 +12546,24 @@ def _change_lost_replies(entries: "dict[str, dict]") -> bool:
         return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
 
 
-def _unsaved_lost_file(tid: str) -> Path:
-    return LOST_REPLIES_FILE.with_name(f"{LOST_REPLIES_FILE.name}.unsaved-{hashlib.sha256(tid.encode()).hexdigest()[:16]}")
+def _unsaved_lost_file() -> Path:
+    return LOST_REPLIES_FILE.with_name(f"{LOST_REPLIES_FILE.name}.unsaved")
 
 
 def _save_unsaved_lost() -> None:
-    """Put what the list could not take into it, now that it may; a restart finds it in its own files."""
+    """Put what the list could not take into it, now that it may; a restart finds it in the file beside the list."""
     global _LOST_UNSAVED_READ
     with _LOST_REPLIES_MUTEX:
         if not _LOST_UNSAVED_READ:
-            for path in LOST_REPLIES_FILE.parent.glob(f"{glob.escape(LOST_REPLIES_FILE.name)}.unsaved-*"):
-                with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-                    kept = json.loads(path.read_text(encoding="utf-8"))
-                    if _is_time(kept["entry"]["gave_up_at"]):
-                        _LOST_UNSAVED.setdefault(str(kept["id"]), kept["entry"])
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                kept = json.loads(_unsaved_lost_file().read_text(encoding="utf-8"))
+                for tid, entry in kept.items():
+                    if isinstance(entry, dict) and _is_time(entry.get("gave_up_at")):
+                        _LOST_UNSAVED.setdefault(tid, entry)
             _LOST_UNSAVED_READ = True
         if _LOST_UNSAVED and _change_lost_replies(_LOST_UNSAVED):
-            for tid in _LOST_UNSAVED:
-                with contextlib.suppress(OSError):
-                    _unsaved_lost_file(tid).unlink(missing_ok=True)
             _LOST_UNSAVED.clear()
+            _durable_write(_unsaved_lost_file(), "{}")      # left behind, it only puts the same entries in again
 
 
 def _note_lost_reply(tid: str, record: dict, generation) -> None:
@@ -12600,7 +12598,7 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
     if not _change_lost_replies({tid: entry}):
         with _LOST_REPLIES_MUTEX:
             _LOST_UNSAVED[tid] = entry
-        kept = _durable_write(_unsaved_lost_file(tid), json.dumps({"id": tid, "entry": entry}))
+            kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
         _log(f"result {tid}: given up on, and the list of lost replies could not take it; the owner is told once it "
              f"can{'' if kept else ', unless the bridge restarts first'}")
     if not (agent and owner):
