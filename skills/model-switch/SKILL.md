@@ -20,7 +20,8 @@ acceptance from an earlier switch cannot pass as this one; (3) `/model <model>` 
 shared sender; (4) **wait for the CLI to accept**: a NEW `Set model to` line is the switch. A `[1m]` switch the CLI answers without naming the context size (Claude Code 2.1.322: "Set model to Sonnet 5.5 and saved as your default for new sessions") counts only when that line is new and the runtime's `settings.json` was saved after the send and names exactly that model (`pane-observe.sh --settings`); a line stating another size never counts. A warm
 core (cached conversation) first shows *"Yes, switch / No, go back"*; with `--confirm` — pass it on
 an owner instruction, the flag is the authorization — the helper answers Enter once and waits again;
-without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. No
+without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. Either key goes only while that
+question, about that model, stands on a screen read right before it (`scripts/switch_question.py`); once it is gone nothing is pressed. No
 acceptance within `--accept-timeout` (default 20 s) is exit 8, nothing recorded. (5) Only then record
 `<workspace>/state/model-switch.json` `{model, previous, previous_source, accepted, confirmed, ts, by,
 settings_read}` — `previous` from the runtime's `settings.json`, else the last record (the CLI does not
@@ -264,11 +265,22 @@ and 2.1.358). One line of the menu that is not recognized, wherever it stands, a
 exact version if listed, else the version of that family the menu lists. In a low window the list scrolls: it is read
 once round with Down, one look per key, and put together by its numbers (`src/model_menu.py`); only Down and Escape are ever
 pressed there, and Claude Code must say afterwards that it kept the model. A gap, a number with two texts or a changed
-window makes it unclear. A row for a model picked by its id is known only in the exact form seen, and never free by
-itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
+window makes it unclear. A row for a model picked by its id, also the bare one ("claude-opus-5-6 ✔ Custom model"), is known only in the exact
+form seen, and never free by itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
 menu that cannot be read (a window under about 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
 session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
 owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
+A switch that is refused five times, for example because of unsent text in the input box, is told to the owner once per
+limit, since no card follows once the menu has taken the refusal off the screen.
+Right after a change of the account the limit on screen may be the old account's: for two minutes after the change, or after
+the "continue" sent for it, nothing is switched, asked or said. Then it goes on only when that continue went out or the
+session made requests since, else half an hour after the change. A change in the middle of a switch ends it without a word.
+A changed sign-in that nobody has recorded counts from when it was first seen, also across a restart of the monitor; several
+of them in a row keep it quiet for ten minutes at most.
+The account card and a worker's "has stood still" card come once the two minutes are over, and say when the limit may still
+be the previous account's. All of it is counted by the monitor's own running time, so a clock that is set changes nothing.
+The switch itself is made only for the account it was decided on (`switch-model.sh --expect-account`, exit 18: the sign-in
+changed before the key, and none went); one that changes right after the key is named in the message.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:

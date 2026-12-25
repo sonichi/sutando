@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""A test process that imports _helpers leaves no temp folder behind, and removes nobody else's."""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+
+
+class TempCleanup(unittest.TestCase):
+    def left(self, body: str, before: str = "", code: int = 0, **env: str) -> "list[str]":
+        """What a process running `body` leaves in a temp folder of its own."""
+        with tempfile.TemporaryDirectory() as d:
+            source = f"import os, sys, tempfile\n{before}\nsys.path.insert(0, {str(TESTS)!r})\nimport _helpers\n{body}"
+            r = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "TMPDIR": d, "TEMP": d, "TMP": d, **env})
+            self.assertEqual((r.returncode, r.stderr), (code, ""))
+            return sorted(os.listdir(d))
+
+    def test_folders_go_with_what_is_in_them(self):
+        self.assertEqual(self.left(
+            "d = tempfile.mkdtemp()\nopen(os.path.join(d, 'f'), 'w').close()\n"
+            "from tempfile import mkdtemp\nmkdtemp(prefix='named-')"), [])
+
+    def test_folders_go_after_a_failed_test_too(self):
+        self.assertEqual(self.left("tempfile.mkdtemp()\nsys.exit(1)", code=1), [])
+
+    def test_the_shared_environment_leaves_nothing(self):
+        self.assertEqual(self.left("from _helpers.hermetic_env import isolate_os_environ\nisolate_os_environ()"), [])
+
+    def test_a_folder_made_before_the_import_stays(self):
+        self.assertEqual(self.left("pass", before="tempfile.mkdtemp(prefix='theirs-', suffix='-x')")[0][:7], "theirs-")
+
+    def test_what_a_link_points_to_stays(self):
+        body = ("d = tempfile.mkdtemp()\nos.symlink(os.path.join(tempfile.gettempdir(), 'outside'), "
+                "os.path.join(d, 'link'))")
+        self.assertEqual(self.left(body, before="os.mkdir(os.path.join(tempfile.gettempdir(), 'outside'))"),
+                         ["outside"])
+
+    @unittest.skipIf(os.name == "nt", "Windows does not rename over a folder")
+    def test_a_folder_that_took_the_place_of_one_stays(self):
+        body = ("d = tempfile.mkdtemp()\nos.rename(os.path.join(tempfile.gettempdir(), 'older'), d)\n"
+                "assert os.listdir(d) == ['kept']")
+        before = "p = os.path.join(tempfile.gettempdir(), 'older')\nos.mkdir(p)\nopen(os.path.join(p, 'kept'), 'w').close()"
+        self.assertEqual(len(self.left(body, before=before)), 1)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_forked_child_leaves_its_parents_folders(self):
+        self.assertEqual(self.left(
+            "d = tempfile.mkdtemp()\npid = os.fork()\nif pid == 0:\n    sys.exit(0)\n"
+            "os.waitpid(pid, 0)\nassert os.path.isdir(d)"), [])
+
+    def test_they_can_be_kept_for_a_look(self):
+        self.assertEqual(len(self.left("tempfile.mkdtemp()", SUTANDO_TEST_KEEP_TEMP="1")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

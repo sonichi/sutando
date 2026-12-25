@@ -3,7 +3,6 @@ import ast
 import importlib.util
 import json
 from pathlib import Path
-import re
 import sys
 import unittest
 from unittest.mock import Mock
@@ -32,7 +31,7 @@ BRIDGE = REPO / "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py"
 def gateway_decision(protocol):
     tree = ast.parse(BRIDGE.read_text())
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_decision_text")
-    scope = {"local_task_protocol": protocol, "re": re}
+    scope = {"local_task_protocol": protocol}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(BRIDGE), "exec"), scope)
     return scope["_decision_text"]
 
@@ -65,6 +64,14 @@ class ReplyActionTextTests(unittest.TestCase):
                     self.assertEqual((reply["sender"], reply["body"], rest), ("@agent:test.invalid", "A card", "Allow"))
                     self.assertEqual(protocol.reply_action_text(envelope("> <@agent:test.invalid> A card\n\nDeny", product)), "Deny")
             self.assertEqual(protocol.split_reply_context(envelope("Allow", "Other Space"))[0], None)
+
+    def test_the_senders_prefix_is_taken_off(self):
+        for protocol in (CORE, VENDOR):
+            decide = gateway_decision(protocol)
+            for text, want in (("[AG2Space @a:test.invalid] Allow", "Allow"), ("[AG2Space \t @a:test.invalid]Deny", "Deny"), ("Allow", "Allow"),
+                               ("Allow [AG2Space @a:test.invalid]", "Allow [AG2Space @a:test.invalid]"), ("[AG2Space] Allow", "[AG2Space] Allow")):
+                with self.subTest(text):
+                    self.assertEqual(decide({"task": text}), want)
 
     def test_blank_and_tab_prefixed_quote_lines_are_skipped(self):
         for protocol in (CORE, VENDOR):
@@ -122,7 +129,7 @@ class ReplyActionTextTests(unittest.TestCase):
 
     def test_gateway_uses_the_shared_parser(self):
         parser = Mock(return_value=" No wr_example ")
-        protocol = type("Protocol", (), {"reply_action_text": parser})
+        protocol = type("Protocol", (), {"SENDER_PREFIX_RE": CORE.SENDER_PREFIX_RE, "reply_action_text": parser})
         self.assertEqual(gateway_decision(protocol)({"task": "a reply"}), "No wr_example")
         parser.assert_called_once_with("a reply")
 

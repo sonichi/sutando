@@ -638,6 +638,7 @@ def main(argv=None) -> int:
         if not task["task_id"]:
             print("answered: the task's own headers name no task, so nothing is closed")
             return 1
+        task["wake_questions"] = [a["question_id"] for a in wake_answers(text)]
         done, why = room_question_answered(args.workspace, task, store)
         if done is None:
             print(f"answered: not closed — {why}")
