@@ -56,6 +56,7 @@ UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"
 ACCOUNT_READING_MAX_AGE_S = 600.0
 ACCOUNT_SCOPE = "account"
 MIN_POINTS = 1.0
+HOLD_CEILING_PCT, HOLD_CAP_S = 95.0, 5 * 3600.0     # a report frees a week at or below this; a floor is at most this long
 MAX_HOLD_S = 300.0
 
 
@@ -192,6 +193,85 @@ def shown_week(record: dict, win: Optional[dict], at: float, since: Optional[flo
     return rep, own[1]
 
 
+def refused_at(record: Any) -> Optional[float]:
+    """When the refusal the record holds began (`exhausted_since`), else None."""
+    return qa.parse_when(record.get("exhausted_since")) if isinstance(record, dict) else None
+
+
+def _freshest_week(record: dict, at: float) -> Optional[dict]:
+    """The freshest week figure there was at `at`: the stored one, or a usage report's read before `at` that is newer."""
+    stored = _window(record, "7d")
+    own = _own_report(record, at + 86400.0)
+    rep = _lane((own[0] or {}).get("weekly_all"), at) if own and own[1] <= at else None
+    held = _read_at(record, "7d")
+    if rep is not None and rep["resets_at"] is not None and (stored is None or (held is not None and own[1] > held)):
+        return rep
+    return stored
+
+
+def figures_at(record: Any, at: float) -> dict:
+    """What the hold needs of the record as it was at the limit time `at`: the stored 5-hour reset, the stored week
+    and when it was read, the freshest week. Kept with the limit, so a later reading does not rewrite them."""
+    if not isinstance(record, dict):
+        return {"five": None, "week": None, "fresh": None}
+    five, week = _window(record, "5h"), _window(record, "7d")
+    fresh = _freshest_week(record, at)
+    return {"five": (five or {}).get("resets_at"),
+            "week": dict(week, at=_read_at(record, "7d")) if week else None, "fresh": fresh}
+
+
+def _report_view(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_s: float, held: bool) -> tuple:
+    """(R, whether a used-up 5-hour row applies, whether a report frees the week) from the usage report read after L;
+    (0, False, False) for none, or for one that cannot be read (a damaged part is no report)."""
+    own = _own_report(record, now) if isinstance(record, dict) else None
+    read = own[1] if own and own[1] > L else None
+    rep = own[0] if read is not None and isinstance(own[0], dict) else {}
+    rows = [(rep.get("session"), read), (rep.get(quota_record.SESSION_KEPT), qa.parse_when((rep.get(quota_record.SESSION_KEPT) or {}).get("read_at"))
+                                         if isinstance(rep.get(quota_record.SESSION_KEPT), dict) else None)]
+    ends = []
+    for row, at in rows:
+        if not isinstance(row, dict) or at is None or at <= L:
+            continue
+        used, reset = _num(row.get("used_pct")), qa.parse_when(row.get("resets_at"))
+        if used is not None and used >= 100 and reset is not None and reset > at:
+            ends.append(min(reset, at + cap_s))
+    freed = False
+    if held and read is not None:
+        rw = _lane(rep.get("weekly_all"), now)
+        lanes = [r for key in ("weekly_scoped", quota_record.SCOPED_KEPT) for r in (rep.get(key) if isinstance(rep.get(key), list) else [])]
+        stored_at = (figs.get("week") or {}).get("at")
+        cur, cur_at = _window(record, "7d"), _read_at(record, "7d")
+        newer_100 = bool(cur) and cur["used_pct"] >= 100 and cur_at is not None and cur_at >= read
+        freed = (rw is not None and rw["resets_at"] is not None and rw["used_pct"] <= ceiling
+                 and (stored_at is None or read > stored_at) and not newer_100
+                 and not any((lane := _lane(r, now)) and lane["used_pct"] >= 100 for r in lanes if isinstance(r, dict)))
+    return (max(ends) if ends else 0.0), bool(ends), freed
+
+
+def hold_end(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_s: float) -> tuple:
+    """(when an account that hit a limit at `L` naming no reset is tried again, whether that is a guess). One formula:
+    end = max(F, W, R). F, the floor: the 5-hour reset stored at L (capped at L + cap_s), else a report's used-up
+    5-hour row (the last one kept), else L + cap_s. W, the week's end while the week is held (stored or freshest figure
+    above `ceiling`, with a reset ahead) and no qualifying report frees it. R, a report's used-up 5-hour row (at most
+    cap_s from when it was read). A qualifying report: read after L and after the stored week; the week at or below
+    `ceiling` and with a reset; no model's own week at 100%; no newer stored reading at 100%."""
+    cap = L + cap_s
+    week, fresh = figs.get("week"), figs.get("fresh")
+    figure = max((w for w in (week, fresh) if w), key=lambda w: w["used_pct"], default=None)
+    held = bool(figure) and figure["used_pct"] > ceiling and isinstance(figure.get("resets_at"), (int, float)) \
+        and figure["resets_at"] > L
+    try:
+        R, used_up, freed = _report_view(L, figs, record, now, ceiling, cap_s, held)
+    except Exception:  # noqa: BLE001 - a damaged record is no report: this account's floor and stored week, nothing else
+        R, used_up, freed = 0.0, False, False
+    five = figs.get("five")
+    known = isinstance(five, (int, float)) and five > L
+    F = min(float(five), cap) if known else (R if used_up else cap)
+    W = float(figure["resets_at"]) if held and not freed else 0.0
+    end = max(F, W, R)
+    return end, (end == cap and not known and not used_up)
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -228,7 +308,12 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     state = _limit_state(record)
     block = {"v": VERSION, **windows, "limit_state": state}
     if state != "allowed":
-        block["resumes_at"] = _resumes_at(record, windows, at)
+        refused = refused_at(record) if state == "rejected" else None
+        if refused is not None:
+            end = hold_end(refused, figures_at(record, refused), record, at, HOLD_CEILING_PCT, HOLD_CAP_S)[0]
+            block["resumes_at"] = int(end) if end > at else None
+        else:
+            block["resumes_at"] = _resumes_at(record, windows, at)
     block["last_checked"] = _epoch(qa.observed_at(record))
     newer = shown_week(record, windows.get("seven_day"), at, since) if shown and state == "allowed" else None
     if newer:

@@ -379,7 +379,8 @@ class ShownWeek(unittest.TestCase):
         rec = qr.record_with_rate_limit(self._stored(), T0 - 300)
         rec = qr.record_from_usage_report(rec, _week(36), T0, 1800)
         shown = qs.project(rec, now=T0 + 600, shown=True)
-        self.assertEqual((shown["seven_day"]["used_pct"], shown["limit_state"], shown["resumes_at"]), (99.0, "rejected", int(WEEK)))
+        self.assertEqual((shown["seven_day"]["used_pct"], shown["limit_state"]), (99.0, "rejected"))
+        self.assertEqual(shown["resumes_at"], int(T0 + 3600), "the time the switch goes by: the report freed the week part")
         self.assertEqual(shown, qs.project(rec, now=T0 + 600))
 
     def test_a_report_that_is_old_stale_without_a_reset_or_not_newer_is_not_shown(self):
@@ -452,6 +453,11 @@ class ShownWeek(unittest.TestCase):
                 mock.patch.object(qs, "project", return_value=None) as project:
             qs.read(Path("/nonexistent"), now=T0)
         self.assertTrue(project.call_args.kwargs.get("shown"))
+
+
+class HoldEnd(unittest.TestCase):
+    def test_no_record_holds_for_the_floor_from_the_limit(self):
+        self.assertEqual(qs.hold_end(T0, qs.figures_at(None, T0), None, T0 + 60, 95.0, 18000.0), (T0 + 18000, True))
 
 
 class Projection(unittest.TestCase):

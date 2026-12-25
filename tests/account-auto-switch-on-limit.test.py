@@ -423,91 +423,647 @@ class NearestReset(Base):
         self.assertEqual(self.tried(), [label("D"), label("C"), label("B")])
         self.assertEqual(self.run_limit()["to"], key("D"))
 
-    def _switches_in_five_hours(self, names, row):
-        """Every account really limited, none naming a reset: each limit comes with the account's week at 96% read
-        just before it, and a lagging report a minute after it (week 90%, 5-hour row `row`: None, or (percent, reset
-        seconds after the limit or None)). One limit event every 11 minutes, on the account in use."""
+    def test_a_fresh_usage_report_does_not_free_an_account_that_was_never_refused_and_shows_used_up(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self.quota("B", weekly=86400, used=100.0)
+        _full = ls.quota_resets(self.ws, [key("B")], T0)[1]
+        self.assertIn(key("B"), _full)
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [{
+            "kind": "weekly_all", "percent": 36, "resets_at": qr.iso(T0 + 86400)}]}})
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("B"), False,
+                                       lambda e: qr.record_from_usage_report(e, week, T0, 1800), identity=None))
+        self.assertIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0 + 60)[1], "held as on main")
+
+    def _report_on(self, which, percent, at, reset=86400, **block):
+        """File a weekly_all report under `which` read `at` seconds after T0; `block` overrides its fields."""
+        import quota_record as qr
+        row = {"kind": "weekly_all", "percent": percent, "resets_at": None if reset is None else qr.iso(T0 + reset)}
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [row]}})
+        path = qr.quota_path(self.ws)
+
+        def build(seed):
+            rec = qr.record_from_usage_report(seed, week, T0 + at, 1800)
+            if rec is None:  # the writer itself refused it
+                return seed or None
+            rec[qr.USAGE_REPORT] = {k: v for k, v in {**rec[qr.USAGE_REPORT], **block}.items() if v is not None}
+            return rec
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def _used_up_stays(self):
+        self.assertIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0 + 60)[1])
+
+    def test_an_unknown_or_different_report_never_clears_a_used_up_account(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=100.0)
+        self._report_on("B", 36, -120)                              # older than the stored figure
+        self._used_up_stays()
+        self._report_on("B", 36, 0, reset=2 * 86400)                # another week's end: another account's
+        self._used_up_stays()
+        self._report_on("B", 36, 0, reset=None)                     # no reset time
+        self._used_up_stays()
+        self._report_on("B", 36, 0, read_at=None)                   # no read time
+        self._used_up_stays()
+        self._report_on("B", 36, 0, stale_after_s=None)             # no stale bound
+        self._used_up_stays()
+        self._report_on("B", 36, 0, read_at="not a time")
+        self._used_up_stays()
+
+    def test_a_report_filed_for_another_account_does_not_clear_this_one(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=100.0)
+        self.quota("C", weekly=86400, used=20.0)
+        self._report_on("C", 5, 0)                                  # same reset time, other account
+        self._used_up_stays()
+        self.assertEqual(ls.quota_resets(self.ws, [key("B"), key("C")], T0 + 60)[1].keys(), {key("B")})
+
+    def report(self, which, percent, at, refused_at=None):
+        import quota_record as qr
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [{
+            "kind": "weekly_all", "percent": percent, "resets_at": qr.iso(T0 + 86400)}]}})
+
+        def build(seed):
+            rec = qr.record_from_usage_report(seed, week, T0 + at, 1800)
+            return qr.record_with_rate_limit(rec, T0 + refused_at) if refused_at is not None else rec
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_an_account_refused_after_its_report_is_not_chosen(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=96.0)
+        self.report("B", 97, -30, refused_at=-10)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def test_a_refused_account_needs_the_same_clear_gap(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=96.0, refused_at=-45)
+        self.report("B", 99, -30)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def test_a_used_up_account_of_unknown_read_time_is_not_cleared_by_a_report(self):
+        import quota_record as qr
+        self.save("A", "B", "C")
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("B"), False, lambda e: {
+            "source": "statusline", "utilization_7d": 1.0, "resets_at_7d": qr.iso(T0 + 86400)}, identity=None))
+        self.report("B", 60, -30)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def _stored_week(self, which, week_used, five_used, reports):
+        """`which` holds a stored week and 5-hour figure (no refusal), then a report of `reports` rows."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": week_used, "resets_at": T0 + 86400},
+                  "five_hour": {"used_percentage": five_used, "resets_at": T0 + 3600}}
+        rows = [{"kind": k, "percent": p, "resets_at": qr.iso(T0 + r)} for k, p, r in reports]
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        path = qr.quota_path(self.ws)
+
+        def build(seed):
+            rec = qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 60)
+            return qr.record_from_usage_report(rec, lanes, T0 - 30, 1800)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_a_used_up_five_hour_row_in_a_fresh_report_holds_an_account_whatever_its_week(self):
+        self.save("A", "B", "C")
+        self._stored_week("B", 100.0, 40.0, [("weekly_all", 36, 86400), ("session", 100, 14400)])
+        self.quota("C", weekly=3 * 86400)
+        self.assertIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0)[1])
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def test_two_limited_accounts_with_no_reset_time_do_not_swap_every_hour(self):
+        import quota_record as qr
+        self.save("A", "B")
+        path = qr.quota_path(self.ws)
+        for who in ("A", "B"):
+            def build(seed):
+                rec = qr.record_from_statusline(seed, {"rate_limits": {"seven_day": {
+                    "used_percentage": 96.0, "resets_at": T0 + 86400}}}, T0 - 600, by_reply=True)
+                return qr.record_with_rate_limit(rec, T0 - 300)
+            qr.write_atomic(path, qr.route(qr.read(path), key(who), False, build, identity=None))
+        on, switched = "A", 0
+        for step in range(0, 5 * 3600, 11 * 60):
+            now = T0 + step
+            for who in ("A", "B"):                     # both keep getting reports at or below 95%
+                self.report(who, 90, step - 30)
+            out = self.run_limit(now=now)
+            if out["status"] == ls.SWITCHED:
+                switched += 1
+                on = "B" if on == "A" else "A"
+                self.moved_to(on, now)
+        self.assertLessEqual(switched, 1)
+
+    def stands(self, which, week, five, report=None):
+        """`which`'s own figures (reset in 5 days and in 2 hours) and a refusal after them, then maybe a report."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": week, "resets_at": T0 + 5 * 86400},
+                  "five_hour": {"used_percentage": five, "resets_at": T0 + 7200}}
+        lanes = None if report is None else qr.lanes_from_usage_report({"rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": report, "resets_at": qr.iso(T0 + 5 * 86400)}]}})
+
+        def build(seed):
+            rec = qr.record_with_rate_limit(qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 600), T0 - 300)
+            return rec if lanes is None else qr.record_from_usage_report(rec, lanes, T0 - 30, 1800)
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_an_account_whose_week_is_nearly_used_up_is_held_for_its_week(self):
+        self.save("A", "B")
+        self.stands("A", 96.0, 50.0)
+        self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
+        self.assertIn(key("A"), ls.limited(self.ws, T0 + 4 * 86400))
+
+    def test_three_limited_accounts_do_not_go_round(self):
+        import quota_record as qr
+        for name, figures in (("all with figures of their own", "ABC"), ("two known only by a report", "A")):
+            with self.subTest(name):
+                self.setUp()
+                self.save("A", "B", "C")
+                path = qr.quota_path(self.ws)
+                for who in "ABC":
+                    def build(seed, who=who):
+                        rec = qr.record_from_statusline(seed, {"rate_limits": {"seven_day": {
+                            "used_percentage": 96.0, "resets_at": T0 + 86400}}}, T0 - 600, by_reply=True) \
+                            if who in figures else seed
+                        return qr.record_with_rate_limit(rec, T0 - 300)
+                    qr.write_atomic(path, qr.route(qr.read(path), key(who), False, build, identity=None))
+                switched = 0
+                for step in range(0, 5 * 3600, 11 * 60):
+                    now = T0 + step
+                    for who in "ABC":
+                        self.report(who, 90, step - 30)
+                    out = self.run_limit(now=now)
+                    if out["status"] == ls.SWITCHED:
+                        switched += 1
+                        self.moved_to(next(w for w in "ABC" if key(w) == out["to"]), now)
+                self.assertLessEqual(switched, 2)
+
+    def _report_week(self, which, percent, at):
+        """A weekly report for the week `stands` writes (it ends in 5 days), read `at` seconds after T0."""
+        import quota_record as qr
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": percent, "resets_at": qr.iso(T0 + 5 * 86400)}]}})
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False,
+                                       lambda e: qr.record_from_usage_report(e, lanes, T0 + at, 1800), identity=None))
+
+    def test_a_report_read_after_the_limit_shows_the_week_has_room_and_ends_the_long_hold(self):
+        self.save("A", "B")
+        self.stands("A", 99.0, 50.0)
+        self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
+        self.assertEqual(ls.limited(self.ws, T0 + 1)[key("A")], T0 + 5 * 86400)
+        self._report_week("A", 36, 60)
+        self.assertEqual(ls.limited(self.ws, T0 + 120)[key("A")], T0 + 7200, "the rule without the week")
+        self.moved_to("B", T0 + 3600)
+        out = self.run_limit(now=T0 + 7300)
+        self.assertEqual((out["status"], out.get("to")), (ls.SWITCHED, key("A")))
+
+    def test_a_report_read_after_the_limit_still_above_95_keeps_the_week_hold(self):
+        self.save("A", "B")
+        self.stands("A", 99.0, 50.0)
+        self.run_limit()
+        self._report_week("A", 97, 60)
+        self.assertEqual(ls.limited(self.ws, T0 + 120)[key("A")], T0 + 5 * 86400)
+
+    def _back_to_a(self, at):
+        """Whether B's limit `at` seconds after T0 moves the core back to A."""
+        self.moved_to("B", T0 + 3600)
+        out = self.run_limit(now=T0 + at)
+        return (out["status"], out.get("to")) == (ls.SWITCHED, key("A"))
+
+    def test_the_one_report_after_the_limit_still_frees_the_account_when_it_is_old(self):
+        self.save("A", "B")
+        self.stands("A", 99.0, 50.0)
+        self.run_limit()
+        self._report_week("A", 36, 60)                              # nobody uses A now, so no other report comes
+        self.assertTrue(self._back_to_a(7300))
+
+    def test_a_report_that_frees_the_week_and_shows_a_used_up_five_hour_window(self):
+        import quota_record as qr
+        for at, free in ((7300, False), (4 * 3600 + 60, True)):
+            with self.subTest(at=at):
+                self.setUp()
+                self.save("A", "B")
+                self.stands("A", 99.0, 50.0)                        # its stored 5-hour window ends after two hours
+                self.run_limit()
+                lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": [
+                    {"kind": "weekly_all", "percent": 36, "resets_at": qr.iso(T0 + 5 * 86400)},
+                    {"kind": "session", "percent": 100, "resets_at": qr.iso(T0 + 4 * 3600)}]}})
+                path = qr.quota_path(self.ws)
+                qr.write_atomic(path, qr.route(qr.read(path), key("A"), False,
+                                               lambda e: qr.record_from_usage_report(e, lanes, T0 + 60, 1800), identity=None))
+                self.assertEqual(self._back_to_a(at), free)
+
+    def _held_until(self, which, at):
+        """How long `which` is kept out as the list and the quota record say it, `at` seconds after T0."""
+        own = ls.limited(self.ws, T0 + at).get(key(which), 0.0)
+        return max(own, ls.quota_resets(self.ws, [key(which)], T0 + at)[1].get(key(which), 0.0))
+
+    def test_one_report_is_judged_the_same_at_every_later_look_by_the_list_and_the_record(self):
+        for report_at, freed in ((60, True), (-700, False)):       # after the limit, then before it
+            with self.subTest(report_at=report_at):
+                self.setUp()
+                self.save("A", "B")
+                self.stands("A", 99.0, 50.0)
+                self._report_week("A", 36, report_at)
+                self.run_limit()
+                for at in (300, 35 * 60, 6 * 3600, 2 * 86400):
+                    want = (lambda u: u <= T0 + 7200) if freed else (lambda u: u == T0 + 5 * 86400)
+                    self.assertTrue(want(self._held_until("A", at)), (report_at, at))
+                    alone = ls.quota_resets(self.ws, [key("A")], T0 + at)[1].get(key("A"), 0.0)
+                    self.assertTrue(want(alone), ("the record alone", report_at, at))
+
+    def test_a_refusal_only_the_record_knows_still_waits_for_the_five_hour_window(self):
+        for name, week, five, report in (("refused for its 5-hour window", 60.0, 99.0, 60),
+                                         ("refused for its week, which the report frees", 99.0, 50.0, 36)):
+            with self.subTest(name):
+                self.setUp()
+                self.save("A", "B")
+                self.stands("B", week, five, report)                # B was refused five minutes ago; the switch's list has nothing on it
+                self.assertEqual(ls.quota_resets(self.ws, [key("B")], T0)[1].get(key("B")), T0 + 7200)
+                self.assertNotEqual(self.run_limit().get("to"), key("B"))
+
+    def _refused_no_five_hour(self, which, rows):
+        """`which` refused five minutes ago with a stored week only (no 5-hour window), then a report of `rows` at +60 s."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": 99.0, "resets_at": T0 + 5 * 86400}}
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+
+        def build(seed):
+            rec = qr.record_with_rate_limit(qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 600), T0 - 300)
+            return qr.record_from_usage_report(rec, lanes, T0 + 60, 1800)
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_a_freed_week_with_no_five_hour_window_known_waits_five_hours_from_the_refusal(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self._refused_no_five_hour("B", [{"kind": "weekly_all", "percent": 36, "resets_at": qr.iso(T0 + 5 * 86400)}])
+        self.assertEqual(ls.quota_resets(self.ws, [key("B")], T0 + 120)[1].get(key("B")), T0 - 300 + ls.UNNAMED_HOLD_S)
+        self.assertNotEqual(self.run_limit(now=T0 + 120).get("to"), key("B"))
+
+    def _grid_pre(self, which, five):
+        """`which`'s stored week (99%, by a reply) and 5-hour reset `five`, then a refusal at L = T0 - 300."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": 99.0, "resets_at": T0 + 5 * 86400}}
+        if five is not None:
+            limits["five_hour"] = {"used_percentage": 50.0, "resets_at": five}
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, lambda seed: qr.record_with_rate_limit(
+            qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 600, by_reply=True), T0 - 300), identity=None))
+
+    def _grid_post(self, which, after, session, lane):
+        """Then maybe a status line reading of the 5-hour window `after` = (used, reset) at T0 - 200 (its week
+        figure lower, so refused), then a report at T0 + 60 s with the week at 36% and the rows given."""
+        import quota_record as qr
+        rows = [{"kind": "weekly_all", "percent": 36, "resets_at": qr.iso(T0 + 5 * 86400)}]
+        if session is not None:
+            rows.append({"kind": "session", **session})
+        if lane:
+            rows.append({"kind": "weekly_scoped", "percent": 100, "resets_at": qr.iso(T0 + 5 * 86400),
+                         "scope": {"model": {"display_name": "Fable"}, "surface": None}})
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+
+        def build(seed):
+            if after is not None:
+                seed = qr.record_from_statusline(seed, {"rate_limits": {
+                    "seven_day": {"used_percentage": 60.0, "resets_at": T0 + 5 * 86400},
+                    "five_hour": {"used_percentage": after[0], "resets_at": after[1]}}}, T0 - 200, by_reply=True)
+            return qr.record_from_usage_report(seed, lanes, T0 + 60, 1800)
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def _grid_record(self, which, five, session, lane, after=None):
+        self._grid_pre(which, five)
+        self._grid_post(which, after, session, lane)
+
+    def test_a_five_hour_window_that_had_ended_before_the_refusal_says_nothing_about_it(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self._grid_record("B", T0 - 400, None, False)
+        self.assertEqual(ls.quota_resets(self.ws, [key("B")], T0 + 120)[1].get(key("B")), T0 - 300 + ls.UNNAMED_HOLD_S)
+        self.assertNotEqual(self.run_limit(now=T0 + 120).get("to"), key("B"))
+
+    def test_a_five_hour_window_that_ended_after_the_refusal_frees_the_account(self):
+        self.save("A", "B")
+        self._grid_record("B", T0 - 100, None, False)
+        self.assertNotIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0 + 120)[1])
+        self.assertEqual(self.run_limit(now=T0 + 120).get("to"), key("B"))
+
+    def test_a_models_own_used_up_week_in_the_report_keeps_the_account_out(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self.stands("A", 99.0, 50.0)
+        self.run_limit()
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": 61, "resets_at": qr.iso(T0 + 5 * 86400)},
+            {"kind": "weekly_scoped", "percent": 100, "resets_at": qr.iso(T0 + 5 * 86400),
+             "scope": {"model": {"display_name": "Fable"}, "surface": None}}]}})
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("A"), False,
+                                       lambda e: qr.record_from_usage_report(e, lanes, T0 + 60, 1800), identity=None))
+        for at in (300, 6 * 3600):
+            self.assertEqual(self._held_until("A", at), T0 + 5 * 86400, at)
+
+    def test_a_report_read_before_the_limit_does_not_end_the_week_hold_later(self):
+        self.save("A", "B")
+        self.stands("A", 99.0, 50.0)
+        self._report_week("A", 36, -700)                            # older than the stored figure
+        self.run_limit()
+        self.assertEqual(ls.limited(self.ws, T0 + 120)[key("A")], T0 + 5 * 86400)
+
+    def test_a_named_reset_ahead_holds_to_that_reset(self):
+        self.save("A", "B")
+        self.run_limit(reset_at=T0 + 3600)
+        self.assertEqual(ls.limited(self.ws, T0 + 1)[key("A")], T0 + 3600)
+
+    def test_a_guessed_time_is_worded_as_a_guess_and_a_known_one_is_not(self):
+        rows = [{"key": key("B"), "label": "B", "current": False, "dead": False}]
+        guess = ls.all_limited_note(rows, {key("B"): T0 + 5 * 3600}, T0, {key("B")})
+        known = ls.all_limited_note(rows, {key("B"): T0 + 5 * 3600}, T0)
+        self.assertIn("again at about", guess)
+        self.assertNotIn("resets", guess)
+        self.assertIn("resets", known)
+
+    # The hold after a limit naming no reset is max(F, W, R); the cases are on the pull request.
+    # L is the limit's time (T0 here); the expected numbers are written out, not computed from the code.
+    L, CAP, A5, WEEK5 = T0, T0 + 5 * 3600, T0 + 7200, T0 + 5 * 86400
+
+    def _stored(self, which, week=96.0, five=None, week_at=T0 - 600, refused=T0 - 300):
+        """`which`'s stored week (a reply's, reset in 5 days), maybe a 5-hour reset, and a refusal."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": week, "resets_at": self.WEEK5}}
+        if five is not None:
+            limits["five_hour"] = {"used_percentage": 50.0, "resets_at": five}
+
+        def build(seed):
+            rec = qr.record_from_statusline(seed, {"rate_limits": limits}, week_at, by_reply=True)
+            return qr.record_with_rate_limit(rec, refused) if refused is not None else rec
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def _reading(self, which, week, five=None, at=T0 + 100):
+        """A later status line reading on `which` (a reply's)."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": week, "resets_at": self.WEEK5}}
+        if five is not None:
+            limits["five_hour"] = {"used_percentage": five[0], "resets_at": five[1]}
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, lambda e: qr.record_from_statusline(
+            e, {"rate_limits": limits}, at, by_reply=True) or e, identity=None))
+
+    def _after(self, which, at, week=None, week_reset=WEEK5, session=None, lane=False):
+        """A usage report on `which` read at `at`: week percent (None: no week row), 5-hour row (percent, reset)."""
+        import quota_record as qr
+        rows = []
+        if week is not None:
+            rows.append({"kind": "weekly_all", "percent": week, "resets_at": None if week_reset is None else qr.iso(week_reset)})
+        if session is not None:
+            rows.append({"kind": "session", "percent": session[0], "resets_at": None if session[1] is None else qr.iso(session[1])})
+        if lane:
+            rows.append({"kind": "weekly_scoped", "percent": 100, "resets_at": qr.iso(self.WEEK5),
+                         "scope": {"model": {"display_name": "Fable"}, "surface": None}})
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, lambda e: qr.record_from_usage_report(
+            e, lanes, at, 1800) or e, identity=None))
+
+    def _end(self, which="A", at=None):
+        """How long the list and the record keep `which` out, `at` (default L + 2 minutes)."""
+        at = self.L + 120 if at is None else at
+        return max(ls.limited(self.ws, at).get(key(which), 0.0), ls.quota_resets(self.ws, [key(which)], at)[1].get(key(which), 0.0))
+
+    def _limit(self, five=None, week=96.0):
+        self.save("A", "B")
+        self._stored("A", week=week, five=five)
+        self.assertEqual(self.run_limit(now=self.L)["status"], ls.SWITCHED)
+
+    def test_a_week_with_room_ends_at_the_five_hour_reset_a_held_week_at_its_end(self):
+        for week, five, want in ((60.0, self.A5, self.A5), (60.0, None, self.CAP), (96.0, self.A5, self.WEEK5),
+                                 (96.0, None, self.WEEK5)):
+            with self.subTest(week=week, five=five):
+                self.setUp()
+                self._limit(five=five, week=week)
+                self.assertEqual(self._end(), want)
+
+    def test_a_report_after_the_limit_frees_only_the_week_part_and_at_95_exactly(self):
+        for pct, want in ((95.0, self.A5), (95.1, self.WEEK5), (90.0, self.A5), (99.0, self.WEEK5)):
+            with self.subTest(pct=pct):
+                self.setUp()
+                self._limit(five=self.A5)
+                self._after("A", self.L + 60, week=pct)
+                self.assertEqual(self._end(), want)
+
+    def test_a_report_read_before_the_limit_never_frees_the_week_even_when_newer_than_the_stored_one(self):
+        self.save("A", "B")
+        self._stored("A", week=96.0, five=self.A5, week_at=self.L - 600)
+        self._after("A", self.L - 100, week=90.0)
+        self.assertEqual(self.run_limit(now=self.L)["status"], ls.SWITCHED)
+        self.assertEqual(self._end(), self.WEEK5)
+        self._after("A", self.L + 60, week=90.0)
+        self.assertEqual(self._end(), self.A5, "one read after the limit does")
+
+    def test_a_week_that_is_held_by_the_freshest_figure_alone_is_held(self):
+        self.save("A", "B")
+        self._stored("A", week=90.0, five=self.A5, week_at=self.L - 600)      # the stored figure is 90%
+        self._after("A", self.L - 100, week=97.0)                               # a newer report says 97%
+        self.assertEqual(self.run_limit(now=self.L)["status"], ls.SWITCHED)
+        self.assertEqual(self._end(), self.WEEK5)
+
+    def test_a_report_that_cannot_free_the_week_does_not(self):
+        cases = {"no reset": dict(week=90.0, week_reset=None), "a model's own week at 100%": dict(week=90.0, lane=True),
+                 "no week row": dict(session=(10, self.L + 3600))}
+        for name, report in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self._limit(five=self.A5)
+                self._after("A", self.L + 60, **report)
+                self.assertEqual(self._end(), self.WEEK5)
+
+    def test_a_report_older_than_a_newer_stored_reading_at_100_does_not_free_the_week(self):
+        self._limit(five=self.A5)
+        self._after("A", self.L + 60, week=90.0)
+        self.assertEqual(self._end(), self.A5)
+        self._reading("A", 100, at=self.L + 200)
+        self.assertEqual(ls.limited(self.ws, self.L + 300)[key("A")], self.WEEK5)
+
+    def test_the_five_hour_row_sets_the_floor_when_none_was_stored_and_is_counted_from_when_it_was_read(self):
+        self._limit(five=None, week=60.0)
+        self.assertEqual(self._end(), self.CAP)
+        self._after("A", self.L + 60, week=60.0, session=(100, self.L + 3600))
+        self.assertEqual(self._end(), self.L + 3600, "F = R: earlier than the guess")
+        self.setUp()
+        self._limit(five=None, week=60.0)
+        self._after("A", self.L + 3600, week=60.0, session=(100, self.L + 8 * 3600))
+        self.assertEqual(self._end(at=self.L + 3700), self.L + 6 * 3600, "five hours from when the row was read")
+        self.setUp()
+        self._limit(five=None, week=60.0)
+        self._after("A", self.L + 16200, week=60.0, session=(100, self.L + 8 * 3600))
+        self.assertEqual(self._end(at=self.L + 16300), self.L + 8 * 3600, "a new window used up elsewhere, read 4.5 h after")
+
+    def test_a_row_below_100_changes_nothing_and_a_passed_stored_reset_is_as_little_as_none(self):
+        self._limit(five=None, week=60.0)
+        self._after("A", self.L + 60, week=60.0, session=(40, self.L + 3600))
+        self.assertEqual(self._end(), self.CAP)
+        self.setUp()
+        self.save("A", "B")
+        self._stored("A", week=60.0, five=self.L - 400)                          # ended before the limit
+        self.assertEqual(self.run_limit(now=self.L)["status"], ls.SWITCHED)
+        self.assertEqual(self._end(), self.CAP)
+        self._after("A", self.L + 60, week=60.0, session=(100, self.L + 3600))
+        self.assertEqual(self._end(), self.L + 3600)
+
+    def test_the_figures_are_kept_with_the_limit_a_later_five_hour_window_does_not_move_the_floor(self):
+        self._limit(five=self.L + 3600, week=60.0)
+        self._reading("A", 60, five=(10.0, self.L + 6 * 3600), at=self.L + 4200)
+        for at in (self.L + 4300, self.L + 7200, self.L + 4 * 3600):
+            with self.subTest(at=at):
+                self.assertEqual(ls.limited(self.ws, at).get(key("A")), None)
+
+    def test_the_same_limit_reported_again_does_not_move_it_and_a_named_reset_wins_in_both_orders(self):
+        self.save("A")                                            # no other account: nothing is switched, the ledger keeps the hold
+        self._stored("A", week=60.0, five=None)
+        self.run_limit(now=self.L)
+        self.run_limit(now=self.L + 3 * 3600)
+        self.assertEqual(ls.limited(self.ws, self.L + 3 * 3600)[key("A")], self.CAP)
+        self.setUp()
+        self.save("A")
+        self.run_limit(now=self.L, reset_at=self.L + 3600)
+        self.run_limit(now=self.L + 60)                           # unnamed: never replaces a named reset still ahead
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 3600)
+        self.setUp()
+        self.save("A")
+        self.run_limit(now=self.L)
+        self.run_limit(now=self.L + 60, reset_at=self.L + 1800)   # named after unnamed: the earlier named reset wins
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 1800)
+
+    def test_a_named_reset_that_has_just_passed_is_treated_as_naming_none(self):
+        self.save("A", "B")
+        self._stored("A", week=60.0, five=self.A5)
+        self.run_limit(now=self.L, reset_at=self.L - 60)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.A5)
+
+    def test_the_owner_switching_by_hand_to_a_held_account_drops_its_hold(self):
+        self._limit(five=self.A5)
+        self.assertIn(key("A"), ls.limited(self.ws, self.L + 120))
+        ls.release(self.ws, key("A"))
+        self.assertNotIn(key("A"), ls.limited(self.ws, self.L + 120))
+
+    def test_a_switch_the_owner_makes_by_hand_to_a_held_account_works_and_drops_its_hold(self):
+        self._limit(five=self.A5)                                  # A is held; the core is on B
+        self.assertIn(key("A"), ls.limited(self.ws, self.L + 120))
+        with mock.patch.object(signins, "_switch", return_value=(True, "Switched.")):
+            ok, _words = signins.switch(self.ws, self.cfg, key("A"), key("B"), by=signins.signin_moves.TAP)
+        self.assertTrue(ok)
+        self.assertNotIn(key("A"), ls.limited(self.ws, self.L + 120))
+
+    def test_the_list_keeps_a_plain_end_beside_the_limit_for_an_older_reader_and_never_reads_it(self):
+        self._limit(five=self.A5, week=60.0)
+        led = ls._ledger(self.ws)
+        self.assertEqual(led["limited"][key("A")], self.A5)
+        led["limited"][key("A")] = self.L + 99 * 3600                          # an older reader's value: not used
+        ls._keep(self.ws, led, self.L)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.A5)
+
+    def test_a_guessed_end_is_worded_as_a_guess_on_the_card(self):
+        self.save("A", "B")
+        led = ls._ledger(self.ws)
+        led["limited"][key("B")] = self.L + 5 * 3600
+        led["held"][key("B")] = {"L": self.L - 10, "five": None, "week": None, "fresh": None}
+        ls._keep(self.ws, led, self.L)
+        out = self.run_limit()
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertIn("again at about", out["note"])
+
+    def test_a_week_held_by_the_list_and_the_record_the_later_end_is_named_on_the_card(self):
+        self.save("A", "B")
+        led = ls._ledger(self.ws)
+        led["limited"][key("B")] = self.L + 5 * 3600
+        led["held"][key("B")] = {"L": self.L - 10, "five": None, "week": None, "fresh": None}
+        ls._keep(self.ws, led, self.L)
+        self._stored("B", week=96.0, five=None, refused=self.L - 10)
+        out = self.run_limit()
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertIn(ls._when(self.WEEK5, self.L), out["note"])
+
+    def test_the_hold_formula_gives_the_same_end_in_the_list_and_in_the_record_over_a_grid(self):
+        L, WEEK5, A5 = self.L, self.WEEK5, self.A5
+        fives = {"none": None, "passed": L - 400, "ahead": A5, "far ahead": L + 9 * 3600}
+        weeks = {"held": 96.0, "room": 60.0}
+        reports = {"none": None, "a": dict(week=90.0), "e": dict(week=95.0), "b": dict(week=97.0),
+                   "c": dict(week=90.0, week_reset=None), "g": dict(week=90.0, lane=True)}
+        rows = {"r0": None, "r1": (40, L + 3600), "r2": (100, L + 3600), "r3": (100, None)}
+
+        def formula(five, week, report, row):                   # written out here, not imported
+            R = (L + 3600) if row == "r2" and report is not None else 0
+            F = min(five, L + 5 * 3600) if five is not None and five > L else (R or L + 5 * 3600)
+            freed = report is not None and report.get("week") is not None and report["week"] <= 95 \
+                and report.get("week_reset", WEEK5) is not None and not report.get("lane")
+            return max(F, WEEK5 if week > 95 and not freed else 0, R)
+        for fname, five in fives.items():
+            for wname, week in weeks.items():
+                for rname, report in reports.items():
+                    for sname, row in rows.items():
+                        with self.subTest(five=fname, week=wname, report=rname, row=sname):
+                            self.setUp()
+                            self.save("A", "B", "C")
+                            self._stored("A", week=week, five=five)
+                            self.run_limit(now=L)                  # A's own limit: the list
+                            self._stored("B", week=week, five=five, refused=L)  # B refused elsewhere, at L: the record only
+                            if report is not None:
+                                for who in "AB":
+                                    self._after(who, L + 60, session=row, **report)
+                            want = formula(five, week, report if report is None or report.get("week") is not None else None, sname if row else "r0")
+                            got_list = ls.limited(self.ws, L + 120).get(key("A"), 0.0)
+                            got_record = ls.quota_resets(self.ws, [key("B")], L + 120)[1].get(key("B"), 0.0)
+                            self.assertEqual((got_list, got_record), (want, want))
+                            self.assertGreaterEqual(got_list, min(five, L + 5 * 3600) if five and five > L else 0)
+
+    def _simulate(self, names, row, in_record, free, every10):
+        """Switches in five simulated hours when every account is really limited and no limit names a reset. A limit
+        every 11 minutes on the account in use, its week at 96% read just before it, the refusal in the record (or
+        not), a lagging report a minute after it (week 90%, 5-hour row `row`: None or (percent, reset in seconds or
+        None)) and, with `every10`, reports every 10 minutes for every account. `free`: the accounts that start with
+        no limit; the others start limited (a refusal in the record, when `in_record`)."""
         import quota_record as qr
         path = qr.quota_path(self.ws)
+        for who in names[1:]:
+            if who not in free and in_record:
+                self._stored(who, week=96.0, five=None, week_at=T0 - 60, refused=T0 - 5)
         on, switched = names[0], 0
         for step in range(0, 5 * 3600, 11 * 60):
             now = T0 + step
 
             def limit(seed):
                 rec = qr.record_from_statusline(seed, {"rate_limits": {"seven_day": {
-                    "used_percentage": 96.0, "resets_at": T0 + 86400}}}, now - 60, by_reply=True)
-                return qr.record_with_rate_limit(rec, now - 5)
+                    "used_percentage": 96.0, "resets_at": self.WEEK5}}}, now - 60, by_reply=True)
+                return qr.record_with_rate_limit(rec, now - 5) if in_record else rec
             qr.write_atomic(path, qr.route(qr.read(path), key(on), False, limit, identity=None))
             out = self.run_limit(now=now)
-            rows = [{"kind": "weekly_all", "percent": 90, "resets_at": qr.iso(T0 + 86400)}]
-            if row is not None:
-                rows.append({"kind": "session", "percent": row[0],
-                             "resets_at": None if row[1] is None else qr.iso(now + row[1])})
-            lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
-            qr.write_atomic(path, qr.route(qr.read(path), key(on), False, lambda e: qr.record_from_usage_report(
-                e, lanes, now + 60, 1800) or e, identity=None))
+            session = None if row is None else (row[0], None if row[1] is None else now + row[1])
+            for who in (names if every10 else [on]):
+                self._after(who, now + 60, week=90.0, session=session)
             if out["status"] == ls.SWITCHED:
                 switched += 1
                 on = next(w for w in names if key(w) == out["to"])
                 self.moved_to(on, now)
         return switched
 
-    def test_the_number_of_switches_with_lagging_reports_is_main_s_in_every_case(self):
-        # main's counts, measured by running this same simulation on origin/main at 820ccaaf: stored refusals hold
-        # both accounts and reports free nothing there, so the deciding side must give the same numbers here
-        for names, want in (("AB", 1), ("ABC", 2)):
-            for rname, row in (("20%", (20, 3 * 3600)), ("100%, no reset", (100, None)), ("absent", None)):
-                with self.subTest(accounts=names, row=rname):
-                    self.setUp()
-                    self.save(*names)
-                    self.assertEqual(self._switches_in_five_hours(list(names), row), want)
-
-    def test_the_account_choice_reads_what_main_reads_for_records_with_and_without_reports(self):
-        import quota_record as qr
-        T = T0
-
-        def line(w, five=None):
-            limits = {"seven_day": {"used_percentage": w, "resets_at": T + 86400}}
-            if five is not None:
-                limits["five_hour"] = {"used_percentage": five, "resets_at": T + 7200}
-            return {"rate_limits": limits}
-
-        def rep(rows):
-            return qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
-
-        def wk(p):
-            return {"kind": "weekly_all", "percent": p, "resets_at": qr.iso(T + 86400)}
-
-        def ses(p, r):
-            return {"kind": "session", "percent": p, "resets_at": qr.iso(r)}
-
-        def stored(w, five=None, at=T - 600):
-            return qr.record_from_statusline({}, line(w, five), at, by_reply=True)
-        refused = qr.record_with_rate_limit(stored(96), T - 300)
-        cases = {
-            "none": {}, "stored96": stored(96, 40), "stored100": stored(100, 40),
-            "stored99_report36": qr.record_from_usage_report(stored(99, 40), rep([wk(36)]), T - 30, 1800),
-            "stored100_report36": qr.record_from_usage_report(stored(100, 40), rep([wk(36)]), T - 30, 1800),
-            "refused_report90_row20": qr.record_from_usage_report(refused, rep([wk(90), ses(20, T + 3 * 3600)]), T - 200, 1800),
-            "refused_report90_row100": qr.record_from_usage_report(refused, rep([wk(90), ses(100, T + 4 * 3600)]), T - 200, 1800),
-            "report_only_100row": qr.record_from_usage_report(qr.record_from_statusline({}, line(50, 10), T - 600),
-                                                              rep([wk(50), ses(100, T + 3600)]), T - 100, 1800),
-            "stale_report": qr.record_from_usage_report(stored(99, 40, T - 9000), rep([wk(36)]), T - 8000, 1800)}
-        main = {"none": [{}, {}], "stored96": [{"A": T + 86400}, {}], "stored100": [{"A": T + 86400}, {"A": T + 86400}],
-                "stored99_report36": [{"A": T + 86400}, {}], "stored100_report36": [{"A": T + 86400}, {"A": T + 86400}],
-                "refused_report90_row20": [{"A": T + 86400}, {"A": T + 86400}],
-                "refused_report90_row100": [{"A": T + 86400}, {"A": T + 86400}],
-                "report_only_100row": [{"A": T + 86400}, {}], "stale_report": [{"A": T + 86400}, {}]}   # measured on origin/main at 820ccaaf
-        for name, rec in cases.items():
-            with self.subTest(name):
-                self.setUp()
-                self.save("A", "B")
-                if rec:
-                    path = qr.quota_path(self.ws)
-                    qr.write_atomic(path, qr.route(qr.read(path), key("A"), False, lambda e: rec, identity=None))
-                soonest, full = ls.quota_resets(self.ws, [key("A")], T)
-                got = [{"A": v for v in d.values()} for d in (soonest, full)]
-                self.assertEqual(got, main[name])
+    def test_the_switches_in_five_hours_are_these_numbers_whatever_the_reports_say(self):
+        # Main's counts in the same runs: nothing frees or lowers a hold there, so nothing here may switch more.
+        rows = {"20%": (20, 3 * 3600), "100% without a reset": (100, None), "absent": None}
+        table = (("AB", "B", True, 1), ("AB", "", True, 0), ("ABC", "C", True, 1), ("ABC", "", True, 0),
+                 ("AB", "B", False, 1), ("AB", "", False, 1), ("ABC", "BC", False, 2), ("ABC", "", False, 2))
+        for names, free, in_record, want in table:
+            for rname, row in rows.items():
+                for every10 in (False, True):
+                    with self.subTest(accounts=names, free=free, in_record=in_record, row=rname, every10=every10):
+                        self.setUp()
+                        self.save(*names)
+                        self.assertEqual(self._simulate(names, row, in_record, set(free), every10), want)
 
     def test_the_account_choice_cannot_see_the_shown_week(self):
         import quota_record as qr
@@ -521,6 +1077,59 @@ class NearestReset(Base):
         with mock.patch.object(qs, "shown_week", return_value=fake):
             soonest, full = ls.quota_resets(self.ws, [key("A")], T0)
         self.assertEqual((soonest, full), ({key("A"): T0 + 86400}, {key("A"): T0 + 86400}))
+
+    def test_an_account_free_again_after_its_used_up_window_stays_free_at_the_next_report(self):
+        self._limit(five=None, week=60.0)
+        self._after("A", self.L + 60, week=60.0, session=(100, self.L + 3600))
+        self.assertEqual(self._end(), self.L + 3600)
+        self._after("A", self.L + 3700, week=60.0, session=(3, self.L + 6 * 3600))
+        self.assertEqual(self._end(at=self.L + 3800), 0.0)
+
+    def test_the_time_the_app_is_given_is_the_time_the_switch_goes_by(self):
+        import quota_record as qr
+        import quota_status as qs
+        self.save("A", "B")
+        self._stored("B", week=96.0, five=self.A5)
+        self._after("B", self.L + 60, week=97.0)
+        held = ls.quota_resets(self.ws, [key("B")], self.L + 120)[1][key("B")]
+        self.assertEqual(held, self.WEEK5)
+        rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
+        self.assertEqual(qs.project(rec, now=self.L + 120)["resumes_at"], int(held))
+
+    def test_the_app_and_the_switch_agree_over_a_few_refused_records(self):
+        import quota_record as qr
+        import quota_status as qs
+        for week, five, report in ((60.0, self.A5, None), (60.0, None, None), (96.0, self.A5, 97.0), (96.0, None, 90.0)):
+            with self.subTest(week=week, five=five, report=report):
+                self.setUp()
+                self.save("A", "B")
+                self._stored("B", week=week, five=five)
+                if report is not None:
+                    self._after("B", self.L + 60, week=report)
+                held = ls.quota_resets(self.ws, [key("B")], self.L + 120)[1].get(key("B"))
+                rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
+                self.assertEqual(qs.project(rec, now=self.L + 120)["resumes_at"], None if held is None else int(held))
+
+    def test_a_guess_that_only_the_record_holds_is_worded_as_a_guess(self):
+        self.save("A", "B")
+        self._stored("B", week=60.0, five=None, refused=self.L - 10)
+        out = self.run_limit(now=self.L)
+        self.assertEqual(out["status"], ls.ALL_LIMITED)
+        self.assertIn("again at about", out["note"])
+
+    def test_a_damaged_record_of_one_account_leaves_the_others_as_they_are(self):
+        self.save("A", "B", "C")
+        for who in "BC":
+            self._stored(who, week=96.0, five=self.A5)
+        self._report_on("B", 90, 60, reset=5 * 86400, weekly_scoped=5)
+        full = ls.quota_resets(self.ws, [key("B"), key("C")], self.L + 120)[1]
+        self.assertEqual(full[key("C")], self.WEEK5)
+
+    def test_limits_that_name_a_reset_already_over_switch_no_more_than_unnamed_ones(self):
+        real = self.run_limit
+        self.save("A", "B")
+        with mock.patch.object(self, "run_limit", lambda now=T0: real(now=now, reset_at=now - 60)):
+            self.assertEqual(self._simulate("AB", (20, 3 * 3600), False, {"B"}, True), 1)
 
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
@@ -557,7 +1166,7 @@ class NearestReset(Base):
         self.quota("C", weekly=2 * 86400, session=3600, refused_at=-30)
         self.assertEqual(self.tried(), [label("D")])
         self.assertEqual(self.run_limit()["to"], key("D"))
-        self.assertEqual(ls.limited(self.ws, T0), {key("A"): T0 + ls.UNKNOWN_RESET_S}, "not copied to the ledger")
+        self.assertEqual(ls.limited(self.ws, T0), {key("A"): T0 + ls.UNNAMED_HOLD_S}, "not copied to the ledger")
         self.assertIn(label("B"), self.tried(now=T0 + 86401), "B's window reset")
 
     def test_every_other_account_used_up_names_the_earliest_reset(self):
