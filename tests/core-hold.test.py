@@ -5,6 +5,8 @@ its delivery module.
 
 Run: python3 tests/core-hold.test.py
 """
+import contextlib
+import io
 import os
 import shutil
 import subprocess
@@ -135,6 +137,37 @@ class Record(Base):
         self.assertIsNone(ch.holder(self.ws, tid), "as for every record written before nonces")
         self.assertEqual(rt.deliver_one(self.ws, A, tid), "already")
         self.assertFalse(nonce.exists(), "a standing grant is never given one later")
+
+
+class Failures(Base):
+    def test_the_command_says_whether_it_recorded(self):
+        tid, err = self.task(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(ch.main(["grant", str(self.ws), tid]), 0)
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(ch.main(["grant", str(self.ws), "../x"]), 1)
+            self.assertIn("core_hold: ../x: not recorded", err.getvalue())
+            self.assertEqual(ch.main(["grant"]), 2)
+        self.assertEqual(self.who(tid), "core")
+
+    def test_what_cannot_be_removed_is_reported_or_left_and_never_raises(self):
+        tid = self.task()
+        for path in (ch.hold_path(self.ws, tid), ch.worker_nonce_path(self.ws, tid),
+                     ch.hold_path(self.ws, "task-gone")):
+            path.mkdir(parents=True)
+        self.assertFalse(ch.withdraw(self.ws, tid))
+        ch.drop_worker_nonce(self.ws, tid)
+        self.assertTrue(ch.worker_nonce_path(self.ws, tid).is_dir())
+        self.assertTrue(ch.grant(self.ws, self.task("task-2")), "an unremovable leftover stops no grant")
+        with mock.patch.object(ch.Path, "unlink", side_effect=PermissionError("no")):
+            self.assertTrue(ch.grant(self.ws, self.task("task-3")), "nor does its own temp file")
+        self.assertEqual(self.who("task-3"), "core")
+
+    def test_a_workspace_with_no_task_folder_forgets_nothing(self):
+        ch.grant(self.ws, self.task())
+        shutil.rmtree(self.ws / "tasks")
+        self.assertTrue(ch.grant(self.ws, "task-2"))
+        self.assertEqual(self.who("task-1"), "core")
 
 
 class Transfers(Base):

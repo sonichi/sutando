@@ -264,8 +264,8 @@ def mark_done(workspace, recipient: str, task_id: str, *, published: bool) -> Pa
 def clear_pending(workspace, recipient: str, task_id: str) -> Path:
     """Withdraw a `.pending` hold this worker will not finish: the task went back to
     the live core, or its handler never ran. Retires this recipient's sentinel and
-    attribution with it. Never touches `.flag` -- a finish is never undone -- and is idempotent, so a
-    fallback that fires twice is harmless.
+    attribution with it. Never touches `.flag` -- a finish is never undone -- and
+    is idempotent, so a fallback that fires twice is harmless.
     """
     require_recipient(recipient)
     if not _SENTINEL.match(task_id + PENDING_SUFFIX):
