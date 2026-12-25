@@ -110,7 +110,7 @@ class DeliveryCore:
                      and self.backend.attempts(item_id) + 1 >= exc.attempts)
             return (DeliveryOutcome.NOT_DELIVERED, None, None,
                     getattr(exc, "reason", "") if isinstance(exc, ProviderPermanentRefused)
-                    else "permanent-refusal" if spent else "", str(exc))
+                    else exc.reason if spent else "", str(exc))
 
     def _reconcile(self, item_id: str, payload: bytes, key: str):
         """Resolve a prior ambiguity, or None when reconciliation resolved

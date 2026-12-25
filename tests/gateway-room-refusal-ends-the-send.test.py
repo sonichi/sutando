@@ -9,8 +9,8 @@ raised to the worker as an auth rejection.
 
 So the send gets a small budget (ROOM_REFUSAL_ATTEMPTS, enough for a join still landing), then its
 item parks as `permanent-refusal`, the file moves to undelivered/ with a log line, and nothing
-reaches the auth path. The refusal is trusted word for word; any other 403 leaves open whether the
-message was posted, so it is sent once and parks as `outcome-unknown`.
+reaches the auth path. The refusal is read word for word. Without `posted: false` it
+has the same budget and parks as `outcome-unknown`; any other 403 is sent once and parks so too.
 
 Run: python3 tests/gateway-room-refusal-ends-the-send.test.py
 """
@@ -50,7 +50,7 @@ _SPEC.loader.exec_module(src_send_failure_policy)
 ISO = pl.scratch("gw-room-refusal-")
 check = pl.Checks()
 
-NOT_IN_ROOM = {"error": "send failed: sender is not in this room (HTTP 403)"}
+NOT_IN_ROOM = {"error": "send failed: sender is not in this room (HTTP 403)", "posted": False, "reason": "not_in_room"}
 REPO = Path(__file__).resolve().parents[1]
 # What the Sutando adapter injects: logged commands name the workspace through it.
 RESOLVER = "bash scripts/sutando-config.sh workspace"

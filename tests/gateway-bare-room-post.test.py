@@ -91,7 +91,7 @@ class Drain(unittest.TestCase):
             self.posts.append((payload["room_id"], payload["body"]))
             if self.refuse:
                 raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(
-                    b'{"error": "send failed: sender is not in this room (HTTP 403)"}'))
+                    b'{"error": "send failed: sender is not in this room (HTTP 403)", "posted": false, "reason": "not_in_room"}'))
         return {"ok": True, "event_id": "$sent:alpha-fixture.net"}
 
     def queue(self, target=BARE, name="proactive-1800000001.txt", age=0.0):

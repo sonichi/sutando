@@ -63,10 +63,15 @@ CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 # resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
 DEAD_LETTER_ATTEMPTS = 9
 
-# The refusals of a room send this trusts, word for word: the first comes before the gateway reads the message,
-# the second is the homeserver's own answer to this very send.
+# The refusals of a room send this reads, word for word. The gateway gives the 401 before it reads the message.
 SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
-ROOM_REFUSED = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
+# This 403 may answer a repeat that the gateway's own client made after the message was posted, so it proves
+# nothing. A few tries are safe all the same: the homeserver knows a repeat by its key while it is up.
+NOT_IN_ROOM = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
+# With `posted: false` it proves that nothing was posted; the second is no join's business, so it ends at once.
+PROVED_NOT_IN_ROOM = (403, {**NOT_IN_ROOM[1], "posted": False, "reason": "not_in_room"})
+PROVED_MAY_NOT_WRITE = (403, {"error": "send failed: sender is not in this room or may not write in it (HTTP 403)",
+                              "posted": False, "reason": "send_not_allowed"})
 
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
@@ -265,6 +270,11 @@ def _answer(e: urllib.error.HTTPError) -> tuple:
         return e.code, None
 
 
+def _proves(answer: tuple) -> bool:
+    """Whether it says `posted: false`; 0 equals False, and is no such word."""
+    return answer[1].get("posted") is False
+
+
 def never_connected(exc: BaseException) -> bool:
     """A failure urllib can only raise before the request was written: no connection was made."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
@@ -343,11 +353,13 @@ class AG2SpaceRoomMessageProvider:
             answer = _answer(e)
             if answer == SIGN_IN_REFUSED:
                 raise ProviderRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}") from e
-            if answer == ROOM_REFUSED:
-                # A few sends cover a join still landing.
+            if answer in (NOT_IN_ROOM, PROVED_NOT_IN_ROOM):
                 raise ProviderBoundedRefused(
-                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
-                    ROOM_REFUSAL_ATTEMPTS) from e
+                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)", ROOM_REFUSAL_ATTEMPTS,
+                    "permanent-refusal" if _proves(answer) else "outcome-unknown") from e
+            if answer == PROVED_MAY_NOT_WRITE and _proves(answer):
+                raise ProviderPermanentRefused(
+                    f"room {room} refused {item_id}: the sender may not write in it (HTTP 403)") from e
             # Any other answer can come from a hop in between after the message went on.
             raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:

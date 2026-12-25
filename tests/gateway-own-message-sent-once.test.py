@@ -38,6 +38,9 @@ NAME, BODY = "proactive-1.txt", "Good morning, here is your brief."
 OFFLINE = urllib.error.URLError(ConnectionRefusedError(61, "refused"))
 # The gateway's own words, from its room-message handler. A change there makes such an answer unclear, never a copy.
 KNOWN = {401: {"error": "unauthorized"}, 403: {"error": "send failed: sender is not in this room (HTTP 403)"}}
+PROVED = {**KNOWN[403], "posted": False, "reason": "not_in_room"}
+MAY_NOT = {"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": False,
+           "reason": "send_not_allowed"}
 
 
 def http(code, body=None):
@@ -68,6 +71,8 @@ class OwnMessage(unittest.TestCase):
         answer = self.answers.pop(0) if self.answers else "ok"
         if self.forgets:
             self.keys.clear()
+        if isinstance(answer, dict):
+            raise http(403, json.dumps(answer).encode())
         if answer in (*KNOWN, "lost before", "offline"):
             raise OFFLINE if answer == "offline" else http(502 if answer == "lost before" else answer)
         if payload["dedupe_key"] not in self.keys:
@@ -172,6 +177,13 @@ class OwnMessage(unittest.TestCase):
         self.assertEqual((len(self.room), len(self.lane.posts), self.item()["reason"]), (1, 3, "outcome-unknown"))
         self.assertIn("I couldn't confirm that", self.told())
 
+    def test_a_room_refusal_without_a_word_on_what_was_posted_is_tried_and_then_told_as_unclear(self):
+        self.answers = [403] * 9999
+        self.write()
+        self.drain(600)
+        self.assertEqual((len(self.lane.posts), self.item()["reason"]), (5, "outcome-unknown"))
+        self.assertIn("I couldn't confirm that one of my messages", self.told())
+
     def test_a_message_sent_again_by_hand_is_told_again_when_it_is_unclear_again(self):
         self.answers = ["lost after"]
         self.write()
@@ -188,7 +200,7 @@ class OwnMessage(unittest.TestCase):
         self.assertIn("I couldn't confirm that one of my messages", self.told() or "")
 
     def test_a_message_that_surely_never_arrived_is_said_so(self):
-        for answers in ([401] * 9999, [403] * 9999, ["offline"] * 9999):
+        for answers, sends in (([401] * 9999, None), ([PROVED] * 9999, 5), ([MAY_NOT] * 9999, 1), (["offline"] * 9999, None)):
             with self.subTest(answers=answers[0]):
                 self.setUp()
                 self.answers = answers
@@ -197,6 +209,7 @@ class OwnMessage(unittest.TestCase):
                     with contextlib.suppress(urllib.error.HTTPError):
                         self.drain(60, 60)
                 self.assertEqual(self.lane.where("proactive-1"), "undelivered")
+                self.assertIn(len(self.lane.posts), (sends or len(self.lane.posts),))
                 self.assertRegex(self.told(), r"I couldn't get one of my messages, .*, through to the server, so it "
                                               r"probably never arrived\.\n\nI still have the text")
 
@@ -380,10 +393,16 @@ class WhatAnAnswerProves(unittest.TestCase):
                          b'{"error": {"code": 1015}}', b"\xff",
                          b'{"error": "rate limit exceeded"}', b'{"error": "forbidden"}', b'{"error": "Unauthorized"}',
                          b'{"error": "unauthorized", "request_id": "1"}', b'{"error": "not a room member (HTTP 403)"}',
-                         b'{"error": "send failed: sender is not in this room"}', *(json.dumps(said).encode()
+                         b'{"error": "send failed: sender is not in this room"}',
+                         *(json.dumps(said).encode() for said in (
+                             {**PROVED, "posted": "unknown"}, {**PROVED, "posted": True}, {**PROVED, "reason": "other"},
+                             {**KNOWN[403], "posted": False}, {**KNOWN[403], "reason": "not_in_room"}, {**MAY_NOT, "posted": 0},
+                             {**PROVED, "x": 1}, {**MAY_NOT, "posted": "unknown"}, {**MAY_NOT, "reason": None})), *(json.dumps(said).encode()
                                                                             for at, said in KNOWN.items() if at != code)):
                 self.assertEqual(self.verdict(http(code, body)), UNCLEAR, (code, body))
-        self.assertEqual(dict((provider.SIGN_IN_REFUSED, provider.ROOM_REFUSED)), KNOWN)
+        self.assertEqual((provider.SIGN_IN_REFUSED, provider.NOT_IN_ROOM), ((401, KNOWN[401]), (403, KNOWN[403])))
+        for said, proves in ((PROVED, NEVER_LEFT), (MAY_NOT, "ends")):
+            self.assertEqual(self.verdict(http(403, json.dumps(said).encode())), proves, said)
 
     def test_every_network_error(self):
         for error, proves in NETWORK:
