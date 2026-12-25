@@ -132,6 +132,14 @@ def is_transient(exc: BaseException) -> bool:
     return False
 
 
+def may_have_arrived(exc: BaseException) -> bool:
+    """True when the send that raised this may have reached the server all the same: no answer came, or a server error.
+    A rate limit is an answer, and a connection that was never made carried nothing."""
+    names = {base.__name__ for err in (exc, getattr(exc, "reason", None)) for base in type(err).__mro__}
+    return (is_transient(exc) and failure_status(exc) not in (425, 429)
+            and not names & {"ClientConnectorError", "gaierror", "ConnectionRefusedError", "GatewayNotFound"})
+
+
 def should_retry(exc: BaseException, attempts: int,
                  cap: int = MAX_TRANSIENT_ATTEMPTS) -> bool:
     """True to release the claim for another poll; False to quarantine.

@@ -63,6 +63,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from task_priority import default_priority_for_source  # noqa: E402
 from optional_script import run_optional_script as _run_optional_script_shared  # noqa: E402
 from presenter_mode import presenter_mode_active  # noqa: E402
+import proactive_recovery  # noqa: E402
 from proactive_recovery import (claim_for_delivery, recover_orphan_sending_files,  # noqa: E402
                                 release_claim)
 import unsent_message  # noqa: E402
@@ -1773,10 +1774,10 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
     return delivered_ok
 
 
-def _end_reply(task_id: str, target: dict, result_file: Path) -> None:
+def _end_reply(task_id: str, target: dict, result_file: Path, what: "unsent_message.Fate | None" = None) -> None:
     """A reply that is not sent again: say so once, where it was asked, keep it, and put the pair away. The line
     comes first: a crash after it repeats nothing, as its id is delivered once."""
-    what = _srd.fate_of_parked(RESULTS_DIR, task_id)
+    what = what or _srd.fate_of_parked(RESULTS_DIR, task_id)
     if unsent_message.is_note(task_id):
         print(f"  [unsent] the line {task_id} did not go out; nothing more is said", flush=True)
     elif what is not None:
@@ -1787,9 +1788,13 @@ def _end_reply(task_id: str, target: dict, result_file: Path) -> None:
         unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, unsent_message.given_up("slack"))
     print(f"  Parked (terminal) — archiving: {task_id}", flush=True)
     unsent_message.keep(result_file, RESULTS_DIR)
-    _pop_pending_reply(task_id)
     archive_file(result_file, "results", task_id)
     archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+    if os.path.lexists(result_file):        # it could not be moved: its mark keeps it from being sent again
+        proactive_recovery.hold(result_file)
+    else:
+        _pop_pending_reply(task_id)
+        proactive_recovery.clear_send(result_file)
 
 
 def _record_skip_audit(task_id: str, skip_value: str) -> None:
@@ -1868,7 +1873,7 @@ def result_watcher():
                 pending_ids = list(pending_replies.keys())
             for task_id in pending_ids:
                 result_file = RESULTS_DIR / f"{task_id}.txt"
-                if not result_file.exists():
+                if not result_file.exists() or proactive_recovery.is_held(result_file):
                     continue
                 reply_text = read_ready_result(result_file)
                 if reply_text is None:
@@ -1885,11 +1890,15 @@ def result_watcher():
                     _pop_pending_reply(task_id)
                     archive_file(result_file, "results", task_id)
                     archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                    proactive_recovery.clear_send(result_file)
                     continue
                 if _srd.is_parked(RESULTS_DIR, task_id):
                     # terminal disposition already durable in the outbox:
                     # put the pair away so it cannot loop forever
                     _end_reply(task_id, target, result_file)
+                    continue
+                if proactive_recovery.send_begun(result_file):      # an earlier run ended in the middle of its send
+                    _end_reply(task_id, target, result_file, unsent_message.Fate.UNCONFIRMED)
                     continue
 
                 # Non-owner results pass the shared egress guard before ANY marker below.
@@ -1918,6 +1927,9 @@ def result_watcher():
                         # another incarnation holds the claim right now
                         continue
                     _rcpt: list = []
+                    if not proactive_recovery.mark_send(result_file, "slack"):
+                        _srd.failed(RESULTS_DIR, _send_tok)
+                        continue
                     try:
                         delivered = _send_reply(target["channel"], target.get("thread_ts"), reply_text, task_id=task_id, access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
                     except Exception as e:
@@ -1928,6 +1940,8 @@ def result_watcher():
                         continue  # pragma: no cover - watcher loop retry; helper state is unit-tested
                     receipt = _rcpt[0] if _rcpt else _srd.receipt_for_send(delivered)
                     disposition = _srd.settle(RESULTS_DIR, _send_tok, receipt, str(target["channel"]))
+                    if disposition == "retry":
+                        proactive_recovery.clear_send(result_file)
                     if disposition != "delivered":
                         # retry: re-readied; parked: the pre-check above
                         # archives the pair on the next pass.
@@ -1938,6 +1952,7 @@ def result_watcher():
                 _pop_pending_reply(task_id)
                 archive_file(result_file, "results", task_id)
                 archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                proactive_recovery.clear_send(result_file)      # delivered: the outbox keeps that by itself
 
             # Proactive messages (sent to owner DM)
             if not presenter_mode_active(REPO):
@@ -1991,6 +2006,9 @@ def result_watcher():
                             tier = "owner" if dest == dm_channel else _slack_destination_tier(dest)
                             safe, withheld = guard_proactive_for_destination(text, dest, dm_channel, tier, REPO)
                             _rcpt: list = []
+                            if not proactive_recovery.mark_send(claim, "slack"):
+                                release_claim(claim)
+                                continue
                             if withheld:
                                 print(f"  [team-guard] withheld proactive {delivery_id} for {dest} (tier={tier}): {withheld}", flush=True)
                                 sent = _send_reply(dest, None, safe, access_tier=tier, receipt_out=_rcpt)
@@ -2004,17 +2022,20 @@ def result_watcher():
                                 print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
                                       f"{parse_markers(safe).body[:80]}", flush=True)
                                 claim.unlink(missing_ok=True)
+                                proactive_recovery.clear_send(claim)
                             elif what and (not unsent_message.may_try_again(what) or _OWN_TRIES.over(delivery_id, what)):
                                 print(f"  [proactive] {what.value}, not sent again: {claim.name}", flush=True)
                                 _OWN_TRIES.forget(delivery_id)
                                 if not unsent_message.may_try_again(what):
                                     mark_proactive_delivered(STATE_DIR, delivery_id)
-                                unsent_message.end_message(claim, RESULTS_DIR, "slack", what,
-                                                           None if dest == dm_channel else dest)
+                                if unsent_message.end_message(claim, RESULTS_DIR, "slack", what,
+                                                              None if dest == dm_channel else dest):
+                                    proactive_recovery.clear_send(claim)
                             else:
                                 # Slack refused WITHOUT raising, which is the ordinary
                                 # failure; the except below never sees it.
                                 print(f"  [proactive] send refused, releasing {claim.name}", flush=True)
+                                proactive_recovery.clear_send(claim)
                                 release_claim(claim)
                         except Exception as e:
                             # Release, never delete: pollers scan `.txt`, so a kept or
@@ -2022,7 +2043,10 @@ def result_watcher():
                             print(f"  [proactive] failed, releasing {claim.name}: {e}", flush=True)
                             what = (unsent_message.Fate.NO_CONNECTION if getattr(e, "response", None) is None
                                     else unsent_message.Fate.REFUSED)
-                            if dm_channel is None and _OWN_TRIES.over(delivery_id, what):    # no DM opened: nothing was sent
+                            if proactive_recovery.send_begun(claim):        # it broke off after the send began
+                                if unsent_message.end_message(claim, RESULTS_DIR, "slack", unsent_message.Fate.UNCONFIRMED):
+                                    proactive_recovery.clear_send(claim)
+                            elif dm_channel is None and _OWN_TRIES.over(delivery_id, what):    # no DM opened: nothing was sent
                                 _OWN_TRIES.forget(delivery_id)
                                 unsent_message.end_message(claim, RESULTS_DIR, "slack", what)
                             else:
@@ -2100,7 +2124,7 @@ def _no_events_hint_thread():
 
 def _recover_orphan_sending_files() -> int:
     """Recover this adapter's stranded proactive delivery claims."""
-    return recover_orphan_sending_files(RESULTS_DIR)
+    return recover_orphan_sending_files(RESULTS_DIR, "slack")
 
 
 def main():  # pragma: no cover

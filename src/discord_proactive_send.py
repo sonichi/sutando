@@ -9,9 +9,9 @@ is never blindly resent as if it had cleanly failed.
 
 Receipt -> exception mapping (send_failure_policy speaks exceptions):
 
-  OUTCOME_UNKNOWN -> send_failure_policy.UnconfirmedDelivery — transient
-                     WITH CAP: the retry stays visible to the bridge's
-                     attempt budget, bounded, then parks loudly.
+  OUTCOME_UNKNOWN -> send_failure_policy.UnconfirmedDelivery — it may have
+                     arrived, so the bridge puts the message away and
+                     says so once; it is not sent again.
   NOT_DELIVERED   -> ProviderSendFailed (permanent by default): Discord
                      answered and said no; a retry does not change a 4xx.
 """

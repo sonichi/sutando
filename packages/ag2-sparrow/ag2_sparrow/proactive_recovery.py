@@ -2,10 +2,15 @@
 
 Bridges claim ``proactive-*.txt`` as ``.sending``; this restores claims a crash
 stranded so every adapter applies one collision and failure policy at startup.
+
+A send that may have reached the server is never repeated after a restart. Before the first byte `mark_send` leaves a
+mark beside the message; `clear_send` takes it away once the message was put away, was surely refused, or surely never
+left. A message found with a mark was cut off in the middle: it goes to `undelivered/`, with one line to the owner.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
@@ -18,6 +23,110 @@ except ImportError:
 
 # A claim this process took but had not finished when it died.
 _PRIVATE_CLAIM_RE = re.compile(r"^(proactive-.*\.sending)\.recover-(\d+)-\d+$")
+
+
+_MARKS = ".may-have-arrived"
+_HELD: "set[str]" = set()
+
+
+def _mark_of(path: Path) -> Path:
+    path = Path(path)
+    return path.parent / _MARKS / f"{path.name.split('.sending')[0].removesuffix('.txt')}.json"
+
+
+def mark_send(path: Path, bridge: str) -> bool:
+    """Note durably that a send of this message (a claim, or an answer's file) begins. False when it could not be
+    noted: it must not be sent then, since a crash would send it twice."""
+    mark = _mark_of(path)
+    tmp = mark.with_name(f".{mark.name}.{os.getpid()}.tmp")
+    try:
+        mark.parent.mkdir(exist_ok=True)
+        me = process_identity(os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"bridge": bridge, "pid": os.getpid(), "start": me.start_usec}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, mark)
+        if os.name != "nt":
+            folder = os.open(mark.parent, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+        return True
+    except OSError as exc:
+        print(f"  [unsent] {Path(path).name}: its send could not be noted, so it waits: {exc}", flush=True)
+        return False
+
+
+def clear_send(path: Path) -> None:
+    try:
+        _mark_of(path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"  [unsent] {Path(path).name}: the mark of its send was not removed: {exc}", flush=True)
+
+
+def send_begun(path: Path) -> bool:
+    """Whether a send of this message began and its end is not known. A mark that cannot be looked at counts."""
+    try:
+        os.lstat(_mark_of(path))
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def hold(path: Path) -> None:
+    """Leave this message alone until the next start: it is not to be sent, and could not be put away."""
+    _HELD.add(str(path))
+
+
+def is_held(path: Path) -> bool:
+    return str(path) in _HELD
+
+
+def _mark_record(mark: Path) -> dict:
+    try:
+        record = json.loads(mark.read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _sender_is_live(record: dict) -> bool:
+    """Whether the bridge that began the send still runs. A pid given to another process since is not it."""
+    if not isinstance(record.get("pid"), int):
+        return False
+    now = process_identity(record["pid"])
+    if now.state == OwnerState.DEAD:
+        return False
+    return None in (now.start_usec, record.get("start")) or now.start_usec == record["start"]
+
+
+def _end_cut_off(claim: Path, results_dir: Path, bridge: str) -> None:
+    """Put a claim away whose send was cut off. While that fails it stays a claim with its mark: never sent again."""
+    try:
+        from unsent_message import Fate, end_message
+    except ImportError:  # pragma: no cover - the package has no bridge that claims this way
+        return
+    if end_message(claim, results_dir, bridge, Fate.UNCONFIRMED):
+        clear_send(claim)
+        print(f"  [startup] {claim.name}: its send was cut off, so it may have arrived; not sent again", flush=True)
+
+
+def _sweep_marks(results_dir: Path) -> None:
+    """Remove marks whose message is gone, or was written anew: a crash came between putting it away and the mark."""
+    try:
+        marks = sorted((results_dir / _MARKS).glob("*.json"))
+        names = {p.name for p in results_dir.iterdir()}
+    except OSError:
+        return
+    for mark in marks:
+        claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
+        answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
+        if not claimed and not answer and not _sender_is_live(_mark_record(mark)):
+            mark.unlink(missing_ok=True)
 
 
 def claim_for_delivery(path: Path, recipient: Optional[object]) -> Optional[Path]:
@@ -80,10 +189,12 @@ def _holder_is_live(name: str) -> bool:
     return claim_owner_may_be_alive(int(match.group(2)))
 
 
-def recover_orphan_sending_files(results_dir: Path) -> int:
-    """Restore orphan ``proactive-*.sending`` claims to the polling stream."""
+def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> int:
+    """Restore orphan ``proactive-*.sending`` claims to the polling stream; one whose send had begun is put away
+    instead. `bridge` tells the owner when the mark names none."""
     if not results_dir.exists():
         return 0
+    _sweep_marks(results_dir)
 
     recovered = 0
     seq = 0
@@ -95,6 +206,14 @@ def recover_orphan_sending_files(results_dir: Path) -> int:
         # Say so: silence here cannot be told from a body stranded behind a reused pid.
         if _holder_is_live(orphan.name):
             print(f"  [startup] deferring {orphan.name}: holder still running", flush=True)
+            continue
+
+        if send_begun(orphan):
+            record = _mark_record(_mark_of(orphan))
+            if _sender_is_live(record):
+                print(f"  [startup] leaving {orphan.name}: a running bridge is sending it", flush=True)
+            else:
+                _end_cut_off(orphan, results_dir, str(record.get("bridge") or bridge))
             continue
 
         target = orphan.with_name(target_name)

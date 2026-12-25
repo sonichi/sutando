@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Optional
 
 try:  # pragma: no cover - package context (ag2-sparrow bundles the siblings)
-    from .proactive_recovery import recover_orphan_sending_files, release_claim
+    from .proactive_recovery import clear_send, mark_send, recover_orphan_sending_files, release_claim
     from .send_failure_policy import decide_failed_send
 except ImportError:  # pragma: no cover - flat src/ import path
-    from proactive_recovery import recover_orphan_sending_files, release_claim
+    from proactive_recovery import clear_send, mark_send, recover_orphan_sending_files, release_claim
     from send_failure_policy import decide_failed_send
 
 from ag2_sparrow.delivery_core import DeliveryOutcome
@@ -74,9 +74,14 @@ class ProactiveClaimFence:
         self._tokens[claim] = (item, token)
         return claim
 
+    def begin(self, claim: Path) -> bool:
+        """Note that a send begins, before its first byte. False: it could not be noted, so do not send."""
+        return mark_send(claim, "discord")
+
     def confirm(self, claim: Path) -> None:
         """Delivery confirmed: consume the file, archive the record."""
         claim.unlink(missing_ok=True)
+        clear_send(claim)
         self._finish(claim, DeliveryOutcome.CONFIRMED)
 
     def drop(self, claim: Path, reason: str) -> None:
@@ -92,6 +97,7 @@ class ProactiveClaimFence:
         ready record out. attempts() inflation is confined to this item's
         mtime identity, which a re-written body replaces.
         """
+        clear_send(claim)
         released = release_claim(claim)
         self._finish(claim, DeliveryOutcome.NOT_DELIVERED)
         return released
@@ -110,6 +116,7 @@ class ProactiveClaimFence:
         """Execute the send-failure decision. Returns retried/parked/stuck."""
         decision = decide_failed_send(exc, self.attempts(claim), progressed)
         if decision == "retry":
+            clear_send(claim)       # a retry is only for a send that surely did not arrive
             if release_claim(claim):
                 # NOT_DELIVERED both re-arms the record and durably counts the
                 # attempt — the counter the old in-memory dict lost on restart.
@@ -123,6 +130,7 @@ class ProactiveClaimFence:
                 else claim.parent / "undelivered"
             undelivered.mkdir(parents=True, exist_ok=True)
             claim.rename(undelivered / body_name)
+            clear_send(claim)
         except Exception:
             self._tokens[claim] = (item, token)
             return "stuck"

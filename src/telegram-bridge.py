@@ -45,6 +45,7 @@ except Exception:  # pragma: no cover — bridge must keep running
 from task_priority import default_priority_for_source  # noqa: E402
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from optional_script import run_optional_script as _run_optional_script_shared  # noqa: E402
+import proactive_recovery  # noqa: E402
 from proactive_recovery import (claim_for_delivery, recover_orphan_sending_files,  # noqa: E402
                                 release_claim)
 from owner_activity import write_owner_activity as _write_owner_activity_shared  # noqa: E402
@@ -487,6 +488,10 @@ def _end_reply(task_id: str, chat_id, result_file: Path, what: Fate) -> None:
     archive_file(result_file, "results", task_id)
     archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
     print(f"[Telegram] reply {task_id}: {what.value}, not sent again", flush=True)
+    if os.path.lexists(result_file):        # it could not be moved: its mark keeps it from being sent again
+        proactive_recovery.hold(result_file)
+        return
+    proactive_recovery.clear_send(result_file)
     if unsent_message.is_note(task_id):
         return
     if what in unsent_message.SAID:
@@ -497,7 +502,7 @@ def _end_reply(task_id: str, chat_id, result_file: Path, what: Fate) -> None:
 
 def _recover_orphan_sending_files() -> int:
     """Recover this adapter's stranded proactive delivery claims."""
-    return recover_orphan_sending_files(RESULTS_DIR)
+    return recover_orphan_sending_files(RESULTS_DIR, "telegram")
 
 
 # --- Opt-in owner progress streaming (Telegram parity with Discord PR #97) ---
@@ -1160,7 +1165,11 @@ def main():  # pragma: no cover
                             release_claim(f)
                             continue
                         try:
-                            _s = send_reply(int(owner_id), text)
+                            chat = int(owner_id)
+                            if not proactive_recovery.mark_send(f, "telegram"):
+                                release_claim(f)
+                                continue
+                            _s = send_reply(chat, text)
                             if _s["text_chunks"] or _s["files_sent"]:
                                 _emit_channel(
                                     "telegram", "out",
@@ -1173,23 +1182,29 @@ def main():  # pragma: no cover
                             if _s.get("ok"):
                                 print(f"  [proactive] sent to {owner_id}: {text[:80]}")
                                 f.unlink(missing_ok=True)
+                                proactive_recovery.clear_send(f)
                                 _TRIES.forget(f.name)
                                 continue
                             what = _s.get("fate", Fate.REFUSED)
                             if not unsent_message.may_try_again(what) or _TRIES.over(f.name, what):
                                 print(f"  [proactive] {what.value}, not sent again: {f.name}")
                                 _TRIES.forget(f.name)
-                                unsent_message.end_message(f, RESULTS_DIR, "telegram", what)
+                                if unsent_message.end_message(f, RESULTS_DIR, "telegram", what):
+                                    proactive_recovery.clear_send(f)
                             else:
                                 # send_reply reports refusal by returning ok=False
                                 # without raising; the except below never sees it.
                                 print(f"  [proactive] send refused, releasing {f.name}")
+                                proactive_recovery.clear_send(f)
                                 release_claim(f)
                         except Exception as e:
                             # Release, never delete: pollers scan `.txt`, so a deleted
                             # claim is a message no bridge can ever retry.
-                            print(f"  [proactive] failed, releasing {f.name}: {e}")
-                            release_claim(f)
+                            print(f"  [proactive] failed on {f.name}: {e}")
+                            if not proactive_recovery.send_begun(f):
+                                release_claim(f)
+                            elif unsent_message.end_message(f, RESULTS_DIR, "telegram", Fate.UNCONFIRMED):
+                                proactive_recovery.clear_send(f)        # it broke off after the send began
         except Exception as e:
             print(f"  [proactive] poll error: {e}")
 
@@ -1204,11 +1219,14 @@ def main():  # pragma: no cover
         # _gather_pending_task_ids for why this must run every tick).
         for task_id in _gather_pending_task_ids(pending_replies, RESULTS_DIR, TASKS_DIR):
             result_file = RESULTS_DIR / f"{task_id}.txt"
-            if result_file.exists():
+            if result_file.exists() and not proactive_recovery.is_held(result_file):
                 reply_text = read_ready_result(result_file)
                 if reply_text is None:
                     continue
                 chat_id = pending_replies.pop(task_id)
+                if proactive_recovery.send_begun(result_file):      # an earlier run ended in the middle of its send
+                    _end_reply(task_id, chat_id, result_file, Fate.UNCONFIRMED)
+                    continue
                 # Parse markers via the unified module (#873). Telegram
                 # honors [no-send] / [REPLIED] / [deduped: <id>] as skip,
                 # sends attached files, and silently drops [channel:] redirects
@@ -1234,6 +1252,9 @@ def main():  # pragma: no cover
                 # Bound before the try: a raise below must not leave the archive
                 # gate reading an unassigned name.
                 delivered_ok, what = False, None
+                if not proactive_recovery.mark_send(result_file, "telegram"):
+                    pending_replies[task_id] = chat_id
+                    continue
                 try:
                     # send_reply takes every marker out itself and sends the files: the one way a message goes out.
                     _tier = pending_task_tiers.get(task_id, "unknown")
@@ -1258,6 +1279,7 @@ def main():  # pragma: no cover
                         print(f"  Replied to {chat_id}: {parsed.body[:80]}...", flush=True)
                 except Exception as e:
                     print(f"[Telegram] Reply error: {e}", flush=True)
+                    what = None if delivered_ok else Fate.UNCONFIRMED       # it broke off after the send began
                 if not delivered_ok and what is not None and (
                         not unsent_message.may_try_again(what) or _TRIES.over(task_id, what)):
                     _TRIES.forget(task_id)
@@ -1267,6 +1289,7 @@ def main():  # pragma: no cover
                 if not delivered_ok:
                     # Restore the route popped above, or a retry has no chat_id.
                     pending_replies[task_id] = chat_id
+                    proactive_recovery.clear_send(result_file)
                     print(f"[Telegram] reply refused, keeping {task_id} for retry", flush=True)
                     continue
                 _clear_progress(task_id)  # remove any progress placeholder + tier tracking
@@ -1274,6 +1297,10 @@ def main():  # pragma: no cover
                 archive_file(result_file, "results", task_id)
                 task_file = find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt"
                 archive_file(task_file, "tasks", task_id)
+                if os.path.lexists(result_file):        # sent, and it could not be archived: never again
+                    proactive_recovery.hold(result_file)
+                else:
+                    proactive_recovery.clear_send(result_file)
 
         time.sleep(1)
 

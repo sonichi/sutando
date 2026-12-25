@@ -15,6 +15,9 @@ forwarded answer of which nothing went out is tried for a day, an own message as
 A message that is not sent again is kept in `results/undelivered/`, which the health check lists, and one line says so.
 That line is a file of its own, so it waits while there is no connection. It is a message like any other, except that
 nothing is ever said about it: it can't lead to a second line.
+
+A bridge that ends in the middle of a send cannot say what became of it. Then the mark of `proactive_recovery` counts,
+which is written before the send: the message is UNCONFIRMED.
 """
 from __future__ import annotations
 
@@ -174,7 +177,7 @@ def note_as_message(results_dir: Path, bridge: str, about: str, words: str, chan
 
 def end_message(claim: Path, results_dir: Path, bridge: str, what: Fate, channel: Optional[str] = None) -> bool:
     """A claimed message of the bridge's own that is not sent again: kept, and said once, to the owner when none of it
-    could be delivered. False when it could not be kept; it stays claimed, so it is not sent again before a restart."""
+    could be delivered. False when it could not be kept; it stays claimed with its mark, so it is not sent again."""
     if not keep(claim, results_dir, move=True):
         return False
     if not is_note(claim.name):
