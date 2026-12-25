@@ -28,6 +28,8 @@ _REASON_RE = re.compile(r"[a-z0-9-]{1,40}")
 _MAX_BYTES = 4096
 # A hold line about a task is named with its notice generation, far below any message timestamp.
 NOTICE_GEN_LIMIT = 10**6
+# The one name of an item's still-open line, so whoever says it finds what became of an earlier try.
+STILL_OPEN_TS = NOTICE_GEN_LIMIT
 # Epoch seconds before year 5138: bounds `since` to a sane, finite range.
 _MAX_EPOCH = 1e11
 SINCE_SKEW_S = 5.0
@@ -238,26 +240,6 @@ def mark_notice(result_dir: Path, tid: str) -> "str | None":
     return token if _create_at(result_dir, _notice_name(tid), body) else None
 
 
-def mark_said(result_dir: Path, tid: str) -> bool:
-    """Record, durably and once, that the item's one still-open line is being queued; False when it was before."""
-    return _create_at(result_dir, _said_name(tid), b"{}")
-
-
-def unmark_said(result_dir: Path, tid: str) -> None:
-    dfd = _open_dir(result_dir, create=False)
-    if dfd is not None:
-        try:
-            _unlink_owned(dfd, _said_name(tid), None)
-        finally:
-            os.close(dfd)
-
-
-def _said_name(tid: str) -> str:
-    if not valid_tid(tid):
-        raise ValueError(f"not a task id: {tid!r}")
-    return f"{tid}.said"
-
-
 def _notice_fields(record: dict) -> dict:
     gen = record.get("gen")
     if not (isinstance(record.get("token"), str) and isinstance(record.get("armed", False), bool)
@@ -342,12 +324,15 @@ def disarm_notice(result_dir: Path, tid: str, token: str) -> None:
 def line_veto(result_dir: Path, tid: str, ts: "int | None") -> "str | None":
     """Asked at a drain's send of a message about `tid` named with `ts`: why a hold line (ts below
     NOTICE_GEN_LIMIT) must not be sent, or None. Only the record's own generation, once armed,
-    with its hold standing, is sent; a record from before generations needs its hold standing."""
-    if ts is None or not 0 <= ts < NOTICE_GEN_LIMIT:
+    with its hold standing, is sent; a record from before generations needs its hold standing.
+    A still-open line is sent only while no hold stands: the hold said its own line."""
+    if ts is None or not 0 <= ts <= STILL_OPEN_TS:
         return None
     try:
-        fields = notice_record(result_dir, tid)
         held = read_checked(result_dir, tid)
+        if ts == STILL_OPEN_TS:
+            return "the item waits for the owner" if held is not None else None
+        fields = notice_record(result_dir, tid)
     except (OSError, ValueError) as e:
         # Unreadable is not absent: the drain keeps the line for a later pass.
         return Defer(f"its hold could not be checked ({e})")
@@ -396,7 +381,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock", ".said") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:

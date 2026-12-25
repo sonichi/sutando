@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
 isolate_os_environ()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -120,11 +123,134 @@ class StillOpen(unittest.TestCase):
             keepalive._say_still_open(self.cfg, time.time())
         self.assertIn("NOTE still open: RuntimeError", err.getvalue())
 
-    def test_the_record_goes_with_the_task(self):
-        self.wait()
-        (self.tasks / f"{TID}.txt").unlink()
-        task_hold.prune(self.results, self.tasks)
-        self.assertEqual(list((self.results / ".task-holds").glob("*.said")), [])
+    def drain(self, posts, refuse=None, before_send=None):
+        """One real pass of the drain; `refuse` is raised by the gateway, `before_send` runs once the line is claimed."""
+        from ag2_sparrow import remote_gateway_bridge as gb
+
+        def req(method, path, payload=None, timeout=None, **_kw):
+            if method == "POST":
+                if refuse is not None:
+                    raise refuse
+                posts.append(payload["body"])
+            return {"ok": True, "event_id": "$evt"}
+        real, ran = gb._proactive_dispatch_veto, []
+
+        def veto(*a):
+            if before_send is not None and not ran:
+                ran.append(before_send())
+            return real(*a)
+        with mock.patch.multiple(gb, RESULTS_DIR=self.results, ARCHIVE_RESULTS_DIR=self.results / "archive", TASKS_DIR=self.tasks,
+                                 UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", PROACTIVE_ROOM="", _req=req,
+                                 PROACTIVE_CLAIM_GATE=None, _log=lambda m: None, _STATE=self.state, _proactive_dispatch_veto=veto,
+                                 PROACTIVE_DISPATCH_GATE=None), \
+                mock.patch.dict(gb._ROUTING, {"owner_dm": "", "loaded": True, "next": time.time() + 3600}), \
+                mock.patch.dict(os.environ, {"AGENT_MXID": AGENT}), mock.patch.dict(gb._HOLD_BACKOFF, clear=True):
+            gb._post_proactive()
+
+    def answer(self):
+        self.assertTrue(cli.answer_now(self.results, self.tasks, TID, "", "done"))
+
+    SAYERS = (("wait", f"{ASKER} {still_open.WAIT_LINE}"), ("the package", f"{ASKER} {still_open.OVERDUE_LINE}"))
+
+    def say(self, who):
+        self.wait() if who == "wait" else self.sweep()
+
+    @contextlib.contextmanager
+    def fresh(self, *case):
+        """An item of its own, old enough for both ways to say the line."""
+        with self.subTest(case), tempfile.TemporaryDirectory() as d:
+            self.tasks, self.results, self.state = (Path(d) / n for n in ("tasks", "results", "state"))
+            for p in (self.tasks, self.results, self.state):
+                p.mkdir()
+            self.cfg.update(TASK_DIR=str(self.tasks), RESULT_DIR=str(self.results), STATE_DIR=str(self.state))
+            self.task(age=still_open.OVERDUE_S + 60)
+            yield
+
+    def test_the_line_goes_out_once_however_often_it_is_said(self):
+        for who, line in self.SAYERS:
+            with self.fresh(who):
+                posts: list = []
+                for _ in range(3):
+                    self.say(who)
+                    self.drain(posts)
+                    self.wait()
+                    self.sweep()
+                self.assertEqual(posts, [line])
+
+    def test_an_answer_that_is_ready_before_the_line_is_sent_withdraws_it_for_good(self):
+        for who, _line in self.SAYERS:
+            with self.fresh(who):
+                posts: list = []
+                self.say(who)
+                self.answer()
+                for _ in range(2):
+                    self.drain(posts)
+                    self.say(who)
+                self.assertEqual(posts, [])
+                self.assertEqual((self.results / f"{TID}.txt").read_text(), "done", "the answer is untouched")
+
+    def test_an_answer_or_a_hold_between_the_claim_and_the_send_withdraws_it(self):
+        for name, meanwhile in (("answer", lambda: (self.results / f"{TID}.txt").write_text("done")),
+                                ("hold", lambda: task_hold.place(self.results, TID))):
+            for who, _line in self.SAYERS:
+                with self.fresh(who, name):
+                    posts: list = []
+                    self.say(who)
+                    self.drain(posts, before_send=meanwhile)
+                    self.drain(posts)
+                    self.assertEqual(posts, [])
+
+    def test_a_refused_line_is_sent_later_unless_the_answer_came_first(self):
+        for answered in (False, True):
+            for who, line in self.SAYERS:
+                with self.fresh(who, answered):
+                    posts: list = []
+                    self.say(who)
+                    self.drain(posts, refuse=urllib.error.HTTPError("u", 429, "slow down", {}, None))
+                    if answered:
+                        self.answer()
+                    for item in self.results.rglob(".items/*.json"):        # the retry is due now
+                        record = json.loads(item.read_text())
+                        if record.get("retry"):
+                            record["retry"]["next_attempt_at"] = record["retry"]["started_at"]
+                            item.write_text(json.dumps(record))
+                    self.say(who)
+                    self.drain(posts)
+                    self.assertEqual(posts, [] if answered else [line])
+
+    def test_a_line_whose_outcome_is_unknown_is_not_said_again(self):
+        for who, _line in self.SAYERS:
+            with self.fresh(who):
+                posts: list = []
+                self.say(who)
+                self.drain(posts, refuse=TimeoutError("no answer"))
+                with mock.patch("time.time", lambda now=time.time() + 60: now):
+                    self.say(who)
+                    self.assertEqual(self.lines(), [])
+
+    def test_a_crash_before_the_line_is_published_leaves_nothing_that_stops_the_next_try(self):
+        code = ("import os, sys\nfrom pathlib import Path\nfrom ag2_sparrow.adapters.hatch import cli, still_open\n"
+                "os.link = lambda *a, **k: os._exit(9)\n"
+                "still_open.say(Path(sys.argv[1]), sys.argv[2], {'room_id': '!r:x', 'sender': '@a:x'}, 'x')\n")
+        for who, line in self.SAYERS:
+            with self.fresh(who):
+                died = subprocess.run([sys.executable, "-c", code, str(self.results), TID], capture_output=True, text=True, timeout=60,
+                                      env=isolated_child_env(PYTHONPATH=os.pathsep.join(sys.path)))
+                self.assertEqual((died.returncode, self.lines()), (9, []), died.stderr)
+                posts: list = []
+                self.say(who)
+                self.drain(posts)
+                self.assertEqual(posts, [line])
+
+    def test_a_crash_after_the_claim_neither_loses_nor_doubles_it(self):
+        for who, line in self.SAYERS:
+            with self.fresh(who):
+                self.say(who)
+                queued = next(self.results.glob("proactive-*.txt"))
+                queued.rename(queued.with_name(f"{queued.stem}.sending.99999999"))
+                self.wait()
+                self.sweep()
+                self.assertEqual(self.lines(), [], "the claim is the line")
 
     def test_the_agent_is_told_to_say_it_before_a_hand_over(self):
         text, _source = runtime_text.wake_context(None, {"<REPLY_COMMAND>": "/bin/x"})

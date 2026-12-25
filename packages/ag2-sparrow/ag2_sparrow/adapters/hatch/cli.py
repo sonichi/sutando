@@ -1575,7 +1575,7 @@ def wait(args) -> int:
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     try:
         new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
     print(f"{'queued one line in the room' if new else 'its room was told before'}: {tid} stays open; answer it with "
