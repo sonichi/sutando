@@ -30,7 +30,9 @@ case " $* " in
     # since the first read (a real terminal reflects typing or an appearing dialog).
     n=$(( $(cat "$TMUX_LOG.n" 2>/dev/null || echo 0) + 1 )); printf %s "$n" > "$TMUX_LOG.n"
     [ "$n" -ge 2 ] && [ -n "${TMUX_HANG_LATER_CAPTURE:-}" ] && exec sleep 60
-    if [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
+    # Once Enter went out, a real composer is empty again.
+    if [ -n "${TMUX_PANE_TEXT_SENT:-}" ] && grep -qE -- " Enter( |$)" "$TMUX_LOG"; then printf '%b' "$TMUX_PANE_TEXT_SENT"
+    elif [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
     else printf '%b' "${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi ;;
   *" display-message "*"cursor_y"*) printf '%s %s %s\n' "${TMUX_PANE_ID_AFTER:-%1}" "${TMUX_CURSOR_Y:-0}" "${TMUX_IN_MODE:-0}";;
   *" display-message "*"pane_id"*) printf '%s\n' "${TMUX_PANE_ID-%1}";;
@@ -51,11 +53,12 @@ rc=$(TMUX_HANG_ENTER=1 run probe hello --socket "$T/u2.sock"); [ "$rc" = 125 ] &
 R=$'────────────────────────────────────────\n'
 STOPPED_PANE="● done.\n✻ Worked for 27s · done 6:54 PM\n  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n${R}❯ \n${R}  ⏵⏵ bypass permissions on\n"
 BANNER_PANE="❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n${R}❯ \n${R}  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n"
+SENT_PANE="● Working.\n${R}❯ \n${R}  ⏵⏵ bypass permissions on\n"
 LIMIT_MENU="$(cat "$HERE/tests/fixtures/core_recovery/seat-rate-limit-options.txt")"
 # After the write the pane shows the staged line in the composer (a real terminal echoes it).
 STOPPED_TYPED="${STOPPED_PANE/❯ \\n/❯ continue\\n}"; BANNER_TYPED="${BANNER_PANE/${R}❯ \\n/${R}❯ continue\\n}"
-rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="$STOPPED_TYPED" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l continue" "$TMUX_LOG" && grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS1 stopped-continue line at an empty composer → typed, re-read, Enter" || fail "RS1" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT="$BANNER_PANE" TMUX_PANE_TEXT_AFTER="$BANNER_TYPED" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && ok "RS2 the wait banner alone → sent" || fail "RS2" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT_SENT="$SENT_PANE" TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="$STOPPED_TYPED" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l continue" "$TMUX_LOG" && grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS1 stopped-continue line at an empty composer → typed, re-read, Enter" || fail "RS1" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT_SENT="$SENT_PANE" TMUX_PANE_TEXT="$BANNER_PANE" TMUX_PANE_TEXT_AFTER="$BANNER_TYPED" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && ok "RS2 the wait banner alone → sent" || fail "RS2" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ continue and my own words\\n}" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && grep -q -- "send-keys -t probe -l continue" "$TMUX_LOG" && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS6 the operator typed after the write → 9, Enter withheld" || fail "RS6" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="● Working.\n✳ Thinking… (2s · esc to interrupt)\n${R}❯ continue\n${R}" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS7 the stop is gone after the write (a turn runs) → 9, Enter withheld" || fail "RS7" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS8 the staged line is not in the composer after the write → 9" || fail "RS8" "rc=$rc $(cat "$T/err")"

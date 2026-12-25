@@ -23,6 +23,7 @@ import errno
 import fcntl
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -2590,7 +2591,10 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
         try:
             open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else urllib.request.urlopen)
             with open_(req, timeout=timeout) as resp:
-                return resp.status, resp.read(64 * 1024)
+                try:
+                    return resp.status, resp.read(64 * 1024)
+                except http.client.IncompleteRead:  # answered, and cut: no answer in it, as for any cut body
+                    return resp.status, b""
         except urllib.error.HTTPError as e:
             try:
                 return e.code, e.read(64 * 1024) or b""

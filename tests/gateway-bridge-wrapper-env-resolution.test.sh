@@ -22,7 +22,7 @@ run_case() {  # $1=.env body  $2=relay-client.env body  $3=optional NAME=value p
   cp "$REPO/scripts/channel-env.sh" "$REPO/scripts/python-binary.sh" "$d/scripts/"
   # the resolver plus the modules it imports — a real resolution, not a stub
   cp "$REPO/src/channel_env_resolve.py" "$REPO/src/channel_env_containment.py" \
-     "$REPO/src/channel_token.py" "$REPO/src/gateway_credential_sources.py" "$d/src/"
+     "$REPO/src/channel_token.py" "$REPO/src/gateway_credential_sources.py" "$REPO/src/private_file.py" "$d/src/"
   mkdir -p "$d/shared"; cp "$REPO/shared/ag2_gateway_credentials.py" "$d/shared/"
   # Faithful to the real helper: `claude-home-path [suffix]` appends the suffix,
   # `workspace` names the supervisor's state dir.

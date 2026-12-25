@@ -173,7 +173,10 @@ under those titles (a Codex core: `MODEL_SWITCH_CODEX_CHOICES` when set, else th
 itself lists in its home's `models_cache.json`, hidden ones left out, by Codex's priority); each carries a slug of its id (`sonnet-1m`), unique on the card, and the exact ids
 the card was built with are kept by its event id (`<workspace>/state/model-card-choices.json`). A tap
 is resolved through its own card's ids (`sonnet[1m]`), so it never changes the context size the list
-names, and it acts only while the list still has that id. An entry whose id is not a model name (one
+names, and it acts only while the list still has that id or `MODEL_SWITCH_CHOICES_BEFORE` names it as an earlier
+choice (then it switches to exactly that id). A choice with a version in its id says it in its title, as `Opus 5.6`
+(`claude-opus-5-6`) does because `opus` gives 5.5 before Claude Code 2.1.354; a title without a version (`Sonnet`,
+`Haiku`, `Fable`) is the CLI's alias and follows it. An entry whose id is not a model name (one
 starting with `-`, say) or whose title is too long for a button is left out. The card names the model in
 use: the one the core's session reports, else its configured one (`src/core_session_model.py`); the
 record in `<workspace>/state/model-switch.json` names it only while it agrees. It is matched to the
@@ -238,12 +241,36 @@ detached, then `settle --worker <id>`. Its records are under `<workspace>/state/
 
 ## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
 
-When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
+When on (`on`/`off`; a host `.env` value overrides the manifest), a core or worker that stands at a usage
 limit is switched once to the next model its runtime offers that is neither in use nor limited
 (`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
 limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
 switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
 fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
-gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+gets one Escape first. An account switch's own unsent `continue` (recorded, never seen taken, at most six hours
+old) is taken out of the input box first, on this path and on a tapped or typed switch; any other text refuses
+the switch as before. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
 model's own, while another model is offered, never moves the shared sign-in to another account
 (`model_only`), whether this setting is on or off.
+
+**An explicit off.** `off` in the host's `.env` also stops the monitor's answers to Claude Code's own Fable offers (the
+refusal that says "switch models with /model", and its "Switch to … and continue" row): the limit card follows
+instead. While nobody has set it, those are answered as before.
+
+**Which model.** Never one that can cost extra. The monitor types `/model` once into the empty input box, reads Claude
+Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row, with the
+indented lines under it, is word for word one known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353
+and 2.1.358). One line of the menu that is not recognized, wherever it stands, and nothing counts as free. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
+exact version if listed, else the version of that family the menu lists. A menu that cannot be read (a window under about
+80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
+session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
+owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
+Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
+
+The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
+the launcher copied those in when the session started, so a later change would not show. Before the menu is opened and
+before the switch the setting is asked again and the session's model compared: turned off, or another model picked
+meanwhile, ends it. A switch refused before anything was typed
+(exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up
+the window; any other failure does. The limit card says what was tried. `python3 src/limit_auto_switch.py status`
+reads, and only reads, what a limit would do now for each session.

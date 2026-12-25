@@ -21,8 +21,6 @@ from delivery import session_account_gate as sag
 
 KEEP = 6
 FOLDER = "account-screens"
-# Enclosed letters (circled, parenthesised, squared, negative) and regional indicators (flags) spell letters: masked too.
-_ENCLOSED = re.compile("[\u249c-\u24e9\U0001f110-\U0001f189\U0001f1e6-\U0001f1ff]")
 _ADDRESS = re.compile(r"[^\s()@?,…]+@[^\s()?,…]*")
 _PERSONAL = "'s Organization"
 # The screen's own fixed text, and nothing else: everything not in this list is masked, on every line.
@@ -38,13 +36,27 @@ KNOWN_PHRASES = (
 _PHRASES = re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(p) for p in sorted(KNOWN_PHRASES, key=len, reverse=True)) + r")(?![^\W_])")
 
 
+_ENCLOSING = ("CIRCLED", "SQUARED", "SQUARE ", "PARENTHESIZED", "REGIONAL INDICATOR")
+
+
+def _spells(ch: str) -> bool:
+    """Whether `ch` is a letter or digit, or an enclosed, squared or parenthesised form of one (circled kana and
+    hangul, squared words, flag letters): by its Unicode name, then whether it normalises to a letter or is named one."""
+    if ch.isalnum():
+        return True
+    name = unicodedata.name(ch, "")
+    if not any(word in name for word in _ENCLOSING):
+        return False
+    return any(c.isalnum() for c in unicodedata.normalize("NFKC", ch)) or "LETTER" in name
+
+
 def _letters(text: str, letter: str) -> str:
     """`text` with each letter or digit replaced by `letter` (two for a wide character), everything else kept."""
     out = []
     for ch in text:
         if unicodedata.category(ch)[0] == "M":
             continue  # an accent or a vowel sign has no width of its own: dropped, the base letter is masked
-        if ch.isalnum() or _ENCLOSED.match(ch):
+        if _spells(ch):
             out.append(letter * (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1))
         else:
             out.append(ch)

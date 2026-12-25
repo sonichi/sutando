@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shlex
@@ -101,8 +102,11 @@ def _call(method: str, url: str, bearer: str, gateway_url: str = "",
             with urllib.request.build_opener(_NoRedirect).open(req, timeout=wait) as resp:
                 status, raw = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError) as exc:
+            try:
+                status, raw = exc.code, exc.read()
+            except (http.client.HTTPException, OSError) as cut:
+                reason = str(cut)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             reason = str(getattr(exc, "reason", exc))
     # Raised outside gateway_call so the request stays named, with the URL and reason redacted.
     if reason is not None:

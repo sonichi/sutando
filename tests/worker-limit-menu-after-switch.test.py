@@ -153,6 +153,26 @@ class RealTmux(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertNotIn("What do you want to do?", self.screen())
 
+    def test_the_key_hint_in_lower_case_is_the_menus_own_in_the_spaced_and_the_older_layout(self):
+        low = HINT.replace("Enter", "enter").replace("Esc", "esc")
+        for name, gap in (("spaced", 1), ("older, no blank lines", 0)):
+            with self.subTest(name):
+                self.pane(menu(gap, gap, hint=low))
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("sent", ""))
+                self.assertEqual(self.bytes(), b"\x1b", "exactly one Escape reached the pane")
+
+    def test_a_lower_case_hint_with_anything_else_on_or_under_it_gets_no_key(self):
+        low = HINT.lower()
+        for name, text in (("more on the hint line", menu(1, 1, hint=low + " · tab to amend")),
+                           ("another panel's hint", menu(1, 1, hint="  enter to select · esc to cancel")),
+                           ("a dotless i", menu(1, 1, hint=low.replace("confirm", "conf\u0131rm"))),
+                           ("a long s", menu(1, 1, hint=low.replace("esc", "e\u017fc"))),
+                           ("an input box below", menu(1, 1, hint=low) + "\n│ >        │\n")):
+            with self.subTest(name):
+                self.pane(text)
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker")[0], "not-sent")
+                self.assertEqual(self.bytes(), b"", "no key reached it")
+
     def test_a_menu_that_is_not_the_limit_menu_gets_no_key(self):
         other = "\n".join([RULE, "  Do you want to proceed?", "", "  ❯ 1. Yes", "    2. No", "", "  Enter to confirm · Esc to cancel"])
         for text in (other, menu(0, 0, rows=["  ❯ 1. Yes", "    2. No"], heading="  Pick one"), "plain output\n❯ \n"):
@@ -207,6 +227,22 @@ class RealTmux(unittest.TestCase):
             sent, why = pam.send_menu_escape(self.sock, "worker")
         self.assertEqual((sent, why), ("not-sent", "a running turn's line is on the screen"))
         self.assertEqual(self.bytes(), b"")
+
+    def test_every_form_of_a_running_turns_line_above_the_menu_holds_the_key_back(self):
+        fence, reader = "a running turn's line is on the screen", "the menu was gone when it was read again"
+        for line, whose in (("✢ Transmogrifying… (1m 46s)", fence), ("✽ Fixing the tests… (2h 3m · ↓ 5.9k tokens)", fence),
+                            ("✻ Pondering… (2s · esc to interrupt)", reader), ("  2 monitors · esc to interrupt", reader)):
+            with self.subTest(line):
+                self.pane("\n".join([line, RULE, HEADING, "", *ROWS, "", HINT]) + "\n")
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("not-sent", whose))
+                self.assertEqual(self.bytes(), b"", "no key reached it")
+
+    def test_finished_output_with_a_time_above_the_menu_does_not_hold_the_escape_back(self):
+        for line in ("test_a passed (12s)", "  ⎿  built the app (3m 4s)", "Ran 40 tests (2h)", "✻ Cooked for 44s · done 1:14 PM"):
+            with self.subTest(line):
+                self.pane("\n".join([line, RULE, HEADING, "", *ROWS, "", HINT]) + "\n")
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("sent", ""))
+                self.assertEqual(self.bytes(), b"\x1b", "exactly one Escape reached the pane")
 
     def test_the_recorded_stuck_screen_still_gets_its_one_escape(self):
         self.pane(menu(1, 1))

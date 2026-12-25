@@ -73,8 +73,9 @@ from ...mcp_stdio import (DESCRIPTOR_NAME, MINT_ENV_KEEP, MINT_TIMEOUT_S, PROXY_
 from ...relay_loop import count_arg
 from .gemini_key import API_KEY_AUTH, UNREAD, authenticate_with_app_key
 from . import agy_account, agy_usage
+from ...agent_triggers import read_only_message
 from ...team_guardrail import is_codex_delegation
-from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, RESTRICTED,
+from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, REFUSED_QUIETLY, RESTRICTED,
                         LockRefused, acquire_lock, exit_code, exit_on_sigterm, holder_consumer, load_done, make_dirs,
                         parse_task, record_done, release_lock, root_path, stop_requested, turn_policy)
 
@@ -788,7 +789,7 @@ class Connector:
         kind, turn_kind = turn_for(headers, not getattr(self.args, "no_allow_collaborator", False))
         if turn_kind is None:
             log("refused (non-owner) ->", task_id, headers["access_tier"])
-            publish(result_file, NON_OWNER_REFUSED)
+            publish(result_file, REFUSED_QUIETLY if read_only_message(headers) else NON_OWNER_REFUSED)
             return {"task": task_id, "status": "refused", "tier": headers["access_tier"], "policy": kind}
         owner_turn = turn_kind == OWNER_TURN
         owned = self.account_task(task_id, headers, path, status_kind=kind, result_file=result_file)

@@ -389,17 +389,20 @@ class MainLoopWiringTest(FakeTmuxHarness):
             text=True,
         )
         try:
-            deadline = time.time() + 6
-            while time.time() < deadline and proc.poll() is None:
+            # The second time it gives up on the core shows it waited on after the first.
+            gave_up = "core did not become healthy within 1s"
+            deadline = time.time() + 60  # only stops a hang
+            log = ""
+            while log.count(gave_up) < 2 and time.time() < deadline and proc.poll() is None:
                 time.sleep(0.2)
-            log = (self.root / "notifier.stderr").read_text()
-            self.assertIn("core did not become healthy within 1s", log)
+                log = (self.root / "notifier.stderr").read_text()
+            self.assertGreaterEqual(log.count(gave_up), 2, log)
             self.assertIsNone(proc.poll(),
                               "an abnormal core made the notifier exit instead of waiting:\n" + log)
             self.assertNotIn("TYPE", self.sendkeys_log_text(),
                              "nothing may be typed into a core parked on an error")
             self.session_flag.unlink()
-            deadline = time.time() + 6
+            deadline = time.time() + 60  # only stops a hang
             while time.time() < deadline and proc.poll() is None:
                 time.sleep(0.2)
             self.assertEqual(proc.poll(), 1,

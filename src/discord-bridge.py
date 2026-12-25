@@ -167,7 +167,7 @@ from policy.guardrail import (  # noqa: E402
 )
 from policy.egress.result import (attachment_notice_name, collaborator_attachments_allowed,  # noqa: E402
                                   guard_proactive_for_destination, guard_result_for_tier,
-                                  resolve_route_tier)
+                                  request_words, resolve_route_tier)
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
@@ -5067,7 +5067,9 @@ async def poll_results():
                     _aa_access, getattr(channel, "id", None))
                 reply_text, _withheld = guard_result_for_tier(reply_text, _guard_tier, REPO,
                                                              suppress_journal=(STATE_DIR, task_id),
-                                                             allow_attach=_allow_attach)
+                                                             allow_attach=_allow_attach,
+                                                             asked=request_words(TASKS_DIR, task_id),
+                                                             shared=getattr(channel, "guild", None) is not None)
                 if _withheld:
                     print(f"  [team-guard] withheld result for {task_id} "
                           f"(tier={_guard_tier}): {_withheld}", flush=True)

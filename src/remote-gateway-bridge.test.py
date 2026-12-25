@@ -2692,7 +2692,8 @@ def main() -> int:
     class _Bounce(_hs.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/ok":
-                self.send_response(200); self.end_headers(); self.wfile.write(b"OK"); return
+                self.send_response(200); self.send_header("Content-Length", "2")
+                self.end_headers(); self.wfile.write(b"OK"); return
             if self.path in ("/short", "/full", "/identity"):
                 self.send_response(200); self.send_header("Content-Length", "18000")
                 if self.path == "/identity":
@@ -2894,7 +2895,8 @@ def main() -> int:
             stored=["MY_KEY"])
 
     def _fake_redact(text):
-        _vault_calls["redact"] += 1
+        # Counted for the vault command only: every other text field passes through the redactor too.
+        _vault_calls["redact"] += "vault set" in text
         return text.replace("hunter2", "[VAULT-SET-REDACTED]")
 
     # TASK's own access_tier field is the broker-attested wire value now (2-arg
@@ -3204,7 +3206,7 @@ def main() -> int:
         node for node in ast.walk(ast.parse(_loop))
         if isinstance(node, ast.Try)
         and isinstance(node.body[0], ast.Assign)
-        and '"GET", f"/v1/tasks?wait=' in ast.get_source_segment(_loop, node.body[0])
+        and '"GET", _poll_path(' in ast.get_source_segment(_loop, node.body[0])
     )
     _poll_call = ast.get_source_segment(_loop, _poll_try)
     check("_poll_timeout_is_empty" in _poll_call,

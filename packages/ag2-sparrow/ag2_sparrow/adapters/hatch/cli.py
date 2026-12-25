@@ -981,6 +981,8 @@ def _install(args) -> int:
                            _hook_fetch_value(args), wheel, wheel_sha256)
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
+    # The hook reads it from its first poll on, which may come before Sparrow files the first task.
+    task_dir.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
     left_stopped, held = False, None
     if not args.no_start:
@@ -1082,6 +1084,12 @@ def check_sparrow(state_dir: Path, now: float | None = None,
             "if the token was rejected, a restart does not help: put a valid relay token from "
             "the s.space Agent Portal in REMOTE_TASK_TOKEN (the .env file AG2_DEVICE_ENV "
             "names), then restart Sparrow")
+    cut = status.get("cut_polls")
+    if isinstance(cut, dict) and bounded_number(cut.get("count"), 1, _STATUS_TS_MAX) is not None:
+        # Not SPARROW_NOT_CONNECTED: short answers do get through, and a restart would change nothing.
+        return SPARROW_OK, (f"running, but only short answers get through: {int(cut['count'])} task answers did not arrive "
+                            "whole, so a long message may not reach this agent. A proxy between this computer and "
+                            f"the relay may cut them ({path} written {max(age, 0)}s ago)")
     return SPARROW_OK, f"running and connected ({path} written {max(age, 0)}s ago)"
 
 
@@ -2002,8 +2010,13 @@ def set_token(args) -> int:
         print(f"error: {why}", file=sys.stderr)
         return SET_TOKEN_REFUSED
     device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    gateway_credential_sources.write_relay_token(
-        str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    try:
+        gateway_credential_sources.write_relay_token(
+            str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    except OSError as e:
+        print(f"error: the relay token was not saved in {device_env} ({type(e).__name__}); the file is as it was",
+              file=sys.stderr)
+        return SET_TOKEN_REFUSED
     print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
           f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
     for where, a in other:

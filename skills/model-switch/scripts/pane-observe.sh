@@ -58,6 +58,10 @@ while :; do
     if [ "$n" -gt "$BASE" ]; then echo ACCEPTED; exit 0; fi
   fi
   if [ -z "$ANSWER" ] && printf '%s' "$text" | grep -q -- "$DIALOG"; then echo DIALOG; exit 10; fi
-  [ "$(date +%s)" -ge "$deadline" ] && { echo TIMEOUT; exit 11; }
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    said="$(printf '%s\n' "$text" | "$PY" "$REPO_ROOT/src/claude_model_switch.py" unavailable "$REQ")"
+    [ -n "$said" ] && { echo "UNAVAILABLE $said"; exit 16; }
+    echo TIMEOUT; exit 11
+  fi
   sleep 0.5
 done

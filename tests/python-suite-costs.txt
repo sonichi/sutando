@@ -2,7 +2,6 @@
 # printed in 53 leg log(s) of run(s) 51181799280 51183030897 51185678086 (2026-12-22).
 # Regenerate: scripts/gen-suite-costs.sh -r '<run-ids>' <leg-logs>... > tests/<python|shell|sparrow>-suite-costs.txt
 # A missing file counts as 1s; the table only steers balance, never which files run.
-1 skills/task-sequencing/tests/planner.test.py
 0 tests/a-fallback-hits-probe.test.py
 1 tests/access-mutate-cli-commands.test.py
 0 tests/access-mutate-cli-concurrency.test.py
@@ -1521,6 +1520,7 @@
 0 tests/tmux-pane-guard.test.py
 2 tests/tmux-pane-keys-hold.test.py
 71 tests/tmux-pane-keys.test.py
+60 tests/tmux-send-line-late-draw.test.py
 1 tests/tmux-probe.test.py
 1 tests/tmux-session-targets-are-exact.test.py
 0 tests/toml-fallback.test.py
