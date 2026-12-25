@@ -276,7 +276,7 @@ def limit_windows(limits: dict) -> list:
     out, unnamed = [], 0
     for lid in sorted(limits, key=lambda i: (i != MAIN_LIMIT, i)):
         snap = limits[lid]
-        name = claude_signin_rules.plan_label(snap.get("limitName")) if lid != MAIN_LIMIT else None
+        name = claude_signin_rules.limit_label(snap.get("limitName")) if lid != MAIN_LIMIT else None
         if lid != MAIN_LIMIT and not name:
             unnamed += 1        # a limit's own id is never a label: unnamed ones are numbered in id order
             name = "Another limit" if unnamed == 1 else "Another limit %d" % unnamed

@@ -209,6 +209,42 @@ class Reading(Base):
         self.assertNotIn("identity", self.blocks()[0])
         validate("runtime_profile.v1", self.blocks()[0])
 
+    def test_an_address_confirmed_at_every_turn_is_still_sent_on_the_second_day(self):
+        report = rr.Report(self.state, "antigravity", clock=lambda: self.now)
+        for turn in range(4):                       # one turn every 20 hours, told as report_turn does
+            with self.subTest(turn=turn):
+                report.tell_model("gemini-3.8-flash")
+                report.tell_signin(rr.OK, email="owner@example.com", scope="same")
+                self.assertEqual(self.blocks()[0].get("identity"), {"email": "owner@example.com"})
+            self.now += 20 * 3600
+
+    def test_an_account_is_taken_back_also_when_nothing_of_the_models_id_can_be_kept(self):
+        for mid in ("\u6a21\u578b", "x[y"):
+            with self.subTest(mid):
+                report = rr.Report(self.state, "codex")
+                report.tell_model(mid)
+                report.switched(rr.NOT_LOGGED_IN)
+                self.assertIsNotNone(self.blocks()[0])
+                validate("runtime_profile.v1", self.blocks()[0])
+
+    def test_the_second_turn_a_minute_later_or_a_day_later_keeps_the_address_for_a_day(self):
+        report = rr.Report(self.state, "antigravity", clock=lambda: self.now)
+        for gap in (10, 70, 2 * 86400):             # seconds since the last turn
+            with self.subTest(gap=gap):
+                report.tell_model("gemini-3.8-flash")
+                report.tell_signin(rr.OK, email="owner@example.com", scope="same")
+                self.now += gap
+                report.tell_model("gemini-3.8-flash")
+                report.tell_signin(rr.OK, email="owner@example.com", scope="same")
+                self.assertEqual(self.blocks()[0].get("identity"), {"email": "owner@example.com"})
+
+    def test_an_address_is_not_sent_a_day_after_a_turn_that_confirmed_it(self):
+        report = rr.Report(self.state, "antigravity", clock=lambda: self.now)
+        report.tell_model("gemini-3.8-flash")
+        report.tell_signin(rr.OK, email="owner@example.com", scope="same")
+        self.now += 86400 + 5
+        self.assertNotIn("identity", self.blocks()[0])
+
 
 class Bridge(Base):
     def setUp(self):
@@ -756,6 +792,12 @@ class CodexReports(Base):
                 labels = " ".join(w["label"] for w in self.blocks()[1]["windows"])
                 self.assertFalse("1f2e3d4c5b6a7988" in labels or "@" in labels, labels)
                 self.assertIn("Another limit", labels)
+
+    def test_a_limit_named_after_a_model_keeps_its_name(self):
+        c = self.connector(self.ACCOUNT, {"rateLimitsByLimitId": {
+            "other": {"limitName": "GPT-5.5-Mini", "primary": {"usedPercent": 5, "windowDurationMins": 300}}}})
+        c.report_server()
+        self.assertEqual([w["label"] for w in self.blocks()[1]["windows"]], ["GPT-5.5-Mini \u00b7 5-hour"])
 
     def test_two_unnamed_limits_both_appear_under_numbered_labels(self):
         c = self.connector(self.ACCOUNT, {"rateLimitsByLimitId": {

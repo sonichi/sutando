@@ -62,6 +62,14 @@ def plan_label(value: Any) -> Optional[str]:
     return None
 
 
+def limit_label(value: Any) -> Optional[str]:
+    """A limit's name a client may show (a model's name included): one printable line, no address, no id-like run."""
+    if isinstance(value, str) and 1 <= len(value) <= 32 and value == value.strip() and value.isprintable() \
+            and "@" not in value and not _ID_RUN.search(value):
+        return value
+    return None
+
+
 def plan(name: Any, digest: Any) -> Optional[dict]:
     """The profile's plan block, {"account", "name"}; no `account` without a label; None without a name."""
     label, account = plan_label(name), account_label(digest)

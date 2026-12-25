@@ -38,6 +38,7 @@ OK, NOT_LOGGED_IN, TOKEN_EXPIRED = "ok", "not_logged_in", "token_expired"
 STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
 MAX_WINDOWS, LABEL_MAX = 12, 64
 MAX_BYTES = 64 * 1024
+UNKNOWN_MODEL = "unknown"
 REFRESH_S = 60.0                    # the same facts told again move the report's time no sooner than this
 QUOTA_MAX_AGE_S = 86400.0           # usage, and the address, last confirmed longer ago than this is not reported
 _EPOCH_MIN, _EPOCH_MAX = 1_500_000_000, 4_102_444_800
@@ -96,7 +97,8 @@ class Report:
         """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old.
         `confirm`: the sign-in itself was just told, which dates the address (`signin_at`)."""
         now = self._clock()
-        if all(self.held.get(k) == v for k, v in changes.items()) and 0 <= now - self._at < REFRESH_S:
+        due = confirm and bool(changes.get("email")) and not 0 <= now - (self.held.get("signin_at") or 0) < REFRESH_S
+        if all(self.held.get(k) == v for k, v in changes.items()) and not due and 0 <= now - self._at < REFRESH_S:
             return
         self.held.update(changes)
         if confirm:
@@ -177,7 +179,8 @@ def profile(report: dict, now: float) -> Optional[dict]:
     """The report's runtime_profile.v1 block; None without a usable model, which the block must name. The
     address goes out only while its sign-in was told within QUOTA_MAX_AGE_S."""
     model, at = report.get("model"), _epoch(report.get("at"))
-    mid = _model_id(model.get("id")) if isinstance(model, dict) else None
+    mid = (_model_id(model.get("id")) or UNKNOWN_MODEL) if isinstance(model, dict) and isinstance(model.get("id"), str) \
+        else None
     if at is None or mid is None:
         return None
     plan = report.get("plan")
