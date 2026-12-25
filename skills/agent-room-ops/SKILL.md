@@ -204,7 +204,8 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
   approval in s.space: do not run it again, it runs once approved); `unknown` (no answer to an
   `execute`, or one too large to read: check `operation.inspect`, and send it again only with
   the same `--operation-id`);
-  `not_sent` (refused here, `reason` says why).
+  `not_sent` (refused here, stopped by a filter in front of the server, or the sign-in before
+  the call failed; `reason` says why).
 - **What became of an execute (`action operation <room> <operation-id>`).** Read-only: it asks
   the server (`operation.inspect`) about an operation this agent sent in that room and prints
   its record under `result.operation` (status, dispatch state, the Action's own result when it

@@ -46,7 +46,7 @@ def _result(ok, *, room_id=None, mxid=None, event_id=None, candidates=None, reas
 # One address at the start of a text, plain or as a Markdown link to it, with the colon, comma or dash after it.
 _LEAD_ADDRESS = re.compile(
     r"(?:(?P<plain>@[^\s:@()\[\]<>]+:(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5}(?![0-9]))?)"
-    r"|\[[^\[\]\n]*\]\((?:https?://matrix\.to/\#/)?(?P<link>(?:@|%40)[^\s()?]+)[^\s()]*\))"
+    r"|\[[^\[\]\n]*\]\((?:https?://matrix\.to/\#/)?(?P<link>(?:@|%40)[^\s()?]+)(?:\?[^\s()]*)?\))"
     r"(?:\s*[:,\u2013\u2014-]?(?=\s|$)|\s*[\uff1a\uff0c])\s*", re.IGNORECASE)
 
 

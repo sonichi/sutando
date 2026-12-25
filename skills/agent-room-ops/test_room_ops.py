@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import types
@@ -931,6 +932,12 @@ class MentionBodyTests(EnvCase):
                      f"[{me}](https://example.org/x) please look", f"[Dot](https://example.org/{me}) please look", f"({me}) please look"):
             with self.subTest(text):
                 self.assertEqual(mn.build_body(me, text), f"{me} \u2014 {text}")
+
+    def test_a_link_that_never_closes_is_read_in_one_pass(self):
+        for opened in ("[a](", "[a](https://matrix.to/" + "#/", "[a](@x:hs?"):
+            text, began = opened + "@" * 50000, time.process_time()
+            self.assertEqual(mn.build_body("@peer:hs", text), f"@peer:hs \u2014 {text}")
+            self.assertLess(time.process_time() - began, 1, opened)
 
     def test_a_message_kept_as_written_still_names_the_member_in_the_mention_data(self):
         for text, body in (("@peer:hs review it", "@peer:hs review it"), ("@other:hs review it", "@peer:hs \u2014 @other:hs review it")):

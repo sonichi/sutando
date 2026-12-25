@@ -258,13 +258,15 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             # this command sends it on Commons writes only, and other Actions refuse it.
             if asked_by and ACTION_RE.fullmatch(action):
                 payload["asked_by"] = asked_by
-        send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)
+        send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX, page=_gateway.page_reason)
         try:
             client = session.client(pp, room_id, acting, relay, bearer, send)
             env = client.tool(TOOLS[verb], payload)
         except pp.ProvisionError as e:
-            # An execute that got no answer may still have run: its outcome is unknown, not "not sent".
-            if verb == "execute":
+            # An execute that got no answer may still have run, unless its call never left or was stopped on the way.
+            if verb == "execute" and (not client.sent or getattr(e, "unsent", False)):
+                out["reason"] = f"{e}; nothing was sent"
+            elif verb == "execute":
                 out.update(state="unknown", reason=f"{e}; it may have run: check it with operation.inspect, "
                                                    "and send it again only with the same --operation-id")
             else:
