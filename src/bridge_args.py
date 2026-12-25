@@ -27,6 +27,7 @@ def check(argv: "list[str]", usage: str, *, commands: Optional[Mapping[str, int]
     if words[0] in _HELP or needed is not None and words[1:2] and words[1] in _HELP:
         print(usage.strip())
         raise SystemExit(0)
-    print(f"{argv[0]}: not started: {'too few words' if needed is not None else 'unknown argument'}: "
-          f"{' '.join(words)[:200]}\n\n{usage.strip()}", file=sys.stderr)
+    # Never a word that was passed: it may be a login, or a message.
+    print(f"not started: {'too few words after the command' if needed is not None else 'a word it does not know'}"
+          f"\n\n{usage.strip()}", file=sys.stderr)
     raise SystemExit(EXIT_USAGE)

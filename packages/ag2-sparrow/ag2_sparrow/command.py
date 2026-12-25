@@ -18,7 +18,8 @@ def main() -> None:
         print(USAGE)
         raise SystemExit(0)
     if words:
-        print(f"ag2-sparrow: not started: unknown argument: {' '.join(words)[:200]}\n\n{USAGE}", file=sys.stderr)
+        # Never a word that was passed: it may be a login.
+        print(f"not started: it takes no arguments\n\n{USAGE}", file=sys.stderr)
         raise SystemExit(EXIT_USAGE)
     from .remote_gateway_bridge import run
     run()

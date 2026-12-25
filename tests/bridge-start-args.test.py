@@ -84,6 +84,29 @@ class Files(unittest.TestCase):
                     done = self.run_file("-c", f"import runpy, sys; sys.argv[0] = 'sparrow_agent_bridge.py'; {start}", *words)
                     self.assertEqual((done.returncode, "BREACH" in done.stderr), (BREACH, True) if begins else (0, False), done.stderr[-400:])
 
+    def test_no_word_that_was_passed_is_printed(self):
+        """A login or a message typed by mistake reaches neither the terminal nor a start log."""
+        script = (REPO / "packages" / "ag2-sparrow" / "tools" / "build_linux_binary.sh").read_text()
+        binary = self.root / "ag2-sparrow.py"
+        binary.write_text(re.search(r"<<'EOF'\n(.*?)\nEOF\n", script, re.S).group(1))
+        sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow" / "tools"))
+        import build_zipapp
+        entries = [*self.bridges(), ("linux binary", (str(binary),)), ("zipapp", (str(build_zipapp.build(self.root / "out" / "s.pyz")),))]
+        token, message = "dummy-token-7f3a", "dummy message text"
+        for name, file in entries:
+            for words in ((f"--{token}",), (f"--token={token}", message), ("--hlep", token, message)):
+                with self.subTest(entry=name, words=words):
+                    done = self.run_file(*file, *words)
+                    self.assertEqual(done.returncode, 64, done.stderr[-300:])
+                    for said in (token, message, "--hlep", "--token"):
+                        self.assertNotIn(said, done.stdout + done.stderr)
+        discord = str(REPO / "src" / "discord-bridge.py")
+        for words in (("send", message), ("send", token), ("edit", token, message), ("sned", token, message),
+                      ("send", "1", "--body-file", "/nowhere", message, token)):
+            with self.subTest(entry="discord", words=words):
+                done = self.run_file(discord, *words)
+                self.assertEqual((done.returncode, token in done.stdout + done.stderr, message in done.stdout + done.stderr), (1 if "--body-file" in words else 64, False, False))
+
     def test_the_linux_binarys_start_file(self):
         """The file build_linux_binary.sh writes, run as it is; the binary itself is smoke-tested where it is built."""
         script = (REPO / "packages" / "ag2-sparrow" / "tools" / "build_linux_binary.sh").read_text()
