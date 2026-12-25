@@ -274,6 +274,19 @@ in gateway timings. The bridge still tracks the result until its own
 delivery completes. Staged tasks and attempt fencing keep their separate
 rules.
 
+### When a server sends the same work again
+
+- **The same message under a new task id** (same room, message id, sender tier and words) is settled as a
+  redelivery and never run a second time, while its first task is still known here and for at most 24 hours.
+  An edit, a deliberate second run, an event, a click and a message whose record cannot be read all run. The
+  rule is `lane_dedupe`, the one Sutando's own gateway uses. From the fifth copy of one message on, the owner
+  gets one line a day.
+- **The same task id over and over**: after 20 servings of one run it is no longer answered; it was acked and
+  closed each time before. The count starts again with the process.
+- `gateway-status.json` names both under `repeats` until an hour passed without any, and the Hatch health check
+  says so.
+- **HTTP 429 on the task poll** with a `Retry-After` is waited out, for at most 5 minutes.
+
 ### Measuring gateway time
 
 Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup

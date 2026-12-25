@@ -88,6 +88,7 @@ import tempfile
 import select
 import threading
 import datetime
+import email.utils
 import time
 import urllib.error
 import urllib.parse
@@ -349,7 +350,7 @@ from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_
 from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command, installed_package
+from . import health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -2889,8 +2890,8 @@ LANE_SERVER: Callable[[], str] | None = None
 STAND_DOWN_GATE: Callable[[], "str | None"] | None = None
 PROACTIVE_ROUTE_GATE: Callable[[str, str, "str | None"], "str | None"] | None = None
 # Host-injected task -> reason or None, asked before a fresh task is queued: a reason settles it
-# as a redelivery instead. None (standalone default) queues every fresh task.
-TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = None
+# as a redelivery instead. None queues every fresh task; the standalone default is _own_copies_gate.
+TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = lambda task: _own_copies_gate(task)
 # Host-injected words -> None, or act(message id, eligible) -> None (an ordinary message) or the
 # line to answer with ("" for none). None (standalone default) offers nothing.
 OWNER_DM_COMMAND: Callable[[str], "Callable | None"] | None = None
@@ -7154,6 +7155,9 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
         quick = _quick_polls_told()
         if quick:
             payload["quick_polls"] = quick
+        repeats = _repeats_told()
+        if repeats:
+            payload["repeats"] = repeats
         if _POLL_STREAK["stuck_since"] is not None:
             payload["stuck_poll"] = True
             payload["stuck_since"] = int(_POLL_STREAK["stuck_since"])
@@ -7786,6 +7790,74 @@ def _settle_as_handled(tid: str) -> bool:
     if durable:
         _REDELIVERED.add(tid)
     return durable
+
+
+# A copy is a second task id for a message whose first task is still known: one is enough not to run it, since the
+# broker derives a task's id from the message and the agent, so no redelivery has another.
+COPIES_TOLD, COPY_NOTICE = 5, "message-copies"
+# One run is served at most 8 times before an ack and never after one; this leaves room for restarts and lost acks.
+SERVES_ANSWERED = 20
+REPEATS_TOLD_S = 3600.0
+_REPEATS: dict = {"messages": {}, "tasks": set(), "copies": 0, "at": -math.inf}
+
+
+def _own_copies_gate(task: dict) -> "str | None":
+    """TASK_INTAKE_GATE of a bridge no host gave one: lane_dedupe's rule for copies on one lane. An edit is its own
+    message, even one back to words sent before: only the same edit again is its copy."""
+    if task.get("replaces_event_id"):
+        if not isinstance(task.get("edit_event_id"), str) or not task["edit_event_id"]:
+            return None
+        task = {**task, "source_message_id": task["edit_event_id"]}
+    reason = lane_dedupe.duplicate_reason(_STATE, task, GATEWAY_INSTANCE, log=_log, held=_task_held,
+                                          group=lane_dedupe.lane_scope(GATEWAY_INSTANCE))
+    if reason:
+        messages, key = _REPEATS["messages"], lane_dedupe.key_of(task)
+        messages[key] = messages.pop(key, 0) + 1
+        while len(messages) > _SERVED_KEPT:
+            del messages[next(iter(messages))]
+        _REPEATS.update(copies=_REPEATS["copies"] + 1, at=time.monotonic())
+        if messages[key] >= COPIES_TOLD:
+            try:
+                _tell_owner_of_copies()
+            except Exception as e:  # noqa: BLE001 - the copy is refused whatever becomes of the notice
+                _log(f"message copies: the owner's notice was not queued ({diagnostics.describe(e)})")
+    return reason
+
+
+def _tell_owner_of_copies() -> None:
+    """One line in the owner's DM a day (UTC): its name is the day, and its own traces say whether it was queued."""
+    notice = RESULTS_DIR / proactive_filename(f"{COPY_NOTICE}-{time.strftime('%Y%m%d', time.gmtime())}")
+    if any(RESULTS_DIR.glob(f"{notice.stem}*")) or _delivery_destination.lane_items(RESULTS_DIR, notice.stem):
+        return
+    relay = _dotspace_for(urllib.parse.urlsplit(URL).hostname or "", fetch=_NO_FETCH)
+    to = f"{relay.server[:1].upper()}{relay.server[1:]} support" if relay.is_dotspace else "whoever runs the server"
+    _durable_write(notice, "The server keeps sending me the same message as if it were a new one. I run it only once. "
+                           f"Nothing is lost. If it keeps happening, report it to {to}.\n")
+
+
+def _without_repeats(tasks: list, fates: dict) -> list:
+    """`tasks` without each run served more than SERVES_ANSWERED times that is known here. It was acked and closed
+    every time before, so once more would change nothing. A relay ask keeps its own rule."""
+    kept = []
+    for task in tasks:
+        key = _served_key(task)
+        if (task.get("ack_first") is True or _QUICK_POLLS["served"].get(_served_run(task), 0) <= SERVES_ANSWERED
+                or not _task_held(_local_tid(key))):
+            kept.append(task)
+            continue
+        fates[key] = "ignored"
+        if key not in _REPEATS["tasks"]:
+            _REPEATS["tasks"].add(key)
+            _log(f"task {key} was served over {SERVES_ANSWERED} times though it is acked and closed — no longer answered")
+        _REPEATS["at"] = time.monotonic()
+    return kept
+
+
+def _repeats_told() -> "dict | None":
+    """For the status: what the relay kept sending though it was handled, until an hour passed without any."""
+    if not 0 <= time.monotonic() - _REPEATS["at"] < REPEATS_TOLD_S:
+        return None
+    return {"tasks": len(_REPEATS["tasks"]), "copies": _REPEATS["copies"]}
 
 
 def _task_intake_veto(task: dict) -> "str | None":
@@ -12990,6 +13062,29 @@ _LOCK_STALE_S = _WS_STALE_SECONDS
 _LOCK_LOST = threading.Event()
 _LOCK_HB_MUTEX = threading.Lock()
 _POLL_BACKOFF_MAX_S = 60
+NAMED_WAIT_MAX_S = 300.0
+
+
+def _named_wait(e: urllib.error.HTTPError) -> "float | None":
+    """The seconds a 429 asks to wait, from 1 to NAMED_WAIT_MAX_S; None when it names none."""
+    named = str((e.headers or {}).get("Retry-After") or "").strip() if e.code == 429 else ""
+    try:
+        seconds = float(named) if named.isdecimal() else (
+            email.utils.parsedate_to_datetime(named).timestamp() - time.time() if named else math.nan)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return min(max(seconds, 1.0), NAMED_WAIT_MAX_S) if seconds == seconds else None
+
+
+def _wait_out(seconds: float, why: str, poll_ok_ts: "float | None") -> None:
+    """Sleep `seconds`, writing the status meanwhile: one that is not renewed reads as a stopped bridge."""
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        _stamp_loop_progress()
+        _emit_gateway_status(False, error=why, backoff_s=math.ceil(left), poll_ok_ts=poll_ok_ts)
+        time.sleep(min(left, 30.0))
+
+
 # A relay that answers at once with nothing new would be asked again without a pause. AG2's own hold a poll, so there
 # it is a fault and the pause may grow; the protocol lets any other relay answer at once, so there it stays short.
 QUICK_EMPTY_MAX_S, QUICK_EMPTY_MAX_ELSEWHERE_S = 30, 2
@@ -13007,14 +13102,18 @@ def _reset_quick_polls() -> None:
 _reset_quick_polls()
 
 
+def _served_run(task: dict) -> tuple:
+    return _served_key(task), str(task.get("execution_generation"))
+
+
 def _brought_news(tasks: list) -> bool:
-    """Whether a poll brought a task, or a run of one, that none before it did: a task that only comes back is none."""
+    """Whether a poll brought a task, or a run of one, that none before it did: a task that only comes back is none.
+    Counts how often each was served."""
     served, new = _QUICK_POLLS["served"], False
     for task in tasks:
-        key = (_served_key(task), str(task.get("execution_generation")))
+        key = _served_run(task)
         new |= key not in served
-        served.pop(key, None)
-        served[key] = True
+        served[key] = served.pop(key, 0) + 1
     while len(served) > _SERVED_KEPT:
         del served[next(iter(served))]
     return new
@@ -13024,11 +13123,12 @@ def _brought_news(tasks: list) -> bool:
 AT_ONCE_S = 5.0
 
 
-def _quick_empty_pause(tasks: list, elapsed: float, asked: float, now: float) -> float:
-    """How long to wait before the next poll, given what this one brought in `elapsed` of the `asked` seconds: 0 for
-    anything new and for a poll the relay held, as it does whenever nothing is wrong; else a little longer each time."""
+def _quick_empty_pause(news: bool, elapsed: float, asked: float, now: float) -> float:
+    """How long to wait before the next poll, given whether this one, which took `elapsed` of the `asked` seconds,
+    brought news: 0 for anything new and for a poll the relay held, as it does whenever nothing is wrong; else a
+    little longer each time."""
     q = _QUICK_POLLS
-    if _brought_news(tasks):
+    if news:
         q["new_at"] = now
     elif elapsed < min(asked / 2, AT_ONCE_S):
         most = (QUICK_EMPTY_MAX_ELSEWHERE_S if not _empty_is_lost()
@@ -14005,6 +14105,8 @@ def main() -> int | None:
             added = False
             pending_ack = []
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
+            news = _brought_news(tasks)
+            tasks = _without_repeats(tasks, fates)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.
@@ -14031,7 +14133,7 @@ def main() -> int | None:
             # A timed-out poll claims nothing: not connected, last_ok_ts stays at the last answer.
             _emit_gateway_status(answered and last_poll_ok is not None, poll_ok_ts=last_poll_ok,
                                  error=None if answered else _POLL_TIMED_OUT)
-            pause = _quick_empty_pause(tasks, received_at - asked_at, asked, received_at) if answered else 0
+            pause = _quick_empty_pause(news, received_at - asked_at, asked, received_at) if answered else 0
             if pause:
                 time.sleep(min(pause, _poll_wait(inflight)))  # never past a held task's next beat
         except urllib.error.HTTPError as e:
@@ -14048,6 +14150,10 @@ def main() -> int | None:
                 sys.exit(f"FATAL: gateway auth rejected (HTTP {e.code}) — check REMOTE_TASK_TOKEN.")
             _log(f"poll HTTP {e.code} — backing off {backoff}s")
             _emit_gateway_status(polled_ok, error=f"HTTP {e.code}", backoff_s=backoff, poll_ok_ts=last_poll_ok)
+            named = _named_wait(e)
+            if named is not None:
+                _wait_out(named, f"HTTP {e.code}", last_poll_ok)
+                continue
             time.sleep(backoff); backoff = min(backoff * 2, _POLL_BACKOFF_MAX_S)
         except _PollAnomaly:
             # Every anomaly is counted in its line; the log itself thins out a run of them.

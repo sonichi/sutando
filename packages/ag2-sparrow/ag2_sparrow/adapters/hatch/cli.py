@@ -1095,6 +1095,13 @@ def check_sparrow(state_dir: Path, now: float | None = None,
         return SPARROW_OK, (f"running and connected, but the relay answers at once with nothing new, {int(quick['count'])} "
                             "times in a row, where it should wait for a message. Sparrow asks more rarely meanwhile, so a "
                             f"message can come up to half a minute late ({path} written {max(age, 0)}s ago)")
+    again = status.get("repeats")
+    if isinstance(again, dict):
+        tasks, copies = (int(bounded_number(again.get(k), 0, _STATUS_TS_MAX) or 0) for k in ("tasks", "copies"))
+        if tasks or copies:
+            return SPARROW_OK, (f"running and connected, but the relay keeps sending what is already handled: {tasks} finished "
+                                f"task(s) over and over, {copies} copies of a message as new tasks. Sparrow runs none of them "
+                                f"again ({path} written {max(age, 0)}s ago)")
     return SPARROW_OK, f"running and connected ({path} written {max(age, 0)}s ago)"
 
 
