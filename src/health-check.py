@@ -86,6 +86,7 @@ from cron_loop_policy import (  # noqa: E402
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
+import private_file  # noqa: E402
 import pool_suspension  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 import watcher_identity  # noqa: E402
@@ -1674,6 +1675,27 @@ def check_workspace_wiring() -> "dict | None":
         "name": "workspace-wiring",
         "status": status,
         "detail": f"{state}: {report['detail']} — {fix}",
+    }
+
+
+PRIVATE_FILE_PROBLEM_WINDOW_S = 24 * 3600
+
+
+def check_private_file_access(record: Optional[Path] = None, now: Optional[float] = None) -> "dict | None":
+    """A credential file not written, or left without its private access list, in the last day: which
+    files and why, never what they hold. None when there is nothing to say."""
+    record = record or WORKSPACE_DIR / "state" / private_file.PROBLEMS_NAME
+    since = (time.time() if now is None else now) - PRIVATE_FILE_PROBLEM_WINDOW_S
+    rows = private_file.recent_problems(record, since=since)
+    if not rows:
+        return None
+    latest = {str(r.get("path")): str(r.get("problem")) for r in rows}
+    shown = "; ".join(f"{path}: {why}" for path, why in list(latest.items())[:5])
+    more = f" (+{len(latest) - 5} more)" if len(latest) > 5 else ""
+    return {
+        "name": "private-file-access",
+        "status": "warn",
+        "detail": f"{len(latest)} file(s) could not be made private to this user: {shown}{more}",
     }
 
 
@@ -4706,6 +4728,30 @@ def _evict_own_stale_bridge(name: str) -> "tuple[bool, str]":
     return (True, "evicted + confirmed exited")
 
 
+def _sparrowd_core_opted_in() -> "bool | None":
+    """Whether this workspace opts its core gateway bridge in to sparrowd: False only when the gate's
+    marker is proven absent, None when that cannot be told."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_gate_answer(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - an unreadable gate is unknown, never unset
+        return None
+
+
+def _sparrowd_core_refusal(name: str) -> str:
+    """Why health-check may not restart, evict or spawn the bridge `name` right now, through launchd or
+    directly; empty when it may. Only a proven "not opted in" lets the gateway bridge through."""
+    if name != "gateway-bridge":
+        return ""
+    opted = _sparrowd_core_opted_in()
+    if opted is False:
+        return ""
+    return (("this workspace opts its core gateway bridge in to sparrowd" if opted else
+             "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
+            + " — not restarting its launchd job, evicting or spawning a bridge beside it; sparrowd starts "
+            "and restarts its own core (docs/connections.md, \"The core bridge under sparrowd\")")
+
+
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     """Single supervision-aware owner of every bridge restart (down and stale).
 
@@ -4731,6 +4777,11 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
         return False, (f"BOTH this checkout's and another install's supervision are present "
                        f"for {name} (job/wrapper mix) — refusing to kickstart, kill, or spawn "
                        f"into a contested singleton; reconcile the installs manually")
+    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
+    # The gateway job's wrapper takes an opt-in it cannot read for unset and starts a bare bridge.
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     if verdict == "supervised":
         if kick_label is not None:
             try:
@@ -4741,6 +4792,9 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                     return True, f"restarted through launchd supervisor ({kick_label}, kickstart -k)"
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         if _kill_supervised_child(name):
             return True, ("killed this checkout's supervised child (confirmed exited); "
                           "the wrapper's keepalive respawns it on current code")
@@ -4754,10 +4808,16 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     if plan is None:
         return False, "no capable interpreter/env — restart skipped (see startup.sh launch requirements)"
     if stale:
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         evicted, why = _evict_own_stale_bridge(name)
         if not evicted:
             return False, (f"stale pre-eviction not verified ({why}) — refusing to spawn a "
                            f"duplicate next to a possibly-live stale process")
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     # _launch_bridge does real I/O (mkdir/open/Popen); a raising spawn must
     # degrade to a reported failure, never abort the whole health-check pass.
     try:
@@ -7161,6 +7221,22 @@ GATEWAY_CORE_HELD_DETAIL = (
     '"The core bridge under sparrowd")')
 
 
+GATEWAY_CORE_NOT_STARTED_DETAIL = (
+    "sparrowd could not start its core gateway bridge and is retrying: its launcher ended before any "
+    "bridge ran, so this install's own bridge is not serving. The launcher refuses a start for several "
+    "reasons; which one is in its latest \"[sparrow-core-bridge]\" line in the log sparrowd writes to "
+    '(docs/connections.md, "The core bridge under sparrowd")')
+
+
+def _sparrowd_core_not_started() -> bool:
+    """Whether a running sparrowd reports its core's launcher refused the start; False when none answers."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_start_refused(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing
+        return False
+
+
 def _sparrowd_core_held() -> bool:
     """Whether a running sparrowd reports its core gateway bridge held; False when none answers."""
     try:
@@ -7190,6 +7266,8 @@ def check_gateway_bridge() -> "dict | None":
         return None
     if _sparrowd_core_held():
         return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_HELD_DETAIL}
+    if _sparrowd_core_not_started():
+        return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_NOT_STARTED_DETAIL}
     try:
         # pgrep exits 1 for no-match but 2/3 when broken; probe_pids keeps those
         # apart. The relay name is a compat stub, so it is a real duplicate.
@@ -13852,6 +13930,10 @@ def run_all_checks() -> list[dict]:
     _wiring = check_workspace_wiring()
     if _wiring:
         checks.append(_wiring)
+
+    _private = check_private_file_access()
+    if _private:
+        checks.append(_private)
 
     _card_clicks = check_decision_card_clicks()
     if _card_clicks:

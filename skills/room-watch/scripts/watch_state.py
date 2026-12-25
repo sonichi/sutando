@@ -78,8 +78,10 @@ def watching_from_result(result, agent: str, source: str) -> bool:
             isinstance(w, dict) and w.get("member") == agent and w.get("kind") == "agent"
             for w in watchers)
     card = result.get("card")
-    return (isinstance(card, dict) and result.get("agent") in (None, agent)
-            and card.get("trigger") == "always" and card.get("visibility") == "all")
+    if not isinstance(card, dict) or result.get("agent") not in (None, agent):
+        return False
+    # A quiet watch is `watchMode: observe` alone, whatever the card's trigger says.
+    return card.get("watchMode") == "observe" or (card.get("trigger") == "always" and card.get("visibility") == "all")
 
 
 def status(workspace: Optional[Path], room: str, max_age: float, now: float) -> str:

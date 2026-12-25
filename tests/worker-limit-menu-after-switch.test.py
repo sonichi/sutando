@@ -228,6 +228,22 @@ class RealTmux(unittest.TestCase):
         self.assertEqual((sent, why), ("not-sent", "a running turn's line is on the screen"))
         self.assertEqual(self.bytes(), b"")
 
+    def test_every_form_of_a_running_turns_line_above_the_menu_holds_the_key_back(self):
+        fence, reader = "a running turn's line is on the screen", "the menu was gone when it was read again"
+        for line, whose in (("✢ Transmogrifying… (1m 46s)", fence), ("✽ Fixing the tests… (2h 3m · ↓ 5.9k tokens)", fence),
+                            ("✻ Pondering… (2s · esc to interrupt)", reader), ("  2 monitors · esc to interrupt", reader)):
+            with self.subTest(line):
+                self.pane("\n".join([line, RULE, HEADING, "", *ROWS, "", HINT]) + "\n")
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("not-sent", whose))
+                self.assertEqual(self.bytes(), b"", "no key reached it")
+
+    def test_finished_output_with_a_time_above_the_menu_does_not_hold_the_escape_back(self):
+        for line in ("test_a passed (12s)", "  ⎿  built the app (3m 4s)", "Ran 40 tests (2h)", "✻ Cooked for 44s · done 1:14 PM"):
+            with self.subTest(line):
+                self.pane("\n".join([line, RULE, HEADING, "", *ROWS, "", HINT]) + "\n")
+                self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("sent", ""))
+                self.assertEqual(self.bytes(), b"\x1b", "exactly one Escape reached the pane")
+
     def test_the_recorded_stuck_screen_still_gets_its_one_escape(self):
         self.pane(menu(1, 1))
         self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("sent", ""))

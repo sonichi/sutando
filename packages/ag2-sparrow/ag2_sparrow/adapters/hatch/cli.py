@@ -2010,8 +2010,13 @@ def set_token(args) -> int:
         print(f"error: {why}", file=sys.stderr)
         return SET_TOKEN_REFUSED
     device_env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    gateway_credential_sources.write_relay_token(
-        str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    try:
+        gateway_credential_sources.write_relay_token(
+            str(device_env), old, relay_url=token["relay_url"], bearer=token["bearer"])
+    except OSError as e:
+        print(f"error: the relay token was not saved in {device_env} ({type(e).__name__}); the file is as it was",
+              file=sys.stderr)
+        return SET_TOKEN_REFUSED
     print(f"saved: the relay token in {device_env} (mode 600). Sparrow reads it at startup: run "
           f"systemctl --user restart {SERVICE_NAME}, or {HOOK_ID} install again where there is no service")
     for where, a in other:
