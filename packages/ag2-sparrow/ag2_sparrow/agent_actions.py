@@ -77,6 +77,7 @@ class Client:
     def __init__(self, relay_url: str, secret: str, timeout: float = TIMEOUT_S):
         self._relay, self._secret, self._timeout = relay_url, secret, timeout
         self._url = self._access = ""
+        self.name = ""      # this agent's display name, once ag2.whoami gave it
 
     def _connect(self) -> None:
         try:

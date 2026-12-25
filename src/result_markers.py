@@ -712,7 +712,7 @@ def build_requeued_task(
 # Every bracket word the patterns above act on; the inverse of the grammar lives
 # beside it so a new marker is added to both at once.
 _MARKER_OPEN_RE = re.compile(
-    r"\[(?=(?:no-send|REPLIED|deduped:|channel:|thread:|reply:|dm-only|file:|send:|attach:))",
+    r"\[(?=(?:no-send|REPLIED|deduped:|channel:|thread:|reply:|dm-only|file:|send:|attach:|/?ask-owner\]))",
     re.IGNORECASE)
 
 # A bare [thread] is a marker only as a line of its own, so only that shape is quoted.
@@ -724,6 +724,37 @@ def neutralize_markers(text: str) -> str:
     opening bracket keeps the words readable and takes the token out of every
     pattern in this module, so parse_markers emits no action for it."""
     return _THREAD_ASK_OPEN_RE.sub(r"\1[ ", _MARKER_OPEN_RE.sub("[ ", text or ""))
+
+
+# An agent's question to its owner, at the very end of its answer: the listener takes it out and sends the card.
+_ASK_OWNER_RE = re.compile(r"^[ \t]*\[(/?)ask-owner\][ \t]*$", re.IGNORECASE)
+
+
+@dataclass
+class OwnerAsk:
+    """`body`: the answer without the block. `words`: what stood in it, None when there is none to act on.
+    `problem`: why a block that is there was not taken."""
+    body: str
+    words: "str | None" = None
+    problem: str = ""
+
+
+def split_owner_ask(text: str) -> OwnerAsk:
+    """The one `[ask-owner]` ... `[/ask-owner]` block that ends `text`, each mark on a line of its own. One shown in a
+    code block is text. More than one, one not at the end or one not closed is taken out and not acted on."""
+    lines, code = (text or "").split("\n"), _code_lines(text or "")
+    marks = [(i, bool(m.group(1))) for i, line in enumerate(lines) if i not in code and (m := _ASK_OWNER_RE.match(line))]
+    if not marks:
+        return OwnerAsk(text or "")
+    first, last = marks[0][0], marks[-1][0]
+    closed = marks[-1][1]
+    body = "\n".join(lines[:first] + (lines[last + 1:] if closed else [])).strip()
+    if [end for _, end in marks] != [False, True]:
+        return OwnerAsk(body, problem="there must be one block, opened and closed once")
+    if any(line.strip() for line in lines[last + 1:]):
+        return OwnerAsk(body, problem="the block must be the last thing in the answer")
+    words = "\n".join(lines[first + 1:last]).strip()
+    return OwnerAsk(body, words) if words else OwnerAsk(body, problem="the block is empty")
 
 
 def first_action(result: ParseResult, kind: ActionKind) -> Action | None:

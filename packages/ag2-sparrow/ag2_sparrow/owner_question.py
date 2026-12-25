@@ -181,6 +181,7 @@ def _who(call: agent_actions.Client, host: Host) -> dict:
         task_hold.keep_name(Path(host.cfg.get("RESULT_DIR") or _dirs.result_dir()), str(actor["id"]), actor.get("display_name"))
     except (OSError, ValueError) as e:  # only a nicety for reading mentions: never in the way of the question
         print(f"NOTE hold: this agent's name was not kept ({diagnostics.describe(e)})", file=sys.stderr)
+    call.name = str(actor.get("display_name") or "")
     return {"agent": str(actor.get("id") or ""), "owner": owner}
 
 
@@ -195,7 +196,7 @@ def _who_first(call: agent_actions.Client, host: Host, sleep) -> dict:
 
 def _arguments(record: dict) -> dict:
     """What the card is asked with, kept from its first try: the server refuses a repeat whose arguments differ in anything."""
-    return record.get("arguments") or {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
+    return record.get("arguments") or {"prompt": record["prompt"], "options": record.get("options") or OPTIONS, "target_members": [record["owner"]],
             **ANSWERED_BY, "expires_in_seconds": EXPIRES_S}
 
 
@@ -387,13 +388,14 @@ def _send(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep) -> dict:
-    """The item's card record, sending the card when none stands. NotAsked when no card could be sent."""
+def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep, words=None) -> dict:
+    """The item's card record, sending the card when none stands. NotAsked when no card could be sent. `words`: given
+    this agent's display name and its owner's id, what a new record holds instead of `prompt_for`'s prompt, its options included."""
     with task_hold.ask_lock(host.result_dir, tid):
-        return _ensure(host, tid, fields, dm, proposal, sleep)
+        return _ensure(host, tid, fields, dm, proposal, sleep, words=words)
 
 
-def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0) -> dict:
+def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0, words=None) -> dict:
     record = task_hold.read_ask(host.result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
@@ -417,8 +419,9 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
         if record is None:
             two = _who_first(call, host, sleep)
             dm = dm or _find_dm(host, call, two["agent"], sleep, tries or TRIES)
-            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
-                      "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT}
+            said = words(call.name, two["owner"]) if words else {"prompt": prompt_for(fields, proposal)}
+            record = {**said, "state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two, "at": time.time(),
+                      "card": NEVER_SENT}
             record["arguments"] = _arguments(record)
             if ahead := _waits_ahead(host, tid):
                 record.update(card=NO_ROOM, not_before=ahead)
