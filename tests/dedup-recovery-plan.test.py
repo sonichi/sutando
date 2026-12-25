@@ -227,6 +227,52 @@ class PlanTest(unittest.TestCase):
             (sp.results / ".asked-again").write_text("in the way")
             self.assertFalse(asks("task-6"), "what cannot be noted is not asked")
 
+    def _asks(self, sp, tid, *headers):
+        (sp.tasks / f"{tid}.txt").write_text(
+            "".join(f"{h}\n" for h in (f"id: {tid}", "source: x", *headers, "dedup_requeue_count: 1", "task: hi")))
+        return "send it to me again" in plan_dedup_recovery(sp.results, sp.tasks, tid, HOLDER, None, NEW)[1]
+
+    def test_two_people_behind_one_account_are_each_asked(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            shared = ("source_room_id: !r:x", "user_id: @runs-for:x")       # no asked_by: who asked is not known
+            self.assertTrue(self._asks(sp, "task-1", *shared))
+            self.assertTrue(self._asks(sp, "task-2", *shared))
+            for who in ("@ann:x", "@bob:x"):
+                self.assertTrue(self._asks(sp, f"task-3{who[1]}", *shared, f"asked_by: {who}"))
+                self.assertFalse(self._asks(sp, f"task-4{who[1]}", *shared, f"asked_by: {who}"))
+
+    def test_a_note_another_bridge_just_removed_does_not_silence_this_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            (sp.results / ".asked-again").mkdir()
+            (sp.results / ".asked-again" / "gone").symlink_to("nowhere")    # listed, and not there when looked at
+            self.assertTrue(self._asks(sp, "task-1", "channel_id: C1", "user_id: ann"))
+
+    def test_a_stop_while_the_note_was_written_does_not_silence_the_same_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            ann = ("channel_id: C1", "user_id: ann")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            (note,) = (sp.results / ".asked-again").iterdir()
+            note.write_text("")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            self.assertFalse(self._asks(sp, "task-2", *ann), "and the hour still counts")
+
+    def test_the_hour_counts_from_the_first_line_and_ends_at_the_hour(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            ann = ("channel_id: C1", "user_id: ann")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            (note,) = (sp.results / ".asked-again").iterdir()
+            for n, (age, asked) in enumerate(((1800, False), (3540, False), (3600, True))):
+                os.utime(note, (time.time() - age,) * 2)
+                self.assertEqual(self._asks(sp, f"task-later-{n}", *ann), asked, age)
+
     def test_unknown_holder_is_requeued(self):
         with tempfile.TemporaryDirectory() as td:
             sp = _Space(td); sp.orig()

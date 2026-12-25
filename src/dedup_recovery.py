@@ -11,6 +11,7 @@ edge makes the policy testable without a live bridge.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import sys
@@ -64,6 +65,7 @@ __all__ = [
     "report_disposition",
     "shown_holder",
     "report_record",
+    "asked_by_agent",
     "NO_ANSWER_FOUND",
     "SOMEBODY_ELSES",
     "ANOTHER_CHATS",
@@ -101,17 +103,26 @@ def _may_ask_again(results_dir: Path, task_id: str, task_text) -> bool:
     try:
         folder.mkdir(parents=True, exist_ok=True)
         for old in folder.iterdir():
-            if not 0 <= now - old.stat().st_mtime < ASK_AGAIN_EVERY_S:
-                old.unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):        # another bridge tidied it first
+                if not 0 <= now - old.stat().st_mtime < ASK_AGAIN_EVERY_S:
+                    old.unlink()
         try:
             with open(note, "x", encoding="utf-8") as f:
                 f.write(task_id)
         except FileExistsError:
-            return note.read_text(encoding="utf-8") == task_id      # the same line, tried again
+            noted = note.read_text(encoding="utf-8")
+            if not noted:                       # a stop came between the note and its content
+                note.write_text(task_id, encoding="utf-8")
+            return noted in ("", task_id)       # the same line, tried again
     except OSError as e:
         print(f"dedup {task_id}: not asked to send again, it could not be noted ({e})", file=sys.stderr)
         return False
     return True
+
+
+def asked_by_agent(tasks_dir: Path, task_id: str) -> bool:
+    """`asker_is_agent` for a task by its id; the core archives most before their line goes out."""
+    return asker_is_agent(_read(_find_task(Path(tasks_dir), task_id)))
 
 
 def _line_for(line: str, results_dir, task_id: str, task_text) -> str:
@@ -197,8 +208,7 @@ def plan_dedup_recovery(
     the plan is ``defer``, so the caller retries with a fresh id.
     """
     holder = (holder_id or "").strip()
-    orig_text = _read(find_task_file(Path(tasks_dir), task_id)
-                      or find_archived_task(Path(tasks_dir), task_id))
+    orig_text = _read(_find_task(Path(tasks_dir), task_id))
     # `find_result` refuses a malformed id, so recovery would read "delivered
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):

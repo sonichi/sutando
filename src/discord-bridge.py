@@ -173,7 +173,7 @@ def _is_discord_channel_id(value: str) -> bool:
     """A snowflake, so a Telegram chat id or a Matrix room id can never be
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
-from result_markers import parse_markers, asker_is_agent, has_skip_action  # noqa: E402
+from result_markers import parse_markers, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
@@ -185,7 +185,7 @@ from policy.egress.result import (attachment_notice_name, collaborator_attachmen
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -597,14 +597,6 @@ async def _as_a_reply(post, channel, words: str, message_id) -> None:
         await post(channel, words)
 
 
-def _asked_by_agent(task_id: str) -> bool:
-    found = find_task_file(TASKS_DIR, task_id)
-    try:
-        return found is not None and asker_is_agent(found.read_text(errors="replace"))
-    except OSError:
-        return False
-
-
 def _dedup_recover(task_id: str, holder_id, channel_id):
     """Shared dedup recovery bound to Discord's dirs. Returns (action, payload);
     the caller routes or sends, because those are async here."""
@@ -674,7 +666,7 @@ def _anchor_from_task_file(task_id: str):
         live = find_task_file(TASKS_DIR, task_id)
         if live is not None:
             candidates.append(live)
-        for pattern in (f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
+        for pattern in (f"{task_id}.txt", f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
             candidates.extend(sorted(ARCHIVE_TASKS_DIR.glob(pattern)))
     except Exception:
         pass
@@ -5116,7 +5108,7 @@ async def poll_results():
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
                             # A bridge takes a reply to its own message as addressed to it, also from a bot.
-                            _line_anchor = None if _asked_by_agent(task_id) else source_message_anchor
+                            _line_anchor = None if asked_by_agent(TASKS_DIR, task_id) else source_message_anchor
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
