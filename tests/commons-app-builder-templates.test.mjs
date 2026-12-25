@@ -2454,6 +2454,77 @@ for (const c of CREATE_CONTROLS) {
   });
 }
 
+/* ===== an Allow that comes late is noticed without a room change or a reload ===== */
+// waits: the host holds personId open until the person answers, instead of refusing it.
+const mountAsking = async (template, opts, waits) => {
+  const b = single(opts);
+  const timers = fakeTimers();
+  const st = { answer: '', calls: 0, held: [] };
+  const fast = b.art.personId;
+  b.art.personId = async (cell) => {
+    st.calls += 1;
+    if (!st.answer && waits) await new Promise((ok) => st.held.push(ok));
+    if (!st.answer) throw new Error('page permission required');
+    if (st.answer === 'no') throw new Error('not allowed by the viewer');
+    return fast(cell);
+  };
+  st.say = (a) => { st.answer = a; st.held.splice(0).forEach((ok) => ok()); };
+  const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  return { b, r, st, timers };
+};
+const ASKING = [
+  { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
+    known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
+    more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/ },
+];
+for (const a of ASKING) {
+  const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
+  for (const waits of [false, true]) {
+    const how = waits ? 'held-call' : 'refused-call';
+    {
+      const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const mid = {};
+      timers.at(1000, () => { mid.text = r.text(); });
+      timers.at(2000, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+      timers.at(29000, () => { mid.grown = r.text(); });
+      timers.at(30000, () => { st.say('yes'); });
+      await timers.drain(() => {});
+      const after = st.calls;
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-data-shows-before-the-answer`, () => assert.match(mid.text || '', a.unknown));
+      check(`${a.t}/${how}-new-rows-show-before-the-answer`, () => assert.match(mid.grown || '', a.grown));
+      check(`${a.t}/${how}-late-allow-is-noticed`, () => {
+        assert.match(r.text(), a.known);
+        assert.ok(!/who is who/.test(r.text()), r.text());
+        assert.equal(st.calls, after, 'it stops asking once it knows');
+      });
+    }
+    {
+      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      timers.at(5000, () => { st.say('no'); });
+      const end = await timers.drain(() => {});
+      check(`${a.t}/${how}-a-no-stops-the-asking`, () => {
+        assert.match(r.text(), /You said no/);
+        assert.ok(end < 10000, `still asking at ${end} ms`);
+      });
+      st.say('yes');
+      const pressed = press(r);
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-the-button-asks-again-after-a-no`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+    }
+  }
+  const { r, st, timers } = await mountAsking(a.t, a.opts(), false);
+  const end = await timers.drain(() => {});
+  check(`${a.t}/no-answer-stops-after-two-minutes`, () => {
+    assert.ok(end >= 110000 && end <= 130000, `stopped at ${end} ms`);
+    assert.match(r.text(), /Allow the page to see who is who, then press/);
+  });
+  st.say('yes');
+  const pressed = press(r);
+  await timers.drain(() => {});
+  check(`${a.t}/the-button-asks-again-after-two-minutes`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+}
+
 if (unhandled.length) {
   failures.push(`a page threw and left its promise unhandled (so a control may be stuck): ${[...new Set(unhandled)].join('; ')}`);
 }
