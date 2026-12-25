@@ -106,11 +106,15 @@ class DeliveryCore:
         except ProviderIndeterminate as exc:
             return DeliveryOutcome.OUTCOME_UNKNOWN, None, None, False, str(exc)
         except ProviderRefused as exc:
-            spent = (isinstance(exc, ProviderBoundedRefused)
-                     and self.backend.attempts(item_id) + 1 >= exc.attempts)
+            spent = isinstance(exc, ProviderBoundedRefused) and self._refusals(item_id, exc) >= exc.attempts
             return (DeliveryOutcome.NOT_DELIVERED, None, None,
                     getattr(exc, "reason", "") if isinstance(exc, ProviderPermanentRefused)
-                    else exc.reason if spent else "", str(exc))
+                    else "" if not spent else "outcome-unknown" if exc.maybe_posted else "permanent-refusal", str(exc))
+
+    def _refusals(self, item_id: str, exc: ProviderBoundedRefused) -> int:
+        """How often the item was refused, this time included; its tries where no such count is asked for or kept."""
+        note = getattr(self.backend, "note_refusal", None) if exc.maybe_posted is not None else None
+        return note(item_id, exc.maybe_posted) if callable(note) else self.backend.attempts(item_id) + 1
 
     def _reconcile(self, item_id: str, payload: bytes, key: str):
         """Resolve a prior ambiguity, or None when reconciliation resolved

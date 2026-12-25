@@ -66,7 +66,7 @@ DEAD_LETTER_ATTEMPTS = 9
 # The refusals of a room send this reads, word for word. The gateway gives the 401 before it reads the message.
 SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
 # This 403 may answer a repeat that the gateway's own client made after the message was posted, so it proves
-# nothing. A few tries are safe all the same: the homeserver knows a repeat by its key while it is up.
+# nothing. A few tries soon after are safe (outbox.REPEAT_WITHIN_S): the homeserver knows a repeat by its key.
 NOT_IN_ROOM = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
 # With `posted: false` it proves that nothing was posted; the second is no join's business, so it ends at once.
 PROVED_NOT_IN_ROOM = (403, {**NOT_IN_ROOM[1], "posted": False, "reason": "not_in_room"})
@@ -270,9 +270,9 @@ def _answer(e: urllib.error.HTTPError) -> tuple:
         return e.code, None
 
 
-def _proves(answer: tuple) -> bool:
-    """Whether it says `posted: false`; 0 equals False, and is no such word."""
-    return answer[1].get("posted") is False
+def _same(answer: tuple, known: tuple) -> bool:
+    """Whether it is that refusal exactly; 0 equals False, and is no such word."""
+    return answer == known and answer[1].get("posted") is known[1].get("posted")
 
 
 def never_connected(exc: BaseException) -> bool:
@@ -353,11 +353,11 @@ class AG2SpaceRoomMessageProvider:
             answer = _answer(e)
             if answer == SIGN_IN_REFUSED:
                 raise ProviderRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}") from e
-            if answer in (NOT_IN_ROOM, PROVED_NOT_IN_ROOM):
+            if _same(answer, NOT_IN_ROOM) or _same(answer, PROVED_NOT_IN_ROOM):
                 raise ProviderBoundedRefused(
                     f"room {room} refused {item_id}: the sender is not in it (HTTP 403)", ROOM_REFUSAL_ATTEMPTS,
-                    "permanent-refusal" if _proves(answer) else "outcome-unknown") from e
-            if answer == PROVED_MAY_NOT_WRITE and _proves(answer):
+                    maybe_posted=_same(answer, NOT_IN_ROOM)) from e
+            if _same(answer, PROVED_MAY_NOT_WRITE):
                 raise ProviderPermanentRefused(
                     f"room {room} refused {item_id}: the sender may not write in it (HTTP 403)") from e
             # Any other answer can come from a hop in between after the message went on.

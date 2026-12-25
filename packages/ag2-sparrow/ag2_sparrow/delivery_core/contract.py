@@ -99,11 +99,12 @@ class ProviderPermanentRefused(ProviderRefused):
 
 class ProviderBoundedRefused(ProviderRefused):
     """A refusal that may clear on its own (a room join still landing): retried on the
-    backend's schedule, and set aside for `reason` once the item has been sent `attempts` times."""
+    backend's schedule, and permanent once the item has been sent `attempts` times. With `maybe_posted` given
+    only refusals count, and True means that it may have been posted: the item can only end as unknown."""
 
-    def __init__(self, message: str, attempts: int, reason: str = "permanent-refusal"):
+    def __init__(self, message: str, attempts: int, maybe_posted: "Optional[bool]" = None):
         super().__init__(message)
-        self.attempts, self.reason = attempts, reason
+        self.attempts, self.maybe_posted = attempts, maybe_posted
 
 
 @dataclass(frozen=True)

@@ -1161,13 +1161,16 @@ again, and no read the bridge may use returns a mark it could put into the event
   `room_upgraded` in the bridge). Any other wording is uncertain:
   - the 401 `{"error": "unauthorized"}`, given before the message is read: tried again like a send that never left,
     so a renewed sign-in delivers it;
-  - the 403 `{"error": "send failed: sender is not in this room (HTTP 403)"}`: at most `ROOM_REFUSAL_ATTEMPTS` tries,
-    enough for a join still landing (tries without a connection use up that number too), then parked as uncertain.
+  - the 403 `{"error": "send failed: sender is not in this room (HTTP 403)"}`: tried again until it was refused
+    `ROOM_REFUSAL_ATTEMPTS` times, enough for a join still landing (tries without a connection do not count).
     It proves nothing: the message may have been posted and answered with a redirect that the gateway's client
     followed to a refusal, or that client repeated the request after a dropped connection and the repeat was refused.
-    Trying again is safe all the same: each try has the same key and they end within minutes, and the homeserver
-    recognises a key while it is up. A restart of the homeserver in those minutes is the one way left to a second post;
-  - the same 403 with `"posted": false, "reason": "not_in_room"`: the same tries, then given up as not delivered;
+    So the item is marked (`maybe_posted`, with the time of the first such answer). From then on it can only end as
+    uncertain, whatever comes after, and it is not sent once `REPEAT_WITHIN_S` (5 minutes) have passed since that
+    time, by the clock or by the time the computer has run; a clock that went back ends it too. Within those minutes
+    the homeserver recognises the key. Its restart in between is the one way left to a second post;
+  - the same 403 with `"posted": false, "reason": "not_in_room"`: the same number of refusals, then given up as not
+    delivered;
   - the 403 `{"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": false,
     "reason": "send_not_allowed"}`: given up as not delivered at once, since a join changes nothing;
   - the 400 with `reason: room_upgraded`, given before the send.

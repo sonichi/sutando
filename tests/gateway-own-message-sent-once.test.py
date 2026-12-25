@@ -184,6 +184,121 @@ class OwnMessage(unittest.TestCase):
         self.assertEqual((len(self.lane.posts), self.item()["reason"]), (5, "outcome-unknown"))
         self.assertIn("I couldn't confirm that one of my messages", self.told())
 
+    def script(self, *answers):
+        """Each send takes the next: a dict is a 403 with that body, ("posted", dict) posts first and then
+        refuses, "offline" never connects. After the last one the room accepts."""
+        left = list(answers)
+
+        def respond(payload):
+            answer = left.pop(0) if left else "ok"
+            if isinstance(answer, tuple):
+                self.homeserver(payload)
+                answer = answer[1]
+            if isinstance(answer, dict):
+                raise http(403, json.dumps(answer).encode())
+            if answer == "offline":
+                raise OFFLINE
+            return self.homeserver(payload)
+        self.lane.respond = respond
+
+    def ends(self, sends, reason):
+        words = {"outcome-unknown": "I couldn't confirm that one of my messages",
+                 "permanent-refusal": "I couldn't get one of my messages"}[reason]
+        self.assertEqual((len(self.lane.posts), self.item()["reason"]), (sends, reason))
+        self.assertTrue((self.told() or "").startswith(words))
+
+    def test_refusals_of_different_shapes_after_each_other(self):
+        looser = {**PROVED, "posted": "unknown"}
+        for answers, sends, reason in (
+                ([KNOWN[403], looser], 2, "outcome-unknown"), ([PROVED, looser], 2, "outcome-unknown"),
+                ([PROVED, MAY_NOT], 2, "permanent-refusal"), ([PROVED] * 4 + [KNOWN[403]], 5, "outcome-unknown")):
+            with self.subTest(answers=answers):
+                self.setUp()
+                self.script(*answers)
+                self.write()
+                self.drain(1200)
+                self.ends(sends, reason)
+
+    def test_tries_without_a_connection_do_not_use_up_the_five(self):
+        for offline, sends in ((3, 8), (5, 10), (40, 45)):
+            for said, reason in ((KNOWN[403], "outcome-unknown"), (PROVED, "permanent-refusal")):
+                with self.subTest(offline=offline, said=said):
+                    self.setUp()
+                    self.script(*["offline"] * offline, *[said] * 99)
+                    self.write()
+                    self.drain(12 * 3600, 20)
+                    self.ends(sends, reason)
+
+    def test_a_restart_between_the_second_and_the_third_send(self):
+        for said, reason in ((KNOWN[403], "outcome-unknown"), (PROVED, "permanent-refusal")):
+            with self.subTest(said=said):
+                self.setUp()
+                self.script(*[said] * 99)
+                self.write()
+                for _ in range(20):
+                    if len(self.lane.posts) < 2:
+                        self.drain(5)
+                self.assertEqual(len(self.lane.posts), 2)
+                self.restart()
+                self.drain(1200)
+                self.ends(5, reason)
+
+    def test_a_first_refusal_that_proves_nothing_is_not_forgotten(self):
+        for name, later in (("may not write", [MAY_NOT]), ("not in the room", [PROVED] * 4),
+                            ("no connection for a day", ["offline"] * 9999)):
+            with self.subTest(name):
+                self.setUp()
+                self.forgets = False
+                self.script(("posted", KNOWN[403]), *later)
+                self.write()
+                self.drain(26 * 3600, 60)
+                self.assertEqual((self.room, self.item()["reason"]), ([BODY], "outcome-unknown"))
+                self.assertIn("I couldn't confirm that one of my messages", self.told() or "")
+
+    def test_a_pause_of_hours_after_a_refusal_that_proves_nothing_posts_no_copy(self):
+        for name, offline in (("no connection", 14), ("the bridge was off", 0)):
+            with self.subTest(name):
+                self.setUp()
+                self.forgets = False
+                self.script(("posted", KNOWN[403]), *["offline"] * offline)
+                self.write()
+                self.drain(5)
+                if not offline:
+                    self.now += 3 * 3600
+                    self.restart()
+                self.keys.clear()                       # the homeserver restarted meanwhile
+                self.drain(3 * 3600, 60)
+                self.assertEqual(len(self.room), 1, self.room)
+
+    def test_a_clock_that_is_changed_opens_no_time_for_a_repeat(self):
+        for name, clock, running in (("set back", -3600, 0), ("set back over a pause", 10, 3 * 3600), ("a new start", 10, -10**9)):
+            with self.subTest(name):
+                self.setUp()
+                self.script(KNOWN[403])
+                self.write()
+                self.drain(5)
+                self.assertEqual(len(self.lane.posts), 1)
+                self.now += clock
+                late = outbox._running_clock() + running
+                with mock.patch.object(outbox, "_running_clock", lambda late=late: late):
+                    self.drain(60)
+                self.ends(1, "outcome-unknown")
+
+    def test_a_message_that_may_be_there_is_not_taken_back_nor_ended_as_not_delivered(self):
+        self.script(KNOWN[403])
+        self.write()
+        self.drain(5)
+        root, item_id = self.lane.backend().root, self.item()["item_id"]
+        self.assertFalse(outbox.withdraw_unsent(root, item_id, lambda _p: True))
+        self.assertTrue(outbox.park_unclaimed(root, item_id, "withdrawn:the task has been answered"))
+        self.assertEqual((self.item()["reason"], self.item()["ended_by"]),
+                         ("outcome-unknown", "withdrawn:the task has been answered"))
+        self.assertTrue(outbox.requeue_item_with_epoch(root, item_id, reset_attempts=True)[1])
+        self.assertFalse({"maybe_posted", "refusals", "ended_by"} & set(self.item()))
+        outbox._write_item(root, item_id, {**self.item(), "maybe_posted": "damaged"})
+        self.drain(5)
+        self.assertEqual((len(self.lane.posts), self.item()["reason"]), (1, "outcome-unknown"))
+
     def test_a_message_sent_again_by_hand_is_told_again_when_it_is_unclear_again(self):
         self.answers = ["lost after"]
         self.write()
@@ -403,6 +518,22 @@ class WhatAnAnswerProves(unittest.TestCase):
         self.assertEqual((provider.SIGN_IN_REFUSED, provider.NOT_IN_ROOM), ((401, KNOWN[401]), (403, KNOWN[403])))
         for said, proves in ((PROVED, NEVER_LEFT), (MAY_NOT, "ends")):
             self.assertEqual(self.verdict(http(403, json.dumps(said).encode())), proves, said)
+
+    def test_a_refusal_one_character_off_is_unclear(self):
+        for said in (KNOWN[403], PROVED, MAY_NOT):
+            for field in ("error", "reason"):
+                text = said.get(field, "")
+                for at in range(len(text)):
+                    near = {**said, field: text[:at] + text[at + 1:]}
+                    self.assertEqual(self.verdict(http(403, json.dumps(near).encode())), UNCLEAR, near)
+            for code in (400, 401, 404, 409):
+                self.assertEqual(self.verdict(http(code, json.dumps(said).encode())), UNCLEAR, (code, said))
+
+    def test_a_zero_is_not_the_word_false(self):
+        for zero in (0, 0.0):
+            for said in (PROVED, MAY_NOT):
+                near = {**said, "posted": zero}
+                self.assertEqual(self.verdict(http(403, json.dumps(near).encode())), UNCLEAR, near)
 
     def test_every_network_error(self):
         for error, proves in NETWORK:
