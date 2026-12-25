@@ -204,7 +204,7 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
   approval in s.space: do not run it again, it runs once approved); `unknown` (no answer to an
   `execute`, or one too large to read: check `operation.inspect`, and send it again only with
   the same `--operation-id`);
-  `not_sent` (refused here, `reason` says why).
+  `not_sent` (refused here, or the sign-in before the call failed; `reason` says why).
 - **What became of an execute (`action operation <room> <operation-id>`).** Read-only: it asks
   the server (`operation.inspect`) about an operation this agent sent in that room and prints
   its record under `result.operation` (status, dispatch state, the Action's own result when it
@@ -253,7 +253,8 @@ python3 skills/agent-room-ops/room_ops.py capabilities
 #   flags this copy supports, so a caller choosing between installed copies picks a capable one.
 python3 skills/agent-room-ops/room_ops.py mention "Bassil's Sutando" 'please review #149' '!room:hs' --agent '@a:hs'
 #   -> {"ok":true,"mxid":"@bassil-bassil-s-sutando.agent:ag2.space","resolved_by":"directory|directory+room|broker|room",...}
-#   and the room gets `<mxid> — please review #149` with `mentions:[mxid]`. Two matches ->
+#   and the room gets `<mxid> — please review #149` with `mentions:[mxid]`. A text that already starts with
+#   that address (plain, or as a Markdown link to it) goes out as written, with the same `mentions`. Two matches ->
 #   {"ok":false,"candidates":[...],"resolved_by":"<the source that found too many>"} and
 #   NOTHING is posted: pick one from `members` and retry
 #   with its mxid — never guess one.
@@ -383,8 +384,11 @@ layer (its CLAUDE.md equivalent) at connect time.
   ask unanswered.
 
 **Errors & retries**
-- `403` = a gate said no (tier, membership, contextNotFrom). Don't retry —
-  surface it.
+- `403` = a gate said no (tier, grant, membership, contextNotFrom). Don't retry —
+  surface the reason, which carries the server's own words. "Refused by something in
+  between" means a web page came in place of the server's answer. After a write, check
+  in the room whether it arrived before anything else; whoever runs Cloudflare finds
+  the event by the Ray ID.
 - `502`/timeouts **on a read or other zero-effect op** are transient
   broker/gateway conditions: retry with backoff (~3 tries over ~10s), then
   report the outage instead of spinning. Task intake (`/v1/tasks`) and room ops
