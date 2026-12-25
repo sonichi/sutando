@@ -186,6 +186,16 @@ class StillOpen(unittest.TestCase):
         self.task(age=still_open.OVERDUE_S + 60)
         self.assertEqual((self.sweep(), len(self.lines())), (1, 1), "an ordinary one gets its line as before")
 
+    def test_wait_does_not_know_whom_a_message_it_cannot_read_was_for(self):
+        self.clear()
+        self.task()
+        (self.tasks / f"{TID}.txt").write_text("")
+        code, said = self.wait()
+        self.assertEqual((code, self.lines()), (cli.REPLY_NOT_POSTED, []), said)
+        self.assertIn("isn't certain whether this message was addressed to you", said)
+        self.assertNotIn("[no-send]", said)
+        self.assertFalse((self.results / f"{TID}.txt").exists(), "not closed")
+
     def test_a_reply_to_the_line_is_somebody_waiting(self):
         """The task as the relay sends a reply: the quoted message first, then the sender's own words."""
         late = still_open.OVERDUE_S + 60
