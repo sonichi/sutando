@@ -39,6 +39,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
@@ -285,6 +286,16 @@ def _held(memo: Dict, workspace: Path, session: str, had: Optional[dict], what: 
 _UNSENT = {3: 3, 4: 3, 5: 5, 6: 5, 7: 17}
 
 
+def quoted(text: str, most: int = 120) -> str:
+    """Words off a screen, safe to put in a message to the owner: one line, shortened, no control characters, and nothing
+    in it left to act as a result marker ([...]), a mention (@, #, !), a link or formatting."""
+    text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
+    text = text.translate(str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")", "@": " at ", **dict.fromkeys("#!`*_~|\\$", " ")}))
+    text = re.sub(r"(?i)(?<=[a-z0-9])\.(?=[a-z])|(?<=[a-z])\.(?=[a-z0-9])", " . ", text).replace("://", " : ")
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:most - 1].rstrip() + "…"
+
+
 def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Optional[str], pane: Optional[str],
                send_key: Callable[[str], bool], had: Optional[dict], now: float, env, run) -> Optional[str]:
     """One tick of reading `/model`: open it, read its rows, close it."""
@@ -316,7 +327,8 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         return None
     if runtime_models._PICKER_HEAD["claude"].search(pane or ""):
         send_key("Escape")      # the menu this opened, in a shape that is not understood
-    _give_up(memo, workspace, session, seat, UNREAD, now)
+    unknown = quoted(runtime_models.unknown_in_menu(pane))
+    _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
     return READ
 
 

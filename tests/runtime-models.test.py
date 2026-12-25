@@ -81,7 +81,7 @@ class Parse(unittest.TestCase):
                              ["Sonnet 5 (1M context)", "Haiku 4.5"])
             self.assertEqual(RM.summary(ws, "claude", "claude-opus-5-5", "fable"),
                              "This runtime offers: Default (Opus 5.5) (may cost extra) · Opus 5.5 (may cost extra) (in use) · "
-                             "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) (hit its limit) · Haiku 4.5.",
+                             "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) (hit its limit) · Haiku 4.5 (may cost extra).",
                              "a row in words not known to be free says so")
 
 
@@ -395,7 +395,8 @@ class Refresh(Base):
         card = self.mgr.get(fresh.id)
         self.assertEqual(card.status, STATUS_PENDING)
         self.assertEqual([a.label for a in card.actions if a.id.startswith("switch_model:")],
-                         ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)", "Switch to Haiku 4.5"])
+                         ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)",
+                          "Switch to Haiku 4.5 (may cost extra)"])
         self.assertIn("Opus 5.5 (may cost extra) (in use)", card.message)
         self.assertEqual(sent, [("/model", "Enter"), "Escape"])
 

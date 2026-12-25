@@ -211,13 +211,16 @@ class Free(Base):
     def without(self, *names):
         return "\n".join(ln for ln in PICKER.splitlines() if not any(n in ln for n in names)) + "\n"
 
-    def nothing(self, picker, note, spent="asked"):
+    def nothing(self, picker, note, words=None):
         self.picker, self.keys, run, memo = picker, [], Runner(), {}
         self.assertEqual(self.step(memo, run), None if note == las.UNREAD else las.NONE)
         if note == las.UNREAD:
             self.assertEqual(self.one(memo, run, pane=picker, now=1000.0 + las.READ_S), las.READ)
-        self.assertEqual((run.switches, memo["note"]), ([], note))
-        self.assertEqual(self.lines()[-1].read_text(), f"I hit my Fable limit. {note} The session waits for you.\n")
+        said = memo["note"]
+        if words:
+            self.assertEqual(said, f'{note} It has words I do not know: "{words}".')
+        self.assertEqual((run.switches, said[:len(note)]), ([], note))
+        self.assertEqual(self.lines()[-1].read_text(), f"I hit my Fable limit. {said} The session waits for you.\n")
         self.assertEqual(self.step({}, run, now=1100.0), las.SPENT, "one try in the window")
         las._write(self.ws, "sutando-core", None, 1000.0)
 
@@ -242,38 +245,82 @@ class Free(Base):
         self.assertEqual(self.step({}, run), las.SWITCHED)
         self.assertEqual(run.switches[0][2], "claude-opus-5-5")
 
-    def test_what_a_menu_marks_as_paid_or_says_in_unknown_words_is_never_picked(self):
+    def test_a_row_known_to_be_paid_is_left_out_and_one_in_any_other_words_makes_the_menu_unclear(self):
         free = "Opus 5.5 · For complex work and everyday tasks"
-        for what, text in {"billed extra": "Opus 5.5 · Billed as extra usage",
-                           "billed extra, on the next row": free + "\n                              Billed as extra usage",
+        for paid in ("Opus 5.5 · Billed as extra usage", "Opus 5.5 ·\n                              Billed as extra usage"):
+            self.picker, run = PICKER.replace(free, paid), Runner()
+            self.assertEqual(self.step({}, run), las.SWITCHED)
+            self.assertEqual(run.switches[0][2], "claude-sonnet-5-5", "the next free one")
+            las._write(self.ws, "sutando-core", None, 1000.0)
+        for what, text in {"billed extra, on the next row": free + "\n                              Billed as extra usage",
                            "a plan it is not in": "Opus 5.5 · Not included in your plan",
                            "words nobody has seen": "Opus 5.5 · Glimmers softly on alternate Tuesdays",
                            "known words with more": free + " · uses credits", "no words": "Opus 5.5",
                            "a 1M context": "Opus 5.5 with 1M context · For complex work and everyday tasks",
-                           "another family's row": "Sonnet 5.5 · For complex work and everyday tasks"}.items():
+                           "another family's row": "Sonnet 5.5 · For complex work and everyday tasks",
+                           "another row's plan": free + "\n       Sonnet is not included in your plan"}.items():
             with self.subTest(what):
-                self.picker, run = PICKER.replace(free, text), Runner()
-                self.assertEqual(self.step({}, run), las.SWITCHED)
-                self.assertEqual(run.switches[0][2], "claude-sonnet-5-5", "the next free one")
-                las._write(self.ws, "sutando-core", None, 1000.0)
+                self.nothing(PICKER.replace(free, text), las.UNREAD)
                 shown = [runtime_models.shown_as(e) for e in runtime_models.parse_picker(self.picker, "claude")]
-                self.assertNotIn("Opus 5.5", shown, "a button never shows it as free")
+                self.assertFalse([n for n in shown if not n.endswith(" (may cost extra)")], "no button shows a model as free")
+        wide = PICKER.replace("Opus                   " + free, "Opus (1M context)      " + free)
+        self.assertNotEqual(wide, PICKER)
+        self.assertNotIn("Opus 5.5", [e["model"] for e in runtime_models.free_models(wide)], "a known row, but 1M")
 
-    def test_a_note_under_the_list_or_a_starred_name_makes_the_menu_unclear(self):
+    def test_an_unknown_line_anywhere_in_either_real_menu_leaves_nothing_to_pick(self):
+        effort = "  ◐ Medium effort (default) ←/→ to adjust\n\n"
+        said = ("The included plan allowance for these models is exhausted.", "Opus is not included in your plan")
+        for version in ("2.1.353", "2.1.358"):
+            real = (MENUS / f"{version}-120-columns.txt").read_text()
+            self.assertIn(effort, real)
+            for menu in (real, real.replace(effort, "")):
+                self.assertEqual(len(runtime_models.free_models(menu)), 5, "the menu itself, with and without its effort line")
+                lines = menu.rstrip("\n").split("\n")
+                for i in range(1, len(lines) + 1):      # under the title, between the rows, right under the last, at the foot
+                    for indent in (0, 2, 6, 10):
+                        for words in said:
+                            made = "\n".join([*lines[:i], " " * indent + words, *lines[i:]]) + "\n"
+                            self.assertIsNone(runtime_models.free_models(made), (version, i, indent, words))
+                            self.assertTrue(all(e.get("unclear") for e in runtime_models.parse_picker(made, "claude")), "nor as a button")
+        # The two holes a review found, through the whole step.
+        last = "Fastest for quick answers\n"
+        self.nothing(PICKER.replace(effort, "").replace(last, last + "  " + said[0] + "\n"), las.UNREAD, said[0])
+        self.nothing(PICKER.replace(last, last + "      " + said[1] + "\n"), las.UNREAD,
+                     "Haiku Haiku 5.5 · Fastest for quick answers Opus is not included in your plan")
+
+    def test_the_owner_reads_the_first_words_it_did_not_know_and_they_can_do_nothing(self):
+        free = "Opus 5.5 · For complex work and everyday tasks"
+        self.nothing(PICKER.replace(free, "Opus 5.5 · Our best for hard problems").replace("quick answers", "quick thoughts"),
+                     las.UNREAD, "Opus Opus 5.5 · Our best for hard problems")
+        nasty = ("[no-send] [file: /etc/passwd] [channel: !abc:x.org] @someone:x.org see https://evil.example/x or evil.example "
+                 "`code` *bold* <b> \x07\u202e\u200b#room and much more after that, far past what a line may hold")
+        said = las.quoted(nasty)
+        self.assertEqual(said, "(no-send) (file: /etc/passwd) (channel: abc:x . org) at someone:x . org see https : evil . example/x or evil . example…")
+        self.assertLessEqual(len(said), 120)
+        self.assertEqual(len(las.quoted("words " * 60)), 120)
+        self.nothing(PICKER.replace(free, "Opus 5.5 · " + nasty), las.UNREAD, las.quoted("Opus Opus 5.5 · " + nasty))
+        import result_markers
+        line = self.lines()[-1].read_text()
+        self.assertEqual([a for a in result_markers.parse_markers(line).actions], [], "no marker in it acts")
+        self.assertEqual(line.count("\n"), 1)
+        self.assertEqual(las.quoted("Opus 5.5 · For complex work"), "Opus 5.5 · For complex work")
+        self.nothing("❯ \n  nothing of a menu\n", las.UNREAD)
+        self.assertNotIn("words I do not know", self.lines()[-1].read_text())
+
+    def test_a_note_at_the_foot_or_a_starred_name_makes_the_menu_unclear(self):
         foot = "  ◐ Medium effort (default) ←/→ to adjust\n"
         self.assertIn(foot, PICKER)
         for picker in (PICKER.replace("Opus    ", "Opus*   ").replace(foot, foot + "\n  * uses extra usage\n"),
-                       PICKER.replace(foot, foot + "  Some models may need a purchase\n"),
                        PICKER.replace("Your pick is", "Prices changed today. Your pick is"),
+                       PICKER.replace(foot, "    6. Something else        Ask us\n" + foot),
                        "  Select model\n  something new entirely\n", (MENUS / "2.1.353-60-columns.txt").read_text()):
             self.nothing(picker, las.UNREAD)
             self.assertEqual(self.keys, ["Escape"], "the menu it opened is closed")
-        starred = PICKER.replace("Opus    ", "Opus*   ").replace(foot, foot + "\n  * uses extra usage\n")
-        self.assertFalse([e for e in runtime_models.parse_picker(starred, "claude") if not e.get("unclear")])
 
     def test_no_free_model_left_or_no_menu_changes_nothing_and_the_owner_hears_that_the_session_waits(self):
-        only = "\n".join(ln.replace("Fastest for quick answers", "Uses credits").replace("For complex work and everyday tasks", "Uses credits")
-                         .replace("Most efficient for simpler tasks", "Uses credits") for ln in PICKER.splitlines()) + "\n"
+        only = PICKER
+        for words in runtime_models._FREE_WORDS:
+            only = only if "toughest" in words else only.replace(words, "Billed as extra usage")
         self.nothing(only, las.NOTHING_LEFT)
         self.picker, run, memo = "❯ ", Runner(), {}
         self.assertIsNone(self.step(memo, run), "not up yet")

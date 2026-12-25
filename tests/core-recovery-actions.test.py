@@ -254,9 +254,9 @@ class CardButtons(Base):
         req = self.card()
         shown = [a.label for a in req.actions if a.id.startswith("switch_model:")]
         self.assertEqual(shown, ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)",
-                                 "Switch to Haiku 4.5"])
+                                 "Switch to Haiku 4.5 (may cost extra)"])
         self.assertIn("This runtime offers: Default (Opus 5.5) (may cost extra) · Opus 5.5 (may cost extra) (in use) · "
-                      "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) · Haiku 4.5.", req.message)
+                      "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) · Haiku 4.5 (may cost extra).", req.message)
         capped = self.card(kind="turn-rejected", prompt=FABLE_REFUSED)
         self.assertNotIn(sw(self.ws, "fable-5-1"), [a.id for a in capped.actions], "the capped model is not offered")
         self.assertIn("Fable 5.1 (may cost extra) (hit its limit)", capped.message)

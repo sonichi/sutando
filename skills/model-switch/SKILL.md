@@ -258,9 +258,9 @@ refusal that says "switch models with /model", and its "Switch to … and contin
 instead. While nobody has set it, those are answered as before.
 
 **Which model.** Never one that can cost extra. The monitor types `/model` once into the empty input box, reads Claude
-Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row is in
-words known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353 and 2.1.358) and the menu holds no line
-it does not know. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
+Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row, with the
+indented lines under it, is word for word one known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353
+and 2.1.358). One line of the menu that is not recognized, wherever it stands, and nothing counts as free. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
 exact version if listed, else the version of that family the menu lists. A menu that cannot be read (a window under about
 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
 session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the

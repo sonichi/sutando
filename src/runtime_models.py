@@ -114,11 +114,11 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
             or (footer is not None and not any(footer.search(t) for t in trailing))):
         return []
     seen, out = set(), []
-    notes = " ".join(trailing + leading)
+    known = runtime == "codex" or not _unknown(pane[heads[-1].end():].splitlines())
     for row in rows[:MAX_ENTRIES]:
         text = row.pop("text")
         billed = bool(_BILLED.search(text))
-        if runtime != "codex" and (not _free_row(text) or _BILLED.search(notes)):
+        if runtime != "codex" and not (known and _free_row(text)):
             row["unclear"] = True  # not known to be free: a button for it says so, nothing picks it by itself
         if row["key"] not in seen and _plain(row["label"]) and not billed:
             seen.add(row["key"])
@@ -126,35 +126,81 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
     return out
 
 
-#: Claude Code's own words for a row that costs nothing extra, read off 2.1.353 and 2.1.358. A row is free only when all
-#: of it is one of these; a new wording is unclear until it is added here.
+#: Claude Code's own words for a row that costs nothing extra, read off 2.1.353 and 2.1.358, and for one that does. A
+#: menu with a row in any other words is unclear as a whole until they are added here.
 _FREE_WORDS = ("Most efficient for simpler tasks", "For your toughest challenges", "For complex work and everyday tasks",
                "Fastest for quick answers")
-_FREE_ROW = re.compile(r"(?:Default \(recommended\)|(?P<label>Opus|Sonnet|Haiku|Fable))(?: ✔)?\s{2,}"
-                       r"(?P<model>Opus|Sonnet|Haiku|Fable) \d+(?:\.\d+)* · (?:%s)" % "|".join(map(re.escape, _FREE_WORDS)))
-#: Everything else that may stand in the menu; a line it does not know may qualify any row above it.
-_KNOWN_LINES = re.compile(
-    r"(?:Your pick is the default for new sessions\. For other models, use --model\.)?"
-    r"\|(?:[○◔◐◑◕●] \w+ effort(?: \(default\))? ←/→ to adjust )?"
-    r"(?:↑/↓ to navigate · )?s to use this session only · enter to save · esc to cancel")
+_PAID_WORDS = ("Billed as extra usage",)
+
+
+def _row_in(words) -> "re.Pattern":
+    return re.compile(r"(?:Default \(recommended\)|(?P<label>Opus|Sonnet|Haiku|Fable)(?P<wide> \(1M context\))?)(?: ✔)?\s{2,}"
+                      r"(?P<model>Opus|Sonnet|Haiku|Fable) \d+(?:\.\d+)* · (?:%s)" % "|".join(map(re.escape, words)))
+
+
+_FREE_ROW, _PAID_ROW = _row_in(_FREE_WORDS), _row_in(_PAID_WORDS)
+#: The only words that may stand in the menu beside its rows: over them, and at its foot.
+_TITLE_WORDS = "Your pick is the default for new sessions. For other models, use --model."
+_EFFORT = re.compile(r"[○◔◐◑◕●] \w+ effort(?: \(default\))? ←/→ to adjust")
+_FOOT_WORDS = "↑/↓ to navigate · s to use this session only · enter to save · esc to cancel"
+_KNOWN_FOOT = re.compile(r"(?:%s )?(?:↑/↓ to navigate · )?s to use this session only · enter to save · esc to cancel" % _EFFORT.pattern)
+
+
+def _known_row(pattern, text: str) -> bool:
+    m = pattern.fullmatch(text.strip())
+    return bool(m) and m.group("label") in (None, m.group("model"))
 
 
 def _free_row(text: str) -> bool:
     m = _FREE_ROW.fullmatch(text.strip())
-    return bool(m) and m.group("label") in (None, m.group("model"))
+    return bool(m) and not m.group("wide") and _known_row(_FREE_ROW, text)
+
+
+def _unknown(lines: List[str]) -> str:
+    """The first thing under the menu's title that is not recognized, '' when all of it is. A row with the indented lines
+    under it must be, word for word, a known free row or a known paid one, and what stands over the rows and at the foot
+    the known words. Any other line may qualify any row, so with one nothing in the menu counts as free."""
+    rows: List[str] = []
+    over: List[str] = []
+    foot: List[str] = []
+    for line in lines:
+        hit = _ROW.match(line)
+        if hit and not foot:
+            rows.append(hit.group(2))
+        elif not line.strip():
+            continue
+        elif not rows:
+            over.append(" ".join(line.split()))
+        elif not foot and line.startswith(" " * 6):
+            rows[-1] += " " + line.strip()
+        else:
+            foot.append(" ".join(line.split()))
+    if " ".join(over) not in ("", _TITLE_WORDS):
+        return next((ln for ln in over if ln not in _TITLE_WORDS), " ".join(over))
+    for row in rows:
+        if not (_known_row(_FREE_ROW, row) or _known_row(_PAID_ROW, row)):
+            return " ".join(row.split())
+    if not rows or not _KNOWN_FOOT.fullmatch(" ".join(foot)):
+        return next((ln for ln in foot if not _EFFORT.fullmatch(ln) and ln not in _FOOT_WORDS), " ".join(foot) or "no rows")
+    return ""
+
+
+def _menu_lines(pane: Optional[str]) -> Optional[List[str]]:
+    heads = list(_PICKER_HEAD["claude"].finditer(pane or ""))
+    return pane[heads[-1].end():].splitlines() if heads else None
+
+
+def unknown_in_menu(pane: Optional[str]) -> str:
+    """What `free_models` stopped at, as the screen says it: '' when no menu is up or all of it is recognized."""
+    lines = _menu_lines(pane)
+    return _unknown(lines) if lines is not None else ""
 
 
 def free_models(pane: Optional[str]) -> Optional[List[Dict]]:
     """The rows of Claude Code's model menu, open at the bottom of `pane`, that are known to cost nothing extra: the
     whole row in words known to be free. None when no menu is up or a line in it is not known, so nothing is."""
     rows = parse_picker(pane, "claude")
-    if not rows:
-        return None
-    lines = pane[list(_PICKER_HEAD["claude"].finditer(pane))[-1].end():].splitlines()
-    at = [i for i, ln in enumerate(lines) if _ROW.match(ln)]
-    end = next((i for i in range(at[-1], len(lines)) if not lines[i].strip()), len(lines))
-    around = [" ".join(" ".join(part).split()) for part in (lines[:at[0]], lines[end:])]
-    if not _KNOWN_LINES.fullmatch("|".join(around)):
+    if not rows or unknown_in_menu(pane):
         return None
     return [r for r in rows if not r.get("unclear")]
 
