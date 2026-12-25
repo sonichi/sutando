@@ -7,10 +7,10 @@ The room-message provider used to read every 403 as a recoverable auth failure: 
 was sent again on the outbox's schedule until its retry window closed, and each attempt was
 raised to the worker as an auth rejection.
 
-The gateway writes that 403 after its own post to the homeserver, so it does not prove that nothing
-was posted: the message is sent once, its item parks as `outcome-unknown`, the file moves to
-undelivered/ with a log line, and nothing reaches the auth path. A join that lands later delivers
-it when the owner, who is told, asks for it again.
+So the send gets a small budget (ROOM_REFUSAL_ATTEMPTS, enough for a join still landing), then its
+item parks as `permanent-refusal`, the file moves to undelivered/ with a log line, and nothing
+reaches the auth path. The refusal is trusted word for word; any other 403 leaves open whether the
+message was posted, so it is sent once and parks as `outcome-unknown`.
 
 Run: python3 tests/gateway-room-refusal-ends-the-send.test.py
 """
@@ -30,7 +30,7 @@ from _helpers.hermetic_env import isolated_child_env
 gb, _IMPORT_READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 
 from _helpers import proactive_lane as pl
-from ag2_sparrow.delivery_core import ProviderIndeterminate, ProviderRefused
+from ag2_sparrow.delivery_core import ProviderBoundedRefused, ProviderIndeterminate, ProviderPermanentRefused, ProviderRefused
 from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceRoomMessageProvider
 import importlib.util
 import shlex
@@ -38,6 +38,7 @@ import subprocess
 
 
 from ag2_sparrow import send_failure_policy
+from ag2_sparrow.send_failure_policy import ROOM_REFUSAL_ATTEMPTS
 from ag2_sparrow.delivery_core.provider_ag2space import room_refused_sender
 
 # By file path: the src copy is canonical, the package one is vendored from it.
@@ -149,12 +150,16 @@ def provider() -> None:
     got = deliver(refuse(401, {"error": "unauthorized"}))
     check(type(got) is ProviderRefused,
           f"a refused sign-in is tried again ({type(got).__name__}: {got})")
-    for code, body in ((403, NOT_IN_ROOM), (403, {"error": "unauthorized"}), (401, NOT_IN_ROOM), (403, {"error": "not a room member"})):
+    got = deliver(refuse(403, NOT_IN_ROOM))
+    check(isinstance(got, ProviderBoundedRefused) and not isinstance(got, ProviderPermanentRefused)
+          and got.attempts == ROOM_REFUSAL_ATTEMPTS and "!gone:s" in str(got),
+          f"the provider gives a room refusal a bounded budget, naming the room ({type(got).__name__}: {got})")
+    for code, body in ((403, {**NOT_IN_ROOM, "x": 1}), (403, {"error": "unauthorized"}), (401, NOT_IN_ROOM), (403, {"error": "not a room member"})):
         got = deliver(refuse(code, body))
         check(isinstance(got, ProviderIndeterminate), f"HTTP {code} {body} proves nothing ({type(got).__name__})")
 
 
-def a_room_refusal_is_sent_once() -> None:
+def a_room_refusal_parks_after_its_budget() -> None:
     lane = pl.Lane(gb, ISO, refuse(403, NOT_IN_ROOM))
     lane.write("proactive-notinroom.txt", "[channel: !gone:ag2.space]\nhourly report\n")
     saved, gb._WORKSPACE_RESOLVER = getattr(gb, "_WORKSPACE_RESOLVER", None), RESOLVER
@@ -162,17 +167,21 @@ def a_room_refusal_is_sent_once() -> None:
         raised, parked = scan_for_an_hour(lane, "proactive-notinroom")
     finally:
         gb._WORKSPACE_RESOLVER = saved
-    check(len(lane.posts) == 1, f"a room refusal is sent once ({len(lane.posts)} sends in an hour of scans)")
+    check(2 <= ROOM_REFUSAL_ATTEMPTS <= 5, f"the budget is small ({ROOM_REFUSAL_ATTEMPTS})")
+    check(len(lane.posts) == ROOM_REFUSAL_ATTEMPTS,
+          f"a room refusal is sent exactly {ROOM_REFUSAL_ATTEMPTS} times ({len(lane.posts)} sends in an hour of scans)")
     check(raised == 0, f"a room refusal never reaches the worker as an auth rejection ({raised} raised)")
     check(lane.where("proactive-notinroom") == "undelivered",
           f"the refused message is moved to undelivered/ ({lane.where('proactive-notinroom')})")
-    check(len(parked) == 1 and parked[0].get("reason") == "outcome-unknown",
-          f"its outbox item parks as unclear ({[p.get('reason') for p in parked]})")
-    check(any("may have reached" in m and "not sent again" in m for m in lane.logs),
+    check(len(parked) == 1 and parked[0].get("reason") == "permanent-refusal",
+          f"its outbox item parks as a permanent refusal ({[p.get('reason') for p in parked]})")
+    check(any("PARKED" in m and "permanent-refusal" in m and "will NOT be re-sent" in m for m in lane.logs),
           "the park is logged with its reason")
-    line = next((m.split("(it may post twice): ", 1)[1] for m in lane.logs if "(it may post twice): " in m), None)
+    line = next((m.split("To send it again: ", 1)[1] for m in lane.logs
+                 if "permanent-refusal" in m and "To send it again: " in m), None)
     cmd = shlex.split(line) if line else None
-    check(cmd is not None and "requeue" in cmd, f"and with the requeue command ({cmd})")
+    check(cmd is not None and "--reset-attempts" in cmd,
+          f"and with the requeue command, restoring the full budget ({cmd})")
     check(line is not None and str(lane.ws) not in line and str(lane.ws.resolve()) not in line
           and f'--root "$({RESOLVER})"/results/' in line,
           f"the command names its root through the workspace resolver, not a path ({line})")
@@ -181,12 +190,12 @@ def a_room_refusal_is_sent_once() -> None:
         ran = subprocess.run(["bash", "-c", line], cwd=REPO, capture_output=True, text=True, timeout=60,
                              env=isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(lane.ws)))
         check(ran.returncode == 0, f"the logged command requeues it ({ran.returncode}: {ran.stderr[-300:]})")
-        lane.respond = refuse_until_joined(0)
+        lane.respond = refuse_until_joined(ROOM_REFUSAL_ATTEMPTS - 1)
         before = len(lane.posts)
         scan_for_an_hour(lane, "proactive-notinroom")
-        check(len(lane.posts) - before == 1
+        check(len(lane.posts) - before == ROOM_REFUSAL_ATTEMPTS
               and lane.where("proactive-notinroom") == "archived",
-              f"and the requeued message is sent once more, now that the join landed "
+              f"and the requeued message gets the whole budget again "
               f"({len(lane.posts) - before} sends, {lane.where('proactive-notinroom')})")
 
 
@@ -240,6 +249,16 @@ def a_quarantined_result_names_no_workspace_path() -> None:
               f"and the shell expands it to this workspace's outbox and results ({argv})")
 
 
+def a_join_landing_on_the_third_send_delivers() -> None:
+    lane = pl.Lane(gb, ISO, refuse_until_joined(2))
+    lane.write("proactive-joinrace.txt", "[channel: !joining:ag2.space]\ngreeting\n")
+    raised, parked = scan_for_an_hour(lane, "proactive-joinrace")
+    check(len(lane.posts) == 3, f"refused twice, the third send lands ({len(lane.posts)} sends)")
+    check(raised == 0 and parked == [], f"nothing reaches the auth path or parks ({raised}, {parked})")
+    check(lane.where("proactive-joinrace") == "archived",
+          f"the message is delivered and archived ({lane.where('proactive-joinrace')})")
+
+
 def a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out() -> None:
     lane = pl.Lane(gb, ISO, refuse(401, {"error": "unauthorized"}))
     lane.write("proactive-bare403.txt", "nudge\n")
@@ -263,9 +282,10 @@ def main() -> int:
     classifier()
     an_unreadable_body_is_no_room_refusal()
     provider()
-    a_room_refusal_is_sent_once()
+    a_room_refusal_parks_after_its_budget()
     a_logged_command_names_no_home_path()
     a_quarantined_result_names_no_workspace_path()
+    a_join_landing_on_the_third_send_delivers()
     a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out()
     another_403_is_sent_once()
     return check.exit_code()

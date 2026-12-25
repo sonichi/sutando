@@ -12735,7 +12735,8 @@ def _note_unsure_message(name: str, item_id: str, item: dict, *, lost: bool = Fa
     its words. Nothing is ever said about a notice."""
     if is_owner_notice(name) or (not files and item.get("status") == "DELIVERED"):
         return
-    key, run = item_id.replace("~", "-"), (item.get("retry") or {}).get("started_at")
+    # A resend may be set aside again without a retry run of its own.
+    key, run = item_id.replace("~", "-"), [(item.get("retry") or {}).get("started_at"), item.get("resend_epoch")]
     if _kept_lost(key, run):
         return
     made_for = item.get("made_for") if isinstance(item.get("made_for"), dict) else {}

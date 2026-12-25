@@ -1156,9 +1156,19 @@ again, and no read the bridge may use returns a mark it could put into the event
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.
   A process that died after the event id was recorded settles the item as delivered.
 - **A send that surely never left** (a refused connection, an unknown host) is tried again for up to 24 hours.
-  One refusal is trusted, word for word (`delivery_core/provider_ag2space.py`): the 401 `unauthorized`, given
-  before the message is read, is tried again the same way, so a renewed sign-in delivers it. A 403 that says the sender is not in the room is not trusted: the gateway writes it after its own
-  post to the homeserver, so it proves nothing about that post.
+  Hours without a connection count only while it is being tried.
+- **Three answers prove that nothing was posted**, each only in the gateway's exact words
+  (`delivery_core/provider_ag2space.py`, and `room_upgraded` in the bridge). Any other wording is uncertain:
+  - the 401 `{"error": "unauthorized"}`, given before the message is read: tried again like a send that never left,
+    so a renewed sign-in delivers it;
+  - the 403 `{"error": "send failed: sender is not in this room (HTTP 403)"}`, the homeserver's own answer to that
+    send: at most `ROOM_REFUSAL_ATTEMPTS` tries, enough for a join still landing, then given up as not delivered.
+    Tries without a connection use up that number too;
+  - the 400 with `reason: room_upgraded`, given before the send.
+- **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
+  reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
+  would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)
+  still lists them.
 - **The owner is told.** A message that was parked as uncertain or given up on, and a file that did
   not go out below its message, are told in the notice about lost replies, with its rules: once, only to
   the owner the message was queued for, never quoting a text or a file's name, and with a link to the room

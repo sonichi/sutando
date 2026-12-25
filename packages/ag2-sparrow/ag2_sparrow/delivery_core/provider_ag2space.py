@@ -42,7 +42,8 @@ from typing import Callable, Optional
 
 from ..outbox import DeliveryOutcome as OutboxOutcome
 from ..outbox_adapter import classify_response
-from ..send_failure_policy import is_retryable_http_status, is_room_membership_refusal
+from ..send_failure_policy import (ROOM_REFUSAL_ATTEMPTS, is_retryable_http_status,
+                                   is_room_membership_refusal)
 
 from .contract import (DeliveryAttempt, DeliveryOutcome, DeliveryReceipt, ProviderBoundedRefused,
                        ProviderCapabilities, ProviderIndeterminate,
@@ -62,9 +63,10 @@ CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 # resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
 DEAD_LETTER_ATTEMPTS = 9
 
-# The one refusal of a room send this trusts, word for word: the gateway gives it before it reads the message.
-# A refusal it words after its own post to the homeserver is no receipt that nothing was posted.
+# The refusals of a room send this trusts, word for word: the first comes before the gateway reads the message,
+# the second is the homeserver's own answer to this very send.
 SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
+ROOM_REFUSED = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
 
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
@@ -341,6 +343,11 @@ class AG2SpaceRoomMessageProvider:
             answer = _answer(e)
             if answer == SIGN_IN_REFUSED:
                 raise ProviderRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}") from e
+            if answer == ROOM_REFUSED:
+                # A few sends cover a join still landing.
+                raise ProviderBoundedRefused(
+                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
+                    ROOM_REFUSAL_ATTEMPTS) from e
             # Any other answer can come from a hop in between after the message went on.
             raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
