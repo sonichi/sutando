@@ -29,7 +29,6 @@ MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
 EXIT_BAD_AGENT = 3
 HELD_AWARE_ENV = "HATCH_HOOK_HELD_AWARE"
 CHANNEL_KINDS = ("dm", "room")
-_SENDER_PREFIX = re.compile(r"\[AG2Space\s+[^\]]+\]\s*")
 # The gateway folds a message onto one line, so a reply fallback ("> <@sender> quoted"
 # lines, a blank line, the reply) arrives as "> <@sender> quoted  reply".
 _REPLY_FALLBACK = re.compile(r">\s?<[^>\s]+>.*?\s{2,}(?=\S)")
@@ -50,7 +49,7 @@ def valid_mxid(value: str) -> bool:
 def _split(text: str) -> "tuple[str, str]":
     """(sender prefix, the message after it without a Matrix reply fallback, which is
     the quoted message replied to, not the reply)."""
-    prefix = _SENDER_PREFIX.match(text)
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
     head = prefix.group(0) if prefix else ""
     rest = text[len(head):]
     fallback = _REPLY_FALLBACK.match(rest)

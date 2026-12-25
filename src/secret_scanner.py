@@ -137,6 +137,10 @@ class SecretHit:
     line_number: int
 
 
+# Longer than any gap a rule counts, so shortening a run of blanks to it hides nothing from one.
+_LONG_BLANKS = re.compile(r"([ \t]{64})[ \t]+")
+
+
 def scan_secrets(text: str) -> list[SecretHit]:
     """Return list of SecretHit for every known-secret-pattern match in `text`.
 
@@ -154,7 +158,7 @@ def scan_secrets(text: str) -> list[SecretHit]:
             hits = [
                 SecretHit(secret_type=secret.type, line_number=secret.line_number)
                 for secret in _process_line_based_plugins(
-                    lines=list(enumerate(text.split("\n"), start=1)),
+                    lines=list(enumerate(_LONG_BLANKS.sub(r"\1", text).split("\n"), start=1)),
                     filename="adhoc-string-scan",
                 )
             ]

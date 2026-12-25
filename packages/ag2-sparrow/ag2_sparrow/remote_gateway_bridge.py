@@ -1175,8 +1175,8 @@ def _decision_text(task: dict) -> str:
     # Button replies can follow the broker's quoted context envelope; only the
     # text after it is the decision.
     text = local_task_protocol.reply_action_text(text)
-    text = re.sub(r"^\[AG2Space\s+[^\]]+\]\s*", "", text, count=1)
-    return text.strip()
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
+    return text[prefix.end() if prefix else 0:].strip()
 
 
 def _review_paths(directory: Path, strict: bool) -> list[Path]:
@@ -7443,6 +7443,10 @@ def _cut_media_note(name: "str | None", says: str = "couldn't be downloaded in t
     return f"Note: {what} {says}; ask the sender to resend it if you need it."
 
 
+# A marker's file name up to its size and kind, or the rest of a line that holds none: read in one pass.
+_SHOWN_NAME_RE = re.compile(r"(?:^|\s)name=(?:(.(?:.*?(?<=\S))??)(?:\s+size=[0-9]{1,15})?(?:\s+kind=\S+)?\s*$|.*)")
+
+
 def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     """Download the attachment one marker's inner text names; (label, local path,
     AttachmentRef) on success, None on any failure (the caller leaves the marker)."""
@@ -7457,8 +7461,7 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     kind = _marker_attr(attrs, "kind")
     # The server writes the size last but for the kind; a file name before it may hold anything.
     size = re.search(r"(?:^|\s)size=([0-9]{1,15})(?:\s+kind=\S+)?\s*$", attrs)
-    shown = re.search(r"(?:^|\s)name=(.+?)(?:\s+size=[0-9]{1,15})?(?:\s+kind=\S+)?\s*$", attrs)
-    shown = shown.group(1) if shown else name
+    shown = next((m[1] for m in _SHOWN_NAME_RE.finditer(attrs) if m[1] is not None), name)
 
     if not url.startswith(("https://", "http://")):
         return None
@@ -7513,6 +7516,11 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     return ("Photo attached" if str(kind) == "m.image" else "File attached"), path, ref
 
 
+def _has_media_marker(text: str) -> bool:
+    """Read up to the last "]" only: past it an opening is looked at for nothing."""
+    return bool(MEDIA_MARKER_RE.search(text, 0, text.rfind("]") + 1))
+
+
 def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
     """Download every media marker in `body` (up to MAX_MEDIA_PER_TASK) to a local
     file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
@@ -7525,7 +7533,7 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
     When `_refs_out` is provided, each fetched file's `AttachmentRef`
     (interaction-model 4D, step 1.5) is appended to it — so _write_task can stamp
     structured `attachments:` headers alongside the legacy body lines."""
-    if not body or not MEDIA_MARKER_RE.search(body):
+    if not body or not _has_media_marker(body):
         return body
     # Only the message itself and the quoted record's `body` are scanned; every other
     # quoted field stays inert. Each attempt, failed or not, spends one budget slot.
@@ -7552,7 +7560,8 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             return f"[{label} (from replied-to message): {path}]" if quoted else f"[{label}: {path}]"
         # Replacement as a FUNCTION so backslashes/`\g<>` in the path can never be
         # interpreted as re.sub group references.
-        return MEDIA_MARKER_RE.sub(one, segment)
+        closed = segment.rfind("]") + 1
+        return MEDIA_MARKER_RE.sub(one, segment[:closed]) + segment[closed:]
 
     own_refs: list = []
     replied_refs: list = []
@@ -9707,7 +9716,7 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
 
 
 def _needs_media(task: dict) -> bool:
-    return bool(MEDIA_MARKER_RE.search(str(task.get("task") or "")))
+    return _has_media_marker(str(task.get("task") or ""))
 
 
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
