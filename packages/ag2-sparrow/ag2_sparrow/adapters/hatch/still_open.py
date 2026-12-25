@@ -10,6 +10,7 @@ import html
 import re
 import time
 import unicodedata
+import urllib.parse
 from pathlib import Path
 
 from ... import delivery_destination, outbox, proactive_routing, task_hold, task_io
@@ -19,20 +20,37 @@ WAIT_LINE = "I've got this. It needs a step I can't do in this run; I'll answer 
 OVERDUE_LINE = "I got this, but it isn't done yet. Please ask my owner if it's urgent."
 OWNER_OVERDUE_LINE = "I got this, but it isn't done yet. If it's urgent, please write to me again here."
 LATE_LINE = "I haven't finished this yet. If you still need it, please write to me again here."
-_LINK = re.compile(r"\[([^\]]{1,255})\]\([^)]{1,2048}\)")
-_LEAD_LINK = re.compile(r"\s*(?:<a\s[^<>]{1,2048}>[^<>]{1,255}</a>|" + _LINK.pattern + r")[\s:,]*", re.I)
+# Marks and tags that only shape text, as a server or a client adds them; none carries a word.
+_SHAPING = re.compile(r"[*_~`]|</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>", re.I)
+_LEAD_LINK = re.compile(r"\[[^\[\]]{1,255}\]\(([^()\s]{1,2048})\)|<a\s+href=[\"']([^\"'<>\s]{1,2048})[\"']\s*>[^<>]{1,255}</a>", re.I)
+
+
+def _is_member(target: str) -> bool:
+    """Whether a link's target is a person's or agent's address: the id itself, or matrix.to's link to it."""
+    target = urllib.parse.unquote(target)
+    url = urllib.parse.urlsplit(target)
+    if url.scheme in ("http", "https") and url.hostname == "matrix.to" and url.path in ("", "/") and not url.query:
+        target = url.fragment.removeprefix("/").split("?", 1)[0]
+    return valid_mxid(target)
+
+
+def _without_mention(text: str) -> str:
+    """`text` without the one mention it starts with. Any other link or word there is the sender's own."""
+    link = _LEAD_LINK.match(text)
+    if link and _is_member(link.group(1) or link.group(2)):
+        return text[link.end():].lstrip(" \t\u00a0:,")
+    first, _, rest = text.partition(" ")
+    return rest if valid_mxid(first.strip("\u00a0").rstrip(":,")) else text
 
 
 def _plain(text: str) -> str:
-    """`text` without what a server or a client may add or change on its way: bold and code marks, tags, link
-    targets, curly quotes, odd spaces, letter case."""
-    text = unicodedata.normalize("NFKC", re.sub(r"[*_~`]|<[^<>]*>", "", _LINK.sub(r"\1", html.unescape(text))))
+    """`text` with straight quotes, single spaces, no invisible characters and one letter case."""
+    text = unicodedata.normalize("NFKC", text)
     text = "".join("'" if c in "\u2018\u2019\u02bc\u2032" else c for c in text if unicodedata.category(c) != "Cf")
     return " ".join(text.split()).casefold()
 
 
-_A_LINE = re.compile(r"(?:@\S{1,255}\s)?(" + "|".join(
-    re.escape(_plain(line)) for line in (WAIT_LINE, OVERDUE_LINE, OWNER_OVERDUE_LINE, LATE_LINE)) + ")")
+_LINES = {_plain(line) for line in (WAIT_LINE, OVERDUE_LINE, OWNER_OVERDUE_LINE, LATE_LINE)}
 OVERDUE_S, LATE_S = 20 * 60, 30 * 60
 # Older than this, an overdue line would only surprise the room: an update must not speak up for a backlog.
 TOO_OLD_S = 2 * 60 * 60
@@ -99,12 +117,11 @@ def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> str:
 
 
 def _line_in(task_file: Path) -> str:
-    """The one of these lines a message is, when it is nothing else; "" for any other. Words of the sender's own
-    beside it make it another message."""
-    words = re.sub(r"[*_~`]", "", own_words(task_file))
-    lead = _LEAD_LINK.match(words)
-    found = (_A_LINE.fullmatch(_plain(w)) for w in (words, words[lead.end() if lead else 0:]))
-    return next((m.group(1) for m in found if m), "")
+    """The one of these lines a message is, when it is nothing else but a mention before it; "" for any other. Words of
+    the sender's own beside it make it another message, a link's, a file's and those in brackets too."""
+    words = " ".join(_SHAPING.sub("", html.unescape(own_words(task_file))).split())
+    line = _plain(_without_mention(words))
+    return line if line in _LINES else ""
 
 
 def _from_an_agent(task_file: Path) -> bool:

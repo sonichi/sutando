@@ -64,13 +64,19 @@ def snippet(body: str) -> str:
 
 
 def own_words(task_file: Path) -> str:
-    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable."""
+    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable. A prefix or a
+    quote that names no address may be words of theirs, so it stays."""
     try:
         parsed = attested_headers(task_file.read_text(encoding="utf-8", errors="replace"))
     except OSError:
         return ""
     start = local_task_protocol.quoted_block_spans(parsed.body)[0]
-    lines = _split(parsed.body[start or 0:].strip())[1].splitlines()
+    text = parsed.body[start or 0:].strip()
+    head, rest = _split(text)
+    cut = text[:len(text) - len(rest)][len(head):]
+    named = [head.strip()[len("[AG2Space"):-1].strip()] if head else []
+    named += [cut.split("<", 1)[1].split(">", 1)[0]] if cut else []
+    lines = (rest if all(map(valid_mxid, named)) else text).splitlines()
     return next((s for line in lines if (s := line.strip()) and not s.startswith(">")), "")
 
 
