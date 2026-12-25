@@ -80,8 +80,9 @@ class Parse(unittest.TestCase):
             self.assertEqual([e["label"] for e in RM.offer(ws, "claude", "claude-opus-5-5", "fable")],
                              ["Sonnet 5 (1M context)", "Haiku 4.5"])
             self.assertEqual(RM.summary(ws, "claude", "claude-opus-5-5", "fable"),
-                             "This runtime offers: Default (Opus 5.5) · Opus 5.5 (in use) · Sonnet 5 (1M context) · "
-                             "Fable 5.1 (hit its limit) · Haiku 4.5.")
+                             "This runtime offers: Default (Opus 5.5) (may cost extra) · Opus 5.5 (may cost extra) (in use) · "
+                             "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) (hit its limit) · Haiku 4.5 (may cost extra).",
+                             "a row in words not known to be free says so")
 
 
 class Probe(unittest.TestCase):
@@ -394,8 +395,9 @@ class Refresh(Base):
         card = self.mgr.get(fresh.id)
         self.assertEqual(card.status, STATUS_PENDING)
         self.assertEqual([a.label for a in card.actions if a.id.startswith("switch_model:")],
-                         ["Switch to Sonnet 5 (1M context)", "Switch to Fable 5.1", "Switch to Haiku 4.5"])
-        self.assertIn("Opus 5.5 (in use)", card.message)
+                         ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)",
+                          "Switch to Haiku 4.5 (may cost extra)"])
+        self.assertIn("Opus 5.5 (may cost extra) (in use)", card.message)
         self.assertEqual(sent, [("/model", "Enter"), "Escape"])
 
     def test_the_monitor_tick_that_reads_its_own_picker_raises_no_picker_card(self):
