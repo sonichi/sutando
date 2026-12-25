@@ -52,7 +52,8 @@
 3 tests/ag2-sparrow-claude-code-account-card.test.py
 63 tests/ag2-sparrow-claude-code-account-remote-switch.test.py
 9 tests/ag2-sparrow-claude-code-account.test.py
-141 tests/ag2-sparrow-claude-code-connect.test.py
+75 tests/ag2-sparrow-claude-code-connect-part2.test.py
+75 tests/ag2-sparrow-claude-code-connect.test.py
 66 tests/ag2-sparrow-claude-code-install.test.py
 8 tests/ag2-sparrow-claude-code-isolated-turn.test.py
 20 tests/ag2-sparrow-claude-code-model-card.test.py
