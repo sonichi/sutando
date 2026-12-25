@@ -82,6 +82,11 @@ seconds and return as soon as work is available.
 { "tasks": [ { "id": "task-123", "task": "summarize this", "source": "...", ... }, ... ] }
 ```
 
+A poll may carry `max_tasks=<n>`: answer with at most that many tasks. The client sends `max_tasks=1` for ten
+minutes after a task answer that did not arrive whole, so that one long task cannot keep the others back on a
+connection that cuts long answers. A server may ignore it; then a short task served together with a long one is not
+sure to arrive.
+
 Return `{"tasks": []}` on long-poll timeout. The client uses an HTTP timeout of
 `wait + 10s`, so the server must respond within `wait` seconds.
 
@@ -425,6 +430,10 @@ no re-post. A retryable failure re-sends the stored payload, field included. The
 field name and value live in one
 place on the client: `RESULT_THREAD_FIELD` / `RESULT_THREAD_ASK` in
 `packages/ag2-sparrow/ag2_sparrow/delivery_core/provider_ag2space.py`.
+
+**The answer.** `200`, with a JSON object or an empty body. The relays AG2 operates always answer with an object, so
+an empty `200` from one of them means the body was lost on the way: the client sends the result again under the same
+id, and reports an uploaded file as possibly sent. From any other relay an empty `200` is the accept.
 
 ### `POST /v1/heartbeat`
 
@@ -912,7 +921,10 @@ The client resolves it locally: downloads the bytes (default 25 MB cap) and
 rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
 for `kind=m.image`) — the same inbound convention the other bridges use. Every
 marker in the body is resolved, up to 10 attempts per task (a failed fetch counts);
-any failure leaves that marker untouched.
+any failure leaves that marker untouched, and one line after the text names the file and asks the agent to have it
+sent again. A file is refused only when the connection shows a cut: fewer bytes than announced, a broken chunk, or an
+empty body. The marker's `size=<bytes>` is the sender's word and only raises a doubt: when it differs, or when neither
+it nor the answer says how many bytes there are, the file is kept and the line says that it may be incomplete.
 
 A marker inside the broker's quoted reply-context record is the replied-to
 message's media; only the record's `body` is scanned, never its other fields or the

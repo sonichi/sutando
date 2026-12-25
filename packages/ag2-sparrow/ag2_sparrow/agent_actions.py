@@ -5,6 +5,7 @@ relay's own origin only), then each call is one `tools/call` on the endpoint the
 kept on disk and no value of either token reaches an error text."""
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -79,7 +80,7 @@ class Client:
                 except urllib.error.HTTPError as e:
                     e.close()
                     status, reply = e.code, None
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             raise ActionError(f"{name} got no answer ({type(e).__name__})", transient=True) from None
         if reply is None:
             raise ActionError(f"{name} answered http {status}", code=f"http_{status}",
