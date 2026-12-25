@@ -2689,6 +2689,45 @@ def _handle_claude_local(task: dict):
     return out
 
 
+_CARD_ID_RE = re.compile(r"\bhitl_[A-Za-z0-9_-]+")
+# What the owner reads for a click the card did not take, by what the store or the gate said: the
+# whole sentence, in order, first match. None of the store's own words (transitions, revisions, ids).
+_CARD_SENTENCES = (
+    (("malformed action payload",), "That press didn't come through whole. Please press it again."),
+    (("not at owner tier", "only the owner may act", "no owner is configured"),
+     "Only the owner can answer this card."),
+    (("unknown action", "no requirement", "action for ", "vanished"), "I no longer have this card."),
+    (("already ", "is terminal"), "That click did not apply: it is already closed."),
+)
+_CARD_MOVED = ("illegal transition", "guard mismatch", "action against revision")
+
+
+def _plain_card_reason(reason: str) -> str:
+    """The reason a card click was rejected, in words an owner can read: the store's own wording
+    (transitions, revisions, ids) is never shown. A reason it has no words for keeps its text with
+    any card id taken out."""
+    low = reason.lower()
+    if any(n in low for n in _CARD_MOVED):
+        return "it has changed since you saw it"
+    if "another room" in low:
+        return "it belongs to another room"
+    for needles, sentence in _CARD_SENTENCES:
+        if any(n in low for n in needles):
+            return sentence.removeprefix("That click did not apply: ").rstrip(".")
+    return _CARD_ID_RE.sub("the card", reason)
+
+
+def _card_click_sentence(reason: str) -> "str | None":
+    """The whole sentence for a reason that has one of its own, else None."""
+    low = reason.lower()
+    if any(n in low for n in _CARD_MOVED) or "another room" in low:
+        return None
+    for needles, sentence in _CARD_SENTENCES:
+        if any(n in low for n in needles):
+            return sentence
+    return None
+
+
 def _hitl_control_body(hitl_out) -> str:
     """The control result closing a consumed click: a refusal or cancellation is the owner's to hear;
     applied and commit-unknown (consumed, reconciled by the launcher) send nothing."""
@@ -2697,11 +2736,16 @@ def _hitl_control_body(hitl_out) -> str:
         return (f"Recorded: keep waiting. The new card could not be raised yet ({out[len(REARM_PENDING):]}); "
                 "the launcher completes it at its next reconcile.")
     if out.startswith("refused:"):
-        return f"That click did not apply: {out[8:]}."
+        return _card_click_sentence(out[8:]) or f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
-        return f"That click did not apply: the card had already moved ({out[9:]}). Please use the current card."
+        why = out[9:]
+        if why.startswith("You already chose "):
+            return why
+        return (_card_click_sentence(why)
+                or f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). "
+                   "Please use the current card.")
     if out.startswith("cancelled:"):
-        return f"Cancelled: {out[10:]}"
+        return f"Cancelled: {_plain_card_reason(out[10:])}"
     return "[no-send]"
 
 
