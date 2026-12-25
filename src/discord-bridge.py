@@ -218,9 +218,9 @@ async def _note_empty_result(task_id: str, result_file) -> None:
     _empty_result_polls.pop(task_id, None)
     place, tier = pending_replies.get(task_id), resolve_route_tier(pending_task_tiers.get(task_id) or "unknown", TASKS_DIR, task_id)
     _note_failed_answer(place, task_id, tier, EmptyResultError(notice))
-    whose = "" if tier == "owner" else f" {_whose_answer(place, task_id)}"
-    if not unsent_message.note_as_message(RESULTS_DIR, "discord", task_id,
-                                          f"My answer{whose} came out empty, so there was nothing to send. Please ask me again."):
+    line = "My answer came out empty, so there was nothing to send. Please ask me again." if tier == "owner" else (
+        f"My answer {_whose_answer(place, task_id)} came out empty, so nothing was sent. They would have to ask me again.")
+    if not unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, line):
         return      # nobody would hear of it: it stays, and is counted anew
     # Pop every task-scoped map the normal-delivery cleanup pops, or the task
     # reports resolved while still visible to queue-health.
@@ -4849,6 +4849,14 @@ def _note_failed_answer(channel, task_id: str, task_tier: str, error: BaseExcept
         pass
 
 
+def _where(place) -> str:
+    """The place of an answer in words: a direct message has an id too, but Discord shows no name for it."""
+    if isinstance(place, discord.DMChannel):
+        return "in a direct message"
+    where = str(getattr(place, "id", ""))
+    return f"in <#{where}>" if re.fullmatch("[0-9]{1,20}", where) else ""
+
+
 def _whose_answer(place, task_id: str) -> str:
     """To whom an answer was, and where, as Discord shows a person and a channel by name."""
     found = find_task_file(TASKS_DIR, task_id) or local_task_protocol.find_archived_task(TASKS_DIR, task_id)
@@ -4856,11 +4864,8 @@ def _whose_answer(place, task_id: str) -> str:
         asker = local_task_protocol.parse_task_headers(found.read_text(errors="replace")).headers.get("user_id", "") if found else ""
     except OSError:
         asker = ""
-    who = f"to <@{asker}>" if str(asker).isdigit() else "to somebody"
-    if isinstance(place, discord.DMChannel):
-        return f"{who} in a direct message"
-    where = str(getattr(place, "id", ""))
-    return f"{who} in <#{where}>" if where.isdigit() else who
+    who = f"to <@{asker}>" if re.fullmatch("[0-9]{1,20}", str(asker)) else "to somebody"
+    return f"{who} {_where(place)}".rstrip()
 
 
 def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str = "unknown") -> "unsent_message.Send":
@@ -4875,10 +4880,13 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
             send.once("audit", lambda: result_audit.record(task_id, "failed", "discord"))
         what = next((fate for fate, words in unsent_message.SAID.items() if words == line), None)
         here = getattr(send.place, "id", None) == getattr(channel, "id", None)
-        if tier == "owner":
-            to_owner = line if here or what is None else unsent_message.about_an_answer(what, f"in <#{send.place.id}>")
+        whose = _whose_answer(send.place, task_id) if tier != "owner" else "" if here else _where(send.place)
+        if unsent_message.too_big(send.error):
+            line, to_owner = (unsent_message.about_a_big_file("discord", w) for w in ("", whose))
+        elif tier == "owner" and (here or what is None):
+            to_owner = line
         else:
-            to_owner = unsent_message.about_an_answer(what, _whose_answer(send.place, task_id))
+            to_owner = unsent_message.about_an_answer(what, whose)
         if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
             return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(

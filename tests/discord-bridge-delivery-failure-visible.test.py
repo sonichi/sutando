@@ -138,7 +138,8 @@ async def _exercise():
     return task_id, channel, events
 
 
-TECHNICAL = ("task-", "tier", "surface", "error", "413", "cut off", "boom", "⚠️", "did not see")
+TECHNICAL = ("task-", "tier", "surface", "error", "413", "cut off", "boom", "⚠️", "did not see", "payload")
+BIG = "A file with my answer was too big for Discord. Ask me if you want it another way."
 PART = "Part of my last message couldn't be sent. I still have the text, so ask me if you want it."
 
 
@@ -159,12 +160,12 @@ def _case_emit_channel_raises():
     bridge._emit_channel = lambda *_a, **_k: None
 
 
-def _failed(task_id, place, tier, fate, user_id="42", asked_in=None):
+def _failed(task_id, place, tier, fate, user_id="42", asked_in=None, error=None):
     answer = bridge.RESULTS_DIR / f"{task_id}.txt"
     answer.write_text("Here it is")
     (bridge.TASKS_DIR / f"{task_id}.txt").write_text(f"id: {task_id}\nsource: discord\nuser_id: {user_id}\naccess_tier: {tier}\ntask: hi\n")
     send = bridge._answer_send(task_id, asked_in or place, answer, tier=tier)
-    send.error, send.place = RuntimeError("cut off"), place
+    send.error, send.place = error or RuntimeError("cut off"), place
     assert send.start() and send.end(fate) is True
     said = sorted(p.read_text().strip() for p in bridge.RESULTS_DIR.glob(f"proactive-not-sent-{task_id}*"))
     for words in said:
@@ -187,8 +188,26 @@ def _case_who_hears_what():
     assert _failed("task-104", desk, "owner", fate.PARTLY) == [f"{lead}{PART}"], "once, where he asked"
     assert _failed("task-109", desk, "owner", fate.PARTLY, asked_in=dm) == sorted([
         f"{lead}{PART}", "Part of my answer in <#123456789012345678> couldn't be sent. I still have the text, so ask me if you want it."])
+    assert _failed("task-113", dm, "owner", fate.PARTLY, asked_in=desk) == [
+        "Part of my answer in a direct message couldn't be sent. I still have the text, so ask me if you want it."]
+    assert _failed("task-114", dm, "owner", fate.UNCONFIRMED, asked_in=desk) == [
+        "I couldn't confirm that my answer in a direct message arrived. I still have the text, so ask me if you want it."]
     assert _failed("task-105", dm, "owner", fate.PARTLY) == [PART]
     assert _failed("task-106", dm, "owner", fate.REFUSED) == [bridge.unsent_message.given_up("discord")]
+
+
+def _case_a_file_that_is_too_big():
+    """Known by the status of the refusal, never by its words."""
+    fate, desk, dm = bridge.Fate, types.SimpleNamespace(id=99), _RejectingDM()
+    big, words_only = RuntimeError("no"), RuntimeError("413 Payload Too Large")
+    big.status = 413
+    whole = "[channel: 99]\n" + BIG
+    assert _failed("task-115", dm, "owner", fate.PARTLY, error=big) == [BIG]
+    assert _failed("task-116", dm, "owner", fate.REFUSED, error=big) == [BIG]
+    assert _failed("task-117", desk, "owner", fate.PARTLY, error=big) == [whole]
+    assert _failed("task-118", desk, "team", fate.PARTLY, error=big) == sorted([
+        whole, "A file with my answer to <@42> in <#99> was too big for Discord. Ask me if you want it another way."])
+    assert _failed("task-119", dm, "owner", fate.PARTLY, error=words_only) == [PART]
 
 
 def _case_whose_answer_when_the_task_is_put_away_or_cannot_be_read():
@@ -200,11 +219,15 @@ def _case_whose_answer_when_the_task_is_put_away_or_cannot_be_read():
     (bridge.TASKS_DIR / "task-111.txt").mkdir()
     assert bridge._whose_answer(desk, "task-111") == "to somebody in <#99>"
     assert bridge._whose_answer(None, "task-112") == "to somebody"
+    for odd in ("²", "٤٢", "1" * 21, "42>"):
+        (bridge.TASKS_DIR / "task-120.txt").write_text(f"id: task-120\nuser_id: {odd}\ntask: hi\n")
+        assert bridge._whose_answer(desk, "task-120") == "to somebody in <#99>", odd
+        assert bridge._where(types.SimpleNamespace(id=odd)) == "", odd
 
 
 def _case_empty_answer():
     for task_id, tier, want in (("task-107", "owner", "My answer came out empty, so there was nothing to send. Please ask me again."),
-                                ("task-108", "team", "My answer to <@42> in <#99> came out empty, so there was nothing to send. Please ask me again.")):
+                                ("task-108", "team", "My answer to <@42> in <#99> came out empty, so nothing was sent. They would have to ask me again.")):
         answer = bridge.RESULTS_DIR / f"{task_id}.txt"
         answer.write_text("")
         (bridge.TASKS_DIR / f"{task_id}.txt").write_text(f"id: {task_id}\nsource: discord\nuser_id: 42\naccess_tier: {tier}\ntask: hi\n")
@@ -235,6 +258,7 @@ def main():
     _case_emit_channel_raises()
     _case_who_hears_what()
     _case_empty_answer()
+    _case_a_file_that_is_too_big()
     _case_whose_answer_when_the_task_is_put_away_or_cannot_be_read()
 
     print("PASS — Discord attachment failures are visible, audited, and observable")

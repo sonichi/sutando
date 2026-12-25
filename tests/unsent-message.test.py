@@ -1388,7 +1388,7 @@ class Discord(Base):
                 with mock.patch.object(db, "_is_path_sendable", lambda p: True):
                     self.life(way, 8)
                 self.assertEqual((self.said().count("The answer"), len([k for k in self.kept() if "The answer" in k])), (1, 1))
-                self.assertIn("Part of my last message", self.told()[0])
+                self.assertIn("Part of my last message" if way == "own" else "was too big for Discord", self.told()[0])
 
     def test_an_answer_that_is_there_is_delivered_even_if_the_note_about_it_breaks(self):
         self.way("answer")
