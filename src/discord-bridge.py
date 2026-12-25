@@ -6315,7 +6315,7 @@ def _send_cli_body(argv: list) -> str:
     if len(argv) < 2:
         raise SystemExit("ERROR: --body-file requires a path")
     if len(argv) > 2:
-        raise SystemExit("ERROR: --body-file takes the whole body; give nothing after its path")
+        raise SystemExit("ERROR: --body-file takes the body; drop the words after its path")
     body = _read_body_file(argv[1])
     if not body.strip():
         raise SystemExit("ERROR: the --body-file is empty — refusing to send")

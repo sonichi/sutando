@@ -98,7 +98,7 @@ class Refused(unittest.TestCase):
                                ("skills/bot2bot-post/post.py", ["done"])):
                 with self.subTest(file=file, lead=lead):
                     done = self.run_file(SRC.parent / file, [*lead, "--body-file", str(body), TOKEN, MESSAGE], d, **env)
-                    self.assertEqual((done.returncode, "nothing after its path" in done.stderr), (1, True), done.stderr)
+                    self.assertEqual((done.returncode, "drop the words after its path" in done.stderr), (1, True), done.stderr)
                     self.assertEqual(self.run_file(SRC.parent / file, [*lead, "--body-file", str(body)], d, **env).returncode, 9,
                                      "without the extra words it goes on to send")
             self.assertEqual(self.run_file(SRC.parent / "skills/bot2bot-post/post.py", [TOKEN, MESSAGE], d, **env).returncode, 1)

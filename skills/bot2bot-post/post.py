@@ -293,7 +293,7 @@ def main():
         if len(argv) < 3:
             sys.exit("ERROR: --body-file requires a path")
         if len(argv) > 3:
-            sys.exit("ERROR: --body-file takes the whole body; give nothing after its path")
+            sys.exit("ERROR: --body-file takes the body; drop the words after its path")
         kind = argv[0]
         text = _read_body_file(argv[2])
         if not text.strip():
