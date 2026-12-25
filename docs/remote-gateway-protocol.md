@@ -970,9 +970,15 @@ that text lands is the broker's decision, made after the result is accepted, so 
 file uploaded ahead of it would be posted in a room its reply was sent away from.
 Each file is reported in the text instead, by file name only:
 `[attachment not sent: <file name> (a redirected reply carries no files; ask for it
-in this room)]`. Every other `[attachment not sent: …]` note on such a result names the
-file only as well, including when no origin room is recorded for the task, because the
-text is read in another room. A redirect that names the task's own room uploads as before;
+in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
+the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
+what became of it goes to `state/remote-result-files[.<instance>].json` from before the upload until
+the result is delivered, and a restart does not repeat it. The entry of a result that was given up on stays for
+30 days, so requeueing that result does not send its files again; at most 1000 entries are kept. After a 5xx, a `408`, a timeout, a broken
+or empty answer or a crash during the upload, the text says
+`[attachment <file name>: I couldn't confirm that the file arrived]`. Only when no connection was made
+at all is the file tried again, with the text held back, on the result's own schedule (up to 24 hours).
+A redirect that names the task's own room uploads as before;
 the comparison is on the room id as written, so a redirect that names that room any other
 way (by an alias, say) counts as another room and its files are held back too. A
 task the server marked with a `signal` object instead uploads against its own

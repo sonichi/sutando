@@ -226,7 +226,7 @@ def room_refused_sender(e: urllib.error.HTTPError) -> bool:
     return is_room_membership_refusal(e.code, buffered.getvalue())
 
 
-def _never_connected(exc: BaseException) -> bool:
+def never_connected(exc: BaseException) -> bool:
     """A failure urllib can only raise before the request was written: no connection was made."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
@@ -270,7 +270,7 @@ class AG2SpaceRoomMessageProvider:
                 raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
             raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
-            if _never_connected(e):
+            if never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
         if room_response_refused(resp):

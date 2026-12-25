@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""A reply's file reaches its room at most once, whatever fails or restarts, and the reply says what
+is known about it by its name alone, never by a path of this machine."""
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+from ag2_sparrow import outbox, remote_gateway_bridge as gw  # noqa: E402
+
+ROOM, TID = "!room:example.org", "task-1"
+START = 1_800_013_800.0
+UNSURE = "[attachment plan.txt: I couldn't confirm that the file arrived]"
+
+
+class Crash(BaseException):
+    pass
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://gateway.invalid", code, "x", {}, io.BytesIO(b"{}"))
+
+
+class Gateway:
+    """Posts every upload it gets, as the real one does; recognises a result by its id."""
+
+    def __init__(self):
+        self.upload = self.result = None        # what the call raises, or {} for an empty answer
+        self.lands = False
+        self.files, self.tries, self.replies = [], 0, {}
+
+    def request(self, method, path, payload=None, **_kw):
+        media = path.endswith("/media")
+        trouble = self.upload if media else self.result
+        self.tries += media
+        if trouble is None or self.lands:
+            if media:
+                self.files.append(payload["filename"])
+            else:
+                self.replies.setdefault(payload["id"], payload["body"])
+        if isinstance(trouble, BaseException):
+            raise trouble
+        return {"ok": True} if trouble is None else trouble
+
+
+class SentOnce(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.results, self.tasks, self.state = (self.root / d for d in ("results", "tasks", "state"))
+        for d in (self.results, self.tasks, self.state):
+            d.mkdir()
+        self.now, self.server, self.logs = START, Gateway(), []
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, value in dict(
+                RESULTS_DIR=self.results, ARCHIVE_RESULTS_DIR=self.results / "archive",
+                UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", TASKS_DIR=self.tasks,
+                _STATE=self.state, DEDUP_ALIAS_FILE=self.state / "aliases.json",
+                TASK_ROOMS_FILE=self.state / "rooms.json", TASK_MEDIA_FILE=self.state / "media.json",
+                INFLIGHT_FILE=self.state / "inflight.json", ACK_FIRST_FILE=self.state / "ack-first.json",
+                LOST_REPLIES_FILE=self.state / "lost.json", RESULT_FILES_FILE=self.state / "files.json",
+                GATEWAY_STATUS_FILE=self.state / "status.json",
+                GATEWAY_INSTANCE="", _INST_SUFFIX="", _DELIVERY_CORE=None, _RELAY_CORE=None,
+                _req=self.server.request, _log=self.logs.append, _empty_is_lost=lambda: True,
+                is_path_sendable=lambda _p: True, _UPLOAD_WAITS={}).items():
+            stack.enter_context(patch.object(gw, name, value))
+        stack.enter_context(patch.object(outbox, "_activity_completed", return_value=None))
+        stack.enter_context(patch.object(time, "time", lambda: self.now))
+        self.restart()
+
+    def restart(self):
+        gw._DELIVERY_CORE = None
+        gw._UPLOAD_WAITS.clear()
+        gw._delivery_core().backend.clock = lambda: self.now
+
+    def reply(self, body="Here it is", tid=TID, name="plan.txt"):
+        (self.tasks / f"{tid}.txt").write_text(
+            f"id: {tid}\nsource: ag2space\nchannel_id: {ROOM}\ntask: Send me the plan\naccess_tier: owner\n")
+        gw._record_task_room(tid, ROOM)
+        self.file = self.root / "secret folder" / name
+        self.file.parent.mkdir(exist_ok=True)
+        self.file.write_text("the plan")
+        path = self.results / f"{tid}.txt"
+        path.write_text(f"{body}\n[file: {self.file}]")
+        os.utime(path, (self.now, self.now))
+
+    def passes(self, n, step=5.0, restart=False, tid=TID):
+        for _ in range(n):
+            with contextlib.suppress(Crash):
+                gw._post_ready_results({tid})
+            self.now += step
+            if restart:
+                self.restart()
+
+    def test_an_upload_in_doubt_is_never_repeated_and_the_reply_says_so(self):
+        doubts = [http_error(500), http_error(503), http_error(408), TimeoutError("cut"), {},
+                  urllib.error.URLError(TimeoutError("cut")), ConnectionResetError(), Crash(),
+                  http.client.IncompleteRead(b""), json.JSONDecodeError("x", "", 0)]
+        for n, doubt in enumerate(doubts):
+            for lands in (True, False):
+                for restart in (True, False):
+                    with self.subTest(doubt=repr(doubt), lands=lands, restart=restart):
+                        tid = f"task-{n}{lands}{restart}".lower()
+                        self.server.files, self.server.tries = [], 0
+                        self.reply(tid=tid)
+                        self.server.upload, self.server.lands = doubt, lands
+                        self.server.result = http_error(503) if not isinstance(doubt, Crash) else None
+                        self.passes(3, restart=restart, tid=tid)
+                        self.server.upload = self.server.result = None
+                        self.passes(4, step=60.0, restart=restart, tid=tid)
+                        self.assertEqual(self.server.tries, 1)
+                        self.assertEqual(len(self.server.files), int(lands))
+                        self.assertEqual(self.server.replies[tid], f"Here it is\n{UNSURE}")
+
+    def test_a_sent_file_stays_sent_while_its_text_fails_over_restarts(self):
+        self.reply()
+        self.server.result = http_error(503)
+        self.passes(8, step=30.0, restart=True)
+        self.assertEqual(self.server.replies, {})
+        self.server.result = None
+        self.passes(5, step=300.0, restart=True)
+        self.assertEqual(self.server.files, ["plan.txt"])
+        self.assertEqual(self.server.replies, {TID: "Here it is"})
+        self.assertEqual(json.loads(gw.RESULT_FILES_FILE.read_text()), {}, "the list outlived its reply")
+
+    def test_with_no_connection_the_reply_waits_and_the_file_still_arrives(self):
+        for trouble in (urllib.error.URLError(ConnectionRefusedError()), urllib.error.URLError(socket.gaierror())):
+            with self.subTest(trouble=repr(trouble)):
+                self.server.files, self.server.tries, self.server.replies = [], 0, {}
+                gw._DELIVERY_CORE, tid = None, f"task-{type(trouble.reason).__name__}".lower()
+                self.restart()
+                self.reply(tid=tid)
+                self.server.upload = self.server.result = trouble
+                self.passes(720, tid=tid)
+                self.assertEqual((self.server.files, self.server.replies), ([], {}))
+                self.assertLessEqual(self.server.tries, 14, "an hour without a server is tried with growing pauses")
+                self.server.upload = self.server.result = None
+                self.passes(200, tid=tid)
+                self.assertEqual(self.server.files, ["plan.txt"])
+                self.assertIn("Here it is", self.server.replies[tid])
+                self.assertNotIn("attachment", self.server.replies[tid])
+
+    def test_a_file_the_server_could_not_be_reached_for_all_day_does_not_hold_the_text(self):
+        self.reply()
+        self.server.upload = urllib.error.URLError(ConnectionRefusedError())
+        self.passes(300, step=300.0)
+        self.assertIn("[attachment not sent: plan.txt (the server could not be reached)]", self.server.replies[TID])
+
+    def test_no_note_names_a_local_path(self):
+        self.server.upload = http_error(413)
+        self.reply()
+        self.passes(1)
+        self.assertEqual(self.server.replies[TID], "Here it is\n[attachment not sent: plan.txt (HTTP 413)]")
+        for n, why in enumerate(("missing", "folder", "refused", "no room")):
+            with self.subTest(why=why):
+                tid = f"task-local{n}"
+                self.reply(tid=tid)
+                if why in ("missing", "folder"):
+                    self.file.unlink()
+                if why == "folder":
+                    self.file.mkdir()
+                if why == "no room":
+                    gw._forget_task_room(tid)
+                with patch.object(gw, "is_path_sendable", lambda _p, why=why: why != "refused"):
+                    self.passes(1, tid=tid)
+                if why == "folder":
+                    self.file.rmdir()
+                self.assertIn("[attachment not sent: plan.txt (", self.server.replies[tid])
+                self.assertNotIn("/", self.server.replies[tid])
+        self.assertEqual(self.server.tries, 1)
+
+    def test_another_reply_under_the_same_id_sends_its_own_file(self):
+        self.reply()
+        self.server.result = http_error(503)
+        self.passes(1)
+        self.assertEqual(gw._result_files(TID, "another reply"), {})
+        self.assertEqual(self.server.files, ["plan.txt"])
+
+    def test_a_result_given_up_on_and_requeued_does_not_send_its_file_again(self):
+        self.reply()
+        self.server.result = http_error(503)
+        self.passes(300, step=300.0)
+        root = gw._delivery_core().backend.root
+        self.assertEqual(outbox.item_status(root, TID), "PARKED")
+        (kept,) = (self.results / "undelivered").glob(f"{TID}-*.txt")
+        kept.rename(self.results / f"{TID}.txt")
+        outbox.requeue_item_with_epoch(root, TID, reset_attempts=True, operator="t", reason="asked")
+        self.server.result = None
+        self.restart()
+        self.passes(3)
+        self.assertIn("Here it is", self.server.replies[TID])
+        self.assertEqual(self.server.files, ["plan.txt"])
+
+    def test_nothing_is_uploaded_while_the_list_cannot_be_read_or_written(self):
+        self.reply()
+        with patch.object(gw, "_durable_write", lambda path, text: False):
+            self.passes(3)
+        gw.RESULT_FILES_FILE.mkdir()                    # reading it is an OSError
+        self.passes(3)
+        self.assertEqual((self.server.tries, self.server.replies), (0, {}))
+        gw.RESULT_FILES_FILE.rmdir()
+        self.passes(2)
+        self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {TID: "Here it is"}))
+
+    def test_results_with_the_same_file_name_do_not_mix_and_the_list_is_bounded(self):
+        self.reply(tid="task-a")
+        self.server.result = http_error(503)
+        self.passes(1, tid="task-a")
+        self.reply(tid="task-b")
+        self.passes(1, tid="task-b")
+        self.assertEqual(self.server.files, ["plan.txt", "plan.txt"])
+        for n in range(3):
+            with patch.object(gw, "_RESULT_FILES_KEPT", 2):
+                gw._note_result_file(f"task-{n}", "d", "/x", "sent")
+        self.assertLessEqual(len(gw._load_result_files()), 3)
+
+    def test_a_reason_that_still_names_a_folder_is_not_shown(self):
+        self.assertEqual(gw._attachment_note("/a/plan.txt", "read failed: /private/a/other"),
+                         "[attachment not sent: plan.txt (it could not be read)]")
+
+    def test_a_damaged_list_does_not_stop_a_reply(self):
+        for damage in ("{", "[]", '{"task-1": 5}', '{"task-1": {"result": 1, "files": []}}', '{"task-1": {"at": "x"}}'):
+            with self.subTest(damage=damage):
+                self.server.replies, tid = {}, f"task-dam{abs(hash(damage)) % 10**6}"
+                gw.RESULT_FILES_FILE.write_text(damage.replace("task-1", tid))
+                self.reply(tid=tid)
+                self.passes(2, tid=tid)
+                self.assertEqual(self.server.replies, {tid: "Here it is"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

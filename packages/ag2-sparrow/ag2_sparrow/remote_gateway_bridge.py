@@ -363,7 +363,7 @@ from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, never_connected, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
                                               RESULT_THREAD_FIELD)
@@ -532,6 +532,8 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 # Broker id -> the local id it was published under, for each task served with `ack_first`.
 # A file of its own: an older bridge prunes the media sidecar when it settles a task.
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
+# What became of each file of a result not yet delivered, so no restart uploads one again.
+RESULT_FILES_FILE = _STATE / f"remote-result-files{_INST_SUFFIX}.json"
 # Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
@@ -9838,6 +9840,9 @@ def _attachment_refusal(reason: str) -> str:
 # The upload got through and its answer did not: sent again on every pass, it would arrive again each time.
 _BROKEN_ANSWER = (http.client.HTTPException, ConnectionError, ValueError)
 _MAYBE_SENT = "it may have been sent: the answer to the upload did not arrive whole"
+# No request left this machine: the one failure after which a room upload is safe to repeat, since
+# the server gives every upload a new event and recognises none as a repeat.
+_NOT_CONNECTED = "the server could not be reached"
 
 
 def _empty_is_lost() -> bool:
@@ -9848,7 +9853,8 @@ def _empty_is_lost() -> bool:
 
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
-    media endpoint. Returns (ok, reason)."""
+    media endpoint. Returns (ok, reason): `_NOT_CONNECTED` when nothing was sent, `_MAYBE_SENT` when
+    the file may be in the room, a 5xx included, else a definite refusal."""
     name, content_b64, reason = _read_attachment(path_str)
     if reason:
         return False, reason
@@ -9857,11 +9863,9 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         answer = _req("POST", f"/v1/rooms/{safe_room}/media",
                       {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
-        return False, f"HTTP {e.code}"
-    except (urllib.error.URLError, TimeoutError) as e:
-        return False, f"network error: {e}"
-    except _BROKEN_ANSWER:
-        return False, _MAYBE_SENT
+        return False, _MAYBE_SENT if e.code >= 500 or e.code == 408 else f"HTTP {e.code}"
+    except (urllib.error.URLError, TimeoutError, *_BROKEN_ANSWER) as e:
+        return False, _NOT_CONNECTED if never_connected(e) else _MAYBE_SENT
     return (True, "") if answer or not _empty_is_lost() else (False, _MAYBE_SENT)
 
 
@@ -11058,8 +11062,110 @@ def _save_inflight(inflight: set[str]) -> bool:
         return _durable_write(INFLIGHT_FILE, json.dumps(sorted(inflight)))
 
 
-# (tid, path) pairs already uploaded this process — result-POST retry guard.
+# (tid, path) pairs of Signal tasks already uploaded this process: their route recognises a repeat.
 _uploaded_attachments: set[tuple[str, str]] = set()
+
+# A result's room uploads, kept from before each one until the result is delivered. One given up on
+# keeps its entry until it ages out: a person may still requeue that result.
+_FILE_STARTED, _FILE_SENT = "started", "sent"
+_RESULT_FILES_MUTEX = threading.Lock()
+_RESULT_FILES_KEPT_S = 30 * 86400.0
+_RESULT_FILES_KEPT = 1000
+# tid -> (failed connections, when the next upload may be tried)
+_UPLOAD_WAITS: "dict[str, tuple[int, float]]" = {}
+
+
+def _load_result_files() -> "dict | None":
+    """tid -> its entry; None when the file is there and could not be read, so nothing is judged by it."""
+    try:
+        doc = json.loads(RESULT_FILES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        _log_backoff(("result-files",), f"the list of uploaded files was not read ({diagnostics.describe(e)})")
+        return {} if isinstance(e, ValueError) else None
+    return {k: v for k, v in doc.items() if isinstance(v, dict) and isinstance(v.get("at"), (int, float))
+            and isinstance(v.get("files"), dict)} if isinstance(doc, dict) else {}
+
+
+def _result_files(tid: str, digest: str) -> "dict[str, str] | None":
+    """path -> what became of it, for the result with this digest: another text under the same id
+    is another reply, whose files are its own. None when that cannot be read now."""
+    with _RESULT_FILES_MUTEX:
+        doc = _load_result_files()
+    if doc is None:
+        return None
+    entry = doc.get(tid) or {}
+    return dict(entry["files"]) if entry.get("result") == digest else {}
+
+
+def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None") -> bool:
+    """Durably record `outcome` for one file; None takes the mark back (nothing was sent)."""
+    with _RESULT_FILES_MUTEX:
+        now, held = time.time(), _load_result_files()
+        if held is None:
+            return False
+        newest = sorted(held.items(), key=lambda e: e[1]["at"])[-_RESULT_FILES_KEPT:]
+        doc = {k: v for k, v in newest if now - v["at"] < _RESULT_FILES_KEPT_S}
+        entry = doc.get(tid) or {}
+        files = dict(entry["files"]) if entry.get("result") == digest else {}
+        files.pop(path, None)
+        if outcome is not None:
+            files[path] = outcome
+        doc[tid] = {"result": digest, "at": now, "files": files}
+        if not files:
+            del doc[tid]
+        return _durable_write(RESULT_FILES_FILE, json.dumps(doc, sort_keys=True))
+
+
+def _forget_result_files(tid: str) -> None:
+    _UPLOAD_WAITS.pop(tid, None)
+    with _RESULT_FILES_MUTEX:
+        doc = _load_result_files()
+        if doc and doc.pop(tid, None) is not None:
+            _durable_write(RESULT_FILES_FILE, json.dumps(doc, sort_keys=True))
+
+
+def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str) -> "tuple[str, str]":
+    """("ok"|"note"|"defer", reason) for one file of a result, sent to the room at most once. The
+    mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
+    files = _result_files(tid, digest)
+    if files is None:
+        return "defer", "what became of it could not be read"
+    known = files.get(path)
+    if known == _FILE_SENT:
+        return "ok", ""
+    if known is not None:
+        return "note", _MAYBE_SENT if known == _FILE_STARTED else known
+    failures, due = _UPLOAD_WAITS.get(tid, (0, 0.0))
+    if time.time() < due:
+        return "defer", _NOT_CONNECTED
+    if not _note_result_file(tid, digest, path, _FILE_STARTED):
+        return "defer", "its upload could not be recorded first"
+    ok, reason = _upload_attachment(room, path)
+    if not ok and reason == _NOT_CONNECTED:
+        _note_result_file(tid, digest, path, None)
+        first = _first_send_attempt(tid, rfile)
+        if first is None or time.time() - first < REPLY_RETRY.window_s:
+            _UPLOAD_WAITS[tid] = (failures + 1, time.time() + min(
+                REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)))
+            return "defer", reason
+    _UPLOAD_WAITS.pop(tid, None)
+    _note_result_file(tid, digest, path, _FILE_SENT if ok else reason)
+    return ("ok", "") if ok else ("note", reason)
+
+
+def _attachment_note(path: str, reason: str) -> str:
+    """The line a reply carries about a file that is not known to have arrived. A room reads it, so
+    it names the file and never where it lies on this machine."""
+    name = os.path.basename(str(path).rstrip("/\\").replace("\\", "/")) or "(unnamed file)"
+    if reason == _MAYBE_SENT:
+        return f"[attachment {name}: I couldn't confirm that the file arrived]"
+    for shown in filter(None, (resolve_attachment_path(path), path.strip())):
+        reason = reason.replace(shown, name)
+    if "/" in reason or "\\" in reason:
+        reason = "it could not be read"
+    return f"[attachment not sent: {name} ({reason})]"
 
 
 def _holder_delivery_state(holder_id: str) -> str:
@@ -12853,12 +12959,13 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
+        digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
         sent = 0
         deferred = False
         for ordinal, fp in enumerate(attaches):
             # Uploads happen before the result POST (so failures can be
             # annotated in-band); if that POST then fails and this loop
-            if (tid, fp) in _uploaded_attachments:
+            if task_media and (tid, fp) in _uploaded_attachments:
                 sent += 1
                 continue
             if task_media:
@@ -12868,26 +12975,25 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 # The broker sends this text to the room it names, once the result is accepted:
                 # no file goes to this room.
                 status, reason = "note", _REDIRECTED_NO_FILES
+            elif room:
+                status, reason = _upload_result_file(tid, digest, rfile, room, fp)
             else:
-                ok, reason = (_upload_attachment(room, fp) if room
-                              else (False, "origin room unknown"))
-                status = "ok" if ok else "note"
+                status, reason = "note", "origin room unknown"
             if status == "defer":
                 # A retryable upload failure holds the whole result: the next
                 # scan re-offers the same wire id, ordinal and bytes.
-                _log(f"attachment deferred for {tid}: {fp} ({reason})")
+                _log_backoff((tid, "attachment-deferred"), f"attachment deferred for {tid}: {fp} ({reason})")
                 deferred = True
                 break
             if status == "ok":
                 sent += 1
-                _uploaded_attachments.add((tid, fp))
+                if task_media:
+                    _uploaded_attachments.add((tid, fp))
                 _log(f"attached {fp} for {tid}")
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                # Read in another room, the note names the file and no local path.
-                shown = team_result_guard.attachment_notice_name(fp, None) if away else fp
-                out_body += f"\n[attachment not sent: {shown} ({reason})]"
+                out_body += f"\n{_attachment_note(fp, reason)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
@@ -12910,6 +13016,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         _inflight_discard(inflight, tid)
         _forget_task_room(tid)
         _forget_task_media(tid)
+        _forget_result_files(tid)
         _forget_ack_first(_wire)
         _forget_relay_counts(_wire, tid)
         _forget_dedup_alias(tid)
