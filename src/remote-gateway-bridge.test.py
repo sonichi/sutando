@@ -2563,7 +2563,7 @@ def main() -> int:
     # 6. inbound media marker → local file rewrite (network mocked)
     fetched = []
     real_download = rtc._download_bytes
-    rtc._download_bytes = lambda url, headers, cap: (fetched.append((url, dict(headers))) or b"PNGBYTES")
+    rtc._download_bytes = lambda url, headers, cap, size=0: (fetched.append((url, dict(headers))) or b"PNGBYTES")
     body = rtc._maybe_fetch_media(
         f"[{rtc.MEDIA_MARKER_TAG}: {os.environ['REMOTE_TASK_URL']}/v1/media/s.space/abc "
         "mime=image/png name=shot.png kind=m.image] look at this")
@@ -2593,7 +2593,7 @@ def main() -> int:
     # 6b. credential ROUTING is exact-origin, never prefix/substring
     #     (review 2026-07-03: lookalike hosts must not receive bearers)
     fetched.clear()
-    rtc._download_bytes = lambda url, headers, cap: (fetched.append((url, dict(headers))) or b"X")
+    rtc._download_bytes = lambda url, headers, cap, size=0: (fetched.append((url, dict(headers))) or b"X")
     gw = os.environ["REMOTE_TASK_URL"]  # http://127.0.0.1:<port>
     out = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1.evil.example/v1/media/s.space/p name=a.bin]")
     check(not fetched and f"[{rtc.MEDIA_MARKER_TAG}:" in out, "lookalike gateway host is never fetched")
@@ -2667,7 +2667,7 @@ def main() -> int:
 
     # 6e. malformed media URLs never crash task intake (drop-in-safe)
     #     (re-review 2026-07-03: `.port` raises ValueError at ACCESS time)
-    rtc._download_bytes = lambda url, headers, cap: b"X"
+    rtc._download_bytes = lambda url, headers, cap, size=0: b"X"
     for bad in ("https://127.0.0.1:bad/media/p", "https://hs.example:bad/_matrix/media/v3/download/hs/id",
                 "https://[broken/media/p"):
         try:
@@ -2748,7 +2748,7 @@ def main() -> int:
     STATE["force_media_redirect"] = False
 
     # 6d. same-name saves in the same instant get distinct files (mkstemp)
-    rtc._download_bytes = lambda url, headers, cap: b"A"
+    rtc._download_bytes = lambda url, headers, cap, size=0: b"A"
     b1 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/v1/media/s.space/m name=dup.bin]")
     b2 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/v1/media/s.space/m name=dup.bin]")
     p1 = re.search(r"\[File attached: ([^\]]+)\]", b1).group(1)

@@ -996,8 +996,8 @@ class Budget(unittest.TestCase):
         def slow(*a, **k):
             raise TimeoutError("read timed out")
         with mock.patch.object(m, "_download_bytes", slow):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
-                             "a long-running bridge's failed fetch adds nothing")
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", ""),
+                             "a long-running bridge has no deadline of its own to name")
             m._PASS.update(media_deadline=time.monotonic() + 5)
             self.addCleanup(m._PASS.update, media_deadline=None)
             out = m._maybe_fetch_media(f"look {marker}")
@@ -1005,8 +1005,8 @@ class Budget(unittest.TestCase):
         self.assertTrue(out.endswith(m._cut_media_note("")))
         with mock.patch.object(m, "_download_bytes",
                                side_effect=urllib.error.URLError(ConnectionRefusedError(61, "refused"))):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
-                             "only a cut-off download gets the note")
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", ""),
+                             "only a cut-off download is said to have run out of time")
 
     def test_a_timed_out_poll_keeps_the_last_good_poll_and_an_answer_advances_it(self):
         m = load_bridge(self.base)

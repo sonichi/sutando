@@ -921,7 +921,10 @@ The client resolves it locally: downloads the bytes (default 25 MB cap) and
 rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
 for `kind=m.image`) — the same inbound convention the other bridges use. Every
 marker in the body is resolved, up to 10 attempts per task (a failed fetch counts);
-any failure leaves that marker untouched.
+any failure leaves that marker untouched, and one line after the text names the file and asks the agent to have it
+sent again. A `size=<bytes>` in the marker decides whether the file is whole: fewer bytes are refused, and an answer
+that announces no length and isn't chunked is kept only when it has exactly that many. Without a `size`, such an
+answer is refused, since a cut in it would not show.
 
 A marker inside the broker's quoted reply-context record is the replied-to
 message's media; only the record's `body` is scanned, never its other fields or the

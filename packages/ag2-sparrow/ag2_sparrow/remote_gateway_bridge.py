@@ -7297,13 +7297,18 @@ def _media_route(url: str) -> "str | None":
     return None
 
 
-def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
+class _MediaCut(ValueError):
+    """A download that is not the whole file; its text says why, in words fit for the log."""
+
+
+def _download_bytes(url: str, headers: dict, cap: int, size: int = 0) -> bytes:
     """GET raw bytes with an explicit size cap (reads cap+1 then rejects if
     over, so a missing/lying Content-Length can't OOM us). When an
     Authorization header is present, redirects are NOT followed — a
     gateway-controlled URL must not bounce our bearer to another host — and a
     3xx is treated as a FAILURE (raise) so the redirect page's body is never
-    saved as if it were the media. Redirects are never followed, credentials or not."""
+    saved as if it were the media. Redirects are never followed, credentials or not. `size` is what the
+    message says the file has, 0 when it says nothing: it shows a cut that the answer itself does not."""
     with gateway_instance.gateway_call(url):  # a gateway-supplied URL, maybe under the gateway's
         req = urllib.request.Request(url, method="GET")
         for k, v in headers.items():
@@ -7319,25 +7324,29 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
                 status = getattr(resp, "status", 200)
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
-                _refuse_unbounded(resp)
-                data = resp.read(cap + 1)
+                data, bounded = resp.read(cap + 1), _is_bounded(resp)
                 announced = _announced_length(resp)
         else:
-            data, announced = _download_by(req, _NoRedirect, timeout, end, cap + 1), None  # it raises on a short body
+            data, bounded = _download_by(req, _NoRedirect, timeout, end, cap + 1)
+            announced = None  # it raises on a short body
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
     # read(amt) returns a short body without raising when the connection ends early.
     if announced is not None and len(data) < announced:
-        raise ValueError(f"media body is short: {len(data)} of {announced} bytes")
+        raise _MediaCut(f"{len(data)} of {announced} announced bytes arrived")
+    if len(data) < size:
+        raise _MediaCut(f"{len(data)} bytes arrived, the message says the file has {size}")
     if not data:
-        raise ValueError("media body is empty")
+        raise _MediaCut("an empty answer")
+    if not bounded and len(data) != size:
+        # Such a body ends wherever the connection does, so nothing but the size tells a whole one from a cut one.
+        raise _MediaCut(f"{len(data)} bytes arrived, and neither the answer nor the message says how many it has"
+                        if not size else f"{len(data)} bytes arrived with no length announced, the message says {size}")
     return data
 
 
-def _refuse_unbounded(resp) -> None:
-    """A body with neither a length nor chunks ends wherever the connection does: a cut one looks whole."""
-    if not getattr(resp, "chunked", False) and _announced_length(resp) is None:
-        raise ValueError("media answer says no length, so a cut would not show")
+def _is_bounded(resp) -> bool:
+    return bool(getattr(resp, "chunked", False)) or _announced_length(resp) is not None
 
 
 def _announced_length(resp) -> "int | None":
@@ -7348,9 +7357,10 @@ def _announced_length(resp) -> "int | None":
     return int(value) if value.isdigit() else None
 
 
-def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> bytes:
+def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> "tuple[bytes, bool]":
     """A one-pass bridge's download, the whole of it (connect, TLS, headers, body) ending by `end`
-    as `_req` does: a timer shuts its sockets, and the body is read against the deadline."""
+    as `_req` does: a timer shuts its sockets, and the body is read against the deadline. Returns it with
+    whether the answer said where it ends."""
     socks: list = []
     with gateway_instance.gateway_call(req.full_url):
         Http, Https = _deadline_handlers(end, timeout, socks, http.client.HTTPConnection,
@@ -7363,8 +7373,8 @@ def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> by
                 status = getattr(resp, "status", 200)
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
-                _refuse_unbounded(resp)
-                return _read_by(resp, end, limit=limit)
+                bounded = _is_bounded(resp)
+                return _read_by(resp, end, limit=limit), bounded
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
                 raise TimeoutError("the pass's deadline cut the download") from None
@@ -7373,10 +7383,10 @@ def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> by
             cut.cancel()
 
 
-# Attachments a one-pass bridge's deadline cut off while it resolved a task's markers: the name of
-# each in the message itself, None for each in its quoted reply.
-_PASS_CUT_MEDIA: list = []
-QUOTED_CUT_MEDIA_NOTE = ("Note: an attachment in the quoted message couldn't be downloaded in time.")
+# (name, how) of each attachment that could not be loaded while a task's markers were resolved; the name is
+# None for one in its quoted reply, `how` ends the note's "couldn't be downloaded".
+_LOST_MEDIA: list = []
+QUOTED_CUT_MEDIA_NOTE = "Note: an attachment in the quoted message couldn't be downloaded in time."
 
 
 def _is_timeout(e: BaseException) -> bool:
@@ -7384,11 +7394,11 @@ def _is_timeout(e: BaseException) -> bool:
     return isinstance(reason, (TimeoutError, socket.timeout))
 
 
-def _cut_media_note(name: str) -> str:
-    """What the worker reads beside the task when a pass ran out of time for an attachment."""
+def _cut_media_note(name: str, how: str = " in time") -> str:
+    """What the worker reads beside the task when an attachment could not be loaded."""
     quoted = json.dumps(_one_line(name)[:120], ensure_ascii=False)
     what = f"an attachment named {quoted}" if name.strip() else "an attachment"
-    return f"Note: {what} couldn't be downloaded in time; ask the sender to resend it if you need it."
+    return f"Note: {what} couldn't be downloaded{how}; ask the sender to resend it if you need it."
 
 
 def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
@@ -7403,6 +7413,9 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     mime = _marker_attr(attrs, "mime")
     name = _marker_attr(attrs, "name")
     kind = _marker_attr(attrs, "kind")
+    # The server writes the size last but for the kind; a file name before it may hold anything.
+    size = re.search(r"(?:^|\s)size=([0-9]{1,15})(?:\s+kind=\S+)?\s*$", attrs)
+    shown = re.search(r"(?:^|\s)name=(.+?)(?:\s+size=[0-9]{1,15})?(?:\s+kind=\S+)?\s*$", attrs)
 
     if not url.startswith(("https://", "http://")):
         return None
@@ -7420,11 +7433,13 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
         return None
 
     try:
-        data = _download_bytes(url, headers, MAX_MEDIA_BYTES)
+        data = _download_bytes(url, headers, MAX_MEDIA_BYTES, int(size.group(1)) if size else 0)
     except Exception as e:  # noqa: BLE001 — drop-in safe
-        _log(f"media fetch failed ({diagnostics.describe(e)}) — leaving marker as-is")
-        if _PASS["media_deadline"] is not None and _is_timeout(e):
-            _PASS_CUT_MEDIA.append(name)
+        why = str(e) if isinstance(e, _MediaCut) else diagnostics.describe(e)
+        _log(f"media fetch failed ({why}) — leaving marker as-is, the task says so")
+        how = (" in time" if _PASS["media_deadline"] is not None and _is_timeout(e)
+               else " completely" if isinstance(e, (_MediaCut, http.client.IncompleteRead)) else "")
+        _LOST_MEDIA.append((shown.group(1) if shown else name, how))
         return None
     try:
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -7441,7 +7456,8 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
             f.write(data)
         path = Path(path_str)
     except Exception as e:  # noqa: BLE001
-        _log(f"media save failed ({diagnostics.describe(e)}) — leaving marker as-is")
+        _log(f"media save failed ({diagnostics.describe(e)}) — leaving marker as-is, the task says so")
+        _LOST_MEDIA.append((shown.group(1) if shown else name, ""))
         return None
     _log(f"fetched media → {path} ({len(data)} bytes)")
     ref = local_task_protocol.AttachmentRef(
@@ -7477,11 +7493,11 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             if budget[0] <= 0:
                 return m.group(0)
             budget[0] -= 1
-            cut_before = len(_PASS_CUT_MEDIA)
+            lost_before = len(_LOST_MEDIA)
             got = _fetch_media_marker(m.group(1))
             if got is None:
-                if quoted and len(_PASS_CUT_MEDIA) > cut_before:
-                    _PASS_CUT_MEDIA[-1] = None      # its name stays inside the quoted record
+                if quoted and len(_LOST_MEDIA) > lost_before:
+                    _LOST_MEDIA[-1] = (None, _LOST_MEDIA[-1][1])      # its name stays inside the quoted record
                 return m.group(0)
             label, path, ref = got
             refs.append(ref)
@@ -7492,7 +7508,7 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
 
     own_refs: list = []
     replied_refs: list = []
-    del _PASS_CUT_MEDIA[:]
+    del _LOST_MEDIA[:]
     tail = resolve(body[tail_at:], False, own_refs)    # the message's own first
     head = body[:tail_at]
     if reply is not None:
@@ -7503,13 +7519,14 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             head = body[:start] + json.dumps(record, ensure_ascii=False) + body[end:tail_at]
     if _refs_out is not None:
         _refs_out.extend(own_refs + replied_refs)
-    if _PASS_CUT_MEDIA:
+    if _LOST_MEDIA:
         # In the message text, where the worker reads it; each marker stays as it was. A quoted
         # attachment gets one neutral line: its sender is not the asker, its name is quoted data.
-        own = [n for n in _PASS_CUT_MEDIA if n is not None]
-        notes = [_cut_media_note(n) for n in own] + ([QUOTED_CUT_MEDIA_NOTE] if None in _PASS_CUT_MEDIA else [])
+        notes = [_cut_media_note(name, how) for name, how in _LOST_MEDIA if name is not None]
+        quoted_how = [how for name, how in _LOST_MEDIA if name is None]
+        notes += [QUOTED_CUT_MEDIA_NOTE.replace(" in time", quoted_how[0])] if quoted_how else []
         tail += "".join("\n\n" + note for note in notes)
-        del _PASS_CUT_MEDIA[:]
+        del _LOST_MEDIA[:]
     return head + tail
 
 
