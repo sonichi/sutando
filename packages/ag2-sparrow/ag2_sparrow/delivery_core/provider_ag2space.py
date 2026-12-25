@@ -312,6 +312,19 @@ class AG2SpaceRoomFileProvider:
         return None
 
 
+def surely_not_posted(exc: BaseException) -> bool:
+    """Whether a room send that broke with `exc` certainly put nothing in the room."""
+    if isinstance(exc, urllib.error.HTTPError):
+        answer = _answer(exc)
+        return any(_same(answer, known) for known in (SIGN_IN_REFUSED, PROVED_NOT_IN_ROOM, PROVED_MAY_NOT_WRITE))
+    return never_connected(exc)
+
+
+def may_not_write(exc: urllib.error.HTTPError) -> bool:
+    """The sender is in the room and may not write there: no join changes that."""
+    return _same(_answer(exc), PROVED_MAY_NOT_WRITE)
+
+
 class AG2SpaceRoomMessageProvider:
     """Sends one message to an AG2 Space room, optionally inside a thread (`thread_root`), through
     the injected room sender. Only a Matrix event id proves delivery, and it is durably recorded

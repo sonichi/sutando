@@ -40,7 +40,8 @@ def upgraded():
 
 
 def not_in_room():
-    body = b'{"errcode": "M_FORBIDDEN", "error": "sender is not in this room"}'
+    body = (b'{"error": "send failed: sender is not in this room (HTTP 403)", "posted": false, '
+            b'"reason": "not_in_room"}')
     err = urllib.error.HTTPError("https://gw/v1/room", 403, "Forbidden", {}, io.BytesIO(body))
     err.sparrow_body = io.BytesIO(body)
     return err
@@ -74,7 +75,7 @@ with tempfile.TemporaryDirectory() as td:
 
     sent, refusing, created, refusal, creates = [], {OLD}, [FRESH], [upgraded], []
 
-    def fake_req(method, path, payload=None, timeout=35):
+    def fake_req(method, path, payload=None, timeout=35, **_kw):
         if path == "/v1/room" and payload.get("op") == "create":
             creates.append(created[0])
             return {"ok": True, "room_id": created[0]}
@@ -140,7 +141,7 @@ with tempfile.TemporaryDirectory() as td:
         refusing.clear()
         m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
 
-        def bad_request(method, path, payload=None, timeout=35):
+        def bad_request(method, path, payload=None, timeout=35, **_kw):
             if payload.get("op") == "message":
                 sent.append(payload["room_id"])
                 raise urllib.error.HTTPError("https://gw/v1/room", 400, "Bad Request", {},
@@ -230,7 +231,7 @@ with tempfile.TemporaryDirectory() as td:
         m._GATEWAY_OWNER_DM_HINT = OLD
         m._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": OLD, "private": True}))
 
-        def fails_once(method, path, payload=None, timeout=35):
+        def fails_once(method, path, payload=None, timeout=35, **_kw):
             if payload.get("op") == "message" and payload["room_id"] == flaky and not failed:
                 failed.append(1)
                 sent.append(flaky)
@@ -276,7 +277,7 @@ with tempfile.TemporaryDirectory() as td:
         m._REVIEW_ROOM_CREATE_BACKOFF.clear()
         calls = []
 
-        def create_fails(method, path, payload=None, timeout=35):
+        def create_fails(method, path, payload=None, timeout=35, **_kw):
             if payload.get("op") == "create":
                 code = 503 if not calls else 429
                 calls.append(code)

@@ -23,7 +23,8 @@ from ag2_sparrow import remote_gateway_bridge as m  # noqa: E402
 fail = 0
 AGENT, OWNER = "@agent:ag2.space", "@owner:ag2.space"
 LEFT, FRESH = "!left:ag2.space", "!fresh:ag2.space"
-NOT_IN_ROOM = b'{"errcode": "M_FORBIDDEN", "error": "sender is not in this room"}'
+NOT_IN_ROOM = (b'{"error": "send failed: sender is not in this room (HTTP 403)", "posted": false, '
+               b'"reason": "not_in_room"}')
 BODY = "[channel: !elsewhere:ag2.space]\nrouted output\n"
 
 
@@ -70,7 +71,7 @@ with tempfile.TemporaryDirectory() as td:
     sent, refusal, refusing = [], [NOT_IN_ROOM], {LEFT}
     created = [FRESH]
 
-    def fake_req(method, path, payload=None, timeout=35):
+    def fake_req(method, path, payload=None, timeout=35, **_kw):
         if path == "/v1/room" and payload.get("op") == "create":
             return {"ok": True, "room_id": created[0]}
         if path == "/v1/room" and payload.get("op") == "message":
@@ -161,7 +162,7 @@ with tempfile.TemporaryDirectory() as td:
             write_task(tasks, tid)
             record = []
 
-            def req(method, path, payload=None, timeout=35):
+            def req(method, path, payload=None, timeout=35, **_kw):
                 if payload.get("op") == "message" and payload["room_id"] == LEFT:
                     record[:] = record or [m.team_result_guard.withheld_review_artifact(m._STATE, tid, BODY)]
                     if sent.count(LEFT) == cap - 1:
@@ -173,7 +174,7 @@ with tempfile.TemporaryDirectory() as td:
         flaky, failed_once = "!fresh3:ag2.space", []
 
         def flaky_once():
-            def fail_once(method, path, payload=None, timeout=35):
+            def fail_once(method, path, payload=None, timeout=35, **_kw):
                 if payload.get("op") == "message" and payload["room_id"] == flaky and not failed_once:
                     failed_once.append(1)
                     sent.append(flaky)
@@ -220,7 +221,7 @@ with tempfile.TemporaryDirectory() as td:
                 ("message", TimeoutError("The read operation timed out")))):
             new_room, raised = f"!fresh{5 + n}:ag2.space", []
 
-            def times_out_once(method, path, payload=None, timeout=35, new_room=new_room, op=op, error=error):
+            def times_out_once(method, path, payload=None, timeout=35, new_room=new_room, op=op, error=error, **_kw):
                 if payload.get("op") == op and not raised and (op == "create" or payload["room_id"] == new_room):
                     raised.append(op)
                     raise error

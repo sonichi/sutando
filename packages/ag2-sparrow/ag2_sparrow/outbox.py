@@ -1347,6 +1347,11 @@ def _running_clock() -> float:
     return time.clock_gettime(time.CLOCK_MONOTONIC) if hasattr(time, "clock_gettime") else time.monotonic()
 
 
+def repeat_mark(now: float) -> dict:
+    """The date `too_late_to_repeat` reads, on both clocks."""
+    return {"at": now, "running": _running_clock()}
+
+
 def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool) -> int:
     """How often this item was refused by now, tries that never connected apart; `maybe_posted`: this refusal leaves
     open whether it was posted. The first such one is dated, and its date stays."""
@@ -1356,7 +1361,7 @@ def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool) -> in
         if count == 1 and isinstance(d.get("retry"), dict):
             d["retry"]["failures"] = 0      # somebody answers now: the pauses are short again
         if maybe_posted:
-            d.setdefault("maybe_posted", {"at": now, "running": _running_clock()})
+            d.setdefault("maybe_posted", repeat_mark(now))
         _write_item(Path(root), item_id, d)
         return count
 

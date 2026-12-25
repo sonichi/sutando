@@ -359,14 +359,14 @@ from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
+from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt, repeat_mark, too_late_to_repeat
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, may_not_write, never_connected, room_refused_sender, surely_not_posted,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
                                               RESULT_THREAD_FIELD)
@@ -1028,8 +1028,8 @@ def _cache_review_room(owner: str, room: str, cached: dict) -> None:
     _atomic_private_json(_WITHHELD_DM_CACHE, data)
 
 
-def _owner_review_dm(owner: str) -> str:
-    """The owner's private review room, never one that refused a review send."""
+def _known_review_dm(owner: str) -> str:
+    """The private room reviews go to now, "" while there is none; it opens none."""
     cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
     refused = set(_refused_review_rooms(cached))
     if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
@@ -1039,6 +1039,16 @@ def _owner_review_dm(owner: str) -> str:
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
     if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
+    return ""
+
+
+def _owner_review_dm(owner: str) -> str:
+    """The owner's private review room, never one that refused a review send."""
+    room = _known_review_dm(owner)
+    if room:
+        return room
+    cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    refused = set(_refused_review_rooms(cached))
     delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
     if time.monotonic() < due:
         raise RuntimeError("a new private review room is not due yet")
@@ -1078,9 +1088,9 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
-    same review once to a new private room. -> the verdict to settle on, or None to leave the result
-    for the next pass."""
+    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, the next review
+    goes to a new private room, and so does this one when it surely is not in the old one.
+    -> the verdict to settle on, or None to leave the result for the next pass."""
     why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
            else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
@@ -1089,6 +1099,8 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
+    except ReviewUnconfirmed:
+        return _review_unconfirmed(artifact, verdict, f"the review room {why}")
     except ReviewOwnerChanged:
         return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
@@ -1098,11 +1110,38 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the re-route to a new private review room failed: "
                  f"{diagnostics.describe(exc)}; retried on the next pass")
             return None
+    if "maybe_in_room" in (_read_review_json(artifact) or {}):
+        return _review_unconfirmed(artifact, verdict, "its new private room refused the agent too")
     _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
          f"and the next one refused the send too; the record stays at {artifact}")
     return verdict._replace(reason=(
         f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
         f"the agent; the record stays at {artifact}"))
+
+
+class ReviewUnconfirmed(Exception):
+    """A review that may stand in the room it was sent to, and is sent nowhere again."""
+
+
+def _review_unconfirmed(artifact: Path, verdict, why: str):
+    """Settle such a review: the owner is told once, and can still see it and decide. None when that could not be
+    recorded, so that the next pass does it."""
+    record = _read_review_json(artifact) or {}
+    review_id, owner = str(record.get("review_id") or artifact.stem), str(record.get("review_owner") or "")
+    version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
+    if not _kept_lost(review_id, review_id):
+        _keep_lost(review_id, {
+            "own": True, "review": review_id, "room_id": "", "event_id": "", "gave_up_at": time.time(),
+            "run": review_id, "agent": _reenroll_identity(), "owner": owner, "written": None},
+            f"withheld review {review_id}: may not have arrived")
+    record.update({"status": "awaiting_owner", "owner": owner, "dm_event_id": "", "dm_unconfirmed": True,
+                   "dm_room_id": str(tried.get("room") or "") if isinstance(tried, dict) else ""})
+    if not team_result_guard.update_record(artifact, record, expect=version):
+        return None
+    _log(f"withheld review {review_id}: whether it reached the owner is not known: {why}; it is sent to no other "
+         f"room, the owner is told once, and the record stays at {artifact}")
+    return verdict._replace(reason=(
+        f"{verdict.reason}; owner review {review_id} not confirmed; the record stays at {artifact}"))
 
 
 def _hold_review(artifact: Path, verdict, why: str):
@@ -1184,7 +1223,20 @@ def _route_withheld_review(path: Path) -> bool:
         raise RuntimeError("gateway returned no registered owner")
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
-    room = _owner_review_dm(owner)
+    tried = record.get("maybe_in_room")
+    if tried is not None:       # a second room would hold the same review again
+        room = _known_review_dm(owner)
+        if not isinstance(tried, dict) or room != tried.get("room"):
+            raise ReviewUnconfirmed("the room for private reviews is another one now")
+        if tried.get("refused") and too_late_to_repeat({"maybe_posted": tried}, time.time()):
+            raise ReviewUnconfirmed("the room's refusal is too old for another try")
+    else:
+        room = _owner_review_dm(owner)
+        # Before the first byte: a stop in the middle of a send leaves it.
+        record["maybe_in_room"] = {"room": room}
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        version = team_result_guard.record_version(record)
     answer = None
     messages = _review_messages(record)
     for index, message in enumerate(messages, 1):
@@ -1198,7 +1250,19 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
-        answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        try:
+            answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
+                          deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
+        except Exception as exc:
+            if surely_not_posted(exc) or _review_room_upgraded(exc):
+                if index == 1 and tried is None:
+                    del record["maybe_in_room"]
+                    team_result_guard.update_record(path, record, expect=version)
+            elif (isinstance(exc, urllib.error.HTTPError) and room_refused_sender(exc)
+                  and not record["maybe_in_room"].get("refused")):
+                record["maybe_in_room"].update(repeat_mark(time.time()), refused=True)
+                team_result_guard.update_record(path, record, expect=version)
+            raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
     record.update({"status": "awaiting_owner", "owner": owner, "dm_room_id": room,
@@ -1295,6 +1359,14 @@ def _check_reviews_readable(directory: Path) -> None:
         raise _ReviewsUnreadable(f"{name}: {reason}", name, reason)
 
 
+def _review_answered_in(record: dict, room: str, explicit_id) -> bool:
+    """Whether a reply in `room` may decide this review: the room it was sent to, and for one that may never have
+    arrived also the owner's DM, where the agent shows it, by its id."""
+    return room == str(record.get("dm_room_id") or "") or bool(
+        record.get("dm_unconfirmed") and explicit_id and explicit_id == record.get("review_id")
+        and room == resolve_destination(OWNER_PRIVATE))
+
+
 def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     # Re-resolve the owner tier, require the private room, and bind bare Yes/No
     # to its review message. An explicit review id is still room-bound.
@@ -1310,7 +1382,7 @@ def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     candidates = []
     _check_reviews_readable(_STATE / team_result_guard.WITHHELD_RESULT_DIR)
     for path, record in _pending_review_records():
-        if room != str(record.get("dm_room_id") or ""):
+        if not _review_answered_in(record, room, explicit_id):
             continue
         if str(task.get("user_id") or "") != str(record.get("owner") or ""):
             continue
@@ -1331,7 +1403,7 @@ def _archived_review_candidates(room: str, task: dict, explicit_id, reply_to: st
     found = []
     for archived in _review_paths(archive, strict=True):
         record = _read_review_json(archived) or {}  # the preflight already refused any it cannot read
-        if (room != str(record.get("dm_room_id") or "")
+        if (not _review_answered_in(record, room, explicit_id)
                 or str(task.get("user_id") or "") != str(record.get("owner") or "")):
             continue
         if (explicit_id == record.get("review_id")
@@ -1641,7 +1713,8 @@ def _resolve_review_card(path: Path, record: dict) -> bool:
     if not team_result_guard.decision_is_durable(record) or _defers_to_archive(path):
         return False
     version = team_result_guard.record_version(record)
-    answer = _edit_review_card(record)
+    # A review that may never have arrived has no card that is known.
+    answer = {} if record.get("dm_unconfirmed") else _edit_review_card(record)
     if answer is None:
         return False
     record.update({"card_resolution_pending": False,
@@ -1726,6 +1799,8 @@ def _claim_review_decision(task: dict, path: Path, updates: dict) -> "dict | Non
             f"Your decision on review `{path.stem}` could not be processed right now. Nothing "
             "changed; please reply again."))
         claimed = None
+    if claimed is not None and claimed.get("dm_unconfirmed"):
+        _queue_review_control_result(task, body=_resolved_review_body(claimed))     # no card is known to show it
     _queue_review_control_result(task)
     return claimed
 
@@ -2247,6 +2322,10 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not _route_withheld_review(artifact):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
+        except ReviewUnconfirmed:
+            verdict = _review_unconfirmed(artifact, verdict, "it can't be sent there again safely")
+            if verdict is None:
+                return None, "private owner review could not be settled; retried on the next pass"
         except ReviewOwnerChanged:
             verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
         except urllib.error.HTTPError as exc:
@@ -2254,7 +2333,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not (upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if not upgraded and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and not may_not_write(exc) and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
@@ -12927,6 +13006,8 @@ def _short(text: str) -> str:
 def _lost_reply_line(entry: dict, now: float) -> str:
     if entry.get("list_damaged"):
         return "some earlier answers, whose list was damaged"
+    if entry.get("review"):
+        return f"a private review of a result I held back from a shared room (`{entry['review']}`)"
     room, written, files = str(entry.get("room") or ""), entry.get("written"), entry.get("files") or 0
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
     return ((f"{files} files for " if files > 1 else "a file for " if files else "")
@@ -12973,7 +13054,7 @@ def _lost_notice_words(entries: "list[dict]", now: float, reads: "Callable[[str]
                  for e in group[:max(1, left)]]
         left -= len(shown)
         more = len(group) - len(shown)
-        offered = not more and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
+        offered = not more and all(e.get("review") or owner_dm and e.get("room_id") == owner_dm for e in shown)
         lines = [(_lost_reply_line(e, now), _about_link(e, owner_dm)) for e in shown]
         if len(entries) == 1:
             (line, link), = lines
