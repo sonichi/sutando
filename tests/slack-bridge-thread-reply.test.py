@@ -158,6 +158,9 @@ def mention(event: dict, tiers: dict = TIERS) -> list[Path]:
 
 new = mention({"user": "U_OWNER", "text": f"<@{BOT}> look at this", "thread_ts": "1800.000"})
 check("mention in thread → task", len(new) == 1, str(new))
+check("a person's task names no kind of sender", "sender_kind" not in new[0].read_text())
+new = mention({"user": "U_TEAM", "bot_id": "B_APP", "text": f"<@{BOT}> look at this", "thread_ts": "1800.000"})
+check("a message an app sends is an agent's", "\nsender_kind: agent\n" in new[0].read_text().split("\ntask:")[0], str(new))
 check("mention records its thread root", mod.BOT_THREADS.contains("CCHAN", "1800.000"))
 new = deliver({"user": "U_OWNER", "text": "and also this", "thread_ts": "1800.000",
                "parent_user_id": "U_OWNER"}, TIERS)

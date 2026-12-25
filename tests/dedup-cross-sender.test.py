@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from dedup_recovery import plan_dedup_recovery  # noqa: E402
+from dedup_recovery import SOMEBODY_ELSES, plan_dedup_recovery  # noqa: E402
 
 ROOM = "!bKQkxfOrHZwejIyDLI:ag2.space"
 
@@ -92,14 +92,14 @@ class PlanRefusesCrossSenderDedup(unittest.TestCase):
         self.assertEqual(first, "requeue")
         second, msg = self._plan("@bob:ag2.space", count=1)
         self.assertEqual(second, "report", "cross-sender re-asks without bound")
-        self.assertIn("asked by someone else", msg)
+        self.assertEqual(msg, SOMEBODY_ELSES)
 
     def test_replied_holder_still_requires_the_same_sender(self):
         self.assertEqual(self._plan("@alice:ag2.space", "[REPLIED]"), ("honour", None))
         self.assertEqual(self._plan("@bob:ag2.space", "[REPLIED]")[0], "requeue")
         action, message = self._plan("@bob:ag2.space", "[REPLIED]", count=1)
         self.assertEqual(action, "report")
-        self.assertIn("asked by someone else", message)
+        self.assertEqual(message, SOMEBODY_ELSES)
 
     def test_holder_empty_cap_still_works(self):
         # Positive control: the branch the existing cap does guard.

@@ -179,13 +179,13 @@ from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
     engage_rulebook,
 )
-from policy.egress.result import (attachment_notice_name, collaborator_attachments_allowed,  # noqa: E402
+from policy.egress.result import (NO_FILE_NAMED, NOT_ALLOWED, collaborator_attachments_allowed, file_left_out_line,  # noqa: E402
                                   guard_proactive_for_destination, guard_result_for_tier,
-                                  request_words, resolve_route_tier)
+                                  request_words, resolve_route_tier, task_text_of)
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -580,6 +580,23 @@ def write_owner_activity(channel: str, summary: str, channel_id=None) -> None:
     )
 
 
+async def _as_a_reply(post, channel, words: str, message_id) -> None:
+    """Post `words` as a reply to `message_id`, when there is one. Discord refuses a reply to a system message even
+    with fail_if_not_exists=False: after that plain no, and only then, they go out without the reference."""
+    if not message_id:
+        await post(channel, words)
+        return
+    ref = discord.MessageReference(message_id=message_id, channel_id=channel.id, fail_if_not_exists=False)
+    try:
+        await post(channel, words, reference=ref)
+    except Exception as e:
+        refused = getattr(discord, "HTTPException", None)
+        if refused is None or not isinstance(e, refused) or not unsent_message.goes_on(e):
+            raise
+        print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
+        await post(channel, words)
+
+
 def _dedup_recover(task_id: str, holder_id, channel_id):
     """Shared dedup recovery bound to Discord's dirs. Returns (action, payload);
     the caller routes or sends, because those are async here."""
@@ -649,7 +666,7 @@ def _anchor_from_task_file(task_id: str):
         live = find_task_file(TASKS_DIR, task_id)
         if live is not None:
             candidates.append(live)
-        for pattern in (f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
+        for pattern in (f"{task_id}.txt", f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
             candidates.extend(sorted(ARCHIVE_TASKS_DIR.glob(pattern)))
     except Exception:
         pass
@@ -4373,6 +4390,7 @@ async def _handle_discord_message(message, force=False):
             f"receiving_instance: {getattr(getattr(client, 'user', None), 'id', '')}\n"
             f"{parent_msg_line}"
             f"user_id: {message.author.id}\n"
+            f"{'sender_kind: agent' + chr(10) if getattr(message.author, 'bot', False) is True else ''}"
             f"{collaborator_line}"
             f"priority: {priority}\n"
             f"task: {user_task_text}\n"
@@ -5075,6 +5093,7 @@ async def poll_results():
                                                              suppress_journal=(STATE_DIR, task_id),
                                                              allow_attach=_allow_attach,
                                                              asked=request_words(TASKS_DIR, task_id),
+                                                             task_text=task_text_of(TASKS_DIR, task_id),
                                                              shared=getattr(channel, "guild", None) is not None)
                 if _withheld:
                     print(f"  [team-guard] withheld result for {task_id} "
@@ -5089,13 +5108,16 @@ async def poll_results():
                         send = _answer_send(task_id, channel, result_file, tier=_guard_tier)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
+                            # A bridge takes a reply to its own message as addressed to it, also from a bot.
+                            _line_anchor = None if asked_by_agent(TASKS_DIR, task_id) else source_message_anchor
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
                                 save_pending_replies()
                             elif _act == "report" and send.start():
-                                await discord_one_try.post(channel, _pl)
+                                await _as_a_reply(discord_one_try.post, channel, _pl, _line_anchor)
                                 _delivered = True
+                                print(f"  [dedup] {report_record(task_id, _skip.extra, _pl)}", flush=True)
                         except Exception as e:
                             print(f"  [dedup] recovery routing failed: {e}", flush=True)
                             if send.begun:
@@ -5254,25 +5276,7 @@ async def poll_results():
                     if clean_text:
                         first = True
                         for chunk in _chunk_for_discord(clean_text):
-                            ref = discord.MessageReference(message_id=reply_to_id, channel_id=channel.id, fail_if_not_exists=False) if (first and reply_to_id) else None
-                            try:
-                                await _say(channel, chunk, reference=ref)
-                            except Exception as e:
-                                # Replying to a *system* message (e.g. the
-                                # thread_created stub a new thread leaves in
-                                # the parent channel) is rejected with 50035
-                                # "Cannot reply to a system message" even with
-                                # fail_if_not_exists=False (observed 2026-06-10:
-                                # an owner reply was dropped entirely). The
-                                # content matters more than the quote anchor —
-                                # retry once as a fresh message.
-                                # Only after a plain no: after anything else the first may be there.
-                                _http_exc = getattr(discord, "HTTPException", None)
-                                if ref is None or _http_exc is None or not isinstance(e, _http_exc) \
-                                        or not unsent_message.goes_on(e):
-                                    raise
-                                print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
-                                await _say(channel, chunk)
+                            await _as_a_reply(_say, channel, chunk, reply_to_id if first else None)
                             first = False
                         try:
                             import outbox_log
@@ -5304,9 +5308,7 @@ async def poll_results():
                         elif not fpath:
                             # EMPTY target = malformed, not a prose quotation.
                             # Unsurfaced, a file-only result retires with no output.
-                            await _say(
-                                channel,
-                                "(a file marker in this reply had no path — nothing attached)")
+                            await _say(channel, NO_FILE_NAMED)
                             print("  [file marker with EMPTY path — malformed, surfaced]", flush=True)
                         elif not os.path.isfile(fpath):
                             # Prose-quoted `[file:/path]` substrings extract
@@ -5314,7 +5316,9 @@ async def poll_results():
                             # operator visibility; don't surface to the user.
                             print(f"  [file marker, file not found — likely a prose quotation]: {fpath}", flush=True)
                         else:
-                            await _say(channel, f"(file not allowed: {fpath})")
+                            await _say(channel, file_left_out_line(
+                                fpath, NOT_ALLOWED, _guard_tier == "owner" and channel is send.place
+                                and isinstance(channel, discord.DMChannel)))
                             print(f"  REJECTED file (not in allowlist): {fpath}", flush=True)
 
                     # Mark delivered BEFORE the archive runs. If we
@@ -5776,10 +5780,7 @@ async def poll_proactive():
                                                 flush=True,
                                             )
                                         elif _outcome == _ATTACH_EMPTY:
-                                            await discord_one_try.post(
-                                                _target_ch,
-                                                "(a file marker in this reply had no path"
-                                                " — nothing attached)")
+                                            await discord_one_try.post(_target_ch, NO_FILE_NAMED)
                                             print("  [proactive channel-redirect] file marker "
                                                   "with EMPTY path — malformed, surfaced",
                                                   flush=True)
@@ -5788,7 +5789,7 @@ async def poll_proactive():
                                             # here reads as a successful attach.
                                             await discord_one_try.post(
                                                 _target_ch,
-                                                f"(file not allowed: {attachment_notice_name(fpath, _dest_tier)})")
+                                                file_left_out_line(fpath, NOT_ALLOWED, getattr(_target_ch, "id", None) == dm.id))
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
                                                 f"(not in allowlist): {fpath}",
@@ -5854,7 +5855,7 @@ async def poll_proactive():
                                 # See poll_results — log only, no user noise.
                                 print(f"  [proactive] file marker, file not found: {fpath}", flush=True)
                             else:
-                                await discord_one_try.post(dm, f"(file not allowed: {fpath})")
+                                await discord_one_try.post(dm, file_left_out_line(fpath, NOT_ALLOWED, True))
                                 _sent_any = True  # pragma: no cover
                                 print(f"  [proactive] REJECTED file: {fpath}", flush=True)
                         print(f"  [proactive] sent to {owner_id}: {clean_text[:80]}")
@@ -6150,14 +6151,11 @@ async def _forward(f: Path, size: int) -> None:
                             # See poll_results — log only, no user noise.
                             print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
                         elif _outcome == _ATTACH_EMPTY:
-                            await _put(
-                                "(a file marker in this reply had no path"
-                                " — nothing attached)")
+                            await _put(NO_FILE_NAMED)
                             print("  [dm-fallback channel-redirect] file marker with "
                                   "EMPTY path — malformed, surfaced", flush=True)
                         elif _outcome == _ATTACH_REFUSED:
-                            await _put("(file not allowed: "
-                                f"{attachment_notice_name(fpath, _fb_tier)})")
+                            await _put(file_left_out_line(fpath, NOT_ALLOWED, False))
                             print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
                 except Exception as e:
                     print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)

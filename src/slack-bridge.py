@@ -102,10 +102,10 @@ except Exception:  # pragma: no cover — best-effort telemetry
         return None
 from result_markers import parse_markers  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
-from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
+from policy.egress.result import (NOT_ALLOWED, NOT_FOUND, file_left_out_line, guard_proactive_for_destination,  # noqa: E402
                                   guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
@@ -600,7 +600,7 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
                 access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
             if not delivered:
                 send.failed(_srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False)))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         if send.begun:
@@ -1360,6 +1360,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None,
         f"channel_id: {channel}\n"
         f"{reply_thread_header}"
         f"user_id: {user_id}\n"
+        f"{'sender_kind: agent' + chr(10) if event.get('bot_id') else ''}"
         f"access_tier: {access_tier}\n"
         f"priority: {priority}\n"
         f"task: {user_task_text}\n"
@@ -1651,6 +1652,8 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             break
 
     file_paths = [a.value for a in parsed.actions if a.kind == "attach"]
+    # A Slack direct message has an id with D. One that a reply was sent on to can be somebody else's.
+    owner_alone = access_tier == "owner" and channel.startswith("D") and not redirected
 
     # Track real delivery: the Slack helpers swallow API errors, so the
     # outbound obs event must consult these rather than assume success.
@@ -1721,7 +1724,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file access denied: {attachment_notice_name(fpath, access_tier)})",
+                    text=file_left_out_line(fpath, NOT_ALLOWED, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1737,7 +1740,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file not found: {attachment_notice_name(fpath, access_tier)})",
+                    text=file_left_out_line(fpath, NOT_FOUND, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1

@@ -337,7 +337,7 @@ from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers
                setup_fetch)
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
 from .result_markers import parse_markers, render_skill_prelude
-from .result_markers import has_skip_action
+from .result_markers import for_asker, has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
@@ -375,7 +375,7 @@ from .result_ready import (identity_of, read_ready_result, read_ready_result_wit
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
                              stage_text as _stage_text)
-from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
+from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id, shown_holder
 from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
@@ -2227,7 +2227,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
         # gap the guard used to answer with a refusal.
         verdict = journal_suppression(
             verdict, body, _STATE, tid, context=context, agent_id=agent_id,
-            now=time.time())
+            now=time.time(), task_text=team_result_guard.task_text_of(TASKS_DIR, tid))
     if is_leak:
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
@@ -11241,7 +11241,7 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
     if withheld is None:
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
-    return team_result_guard.TEAM_LEAK_RESULT, True
+    return team_result_guard.HELD_BACK_MESSAGE, True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,
@@ -11528,17 +11528,34 @@ def _answer_digest(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _attachment_note(path: str, reason: str) -> str:
-    """The line a reply carries about a file that is not known to have arrived. A room reads it, so
-    it names the file and never where it lies on this machine."""
-    name = team_result_guard.attachment_notice_name(path, "guest")
+# What the owner reads for a reason that is worded for the log.
+_FILE_REASONS = {
+    "path not allowlisted": team_result_guard.NOT_ALLOWED,
+    "outside the task's media directory": team_result_guard.NOT_ALLOWED,
+    "HTTP 413": "it is too big",
+    "HTTP 429": "the server had too much to do",
+    "content conflicts with the recorded upload": "another file was already sent in its place",
+    "room is encrypted": "this chat is encrypted",
+    "origin room unknown": "I don't know which chat it belongs to",
+    "its upload could not be recorded first": "something went wrong on my computer",
+    "task provenance unavailable": "something went wrong on my computer",
+}
+
+
+def _attachment_note(path: str, reason: str, owner_alone: bool = False, task_text: str = "") -> str:
+    """The line a reply carries about a file that is not known to have arrived. The words, and who may read the file's
+    name, are `team_result_guard`'s; the reason as it is goes to the log."""
     if reason == _MAYBE_SENT:
-        return f"[attachment {name}: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
-    for shown in filter(None, (resolve_attachment_path(path), path.strip())):
-        reason = reason.replace(shown, name)
-    if "/" in reason or "\\" in reason:
-        reason = "it could not be read"
-    return f"[attachment not sent: {name} ({reason})]"
+        return for_asker(team_result_guard.file_unsure_line(path, owner_alone), task_text)
+    if reason.startswith("file exceeds"):
+        why = "it is too big"
+    elif reason.startswith("read failed") or "/" in reason or "\\" in reason:
+        why = "it couldn't be read"
+    elif reason.startswith("HTTP "):
+        why = "the server refused it"
+    else:
+        why = reason
+    return team_result_guard.file_left_out_line(path, _FILE_REASONS.get(reason, why), owner_alone)
 
 
 def _holder_delivery_state(holder_id: str) -> str:
@@ -13668,12 +13685,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 if delivered == "kept":
                     _retire_superseded(tid, generation)
                     return changed
-            _holder = (skip.extra or "").strip()
-            # An out-of-grammar holder is sender-controlled; name its shape,
-            # never its bytes.
-            _shown = (_holder if local_task_protocol.valid_archive_lookup_id(_holder)
-                      else f"<malformed, {len(_holder)} chars>")
-            _log(f"dedup {action} for {tid} (holder {_shown} is not a valid delivery for this task)")
+            _log(f"dedup {action} for {tid} (holder {shown_holder(skip.extra)} is not a valid delivery for this task)")
             with _retiring(tid):  # the archive and the id's retirement are one step to a wake
                 if not _archive_result(rfile, tid, generation):
                     return changed
@@ -13765,6 +13777,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
+        owner_alone = bool(room) and not away and room == _ROUTING["owner_dm"]
+        task_text = team_result_guard.task_text_of(TASKS_DIR, tid)
         digest = _answer_digest(raw)
         sent = 0
         deferred = False
@@ -13801,7 +13815,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                out_body += f"\n{_attachment_note(fp, reason)}"
+                out_body += f"\n{_attachment_note(fp, reason, owner_alone, task_text)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed

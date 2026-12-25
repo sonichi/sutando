@@ -292,6 +292,8 @@ KNOWN_HEADER_KEYS = (
     "room_members", "room_member_count", "room_agent_members",
     # How many agent messages in a row the triggering message ends, as the broker counts them.
     "agent_chain_run",
+    # `agent` when the platform says that a bot sent the message. Bridge-written above task:.
+    "sender_kind",
 )
 _KNOWN_KEY_SET = frozenset(KNOWN_HEADER_KEYS)
 # Only the task-mid writer may declare its layout; a task-last file carrying it

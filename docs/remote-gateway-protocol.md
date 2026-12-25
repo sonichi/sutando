@@ -974,16 +974,16 @@ the room the task came from, before the result is posted. A result that redirect
 its text with `[channel:]` to any other room uploads nothing on this route: where
 that text lands is the broker's decision, made after the result is accepted, so a
 file uploaded ahead of it would be posted in a room its reply was sent away from.
-Each file is reported in the text instead, by file name only:
-`[attachment not sent: <file name> (a redirected reply carries no files; ask for it
-in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
-the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
+Each file is reported in the text instead: "I couldn't attach a file to this message." Only in the
+owner's own DM does the line name the file and give the reason in plain words, and nowhere does it say
+where the file lies on the machine; the log has the reason as it is. An upload has no id the server recognises, so a file is sent to its room at most once:
 each file of a result is an item of an outbox of its own, `results/.outbox-result-files[.<instance>]`, with that
 outbox's marks, time spent trying and pauses. The result's text waits while one of its files is still open. Only when
 no connection was made at all, or the gateway refused the sign-in in its own words, is a file tried again, for a day of
 trying. After a 5xx, a `403`, a timeout, a broken or empty answer or a stop during the upload the text says
-`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`; a `413`,
-a `429` and the gateway's own refusals are named with their status, and a content filter's page as a block. A record
+"I couldn't confirm that the file for this message arrived. If you don't see it, ask me for it again." (an agent that
+asked gets it without the request); a `413`, a `429`, the gateway's own refusals and a content filter's page are told as
+not attached. A record
 that cannot be written or read holds no text. When the result is archived or set aside, a file of it that never left is
 closed with it and never sent later; a newer answer under the same id keeps its own. A file is told apart by its
 result's words, its path and its content; until the result is finished the first try of a path is the one that counts,

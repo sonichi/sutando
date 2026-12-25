@@ -73,13 +73,14 @@ def main() -> int:
     bridge.TASKS_DIR = root / "tasks"
     bridge.RESULTS_DIR = root / "results"
     bridge.RESULTS_DIR.mkdir()
-    from dedup_recovery import MALFORMED_TEMPLATE
+    from dedup_recovery import NO_ANSWER_FOUND
     for bad in ("../secret", "../../../etc/passwd", "..", ".", "a/b"):
-        with patch("dedup_recovery.find_task_file", side_effect=AssertionError("unsafe lookup")) as lookup:
+        with patch("dedup_recovery.find_task_file", return_value=None) as lookup:
             action, body = bridge._dedup_recover("task-ask", bad, 4242)
-            check((action, body) == ("report", MALFORMED_TEMPLATE),
+            check((action, body) == ("report", NO_ANSWER_FOUND),
                   f"3) Discord reports malformed holder {bad!r}")
-            check(lookup.call_count == 0, "3) malformed holder never reaches a task lookup")
+            check([c.args[1] for c in lookup.call_args_list] == ["task-ask"],
+                  "3) only the asker's own id is looked up, never the malformed holder")
     (bridge.RESULTS_DIR / "task-holder.txt").write_text("[REPLIED]")
     (bridge.TASKS_DIR / "task-holder.txt").write_text("channel_id: 4242\n")
     check(bridge._dedup_recover("task-ask", "task-holder", 4242) == ("honour", None),
