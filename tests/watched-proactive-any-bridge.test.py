@@ -23,14 +23,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-import proactive_routing as pr  # noqa: E402
-import watched_tasks as wt  # noqa: E402
+sys.path.insert(0, str(ROOT / "packages" / "ag2-sparrow"))
+
+import proactive_routing  # noqa: E402
+import watched_tasks  # noqa: E402
+
+from ag2_sparrow import proactive_routing as packaged_routing  # noqa: E402
+from ag2_sparrow import watched_tasks as packaged_tasks  # noqa: E402
 
 ADDRESS = {"discord": "123456789012345678", "slack": "C0123456789", "telegram": "987654321"}
 WATCHED, ORDINARY = "watch_mode: observe\n", ""
 
 
 class AnyBridge(unittest.TestCase):
+    pr, wt = proactive_routing, watched_tasks
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -47,7 +54,7 @@ class AnyBridge(unittest.TestCase):
         return path
 
     def mark(self, tid):
-        path = wt.mark_path(self.state, tid)
+        path = self.wt.mark_path(self.state, tid)
         path.parent.mkdir(exist_ok=True)
         path.write_text("{}")
         return path
@@ -55,15 +62,15 @@ class AnyBridge(unittest.TestCase):
     def claimed(self, name, body, bridge):
         self.activity.write_text(json.dumps({"channel": bridge}))
         if bridge == "slack":       # as slack-bridge asks: the body first, then _slack_claims_name
-            return pr.body_claimable_by(body, bridge) and pr.claims_unless_routed_elsewhere(name, self.activity, bridge, body=body)
-        return pr.should_claim_proactive_peeked(name, body, self.activity, bridge)
+            return self.pr.body_claimable_by(body, bridge) and self.pr.claims_unless_routed_elsewhere(name, self.activity, bridge, body=body)
+        return self.pr.should_claim_proactive_peeked(name, body, self.activity, bridge)
 
     def routes(self, tid):
         """Each way a file about `tid` can be meant for a bridge."""
         for bridge, address in ADDRESS.items():
-            yield bridge, pr.about_task_filename(tid, 1700, bridge), "words of the room"
-            yield bridge, pr.about_task_filename(tid, 1700), "words of the room"
-            yield bridge, pr.about_task_filename(tid, 1700), f"[channel: {address}]\nwords of the room"
+            yield bridge, self.pr.about_task_filename(tid, 1700, bridge), "words of the room"
+            yield bridge, self.pr.about_task_filename(tid, 1700), "words of the room"
+            yield bridge, self.pr.about_task_filename(tid, 1700), f"[channel: {address}]\nwords of the room"
             for form in ("owner-mention-{}", "result-{}-1700", "timeout-{}-1700", "note-{}"):
                 yield bridge, f"proactive-{form.format(tid)}.txt", "words of the room"
 
@@ -97,10 +104,10 @@ class AnyBridge(unittest.TestCase):
                     self.assertTrue(self.claimed(name, body, bridge))
         for bridge in ADDRESS:
             self.assertTrue(self.claimed("proactive-1700.txt", "good morning", bridge))
-            self.assertTrue(self.claimed(pr.proactive_filename(1700, bridge), "good morning", bridge))
+            self.assertTrue(self.claimed(self.pr.proactive_filename(1700, bridge), "good morning", bridge))
 
     def test_an_owner_notice_is_its_own_bridges_alone(self):
-        good = pr.owner_notice_filename("watched-1", "@a:x", "@o:x", "!r:x")
+        good = self.pr.owner_notice_filename("watched-1", "@a:x", "@o:x", "!r:x")
         for name in (good, good.replace(".to-ag2space", ""), good.replace("ag2space", "discord")):
             for bridge in ADDRESS:
                 with self.subTest(bridge=bridge, name=name):
@@ -109,7 +116,7 @@ class AnyBridge(unittest.TestCase):
     def test_a_mark_that_cannot_be_looked_up_counts(self):
         self.mark("task-x").parent.chmod(0)
         self.addCleanup(lambda: (self.state / "watched-tasks").chmod(0o700))
-        self.assertTrue(wt.only_read(self.state, self.tasks, "task-never-seen"))
+        self.assertTrue(self.wt.only_read(self.state, self.tasks, "task-never-seen"))
 
     def test_the_command_the_voice_agent_asks(self):
         self.task("task-w", WATCHED)
@@ -117,7 +124,7 @@ class AnyBridge(unittest.TestCase):
         for tid, said in (("task-w", "yes"), ("task-dark", "yes"), ("task-o", "no")):
             out = io.StringIO()
             with redirect_stdout(out):
-                wt.main(["proactive", pr.about_task_filename(tid, 1), "--state", str(self.state), "--tasks", str(self.tasks)])
+                self.wt.main(["proactive", self.pr.about_task_filename(tid, 1), "--state", str(self.state), "--tasks", str(self.tasks)])
             self.assertEqual(out.getvalue().strip(), said)
 
     def test_every_bridge_asks_the_shared_rule_before_it_claims(self):
@@ -128,6 +135,11 @@ class AnyBridge(unittest.TestCase):
             src = (ROOT / "src" / f"{name}-bridge.py").read_text()
             asked, claimed = re.search(rule, src), re.search(claim, src)
             self.assertTrue(asked and claimed and asked.start() < claimed.start(), name)
+
+
+class PackagedCopy(AnyBridge):
+    """The same rules as the ag2-sparrow package carries them."""
+    pr, wt = packaged_routing, packaged_tasks
 
 
 if __name__ == "__main__":

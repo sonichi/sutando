@@ -719,6 +719,23 @@ class HostResults(Base):
             self.assertFalse(self.swept("task-flying"))
         self.assertTrue(self.swept("task-flying"))
 
+    def test_a_clean_up_that_fails_stops_nothing(self):
+        self.closed("task-fail")
+        with mock.patch.object(self.m, "_load_held", side_effect=ValueError("torn")):
+            self.assertFalse(self.swept("task-fail"), "and the round goes on")
+        item = self.m.RESULTS_DIR / ".outbox/.items/task-fail.0123.json"       # listed, then gone
+        with mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertFalse(self.m._unsent_item([item], "watched-x", "task-fail"))
+        with mock.patch.object(self.m.os, "utime", side_effect=PermissionError("mark")):
+            self.assertFalse(self.m._mark_watched("task-fail", OWNER), "a mark that cannot be renewed: not queued")
+
+    def test_a_file_another_process_takes_first_is_left_to_it(self):
+        self.answered("task-raced", OWNER).unlink()
+        path = self.m.RESULTS_DIR / (ABOUT % ("task-raced", 1_700_000_000_000))
+        path.write_text(self.SAID)
+        with mock.patch.object(Path, "rename", side_effect=FileNotFoundError):
+            self.assertEqual(self.sent(), [])
+
     def test_a_task_served_again_keeps_its_mark(self):
         self.closed("task-again")
         self.assertTrue(self.m._mark_watched("task-again", self.KIM[0]))
