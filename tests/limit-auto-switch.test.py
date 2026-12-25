@@ -1202,6 +1202,44 @@ class CutShort(Base):
         self.assertEqual((self.said(), run.switches), ([], []), "a second restart adds nothing, and nothing is switched")
         self.assertEqual(self.step({}, Runner(), now=1200.0), las.SPENT, "the window stays spent")
 
+    def test_a_model_the_person_picked_in_that_menu_meanwhile_is_not_taken_for_ours(self):
+        """A try was refused; the person clears the box, types /model and picks a model; then the monitor restarts."""
+        def typed(*answers, box=""):
+            return "\n".join(f"❯ {what}\n  ⎿ \u00a0{said}\n" for what, said in answers) + BOX.replace("❯ \n", f"❯ {box}\n")
+        kept, picked = ("/model", "Kept model as Fable 5.2"), ("/model", "Set model to Opus 5.5 and saved as your default for new sessions")
+        limit = ("go on", "You've hit your Fable limit · resets 3am")
+        for screen, told in ((typed(limit, kept, picked), False), (typed(limit, picked), False), (typed(limit, picked, box="/model"), False),
+                             (typed(limit, kept), True), (typed(picked, limit, kept), True), (typed(picked, kept), True)):
+            for state in (las.HELD, las.ASKED):
+                with self.subTest(screen=screen, state=state):
+                    self.left(state)
+                    self.start(screen)
+                    self.assertEqual(len(self.said()), int(told), "an older pick silences nothing")
+
+    def test_a_limit_the_owner_heard_of_is_not_told_again_by_a_monitor_that_restarts_in_its_menu(self):
+        def tries(memo, n, start, run=None):
+            for i in range(n):
+                self.step(memo, run or Runner(rc=5), now=start + i * las.RETRY_S)
+        for stop in ("asked", "unavailable", "held"):
+            with self.subTest(stop):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                tries({}, las.TRIES, 1000.0)
+                self.assertEqual(len(self.said()), 1, "after the last try")
+                memo, run = {}, Runner(rc=16 if stop == "unavailable" else 5)
+                if stop == "asked":
+                    self.assertEqual(self.one(memo, run, now=2000.0), las.ASKED)
+                else:
+                    self.assertEqual(self.step(memo, run, now=2000.0), stop)
+                to = las.spent(self.ws, "sutando-core", 2001.0).get("to") or ""
+                self.start(self.screen("/model" if stop != "unavailable" else f"/model {to}"), now=2010.0)
+                self.assertEqual(self.said(), [], "the same limit, told already")
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        tries({}, las.TRIES, 1000.0)
+        self.said()
+        self.assertEqual(self.one({}, Runner(), prompt=REFUSED.replace("Fable", "Sonnet"), now=2000.0), las.ASKED)
+        self.start(self.screen("/model"), now=2010.0)
+        self.assertEqual(len(self.said()), 1, "another limit is news")
+
     def test_each_place_it_can_stop_at_is_told_as_it_is(self):
         to = "claude-opus-5-5"
         for result, row, typed, words in (
