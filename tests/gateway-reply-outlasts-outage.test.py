@@ -4,6 +4,7 @@ lost in silence: the owner is told once the server answers again. With controlle
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -216,6 +217,30 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(notice.count("\n- My answer to"), 5)
         self.assertIn("\n- 2 more", notice)
         self.assertNotIn("[file:", notice)
+
+    def test_a_lost_reply_is_noted_without_its_payload_or_its_question(self):
+        self.reply()
+        with patch.object(gw, "find_task_file", lambda *_a: self.tasks):       # reading a folder is an OSError
+            gw._note_lost_reply(TID, {"payload": "{", "retry": {"started_at": START}}, None)
+        (entry,) = gw._load_lost_replies().values()
+        self.assertEqual(gw._lost_reply_line(entry, self.now), "one of my answers")
+
+    def test_a_note_that_cannot_be_saved_is_logged(self):
+        self.reply()
+        with patch.object(gw, "_durable_write", return_value=False):
+            gw._note_lost_reply(TID, {"payload": "{}"}, None)
+        self.assertIn("could not be saved", self.logs[-1])
+
+    def test_the_core_module_words_a_late_reply_the_same_way(self):
+        spec = importlib.util.spec_from_file_location("core_outbox", REPO / "src" / "outbox.py")
+        core = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"core_outbox": core}), \
+                patch.object(sys, "path", [str(REPO / "src"), *sys.path]):
+            spec.loader.exec_module(core)
+        for written, want in ((None, ""), (START - 60, ""), (START - 2 * HOUR, "(written at 9:50 AM)"),
+                              (START - 13 * HOUR, "(written on January 14 at 10:50 PM)")):
+            self.assertEqual(core.late_reply_note(written, START), want)
+        self.assertEqual(core.REPLY_RETRY.window_s, outbox.REPLY_RETRY.window_s)
 
     def test_a_reply_file_that_cannot_be_moved_is_told_of_once(self):
         self.reply()
