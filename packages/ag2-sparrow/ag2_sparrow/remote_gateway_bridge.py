@@ -14365,7 +14365,7 @@ def _serve_once(budget_s: float) -> int:
     # Checkpointed first: a slow heartbeat or a drain the hook's hard bound ends cannot cost the intake.
     _save_inflight(inflight)
     _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
-    _pass_routing(start + budget_s - ONCE_SAVE_RESERVE_S)
+    _pass_routing(inflight, start + budget_s - ONCE_SAVE_RESERVE_S)
     _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
     try:
         _outbound_once(inflight)
@@ -14401,10 +14401,11 @@ def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float)
         _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
 
 
-def _pass_routing(end: float) -> None:
-    """Who the owner is, before an answer enters delivery: read from the gateway while no record names one, at
+def _pass_routing(inflight: "set[str]", end: float) -> None:
+    """Who the owner is, before a written answer enters delivery: read from the gateway while no record names one, at
     most every PASS_ROUTING_S, as this process ends with its pass."""
-    if all(_verified_connection()) or _stamp_age(_PASS_ROUTING_STAMP) < PASS_ROUTING_S:
+    if (not any((RESULTS_DIR / f"{tid}.txt").exists() for tid in inflight) or all(_verified_connection())
+            or _stamp_age(_PASS_ROUTING_STAMP) < PASS_ROUTING_S):
         return
     _touch(_PASS_ROUTING_STAMP)
     _PASS["deadline"] = end

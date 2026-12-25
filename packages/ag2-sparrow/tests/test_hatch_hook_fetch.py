@@ -222,7 +222,8 @@ class AnswersOverPasses(unittest.TestCase):
         self.assertLessEqual(self.calls.count("/v1/agents"), 2)
         with mock.patch.object(self.m, "refresh_routing", side_effect=OSError("x")), \
                 mock.patch.object(self.m, "_PASS_ROUTING_STAMP", self.base / "none"):
-            self.m._pass_routing(time.monotonic() + 5)          # isolated, like every step of a pass
+            self.write("Another answer.")
+            self.m._pass_routing({TID}, time.monotonic() + 5)   # isolated, like every step of a pass
 
     def test_a_block_page_on_the_poll_is_no_refused_sign_in(self):
         for page, refused in ((BLOCK_PAGE, False), (b'{"error": "unauthorized"}', True)):
