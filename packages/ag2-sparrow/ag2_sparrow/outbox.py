@@ -1053,7 +1053,7 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
                  and all(math.isfinite(retry[k]) for k in (
                      "started_at", "deadline", "next_attempt_at", "initial_delay_s", "max_delay_s"))
                  and retry["started_at"] < retry["deadline"]
-                 and math.isfinite(retry.get("spent_s", 0.0)) and math.isfinite(retry.get("counted_at", now))
+                 and 0 <= retry.get("spent_s", 0.0) < math.inf and math.isfinite(retry.get("counted_at", now))
                  and 0 < retry["initial_delay_s"] <= retry["max_delay_s"]
                  and isinstance(retry["failures"], int) and retry["failures"] >= 0
                  and isinstance(retry.get("min_attempts", 5), int)

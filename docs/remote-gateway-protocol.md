@@ -978,10 +978,10 @@ while its copy is in `results/undelivered/`, so requeueing that result does not 
 entries are kept, and one of an answer that may still be sent or requeued is never dropped: while the list is full of
 those, new files are not uploaded. A damaged list is kept as `<name>.damaged-<time>`, and the files of answers first
 tried before that count as unknown. In each of these cases, and while the list cannot be read or written, the answer waits, for up to 24 hours; then its
-text goes without the file. After a 5xx, a `408`, a timeout, a broken
-or empty answer or a crash during the upload, the text says
-`[attachment <file name>: I couldn't confirm that the file arrived]`. Only when no connection was made
-at all is the file tried again, with the text held back, on the result's own schedule (up to 24 hours).
+text goes without the file. After a 5xx, a `403`, a page of something in
+between, a timeout, a broken or empty answer or a crash during the upload, the text says
+`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`. Only
+when no connection was made at all, or the gateway refused the sign-in in its own words, is the file tried again, with the text held back, on the result's own schedule (up to 24 hours).
 A redirect that names the task's own room uploads as before;
 the comparison is on the room id as written, so a redirect that names that room any other
 way (by an alias, say) counts as another room and its files are held back too. A
@@ -1062,7 +1062,8 @@ the owner's own DM; otherwise, also when the list cannot be read, the message sa
 opens only what the server lets its reader see. It is an owner notice, bound to that agent, owner and DM and checked again right before
 its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
 is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
-known, which is never sent again; a definite refusal is tried again after an hour. The newest 200
+known, or `refused` when it was refused: neither is sent or written again. When the list cannot take an entry,
+the answer is still set aside at once, and the entry waits in `<name>.unsaved-<hash>` beside it. The newest 200
 keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
 as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result whose text a
 content filter in front of the gateway refuses (Cloudflare's own 403 block page, three times, with a poll answered

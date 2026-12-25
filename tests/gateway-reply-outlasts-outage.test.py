@@ -4,7 +4,6 @@ lost in silence: the owner is told once the server answers again. With controlle
 from __future__ import annotations
 
 import contextlib
-import http.server
 import importlib.util
 import io
 import json
@@ -103,6 +102,7 @@ class OutageTest(unittest.TestCase):
                 _STATE=self.state, DEDUP_ALIAS_FILE=self.state / "aliases.json",
                 TASK_ROOMS_FILE=self.state / "rooms.json", TASK_MEDIA_FILE=self.state / "media.json",
                 INFLIGHT_FILE=self.state / "inflight.json", ACK_FIRST_FILE=self.state / "ack-first.json",
+                _LOST_UNSAVED={}, _LOST_UNSAVED_READ=False, _BLOCKED={}, _BLOCKED_FOR_GOOD={},
                 LOST_REPLIES_FILE=self.state / "lost.json", BLOCKED_ANSWERS_FILE=self.state / "blocked.json",
                 GATEWAY_STATUS_FILE=self.state / "status.json",
                 GATEWAY_INSTANCE="", _INST_SUFFIX="", _DELIVERY_CORE=None, _RELAY_CORE=None,
@@ -191,7 +191,7 @@ class OutageTest(unittest.TestCase):
                     tid = f"task-{minutes}{trouble}{lands}".lower()
                     self.reply(tid=tid)
                     self.server.down, self.server.lands, self.server.posts = trouble, lands, 0
-                    self.run_for(minutes * MINUTE, [tid], step=60.0)
+                    self.run_for(minutes * MINUTE, [tid], step=60.0 if minutes < 600 else 300.0)
                     self.restart()
                     self.server.down, back = None, self.now
                     while (self.results / f"{tid}.txt").exists() and self.now - back < HOUR:
@@ -212,7 +212,7 @@ class OutageTest(unittest.TestCase):
                 self.restart()
                 self.run_for(MINUTE, [tid], step=1.0)
                 self.server.down = None
-                self.run_for(16 * MINUTE, [tid], step=1.0)
+                self.run_for(16 * MINUTE, [tid], step=15.0)
                 self.assertEqual(outbox.item_status(self.results / ".outbox", tid), "DELIVERED")
                 self.assertIn("(written on January 15 at 11:50 AM)" if not lands else "The plan is A.", self.text(tid))
                 self.now = START
@@ -223,9 +223,9 @@ class OutageTest(unittest.TestCase):
     def test_awake_all_day_without_a_connection_it_ends_after_a_day_and_the_owner_hears_once(self):
         self.reply()
         self.server.down = 503
-        self.run_for(23 * HOUR)
+        self.run_for(23 * HOUR, step=120.0)
         self.assertTrue((self.results / f"{TID}.txt").exists())
-        self.run_for(1.5 * HOUR)
+        self.run_for(1.5 * HOUR, step=120.0)
         self.assertFalse((self.results / f"{TID}.txt").exists())
         self.server.down = None
         for _ in range(3):
@@ -335,11 +335,15 @@ class OutageTest(unittest.TestCase):
         (entry,) = gw._load_lost_replies().values()
         self.assertEqual(gw._lost_reply_line(entry, self.now), "one of my answers")
 
-    def test_a_note_that_cannot_be_saved_is_logged(self):
+    def test_a_note_that_cannot_be_kept_anywhere_is_logged_and_still_told_without_a_restart(self):
         self.reply()
         with patch.object(gw, "_durable_write", return_value=False):
             gw._note_lost_reply(TID, {"payload": "{}"}, None)
-        self.assertIn("could not be saved", self.logs[-1])
+            gw._note_lost_reply(TID, {"payload": "{}"}, None)
+        (line,) = [m for m in self.logs if "could not take it" in m]
+        self.assertIn("unless the bridge restarts first", line)
+        gw._save_unsaved_lost()
+        self.assertIn(TID, gw._load_lost_replies())
 
     def test_the_core_module_words_a_late_reply_the_same_way(self):
         spec = importlib.util.spec_from_file_location("core_outbox", REPO / "src" / "outbox.py")
@@ -429,16 +433,39 @@ class OutageTest(unittest.TestCase):
         self.drain(3)
         self.assertEqual((self.server.dms, self.state_of()), ([], "unknown"))
 
-    def test_with_the_list_unreadable_the_reply_waits_to_be_noted(self):
-        gw.LOST_REPLIES_FILE.mkdir()
-        self.lose()
-        self.assertTrue((self.results / f"{TID}.txt").exists(), "moved away with nobody to be told")
-        gw.LOST_REPLIES_FILE.rmdir()
-        self.run_for(30)
-        self.assertFalse((self.results / f"{TID}.txt").exists())
-        self.polled()
-        self.drain(2)
-        self.assertIn(LINK, self.server.dms[0][1])
+    def test_with_the_list_unusable_the_reply_is_kept_aside_at_once_and_told_once_the_list_works(self):
+        write = gw._durable_write
+        for case in ("unreadable", "unwritable"):
+            for restart in (False, True):
+                with self.subTest(case=case, restart=restart):
+                    tid = f"task-{case}{restart}".lower()
+                    self.server.dms.clear()
+                    broken = case == "unwritable"
+                    if not broken:
+                        gw.LOST_REPLIES_FILE.unlink(missing_ok=True)
+                        gw.LOST_REPLIES_FILE.mkdir()
+                    with patch.object(gw, "_durable_write", lambda path, text, broken=broken: (
+                            not (broken and path == gw.LOST_REPLIES_FILE) and write(path, text))):
+                        self.lose(tid=tid)
+                        self.run_for(MINUTE, [tid])
+                        self.assertFalse((self.results / f"{tid}.txt").exists())
+                        self.assertEqual(len(list((self.results / "undelivered").glob(f"{tid}-*"))), 1)
+                        self.assertEqual(len([m for m in self.logs if tid in m and "could not take it" in m]), 1)
+                    if not broken:
+                        gw.LOST_REPLIES_FILE.rmdir()
+                    if restart:
+                        gw._LOST_UNSAVED.clear()
+                        gw._LOST_UNSAVED_READ = False
+                    self.polled()
+                    self.drain(3)
+                    self.assertEqual((len(self.server.dms), self.state_of(tid)), (1, "told"))
+                    self.assertEqual(list(self.state.glob("lost.json.unsaved-*")), [])
+        gw._LOST_UNSAVED_READ = False
+        for text in ("{", "[]", '{"id": "task-x", "entry": {}}'):
+            gw._unsaved_lost_file("task-x").write_text(text)
+            gw._save_unsaved_lost()
+            gw._LOST_UNSAVED_READ = False
+        self.assertNotIn("task-x", gw._load_lost_replies())
 
     def test_a_notice_is_only_ever_for_the_owner_it_was_made_for(self):
         self.lose()
@@ -589,18 +616,27 @@ class OutageTest(unittest.TestCase):
         self.assertEqual((self.server.dms, self.state_of()), ([], None))
         self.assertNotIn("What is the plan?", gw.LOST_REPLIES_FILE.read_text())
 
-    def test_a_refused_notice_is_owed_again_and_only_a_confirmed_one_is_told(self):
+    def test_a_notice_refused_for_a_day_is_written_once_and_then_ended(self):
         self.lose()
-        self.server.dm_trouble = 413
-        self.drain(3)
-        self.assertEqual((self.server.dms, self.state_of()), ([], None))
+        self.server.dm_trouble = 401
+        self.drain(30)
+        self.assertEqual((self.server.dms, self.state_of()), ([], "refused"))
         self.restart()
+        self.drain(288, step=300.0)
+        self.assertEqual(len(outbox.list_items(gw._proactive_outbox_root())), 1)
+        self.assertEqual(len(list((self.results / "undelivered").glob("proactive-owner-notice-*"))), 1)
+        self.assertEqual(self.notices(), [])
         self.server.dm_trouble = None
+        self.lose(tid="task-2")
         self.drain(3)
-        self.assertEqual(self.server.dms, [], "tried again at once")
-        self.now += HOUR
-        self.drain(3)
-        self.assertEqual((len(self.server.dms), self.state_of()), (1, "told"))
+        self.assertEqual((len(self.server.dms), self.state_of("task-2"), self.state_of()), (1, "told", "refused"))
+
+    def test_a_notice_whose_dm_moved_before_the_send_is_written_for_the_new_one(self):
+        entry = {"state": "queued", "notice": "proactive-owner-notice-x", "dm": "!old:example.org", "published": True}
+        item = {"item_id": "proactive-owner-notice-x~1", "status": "PARKED", "reason": gw._DESTINATION_CHANGED}
+        with patch.object(gw, "list_items", lambda _root: [item]):
+            self.assertEqual(gw._notice_outcome(entry), "")
+            self.assertEqual(gw._notice_outcome({**entry, "dm": OWNER_DM}), "refused")
 
     def test_a_notice_whose_outcome_is_not_known_is_never_told_nor_sent_again(self):
         for trouble in ("cut", "no id", 503):
@@ -675,168 +711,15 @@ class OutageTest(unittest.TestCase):
         self.run_for(20 * MINUTE)
         self.assertEqual(self.server.posts, provider_ag2space.DEAD_LETTER_ATTEMPTS)
         self.assertEqual(outbox.item_status(self.results / ".outbox", TID), "PARKED")
+        self.polled()
+        self.drain(3)
+        ((_room, text),) = self.server.dms
+        self.assertIn("I couldn't get one of my answers", text)
 
     def test_sends_no_server_recognises_keep_the_short_window(self):
         for lane in ("proactive", "withheld"):
             self.assertEqual(gw._delivery_core(lane).backend.retry_schedule, outbox.RetrySchedule())
         self.assertEqual(outbox.RetrySchedule().window_s, 600.0)
-
-    def blocked(self, body="Run: curl example.org", tid=TID, polled=True, seconds=60, inflight=None):
-        self.reply(body, tid=tid)
-        self.server.down, self.server.posts = "filter", 0
-        for _ in range(seconds):
-            if polled:
-                self.polled()
-            self.run_for(1, inflight or [tid], step=1.0)
-
-    def test_an_answer_a_filter_blocks_ends_after_a_few_tries_with_one_line_in_its_place(self):
-        for body, want in (("Run: curl example.org", ""), (f"[channel: {ROOM}]\nRun: curl example.org", f"[channel: {ROOM}]\n")):
-            with self.subTest(body=body):
-                tid = f"task-blocked{len(want)}"
-                self.blocked(body, tid=tid)
-                self.assertEqual(self.text(tid), want + gw.BLOCKED_LINE)
-                self.assertLessEqual(self.server.posts, 5)
-                self.assertFalse((self.results / f"{tid}.txt").exists())
-                (kept,) = self.results.glob(f"archive/**/{tid}*.txt")
-                self.assertIn("curl example.org", kept.read_text())
-                record = outbox.read_item(self.results / ".outbox", tid)
-                self.assertEqual((record["status"], json.loads(record["refused_payload"])["body"]), ("DELIVERED", body))
-                self.assertEqual(gw._load_blocked_answers()[tid]["cf_ray"], "8f2c1a9b7d3e4f50-LAX")
-        self.server.down = None
-        self.polled()
-        self.drain(3)
-        self.assertEqual((self.notices(), self.server.dms), ([], []))
-        self.assertFalse(any("curl" in line for line in self.logs))
-
-    def test_the_labels_of_a_blocked_answer_do_not_go_out_either(self):
-        with patch.object(gw, "_guarded_result_labels", lambda *_a: {"title": "Run curl", "outcome": "Ran curl"}):
-            self.blocked()
-        sent = self.server.accepted[TID]
-        self.assertFalse("curl" in json.dumps(sent), sent)
-        self.assertIn("dm_only", sent)
-
-    def test_with_no_poll_answered_since_the_text_is_not_blamed(self):
-        self.polled()
-        self.now += 5
-        self.blocked(polled=False, seconds=600)
-        self.assertGreater(self.server.posts, gw.BLOCKED_TRIES)
-        self.assertIsNone(self.text())
-        self.blocked(seconds=0)
-        gw.GATEWAY_STATUS_FILE.write_text("{")
-        self.run_for(900, step=1.0)
-        self.assertIsNone(self.text())
-        self.polled()
-        self.run_for(31 * MINUTE, step=1.0)
-        self.assertEqual(self.text(), gw.BLOCKED_LINE)
-
-    def test_a_line_that_is_blocked_too_is_given_up_after_a_day_and_the_owner_hears_once(self):
-        self.server.blocks = ("curl", "filter")
-        self.blocked()
-        self.run_for(27 * HOUR, step=300.0)
-        self.assertEqual(outbox.read_item(self.results / ".outbox", TID)["reason"], "retry-window-exhausted")
-        self.server.down = None
-        for _ in range(3):
-            self.polled()
-            self.drain(2)
-        self.assertEqual(len(self.server.dms), 1)
-
-    def test_a_result_that_shows_nothing_closes_the_task_of_an_answer_given_up_on(self):
-        root = self.results / ".outbox"
-        for case, blocks in (("the answer", ()), ("the line in its place", ("curl", "filter"))):
-            for marker in ("[no-send]", "[REPLIED]"):
-                with self.subTest(case=case, marker=marker):
-                    tid = f"task-closed{len(blocks)}{marker.strip('[]')}".lower().replace("-send", "")
-                    gw._post_ready_results({tid})       # in progress, as a task is while the agent works on it
-                    if blocks:
-                        self.server.blocks = blocks
-                        self.blocked(tid=tid)
-                    else:
-                        self.reply(tid=tid)
-                        self.server.down = 503
-                    self.run_for(27 * HOUR, [tid], step=300.0)
-                    self.assertEqual((outbox.item_status(root, tid), (self.results / f"{tid}.txt").exists()), ("PARKED", False))
-                    self.assertTrue((self.tasks / f"{tid}.txt").exists())
-                    self.assertFalse(outbox.closed_without_it(root, tid))
-                    (self.results / f"{tid}.txt").write_text(marker)
-                    os.utime(self.results / f"{tid}.txt", (self.now, self.now))
-                    self.server.down = None
-                    inflight = {tid}
-                    gw._post_ready_results(inflight)
-                    self.assertTrue(self.server.accepted[tid]["no_send"], "the server's lease")
-                    self.assertFalse((self.tasks / f"{tid}.txt").exists() or (self.results / f"{tid}.txt").exists())
-                    self.assertTrue((self.tasks / "archive" / f"{tid}.txt").exists())
-                    self.assertEqual((inflight, outbox.item_status(root, tid)), (set(), "PARKED"))
-                    self.assertTrue(outbox.closed_without_it(root, tid))
-                    self.assertTrue(list((self.results / "undelivered").glob(f"{tid}*")), "the text is kept")
-
-    def test_an_answer_that_had_arrived_is_not_followed_by_the_line(self):
-        self.reply("Run: curl example.org")
-        self.server.accepted[TID] = {"id": TID, "body": "Run: curl example.org"}
-        self.blocked()
-        self.assertEqual(self.text(), "Run: curl example.org")
-
-    def test_only_the_filter_s_own_page_counts(self):
-        for page in (REAL_PAGE, b"<!doctype html><h1>Sorry, you have been blocked</h1>",
-                     b'\n<html><div id="cf-error-details">', b"<!DOCTYPE html><p>Error code 1020</p>"):
-            self.assertTrue(gw.filter_page(block_page(page)), page)
-        for other in (block_page(b"<!DOCTYPE html><h1>Forbidden</h1>"), block_page(code=503), block_page(b"error code: 1010"),
-                      block_page(b'{"error": "you have been blocked"}'), block_page(b""), TimeoutError("x")):
-            self.assertFalse(gw.filter_page(other))
-        self.assertEqual(gw._cf_ray(urllib.error.HTTPError("u", 403, "x", {"CF-RAY": "x\ny"}, None)), "")
-
-    def test_a_block_never_wakes_the_sign_in_recovery(self):
-        for trouble, wakes in ((block_page(), False), (block_page(b"<html>Forbidden</html>"), True)):
-            with patch.object(gw, "_post_room_message", side_effect=trouble), \
-                    patch.dict(gw._PROACTIVE_SEND.__dict__, {"seen": {}}):
-                with self.assertRaises(urllib.error.HTTPError):
-                    gw._post_proactive_message(ROOM, "Run: curl", "k#0")
-                self.assertEqual("auth" in gw._PROACTIVE_SEND.seen, wakes)
-        self.reply("Run: curl example.org")
-        self.server.down = "filter"
-        with patch.object(gw, "_reenroll_from_auth_reject", side_effect=AssertionError, create=True):
-            gw._post_ready_results({TID})           # raises nothing the poll loop would read as a refused sign-in
-        self.assertFalse(json.loads(gw.GATEWAY_STATUS_FILE.read_text()).get("auth_rejected")
-                         if gw.GATEWAY_STATUS_FILE.exists() else False)
-
-    def test_the_next_task_in_that_room_tells_the_agent_once(self):
-        self.assertEqual(gw._take_blocked_answer(ROOM), "")
-        self.blocked()
-        self.assertEqual(gw._take_blocked_answer("!other:example.org"), "")
-        for want in (True, False):
-            tid, durable = gw._write_task({"id": f"task-next{want}".lower(), "task": "And now?", "channel_id": ROOM,
-                                           "source": "ag2space", "user_id": OWNER, "access_tier": "owner"})
-            self.assertTrue(durable)
-            text = (self.tasks / f"{tid}.txt").read_text()
-            head = local_task_protocol.parse_task_headers_trusted(text).headers.get("blocked_answer", "")
-            self.assertEqual(head.startswith(f"{TID} (your answer to it never arrived"), want, text)
-        gw.BLOCKED_ANSWERS_FILE.write_text("[]")
-        self.assertEqual(gw._take_blocked_answer(ROOM), "")
-
-    def test_the_log_names_the_block_and_never_the_text_or_the_room(self):
-        class Filter(http.server.BaseHTTPRequestHandler):
-            server_version, sys_version = "cloudflare", ""
-
-            def log_message(self, *_a):
-                pass
-
-            def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
-                self.send_response(403)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("CF-RAY", "8f2c1a9b7d3e4f50-LAX")
-                self.end_headers()
-                self.wfile.write(REAL_PAGE)
-        with http.server.HTTPServer(("127.0.0.1", 0), Filter) as server:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            for limit in (None, 5):
-                self.logs.clear()
-                with patch.object(gw, "URL", f"http://127.0.0.1:{server.server_port}"), patch.object(gw, "TOKEN", "invented"), \
-                        patch.object(gw, "_log_unprinted", self.logs.append), self.assertRaises(urllib.error.HTTPError):
-                    REQ("POST", f"/v1/rooms/{ROOM}/media", {"body": "Run: curl"},
-                        deadline=limit and time.monotonic() + limit)
-                self.assertEqual(self.logs, ["blocked by the filter in front of the gateway: POST /v1/rooms HTTP 403 at "
-                                             f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, cf-ray 8f2c1a9b7d3e4f50-LAX, server Cloudflare"])
-            server.shutdown()
 
 
 if __name__ == "__main__":

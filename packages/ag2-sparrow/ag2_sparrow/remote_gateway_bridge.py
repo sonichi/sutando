@@ -4109,11 +4109,15 @@ def _cf_ray(e: urllib.error.HTTPError) -> str:
     return ray if _CF_RAY_RE.fullmatch(ray) else ""
 
 
+def _served_by_cloudflare(e: urllib.error.HTTPError) -> bool:
+    return str((e.headers or {}).get("Server") or "").strip().lower() == "cloudflare"
+
+
 def _log_filter_page(method: str, path: str, e: urllib.error.HTTPError) -> None:
     """One line per block page, for whoever runs the filter: when, what was asked, and the filter's own id of the
     event. Never the text, nor a room's id."""
     if filter_page(e):
-        by = "Cloudflare" if str((e.headers or {}).get("Server") or "").strip().lower() == "cloudflare" else "not given"
+        by = "Cloudflare" if _served_by_cloudflare(e) else "not given"
         _log_unprinted(f"blocked by the filter in front of the gateway: {method} "
                        f"{'/'.join(path.partition('?')[0].split('/')[:3])} HTTP {e.code} "
                        f"at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, cf-ray {_cf_ray(e) or 'not given'}, server {by}")
@@ -9874,6 +9878,23 @@ _MAYBE_SENT = "it may have been sent: the answer to the upload did not arrive wh
 # No request left this machine: the one failure after which a room upload is safe to repeat, since
 # the server gives every upload a new event and recognises none as a repeat.
 _NOT_CONNECTED = "the server could not be reached"
+# The gateway refused the sign-in before it read the file; the poll loop renews it.
+_NOT_SIGNED_IN = "the sign-in was refused"
+_NOTHING_SENT = (_NOT_CONNECTED, _NOT_SIGNED_IN)
+
+
+def _upload_refused(e: urllib.error.HTTPError) -> str:
+    """What an error answer to an upload into a room says of the file: `_NOT_SIGNED_IN` for the gateway's own
+    words alone, "HTTP <code>" for a refusal in its form that names the request, else `_MAYBE_SENT`. A page from
+    something in between, a 5xx and a 403, which can come after its own post to the homeserver, prove nothing."""
+    try:
+        said = json.loads(_http_error_body(e) or "null")
+    except ValueError:
+        said = None
+    if e.code == 401 and said == {"error": "unauthorized"}:
+        return _NOT_SIGNED_IN
+    own = isinstance(said, dict) and isinstance(said.get("error"), str)
+    return f"HTTP {e.code}" if own and e.code in (400, 404, 413, 415, 422) else _MAYBE_SENT
 
 
 def _empty_is_lost() -> bool:
@@ -9884,8 +9905,8 @@ def _empty_is_lost() -> bool:
 
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
-    media endpoint. Returns (ok, reason): `_NOT_CONNECTED` when nothing was sent, `_MAYBE_SENT` when
-    the file may be in the room, a 5xx included, else a definite refusal."""
+    media endpoint. Returns (ok, reason): one of `_NOTHING_SENT` when nothing was sent and it can be tried
+    again, `_MAYBE_SENT` when the file may be in the room, a 5xx included, else a definite refusal."""
     name, content_b64, reason = _read_attachment(path_str)
     if reason:
         return False, reason
@@ -9894,7 +9915,7 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         answer = _req("POST", f"/v1/rooms/{safe_room}/media",
                       {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
-        return False, _MAYBE_SENT if e.code >= 500 or e.code == 408 else f"HTTP {e.code}"
+        return False, _upload_refused(e)
     except (urllib.error.URLError, TimeoutError, *_BROKEN_ANSWER) as e:
         return False, _NOT_CONNECTED if never_connected(e) else _MAYBE_SENT
     return (True, "") if answer or not _empty_is_lost() else (False, _MAYBE_SENT)
@@ -11106,8 +11127,8 @@ _RESULT_FILES_MUTEX = threading.Lock()
 _RESULT_FILES_KEPT_S = 30 * 86400.0
 _RESULT_FILES_KEPT = 1000
 # tid -> (failed connections, when the next upload may be tried, time spent trying, when that was counted): what
-# the list keeps as the entry's `wait`, for all files of a result together.
-_UPLOAD_WAITS: "dict[str, tuple[int, float, float, float]]" = {}
+# the list keeps as the entry's `wait`, for all files of a result together. By id and digest of the result.
+_UPLOAD_WAITS: "dict[tuple[str, str], tuple[int, float, float, float]]" = {}
 
 
 def _load_result_files() -> "dict | None":
@@ -11191,7 +11212,8 @@ def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None", w
 
 
 def _forget_result_files(tid: str) -> None:
-    _UPLOAD_WAITS.pop(tid, None)
+    for key in [k for k in _UPLOAD_WAITS if k[0] == tid]:
+        _UPLOAD_WAITS.pop(key, None)
     with _RESULT_FILES_MUTEX:
         doc = _load_result_files()
         if doc and doc.pop(tid, None) is not None:
@@ -11202,12 +11224,15 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
     """("ok"|"note"|"defer", reason) for one file of a result, sent to the room at most once. The
     mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
     now, first = time.time(), _first_send_attempt(tid, rfile)
-    failures, due, spent, counted = _UPLOAD_WAITS.get(tid) or _upload_wait(tid, digest) or (0, now, 0.0, now)
+    failures, due, spent, counted = _UPLOAD_WAITS.get((tid, digest)) or _upload_wait(tid, digest) or (0, now, 0.0, now)
     if now < due and due - now <= REPLY_RETRY.max_delay_s:
         return "defer", _NOT_CONNECTED
     spent += counted_gap(counted, now, due - counted)
     # A list that cannot be used keeps no sum over a restart: the reply's age ends the wait then, asleep or not.
-    young = first is not None and now - first < REPLY_RETRY.window_s
+    try:
+        young = now - rfile.stat().st_mtime < REPLY_RETRY.window_s
+    except OSError:
+        young = False
     files = _result_files(tid, digest, first)
     if files is None:
         return ("defer", "what became of it could not be read") if young else ("note", _MAYBE_SENT)
@@ -11219,24 +11244,24 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
     if not _note_result_file(tid, digest, path, _FILE_STARTED):
         return "defer" if young else "note", "its upload could not be recorded first"
     ok, reason = _upload_attachment(room, path)
-    if not ok and reason == _NOT_CONNECTED:
+    if not ok and reason in _NOTHING_SENT:
         wait = (failures + 1, now + min(REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)),
                 spent, now)
         kept = _note_result_file(tid, digest, path, None, wait)
         if spent < REPLY_RETRY.window_s if kept else young:     # else the text goes without the file
-            _UPLOAD_WAITS[tid] = wait
+            _UPLOAD_WAITS[tid, digest] = wait
             return "defer", reason
-    _UPLOAD_WAITS[tid] = (0, now, spent, now)
-    _note_result_file(tid, digest, path, _FILE_SENT if ok else reason, _UPLOAD_WAITS[tid] if spent else None)
+    _UPLOAD_WAITS[tid, digest] = waited = (0, now, spent, now)
+    _note_result_file(tid, digest, path, _FILE_SENT if ok else reason, waited if spent else None)
     return ("ok", "") if ok else ("note", reason)
 
 
 def _attachment_note(path: str, reason: str) -> str:
     """The line a reply carries about a file that is not known to have arrived. A room reads it, so
     it names the file and never where it lies on this machine."""
-    name = os.path.basename(str(path).rstrip("/\\").replace("\\", "/")) or "(unnamed file)"
+    name = team_result_guard.attachment_notice_name(path, "guest")
     if reason == _MAYBE_SENT:
-        return f"[attachment {name}: I couldn't confirm that the file arrived]"
+        return f"[attachment {name}: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
     for shown in filter(None, (resolve_attachment_path(path), path.strip())):
         reason = reason.replace(shown, name)
     if "/" in reason or "\\" in reason:
@@ -12401,9 +12426,8 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
                       generation=None) -> None:
     why = (f"outbox item is terminal: {record.get('reason')} after "
            f"{core.backend.attempts(item_id)} attempt(s)")
-    if (record.get("reason") == "retry-window-exhausted" and not _note_lost_reply(tid, record, generation)
-            and result_file is not None):
-        return                          # noted first or not moved: the next pass tries both again
+    if record.get("reason") in ("retry-window-exhausted", "permanent-refusal"):
+        _note_lost_reply(tid, record, generation)
     if result_file is not None:
         _quarantine_undelivered(result_file, tid, why, outbox_item_id=item_id,
                                 generation=generation)
@@ -12412,10 +12436,12 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
 
 
 LOST_REPLIES_KEPT = 200
-LOST_REPLIES_RETRY_S = 3600.0
+# Entries the list could not take: kept here, and each in a file of its own beside the list, until it can.
+_LOST_UNSAVED: "dict[str, dict]" = {}
+_LOST_UNSAVED_READ = False
 _LOST_REPLIES_MUTEX = threading.RLock()         # each room's delivery thread may give a reply up
-# An entry's `state`: absent while the owner is owed a notice. An unknown one is never sent again.
-_NOTICE_QUEUED, _NOTICE_TOLD, _NOTICE_UNKNOWN = "queued", "told", "unknown"
+# An entry's `state`: absent while the owner is owed a notice. An unknown or refused one is never sent again.
+_NOTICE_QUEUED, _NOTICE_TOLD, _NOTICE_UNKNOWN, _NOTICE_REFUSED = "queued", "told", "unknown", "refused"
 # The entry that stands for a list that was damaged: no task id starts with it.
 _DAMAGED = "#damaged"
 
@@ -12469,29 +12495,50 @@ def _change_lost_replies(entries: "dict[str, dict]") -> bool:
         if lost is None:
             return False
         newest = sorted({**lost, **entries}.items(), key=lambda e: e[1]["gave_up_at"], reverse=True)
-        settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN)
+        settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN, _NOTICE_REFUSED)
         owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("room", "room_id", "event_id")})
                 for n, (k, v) in enumerate((k, v) for k, v in newest if v.get("state") not in settled)]
         done = [(k, v) for k, v in newest if v.get("state") in settled][:max(0, LOST_REPLIES_KEPT - len(owed))]
         return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
 
 
-def _note_lost_reply(tid: str, record: dict, generation) -> bool:
+def _unsaved_lost_file(tid: str) -> Path:
+    return LOST_REPLIES_FILE.with_name(f"{LOST_REPLIES_FILE.name}.unsaved-{hashlib.sha256(tid.encode()).hexdigest()[:16]}")
+
+
+def _save_unsaved_lost() -> None:
+    """Put what the list could not take into it, now that it may; a restart finds it in its own files."""
+    global _LOST_UNSAVED_READ
+    with _LOST_REPLIES_MUTEX:
+        if not _LOST_UNSAVED_READ:
+            for path in LOST_REPLIES_FILE.parent.glob(f"{glob.escape(LOST_REPLIES_FILE.name)}.unsaved-*"):
+                with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                    kept = json.loads(path.read_text(encoding="utf-8"))
+                    if _is_time(kept["entry"]["gave_up_at"]):
+                        _LOST_UNSAVED.setdefault(str(kept["id"]), kept["entry"])
+            _LOST_UNSAVED_READ = True
+        if _LOST_UNSAVED and _change_lost_replies(_LOST_UNSAVED):
+            for tid in _LOST_UNSAVED:
+                with contextlib.suppress(OSError):
+                    _unsaved_lost_file(tid).unlink(missing_ok=True)
+            _LOST_UNSAVED.clear()
+
+
+def _note_lost_reply(tid: str, record: dict, generation) -> None:
     """Keep what the owner is told about a reply given up on: which message it was for (its room and event id,
-    never its words), when it was written,
-    and the agent and owner it was for when it first entered delivery. False when it could not be kept.
+    never its words), when it was written, and the agent and owner it was for when it first entered delivery.
     A lease close or a fold had nothing to show, so nothing was lost."""
     try:
         doc = json.loads(record.get("payload") or "")
     except (TypeError, ValueError):
         doc = {}
     if not isinstance(doc, dict) or doc.get("no_send") or doc.get("consolidated_into"):
-        return True
+        return
     # A result whose file cannot be moved comes here every pass: one retry run is told once.
     run = (record.get("retry") or {}).get("started_at")
     lost = _load_lost_replies()
-    if lost is not None and tid in lost and lost[tid].get("run") == run:
-        return True
+    if ((lost or {}).get(tid) or _LOST_UNSAVED.get(tid) or {"run": object()}).get("run") == run:
+        return
     made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
     agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
     room = room_id = event_id = ""
@@ -12504,16 +12551,16 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
                                        for k in ("room_name", "channel_id", "source_message_id"))
         except OSError:
             pass
-    if lost is None or not _change_lost_replies({tid: {
-            "room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
-            "agent": agent, "owner": owner,
-            "written": generation.mtime_ns / 1e9 if generation is not None else None}}):
-        _log_backoff((tid, "lost-reply"),
-                     f"result {tid}: given up on, and the owner's notice about it could not be saved")
-        return False
+    entry = {"room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
+             "agent": agent, "owner": owner, "written": generation.mtime_ns / 1e9 if generation is not None else None}
+    if not _change_lost_replies({tid: entry}):
+        with _LOST_REPLIES_MUTEX:
+            _LOST_UNSAVED[tid] = entry
+        kept = _durable_write(_unsaved_lost_file(tid), json.dumps({"id": tid, "entry": entry}))
+        _log(f"result {tid}: given up on, and the list of lost replies could not take it; the owner is told once it "
+             f"can{'' if kept else ', unless the bridge restarts first'}")
     if not (agent and owner):
         _log(f"result {tid}: given up on, and whose it was is not known; the notice is held")
-    return True
 
 
 # One notice names this many lost replies and counts the rest.
@@ -12589,7 +12636,8 @@ def _lost_notice_at_send(stem: str, body: str) -> str:
 
 def _notice_outcome(entry: dict) -> "str | None":
     """What became of the notice an entry was put in: _NOTICE_TOLD on the room's own message id only,
-    None while it is under way, "" when it certainly never left, else _NOTICE_UNKNOWN."""
+    None while it is under way, _NOTICE_REFUSED when it certainly never left, "" when it was never written, else
+    _NOTICE_UNKNOWN."""
     stem = str(entry.get("notice") or "")
     if any(RESULTS_DIR.glob(f"{glob.escape(stem)}.*")):
         return None
@@ -12605,7 +12653,9 @@ def _notice_outcome(entry: dict) -> "str | None":
     reason = items[0].get("reason")
     refused = items[0].get("status") == "PARKED" and not dispatch_unsettled(items[0]) and (
         is_refused_for_good(reason) or reason in ("permanent-refusal", "retry-window-exhausted", _DESTINATION_CHANGED))
-    return "" if refused else _NOTICE_UNKNOWN
+    if refused and reason == _DESTINATION_CHANGED and resolve_destination(OWNER_PRIVATE) not in (None, "", entry.get("dm")):
+        return ""                               # never sent, and the owner's DM is another room now: written for that one
+    return _NOTICE_REFUSED if refused else _NOTICE_UNKNOWN
 
 
 def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
@@ -12622,11 +12672,13 @@ def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
         if outcomes[name]:
             changed[tid] = {k: e[k] for k in ("gave_up_at", "run") if k in e} | {"state": outcomes[name]}
         else:
-            changed[tid] = {k: v for k, v in e.items() if k not in ("state", "notice", "dm", "published")} | (
-                {"retry_at": time.time() + LOST_REPLIES_RETRY_S} if e.get("published") else {})
+            changed[tid] = {k: v for k, v in e.items() if k not in ("state", "notice", "dm", "published")}
     for name, outcome in outcomes.items():
         if outcome == _NOTICE_UNKNOWN:
             _log(f"notice {name}: whether it reached the owner is not known; it is not sent again")
+        elif outcome == _NOTICE_REFUSED:
+            _log(f"notice {name}: it could not be sent; it is not written again. `outbox-parked` in the health check "
+                 "lists the replies it was about")
     if changed and not _change_lost_replies(changed):
         return False
     lost.update(changed)
@@ -12638,13 +12690,14 @@ def _tell_lost_replies() -> None:
     into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
     owner and their DM, which the send checks again; told only once the room confirmed it. The file
     names no room: rooms and links are added at the send, for an owner who is in that room then."""
+    _save_unsaved_lost()
     if not LOST_REPLIES_FILE.exists():
         return
     lost = _load_lost_replies()
     if not lost or not _settle_lost_notices(lost):
         return
     now = time.time()
-    owed = {tid: e for tid, e in lost.items() if not e.get("state") and e.get("retry_at", 0) <= now}
+    owed = {tid: e for tid, e in lost.items() if not e.get("state")}
     if not owed:
         return
     try:
@@ -12667,7 +12720,9 @@ def _tell_lost_replies() -> None:
     text = _lost_notice_text(list(mine.values()), now, lambda _room: False)     # named only as it is sent
     # A worker's own lane posts only files that carry its worker's tag.
     worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
-    name = owner_notice_filename(f"lost-replies-{time.time_ns()}", agent, owner, room, worker or None)
+    # Named for what it is about, so writing it again is never a second notice.
+    about = hashlib.sha256(json.dumps(sorted((tid, e["gave_up_at"]) for tid, e in mine.items())).encode()).hexdigest()
+    name = owner_notice_filename(f"lost-replies-{about[:16]}", agent, owner, room, worker or None)
     queued = {tid: {**e, "state": _NOTICE_QUEUED, "notice": name[:-len(".txt")], "dm": room} for tid, e in mine.items()}
     # Recorded before it is written: a crash in between finds no file and no receipt, and queues it anew.
     if _change_lost_replies(queued) and _durable_write(
@@ -12984,14 +13039,19 @@ def _offer_result(tid: str, rfile: Path, inflight: "set[str]", rooms: "dict[str,
 _REDIRECTED_NO_FILES = "a redirected reply carries no files; ask for it in this room"
 
 
-def _reply_waits(broker_tid: str, tid: str, generation) -> bool:
-    """Whether this very reply is in the outbox already, not yet delivered or refused."""
+def _reply_waits(broker_tid: str, tid: str, generation) -> "str | None":
+    """The text this very reply is stored with in the outbox, not yet delivered or refused; None otherwise."""
     core = _delivery_core()
     held = read_item(core.backend.root, broker_tid) or {}
     pinned = _ATTEMPTS is not None
     live = _live_source(disposal.pin_path(RESULTS_DIR, tid) if pinned else RESULTS_DIR / f"{tid}.txt", generation)
-    return (held.get("status") not in (None, *core.backend.TERMINAL) and live is not None
-            and held.get("source_ready_sha256") == source_digest(live))
+    if (held.get("status") in (None, *core.backend.TERMINAL) or live is None
+            or held.get("source_ready_sha256") != source_digest(live)):
+        return None
+    try:
+        return str(json.loads(held.get("payload") or "")["body"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[str]") -> bool:
@@ -13125,8 +13185,9 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         _log(f"delivery deferred for {tid} — alias ledger unreadable")
         return changed
     _wire = _broker_tid(_delivery)
-    if attaches and _reply_waits(_wire, tid, generation):
-        attaches = []                           # the stored text is what goes out: its files were settled first
+    stored = _reply_waits(_wire, tid, generation) if attaches else None
+    if stored is not None:
+        attaches, out_body = [], stored         # what goes out and is ruled on: its files were settled first
     if attaches:
         _media = _load_task_media()
         if _media is None:

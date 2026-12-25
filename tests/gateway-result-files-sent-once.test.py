@@ -27,15 +27,16 @@ from ag2_sparrow import outbox, remote_gateway_bridge as gw  # noqa: E402
 
 ROOM, TID = "!room:example.org", "task-1"
 START = 1_800_013_800.0
-UNSURE = "[attachment plan.txt: I couldn't confirm that the file arrived]"
+UNSURE = "[attachment plan.txt: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
+SIGNED_OUT = b'{"error": "unauthorized"}'
 
 
 class Crash(BaseException):
     pass
 
 
-def http_error(code):
-    return urllib.error.HTTPError("https://gateway.invalid", code, "x", {}, io.BytesIO(b"{}"))
+def http_error(code, body=b"{}"):
+    return urllib.error.HTTPError("https://gateway.invalid", code, "x", {}, io.BytesIO(body))
 
 
 class Gateway:
@@ -55,6 +56,8 @@ class Gateway:
                 self.files.append(payload["filename"])
             else:
                 self.replies.setdefault(payload["id"], payload["body"])
+        if isinstance(trouble, urllib.error.HTTPError):
+            trouble.fp.seek(0)                  # each answer has its body
         if isinstance(trouble, BaseException):
             raise trouble
         return {"ok": True} if trouble is None else trouble
@@ -112,7 +115,7 @@ class SentOnce(unittest.TestCase):
                 self.restart()
 
     def test_an_upload_in_doubt_is_never_repeated_and_the_reply_says_so(self):
-        doubts = [http_error(500), http_error(503), http_error(408), TimeoutError("cut"), {},
+        doubts = [http_error(403), http_error(403, b'{"error": "forbidden"}'), http_error(401, b"<html>x"), http_error(500), http_error(503), http_error(408), TimeoutError("cut"), {},
                   urllib.error.URLError(TimeoutError("cut")), ConnectionResetError(), Crash(),
                   http.client.IncompleteRead(b""), json.JSONDecodeError("x", "", 0)]
         for n, doubt in enumerate(doubts):
@@ -158,6 +161,36 @@ class SentOnce(unittest.TestCase):
                 self.assertEqual(self.server.files, ["plan.txt"])
                 self.assertIn("Here it is", self.server.replies[tid])
                 self.assertNotIn("attachment", self.server.replies[tid])
+
+    def test_a_refused_sign_in_after_a_sleep_holds_the_file_no_longer_than_its_text(self):
+        self.now += 9 * 3600                            # asleep: the sign-in ran out meanwhile
+        self.reply()
+        self.server.upload = self.server.result = http_error(401, SIGNED_OUT)
+        self.passes(60)
+        self.assertEqual((self.server.files, self.server.replies), ([], {}))
+        self.assertGreater(self.server.tries, 3)
+        self.restart()
+        self.server.upload = self.server.result = None
+        self.passes(120)
+        self.assertEqual((self.server.files, self.server.replies[TID]), (["plan.txt"], "Here it is"))
+
+    def test_a_sign_in_refused_all_day_lets_the_text_go_with_a_note(self):
+        self.reply()
+        self.server.upload = http_error(401, SIGNED_OUT)
+        self.passes(300, step=300.0)
+        self.assertIn("Here it is\n[attachment not sent: plan.txt (the sign-in was refused)]", self.server.replies[TID])
+
+    def test_once_the_text_is_stored_the_same_text_is_ruled_on(self):
+        self.reply(body="")
+        self.server.result = http_error(503)
+        self.passes(1)
+        ruled = []
+        with patch.object(gw, "_deliver_result_payload", lambda _t, _w, body, **_k: ruled.append(body)):
+            self.passes(1)
+        self.assertEqual(ruled, ["(file attached)"])
+        with patch.object(gw, "read_item", lambda *_a: {"status": "READY", "payload": "{", "source_ready_sha256": "x"}), \
+                patch.object(gw, "source_digest", lambda _t: "x"):
+            self.assertIsNone(gw._reply_waits(TID, TID, None))
 
     def test_the_reply_waits_for_its_file_through_days_asleep(self):
         self.reply()
@@ -218,7 +251,7 @@ class SentOnce(unittest.TestCase):
         self.assertIsNone(gw._upload_wait(TID, "e" * 64))
 
     def test_no_note_names_a_local_path(self):
-        self.server.upload = http_error(413)
+        self.server.upload = http_error(413, b'{"error": "media exceeds 26214400 bytes"}')
         self.reply()
         self.passes(1)
         self.assertEqual(self.server.replies[TID], "Here it is\n[attachment not sent: plan.txt (HTTP 413)]")
@@ -286,7 +319,7 @@ class SentOnce(unittest.TestCase):
                 self.reply(tid=tid)
                 self.passes(3, tid=tid)
                 self.assertNotIn(tid, self.server.replies)
-                self.passes(1450, step=60.0, tid=tid)
+                self.passes(290, step=300.0, tid=tid)
                 self.passes(3, tid=tid)
                 self.assertIn("plan.txt", self.server.replies[tid])
                 self.assertEqual(self.server.tries, 0)
@@ -322,7 +355,7 @@ class SentOnce(unittest.TestCase):
                 self.reply(tid=f"{tid}-new")                            # one first tried afterwards is not held up
                 self.passes(2, tid=f"{tid}-new")
                 self.assertEqual(self.server.replies[f"{tid}-new"], "Here it is")
-                self.passes(1450, step=60.0, tid=tid)
+                self.passes(290, step=300.0, tid=tid)
                 self.passes(3, tid=tid)
                 self.assertEqual(self.server.tries, 2)
                 self.assertTrue(self.server.replies[tid].endswith(f"\n\nHere it is\n{UNSURE}"))
@@ -355,7 +388,7 @@ class SentOnce(unittest.TestCase):
         self.assertEqual(gw._load_result_files(), doc)
         self.passes(3, tid="task-oldest")
         self.assertEqual((self.server.files, self.server.tries), (["plan.txt"], 1))
-        self.passes(1450, step=60.0, tid="task-late")
+        self.passes(290, step=300.0, tid="task-late")
         self.passes(3, tid="task-late")
         self.assertIn("[attachment not sent: plan.txt (", self.server.replies["task-late"])
         self.assertEqual(self.server.tries, 1)
