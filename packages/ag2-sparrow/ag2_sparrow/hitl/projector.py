@@ -51,6 +51,11 @@ _RETRY_DEADLINES: Dict[Tuple[str, str, int], float] = {}
 # Seconds (monotonic) from the first refusal since an accepted send during which a pass that
 # accepts nothing charges no card, the relay being as likely at fault; past it, each is charged.
 PROJECTION_ENDPOINT_GRACE_S = 600.0
+# A card whose first send stays unclear is only repeated under its own key, with growing pauses, for
+# this long; then it is posted fresh once (a second card may then be on screen).
+PROJECTION_UNCLEAR_MAX_S = 600.0
+PROJECTION_UNCLEAR_PAUSE_S = 15.0
+PROJECTION_UNCLEAR_PAUSE_MAX_S = 120.0
 # store root -> monotonic time of the first refusal since the relay last accepted a send.
 _NO_ACCEPT_SINCE: Dict[str, float] = {}
 
@@ -121,13 +126,24 @@ def _status(exc: BaseException) -> Optional[int]:
     return code if isinstance(code, int) else None
 
 
+def _log_unclear(req: HumanRequirement) -> None:
+    print(f"hitl: {req.id}: its first post stayed unclear; posting the card afresh, "
+          "so a second card may be on screen", flush=True)
+
+
+class _Unclear(Exception):
+    """A send of this card whose result cannot be told: it may be on screen, so nothing new is posted."""
+
+
 def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, payload: Dict,
                 target: Optional[str]) -> Optional[str]:
-    """The event id to edit for `req`, which may be one this process never heard of. The first post
-    of a card is tried under its own key: when its answer was cut off and the card moved on before
-    a retry, that key is still the card on screen, and the relay answers a repeated key with the
-    first message and posts no second one. Repeating it gives that event id to edit; nothing is
-    recorded about a post until it is made, so a card never posted is simply posted by the repeat."""
+    """The event id to edit for `req`, which may be one this process never heard of; None to post.
+    The first post of a card is tried under its own key and that key is recorded before it is sent.
+    When the card has moved on with no event id kept, the relay answers that key with the first
+    message and posts no second one, so repeating it gives the event id to edit (or posts the card
+    if it never went out). An answer that says ok without an event id cannot be told from a post
+    that went out: it raises `_Unclear` and nothing under a new key is sent for a while. Only an
+    explicit refusal of the repeat lets the card be posted afresh at once."""
     if target:
         return target
     ledger = manager.store.projection(req.id)
@@ -139,10 +155,28 @@ def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, paylo
         return None
     first = send(wire_safe({**payload, "dedupe_key": f"hitl:{req.id}:{tried}", "op": "message"}))
     event_id = str(first.get("event_id") or "") if isinstance(first, dict) else ""
-    if not event_id:
-        return None
-    manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"]})
-    return event_id
+    if event_id:
+        manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"], **_CLEAR_UNCLEAR})
+        return event_id
+    if isinstance(first, dict) and first.get("ok") is False:
+        manager.record_notice(req.id, {"posted_revision": req.revision})
+        return None                              # refused: the first certainly never went out
+    raise _Unclear()
+
+
+def _unclear(manager: HitlManager, req: HumanRequirement, now: float) -> None:
+    """Note, in the card's ledger so a restart keeps it, that its first send is unclear: when that
+    began, and when the repeat may be tried again (pauses grow, to PROJECTION_UNCLEAR_PAUSE_MAX_S)."""
+    ledger = manager.store.projection(req.id)
+    since = ledger.get("unclear_since")
+    since = since if isinstance(since, (int, float)) else now
+    tries = int(ledger.get("unclear_tries") or 0) + 1
+    pause = min(PROJECTION_UNCLEAR_PAUSE_S * 2 ** (tries - 1), PROJECTION_UNCLEAR_PAUSE_MAX_S)
+    manager.record_notice(req.id, {"unclear_since": since, "unclear_tries": tries,
+                                   "unclear_next_at": now + pause})
+
+
+_CLEAR_UNCLEAR = {"unclear_since": None, "unclear_tries": None, "unclear_next_at": None}
 
 
 def _send_card(send: Sender, payload: Dict, target: Optional[str]) -> Tuple[Dict, bool]:
@@ -278,9 +312,20 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
             "dedupe_key": f"hitl:{req.id}:{req.revision}",
             "extra_content": {WIRE_FIELD: req.to_wire()},
         }
+        led = manager.store.projection(req.id)
+        since, fresh = led.get("unclear_since"), False
+        if isinstance(since, (int, float)) and not target:
+            if now - since >= PROJECTION_UNCLEAR_MAX_S:
+                fresh = True                     # waited long enough: the question must still reach the owner
+                _log_unclear(req)
+            elif now < (led.get("unclear_next_at") or 0):
+                continue
         try:
-            target = _first_card(manager, send, req, payload, target)
+            target = None if fresh else _first_card(manager, send, req, payload, target)
             answer, created = _send_card(send, payload, target)
+        except _Unclear:
+            _unclear(manager, req, now)
+            continue
         except Exception as e:  # noqa: BLE001 — classified; anything not this card's re-raises
             code = _refusal_code(e)
             if code is None:
@@ -294,7 +339,12 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
         if not isinstance(answer, dict) or not (answer.get("ok") or answer.get("event_id")):
             continue
         event_id = str(answer.get("event_id") or "") or None
+        if created and event_id is None and not fresh:
+            _unclear(manager, req, now)          # ok, but nothing to edit: maybe posted
+            continue
         extra = renotify.on_create(req, clock()) if created else None
+        if created and event_id is not None:
+            extra = {**(extra or {}), **_CLEAR_UNCLEAR}
         if created:
             # The room the card was posted in: a recovery card's tap is accepted from it alone.
             extra = {**(extra or {}), "room_id": payload["room_id"]}
