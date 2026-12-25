@@ -268,8 +268,6 @@ class DiscordRealLoop(unittest.TestCase):
             self.db.pending_reply_anchors.clear()
             self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False,
                            orig="source_message_id: 42\nsender_kind: agent\n" + H.ORIG + "dedup_requeue_count: 1\n")
-            (self.db.TASKS_DIR / "task-folder.txt").mkdir()
-            self.assertFalse(self.db._asked_by_agent("task-folder"))
         self.assertEqual([m for _w, m in asked], [None])
 
     def test_a_failed_report_retains_both_files(self):

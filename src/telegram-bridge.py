@@ -1108,6 +1108,8 @@ def main():  # pragma: no cover
                     f"chat_id: {chat_id}\n"
                     f"{src_line}"
                     f"{parent_line}"
+                    f"user_id: {sender_id}\n"
+                    f"{'sender_kind: agent' + chr(10) if msg['from'].get('is_bot') else ''}"
                     f"priority: {priority}\n"
                     f"task: {confine_user_content(f'[Telegram @{username}{forward_note}] {text}{attachment_note}{reply_note}')}\n"
                     f"{tg_skill_hints}"

@@ -515,11 +515,13 @@ def task_user_id(task_text: str | None) -> str | None:
 
 
 def asker_and_place(task_text: str | None) -> tuple[str, str]:
-    """Who asked, and in which conversation; "" for what the task does not say."""
+    """Who asked, and in which conversation; "" for what the task does not say. A relay ask has no channel, and its
+    `user_id` is the account it runs for: only `asked_by` says who asked it."""
     text = task_text or ""
-    who, room = _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
-    place = task_channel_id(text) or (room.group(1) if room else "")
-    return (who.group(1) if who else task_user_id(text) or ""), place and f"{task_source(text) or ''} {place}"
+    channel, asked_by, room = task_channel_id(text), _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
+    who = asked_by.group(1) if asked_by else (task_user_id(text) or "") if channel else ""
+    place = channel or (room.group(1) if room else "")
+    return who, place and f"{task_source(text) or ''} {place}"
 
 
 def asker_is_agent(task_text: str | None) -> bool:
