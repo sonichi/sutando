@@ -192,7 +192,7 @@ class MigrationContractTest(unittest.TestCase):
         run = subprocess.Popen(self.argv(ws), env=self.env(STUB_HANG=str(parked)),
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 60
-        while not parked.exists() and time.monotonic() < deadline:
+        while not (parked.exists() and parked.read_text()) and time.monotonic() < deadline:     # there before its content
             time.sleep(0.05)
         stub = int(parked.read_text())
         run.kill()
