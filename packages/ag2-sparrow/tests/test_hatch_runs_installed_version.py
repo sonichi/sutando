@@ -292,13 +292,31 @@ class Installed(unittest.TestCase):
     def test_an_old_copy_from_a_wheel_file_stays_old_and_the_next_one_put_in_by_hand_does_not(self):
         gw, old = self.old_running(self.newer)
         self.assertTrue(self.until(lambda: (self.state / "served-setup.json").exists()))
-        self.assertIn("upgrade=unsupported-install", self.keepawake())
+        self.assertIn("upgrade=unsupported-install install=", self.keepawake())
         self.assertEqual((gw.versions, self.holder()), ([OLD], old))
+        health = json.loads(self.run_("ag2-sparrow-hatch", "keepalive", "health").stdout)
+        self.assertEqual(health["reason"], "unsupported-install", "this install's own decision counts")
         self.put(self.newer)
         self.assertEqual(self.install().returncode, 0, self.log)
         self.assertTrue(self.until(lambda: gw.versions == [OLD, NEWER]), gw.versions)
         health = json.loads(self.run_("ag2-sparrow-hatch", "keepalive", "health").stdout)
         self.assertEqual(health["reason"], None, "healthy at once, not after the next scheduled check")
+
+
+    def test_a_reinstall_of_the_same_file_is_another_install(self):
+        def decided():
+            code = "import sys; from pathlib import Path; from ag2_sparrow.adapters.hatch import keepalive as k; " \
+                   "print(k.last_upgrade_decision(Path(sys.argv[1])))"
+            return self.run_("python", "-I", "-c", code, log).stdout.strip()
+        self.put(self.new)
+        name = self.run_("python", "-I", "-c", "from ag2_sparrow import installed_package as p; print(p.identity())").stdout.strip()
+        self.assertRegex(name, r"^[0-9a-f]{16}$")
+        log = self.home / "keepalive-probe.log"
+        log.write_text(f"{keepalive._utc(time.time() + 3600)} keepawake listener=up restarted=0 upgrade=unsupported-install install={name}\n")
+        self.assertEqual(decided(), "unsupported-install")
+        r = self.run_("python", "-m", "pip", "install", "-q", "--force-reinstall", "--no-deps", self.new)
+        self.assertEqual(r.returncode, 0, self.log)
+        self.assertEqual(decided(), "None", "even one whose time is after the reinstall")
 
 
 class Current(base.StandInSparrow):
@@ -327,8 +345,8 @@ class Current(base.StandInSparrow):
         self.successor(OLD)
         self.old = self.next
 
-    def on_disk(self, version, changed=None):
-        for attr, value in (("version", version), ("changed_at", changed)):
+    def on_disk(self, version, changed=None, identity=None):
+        for attr, value in (("version", version), ("changed_at", changed), ("identity", identity)):
             p = mock.patch.object(self.rv.installed_package, attr, return_value=value)
             p.start()
             self.addCleanup(p.stop)
@@ -680,8 +698,10 @@ class Current(base.StandInSparrow):
         with mock.patch.object(keepalive, "hook_last_run", return_value=None):
             return self.call(keepalive.health_row, log)
 
-    def line(self, decision):
-        (self.home / "keepalive-probe.log").write_text(f"{keepalive._utc(time.time())} keepawake listener=up restarted=0 upgrade={decision}\n")
+    def line(self, decision, at=None, install=None):
+        (self.home / "keepalive-probe.log").write_text(
+            f"{keepalive._utc(at or time.time())} keepawake listener=up restarted=0 upgrade={decision}"
+            + (f" install={install}" if install else "") + "\n")
 
     def test_health_names_each_way_the_version_is_not_right(self):
         self.status(NEW)
@@ -713,6 +733,58 @@ class Current(base.StandInSparrow):
                     self.on_disk(NEW, changed)
                     self.assertEqual(self.row()["reason"], want)
 
+    def test_a_named_decision_counts_for_exactly_the_install_it_looked_at(self):
+        self.status(NEW)
+        now = time.time()
+        # Whatever the times say, the same second included.
+        for changed in (None, now - 60, now, now + 60):
+            for here, want in (("aaaa", "unsupported-install"), ("bbbb", None), (None, None)):
+                with self.subTest(changed=changed, here=here):
+                    self.on_disk(NEW, changed, here)
+                    self.line("unsupported-install", now, "aaaa")
+                    self.assertEqual(self.row()["reason"], want)
+                    self.assertEqual(self.row()["condition"], "abnormal" if want else "healthy")
+
+    def test_an_unnamed_decision_counts_only_from_a_later_second(self):
+        """A line 0.12.23 wrote: no false alarm about the version it replaced, and no real one hidden."""
+        self.status(NEW)
+        at = int(time.time()) - 100
+        for changed, want in ((at - 60, "unsupported-install"), (at - 0.01, "unsupported-install"),
+                              (at, None), (at + 0.9, None), (at + 60, None), (None, "unsupported-install")):
+            with self.subTest(changed=changed and changed - at):
+                self.on_disk(NEW, changed, "aaaa")
+                self.line("unsupported-install", at)
+                self.assertEqual(self.row()["reason"], want)
+        # Its successor's first own line settles it either way.
+        self.on_disk(NEW, at + 0.9, "aaaa")
+        self.line("unsupported-install", at, "aaaa")
+        self.assertEqual(self.row()["reason"], "unsupported-install")
+
+    def awake(self, **settled):
+        """A keepawake run while an installer puts other files in place: the line it leaves."""
+        names = iter(("before", "after", "later"))
+        with mock.patch.object(self.rv.installed_package, "identity", side_effect=lambda: next(names)), \
+                mock.patch.object(keepalive, "_settle_upgrade", return_value=(settled.get("by"), None)), \
+                mock.patch.object(keepalive, "_keep_listener", return_value=("up", 0, 0, None)), \
+                mock.patch.object(keepalive, "_served_setup", return_value=settled.get("said", "unsupported-install")):
+            self.call(lambda cfg: keepalive.keepawake(cfg, self.home / "log"))
+        return (self.home / "log").read_text().splitlines()[-1]
+
+    def test_a_run_names_the_install_it_found_unless_it_put_one_back_itself(self):
+        self.assertTrue(self.awake().endswith(" upgrade=unsupported-install install=before"))
+        self.assertTrue(self.awake(by="1.0:rolled-back").endswith(" install=after"))
+        self.assertTrue(self.awake(said=None).endswith(" restarted=0"), "no decision, no name")
+
+    def test_an_older_version_still_reads_the_new_line(self):
+        """After a rollback 0.12.23 reads these lines: it takes the words it knows from anywhere after `keepawake`."""
+        with mock.patch.object(keepalive, "_utc", return_value="2026-12-24T21:00:00Z"):
+            line = self.awake()
+        self.assertEqual(line, "2026-12-24T21:00:00Z keepawake listener=up restarted=0 upgrade=unsupported-install install=before")
+        words = line.split()        # its _last_line, then its last_upgrade_decision
+        self.assertEqual(words[1], "keepawake")
+        self.assertIsNotNone(keepalive._parse_utc(words[0]))
+        self.assertEqual([w[len("upgrade="):] for w in words[2:] if w.startswith("upgrade=")], ["unsupported-install"])
+
     def test_the_status_line_names_both_versions(self):
         self.assertIn(f"running={OLD} installed={NEW}", self.call(keepalive.status_line)[0])
 
@@ -733,6 +805,7 @@ class OnDisk(unittest.TestCase):
         dist = importlib.metadata.PathDistribution(self.info)
         with mock.patch.object(self.mod.importlib.metadata, "distribution", return_value=dist), \
                 mock.patch.object(self.mod, "__file__", str(here / "ag2_sparrow/installed_package.py")):
+            self.found = self.mod.identity()
             return self.mod.version(), self.mod.changed_at()
 
     def test_its_version_and_when_it_was_put_in_place(self):
@@ -742,12 +815,31 @@ class OnDisk(unittest.TestCase):
         os.utime(self.info, (2000, 2000))
         self.assertEqual(self.read(), (NEW, 2000))
 
+    def test_its_identity_is_kept_while_nothing_is_installed_and_changes_with_any_install(self):
+        record, second = self.info / "RECORD", 10**9
+        at = 1_800_000_000 * second
+
+        def name(record_ns=at, folder_ns=at):
+            os.utime(record, ns=(at, record_ns))
+            os.utime(self.info, ns=(at, folder_ns))
+            self.read()
+            return self.found
+        first = name()
+        self.assertRegex(first, r"^[0-9a-f]{16}$")
+        self.assertEqual(name(), first)
+        self.assertNotEqual(name(at + second // 100), first, "the same files again, within the same second")
+        self.assertNotEqual(name(at, at + second // 100), first, "or with the record's time kept")
+        record.write_text(record.read_text() + "ag2_sparrow-0.dist-info/direct_url.json,,\n")
+        self.assertNotEqual(name(), first, "other files at the same times")
+
     def test_another_copys_install_record_is_not_this_ones(self):
         self.assertEqual(self.read(own=False), (None, None))
+        self.assertIsNone(self.found)
 
     def test_no_record_and_a_record_that_goes_away_are_unknown(self):
         with mock.patch.object(self.mod, "_record", return_value=(NEW, self.site / "gone/RECORD")):
             self.assertIsNone(self.mod.changed_at())
+            self.assertIsNone(self.mod.identity())
         with mock.patch.object(self.mod.importlib.metadata, "distribution",
                                side_effect=importlib.metadata.PackageNotFoundError):
             self.assertIsNone(self.mod.version())

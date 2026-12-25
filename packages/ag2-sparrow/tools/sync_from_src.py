@@ -52,6 +52,8 @@ MAP = {
     # where the gateway credentials come from and which source wins; parsing and masking are
     # the generated gateway_credentials contract it imports
     "src/gateway_credential_sources.py": "gateway_credential_sources.py",
+    # the one temp-and-replace writer for a private file; gateway_credential_sources writes through it
+    "src/private_file.py": "private_file.py",
     # the non-blocking, bounded reader every adapter uses for a credential file
     "src/bounded_file_read.py": "bounded_file_read.py",
     # which homeservers are DotSpaces; the bridge's IPv4 preference asks it per gateway host
