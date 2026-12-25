@@ -139,7 +139,7 @@
     // The LAST of the viewer's rows, so "your vote" is the one the tally counts.
     for (const row of snap.rows) {
       try {
-        const who = await art.personId(row.cells['Created by']);
+        const who = await identify(row.cells['Created by']);
         if (who && art.me && who === art.me.id) mine = row;
       } catch (e) { return { myRow: null, consentKnown: false, no: /not allowed/i.test(String((e && e.message) || e)) }; }
     }
@@ -148,25 +148,46 @@
   // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
   // host may hold the call until the person answers, so drawing and saving never wait for it.
   // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
-  let allowed = false, asking = false, stopped = '', round = 0, pending = null, opened = false;
+  let allowed = false, asking = false, stopped = '', round = 0, attempt = 0, pending = null, opened = false;
   const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // The answer, or `none` when it takes longer: a host may ask again after an earlier yes.
+  const within = (ms, call, none) => new Promise((ok) => {
+    const late = setTimeout(() => ok(none), ms);
+    call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
+  });
+  // Each person is looked up once, and a page asking too fast is told so: wait, then go on.
+  const ids = new Map();
+  const identify = async (cell) => {
+    const key = String(cell);
+    for (let left = 30; !ids.has(key); left -= 1) {
+      try {
+        ids.set(key, (await art.personId(cell)) || null);   // null: they left the room
+      } catch (e) {
+        if (!left || !/too many/i.test(String((e && e.message) || e))) throw e;
+        await pause(1000);
+      }
+    }
+    return ids.get(key);
+  };
   const redraw = () => { if (snapshot && !busy) render(snapshot); };
   // One call at a time: everyone who needs the answer shares the call in flight.
   const probe = () => {
     if (pending) return pending;
+    const mine = ++attempt;
     const call = (async () => {
+      let answer = 'yes';
       try {
         await art.personId(snapshot.rows[0].cells['Created by']);
-        allowed = true;
-        stopped = '';
-        return 'yes';
-      } catch (e) { return /not allowed/i.test(String((e && e.message) || e)) ? 'no' : ''; }
+      } catch (e) { answer = /not allowed/i.test(String((e && e.message) || e)) ? 'no' : ''; }
+      if (mine !== attempt) return '';               // the button asked again: only that answer counts
+      if (answer === 'yes') { allowed = true; stopped = ''; }
+      return answer;
     })();
     pending = call;
     call.then((a) => { if (pending === call) pending = null; if (a === 'yes' && !asking) redraw(); });
     return call;
   };
-  const ask = async () => {
+  const ask = async (wait) => {
     if (allowed || asking || stopped) return;
     asking = true;
     const mine = ++round;
@@ -178,6 +199,7 @@
       if (how) redraw();
     };
     const end = setTimeout(() => finish('late'), 120000);
+    if (wait) await pause(1500);
     while (asking && mine === round) {
       if (!allowed && !(snapshot && snapshot.rows.length)) return finish('');   // nobody to ask about
       const a = allowed ? 'yes' : await probe();
@@ -186,7 +208,7 @@
     }
   };
   // A pressed button starts a new call: the held one may be lost.
-  const askAgain = () => { stopped = ''; pending = null; ask(); redraw(); };
+  const askAgain = () => { stopped = ''; pending = null; attempt += 1; asking = false; ask(); redraw(); };
   // What a save could not do. It stays through redraws until the next press.
   let failure = null;
   const fail = (cls, text) => { failure = [cls, text]; show(cls, text); };
@@ -341,7 +363,8 @@
               if (snapshot) {
                 // Bounded: a vote is not held up while the question stays open.
                 if (!allowed && snapshot.rows.length) await Promise.race([probe(), pause(400)]);
-                const who = allowed || !snapshot.rows.length ? await findMine(snapshot) : { myRow: null, consentKnown: false };
+                const unknown = { myRow: null, consentKnown: false };
+                const who = allowed || !snapshot.rows.length ? await within(1000, findMine(snapshot), unknown) : unknown;
                 myRow = who.myRow;
                 consentKnown = who.consentKnown;
               }
@@ -401,9 +424,10 @@
     }
     opened = true;
     const known = allowed || !snap.rows.length;
-    const who = known ? await findMine(snap) : { myRow: null, consentKnown: false };
+    const unknown = { myRow: null, consentKnown: false };
+    const who = known ? await within(1000, findMine(snap), unknown) : unknown;
     if (gen !== generation) return;                    // superseded while resolving ownership
-    if (known && !who.consentKnown) { allowed = false; stopped = who.no ? 'no' : 'late'; }
+    if (known && !who.consentKnown) { allowed = false; stopped = who.no ? 'no' : ''; ask(true); }
     myRow = who.myRow;
     consentKnown = who.consentKnown;
     draw(snap);

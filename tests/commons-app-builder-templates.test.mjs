@@ -2235,11 +2235,14 @@ const fakeTimers = () => {
     setTimeout: (fn, ms) => { queue.push({ id: ++seq, at: now + (ms || 0), fn }); return seq; },
     clearTimeout: (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); },
     at: (ms, fn) => { queue.push({ id: ++seq, at: ms, fn }); },
+    now: () => now,
     // Fires every timer in order; `between` runs once the page has settled after each.
-    drain: async (between) => {
+    // most: stop once the next timer is further away than this.
+    drain: async (between, most = Infinity) => {
+      const until = now + most;
       for (;;) {
         await settle(8); between(); await settle(8);
-        if (!queue.length) return now;
+        if (!queue.length || Math.min(...queue.map((t) => t.at)) > until) return now;
         queue.sort((a, b) => a.at - b.at || a.id - b.id);
         const t = queue.shift();
         now = t.at;
@@ -2463,12 +2466,13 @@ const mountAsking = async (template, opts, waits) => {
   const fast = b.art.personId;
   b.art.personId = async (cell) => {
     st.calls += 1;
-    if (!st.answer && waits) await new Promise((ok) => st.held.push(ok));
-    if (!st.answer) throw new Error('page permission required');
-    if (st.answer === 'no') throw new Error('not allowed by the viewer');
+    // A held call takes the answer it is released with, whatever is answered to the others.
+    const answer = !st.answer && waits ? await new Promise((ok) => st.held.push(ok)) : st.answer;
+    if (!answer) throw new Error('page permission required');
+    if (answer === 'no') throw new Error('not allowed by the viewer');
     return fast(cell);
   };
-  st.say = (a) => { st.answer = a; st.held.splice(0).forEach((ok) => ok()); };
+  st.say = (a) => { st.answer = a; st.held.splice(0).forEach((ok) => ok(a)); };
   const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
   return { b, r, st, timers };
 };
@@ -2594,6 +2598,75 @@ for (const a of ASKING) {
       assert.equal(writes, 2);
       assert.match(r.text(), a.known);
       assert.equal(times(r.text()), 1, r.text());
+    });
+  }
+  {
+    // The button starts a second call; the first one's late yes must not undo the second's no.
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    await timers.drain(() => {});
+    const first = st.held.splice(0);
+    const pressed = press(r);
+    await timers.drain(() => {}, 1000);
+    const second = st.held.splice(0);
+    st.answer = 'no';
+    second.forEach((ok) => ok('no'));
+    await timers.drain(() => {});
+    const calls = st.calls;
+    first.forEach((ok) => ok('yes'));
+    await timers.drain(() => {});
+    check(`${a.t}/a-late-yes-to-an-older-call-does-not-undo-a-no`, () => {
+      assert.ok(pressed);
+      assert.equal(first.length, 1);
+      assert.equal(second.length, 1);
+      assert.match(r.text(), /You said no/);
+      assert.equal(st.calls, calls, 'the older answer starts nothing');
+    });
+  }
+  {
+    // Allowed, then the host holds the next call: rows and a refused save still show.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text();
+    st.answer = '';
+    b.art.db.write = async () => ({ ok: false, reason: 'the room is read-only' });
+    b.art.db.createRow = b.art.db.write;
+    b.snapshot().rows.push(a.more());
+    const t0 = timers.now(), mid = {};
+    b.fire();
+    timers.at(t0 + 2000, () => { mid.grown = r.text(); mid.pressed = a.press1(r); });
+    timers.at(t0 + 6000, () => { mid.refused = r.text(); });
+    timers.at(t0 + 130000, () => { mid.late = r.text(); });
+    timers.at(t0 + 131000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/a-call-held-after-an-earlier-yes-blocks-nothing`, () => {
+      assert.match(before, a.known);
+      assert.match(mid.grown, a.grown);
+      assert.ok(mid.pressed, 'the control was usable');
+      assert.match(mid.refused, /the room is read-only/);
+      assert.match(mid.late, /who is who, then press/);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // The host refuses more than 20 of these calls a second.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    const allow = b.art.personId;
+    let used = 0;
+    b.art.personId = async (cell) => {
+      if (!used) timers.setTimeout(() => { used = 0; }, 1000);
+      used += 1;
+      if (used > 20) throw new Error('too many member requests');
+      return allow(cell);
+    };
+    for (let i = 0; i < 70; i += 1) b.snapshot().rows.push({ ...a.more(), id: 'x' + i, cells: { ...a.more().cells, 'Created by': ['@p' + i + ':x'] } });
+    b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/more-people-than-the-host-answers-at-once`, () => {
+      assert.match(r.text(), a.known);
+      assert.ok(!/who is who/.test(r.text()), r.text().slice(0, 300));
     });
   }
 }
