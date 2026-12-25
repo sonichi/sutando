@@ -12,7 +12,7 @@ exposes a tiny HTTP protocol; this client pulls *your* tasks down into the local
 Full spec: docs/remote-gateway-protocol.md
 
   Protocol (versioned, Bearer-auth):
-  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1
+  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1[&capabilities=watch-observe-v1]
        → 200 {"tasks": [ {<task fields...>}, ... ]}   (long-poll; [] on timeout)
   POST {REMOTE_TASK_URL}/v1/tasks/<task-id>/ack
        → body {"id": "<task-id>"}  → 200 on accepted
@@ -344,7 +344,7 @@ from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
-from .team_guardrail import ag2space_tier_lines, owner_mention_lines
+from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
@@ -536,7 +536,30 @@ ACK_FIRST_MANIFEST_FILE = _STATE / f"remote-task-ack-first-manifest{_INST_SUFFIX
 # Declared in the heartbeat and carried on every poll and result; it stands for `dm_only`,
 # `consolidated_into` and acknowledging an `ack_first` task before publishing it.
 VOICE_OUTCOME_CONTRACT = "voice-outcome-v1"
-_POLL_PROOF = f"&capabilities={VOICE_OUTCOME_CONTRACT}"
+# The word that a message marked `watch_mode: observe` is read and never answered here. The
+# platform sends such messages only to a poll that names it.
+OBSERVE_CAPABILITY = "watch-observe-v1"
+# The lines agent_triggers.read_only_message decides by.
+_READ_ONLY_FACTS = tuple(f"{key}: " for key in (
+    "watch_mode", "room_watch", "sender_may_ask", "channel_kind"))
+# Host-injected () -> bool: whether this engine has a playbook for a message it only reads.
+# None (standalone default) never says OBSERVE_CAPABILITY, so the platform starts no watch.
+OBSERVE_PLAYBOOK_INSTALLED: "Callable[[], bool] | None" = None
+
+
+def _declared_contracts() -> list:
+    """The contracts the heartbeat declares and every poll names again, asked each time."""
+    words = [VOICE_OUTCOME_CONTRACT]
+    try:
+        if OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True:
+            words.append(OBSERVE_CAPABILITY)
+    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
+        pass
+    return words
+
+
+def _poll_proof() -> str:
+    return "".join(f"&capabilities={word}" for word in _declared_contracts())
 # The only source the broker serves with `ack_first`.
 _VOICE_ASK_SOURCE = "matrixrtc-voice"
 # The lane's `ask_sutando` correlation ids, under which a relay ask is served.
@@ -3462,6 +3485,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # The broker's word that the message mentioned the owner, not this agent.
                 # Above "task" so the strict parser reads it and a body cannot claim it.
                 "owner_mentioned",
+                # The platform's word on whether this message may be answered in its room.
+                "watch_mode", "room_watch", "sender_may_ask",
                 # Who asked a relay task; its user_id is the account it runs for. Above "task"
                 # so the strict parser reads it, and the dedup fold checks it.
                 "asked_by",
@@ -5654,7 +5679,7 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "inflight": len(inflight),
             "package_version": _PACKAGE_VERSION,
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
-                             "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT],
+                             "core-status", "team-collaborator", *_declared_contracts()],
         }
         installed = installed_package.version()
         if installed is not None:
@@ -7471,7 +7496,10 @@ def _fleet_agent_ids() -> set[str]:
 
 def _write_owner_activity(task: dict, sender_tier: str | None = None) -> None:
     """Record owner activity only for resolved owner-tier human senders.
-    Reuse the task's resolved tier so routing and presence cannot diverge."""
+    Reuse the task's resolved tier so routing and presence cannot diverge.
+    A message that is only read records nothing: a notice may be sent to the room recorded here."""
+    if agent_triggers.read_only_served(task):
+        return
     if sender_tier is None:
         sender_tier = _tier_for(task.get("user_id"), task.get("access_tier"))
     if sender_tier != "owner":
@@ -7941,6 +7969,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
+        elif f in ("watch_mode", "room_watch", "sender_may_ask"):
+            lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
@@ -8033,7 +8063,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if sender_tier == "owner" and any(line.startswith("ui_origin: ") for line in lines):
         lines.append(UI_ORIGIN_NOTE)
     # Last, after every tier block: it keeps their limits and replaces their reply step.
-    if task.get("owner_mentioned") == "true":
+    if agent_triggers.read_only_message(dict(
+            ln.split(": ", 1) for ln in lines if ln.startswith(_READ_ONLY_FACTS))):
+        lines.extend(read_only_lines(f"results/{tid}.txt"))
+    elif task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
     from .local_task_protocol import apply_task_stamper
     # Every line, whichever field wrote it: names and quoted context are member-written too.
@@ -8214,6 +8247,8 @@ _SERVED_AS_IS = {
     ("task_layout",): frozenset({"mid"}).__contains__,
     ("addressed_via",): frozenset({"owner"}).__contains__,
     ("owner_mentioned",): frozenset({"true"}).__contains__,
+    ("watch_mode",): frozenset({agent_triggers.WATCH_OBSERVE, agent_triggers.WATCH_ANSWER}).__contains__,
+    ("room_watch",): frozenset({agent_triggers.WATCH_OBSERVE}).__contains__,
     ("interaction_type",): _INTERACTION_TYPES.__contains__,
     ("agent_chain_run",): _SHAPE_COUNT,
     **{(k,): (lambda v, ok=ok: ok(v) == v) for k, ok in _TRIGGER_SANITIZERS.items()},
@@ -11961,7 +11996,15 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
         text = tfile.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return team_result_guard.owner_mention_result_refused_by_room(text, body)
+    return team_result_guard.result_refused_by_room(text, body)
+
+
+def _reaches_owner(tid: str) -> bool:
+    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+    try:
+        return team_result_guard.result_reaches_owner(tfile.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, AttributeError):
+        return True     # it was readable a moment ago; a DM too many is the safe mistake
 
 
 def _owner_mention_dm_name(tid: str) -> str:
@@ -12000,15 +12043,18 @@ def _queue_owner_mention_dm(tid: str, text: str) -> bool:
 def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     """Every result consumer asks this first, before the tier guard.
 
-    True = an owner-mention result the room must not get: its DM is queued and the
+    True = an owner-mention or read-only result the room must not get: its DM is queued and the
     caller closes the room lease silently. False = deliver as usual. None = retry.
     """
     refused = _owner_mention_refused(tid, raw)
     if not refused:
         return refused
+    if not _reaches_owner(tid):
+        _log(f"{tid}: its watch_mode is not known here; its result goes nowhere")
+        return True
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
-    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
+    _log(f"owner mention or read-only {tid}: result sent to the owner's DM, not the room")
     return True
 
 
@@ -13505,7 +13551,7 @@ def _serve_once(budget_s: float) -> int:
         left = intake_end - ONCE_ACK_RESERVE_S - time.monotonic()
         if left >= 1:
             try:
-                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
+                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_poll_proof()}",
                             timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
                 answered = True
             except (TimeoutError, socket.timeout):
@@ -13717,7 +13763,7 @@ def main() -> int | None:
             _RESP_META.last = None
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", f"/v1/tasks?wait={_poll_wait(inflight)}{_POLL_PROOF}",
+                resp = _req("GET", f"/v1/tasks?wait={_poll_wait(inflight)}{_poll_proof()}",
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()

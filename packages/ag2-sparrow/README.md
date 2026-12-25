@@ -339,6 +339,14 @@ is written, and the engine renders it itself:
 `local_task_protocol.render_owner_rules_block(<header value>)` returns the same lines. An engine
 shows its agent one rendering, from the header, and does not also fetch the rules at intake.
 
+**Watching a room.** A platform that has an agent watch rooms for its owner sends it messages
+marked `watch_mode: observe`, and only to an engine that says `watch-observe-v1` in its poll and
+heartbeat. Sparrow says it only when its host sets `OBSERVE_PLAYBOOK_INSTALLED` (a `() -> bool`,
+asked each time) and that answers `True`: the host has a playbook that decides what is worth
+telling the owner. A standalone Sparrow, or any engine without such a playbook, never says it,
+so the platform starts no watch for that agent and sends it no such message. Leave
+`SPARROW_OBSERVE_REACT` off for an agent that watches: that receipt goes by room, not by message.
+
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
 Sparrow carries messages. To do more in AG2 Space as the agent, such as Room Commons

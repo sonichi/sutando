@@ -534,6 +534,10 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
         tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
         if tapped:
             return tapped
+        import agent_triggers
+        import task_envelope
+        if agent_triggers.read_only_message(task_envelope.attested_task_headers(text, workspace).headers):
+            return ""       # a message that is only read asks this agent nothing
         req = request(text, workspace)
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the core
         if _claimed(workspace, Path(task_file).stem):

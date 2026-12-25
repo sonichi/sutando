@@ -1,0 +1,12 @@
+{
+  "name": "room-observe",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "playbook": true,
+  "description": "Playbook for a room message the platform marked to be read (watch_mode: observe): the owner set the agent to watch the room and nobody addressed it. Never answers in the room. Tells the owner in their DM only when somebody is looking for them or the agent needs their input, at most one DM per room per ten minutes, each message once. The sender's access tier stays the authorization boundary.",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}

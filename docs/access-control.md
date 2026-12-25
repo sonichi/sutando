@@ -180,7 +180,7 @@ result-file path: before the tier guard, both the live drain and the orphan
 sweep send an owner-mention result other than `[no-send]` / `[REPLIED]` /
 `[deduped:]` to the owner's DM (a `.to-ag2space` proactive file) and close the
 room's turn with `no_send` (rule:
-`policy/egress/result.owner_mention_result_refused_by_room`). The guard covers
+`policy/egress/result.result_refused_by_room`). The guard covers
 that path only: a core that posts directly through room_ops and then writes
 `[REPLIED]` is bound by the instruction alone.
 
@@ -191,6 +191,18 @@ An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
 does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
 a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages.
+
+A room can also be watched for the owner alone. The platform then marks each message that does not
+address the agent `watch_mode: observe`, written above `task:`, and `skills/room-observe/` is its
+playbook: the agent never answers in the room, and tells the owner in their DM only when somebody is
+looking for them or it needs their input, at most one DM per room per ten minutes. A value this engine
+does not know is read the same way, and nothing is reported from it. The result-file guard above
+applies to every such task. Watching and who may ask are independent: a message there that addresses the
+agent carries `room_watch: observe` and is an ordinary task only with `sender_may_ask: true` and no
+`watch_mode: observe`; any other is context and starts no request, reply, status line or action. Without
+these headers, and with `answer`, nothing is different. The engine tells the
+platform it can do this (`watch-observe-v1`) only while the playbook is installed. The rule is
+`agent_triggers.read_only_message`.
 
 ## This install's account, on the way out
 
