@@ -4,17 +4,19 @@
 # switch-model.sh --auto-on-limit-owner: prints on|off when the owner set it, else unset (the manifest's value, copied into the session or not).
 # switch-model.sh --choices: prints the owner's MODEL_SWITCH_CHOICES (same order of sources), `id=Title;...`.
 # --tell-unsent: a failure (1, 7 or 15) before anything of the switch was typed exits 17 instead.
+# --expect-account FINGERPRINT (core_limit_hold.py signed-in): no key goes once the session's folder is signed in to another; exit 18.
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
 # Codex core: records the pick core-only (src/codex_core_model.py) for the seat's next turn or the TUI's next start; pool workers keep theirs.
 # A pool worker's session: switched only while it runs in a Claude folder of its own (worker_target.py), recorded under state/workers/<id>/.
 # --shared-folder: a worker in the core's folder too; the core starts on its own pick (src/core_model_pick.py), not that folder's default.
 set -u
-MODEL=""; DRY=""; OFFLINE=""; STATE_DIR=""; BRAIN=""; DESCF=""; SESSION="${SUTANDO_TMUX_SESSION:-}"; SOCK="${SUTANDO_TMUX_SOCKET:-}"; CONFIRM=""; ACCEPT_TIMEOUT=20; DISMISS_AFTER=""; LAUNCHER=""; RELAUNCH=""; TARGET=""; SHARED_OK=""; SHARED=""; SETTING=""; TELL=""; TYPED=""
+MODEL=""; DRY=""; OFFLINE=""; STATE_DIR=""; BRAIN=""; DESCF=""; SESSION="${SUTANDO_TMUX_SESSION:-}"; SOCK="${SUTANDO_TMUX_SOCKET:-}"; CONFIRM=""; ACCEPT_TIMEOUT=20; DISMISS_AFTER=""; LAUNCHER=""; RELAUNCH=""; TARGET=""; SHARED_OK=""; SHARED=""; SETTING=""; TELL=""; TYPED=""; ACCOUNT=""
 SESSION_SRC=descriptor; [ -n "$SESSION" ] && SESSION_SRC=env
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --offline) OFFLINE=1;; --state-dir) STATE_DIR="${2:?}"; shift;; --confirm) CONFIRM=1;; --accept-timeout) ACCEPT_TIMEOUT="${2:?}"; shift;;
   --picker-dismiss-after) DISMISS_AFTER="${2:?}"; shift;;
   --shared-folder) SHARED_OK=1;; --auto-on-limit-setting) SETTING=1;; --choices) SETTING=choices;; --auto-on-limit-owner) SETTING=owner;; --tell-unsent) TELL=1;;
+  --expect-account) ACCOUNT="${2:?}"; shift;;
   --session) SESSION="${2:?}"; SESSION_SRC=flag; shift;; --target) TARGET="${2:?}"; shift;; --launcher) LAUNCHER="${2:?}"; shift;; --socket) SOCK="${2:?}"; shift;; --brain) BRAIN="${2:?}"; shift;; --descriptor-file) DESCF="${2:?}"; shift;;
   -*) echo "switch-model: unknown flag $1" >&2; exit 2;;
   *) [ -z "$MODEL" ] && MODEL="$1" || { echo "switch-model: one model, got '$1' too" >&2; exit 2; };;
@@ -281,6 +283,10 @@ BASE="$(bash "$OBS" "$SESSION" --socket "$SOCK" --model "$MODEL" --settings "$CF
 [ "$BRC" = 13 ] && pane_changed "before the send; nothing sent"
 case "$BRC:$BASE" in 0:[0-9]*) ;; *) echo "switch-model: could not read the core pane before sending (rc=$BRC, '$BASE'); nothing sent, nothing recorded" >&2; exit 7;; esac
 same_pane || pane_changed "before the send; nothing sent"
+# A switch for one account's limit is not made on another: asked again right before each key that makes it.
+same_account() { [ -z "$ACCOUNT" ] || [ "$("$PY" "$REPO/src/core_limit_hold.py" signed-in --workspace "$(dirname "$STATE_DIR")" --seat "$([ "$KIND" = worker ] && printf %s "$SESSION")" 2>/dev/null)" = "$ACCOUNT" ]; }
+account_changed() { echo "switch-model: refused — the account changed $1; nothing recorded" >&2; exit 18; }
+same_account || account_changed "before the send; nothing sent"
 # Attribute any picker this send leaves on screen to us, so the supervisor may Esc it later (CLI > env > manifest).
 [ -n "$DISMISS_AFTER" ] || DISMISS_AFTER="${MODEL_SWITCH_PICKER_DISMISS_AFTER_S:-$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["config"]["MODEL_SWITCH_PICKER_DISMISS_AFTER_S"])' "$REPO/skills/model-switch/manifest.json" 2>/dev/null)}"
 GATE="$REPO/src/self_opened_gate.py"
@@ -305,7 +311,8 @@ case "$VERDICT" in
   ACCEPTED) "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION";;
   UNAVAILABLE*) unavailable;;
   DIALOG)
-    if [ -n "$CONFIRM" ]; then
+    MOVED=""; [ -z "$CONFIRM" ] || same_account || MOVED=1
+    if [ -n "$CONFIRM" ] && [ -z "$MOVED" ]; then
       same_pane || { "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; pane_changed "before the confirming Enter; not confirmed"; }
       VERDICT="$(bash "$OBS" "$SESSION" --socket "$SOCK" --model "$MODEL" --settings "$CFG" --wait --baseline "$BASE" --timeout "$ACCEPT_TIMEOUT" --answer-enter ${PANE[@]+"${PANE[@]}"})"; ANSWER_RC=$?
       case "$ANSWER_RC" in
@@ -327,6 +334,7 @@ case "$VERDICT" in
         exit 8
       fi
       "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"
+      [ -z "$MOVED" ] || account_changed "while Claude Code asked to confirm; its question was closed"
       echo "switch-model: the core asked to confirm the switch (warm conversation cache); not confirmed — pass --confirm on an owner instruction. Dialog cancelled, nothing recorded" >&2; exit 6
     fi;;
   *) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"

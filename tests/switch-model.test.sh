@@ -319,4 +319,22 @@ O=""; for v in off on 0; do O="$O$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_AUTO_ON_LIMI
 [ -e "$HERE/.env" ] || { O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT=off "$HERE/scripts/switch-model.sh" --auto-on-limit-owner)"; want="${want}unset"; }
 [ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 81 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- --expect-account: a switch for one account's limit is not made on another; asked again right before each key
+mkdir -p "$T/claude"; signed(){ printf '{"oauthAccount":{"accountUuid":"u-%s","emailAddress":"%s@example.test","organizationUuid":"o-%s"}}' "$1" "$1" "$1" > "$T/claude/.claude.json"; }
+export CLAUDE_CONFIG_DIR="$T/claude"; signed a
+A="$(python3 "$HERE/src/core_limit_hold.py" signed-in --workspace "$T")"
+rm -f "$T/state/model-switch.json"
+rc=$(run opus --tell-unsent --expect-account "$A"); [ "$rc" = 0 ] && [ -e "$T/state/model-switch.json" ] && ok "82 the account it was asked for: switched as ever" || fail "82" "rc=$rc A=$A $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+for now in b none; do
+  if [ "$now" = none ]; then rm -f "$T/claude/.claude.json"; else signed "$now"; fi
+  rc=$(run opus --tell-unsent --expect-account "$A"); [ "$rc" = 18 ] && ! grep -q "send-keys" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] \
+    && ok "83 signed in to another account, or unreadable ($now): exit 18, no key, NO record" || fail "83 $now" "rc=$rc $(cat "$T/err")"
+done
+rc=$(run opus); [ "$rc" = 0 ] && ok "84 a switch by hand asks for no account" || fail "84" "rc=$rc $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"; signed a
+rc=$(TMUX_DIALOG=1 TMUX_HOLD_AFTER_MODEL="$T/claude/.claude.json" run opus --confirm --expect-account "$A"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
+[ "$rc" = 18 ] && [ "$E" = 1 ] && grep -q "Escape" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] && ok "85 it changes while Claude Code asks to confirm: its question is closed, not confirmed" || fail "85" "rc=$rc E=$E $(cat "$T/err")"
+unset CLAUDE_CONFIG_DIR
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 86 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

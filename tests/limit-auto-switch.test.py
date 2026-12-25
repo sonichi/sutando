@@ -146,7 +146,8 @@ class Policy(Base):
         self.assertEqual(self.step(memo, run), las.SWITCHED)
         switch, = run.switches
         self.assertEqual(switch[1:], [str(REPO / "scripts" / "switch-model.sh"), "claude-opus-5-5", "--confirm",
-                                      "--socket", "/s.sock", "--session", "sutando-core", "--tell-unsent"])
+                                      "--socket", "/s.sock", "--session", "sutando-core", "--tell-unsent",
+                                      "--expect-account", "none"])
         self.assertEqual([a[2:] for a in run.asked], [["sutando-core", "/model", "--socket", "/s.sock", "--refuse-if-pending"]],
                          "Claude Code's menu is opened once, only in an empty box")
         self.assertEqual(self.keys, PICKED, "gone round once, on to its choice, and closed; nothing is chosen in it")
@@ -1394,6 +1395,42 @@ class AccountChange(Base):
         self.worker_step(self.t + 121, cards)
         self.assertIn("which may be the previous account's", said()[0])
         self.assertEqual(len(said()), 1)
+
+    def about_to_switch(self, during, rc=0):
+        """The menu is read, and the account changes to b while the switch runs, before (rc 18) or after its key."""
+        outer = self
+
+        class Racing(Runner):
+            def __call__(self, argv, **kw):
+                if "--expect-account" in argv:
+                    outer.expected = argv[argv.index("--expect-account") + 1]
+                    if during:
+                        outer.sign_in("b")
+                return super().__call__(argv, **kw)
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        self.setUpHere()
+        self.run, was = Racing(rc=rc), self.clh.signed_in(self.ws, self.SEAT)
+        self.assertEqual([self.tick(self.t), self.tick(self.t + 1, PICKER, state="running")], [las.ASKED, las.READ])
+        did = self.tick(self.t + 2, state="idle-ready")
+        self.assertEqual((self.expected, len(self.expected) > 8), (was, True), "the account it began on goes with the switch")
+        return did
+
+    def test_an_account_that_changes_right_before_the_key_stops_the_switch_without_a_word(self):
+        self.assertEqual(self.about_to_switch(True, rc=las.ACCOUNT_RC), las.MOVED, "continue is owed: its menu took the refusal off")
+        self.assertEqual((self.lines(), las.spent(self.ws, self.SEAT, self.t + 3)), ([], None), "nothing told, nothing recorded")
+        self.assertEqual(self.unrecorded(3, 121), [las.WAITS] * 2, "the new account gets its quiet time")
+        self.assertEqual(len(self.run.switches), 1)
+
+    def test_an_account_that_changes_after_the_key_is_said_as_that(self):
+        self.assertEqual(self.about_to_switch(True), las.SWITCHED)
+        [said] = [p.read_text() for p in self.lines()]
+        self.assertIn("for the previous account's limit; the account was changed meanwhile", said)
+        self.assertNotIn("automatically", said)
+        self.assertEqual(self.about_to_switch(False), las.SWITCHED)
+        self.assertIn("so I switched it to", self.lines()[0].read_text(), "unchanged: as ever")
+        self.assertIn("I hit my Fable limit, and my model was switched to Opus for the previous", las.owner_line(None, "Fable", "Opus", moved=True))
+        with mock.patch.object(self.clh, "launch_folder", side_effect=OSError("unread")):
+            self.assertEqual(self.clh.signed_in(self.ws, self.SEAT), "none")
 
     def test_the_limit_first_then_the_account_at_every_step(self):
         def asked():

@@ -278,6 +278,8 @@ A changed sign-in that nobody has recorded counts from when it was first seen, a
 of them in a row keep it quiet for ten minutes at most.
 The account card and a worker's "has stood still" card come once the two minutes are over, and say when the limit may still
 be the previous account's. All of it is counted by the monitor's own running time, so a clock that is set changes nothing.
+The switch itself is made only for the account it was decided on (`switch-model.sh --expect-account`, exit 18: the sign-in
+changed before the key, and none went); one that changes right after the key is named in the message.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:

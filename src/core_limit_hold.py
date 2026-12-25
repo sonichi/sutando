@@ -1744,6 +1744,14 @@ def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
 
 
+def signed_in(workspace: Path, seat: Optional[str] = None) -> str:
+    """The fingerprint of the account the core's (or worker `seat`'s) folder is signed in to now, "none" when unread."""
+    try:
+        return account_fingerprint(str(launch_folder(workspace, seat) or "")) or "none"
+    except Exception:  # noqa: BLE001 - a reading only
+        return "none"
+
+
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
     if not seat:
         return _launch_config_dir()
@@ -2883,6 +2891,9 @@ def main(argv=None) -> int:
     left.add_argument("--workspace", required=True)
     left.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
     left.add_argument("--removed", action="store_true", help="record that it was taken out")
+    who = sub.add_parser("signed-in", help="print the fingerprint of the account a session's folder is signed in to, or none")
+    who.add_argument("--workspace", required=True)
+    who.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
     sub.add_parser("clear", help="lift the hold now")
     rel = sub.add_parser("relaunch", help="restart a live core from outside it (the monitor's action)")
     rel.add_argument("--workspace", required=True)
@@ -2902,6 +2913,9 @@ def main(argv=None) -> int:
                                   seat=args.seat or None) else 1
     if args.cmd == "left-continue":
         return 0 if left_continue(Path(args.workspace), args.seat or None, args.removed) else 1
+    if args.cmd == "signed-in":
+        print(signed_in(Path(args.workspace), args.seat or None))
+        return 0
     if args.cmd == "held":
         hold = active_hold(Path(args.workspace) if args.workspace else resolve_workspace())
         if hold:
