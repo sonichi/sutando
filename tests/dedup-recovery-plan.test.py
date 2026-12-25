@@ -18,8 +18,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 from dedup_recovery import (  # noqa: E402
-    MALFORMED_TEMPLATE,
-    REPORT_TEMPLATE,
+    ANOTHER_CHATS,
+    NO_ANSWER_FOUND,
     plan_dedup_recovery,
 )
 
@@ -128,8 +128,7 @@ class PlanTest(unittest.TestCase):
                                 self.assertIn(f"{field}: {asking}", new.read_text())
                                 self.assertIn("DIFFERENT channel", new.read_text())
                             elif expected == "report":
-                                self.assertIn("different room", payload)
-                                self.assertNotIn("delivered nothing", payload)
+                                self.assertEqual(payload, ANOTHER_CHATS)
 
     def test_destination_falls_back_to_task_when_route_map_is_missing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -170,7 +169,7 @@ class PlanTest(unittest.TestCase):
             sp = _Space(td); sp.holder(""); sp.orig(ORIG + "dedup_requeue_count: 1\n")
             action, payload = sp.plan()
             self.assertEqual(action, "report")
-            self.assertEqual(payload, REPORT_TEMPLATE.format(holder=HOLDER))
+            self.assertEqual(payload, NO_ANSWER_FOUND)
             self.assertFalse((sp.tasks / f"{NEW}.txt").exists(), "reported but still looped")
 
     def test_unknown_holder_is_requeued(self):
@@ -563,7 +562,7 @@ class DelegationTest(unittest.TestCase):
                 action, payload = sp.plan(holder_id=hostile)
                 self.assertEqual(action, "report",
                                  f"{label}: a malformed holder must not be recovered")
-                self.assertEqual(payload, MALFORMED_TEMPLATE,
+                self.assertEqual(payload, NO_ANSWER_FOUND,
                                  f"{label}: the report must not echo the rejected id")
                 self.assertNotIn("SENSITIVE_SENTINEL", payload or "",
                                  f"{label}: rejected bytes reached the channel report")

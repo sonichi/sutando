@@ -33,6 +33,8 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+from dedup_recovery import NO_ANSWER_FOUND  # noqa: E402
+
 try:
     import discord  # noqa: F401
 except ImportError:
@@ -71,6 +73,11 @@ _cfg_discord.mkdir(parents=True, exist_ok=True)
 _cfg_slack = Path(_CFG) / "channels" / "slack"
 _cfg_slack.mkdir(parents=True, exist_ok=True)
 (_cfg_slack / "access.json").write_text(json.dumps({"allowFrom": []}))
+
+_cfg_telegram = Path(_CFG) / "channels" / "telegram"
+_cfg_telegram.mkdir(parents=True, exist_ok=True)
+(_cfg_telegram / "access.json").write_text(json.dumps({"allowFrom": []}))
+(_cfg_telegram / ".env").write_text("TELEGRAM_BOT_TOKEN=test-token-not-real\n")
 
 TID = "task-633325612fbde6e777"
 HOLDER = "task-22d83e59601f3a1fef"
@@ -174,7 +181,7 @@ class DiscordPollLoopTest(unittest.TestCase):
     def test_report_is_sent_in_channel(self):
         with tempfile.TemporaryDirectory() as td:
             r = self._one_pass(td, "", orig=ORIG + "dedup_requeue_count: 1\n")
-            self.assertTrue(any("delivered nothing" in s for s in r["sent"]),
+            self.assertTrue(r["sent"] == [NO_ANSWER_FOUND],
                             f"owner never told the ask could not be recovered; sent={r['sent']}")
             self.assertEqual(r["requeued"], [], "looped instead of reporting")
 

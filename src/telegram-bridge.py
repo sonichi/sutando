@@ -63,7 +63,7 @@ import local_task_protocol  # noqa: E402
 from result_markers import parse_markers
 from message_chunking import chunk_plain_text  # plain transport: byte-identical chunking  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 
@@ -386,7 +386,7 @@ def send_file(chat_id, file_path, caption=""):
         print(f"  Send file failed: {e}")
         return {"ok": False, "error": e}
 
-def send_reply(chat_id, text, task_id: str | None = None) -> dict:
+def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None = None) -> dict:
     """Send a reply's text + any [file:]-marked attachments.
 
     Returns a delivery summary ``{"text_chunks", "files_sent", "ok"}`` so the
@@ -429,7 +429,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
 
     def say(words: str) -> bool:
         try:
-            return sent(api("sendMessage", chat_id=chat_id, text=words))
+            quoted = {"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}} if reply_to else {}
+            return sent(api("sendMessage", chat_id=chat_id, text=words, **quoted))
         except Exception as e:  # noqa: BLE001 - no answer came; the error says whether anything can have arrived
             print(f"[Telegram] sendMessage failed: {e}", flush=True)
             return sent({"ok": False, "error": e})
@@ -527,6 +528,16 @@ def _render_progress_text(elapsed: float, task_id: str) -> str:
     return progress_stream.format_progress(step, elapsed)
 
 
+def _asked_in(task_id: str) -> int | None:
+    """The message a task came from, so that a line about it can be a reply to it."""
+    found = _find_task_file_anywhere(TASKS_DIR, task_id)
+    try:
+        source = local_task_protocol.parse_task_headers(found.read_text(errors="replace")).headers.get("source_message_id", "") if found else ""
+    except OSError:
+        return None
+    return int(source) if re.fullmatch("[0-9]{1,18}", source) else None
+
+
 def _dedup_recover(task_id: str, holder_id, chat_id) -> tuple[str | None, str]:
     """Route the shared dedup-recovery plan.
 
@@ -546,11 +557,11 @@ def _dedup_recover(task_id: str, holder_id, chat_id) -> tuple[str | None, str]:
         elif action == "report" and send.start():
             # send_reply already reports its own outcome; ignoring it archived
             # a failed report as though the asker had been told.
-            _s = send_reply(chat_id, payload, task_id=task_id) or {}
+            _s = send_reply(chat_id, payload, task_id=task_id, reply_to=_asked_in(task_id)) or {}
             delivered = bool(_s.get("ok"))
             if not delivered:
                 send.failed(_s.get("fate"))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         if send.begun:

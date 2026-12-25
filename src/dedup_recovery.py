@@ -57,32 +57,35 @@ __all__ = [
     "resolve_holder_id",
     "classify_holder_delivery",
     "report_disposition",
-    "REPORT_TEMPLATE",
-    "CROSS_SENDER_TEMPLATE",
-    "CROSS_CHANNEL_TEMPLATE",
-    "MALFORMED_TEMPLATE",
+    "shown_holder",
+    "report_record",
+    "NO_ANSWER_FOUND",
+    "SOMEBODY_ELSES",
+    "ANOTHER_CHATS",
+    "NOT_CONFIRMED",
 ]
 
-MALFORMED_TEMPLATE = (
-    "⚠️ This was folded into another task, but the holder id on the marker is "
-    "unusable, so it could not be recovered. It needs a direct answer."
-)
-
-REPORT_TEMPLATE = (
-    "⚠️ This was folded into `{holder}`, which delivered nothing, and "
-    "re-asking didn't recover it. It needs a direct answer."
-)
-
-CROSS_SENDER_TEMPLATE = (
-    "⚠️ This was folded into `{holder}`, which was asked by someone else, so the "
-    "reply went to them. Re-asking didn't recover it. It needs a direct answer."
-)
+# What the asker reads: no id, tier or marker. `report_record` is the log line that has them.
+_AGAIN = "Please send it to me again."
+NO_ANSWER_FOUND = ("I haven't answered your message. I put it together with another one, and I can't find an answer "
+                   f"there. {_AGAIN}")
+SOMEBODY_ELSES = ("I haven't answered your message. I put it together with one from somebody else, so any answer went "
+                  f"to them. {_AGAIN}")
+ANOTHER_CHATS = ("I haven't answered your message. I put it together with one from another chat, so any answer went "
+                 f"there. {_AGAIN}")
+NOT_CONFIRMED = ("I can't confirm that you got an answer to your message. I put it together with another one. If you "
+                 "don't see the answer, please send it to me again.")
 
 
-CROSS_CHANNEL_TEMPLATE = (
-    "⚠️ This was folded into `{holder}`, whose reply belongs to a different room "
-    "or chat. Re-asking didn't recover it. It needs a direct answer here."
-)
+def shown_holder(holder_id) -> str:
+    """The holder for a log line. One that is no valid id is sender-controlled: its shape, never its bytes."""
+    holder = (holder_id or "").strip()
+    return holder if not holder or valid_archive_lookup_id(holder) else f"<malformed, {len(holder)} chars>"
+
+
+def report_record(task_id: str, holder_id, line) -> str:
+    """The log line for a report to the asker."""
+    return f"unresolved for {task_id} (put together with {shown_holder(holder_id) or 'no task'}); its line: {line}"
 
 
 def _read(path) -> str | None:
@@ -153,7 +156,7 @@ def plan_dedup_recovery(
     # `find_result` refuses a malformed id, so recovery would read "delivered
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):
-        return "report", MALFORMED_TEMPLATE
+        return "report", NO_ANSWER_FOUND
     holder = resolve_holder_id(Path(tasks_dir), task_id, holder)
     orig_text = _read(find_task_file(Path(tasks_dir), task_id)
                       or find_archived_task(Path(tasks_dir), task_id))
@@ -167,8 +170,7 @@ def plan_dedup_recovery(
     cross_sender = (dedup_cross_sender_target(task_user_id(orig_text), holder_task)
                     if orig_text and (decision == "honour" or holder_delivery_state is not None) else None)
     reason = "cross-channel" if cross_channel else "cross-sender" if cross_sender else "holder-empty"
-    template = (CROSS_CHANNEL_TEMPLATE if cross_channel else
-                CROSS_SENDER_TEMPLATE if cross_sender else REPORT_TEMPLATE)
+    line = ANOTHER_CHATS if cross_channel else SOMEBODY_ELSES if cross_sender else NO_ANSWER_FOUND
     if holder_delivery_state is not None and holder and not (cross_channel or cross_sender):
         state = holder_delivery_state(holder)
         if state != "missing":
@@ -180,20 +182,16 @@ def plan_dedup_recovery(
                           and task_source(orig_text) == task_source(holder_task)
                           and same_route)
             if not compatible:
-                return "report", (
-                    "⚠️ The holder's delivery destination or sender could not be verified. "
-                    "This question needs a direct answer.")
+                return "report", NOT_CONFIRMED
             if state == "accepted":
                 return "honour", None
             if state == "pending":
                 return "wait", holder
-            return "report", (
-                f"⚠️ The existing answer for `{holder}` is retained but its gateway "
-                "delivery requires operator recovery. No new answer was requested.")
+            return "report", NOT_CONFIRMED
     if decision == "honour" and not (cross_channel or cross_sender):
         return "honour", None
     if dedup_requeue_count(orig_text) >= 1:
-        return "report", template.format(holder=holder)
+        return "report", line
 
     if (decision == "requeue" or cross_channel or cross_sender) and orig_text:
         body = build_requeued_task(
@@ -219,10 +217,10 @@ def plan_dedup_recovery(
         except OSError:
             # Cannot re-ask; fall through to telling the asker rather than
             # silently archiving against a delivery that never happened.
-            return "report", template.format(holder=holder)
+            return "report", line
         return "requeue", new_task_id
 
-    return "report", template.format(holder=holder)
+    return "report", line
 
 
 def _find_task(tasks_dir: Path, task_id: str) -> "Path | None":

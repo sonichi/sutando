@@ -50,7 +50,7 @@ sys.path.insert(0, str(_TESTS))
 from _helpers.hermetic_env import hermetic_env  # noqa: E402
 
 from _helpers import gateway_relay, older_bridge  # noqa: E402
-from ag2_sparrow import gateway_instance, outbox, remote_gateway_bridge as gw  # noqa: E402
+from ag2_sparrow import dedup_recovery, gateway_instance, outbox, remote_gateway_bridge as gw  # noqa: E402
 
 Bridges, Relay = gateway_relay.Bridges, gateway_relay.Relay
 
@@ -61,8 +61,7 @@ ASK_A, ASK_B = "ask-5f3c9e0a1b2c", "ask-7d4e2f1a9b8c"
 TYPED_A = "task-22d83e59601f3a1fef"
 SESSION_END = "voice-end-0123456789abcdef01234567"
 EMPTY_HOLDER = "task-0e5d1c2b3a4f5e6d7c"
-UNVERIFIED = ("⚠️ The holder's delivery destination or sender could not be verified. "
-              "This question needs a direct answer.")
+UNVERIFIED = dedup_recovery.NOT_CONFIRMED
 PRIVATE, TEXT = "[dm-only]\nYour 3pm is with Dana.", "Your 3pm is with Dana."
 ANSWER = {"id": ASK_A, "body": TEXT, "capabilities": CONTRACT, "dm_only": True}
 FAILED = {"id": ASK_A, "body": "", "status": "failed", "capabilities": CONTRACT, "dm_only": False}
