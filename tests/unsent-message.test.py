@@ -141,7 +141,7 @@ class Slack:
 
     def setUp(self):
         super().setUp()
-        srd._TRIES.__init__(), sb._NOTE_TRIES.__init__(), srd._BACKENDS.clear()
+        srd._TRIES.__init__(), sb._OWN_TRIES.__init__(), srd._BACKENDS.clear()
         p = mock.patch.object(srd, "DesignAClaimBackend", lambda *a, **k: BACKEND(*a, clock=lambda: self.now, **k))
         p.start()
         self.addCleanup(p.stop)
@@ -310,14 +310,19 @@ class Chat:
                   OFFLINE if what == PARTLY and self.now < self.start + 3600 else None,
                   lambda own: self.assertEqual(self.said(), ["Here it is", PARTLY]), 2 * 3600)
 
-    def test_an_answer_that_is_given_up_on_is_told_to_the_owner(self):
-        for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
-            with self.subTest(error=repr(error)):
+    def test_one_that_is_given_up_on_is_told_to_the_owner(self):
+        for error, waits, own in ((e, w, o) for o in (False, True)
+                                  for e, w in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S))):
+            with self.subTest(error=repr(error), own_message=own):
                 self.setUp()
-                self.answer("task-1", "The answer")
+                name = f"proactive-brief.to-{self.name}.txt" if own else "task-1.txt"
+                if own:
+                    (self.results / name).write_text("The answer")
+                else:
+                    self.answer("task-1", "The answer")
                 self.broken = lambda kind, what, error=error: error if what == "The answer" else None
                 self.run_for(waits - 60)
-                self.assertEqual((self.said(), self.left()), ([], ["task-1.txt"]), "still tried")
+                self.assertEqual((self.said(), self.left()), ([], [name]), "still tried")
                 self.run_for(1200)
                 self.assertEqual([(p, w) for p, _, w in self.chat], [(self.owner[0], um.given_up(self.name))])
                 self.assertIn("The answer", self.kept()[0])
@@ -330,6 +335,18 @@ class Chat:
 
 class SlackChat(Chat, Slack, Base):
     name = "slack"
+
+    def test_an_own_message_whose_dm_cannot_be_opened_is_given_up_on_too(self):
+        for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                brief = self.results / "proactive-brief.to-slack.txt"
+                brief.write_text("The answer")
+                sb.app.client.conversations_open = mock.Mock(side_effect=error)
+                self.run_for(waits - 60)
+                self.assertTrue(brief.exists(), "still tried")
+                self.run_for(300)
+                self.assertEqual((self.said(), self.kept(), self.left()), ([], ["The answer"], ["proactive-not-sent-brief.to-slack.txt"]))
 
 
 class TelegramChat(Chat, Telegram, Base):
@@ -408,6 +425,17 @@ class Discord(Base):
         with mock.patch.object(db.subprocess, "run", lambda *a, **k: runs.append(1) or subprocess.CompletedProcess(a, 1, "", "no")):
             self.forward("The answer")
         self.assertEqual((len(runs), self.note(), self.left()), (20, [], ["task-1.txt"]), "nothing went out: tried again")
+
+    def test_a_script_that_had_to_be_stopped_is_not_run_again(self):
+        given = []
+
+        def stopped(argv, timeout=None, **_):
+            given.append(timeout)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        with mock.patch.object(db.subprocess, "run", stopped):
+            self.forward(f"The answer\n[file: {self.ws}/plan.pdf]")
+        self.assertEqual((len(given), self.note(), len(self.kept())), (1, UNSURE, 1))
+        self.assertGreater(given[0], 30, "one request in it may take 30 seconds")
 
 
 class DmResult(unittest.TestCase):

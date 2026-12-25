@@ -561,7 +561,7 @@ pending_replies: dict[str, dict] = load_pending_replies_from_disk()
 pending_replies_lock = threading.Lock()
 
 
-_NOTE_TRIES = unsent_message.Tries()
+_OWN_TRIES = unsent_message.Tries()
 
 
 def _set_pending_reply(task_id: str, info: dict) -> None:
@@ -1983,6 +1983,7 @@ def result_watcher():
                         continue
                     if owner_id is not None:
                         # Open a DM channel to the owner (idempotent).
+                        dm_channel = None
                         try:
                             resp = app.client.conversations_open(users=owner_id)
                             dm_channel = resp["channel"]["id"]
@@ -1997,15 +1998,17 @@ def result_watcher():
                                 sent = _send_reply(dm_channel, None, text, access_tier=tier, receipt_out=_rcpt)
                             what = _srd.fate(_rcpt[0]) if _rcpt and not sent else None
                             if sent:
+                                _OWN_TRIES.forget(delivery_id)
                                 mark_proactive_delivered(STATE_DIR, delivery_id)
                                 # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
                                 print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
                                       f"{parse_markers(safe).body[:80]}", flush=True)
                                 claim.unlink(missing_ok=True)
-                            elif what and (not unsent_message.may_try_again(what) or (
-                                    unsent_message.is_note(delivery_id) and _NOTE_TRIES.over(delivery_id, what))):
+                            elif what and (not unsent_message.may_try_again(what) or _OWN_TRIES.over(delivery_id, what)):
                                 print(f"  [proactive] {what.value}, not sent again: {claim.name}", flush=True)
-                                mark_proactive_delivered(STATE_DIR, delivery_id)
+                                _OWN_TRIES.forget(delivery_id)
+                                if not unsent_message.may_try_again(what):
+                                    mark_proactive_delivered(STATE_DIR, delivery_id)
                                 unsent_message.end_message(claim, RESULTS_DIR, "slack", what,
                                                            None if dest == dm_channel else dest)
                             else:
@@ -2017,7 +2020,13 @@ def result_watcher():
                             # Release, never delete: pollers scan `.txt`, so a kept or
                             # deleted claim is a message no bridge can ever retry.
                             print(f"  [proactive] failed, releasing {claim.name}: {e}", flush=True)
-                            release_claim(claim)
+                            what = (unsent_message.Fate.NO_CONNECTION if getattr(e, "response", None) is None
+                                    else unsent_message.Fate.REFUSED)
+                            if dm_channel is None and _OWN_TRIES.over(delivery_id, what):    # no DM opened: nothing was sent
+                                _OWN_TRIES.forget(delivery_id)
+                                unsent_message.end_message(claim, RESULTS_DIR, "slack", what)
+                            else:
+                                release_claim(claim)
 
             # Written ONLY while the socket is up and not churning: this thread is independent
             # of the WSS loop, so an unconditional write would stay fresh through a wedge.

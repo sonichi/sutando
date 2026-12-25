@@ -1176,9 +1176,9 @@ def main():  # pragma: no cover
                                 _TRIES.forget(f.name)
                                 continue
                             what = _s.get("fate", Fate.REFUSED)
-                            if not unsent_message.may_try_again(what) or (
-                                    unsent_message.is_note(f.name) and _TRIES.over(f.name, what)):
+                            if not unsent_message.may_try_again(what) or _TRIES.over(f.name, what):
                                 print(f"  [proactive] {what.value}, not sent again: {f.name}")
+                                _TRIES.forget(f.name)
                                 unsent_message.end_message(f, RESULTS_DIR, "telegram", what)
                             else:
                                 # send_reply reports refusal by returning ok=False

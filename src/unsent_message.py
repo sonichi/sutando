@@ -7,6 +7,9 @@ A bridge says how many parts a person can already see and what went wrong; `fate
 - NO_CONNECTION: it surely never left. It is tried again for up to a day.
 - REFUSED: the server said no. It is tried again for ten minutes.
 
+The two times hold for the answers and the own messages of Slack and Telegram. Discord keeps its earlier ones: a
+forwarded answer of which nothing went out is tried for a day, an own message as `send_failure_policy` says.
+
 A message that is not sent again is kept in `results/undelivered/`, which the health check lists, and one line says so.
 That line is a file of its own, so it waits while there is no connection. It is a message like any other, except that
 nothing is ever said about it: it can't lead to a second line.
@@ -49,8 +52,8 @@ _NO_ROUTE = frozenset({errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH
 
 
 def given_up(bridge: str) -> str:
-    """The line to the owner about an answer that could not be delivered at all."""
-    return f"I couldn't deliver one of my answers in {bridge.capitalize()}. I still have the text, so ask me if you want it."
+    """The line to the owner about a message that could not be delivered at all."""
+    return f"I couldn't deliver one of my messages in {bridge.capitalize()}. I still have the text, so ask me if you want it."
 
 
 def never_connected(error: Optional[BaseException]) -> bool:
@@ -167,10 +170,10 @@ def note_as_message(results_dir: Path, bridge: str, about: str, words: str, chan
 
 
 def end_message(claim: Path, results_dir: Path, bridge: str, what: Fate, channel: Optional[str] = None) -> bool:
-    """A claimed message of the bridge's own that is not sent again: kept, and said once. False when it could not be
-    kept; it stays claimed, so it is not sent again before a restart."""
+    """A claimed message of the bridge's own that is not sent again: kept, and said once, to the owner when none of it
+    could be delivered. False when it could not be kept; it stays claimed, so it is not sent again before a restart."""
     if not keep(claim, results_dir, move=True):
         return False
-    if what in SAID and not is_note(claim.name):
-        note_as_message(results_dir, bridge, claim.name, SAID[what], channel)
+    if not is_note(claim.name):
+        note_as_message(results_dir, bridge, claim.name, SAID.get(what) or given_up(bridge), channel if what in SAID else None)
     return True

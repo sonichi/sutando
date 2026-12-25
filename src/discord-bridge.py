@@ -6201,13 +6201,17 @@ async def poll_dm_fallback():
                     # dm-fallback path errored out silently before delivering.
                     _DM_RESULT_SCRIPT = Path(__file__).resolve().parent / "dm-result.py"
                     # Off-loop for the same heartbeat-starvation reason as the
-                    # transcribe call in on_message (up to 15s per file here).
+                    # transcribe call in on_message. Each request in the script ends by itself (30 s).
                     result = await asyncio.to_thread(  # pragma: no cover
                         subprocess.run,
                         [sys.executable, str(_DM_RESULT_SCRIPT), "--file", str(f)],
-                        capture_output=True, text=True, timeout=15,
+                        capture_output=True, text=True, timeout=300,
                         stdin=subprocess.DEVNULL,
                     )
+                except subprocess.TimeoutExpired:
+                    print(f"  [dm-fallback] {f.name}: the script was stopped after 300 s, not sent again", flush=True)
+                    _end_fallback(f, f.stem, Fate.UNCONFIRMED)
+                    continue
                 except Exception as e:
                     print(f"  [dm-fallback] subprocess failed on {f.name}: {e}", flush=True)
                     continue
