@@ -538,6 +538,12 @@ class OneTaskFailsInABatchTest(unittest.TestCase):
         self.assertIn("did not apply: the card had already moved (card moved)", queued[0][1])
         self.assertEqual(self.acked, [("task-f6", "lease-f6")])
 
+    def test_a_click_on_a_card_that_belongs_to_another_room_says_so_and_where_to_answer(self):
+        loop, queued = self._consumed("rejected:the card belongs to another room")
+        self.assertEqual(queued[0][1], "That click did not apply: the card belongs to another room. "
+                                       "Please answer it there.")
+        self.assertNotIn("already moved", queued[0][1])
+
     def test_a_review_decision_is_consumed_and_its_batch_mate_acked(self):
         loop, queued = self._consumed(False, review=True)
         self.assertEqual(queued, [("task-k5", None)])

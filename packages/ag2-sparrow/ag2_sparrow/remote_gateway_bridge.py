@@ -2720,7 +2720,9 @@ def _plain_card_reason(reason: str) -> str:
 def _card_click_sentence(reason: str) -> "str | None":
     """The whole sentence for a reason that has one of its own, else None."""
     low = reason.lower()
-    if any(n in low for n in _CARD_MOVED) or "another room" in low:
+    if "another room" in low:
+        return "That click did not apply: the card belongs to another room. Please answer it there."
+    if any(n in low for n in _CARD_MOVED):
         return None
     for needles, sentence in _CARD_SENTENCES:
         if any(n in low for n in needles):
