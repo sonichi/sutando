@@ -64,7 +64,9 @@ def _stored_capture_token() -> tuple:
     if _os.path.islink(_CAPTURE_TOKEN_PATH):
         return None, "unsafe", "it is a link"
     try:
-        fd = _os.open(_CAPTURE_TOKEN_PATH, _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0))
+        # Non-blocking, so a named pipe put at the path cannot hang the start while it holds the lock.
+        fd = _os.open(_CAPTURE_TOKEN_PATH,
+                      _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None, "absent", ""
     with _os.fdopen(fd) as _f:

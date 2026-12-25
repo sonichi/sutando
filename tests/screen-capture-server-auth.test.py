@@ -393,6 +393,32 @@ def test_a_link_or_a_non_regular_file_is_unsafe_and_a_file_gone_before_removal_i
             ok("removing a token that is already gone is not an error", not os.path.exists(tok_path))
 
 
+def test_a_named_pipe_with_no_writer_does_not_hang_the_start() -> None:
+    if not hasattr(os, "mkfifo"):
+        print("  SKIP: a named pipe as the token file: none can be made here")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+        os.mkfifo(tok_path, 0o600)
+        got = []
+
+        def start():
+            with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+                got.append(sc._stored_capture_token())
+                got.append(sc._load_or_create_capture_token())
+
+        t = threading.Thread(target=start, daemon=True)
+        t.start()
+        t.join(5)
+        ok("named pipe: the start returns within 5 seconds", not t.is_alive())
+        if t.is_alive():
+            return
+        ok("named pipe: it is judged unsafe without being read", got[0] == (None, "unsafe", "not a regular file"), f"{got!r}")
+        with open(tok_path) as f:
+            ok("named pipe: it is replaced by a private token file",
+               bool(got[1]) and f.read() == got[1] and stat.S_ISREG(os.stat(tok_path).st_mode))
+
+
 def test_an_invalid_old_file_alone_is_replaced() -> None:
     if not _modes_are_honoured():
         print("  SKIP: an old file made invalid by mode: modes are not honoured here")
@@ -464,6 +490,7 @@ test_many_starts_at_once_end_with_one_token()
 test_a_lock_another_start_keeps_gives_no_token_and_says_why()
 test_a_token_held_open_elsewhere_is_waited_for_then_reported()
 test_a_link_or_a_non_regular_file_is_unsafe_and_a_file_gone_before_removal_is_fine()
+test_a_named_pipe_with_no_writer_does_not_hang_the_start()
 test_an_invalid_old_file_alone_is_replaced()
 test_on_windows_a_token_another_account_can_read_is_not_trusted()
 test_load_reuses_existing_valid_token()
