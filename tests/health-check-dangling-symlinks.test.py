@@ -292,6 +292,15 @@ class TestDanglingSkillSymlinks(unittest.TestCase):
         self.hc.fix_skill_symlinks(check)
         self.assertTrue((self.dst / "back").exists())
 
+    def test_fix_keeps_the_link_of_a_skill_that_is_itself_a_link_to_an_unmounted_place(self):
+        (self.src / "external").symlink_to(self.src.parent / "unmounted" / "external")
+        (self.dst / "external").symlink_to(self.src / "external")
+        check = self.hc.check_skill_symlinks()
+        self.assertEqual(check["_retired"], [])
+        self.assertEqual(check["_orphaned"], ["external"])
+        self.hc.fix_skill_symlinks(check)
+        self.assertTrue((self.dst / "external").is_symlink())
+
     def test_fix_reports_a_link_it_could_not_remove(self):
         (self.dst / "removed").symlink_to(self.src / "removed")
         check = self.hc.check_skill_symlinks()

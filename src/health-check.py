@@ -8523,6 +8523,8 @@ def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
     if not entry.is_symlink() or entry.exists():
         return False
     target = Path(os.path.join(entry.parent, os.readlink(entry)))
+    if os.path.lexists(target):  # the entry is still here: a link to an unmounted place
+        return False
     return target.name == entry.name and target.parent.resolve() == skills_src.resolve()
 
 
