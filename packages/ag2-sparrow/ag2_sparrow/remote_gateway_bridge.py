@@ -350,6 +350,7 @@ from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
 from . import health_command, installed_package
+from . import default_observer
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -9481,9 +9482,15 @@ def _cut_polls_lately() -> "dict | None":
     return {"count": _CUT_POLLS["count"], "since": int(_CUT_POLLS["since"]), "last_at": int(at)}
 
 
-def _poll_path(wait: int) -> str:
+def _polls_for_one() -> bool:
+    """Whether a poll now asks for one task only. An empty answer to it does not say that nothing is waiting."""
     _recall_cut_polls()
-    one = 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
+    return 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
+
+
+def _poll_path(wait: int, one: "bool | None" = None) -> str:
+    """The poll's address. `one`: whether it asks for one task only, from a caller that has to know what was sent."""
+    one = _polls_for_one() if one is None else one
     return f"/v1/tasks?wait={wait}{_poll_proof()}{'&max_tasks=1' if one else ''}"
 
 
@@ -13200,6 +13207,10 @@ def _settle_proactive_room() -> None:
         _log("proactive room: another bridge is primary — this one carries no proactive room")
 
 
+# Told of every poll by the loop; the 👀 receipt reads it, so it leaves no mark in a room watched quietly.
+_WATCHED_ROOMS = default_observer.RoomWatch(_STATE / f"watched-rooms{_INST_SUFFIX}.json")
+
+
 def _react_sender(timeout: int = 10):
     """The 👀 receipt's room-verb call. Lives here because the room-verb
     endpoint surface is frozen to this adapter edge, not to sparrow modules."""
@@ -13258,14 +13269,14 @@ def _maybe_start_event_channel() -> None:
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on
-        # would react in shared rooms. Wrapped OUTERMOST, chain-transparent.
+        # would react in shared rooms; never in one watched quietly. Wrapped OUTERMOST, chain-transparent.
         if (str(os.environ.get("SPARROW_OBSERVE_REACT", "")).strip().lower()
                 in ("1", "true", "yes", "on")):
             mxid = os.environ.get("AGENT_MXID") or os.environ.get("AGENT_ID")
             if mxid:
                 from .default_observer import ReactObserverHandler
                 handler = ReactObserverHandler(handler, _react_sender(), mxid,
-                                               log=_log)
+                                               log=_log, watch=_WATCHED_ROOMS)
             else:
                 _log("react-observer: AGENT_MXID/AGENT_ID unset — observed-receipt off")
         consumer = EventConsumer(inbox, handler)
@@ -13891,9 +13902,10 @@ def main() -> int | None:
                 wake_outbound()
             prev_ok, prev_ok_awake = poll_grace_since, poll_ok_awake
             _RESP_META.last = None
+            one = _polls_for_one()
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", _poll_path(_poll_wait(inflight)),
+                resp = _req("GET", _poll_path(_poll_wait(inflight), one),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13927,7 +13939,10 @@ def main() -> int | None:
                 poll_failures = 0
             added = False
             pending_ack = []
-            tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
+            served = _poll_task_list(resp)
+            tasks, fates = _receive_round(poll_owner.tasks(resp, served))
+            # An entry that is no task is dropped above; the answer was not an empty one.
+            _WATCHED_ROOMS.heard(tasks, answered and not one and not served)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.

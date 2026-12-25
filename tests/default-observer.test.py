@@ -17,7 +17,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]
                        / "packages" / "ag2-sparrow"))
 
 from ag2_sparrow.default_observer import (  # noqa: E402
-    OBSERVE_REACTION, ReactObserverHandler, _SEEN_CAP,
+    OBSERVE_REACTION, ReactObserverHandler, RoomWatch, _SEEN_CAP,
 )
 
 FAILS: list = []
@@ -138,6 +138,111 @@ def test_skips_self_noise_and_dups():
         urllib.request.urlopen = orig
     check(len(net.calls) == 1, "self/non-message/missing-id/dup all skipped (1 react)")
     check(len(inner.offered) == 5, "every event still delegated to inner")
+
+
+def _polled_empty(watch, whole=True):
+    """An empty poll, a while after everything offered so far."""
+    from unittest import mock
+    import time as _time
+    with mock.patch("ag2_sparrow.default_observer.time.monotonic", lambda at=_time.monotonic() + 60: at):
+        watch.heard([], whole)
+
+
+def _served(room="!r:hs", **words):
+    return {"id": "t1", "channel_id": room, "channel_kind": "room", "mentions_you": "false", "user_id": "@alice:hs", **words}
+
+
+QUIET = [{"watch_mode": "observe"}, {"watch_mode": "loud"}, {"watch_mode": ""}, {"watch_mode": None},
+         {"watch_mode": "observe", "room_watch": "observe", "sender_may_ask": False},
+         {"room_watch": "observe", "sender_may_ask": True, "mentions_you": "true"}]
+
+
+def _shown(steps, watch=None):
+    """The rooms that got a receipt: each step is a message's room, or what a poll brought (None: an empty answer
+    that does not say nothing is waiting)."""
+    net, watch = _Net(), watch or RoomWatch()
+    h = ReactObserverHandler(_Inner(), _react_sender(), "@me:hs", log=lambda *_: None, watch=watch)
+    orig, urllib.request.urlopen = urllib.request.urlopen, net
+    try:
+        for n, step in enumerate(steps):
+            if isinstance(step, str):
+                h.offer(_msg(eid=f"e{n}", room=step, mid=f"m{n}"))
+            elif not step:
+                _polled_empty(watch, whole=step is not None)
+                h.flush(5 if step == [] else 0.3)
+            else:
+                watch.heard(step)
+        h.flush(0.3)
+    finally:
+        urllib.request.urlopen = orig
+    return [urllib.request.unquote(c.full_url.split("/rooms/")[1].split("/")[0]) for c in net.calls]
+
+
+def test_no_receipt_in_a_room_watched_quietly():
+    for words in QUIET:
+        # The task may come before its event or after it, and the room stays quiet for a message with no task.
+        for steps in (["!r:hs", [_served(**words)], []], [[_served(**words)], "!r:hs", []],
+                      [[_served(**words)], [], "!r:hs", "!r:hs", []]):
+            check(_shown(steps) == [], f"no receipt: {words} {[type(s).__name__ for s in steps]}")
+    check(_shown(["!r:hs", "!o:hs", [_served(watch_mode="observe")], []]) == ["!o:hs"], "another room still gets its own")
+
+
+def test_a_receipt_waits_until_the_room_is_known():
+    check(_shown(["!r:hs"]) == [], "nothing polled yet: it waits")
+    check(_shown(["!r:hs", None]) == [], "a poll that timed out, or asked for one task only, proves nothing")
+    check(_shown(["!r:hs", None, []]) == ["!r:hs"], "the next whole one does")
+    check(_shown(["!r:hs", [_served(room="!o:hs")]]) == [], "nor does another room's task: its own may be next")
+    check(_shown(["!r:hs", []]) == ["!r:hs"], "an empty poll after it: the room is not watched")
+    for words in ({}, {"watch_mode": "answer"}):
+        check(_shown([[_served(**words)], "!r:hs", []]) == ["!r:hs"], f"a room that is answered in: {words}")
+    watched = _served(watch_mode="observe")
+    check(_shown([[watched], [_served()], "!r:hs", []]) == ["!r:hs"], "the watch was taken off")
+    check(_shown([[watched], [{"id": "t", "channel_id": "!r:hs", "event_type": "schedule.fired"}], "!r:hs", []]) == [],
+          "a task that is no room message says nothing about it")
+    check(_shown([[_served(watch_mode="observe", channel_kind="dm")], "!r:hs", []]) == ["!r:hs"], "a DM is never watched")
+
+
+def test_a_poll_right_after_the_message_is_too_early():
+    watch = RoomWatch()
+    import time as _time
+    now = _time.monotonic()
+    watch.heard([])
+    check(watch.quiet("!r:hs", now) is None, "its task may come a little later than its event")
+
+
+def test_a_receipt_that_never_learns_is_dropped():
+    from unittest import mock
+    logs, net = [], _Net()
+    h = ReactObserverHandler(_Inner(), _react_sender(), "@me:hs", log=logs.append, watch=RoomWatch())
+    orig, urllib.request.urlopen = urllib.request.urlopen, net
+    try:
+        with mock.patch("ag2_sparrow.default_observer._UNKNOWN_MAX_S", 0.0):
+            h.offer(_msg())
+            check(h.flush(5), "it does not wait for ever")
+    finally:
+        urllib.request.urlopen = orig
+    check(net.calls == [] and any("not known whether the room is watched" in ln for ln in logs), "dropped, and said so")
+
+
+def test_a_restart_does_not_forget_a_quiet_room():
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        kept = pathlib.Path(d) / "state" / "watched-rooms.json"
+        check(_shown(["!o:hs", []], RoomWatch(kept)) == [], "a first run: not known yet which rooms are watched")
+        RoomWatch(kept).heard([_served(watch_mode="observe")])
+        # The task that named the room was taken before the restart; only the event comes again.
+        check(_shown(["!r:hs", "!o:hs", []], RoomWatch(kept)) == ["!o:hs"], "restarted: the room is still quiet")
+        RoomWatch(kept).heard([_served()])
+        check(_shown(["!r:hs", []], RoomWatch(kept)) == ["!r:hs"], "and the end of a watch is kept too")
+        for text in ("{", '{"a": 1}', "[1]"):
+            kept.write_text(text)
+            check(_shown(["!r:hs", []], RoomWatch(kept)) == [], f"a list that cannot be read: {text}")
+            check(kept.read_text() == text, "and it is left as it is")
+        kept.write_text("[]")
+        watch = RoomWatch(kept)
+        with mock.patch("ag2_sparrow.default_observer.os.replace", side_effect=OSError("disk full")):
+            watch.heard([_served(watch_mode="observe")])
+        check(_shown(["!o:hs", []], watch) == [], "a list that cannot be kept: a restart would forget, so none goes")
 
 
 def test_no_mxid_never_reacts():
@@ -335,11 +440,18 @@ def test_opted_in_still_reacts_so_the_default_test_is_not_vacuous():
             os.environ["SPARROW_EVENTS"] = "1"
             os.environ["AGENT_MXID"] = "@me:hs"
             os.environ["SPARROW_OBSERVE_REACT"] = "1"
+            (pathlib.Path(d) / "watched-rooms.json").write_text("[]")
+            m = _load_bridge(pathlib.Path(d))
             for k in ("SPARROW_HA_OWNER", "SPARROW_HA_ROOM"):
                 os.environ.pop(k, None)
             h = _start_and_grab_handler(m)
             h.offer(_msg(eid="shared-2", actor="@someone-else:hs",
                          room="!busy-shared-room:hs", mid="msg-2"))
+            quiet = "!watched-room:hs"
+            m._WATCHED_ROOMS.heard([_served(room=quiet, watch_mode="observe")])
+            h.offer(_msg(eid="shared-3", actor="@someone-else:hs", room=quiet, mid="msg-3"))
+            check(not h.flush(0.3) and not net.calls, "the bridge's receipt waits for the bridge's polls")
+            _polled_empty(m._WATCHED_ROOMS)
             if hasattr(h, "flush"):
                 h.flush(5)
             reacts = [c for c in net.calls
@@ -430,6 +542,11 @@ def test_bridge_wiring_is_OPT_IN_not_default_on():
 if __name__ == "__main__":
     test_reacts_and_stays_transparent()
     test_skips_self_noise_and_dups()
+    test_no_receipt_in_a_room_watched_quietly()
+    test_a_receipt_waits_until_the_room_is_known()
+    test_a_poll_right_after_the_message_is_too_early()
+    test_a_receipt_that_never_learns_is_dropped()
+    test_a_restart_does_not_forget_a_quiet_room()
     test_no_mxid_never_reacts()
     test_failures_never_break_the_chain()
     test_seen_set_is_bounded()
