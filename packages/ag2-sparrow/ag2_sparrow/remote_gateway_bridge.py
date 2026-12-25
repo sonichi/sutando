@@ -2690,12 +2690,16 @@ def _handle_claude_local(task: dict):
 
 
 _CARD_ID_RE = re.compile(r"\bhitl_[A-Za-z0-9_-]+")
-_CARD_REASONS = (
-    (("illegal transition", "guard mismatch", "action against revision"), "it has changed since you saw it"),
-    (("already ", "is terminal"), "it is already closed"),
-    (("another room",), "it belongs to another room"),
-    (("unknown action", "no requirement", "action for "), "that button is not on this card"),
+# What the owner reads for a click the card did not take, by what the store or the gate said: the
+# whole sentence, in order, first match. None of the store's own words (transitions, revisions, ids).
+_CARD_SENTENCES = (
+    (("malformed action payload",), "That press didn't come through whole. Please press it again."),
+    (("not at owner tier", "only the owner may act", "no owner is configured"),
+     "Only the owner can answer this card."),
+    (("unknown action", "no requirement", "action for ", "vanished"), "I no longer have this card."),
+    (("already ", "is terminal"), "That click did not apply: it is already closed."),
 )
+_CARD_MOVED = ("illegal transition", "guard mismatch", "action against revision")
 
 
 def _plain_card_reason(reason: str) -> str:
@@ -2703,10 +2707,25 @@ def _plain_card_reason(reason: str) -> str:
     (transitions, revisions, ids) is never shown. A reason it has no words for keeps its text with
     any card id taken out."""
     low = reason.lower()
-    for needles, words in _CARD_REASONS:
+    if any(n in low for n in _CARD_MOVED):
+        return "it has changed since you saw it"
+    if "another room" in low:
+        return "it belongs to another room"
+    for needles, sentence in _CARD_SENTENCES:
         if any(n in low for n in needles):
-            return words
+            return sentence.removeprefix("That click did not apply: ").rstrip(".")
     return _CARD_ID_RE.sub("the card", reason)
+
+
+def _card_click_sentence(reason: str) -> "str | None":
+    """The whole sentence for a reason that has one of its own, else None."""
+    low = reason.lower()
+    if any(n in low for n in _CARD_MOVED) or "another room" in low:
+        return None
+    for needles, sentence in _CARD_SENTENCES:
+        if any(n in low for n in needles):
+            return sentence
+    return None
 
 
 def _hitl_control_body(hitl_out) -> str:
@@ -2717,12 +2736,14 @@ def _hitl_control_body(hitl_out) -> str:
         return (f"Recorded: keep waiting. The new card could not be raised yet ({out[len(REARM_PENDING):]}); "
                 "the launcher completes it at its next reconcile.")
     if out.startswith("refused:"):
-        return f"That click did not apply: {_plain_card_reason(out[8:])}."
+        return _card_click_sentence(out[8:]) or f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
         why = out[9:]
         if why.startswith("You already chose "):
             return why
-        return f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). Please use the current card."
+        return (_card_click_sentence(why)
+                or f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). "
+                   "Please use the current card.")
     if out.startswith("cancelled:"):
         return f"Cancelled: {_plain_card_reason(out[10:])}"
     return "[no-send]"
