@@ -17,6 +17,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import contextlib
+import threading
 import os
 import stat
 import sys
@@ -217,7 +219,7 @@ def test_on_windows_the_token_is_born_private_or_not_written() -> None:
             with as_windows(os.path.join(td, "problems.jsonl"), fail={"create": OSError("denied")}):
                 token = sc._load_or_create_capture_token()
             ok("windows: no private file -> no token and nothing on disk",
-               token is None and os.listdir(os.path.dirname(tok_path)) == [], f"got {token!r}")
+               token is None and os.listdir(os.path.dirname(tok_path)) == ["screen-capture-token.lock"], f"got {token!r}")
 
 
 def _modes_are_honoured() -> bool:
@@ -252,42 +254,118 @@ def test_a_start_that_loses_the_race_takes_the_winners_token() -> None:
                on_disk == "winner-token", f"on disk {on_disk!r}")
             ok(f"race: the loser holds the winner's token only when its file is private ({oct(winner_mode)})",
                token == ("winner-token" if kept else None), f"got {token!r}")
-            ok("race: no temp file is left", os.listdir(os.path.dirname(tok_path)) == ["screen-capture-token"],
+            ok("race: no temp file is left", sorted(os.listdir(os.path.dirname(tok_path))) == ["screen-capture-token", "screen-capture-token.lock"],
                f"{os.listdir(os.path.dirname(tok_path))!r}")
 
 
-def test_removing_an_invalid_old_file_never_removes_another_starts_token() -> None:
-    """Two starts judge the same old file invalid; the other removes it and publishes first."""
-    real_stored = sc._stored_capture_token
+def test_check_removal_and_publication_run_under_one_lock() -> None:
+    """A start that could act between another's check and its publication is what the lock rules out."""
+    real_stored, real_open_temp = sc._stored_capture_token, sc.private_file.open_temp
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+        held = []
+
+        def is_held():
+            fd = os.open(tok_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                got = sc.file_lock.try_lock_fd(fd)
+                if got:
+                    sc.file_lock.unlock_fd(fd)
+                return not got
+            finally:
+                os.close(fd)
+
+        def stored():
+            held.append(("check", is_held()))
+            return real_stored()
+
+        def open_temp(path, mode=0o600, **kw):
+            held.append(("publish", is_held()))
+            return real_open_temp(path, mode, **kw)
+
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
+                unittest.mock.patch.object(sc, "_stored_capture_token", stored), \
+                unittest.mock.patch.object(sc.private_file, "open_temp", open_temp):
+            token = sc._load_or_create_capture_token()
+        ok("lock: held at the check and at the publication", held == [("check", True), ("publish", True)], f"{held!r}")
+        ok("lock: released afterwards, token made", bool(token) and not is_held())
+
+
+def test_many_starts_at_once_end_with_one_token() -> None:
+    if not _modes_are_honoured():
+        print("  SKIP: an old file made invalid by mode: modes are not honoured here")
+        return
+    for old in (None, "old-readable-token"):
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = os.path.join(td, "screen-capture-token")
+            if old:
+                with open(tok_path, "w") as f:
+                    f.write(old)
+                os.chmod(tok_path, 0o644)
+            got, go = [], threading.Barrier(6)
+
+            def start():
+                go.wait()
+                got.append(sc._load_or_create_capture_token())
+
+            with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+                threads = [threading.Thread(target=start) for _ in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            with open(tok_path) as f:
+                on_disk = f.read()
+            ok(f"six starts at once hold the one token on disk (old file: {old!r})",
+               len(got) == 6 and set(got) == {on_disk} and on_disk != old, f"got {set(got)!r} disk {on_disk!r}")
+            ok("six starts at once leave the token and its lock only",
+               sorted(os.listdir(td)) == ["screen-capture-token", "screen-capture-token.lock"], f"{os.listdir(td)!r}")
+
+
+def test_a_lock_another_start_keeps_gives_no_token_and_says_why() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+        err = io.StringIO()
+        with sc.file_lock.locked_file(tok_path + ".lock"), \
+                unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
+                unittest.mock.patch.object(sc, "_TOKEN_LOCK_WAIT_S", 0.2), contextlib.redirect_stderr(err):
+            token = sc._load_or_create_capture_token()
+        ok("held lock: no token, nothing published", token is None and not os.path.exists(tok_path))
+        ok("held lock: one line says why", err.getvalue().count("no capture token") == 1 and "LockTimeout" in err.getvalue(),
+           err.getvalue())
+
+
+def test_a_token_held_open_elsewhere_is_waited_for_then_reported() -> None:
     if not _modes_are_honoured():
         print("  SKIP: an old file made invalid by mode: modes are not honoured here")
         return
     with tempfile.TemporaryDirectory() as td:
         tok_path = os.path.join(td, "screen-capture-token")
-        with open(tok_path, "w") as f:
-            f.write("old-readable-token")
-        os.chmod(tok_path, 0o644)
-        calls = []
+        for refusals, made in ((3, True), (99, False)):
+            with open(tok_path, "w") as f:
+                f.write("old-readable-token")
+            os.chmod(tok_path, 0o644)
+            real_unlink, left, err = os.unlink, [refusals], io.StringIO()
 
-        def judged_then_the_other_start_publishes():
-            got = real_stored()
-            calls.append(got)
-            if len(calls) == 1:
-                os.unlink(tok_path)
-                fd = os.open(tok_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write("winner-token")
-            return got
+            def unlink(path, *a, **kw):
+                if str(path) == tok_path and left[0] > 0:
+                    left[0] -= 1
+                    raise PermissionError(13, "in use by another process")
+                return real_unlink(path, *a, **kw)
 
-        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
-                unittest.mock.patch.object(sc, "_stored_capture_token", judged_then_the_other_start_publishes):
-            token = sc._load_or_create_capture_token()
-        with open(tok_path) as f:
-            on_disk = f.read()
-        ok("invalid old file: the other start's token is still on disk", on_disk == "winner-token", f"on disk {on_disk!r}")
-        ok("invalid old file: this start holds the other's token", token == "winner-token", f"got {token!r}")
-        ok("invalid old file: nothing else is left", os.listdir(td) == ["screen-capture-token"], f"{os.listdir(td)!r}")
-        ok("invalid old file: the old file was judged invalid first", calls[0] is None, f"{calls!r}")
+            with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
+                    unittest.mock.patch.object(sc._os, "unlink", unlink), \
+                    unittest.mock.patch.object(sc.time, "sleep", lambda s: None), contextlib.redirect_stderr(err):
+                token = sc._load_or_create_capture_token()
+            with open(tok_path) as f:
+                on_disk = f.read()
+            if made:
+                ok("held open briefly: the removal is retried and a new token made", bool(token) and on_disk == token)
+            else:
+                ok("held open throughout: no token, the old file stays, one line says why",
+                   token is None and on_disk == "old-readable-token"
+                   and err.getvalue().count("no capture token") == 1, f"{token!r} {err.getvalue()!r}")
+            real_unlink(tok_path)
 
 
 def test_an_invalid_old_file_alone_is_replaced() -> None:
@@ -304,7 +382,7 @@ def test_an_invalid_old_file_alone_is_replaced() -> None:
         with open(tok_path) as f:
             ok("invalid old file alone: replaced by a new private token",
                bool(token) and f.read() == token != "old-readable-token" and (os.stat(tok_path).st_mode & 0o777) == 0o600)
-        ok("invalid old file alone: nothing else is left", os.listdir(td) == ["screen-capture-token"], f"{os.listdir(td)!r}")
+        ok("invalid old file alone: nothing else is left", sorted(os.listdir(td)) == ["screen-capture-token", "screen-capture-token.lock"], f"{os.listdir(td)!r}")
 
 
 def test_on_windows_a_token_another_account_can_read_is_not_trusted() -> None:
@@ -340,14 +418,26 @@ def test_on_windows_a_token_another_account_can_read_is_not_trusted() -> None:
             with open(tok_path) as f:
                 ok("windows: a race winner another account can read gives no token and is not replaced",
                    token is None and f.read() == "winner-others-can-read", f"got {token!r}")
-            with as_windows(os.path.join(td, "problems.jsonl"), fail={"facts": OSError("denied")}):
-                ok("windows: facts that cannot be read are no proof", sc._stored_capture_token() is None)
+            os.unlink(tok_path)
+            write("cannot-be-judged")
+            err = io.StringIO()
+            with as_windows(os.path.join(td, "problems.jsonl"), fail={"facts": OSError("denied")}) as win, \
+                    contextlib.redirect_stderr(err):
+                first, second = sc._load_or_create_capture_token(), sc._load_or_create_capture_token()
+            with open(tok_path) as f:
+                ok("windows: an access list that cannot be read gives no token and the file is not replaced, start after start",
+                   first is None and second is None and f.read() == "cannot-be-judged" and win.created == [],
+                   f"{first!r} {second!r} created={win.created!r}")
+            ok("windows: each such start says why once", err.getvalue().count("could not be proved private") == 2, err.getvalue())
 
 
 test_load_creates_new_token_when_missing()
 test_on_windows_the_token_is_born_private_or_not_written()
 test_a_start_that_loses_the_race_takes_the_winners_token()
-test_removing_an_invalid_old_file_never_removes_another_starts_token()
+test_check_removal_and_publication_run_under_one_lock()
+test_many_starts_at_once_end_with_one_token()
+test_a_lock_another_start_keeps_gives_no_token_and_says_why()
+test_a_token_held_open_elsewhere_is_waited_for_then_reported()
 test_an_invalid_old_file_alone_is_replaced()
 test_on_windows_a_token_another_account_can_read_is_not_trusted()
 test_load_reuses_existing_valid_token()

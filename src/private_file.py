@@ -29,6 +29,7 @@ PROBLEMS_NAME = "private-file-problems.jsonl"
 PROBLEMS_KEPT = 50
 APP_DATA_ENV = "SUTANDO_APP_SUPPORT"
 CREATE_TRIES = 8
+FACTS_UNREADABLE = "its owner and access list could not be read"
 
 
 class Facts(NamedTuple):
@@ -231,7 +232,7 @@ def why_not_private(fd: int, *, win: Any = None) -> str:
         facts = layer.facts(layer.handle_of(fd))
         others = others_with_access(facts)
     except Exception as e:  # noqa: BLE001 - facts that cannot be read are no proof
-        return f"its owner and access list could not be read ({type(e).__name__})"
+        return f"{FACTS_UNREADABLE} ({type(e).__name__})"
     return why_not_repaired(facts) or (f"open to {', '.join(others)}" if others else "")
 
 

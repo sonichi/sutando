@@ -947,7 +947,7 @@ class WhyNotPrivate(unittest.TestCase):
 
     def test_off_windows_it_says_nothing_and_asks_nothing(self):
         win = FakeWindows(fail={"facts": AssertionError("asked")})
-        with open(__file__) as f:
+        with mock.patch.object(private_file, "_is_windows", lambda: False), open(__file__) as f:
             self.assertEqual(private_file.why_not_private(f.fileno(), win=win), "")
 
     def test_a_file_only_this_user_can_reach_is_private_and_is_not_changed(self):

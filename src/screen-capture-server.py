@@ -10,7 +10,6 @@ Usage: python3 src/screen-capture-server.py
 terminal app holds the Screen Recording TCC grant.)
 """
 
-import contextlib
 import http.server
 import subprocess
 import json
@@ -20,6 +19,7 @@ import signal
 import stat
 import sys
 import threading
+import time
 import urllib.request
 import os as _os
 from datetime import datetime
@@ -28,6 +28,7 @@ from pathlib import Path
 # Cross-platform OS helpers. `sutando_platform.notify` + `sutando_platform.capture_screen`
 # branch on sys.platform so the legacy macOS code paths stay verbatim.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import file_lock  # noqa: E402
 import private_file  # noqa: E402
 from secret_compare import secret_equal  # noqa: E402
 from sutando_platform import screen_capture_permitted  # noqa: E402
@@ -53,68 +54,79 @@ WEB_CLIENT_STATE_URL = "http://localhost:8080/mute-state?state=seeing&ttl_ms=150
 _CAPTURE_TOKEN_PATH = _os.path.expanduser("~/.config/sutando/screen-capture-token")
 
 
-def _stored_capture_token() -> str | None:
-    """The token on disk when its file is a regular one only this user can read, else None."""
-    st = _os.lstat(_CAPTURE_TOKEN_PATH)
-    regular = stat.S_ISREG(st.st_mode)
-    secure = regular and (
-        _os.name == "nt"
-        or ((st.st_mode & 0o777) == 0o600 and st.st_uid == _os.getuid())
-    )
-    if not secure:
-        return None
-    with open(_CAPTURE_TOKEN_PATH) as _f:
-        if private_file.why_not_private(_f.fileno()):   # Windows: the access list of the file being read
-            return None
-        return _f.read().strip() or None
+_TOKEN_LOCK_WAIT_S = 10.0
+_REMOVE_TRIES = 10
 
 
-def _file_identity(st) -> tuple:
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-
-
-def _remove_invalid_capture_token(judged) -> None:
-    """Remove the file judged invalid and no other: a token another start published since
-    then is put back under its name."""
-    aside = f"{_CAPTURE_TOKEN_PATH}.invalid-{_os.getpid()}-{secrets.token_hex(4)}"
+def _stored_capture_token() -> tuple:
+    """(token, state, why) of the file on disk. `ok` is a regular file proved this user's alone;
+    `unsafe` is one known not to be; `unknown` could not be judged and is never removed."""
+    if _os.path.islink(_CAPTURE_TOKEN_PATH):
+        return None, "unsafe", "it is a link"
     try:
-        _os.rename(_CAPTURE_TOKEN_PATH, aside)
+        fd = _os.open(_CAPTURE_TOKEN_PATH, _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return
-    try:
-        if _file_identity(_os.lstat(aside)) != _file_identity(judged):
-            with contextlib.suppress(FileExistsError):
-                _os.link(aside, _CAPTURE_TOKEN_PATH)
-    finally:
-        _os.unlink(aside)
+        return None, "absent", ""
+    with _os.fdopen(fd) as _f:
+        st = _os.fstat(fd)   # the file that is read, not the name it was found under
+        if not stat.S_ISREG(st.st_mode):
+            return None, "unsafe", "not a regular file"
+        if _os.name != "nt" and ((st.st_mode & 0o777) != 0o600 or st.st_uid != _os.getuid()):
+            return None, "unsafe", "its mode is not 0600 or it is not this user's"
+        why = private_file.why_not_private(fd)
+        if why:
+            return None, "unknown" if why.startswith(private_file.FACTS_UNREADABLE) else "unsafe", why
+        token = _f.read().strip()
+        return (token, "ok", "") if token else (None, "unsafe", "it is empty")
+
+
+def _no_capture_token(why: str) -> None:
+    print(f"screen-capture: no capture token, so /capture is refused: {why}", file=sys.stderr)
+    return None
+
+
+def _remove_unsafe_capture_token() -> None:
+    """Windows refuses while another process has the file open: wait about a second for it."""
+    for attempt in range(_REMOVE_TRIES):
+        try:
+            _os.unlink(_CAPTURE_TOKEN_PATH)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == _REMOVE_TRIES - 1:
+                raise
+            time.sleep(0.1)
 
 
 def _load_or_create_capture_token() -> str | None:
     try:
-        try:
-            judged = _os.lstat(_CAPTURE_TOKEN_PATH)
-        except FileNotFoundError:
-            judged = None
-        if judged is not None:
-            existing = _stored_capture_token()
-            if existing:
-                return existing
-            _remove_invalid_capture_token(judged)
         _os.makedirs(_os.path.dirname(_CAPTURE_TOKEN_PATH), exist_ok=True)
-        tok = secrets.token_urlsafe(32)
-        fd, tmp = private_file.open_temp(_CAPTURE_TOKEN_PATH, 0o600)
-        try:
-            with _os.fdopen(fd, "w") as _f:
-                _f.write(tok)
+        # One start at a time checks, removes and publishes, so none acts on another's half-done step.
+        with file_lock.locked_file(Path(_CAPTURE_TOKEN_PATH + ".lock"), create_mode=0o600,
+                                   timeout=_TOKEN_LOCK_WAIT_S):
+            token, state, why = _stored_capture_token()
+            if state == "ok":
+                return token
+            if state == "unknown":
+                return _no_capture_token(f"the stored token could not be proved private ({why}); it is left as it is")
+            if state == "unsafe":
+                _remove_unsafe_capture_token()
+            tok = secrets.token_urlsafe(32)
+            fd, tmp = private_file.open_temp(_CAPTURE_TOKEN_PATH, 0o600)
             try:
-                _os.link(tmp, _CAPTURE_TOKEN_PATH)   # never replaces: the first start's token stays
-            except FileExistsError:
-                return _stored_capture_token()
-        finally:
-            _os.unlink(tmp)
-        return tok
-    except Exception:
-        return None
+                with _os.fdopen(fd, "w") as _f:
+                    _f.write(tok)
+                try:
+                    _os.link(tmp, _CAPTURE_TOKEN_PATH)   # never replaces a token already there
+                except FileExistsError:
+                    token, state, why = _stored_capture_token()
+                    return token or _no_capture_token(f"another start's token is not proved private ({why})")
+            finally:
+                _os.unlink(tmp)
+            return tok
+    except Exception as e:
+        return _no_capture_token(f"the token file could not be read or written ({type(e).__name__})")
 
 
 CAPTURE_TOKEN = _load_or_create_capture_token()
