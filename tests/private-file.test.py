@@ -23,6 +23,7 @@ import io
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -908,6 +909,126 @@ class LinkedDummyFiles(Case):
         done, win, said, err = self.run_repair(through)
         self.assertEqual((done, win.set, said, self.mode(outside)), (private_file.Repair(skipped=OUTSIDE), [], [], 0o640))
         self.assertEqual(err, f"private_file: {through}: open to another account and left alone: {OUTSIDE}\n")
+
+
+class UnlistedWindows(DiskWindows):
+    """DiskWindows where the listing is refused, as Windows error 50: names are asked by their
+    folder, and only a folder that is given, real and not a link can hold one."""
+
+    def __init__(self, tree):
+        super().__init__(tree)
+        self.asked = []
+
+    def names(self, handle, links):
+        self.listed += 1
+        raise private_file.NamesUnlisted("the file's names are not listed here (Windows error 50)")
+
+    def names_in(self, handle, folders):
+        self.asked.append(list(folders))
+        known = {os.path.realpath(f) for f in folders if os.path.isdir(f) and not os.path.islink(f)}
+        found = DiskWindows.names(self, handle, 0)
+        if any(os.path.dirname(name) not in known for name, _ in found):
+            raise OSError("a name's folder is not one of the known folders")
+        return found
+
+
+@unittest.skipIf(os.name == "nt", "mode bits and inodes stand in for Windows here")
+class UnlistedNames(Case):
+    """Where Windows refuses to list a file's names, they are matched to the app's sign-in folders."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(os.path.realpath(enter(self, tempfile.TemporaryDirectory())))
+        enter(self, as_windows(self.tmp / "problems.jsonl"))
+        self.app = self.tmp / "app"
+        (self.tmp / "app-other").mkdir()
+
+    def file(self, *names):
+        first = self.app.joinpath(names[0])
+        for name in names:
+            self.app.joinpath(name).parent.mkdir(parents=True, exist_ok=True)
+        first.write_text("dummy\n")
+        os.chmod(first, 0o640)
+        for name in names[1:]:
+            os.link(first, self.app.joinpath(name))
+        return first
+
+    def run_repair(self, path):
+        win, said = UnlistedWindows(self.tmp), []
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            done = private_file.repair(str(path), win=win, log=said.append, roots=[str(self.app)])
+        return done, win, err.getvalue()
+
+    def modes(self, *names):
+        return [stat.S_IMODE(os.stat(self.app.joinpath(n)).st_mode) for n in names]
+
+    def left_alone(self, path, *names):
+        done, win, err = self.run_repair(path)
+        why = private_file.UNLISTED
+        self.assertEqual((done, win.set), (private_file.Repair(skipped=why), []))
+        self.assertEqual(self.modes(*names), [0o640] * len(names))
+        self.assertEqual(err, f"private_file: {path}: open to another account and left alone: {why}\n")
+
+    def test_the_relay_login_env_with_its_two_names_is_made_private(self):
+        names = ("channels/ag2space/.env", "workspace/.claude-sutando/channels/ag2space/.env")
+        first = self.file(*names)
+        done, win, err = self.run_repair(first)
+        self.assertEqual((done, len(win.set), err), (private_file.Repair(removed=(GROUP,)), 1, ""))
+        self.assertEqual(self.modes(*names), [0o600, 0o600])
+
+    def test_upgrade_case_a_codex_sign_in_hard_linked_into_two_agents_is_made_private(self):
+        names = ("workspace/.codex-sutando/auth.json", "sparrow/agents/one/codex-home/auth.json",
+                 "sparrow/agents/two/codex-home/auth.json")
+        first = self.file(*names)
+        done, win, err = self.run_repair(first)
+        self.assertEqual((done, len(win.set), err), (private_file.Repair(removed=(GROUP,)), 1, ""))
+        self.assertEqual(self.modes(*names), [0o600] * 3)
+        self.assertEqual(win.asked, [[str(self.app / n) for n in (
+            "workspace/.codex-sutando", "sparrow/agents/one/codex-home", "sparrow/agents/two/codex-home")]])
+
+    def test_a_name_in_a_folder_that_is_not_a_sign_in_folder_leaves_the_file_alone_and_says_so(self):
+        names = ("channels/ag2space/.env", "engine/copy/.env")
+        self.left_alone(self.file(*names), *names)
+
+    def test_a_sign_in_folder_that_is_a_link_to_outside_does_not_count(self):
+        first = self.file("workspace/.codex-sutando/auth.json")
+        os.link(first, self.tmp / "app-other" / "auth.json")
+        (self.app / "sparrow" / "agents" / "one").mkdir(parents=True)
+        os.symlink(self.tmp / "app-other", self.app / "sparrow" / "agents" / "one" / "codex-home")
+        self.left_alone(first, "workspace/.codex-sutando/auth.json")
+
+    def test_a_name_outside_the_app_folder_leaves_the_file_alone(self):
+        first = self.file("channels/ag2space/.env")
+        os.link(first, self.tmp / "app-other" / ".env")
+        self.left_alone(first, "channels/ag2space/.env")
+
+    def test_sign_in_folders_are_the_files_own_then_the_ones_found_by_listing(self):
+        for folder in ("channels/ag2space", "channels/other", "sparrow/agents/b/codex-home",
+                       "sparrow/agents/a/codex-home", "sparrow/agents/c/not-codex", "workspace/state/auth"):
+            (self.app / folder).mkdir(parents=True)
+        own = self.app / "channels" / "ag2space" / ".env"
+        self.assertEqual(private_file.sign_in_folders(own, [str(self.app), ""]), [str(self.app / f) for f in (
+            "channels/ag2space", "channels/other", "workspace/state/auth", "sparrow/agents/a/codex-home",
+            "sparrow/agents/b/codex-home")])
+        self.assertEqual(private_file.sign_in_folders(own, []), [str(own.parent)])
+
+    def test_the_answer_windows_gives_for_a_files_names_is_read_entry_by_entry(self):
+        def entry(parent, name, last):
+            body = struct.pack("<I4xqI", 0, parent, len(name)) + name.encode("utf-16-le")
+            body += bytes(-len(body) % 8)
+            return struct.pack("<I", 0 if last else len(body)) + body[4:]
+        raw = struct.pack("<II", 999, 2) + entry(5, ".env", False) + entry(2 ** 40 + 9, "auth.json", True) + bytes(64)
+        self.assertEqual(private_file.parse_links(raw), [
+            ((5).to_bytes(8, "little"), ".env"), ((2 ** 40 + 9).to_bytes(8, "little"), "auth.json")])
+        self.assertEqual(private_file.parse_links(struct.pack("<II", 0, 0)), [])
+        for broken in (struct.pack("<II", 999, 2) + entry(5, ".env", True),
+                       struct.pack("<II", 999, 1) + entry(5, ".env", True)[:22]):
+            with self.assertRaises((ValueError, struct.error)):
+                private_file.parse_links(broken)
+
+
+class PackagedUnlistedNames(UnlistedNames):
+    copy = PACKAGED
 
 
 class PackagedManyNames(ManyNames):
