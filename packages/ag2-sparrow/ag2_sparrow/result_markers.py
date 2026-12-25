@@ -439,6 +439,9 @@ _TASK_SOURCE_RE = re.compile(r"^source:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_USER_RE = re.compile(r"^user_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ROOM_RE = re.compile(r"^source_room_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ASKED_BY_RE = re.compile(r"^asked_by:\s*(\S+)\s*$", re.MULTILINE)
+_TASK_FROM_AGENT_RE = re.compile(r"^(?:sender_kind:\s*agent|agent_chain_run:\s*[1-9]\d*)\s*$", re.MULTILINE)
+_TASK_ROSTER_RE = {k: re.compile(rf"^{k}:[ \t]*(\S.*)$", re.MULTILINE) for k in ("room_agent_members", "room_members")}
+_AGENT_NAME_RE = re.compile(r"@[^:\s]+\.agent:\S+")
 
 
 def task_channel_id(task_text: str | None) -> str | None:
@@ -509,6 +512,23 @@ def task_user_id(task_text: str | None) -> str | None:
         return None
     m = _TASK_USER_RE.search(task_text)
     return m.group(1).strip() if m else None
+
+
+def asker_is_agent(task_text: str | None) -> bool:
+    """Whether an agent, not a person, asked this. The bridge's own headers say it: the sender's kind, the count of
+    agent messages in a row, or the room's roster. Only where none of them does, the account's name decides."""
+    text = task_text or ""
+    if _TASK_FROM_AGENT_RE.search(text):
+        return True
+    asked_by = _TASK_ASKED_BY_RE.search(text)
+    who = asked_by.group(1) if asked_by else task_user_id(text)
+    if not who:
+        return False
+    agents, members = (re.split(r"[,\s]+", m.group(1)) if (m := _TASK_ROSTER_RE[k].search(text)) else []
+                       for k in ("room_agent_members", "room_members"))
+    if who in agents:
+        return True
+    return not (agents and who in members) and _AGENT_NAME_RE.fullmatch(who) is not None
 
 
 def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> str | None:

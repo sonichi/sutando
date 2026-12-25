@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO / "src"))
 from dedup_recovery import (  # noqa: E402
     ANOTHER_CHATS,
     NO_ANSWER_FOUND,
+    about_words,
     plan_dedup_recovery,
 )
 
@@ -171,6 +172,34 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(action, "report")
             self.assertEqual(payload, NO_ANSWER_FOUND)
             self.assertFalse((sp.tasks / f"{NEW}.txt").exists(), "reported but still looped")
+
+    def test_an_agent_is_not_asked_to_send_it_again(self):
+        """Its resend is a new task that no limit counts, so two agents could go round in circles."""
+        dot, ann = "@dot.agent:example.org", "@ann:example.org"
+        for headers, agent in ((f"user_id: {dot}\n", True), (f"user_id: {ann}\n", False), ("user_id: 42\n", False), ("", False),
+                               ("user_id: 42\nsender_kind: agent\n", True),
+                               (f"user_id: {ann}\nagent_chain_run: 2\n", True),
+                               (f"user_id: {ann}\nroom_agent_members: @b.agent:x, {ann}\nroom_members: {ann}\n", True),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {dot}, {ann}\n", False),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {ann}\n", True),
+                               (f"user_id: {ann}\nasked_by: {dot}\n", True), (f"user_id: {dot}\nasked_by: {ann}\n", False)):
+            for holder, state in (("", None), ("../x", None), (HOLDER, "failed")):
+                with self.subTest(headers=headers, holder=holder), tempfile.TemporaryDirectory() as td:
+                    sp = _Space(td)
+                    sp.holder("")
+                    sp.orig(f"id: {TID}\nsource: gateway\n{headers}dedup_requeue_count: 1\ntask: Which version?\n")
+                    action, line = plan_dedup_recovery(sp.results, sp.tasks, TID, holder, "", NEW,
+                                                       holder_delivery_state=(lambda _h: state) if state else None)
+                    self.assertEqual((action, "again" in line), ("report", not agent), line)
+                    self.assertTrue(line.startswith("I ") and line.endswith("."), line)
+
+    def test_a_few_words_say_which_message(self):
+        def about(body):
+            return about_words("LINE", f"id: t\nuser_id: 1\ntask: {body}\nmore\n")
+        self.assertEqual(about("[Slack @ann] What is the plan?"), 'About "What is the plan?": LINE')
+        self.assertEqual(about("[Slack @ann] " + "word " * 40), 'About "' + "word " * 11 + 'word…": LINE')
+        self.assertEqual(about("[Slack @ann] [file: /x/y] <!channel> *hi*"), 'About "file: /x/y !channel hi": LINE')
+        self.assertEqual((about("[Slack @ann] "), about_words("LINE", None)), ("LINE", "LINE"))
 
     def test_unknown_holder_is_requeued(self):
         with tempfile.TemporaryDirectory() as td:

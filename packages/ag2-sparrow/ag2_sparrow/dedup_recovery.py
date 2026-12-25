@@ -12,6 +12,7 @@ edge makes the policy testable without a live bridge.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import uuid
@@ -23,6 +24,7 @@ try:  # pragma: no cover - exercised by whichever context imports it
     from .local_task_protocol import (
         find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from .result_markers import (
+        asker_is_agent,
         build_requeued_task,
         dedup_cross_channel_target,
         dedup_cross_sender_target,
@@ -39,6 +41,7 @@ except ImportError:  # pragma: no cover - flat src/ import path
     from local_task_protocol import (
         find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from result_markers import (
+        asker_is_agent,
         build_requeued_task,
         dedup_cross_channel_target,
         dedup_cross_sender_target,
@@ -59,6 +62,7 @@ __all__ = [
     "report_disposition",
     "shown_holder",
     "report_record",
+    "about_words",
     "NO_ANSWER_FOUND",
     "SOMEBODY_ELSES",
     "ANOTHER_CHATS",
@@ -73,8 +77,24 @@ SOMEBODY_ELSES = ("I haven't answered your message. I put it together with one f
                   f"to them. {_AGAIN}")
 ANOTHER_CHATS = ("I haven't answered your message. I put it together with one from another chat, so any answer went "
                  f"there. {_AGAIN}")
-NOT_CONFIRMED = ("I can't confirm that you got an answer to your message. I put it together with another one. If you "
-                 "don't see the answer, please send it to me again.")
+_IF_NOT_SEEN = "If you don't see the answer, please send it to me again."
+NOT_CONFIRMED = ("I can't confirm that you got an answer to your message. I put it together with another one. "
+                 f"{_IF_NOT_SEEN}")
+
+
+def _for_asker(line: str, task_text) -> str:
+    """An agent would send its message again at once, as a new task that no limit counts: it is not asked to."""
+    return line.replace(f" {_IF_NOT_SEEN}", "").replace(f" {_AGAIN}", "") if asker_is_agent(task_text) else line
+
+
+def about_words(line: str, task_text, limit: int = 60) -> str:
+    """`line` with the first words of the message it is about, for a place where it can't be a reply. The words go to
+    their own writer; no marker, mention or format in them survives."""
+    said = re.search(r"^task:[ \t]*(?:\[[^\]\n]*\][ \t]*)?(.*)$", task_text or "", re.MULTILINE)
+    words = " ".join(re.sub(r"[\[\]<>`*_~|\"]", " ", said.group(1)).split()) if said else ""
+    if len(words) > limit:
+        words = f"{words[:limit].rsplit(' ', 1)[0]}…"
+    return f'About "{words}": {line}' if words else line
 
 
 def shown_holder(holder_id) -> str:
@@ -153,13 +173,13 @@ def plan_dedup_recovery(
     the plan is ``defer``, so the caller retries with a fresh id.
     """
     holder = (holder_id or "").strip()
+    orig_text = _read(find_task_file(Path(tasks_dir), task_id)
+                      or find_archived_task(Path(tasks_dir), task_id))
     # `find_result` refuses a malformed id, so recovery would read "delivered
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):
-        return "report", NO_ANSWER_FOUND
+        return "report", _for_asker(NO_ANSWER_FOUND, orig_text)
     holder = resolve_holder_id(Path(tasks_dir), task_id, holder)
-    orig_text = _read(find_task_file(Path(tasks_dir), task_id)
-                      or find_archived_task(Path(tasks_dir), task_id))
     holder_text = _read(find_result(Path(results_dir), holder)) if holder else None
 
     decision = dedup_decision(holder_text, orig_text)
@@ -182,16 +202,16 @@ def plan_dedup_recovery(
                           and task_source(orig_text) == task_source(holder_task)
                           and same_route)
             if not compatible:
-                return "report", NOT_CONFIRMED
+                return "report", _for_asker(NOT_CONFIRMED, orig_text)
             if state == "accepted":
                 return "honour", None
             if state == "pending":
                 return "wait", holder
-            return "report", NOT_CONFIRMED
+            return "report", _for_asker(NOT_CONFIRMED, orig_text)
     if decision == "honour" and not (cross_channel or cross_sender):
         return "honour", None
     if dedup_requeue_count(orig_text) >= 1:
-        return "report", line
+        return "report", _for_asker(line, orig_text)
 
     if (decision == "requeue" or cross_channel or cross_sender) and orig_text:
         body = build_requeued_task(
@@ -217,10 +237,10 @@ def plan_dedup_recovery(
         except OSError:
             # Cannot re-ask; fall through to telling the asker rather than
             # silently archiving against a delivery that never happened.
-            return "report", line
+            return "report", _for_asker(line, orig_text)
         return "requeue", new_task_id
 
-    return "report", line
+    return "report", _for_asker(line, orig_text)
 
 
 def _find_task(tasks_dir: Path, task_id: str) -> "Path | None":

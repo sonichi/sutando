@@ -98,7 +98,7 @@ except Exception:  # pragma: no cover — best-effort telemetry
         return None
 from result_markers import parse_markers  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import about_words, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
 from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
@@ -571,6 +571,13 @@ def _set_pending_reply(task_id: str, info: dict) -> bool:
         return _atomic_write_pending_replies(dict(pending_replies))
 
 
+def _task_text(task_id: str) -> str:
+    try:
+        return (find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt").read_text(errors="replace")
+    except OSError:
+        return ""
+
+
 def _dedup_recover(task_id: str, holder_id, target) -> str:
     """Route the shared dedup-recovery plan; Slack owns only the send.
 
@@ -591,8 +598,9 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
             # The boolean is the whole point: an unsent report tells the asker
             # nothing, so retiring on the attempt loses the question.
             _rcpt: list = []
+            words = payload if target.get("thread_ts") else about_words(payload, _task_text(task_id))
             delivered = _send_reply(
-                target["channel"], target.get("thread_ts"), payload, task_id=task_id,
+                target["channel"], target.get("thread_ts"), words, task_id=task_id,
                 access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
             if not delivered:
                 send.failed(_srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False)))
