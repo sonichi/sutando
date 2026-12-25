@@ -345,12 +345,12 @@ class OutageTest(unittest.TestCase):
                 aside.unlink()
 
     def test_a_damaged_list_that_cannot_be_kept_aside_is_not_replaced(self):
-        for broken in ({"_durable_write": lambda *_a: False}, {}):
-            gw.LOST_REPLIES_FILE.write_bytes(b"\xff{")
-            with patch.multiple(gw, **broken) if broken else patch.object(os, "link", side_effect=OSError("full")):
-                self.assertIsNone(gw._load_lost_replies())
-                self.assertFalse(gw._change_lost_replies({TID: {"gave_up_at": 1.0}}))
-            self.assertEqual(gw.LOST_REPLIES_FILE.read_bytes(), b"\xff{")
+        gw.LOST_REPLIES_FILE.write_bytes(b"\xff{")
+        with patch.object(gw, "_durable_write", return_value=False):
+            self.assertIsNone(gw._load_lost_replies())
+            self.assertFalse(gw._change_lost_replies({TID: {"gave_up_at": 1.0}}))
+        self.assertEqual(gw.LOST_REPLIES_FILE.read_bytes(), b"\xff{")
+        self.assertIn(gw._DAMAGED, gw._load_lost_replies())
 
     def test_the_verified_connection_is_the_owner_the_dm_was_checked_with(self):
         with patch.object(gw, "_load_routing"):

@@ -12147,25 +12147,20 @@ def _read_record(path: Path, sound: "Callable[[dict], bool]", mark: "Callable[[]
     """id -> entry; {} when there is no file, None when it cannot be read now. A damaged file is never
     read as an empty one: it is kept as `<name>.damaged-<time>`, and `mark()` takes its place."""
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as e:
-        if isinstance(e, OSError):
-            _log_backoff((path.name,), f"{path.name} not read ({diagnostics.describe(e)})")
-            return None
-        text = ""
+    except OSError as e:
+        _log_backoff((path.name,), f"{path.name} not read ({diagnostics.describe(e)})")
+        return None
     with contextlib.suppress(ValueError):
-        doc = json.loads(text)
+        doc = json.loads(raw)
         if isinstance(doc, dict) and all(isinstance(v, dict) and sound(v) for v in doc.values()):
             return doc
     aside, doc = path.with_name(f"{path.name}.damaged-{time.time_ns()}"), {_DAMAGED: mark()}
-    try:
-        os.link(path, aside)
-    except OSError as e:
-        _log_backoff((path.name,), f"{path.name} is damaged and could not be set aside ({diagnostics.describe(e)})")
-        return None
-    if not _durable_write(path, json.dumps(doc)):
+    # Both writes are whole or not at all, the copy first.
+    if not (_durable_write(aside, raw.decode("utf-8", "backslashreplace")) and _durable_write(path, json.dumps(doc))):
+        _log_backoff((path.name,), f"{path.name} is damaged and could not be set aside")
         return None
     _log(f"{path.name} was damaged; kept as {aside.name}")
     return doc
