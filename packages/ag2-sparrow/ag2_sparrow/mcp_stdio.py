@@ -37,9 +37,13 @@ ROOM_TOOLS_HINT = ("When this session has the %s MCP tools, they act in AG2 Spac
                    "the page link in your reply. To ask your owner for a yes, send one question card in your DM with "
                    "them (Action room.question.ask, target_members your owner alone). In it and on its buttons use plain "
                    "words and the name a person sees, such as a page's title (\"Yes, remove Weekly notes\"), never an "
-                   "Action's name, an id, a page's code or a size. Set expires_in_seconds to 604800, seven days: the "
+                   "Action's name, an id, a page's code or a size. Say who asked, by the name a person "
+                   "sees (\"Lin asked me to remove Weekly notes\"), never by an address or id. Set expires_in_seconds to 604800, seven days: the "
                    "owner may be away. The card is the whole question: it replaces any HANDOFF block, so once it is "
-                   "sent your reply is one short line that you asked your owner, and repeats nothing of the card."
+                   "sent your reply is one short line that you asked your owner, and repeats nothing of the card. "
+                   "Say that you asked only if the server accepted the card. If it did not (this session has no such Action, the "
+                   "server refused it, or too many of your questions are still open), say plainly that you couldn't "
+                   "ask your owner, and why."
                    % mcp_auth.SERVER_NAME)
 
 

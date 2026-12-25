@@ -2568,7 +2568,10 @@ class SspaceToolsTest(unittest.TestCase):
                               ({"access_tier": "guest"}, False)):
             with self.subTest(headers):
                 prompt = gc.wake_prompt("task-1", headers, "remove that page", [], "/w")
-                for words in ("a page's title", "Set expires_in_seconds to 604800", "repeats nothing of the card"):
+                for words in ("a page's title", "Set expires_in_seconds to 604800", "repeats nothing of the card",
+                              "Say who asked, by the name a person sees",
+                              "Lin asked me to remove Weekly notes", "never by an address or id",
+                              "only if the server accepted the card", "couldn't ask your owner, and why"):
                     self.assertEqual(words in prompt, told, words)
                 last = prompt[prompt.rfind("HANDOFF block") - 16:]
                 self.assertEqual(last.startswith("it replaces any "), told, "the last word on it is the card's")
