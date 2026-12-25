@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH] [--shared-folder]
-# switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > host .env > manifest; default off).
-# switch-model.sh --auto-on-limit-owner: prints on|off when the owner set it (env > host .env), else unset.
+# switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (host .env > env > manifest; default off).
+# switch-model.sh --auto-on-limit-owner: prints on|off when the owner set it, else unset (the manifest's value, copied into the session or not).
 # switch-model.sh --choices: prints the owner's MODEL_SWITCH_CHOICES (same order of sources), `id=Title;...`.
 # --tell-unsent: a failure (1, 7 or 15) before anything of the switch was typed exits 17 instead.
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
@@ -22,19 +22,25 @@ esac; shift; done
 if [ -n "$TELL" ]; then trap 'RC=$?; case "$TYPED$RC" in 1|7|15) exit 17;; esac' EXIT; fi
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
-if [ "$SETTING" = choices ]; then
-  "$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_CHOICES "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null; exit 0
-fi
-if [ "$SETTING" = owner ]; then
-  AUTO="${MODEL_SWITCH_AUTO_ON_LIMIT:-$("$PY" "$REPO/src/skill_config.py" dotenv MODEL_SWITCH_AUTO_ON_LIMIT "$REPO" 2>/dev/null)}"
-  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in "") echo unset;; 1|true|yes|on) echo on;; *) echo off;; esac
-  exit 0
-fi
-if [ -n "$SETTING" ]; then
-  AUTO="$("$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null)"
-  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) echo on;; *) echo off;; esac
-  exit 0
-fi
+# The owner's value of $1 now: the host's .env, then this environment, then the manifest. The launcher copies every
+# manifest value into the session when it starts, so an environment that says otherwise is an old copy: it never hides
+# the .env, and stderr names it. Under SUTANDO_TEST_MODE=1 the environment comes first. OWN is "" when only the manifest says it.
+owner_value() {
+  local env="${!1:-}" file manifest
+  file="$("$PY" "$REPO/src/skill_config.py" dotenv "$1" "$REPO" 2>/dev/null)"
+  manifest="$(env -u "$1" "$PY" "$REPO/src/skill_config.py" value "$1" "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null)"
+  if [ "${SUTANDO_TEST_MODE:-}" = 1 ] && [ -n "$env" ]; then OWN="$env"; VALUE="$env"; return; fi
+  OWN="$file"; VALUE="${file:-$manifest}"
+  [ -n "$env" ] && [ "$env" != "$VALUE" ] || return 0
+  if [ -n "$file" ]; then echo "switch-model: $1 is read from the host's .env; this session still holds an older copy: $env" >&2
+  else OWN="$env"; VALUE="$env"; echo "switch-model: $1 is read from this session's environment; the manifest says: $manifest" >&2; fi
+}
+word() { case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) echo on;; *) echo off;; esac; }
+case "$SETTING" in
+  choices) owner_value MODEL_SWITCH_CHOICES; printf '%s\n' "$VALUE"; exit 0;;
+  owner) owner_value MODEL_SWITCH_AUTO_ON_LIMIT; [ -n "$OWN" ] && word "$OWN" || echo unset; exit 0;;
+  ?*) owner_value MODEL_SWITCH_AUTO_ON_LIMIT; word "$VALUE"; exit 0;;
+esac
 [ -n "$MODEL" ] || { echo "usage: switch-model.sh <model> [--dry-run]" >&2; exit 2; }
 # The runtime decides which names are models. Fail closed: a resolver that errors, prints
 # nothing or names a runtime this script does not know is neither — refuse before any record

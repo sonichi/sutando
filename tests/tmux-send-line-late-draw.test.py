@@ -33,7 +33,7 @@ MENU = ["❯ check the inbox", FABLE,
         "  2. Wait here, then continue automatically at Nov 15 at 6am", "  3. Add funds to continue with usage credits",
         "  Enter to confirm · Esc to cancel"]
 menu = bool(say.get("menu"))
-models = False      # its own /model menu, as 2.1.353 drew it
+models, down = False, 0      # its own /model menu, as 2.1.353 drew it, and how often Down came
 RULE = "─" * 60
 tty.setraw(0)
 pending = redraw = None
@@ -41,7 +41,9 @@ text, ignore, turn, due = say.get("draft", ""), say.get("ignore", 0), False, Non
 model = []
 def draw():
     if models:
-        sys.stdout.write("\x1b[H\x1b[2J" + open(d + "/models").read().rstrip().replace("\n", "\r\n")); sys.stdout.flush(); return
+        rows = open(d + "/models").read().rstrip().split("\n"); at = [i for i, r in enumerate(rows) if r[4:6].strip(".").isdigit()]
+        for i in at: rows[i] = ("  ❯ " if i == at[(2 + down) % len(at)] else "    ") + rows[i][4:]
+        sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows)); sys.stdout.flush(); return
     if menu:
         sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(MENU)); sys.stdout.flush(); return
     top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
@@ -55,7 +57,8 @@ draw(); open(d + "/up", "w").close()
 while True:
     wait = min([max(0, t - time.time()) for t in (due, pending, redraw) if t], default=None)
     if select.select([0], [], [], wait)[0]:
-        for ch in os.read(0, 1024).decode():
+        for ch in os.read(0, 1024).decode().replace("\x1b[B", "\x0e").replace("\x1bOB", "\x0e"):
+            if models and ch == "\x0e": down += 1; continue
             if models:
                 if ch == "\x1b": models = False; model += ["❯ /model", "  \u23bf  Kept model as Fable 5.2"]
                 else: open(d + "/answered", "a").write("x")
