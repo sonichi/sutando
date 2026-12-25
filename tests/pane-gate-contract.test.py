@@ -1977,8 +1977,13 @@ class DialogBelow(unittest.TestCase):
                     "⚠ Usage limit reached · Continuing automatically at 8pm · stop it?", "› main"):
             for below in (f"  {row}\n", f"{bypass}\n  {row}\n", f"  {row}\n{bypass}\n"):
                 why = pg.unknown_below(self.BOX + below, pg.CLAUDE, 100)
-                self.assertTrue(why and (row[:60] in why or "a dialog" in why or "frame" in why), (row, why))
+                self.assertTrue(why and (row.split(" · ")[0][:40] in why or "a status line" in why or "a dialog" in why or "frame" in why), (row, why))
         self.assertIn("'Sonnet 5.6'", pg.unknown_below(self.BOX + f"  Opus 5.6\n  Sonnet 5.6\n{bypass}\n", pg.CLAUDE, 100), "one status line, not a list of models")
+
+    def test_the_reason_never_shows_an_account_or_a_usage_figure(self):
+        for row in ("Sam Sample <sam@example.com> 41% of the week", "[me@example.com] main", "week 41 % · Example Org"):
+            self.assertEqual(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), "a status line this does not know stands below it")
+        self.assertEqual(pg.unknown_below(self.BOX + "  my-branch · Example Org\n", pg.CLAUDE, 100), "a line this does not know stands below it: 'my-branch'")
 
     def test_the_rows_a_long_line_of_ours_wraps_onto_are_its_own(self):
         line = "Read " + "x" * 115

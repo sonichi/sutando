@@ -443,7 +443,10 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
         helpers = helpers or bool(_HELPER_HEAD.fullmatch(row))
         if helpers and _HELPER_ROW.fullmatch(row) or _HELPER_HEAD.fullmatch(row):
             continue
-        return f"a line this does not know stands below it: '{row[:60]}'"
+        # Named for the owner's card, and logged: never an account or a usage figure off somebody's own status line.
+        if re.search(r"@|\d\s*%", row):
+            return "a status line this does not know stands below it"
+        return f"a line this does not know stands below it: '{row.split(' · ')[0][:40]}'"
     return None
 
 
