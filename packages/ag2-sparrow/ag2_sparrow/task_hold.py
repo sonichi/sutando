@@ -168,6 +168,36 @@ def first_for(result_dir: Path, key: str, tid: str) -> bool:
         os.close(dfd)
 
 
+_NAME_FILE = "agent-name.json"
+
+
+def keep_name(result_dir: Path, agent: str, name) -> None:
+    """Remember the display name the server gave for this install's agent, for a reader that may not ask it."""
+    if isinstance(name, str) and name.strip() and (agent_name(result_dir) != {agent: name.strip()}):
+        dfd = _held_dir(result_dir, create=True)
+        try:
+            with _locked(dfd):
+                _replace_at(dfd, _NAME_FILE, {"agent": agent, "name": name.strip()[:200]})
+        finally:
+            os.close(dfd)
+
+
+def agent_name(result_dir: Path) -> dict:
+    """{agent id: its display name} as last kept; {} when none was, or it cannot be read."""
+    try:
+        dfd = _open_dir(result_dir, create=False)
+        if dfd is None:
+            return {}
+        try:
+            record = _json_at(dfd, _NAME_FILE)[0] or {}
+        finally:
+            os.close(dfd)
+    except (OSError, ValueError):
+        return {}
+    agent, name = record.get("agent"), record.get("name")
+    return {agent: name} if isinstance(agent, str) and isinstance(name, str) else {}
+
+
 def _quietly(op, *args, **kwargs) -> None:
     try:
         op(*args, **kwargs)

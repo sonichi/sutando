@@ -22,25 +22,35 @@ OWNER_OVERDUE_LINE = "I got this, but it isn't done yet. If it's urgent, please 
 LATE_LINE = "I haven't finished this yet. If you still need it, please write to me again here."
 # Marks and tags that only shape text, as a server or a client adds them; none carries a word.
 _SHAPING = re.compile(r"[*_~`]|</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>", re.I)
-_LEAD_LINK = re.compile(r"\[[^\[\]]{1,255}\]\(([^()\s]{1,2048})\)|<a\s+href=[\"']([^\"'<>\s]{1,2048})[\"']\s*>[^<>]{1,255}</a>", re.I)
+_LEAD_LINK = re.compile(r"\[(?P<text>[^\[\]]{1,255})\]\((?P<to>[^()\s]{1,2048})\)"
+                        r"|<a\s+href=[\"'](?P<href>[^\"'<>\s]{1,2048})[\"']\s*>(?P<label>[^<>]{1,255})</a>", re.I)
 
 
-def _is_member(target: str) -> bool:
-    """Whether a link's target is a person's or agent's address: the id itself, or matrix.to's link to it."""
+def _member(target: str) -> str:
+    """The person's or agent's address a link leads to, as the id itself or matrix.to's link to it; else ""."""
     target = urllib.parse.unquote(target)
     url = urllib.parse.urlsplit(target)
     if url.scheme in ("http", "https") and url.hostname == "matrix.to" and url.path in ("", "/") and not url.query:
         target = url.fragment.removeprefix("/").split("?", 1)[0]
-    return valid_mxid(target)
+    return target if valid_mxid(target) else ""
 
 
-def _without_mention(text: str) -> str:
-    """`text` without the one mention it starts with. Any other link or word there is the sender's own."""
+def _called(name: str) -> str:
+    """A name or address as a mention's label is compared: without a leading @, a trailing colon or comma, or marks."""
+    return _plain(_SHAPING.sub("", name)).strip(" :,").removeprefix("@").strip()
+
+
+def _lead_mention(text: str, names: dict) -> "tuple[str, bool]":
+    """(`text` after the member link or address it starts with, whether that is only a mention). A link is only a
+    mention when its label is that member's address, its local part, or the display name `names` has for that very
+    address; any other label may hold the sender's own words. (`text`, True) when it starts with neither."""
     link = _LEAD_LINK.match(text)
-    if link and _is_member(link.group(1) or link.group(2)):
-        return text[link.end():].lstrip(" \t\u00a0:,")
+    who = _member(link["to"] or link["href"]) if link else ""
+    if who:
+        known = {who, who[1:].split(":", 1)[0], names.get(_called(who)) or who}
+        return text[link.end():].lstrip(" \t\u00a0:,"), _called(link["text"] or link["label"]) in map(_called, known)
     first, _, rest = text.partition(" ")
-    return rest if valid_mxid(first.strip("\u00a0").rstrip(":,")) else text
+    return (rest if valid_mxid(first.strip("\u00a0").rstrip(":,")) else text), True
 
 
 def _plain(text: str) -> str:
@@ -90,7 +100,7 @@ def _traces(result_dir: Path) -> "dict[str, tuple[float, bool]] | None":
 
 
 # What came of `say`: queued now; this item had its line; it has no room, or is answered or held by now; it is
-# itself one of these lines, and its sender had the one line that is said back to it there.
+# itself such a line, and its sender had the one line that is said back to exactly these words there.
 QUEUED, TOLD, CLOSED, REPEATED = "queued", "told", "closed", "repeated"
 
 
@@ -109,19 +119,26 @@ def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> str:
             return CLOSED
         if any(_was_said(result_dir, _notice(result_dir, tid, t)) for t in first):
             return TOLD
-        same = _line_in(Path(fields.get("task_file") or ""))
-        if same and (ts == task_hold.LATE_TS or not task_hold.first_for(
+        same, bare = _line_in(Path(fields.get("task_file") or ""), result_dir)
+        if same and (bare and ts == task_hold.LATE_TS or not task_hold.first_for(
                 result_dir, "\n".join((room, fields.get("thread_root") or "", sender.lower(), same)), tid)):
             return REPEATED
         return QUEUED if cli._publish_once(_notice(result_dir, tid, ts), body) else TOLD
 
 
-def _line_in(task_file: Path) -> str:
-    """The one of these lines a message is, when it is nothing else but a mention before it; "" for any other. Words of
-    the sender's own beside it make it another message, a link's, a file's and those in brackets too."""
+def _line_in(task_file: Path, result_dir: Path) -> "tuple[str, bool]":
+    """(what a message says when it is one of these lines and nothing else but a mention before it, True); ("", False)
+    for any other. A member link before the line whose label is not known to be a name is the sender's own words:
+    then (the whole message, False), so that two agents whose names nobody here knows stop repeating it too."""
     words = " ".join(_SHAPING.sub("", html.unescape(own_words(task_file))).split())
-    line = _plain(_without_mention(words))
-    return line if line in _LINES else ""
+    try:
+        h = task_io.attested_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
+    except OSError:
+        return "", False
+    names = {**task_hold.agent_name(result_dir), h.get("user_id") or "": h.get("sender_name") or ""}
+    rest, mention = _lead_mention(words, {_called(who): name for who, name in names.items()})
+    line = _plain(rest)
+    return ("", False) if line not in _LINES else (line, True) if mention else (_plain(words), False)
 
 
 def _from_an_agent(task_file: Path) -> bool:
@@ -136,10 +153,10 @@ def _from_an_agent(task_file: Path) -> bool:
     return bool(sender) and (sender.split(":", 1)[0].endswith(".agent") or sender in listed or bool(h.get("agent_chain_run")))
 
 
-def is_a_line(task_file: Path) -> bool:
+def is_a_line(task_file: Path, result_dir: Path) -> bool:
     """Whether the message is nothing but one of these lines, from another agent. It asks for nothing, and a line
     back would have two agents answer each other for good. From anyone else it is a message like any other."""
-    return bool(_line_in(task_file)) and _from_an_agent(task_file)
+    return _line_in(task_file, result_dir)[1] and _from_an_agent(task_file)
 
 
 def is_message(item: dict) -> bool:
@@ -171,7 +188,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: 
     for item, arrived in items:
         tid, sender = item["task_id"], (item.get("sender") or "").lower()
         if (not is_message(item) or item.get("held") or sender == me
-                or is_a_line(Path(item["task_file"]))):
+                or is_a_line(Path(item["task_file"]), result_dir)):
             continue
         ts = _due(traces, result_dir, tid, arrived, now)
         if ts is None or any(

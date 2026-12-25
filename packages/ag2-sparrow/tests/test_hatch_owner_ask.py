@@ -37,7 +37,7 @@ class Space:
     def __init__(self):
         self.questions, self.operations, self.calls = {}, {}, []
         self.fail, self.owner, self.actor = [], OWNER, AGENT
-        self.members = [AGENT, OWNER]
+        self.members, self.name = [AGENT, OWNER], "Muse Agent"
         self.safe_refuses = self.lookup = self.no_messages = False
         self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
@@ -86,7 +86,7 @@ class Space:
 
     def tool(self, name, a):
         if name == "ag2.whoami":
-            return True, {"actor": {"id": self.actor}, "delegation": None, "runtime": {"id": self.actor, "owner_id": self.owner}}
+            return True, {"actor": {"id": self.actor, "display_name": self.name}, "delegation": None, "runtime": {"id": self.actor, "owner_id": self.owner}}
         if name == "agent.setup.steps":
             return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.steps is None else (True, {"result": self.steps})
         if name == "operation.inspect":
@@ -581,6 +581,20 @@ class Asking(Base):
 
     def test_only_these_four_words_say_that_there_is_no_card(self):
         self.assertEqual(set(agent_actions.REFUSALS), {"INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND"})
+
+    def test_asking_keeps_the_agents_own_name_and_never_fails_over_it(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(task_hold.agent_name(self.results), {AGENT: "Muse Agent"})
+        for n, name in enumerate((None, " ", 7)):
+            self.space.name = name
+            tid = f"task-178470000040{n}"
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+        self.assertEqual(task_hold.agent_name(self.results), {AGENT: "Muse Agent"}, "no name says nothing")
+        self.space.name = "Muse Two"
+        self.task("task-1784700000409", ASKER, ROOM, "Do it", tier="team")
+        with mock.patch.object(task_hold, "keep_name", side_effect=OSError("full")):
+            self.assertEqual(self.hold(tid="task-1784700000409")[0], cli.REPLY_POSTED)
 
     def test_with_no_token_it_says_so(self):
         with mock.patch.object(cli, "device_env_path", lambda: self.state / "absent"), mock.patch.dict(os.environ):

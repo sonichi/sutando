@@ -42,6 +42,7 @@ class StillOpen(unittest.TestCase):
         self.cfg = {"AGENT_MXID": AGENT, "RESULT_DIR": str(self.results), "TASK_DIR": str(self.tasks),
                     "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
         self.enterContext(mock.patch.object(cli, "_installed_config", lambda: self.cfg))
+        task_hold.keep_name(self.results, AGENT, "Muse Agent")
         self.asked = self.enterContext(mock.patch.object(owner_ask, "ensure"))
         self.task()
 
@@ -200,8 +201,11 @@ class StillOpen(unittest.TestCase):
                     ("an HTML mention", f'<a href="{MEMBER}">Muse Agent</a>: {line}'),
                     ("all of it", f"[Muse Agent]({MEMBER}) *{line}*".replace("'", "\u2019")),
                     ("a prefix", f"[AG2Space {ASKER}] {said}"),
-                    ("an escaped mention link", f"[Muse]({MEMBER.replace('@', '%40').replace(':example', '%3Aexample')}) {line}"),
-                    ("a link to the plain address", f"[Muse]({AGENT}), {line}"), ("tags", f"<p><strong>{said}</strong></p>"))
+                    ("an escaped mention link", f"[Muse Agent]({MEMBER.replace('@', '%40').replace(':example', '%3Aexample')}) {line}"),
+                    ("a link to the plain address", f"[@muse agent: ]({AGENT}), {line}"), ("tags", f"<p><strong>{said}</strong></p>"),
+                    ("a link labelled with the address", f"[{AGENT}]({MEMBER}) {line}"),
+                    ("the server's own HTML mention", f'<a href="{MEMBER}">{AGENT}</a> {line}'),
+                    ("a link labelled with the local part", f"[@{AGENT[1:].split(':')[0].upper()}]({MEMBER}), {line}"))
 
     def own_words(self, line):
         """The line beside words of the sender's own that a client or a reader may take for wrapping."""
@@ -216,6 +220,11 @@ class StillOpen(unittest.TestCase):
                     ("a quote of their own", f"> <why?> {q}  {line}"), ("a picture", f"[Photo attached: /tmp/a.png] {line}"),
                     ("a file", f"[File attached: /tmp/a.pdf] {line}"),
                     ("a file not fetched", f"[ag2space-media: https://example.org/m name=a.pdf kind=m.file] {line}"),
+                    ("a member link asking", f"[{q}]({MEMBER}) {line}"), ("a member link asking, in HTML", f'<a href="{MEMBER}">{q}</a> {line}'),
+                    ("the name and more", f"[Muse Agent, {q}]({MEMBER}) {line}"),
+                    ("the name and more, in HTML", f'<a href="{MEMBER}">Muse Agent {q}</a> {line}'),
+                    ("another one's name", f"[Dot]({MEMBER}) {line}"), ("another one's name, in HTML", f'<a href="{MEMBER}">Dot</a> {line}'),
+                    ("a part of the name", f"[Muse]({MEMBER}) {line}"), ("another one's address", f"[{ASKER}]({MEMBER}) {line}"),
                     ("two mentions", f"{AGENT} {ASKER} {line}"), ("the line is a link", f"[{line}](https://example.org/x)"))
 
     def test_an_agents_own_words_beside_a_line_are_never_closed(self):
@@ -231,6 +240,55 @@ class StillOpen(unittest.TestCase):
                         code, said = self.wait(tid)
                         self.assertEqual((code, self.lines()), (cli.REPLY_POSTED, [self.body(still_open.WAIT_LINE, sender)]), said)
                         self.assertFalse((self.results / f"{tid}.txt").exists(), "the item stays open")
+
+    def test_a_senders_name_counts_for_its_own_address_alone(self):
+        for n, (to, name, bare) in enumerate(((ASKER, "Dot", True), (ASKER, "Muse Agent", False), (AGENT, "Dot", False), (AGENT, "Muse Agent", True))):
+            with self.subTest(to=to, name=name):
+                self.clear()
+                tid = f"task-17848900{n:05}"
+                self.task(tid, extra="sender_name: Dot\n", text=f"[{name}](https://matrix.to/" + f"#/{to}) {still_open.WAIT_LINE}")
+                self.assertEqual(self.wait(tid)[0] == cli.REPLY_NOT_POSTED, bare)
+
+    def test_a_listener_without_the_name_answers_a_named_mention_and_closes_nothing(self):
+        for n, kept in enumerate((None, "{", '{"agent": 1, "name": 2}')):
+            with self.subTest(kept=kept):
+                self.clear()
+                path = self.results / task_hold.HOLD_DIR / "agent-name.json"
+                path.unlink(missing_ok=True)
+                if kept is not None:
+                    path.write_text(kept)
+                first, again = f"task-17849100{n:05}", f"task-17849200{n:05}"
+                for tid, code in ((first, cli.REPLY_POSTED), (again, cli.REPLY_NOT_POSTED)):
+                    self.task(tid, text=f"[Muse Agent]({MEMBER}) {still_open.WAIT_LINE}")
+                    self.assertEqual(self.wait(tid)[0], code)
+                    self.assertFalse((self.results / f"{tid}.txt").exists(), "not closed")
+                self.assertEqual(len(self.lines()), 1)
+
+    def test_agents_whose_names_nobody_knows_stop_by_themselves(self):
+        """A client turns each mention into a link with a display name neither listener has."""
+        for pair in ((AGENT, ASKER), self.OLD_AGENTS):
+            for how in ("wait", "sweep"):
+                with self.subTest(pair=pair, how=how):
+                    sides = {}
+                    for a in pair:
+                        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                        sides[a] = [root / n for n in ("tasks", "results", "state")]
+                        for d in sides[a]:
+                            d.mkdir()
+                    heard, turn = still_open.WAIT_LINE, 0
+                    for turn in range(40):
+                        me, other = pair[turn % 2], pair[(turn + 1) % 2]
+                        self.tasks, self.results, self.state = sides[me]
+                        self.cfg.update(AGENT_MXID=me, TASK_DIR=str(self.tasks), RESULT_DIR=str(self.results), STATE_DIR=str(self.state))
+                        tid = f"task-17849300{turn:05}"
+                        self.task(tid, sender=other, text="[Some Name](https://matrix.to/" + f"#/{me}) {heard}", age=still_open.OVERDUE_S + 60)
+                        self.wait(tid) if how == "wait" else self.sweep()
+                        posts: list = []
+                        self.drain(posts)
+                        if not posts:
+                            break
+                        heard = posts[0].split(" ", 1)[1]
+                    self.assertTrue(1 <= turn <= 6, turn)
 
     def test_a_persons_question_after_a_pasted_line_hears_back(self):
         for n, (name, text) in enumerate(self.own_words(still_open.WAIT_LINE)):
@@ -349,7 +407,7 @@ class StillOpen(unittest.TestCase):
         self.assertIn("It stays open; answer it with reply", self.wait("task-1784900000004")[1])
 
     def test_a_pasted_line_gets_no_late_line_on_top(self):
-        for text, late in ((still_open.WAIT_LINE, 0), ("Please send it", 1)):
+        for text, late in ((still_open.WAIT_LINE, 0), ("Please send it", 1), (f"[Which step?]({MEMBER}) {still_open.WAIT_LINE}", 1)):
             with self.subTest(text):
                 self.clear()
                 self.task(sender=self.PERSON, text=text)

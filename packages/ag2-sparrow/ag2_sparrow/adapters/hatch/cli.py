@@ -1587,7 +1587,7 @@ def wait(args) -> int:
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
               file=sys.stderr)
         return REPLY_NOT_POSTED
-    if still_open.is_a_line(task_dir / f"{tid}.txt"):
+    if still_open.is_a_line(task_dir / f"{tid}.txt", result_dir):
         answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
         print(f"nothing posted: {tid} is only another agent's line about its own work, so nobody waits for a line. The "
               "item is closed; it needs no HANDOFF. If you still need what you asked them for, write to them again",
@@ -1602,8 +1602,8 @@ def wait(args) -> int:
         print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
         return REPLY_NOT_POSTED
     if came == still_open.REPEATED:
-        print(f"nothing posted: {tid} says only what an agent says while it works, and its sender had a line back for that "
-              "before. It stays open; answer it with reply", file=sys.stderr)
+        print(f"nothing posted: {tid} says again, word for word, what its sender had a line back for before. It stays "
+              "open; answer it with reply", file=sys.stderr)
         return REPLY_NOT_POSTED
     print(f"{'queued one line in the room' if came == still_open.QUEUED else 'its room was told before'}: {tid} stays open; answer it with "
           "reply when the work is done")

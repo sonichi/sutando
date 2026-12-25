@@ -110,6 +110,10 @@ def _who(call: agent_actions.Client, cfg: dict) -> dict:
     owner = str(via.get("delegated_by") or runtime.get("owner_id") or "")
     if not valid_mxid(owner):
         raise NotAsked("I can't tell who my owner is", "ag2.whoami names no owner")
+    try:
+        task_hold.keep_name(Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), str(actor["id"]), actor.get("display_name"))
+    except (OSError, ValueError) as e:  # only a nicety for reading mentions: never in the way of the question
+        print(f"NOTE hold: this agent's name was not kept ({diagnostics.describe(e)})", file=sys.stderr)
     return {"agent": str(actor.get("id") or ""), "owner": owner}
 
 
