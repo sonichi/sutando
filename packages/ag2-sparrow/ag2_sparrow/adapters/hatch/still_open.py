@@ -10,7 +10,7 @@ import re
 import time
 from pathlib import Path
 
-from ... import delivery_destination, outbox, proactive_routing, task_hold
+from ... import delivery_destination, outbox, proactive_routing, task_hold, task_io
 from .task_fields import list_open_tasks, own_words, task_fields, valid_mxid
 
 WAIT_LINE = "I've got this. It needs a step I can't do in this run; I'll answer here."
@@ -114,7 +114,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: 
                 if (other.get("sender") or "").lower() == sender and other.get("room_id") == item.get("room_id")):
             continue
         words = (LATE_LINE if ts == task_hold.LATE_TS
-                 else OWNER_OVERDUE_LINE if item.get("access_tier") == "owner" else OVERDUE_LINE)
+                 else OWNER_OVERDUE_LINE if task_io.turn_policy(item).kind == task_io.OWNER else OVERDUE_LINE)
         if say(result_dir, tid, task_fields(Path(item["task_file"]), result_dir, instance) or {}, words, ts):
             traces[_notice(result_dir, tid, ts).stem] = (now, True)
             said += 1
