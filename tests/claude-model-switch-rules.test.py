@@ -146,6 +146,47 @@ class Rules(unittest.TestCase):
                                    ("claude-opus-4-6[1m]", "Set model to Opus 4.6", 0)):
             self.assertEqual(rules.accepted_count(model, "x\n" + line), count, (model, line))
 
+    # What Claude Code printed for `/model claude-opus-5-6` when it did not know that model.
+    UNKNOWN_ID = ("  \u23bf  Set model to claude-opus-5-6 and saved as your default for new sessions\n"
+                  "     Claude Code doesn't recognize the model \"claude-opus-5-6\", so it assumes a context window of 1m tokens")
+
+    def test_an_id_the_cli_does_not_know_is_accepted_as_it_was_typed(self):
+        self.assertEqual(rules.accepted_count("claude-opus-5-6", self.UNKNOWN_ID), 1)
+        self.assertEqual(rules.accepted_count("claude-opus-5-6", "Set model to claude-opus-5-6"), 1)
+        for other in ("claude-opus-5", "claude-opus-5-65", "claude-opus-5-6-preview", "claude-opus-5-6[1m]",
+                      "claude-sonnet-5-6", "opus", "default"):
+            self.assertEqual(rules.accepted_count(other, self.UNKNOWN_ID), 0, other)
+        for longer in ("claude-opus-5-65", "claude-opus-5-6-preview", "claude-opus-5-6.1", "claude-opus-5-6[1m]"):
+            line = f"  \u23bf  Set model to {longer} and saved as your default for new sessions"
+            self.assertEqual(rules.accepted_count("claude-opus-5-6", line), 0, longer)
+            self.assertEqual(rules.accepted_count(longer, line), 1, longer)
+
+    def test_an_id_the_cli_does_not_know_keeps_the_1m_rules(self):
+        big = "Set model to claude-opus-5-6[1m] and saved as your default for new sessions"
+        self.assertEqual(rules.evidence("claude-opus-5-6[1m]", big), (1, 0), "the id states its size")
+        self.assertEqual(rules.evidence("claude-opus-5-6", big), (0, 0))
+        self.assertEqual(rules.evidence("claude-opus-5-6[1m]", self.UNKNOWN_ID), (0, 0), "the plain id is another pick")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "settings.json"
+            f.write_text(json.dumps({"model": "opus"}))
+            plain, wide = (rules.baseline(m, "", f) for m in ("claude-opus-5-6", "claude-opus-5-6[1m]"))
+            f.write_text(json.dumps({"model": "claude-opus-5-6[1m]"}))
+            self.assertTrue(rules.settled("claude-opus-5-6", self.UNKNOWN_ID, f, plain))
+            self.assertFalse(rules.settled("claude-opus-5-6[1m]", self.UNKNOWN_ID, f, wide), "even with its pick saved")
+            self.assertTrue(rules.settled("claude-opus-5-6[1m]", big, f, wide))
+            again = rules.baseline("claude-opus-5-6", self.UNKNOWN_ID, f)
+            self.assertFalse(rules.settled("claude-opus-5-6", self.UNKNOWN_ID, f, again), "an earlier line is not a new switch")
+
+    def test_grep_reads_the_id_pattern_as_python_does(self):
+        for model in ("claude-opus-5-6", "claude-opus-5-6[1m]"):
+            pattern = rules.accept_pattern(model)
+            for shown in ("Opus 5.6", "Opus 5.65", "claude-opus-5-6", "claude-opus-5-65", "claude-opus-5-6-preview",
+                          "claude-opus-5-6[1m]"):
+                for line in (f"Set model to {shown}", f"Set model to {shown} and saved"):
+                    out = subprocess.run(["grep", "-Eic", "--", pattern], input=line + "\n", capture_output=True, text=True)
+                    self.assertEqual((out.stdout.strip() == "1", out.stderr),
+                                     (bool(rules.model_accepted(model).search(line)), ""), (model, line))
+
     def test_the_command_line_count_is_as_strict_as_the_function(self):
         def count(model, screen):
             return subprocess.run([sys.executable, str(REPO / "src" / "claude_model_switch.py"), "count", model],
@@ -158,6 +199,26 @@ class Rules(unittest.TestCase):
         self.assertEqual(count("default", "Set model to Default (Opus 4.6 with 1M context)\n"), "1",
                          "a default that is itself a 1M model is still the default")
         self.assertEqual(count("default", "Set model to Default (recommended)\nSet model to Opus 4.6 (1M context)\n"), "1")
+
+    def test_a_model_the_cli_says_cannot_be_used_is_told_from_one_not_checked(self):
+        say = "❯ /model {m}\n  ⎿  {said}\n────\n❯ \n"
+        for said in ("Model 'opus' not found", "Opus isn't available. Run /model to pick another model.",
+                     "Model 'opus' is restricted by your organization's settings.",
+                     "Opus with 1M context is not available for your account. Learn more: https://example.test",
+                     "It may not exist or you may not have access to it."):
+            self.assertEqual(rules.unavailable("opus", say.format(m="opus", said=said)), said)
+        wrapped = say.format(m="opus", said="Model 'opus' is restricted by your\n     organization's settings.")
+        self.assertIn("restricted by your organization", rules.unavailable("opus", wrapped))
+        for said in ("Set model to Opus 5.5 and saved as your default", "Unable to validate model: Network error."):
+            self.assertEqual(rules.unavailable("opus", say.format(m="opus", said=said)), "")
+        gone = say.format(m="opus", said="Model 'opus' not found")
+        self.assertEqual(rules.unavailable("haiku", gone), "", "another model's answer")
+        self.assertEqual(rules.unavailable("opus", gone + say.format(m="opus", said="Set model to Opus 5.5")), "", "the last one counts")
+        self.assertEqual(rules.unavailable("opus", None), "")
+        out = subprocess.run([sys.executable, str(REPO / "src" / "claude_model_switch.py"), "unavailable", "opus"], input=gone,
+                             capture_output=True, text=True)
+        self.assertEqual(out.stdout, "Model 'opus' not found\n")
+        self.assertEqual(rules.unavailable("opus", gone), bundled.unavailable("opus", gone))
 
     def test_the_input_box_is_read_by_the_cores_parser_not_a_copy(self):
         """One parser: the pane gate's names are src/pane_composer.py's own objects, the model switch

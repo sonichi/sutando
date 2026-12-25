@@ -122,6 +122,18 @@ class Work:
             gc.Connector(a).serve()
         return a
 
+    def run_turn(self, a, *turn):
+        """One turn run without serve(), then the connector ended as serve() ends it: its live view writes
+        from a thread of its own, and a line still queued would land while the test's folder is removed."""
+        conn = gc.Connector(a)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return conn, conn.run_turn(*turn)
+        finally:
+            if conn.host is not None:
+                conn.host.close()
+            assert conn.view.drain(60), "the live view still has lines to write"
+
     def metrics(self):
         p = self.root / "state" / "metrics.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()]
@@ -932,9 +944,7 @@ class ConnectorTest(unittest.TestCase):
         attested collaborator on the owner's turn (as #6645 gives it) runs commands and uses the web too."""
         headers = {"channel_id": "!t:s.space", "access_tier": "team", "collaborator": "true",
                    "user_id": "@bob:s.space"}
-        conn = gc.Connector(self.w.args("--allow-owner-shell-web"))
-        with contextlib.redirect_stderr(io.StringIO()):
-            conn.run_turn("task-1", headers, "STUB:WEB go", True)
+        conn, _ = self.w.run_turn(self.w.args("--allow-owner-shell-web"), "task-1", headers, "STUB:WEB go", True)
         self.assertEqual(self.permissions(), {"date": True, "Fetch https://example.com/": True,
                                               "Search the web: news today": True})
         prompt = gc.wake_prompt("task-2", headers, "hi", [], str(self.w.cwd),
@@ -1731,8 +1741,7 @@ class MediaAndMarkersTest(unittest.TestCase):
         self.sent("task-1", tier="team", collaborator=True)
         a = self.w.args()
         headers, message, ops = task_io.parse_task(str(self.w.root / "tasks" / "task-1.txt"))
-        with contextlib.redirect_stderr(io.StringIO()):
-            status, text, _, turn = gc.Connector(a).run_turn("task-1", headers, "STUB:MEDIA " + message, True)
+        _, (status, text, _, turn) = self.w.run_turn(a, "task-1", headers, "STUB:MEDIA " + message, True)
         self.assertEqual(status, "completed")
         (dirs,) = self.session_dirs()
         self.assertEqual(dirs, [os.path.realpath(os.path.join(a.state, acp_host.MEDIA_ROOT_NAME))])
@@ -2033,7 +2042,8 @@ class GatewayMediaMarkerTest(unittest.TestCase):
     def test_a_relay_redirect_off_origin_is_not_followed(self):
         body = "[ag2space-media: %s/v1/media/s.space/bounce mime=text/plain name=a.txt] hi" % self.base
         out = self.fetch(body)
-        self.assertEqual(out["body"], body)
+        self.assertEqual(out["body"], body + "\n\nNote: an attachment named \"a.txt\" couldn't be downloaded; "
+                         "ask the sender to resend it if you need it.")
         self.assertEqual(out["attachments"], "")
         self.assertEqual([p for p, _ in self.seen], ["/relay/v1/media/s.space/bounce"],
                          "one GET, the redirect not followed")

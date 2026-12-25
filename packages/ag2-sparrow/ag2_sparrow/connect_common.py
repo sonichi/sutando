@@ -23,6 +23,7 @@ import errno
 import fcntl
 import getpass
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -61,6 +62,7 @@ EXIT_CHILD_HELD = 1     # a child's own 75 is reported as this, so 75 means only
 TERM_GRACE_S = 15.0
 RUN_TIMEOUT_S = 30
 CONFIRM_TIMEOUT_S = 30.0
+STOP_SETTLE_MARGIN_S = 5.0  # past the job's own ExitTimeOut before a booted-out job still loaded is unconfirmed
 OP_WAIT_S = 30.0
 ACQUIRE_RETRY_S = 1.0
 REAP_BOUND_S = 10.0
@@ -888,14 +890,14 @@ def unit_load_state(shape: Shape) -> str:
 
 
 def launchd_service(shape: Shape) -> str:
-    """The single service target `gui/<uid>/<label>`: what `bootout --wait` and `print` take."""
+    """The single service target `gui/<uid>/<label>`: what `bootout` and `print` take."""
     return f"{_launchd_target()}/{shape.agent_label}"
 
 
-def agent_loaded(shape: Shape) -> str:
+def agent_loaded(shape: Shape, timeout: float = RUN_TIMEOUT_S) -> str:
     """active | absent | unknown, from `launchctl print`'s exit and its documented not-found error only;
     a registered launchd job is a running one (KeepAlive)."""
-    r = _sm._run(["launchctl", "print", launchd_service(shape)])
+    r = _sm._run(["launchctl", "print", launchd_service(shape)], timeout)
     if r is None:
         return "unknown"
     if r.returncode == 0:
@@ -933,7 +935,7 @@ def manager_detail(shape: Shape) -> str:
 def stop_command(shape: Shape) -> str:
     """What stops the job by hand, verbatim for a refusal."""
     if is_macos():
-        return f"launchctl bootout --wait {launchd_service(shape)}"
+        return f"launchctl bootout {launchd_service(shape)}"
     return f"systemctl --user stop {shape.service_name}"
 
 
@@ -974,19 +976,28 @@ def start_supervisor(shape: Shape, restart: bool = True, seen: "dict | None" = N
     return ""
 
 
+_settle_clock, _settle_sleep = time.monotonic, time.sleep
+
+
 def stop_supervisor(shape: Shape) -> str:
-    """Stop the job through the manager (launchd: a bounded `bootout --wait` on the service target;
-    systemd: stop + disable) and require its own word for it: '' once launchd reports it absent or
-    systemd reports it inactive and disabled, else why not."""
+    """Stop the job through the manager (launchd: a bounded `bootout` on the service target, then a
+    bounded wait for it to leave; systemd: stop + disable) and require its own word for it: '' once
+    launchd reports it absent or systemd reports it inactive and disabled, else why not."""
     if is_macos():
-        r = _sm._run(["launchctl", "bootout", "--wait", launchd_service(shape)], shape.manager_timeout_s)
+        # `bootout --wait` is refused as a target by older launchctl (macOS 15), so wait by probing.
+        r = _sm._run(["launchctl", "bootout", launchd_service(shape)], shape.manager_timeout_s)
         if r is None:
             return f"the stop command for {job_name(shape)} could not run"
-        state = manager_state(shape)
-        if state == "absent":
-            return ""
-        return (f"{job_name(shape)} is still active after the stop ({_why(r)})" if state == "active" else
-                f"{job_name(shape)}'s state after the stop is unknown ({_why(r)})")
+        # launchd gives the job ExitTimeOut to leave; each probe gets only what remains of that window.
+        wait = shape.stop_timeout_s + STOP_SETTLE_MARGIN_S
+        deadline, state = _settle_clock() + wait, "unknown"
+        while (left := deadline - _settle_clock()) > 0:
+            state = agent_loaded(shape, min(left, RUN_TIMEOUT_S))
+            if state == "absent":
+                return ""
+            _settle_sleep(max(0.0, min(POLL_S, deadline - _settle_clock())))
+        return (f"{job_name(shape)} is still loaded {wait:g} s after the stop (bootout: {_why(r)})" if state == "active"
+                else f"{job_name(shape)}'s state {wait:g} s after the stop is unknown (bootout: {_why(r)})")
     r = _sm._systemctl(("--user", "stop"), unit=shape.service_name, timeout=shape.manager_timeout_s)
     if r is None:
         return f"the stop command for {job_name(shape)} could not run"
@@ -2042,6 +2053,7 @@ def _retire_run(shape: Shape, ident: dict) -> str:
         if time.monotonic() >= deadline:
             return f"pid {pid} did not retire within {shape.stop_timeout_s} s"
         _signal_exact(pid, start, RETIRE_SIGNAL)
+    # Asked once: a launcher has one thread. With more, its manager may still name it while they end.
     after = job_identity(shape)
     if after is None:
         return f"its state after pid {pid} retired cannot be read"
@@ -2579,7 +2591,10 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
         try:
             open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else urllib.request.urlopen)
             with open_(req, timeout=timeout) as resp:
-                return resp.status, resp.read(64 * 1024)
+                try:
+                    return resp.status, resp.read(64 * 1024)
+                except http.client.IncompleteRead:  # answered, and cut: no answer in it, as for any cut body
+                    return resp.status, b""
         except urllib.error.HTTPError as e:
             try:
                 return e.code, e.read(64 * 1024) or b""

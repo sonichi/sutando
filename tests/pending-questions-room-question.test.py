@@ -594,7 +594,7 @@ class Verify(_Ws):
         self.assertIn("could not be read (offline)", self.run_reader("--question-id", "rq_2")[1])
         self.assertIn("no room given and no owner DM is known", self.run_reader("--question-id", "rq_unknown")[1])
         self.assertIn("that is not a question id", self.run_reader("--question-id", "rq 1")[1])
-        self.assertEqual(self.run_reader()[0], 2, "needs --question-id")
+        self.assertEqual(self.run_reader()[0], 64, "needs --question-id")
         self.assertIn("no store: none installed",
                       self.run_reader("--question-id", "rq_2", adapter=(None, "none installed"))[1])
         broken = mock.Mock(room_question_receipt=mock.Mock(side_effect=OSError("boom")))
@@ -1032,7 +1032,7 @@ class Edges(_Ws):
         return rc, buf.getvalue() + err.getvalue()
 
     def test_the_reader_cli_refusals(self):
-        self.assertEqual(self.run_reader("answered")[0], 2, "needs --task-file")
+        self.assertEqual(self.run_reader("answered")[0], 64, "needs --task-file")
         rc, out = self.run_reader("answered", "--task-file", str(self.ws / "tasks" / "absent.txt"))
         self.assertEqual(rc, 1)
         self.assertIn("task file unreadable", out)

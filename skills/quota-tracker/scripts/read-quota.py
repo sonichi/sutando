@@ -53,7 +53,9 @@ from quota_availability import (  # noqa: E402
     core_current_account,
     core_on_api_key,
     points_at_credential_proxy,
+    reading_age_s,
     trusted_record,
+    window_lags,
     resolve_available as _resolve_available,
 )
 try:
@@ -152,7 +154,7 @@ def _window_horizon(ewma, util, reset_epoch):
 
 
 def _update_burn_rate(current_util_5h=None, current_util_7d=None,
-                      reset_5h_epoch=None, reset_7d_epoch=None) -> dict | None:
+                      reset_5h_epoch=None, reset_7d_epoch=None, kept=()) -> dict | None:
     """Update the burn-rate EWMAs and forecast the BINDING window.
 
     Both rolling limits are tracked, because either can be the one that stops
@@ -187,7 +189,7 @@ def _update_burn_rate(current_util_5h=None, current_util_7d=None,
         ewma_key, samples_key = keys[w]
         last_util = h.get(f"last_util_{w}")
         last_ts = h.get(f"last_ts_{w}", h.get("last_read_ts"))
-        if util is None:
+        if util is None or w in kept:  # a kept figure is forecast from, but is no new reading
             if last_util is not None and last_ts is not None:
                 new_h[f"last_ts_{w}"] = last_ts
             continue
@@ -268,7 +270,8 @@ def _row_line(display: str, entry: dict, live: bool) -> str:
         ok = isinstance(used, (int, float)) and not isinstance(used, bool)
         return f"{short} {int(used * 100)}%" if ok else f"{short} ?"
     checked = entry.get("last_checked") if isinstance(entry.get("last_checked"), str) else "never"
-    return f"{'*' if live else ' '} {display}: {pct('5h')}, {pct('7d')} used, checked {checked}"
+    kept = "".join(f", {w} read {entry['checked_at'][w]}" for w in window_lags(entry))
+    return f"{'*' if live else ' '} {display}: {pct('5h')}, {pct('7d')} used, checked {checked}{kept}"
 
 
 def _workspace():
@@ -321,7 +324,9 @@ def main():
     # an old mtime means quota data is NOT current (proxy dead, or the session
     # isn't routed through it). Report it loudly — a confident 4-day-old
     # reading once drove a full day of budget decisions (2026-07-17).
-    age_s = time.time() - QUOTA_FILE.stat().st_mtime
+    lags = window_lags(data)
+    now = time.time()
+    age_s = reading_age_s(data, now - QUOTA_FILE.stat().st_mtime, now)
     stale = age_s > 30 * 60
 
     # Presence is not destination: the launcher honours a caller-set URL verbatim,
@@ -374,6 +379,8 @@ def main():
         "unavailable_reason": decision["unavailable_reason"],
     }
 
+    if lags:
+        result["window_lag_seconds"] = {w: int(lag) for w, lag in lags.items()}
     for short, util in (("5h", util_5h), ("7d", util_7d)):
         if util is not None:
             result[f"utilization_{short}"] = util
@@ -396,6 +403,7 @@ def main():
             util_5h, util_7d,
             int(reset_5h) if reset_5h else None,
             int(reset_7d) if reset_7d else None,
+            kept=tuple(lags),
         )
         if burn:
             result["burn"] = burn
@@ -432,17 +440,18 @@ def main():
     elif stale:
         hrs = age_s / 3600
         print(f"⚠ STALE: quota state is {hrs:.1f}h old — proxy not feeding it; numbers below are historical, not current")
+    kept = {w: f" (read {int(lag / 60)}m before the rest)" for w, lag in lags.items()}
     print(f"Status: {status}")
     if util_5h is None:
         print("5h window: not reported")
     else:
-        print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining")
+        print(f"5h window: {int(util_5h * 100)}% used, {result['remaining_5h_pct']}% remaining{kept.get('5h', '')}")
     if util_5h is not None and reset_5h:
         print(f"  Resets: {datetime.fromtimestamp(int(reset_5h)).strftime('%H:%M %b %d')}")
     if util_7d is None:
         print("7d window: not reported")
     else:
-        print(f"7d window: {int(util_7d * 100)}% used, {result['remaining_7d_pct']}% remaining")
+        print(f"7d window: {int(util_7d * 100)}% used, {result['remaining_7d_pct']}% remaining{kept.get('7d', '')}")
     if util_7d is not None and reset_7d:
         print(f"  Resets: {datetime.fromtimestamp(int(reset_7d)).strftime('%H:%M %b %d')}")
     if util_7d_oi is not None:

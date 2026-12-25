@@ -19,6 +19,8 @@ export const SUBMIT_TIMEOUT_MS = 30_000
 /** How long after a submit resolves a main turn may take to start before the submit counts as not delivered. */
 export const TURN_START_WAIT_MS = 15_000
 const RESEND_MAX_MS = 60_000
+/** How long a submit may stay open before it is given up and what is pending is announced again. */
+const OPEN_SUBMIT_MAX_MS = 600_000
 // task_disposition.py is asked about each held task right before a submit: this long per answer, this many at once.
 const DISPOSITION_TIMEOUT_MS = 10_000
 const DISPOSITION_AT_ONCE = 4
@@ -668,10 +670,12 @@ export class TaskWatch {
   }
 
   /**
-   * Submits what is ready, one message at a time, in order. A submit that throws, or that has not settled
-   * within the timeout, keeps its text: it goes back to the front after a wait and is sent again. A timed-out
-   * submit that settles during that wait did deliver, and is not sent again; one that settles later than that
-   * delivers its text a second time, which is the price of never losing one.
+   * Submits what is ready, one message at a time, in order. A submit that is refused keeps its text: it goes
+   * back to the front after a wait and is sent again. One that has not settled within the timeout is still
+   * open (the engine holds it until the session is idle): nothing else is sent until it settles or
+   * OPEN_SUBMIT_MAX_MS of idle time pass (a running turn is not counted), or a turn has started and ended since and 30 s of idle
+   * time then went by (the session was free: the notice is lost), so a session that cannot start a turn is not given the same notice again and again;
+   * after that the text goes back to be checked and sent, and the old submit's late settle changes nothing.
    *
    * Submits are only issued while no main turn runs, and the timeout only counts idle time: the engine holds
    * a submitted prompt until the session is idle, so one overtaken by a main turn is waiting, not stuck.
@@ -710,14 +714,13 @@ export class TaskWatch {
         if (text !== held) this.showWaiting(taskNames(text).length)
         const id = ++this.submits
         let timedOut = false
-        let landedLate = false
         this.starts = []
+        const turns0 = this.mainTurns
         this.note(`submit #${id} start: ${text.replace(/\n/g, ' | ')}`)
         const settled = (async () => this.host.submit(text))().then(
           (drop) => {
             const dropped = typeof drop === 'string' ? drop : null
             if (timedOut && dropped === null) {
-              landedLate = true
               this.note(`submit #${id} settled after its timeout: delivered late`)
             }
             return { error: null as string | null, dropped }
@@ -738,7 +741,40 @@ export class TaskWatch {
           if (result || this.stopped) break
         }
         if (!result && this.stopped) return
-        if (result && result.error === null) {
+        if (!result) {
+          // The engine holds a submit until the session is idle, so one that timed out is still open: no second one.
+          timedOut = true
+          this.note(`submit #${id} timeout after ${this.submitTimeoutMs}ms; still open, not sent again`)
+          await this.host.log(`a turn did not start within ${this.submitTimeoutMs / 1000}s (submit #${id}); waiting for it, not sending again`)
+          let waited = this.submitTimeoutMs
+          // A turn that started and ended since the submit freed the session; the engine then had its 30 s: lost.
+          let lost = this.mainTurns > turns0
+          while (!result && !lost && waited < OPEN_SUBMIT_MAX_MS) {
+            if (this.turnRunning) {
+              result = await Promise.race([settled, new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })])
+              if (this.stopped) return
+              continue
+            }
+            const before = this.mainTurns
+            const freed = before > turns0
+            const step = Math.min(freed ? this.submitTimeoutMs : backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
+            const turnEnds = new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })
+            result = await Promise.race([settled, this.host.sleep(step).then(() => null), turnEnds])
+            if (this.stopped) return
+            if (result || this.turnRunning || this.mainTurns !== before) continue // a running turn is not idle time
+            waited += step
+            lost = freed
+          }
+          if (!result) {
+            timeouts = 0
+            const why = lost || this.mainTurns > turns0 ? 'a turn has run since and it is still open' : `it never settled in ${waited / 1000}s`
+            this.note(`submit #${id} given up: ${why}; announcing what is still pending again`)
+            await this.host.log(`submit #${id} given up (${why}); announcing again what is still pending`)
+            this.ann.unshift(text)
+            continue
+          }
+        }
+        if (result.error === null) {
           timeouts = 0
           let why = `the engine did not take it (${result.dropped})`
           if (result.dropped !== null && STOP_DROP_RE.test(result.dropped)) {
@@ -790,22 +826,10 @@ export class TaskWatch {
           }
           continue
         }
-        let wait = RETRY_SUBMIT_MS
-        if (result) {
-          this.note(`submit #${id} failed (${result.error}); kept, retrying in ${wait / 1000}s`)
-          await this.host.log(`could not start a turn (${result.error}); retrying`)
-        } else {
-          timedOut = true
-          wait = backoffMs(++timeouts)
-          this.note(`submit #${id} timeout after ${this.submitTimeoutMs}ms; kept, retrying in ${wait / 1000}s`)
-          await this.host.log(`a turn did not start within ${this.submitTimeoutMs / 1000}s (submit #${id}); retrying in ${wait / 1000}s`)
-        }
+        const wait = RETRY_SUBMIT_MS
+        this.note(`submit #${id} failed (${result.error}); kept, retrying in ${wait / 1000}s`)
+        await this.host.log(`could not start a turn (${result.error}); retrying`)
         await this.host.sleep(wait)
-        if (landedLate) {
-          timeouts = 0
-          this.note(`submit #${id} is not sent again: it was delivered late`)
-          continue
-        }
         this.ann.unshift(text)
       }
     } finally {

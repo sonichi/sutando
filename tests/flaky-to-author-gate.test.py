@@ -13,7 +13,8 @@ pinned in tests/ask-owner-question-gate.test.py.
   tracker in background context cannot clear a question about another flake, and a question about
   several flakes needs a tracker for each. The cited file's own scenario list (read from GitHub)
   decides which other scenarios the prose may not name: a second JS/TS title in the same file
-  needs its own cite line, quoted or not; a title under 4 characters counts only when quoted.
+  needs its own cite line, quoted or not; a title under 4 characters counts only when quoted, and
+  one of up to three plain words only when the prose marks it as a test.
 - A refusal names the flaky-to-author.py command; a question with no flaky mention passes.
 GitHub is a fake; no network.
 """
@@ -224,6 +225,117 @@ class Gate(unittest.TestCase):
             rc, err, _ = run([f"{prose}\n{cite}"], issues={I12: tracker(key=("o/r", file, scenario))}, files=files)
             self.assertEqual(rc, 3, prose)
             self.assertIn(f"in {file}, which no flaky line covers", err)
+
+    SHELL = ("#!/usr/bin/env bash\n"
+             'check() { if [ "$1" = 0 ]; then echo "  ok  $2"; else echo "  FAIL $2"; fi; }\n'
+             'check $? "skips the wait (fast path, ${s}s elapsed)"\n\ncheck $? "keeps the caller\'s URL"\n')
+    SHELL_KEY = ("o/r", "tests/route.test.sh", "skips the wait (fast path, …s elapsed)")
+    SHELL_CITE = f"flaky: o/r#12 {SHELL_KEY[1]}::{SHELL_KEY[2]}"
+
+    def shell(self, question, **kw):
+        return run([question], issues={I12: tracker(**{"key": self.SHELL_KEY, **kw})},
+                   files={"repos/o/r/contents/tests/route.test.sh": self.SHELL})
+
+    def test_a_shell_flake_with_its_own_tracker_goes_on(self):
+        rc, err, _ = self.shell(f"Merge despite the flaky test below?\n{self.SHELL_CITE}")
+        self.assertEqual(rc, "proceeded", err)
+
+    def test_an_uncited_shell_flake_is_still_refused(self):
+        for question in ("Merge despite the flaky check 'skips the wait (fast path, 6s elapsed)'?",
+                         "Merge despite the flaky tests/route.test.sh?",
+                         "Merge despite the flaky check in tests/route.test.sh, skips the wait (fast path, 6s elapsed)? "
+                         "https://github.com/o/r/issues/12"):
+            rc, err, _ = self.shell(question)
+            self.assertEqual(rc, 3, question)
+            self.assertIn("names no flake as a line", err)
+
+    def test_a_shell_cite_is_held_to_its_tracker_like_any_other(self):
+        ask = "Merge despite the flaky test below?\n"
+        for cite, kw, why in (
+                (self.SHELL_CITE.replace("…", "6"), {}, "not tests/route.test.sh::skips the wait (fast path, 6s"),
+                (self.SHELL_CITE, {"state": "closed"}, "is not open"),
+                (self.SHELL_CITE, {"assignees": ()}, "has no assignee"),
+                (self.SHELL_CITE, {"key": None}, "no flaky key"),
+                (f"flaky: o/r#12 {self.SHELL_KEY[1]}::keeps the caller's URL", {}, "tracks tests/route.test.sh::skips")):
+            rc, err, _ = self.shell(ask + cite, **kw)
+            self.assertEqual(rc, 3, cite)
+            self.assertIn(why, err)
+
+    def test_a_cited_shell_file_that_cannot_be_read_as_shell_refuses(self):
+        ask = f"Merge despite the flaky test below?\n{self.SHELL_CITE}"
+        for broken in ('echo "never closed\n', "x=$(never closed\n", "y='never closed\n"):
+            rc, err, _ = run([ask], issues={I12: tracker(key=self.SHELL_KEY)},
+                             files={"repos/o/r/contents/tests/route.test.sh": self.SHELL + broken})
+            self.assertEqual(rc, 3, broken)
+            self.assertIn("tests/route.test.sh could not be read as a shell script", err)
+
+    def test_a_shell_cite_the_file_does_not_list_refuses(self):
+        path, title = "repos/o/r/contents/tests/route.test.sh", "keeps the caller's URL"
+        call = f'check $? "{title}"\ncheck $? "another check"\n'
+        reporter = self.SHELL.splitlines(keepends=True)[1]
+        files = {"the reporter comes from another file": "#!/bin/bash\n. ./lib.sh\n" + call,
+                 "a shift is taken for a heredoc": "#!/bin/bash\n" + reporter + "(( y = 1 << 2 ))\n" + call,
+                 "no shebang": reporter + call,
+                 "CRLF line ends": ("#!/bin/bash\n" + reporter + call).replace("\n", "\r\n")}
+        for prose in ("another check failed too. Merge despite the flaky test?", "Merge despite the flaky test below?"):
+            for what, source in files.items():
+                with self.subTest(what=what, prose=prose):
+                    rc, err, _ = run([f"{prose}\nflaky: o/r#12 tests/route.test.sh::{title}"], files={path: source},
+                                     issues={I12: tracker(key=("o/r", "tests/route.test.sh", title))})
+                    self.assertEqual(rc, 3)
+                    self.assertIn("so its other checks are unknown", err)
+
+    def test_other_languages_keep_their_rule_for_a_cite_the_file_does_not_list(self):
+        cite = "flaky: o/r#12 tests/t.test.py::test_renamed_since"
+        rc, err, _ = run([f"Merge despite the flaky test below?\n{cite}"],
+                         issues={I12: tracker(key=("o/r", "tests/t.test.py", "test_renamed_since"))})
+        self.assertEqual(rc, "proceeded", err)
+
+    def test_another_shell_check_of_a_cited_file_needs_its_own_tracker(self):
+        rc, err, _ = self.shell(f"The flaky keeps the caller's URL check failed too. Merge?\n{self.SHELL_CITE}")
+        self.assertEqual(rc, 3)
+        self.assertIn("in tests/route.test.sh, which no flaky line covers", err)
+        cite = f"flaky: o/r#12 {self.SHELL_KEY[1]}::keeps the caller's URL"
+        for printed in ("skips the wait (fast path, 6s elapsed)", "skips the wait (fast path, …s elapsed)"):
+            rc, err, _ = self.shell(f"A flaky check: {printed}. Merge?\n{cite}",
+                                    key=(*self.SHELL_KEY[:2], "keeps the caller's URL"))
+            self.assertEqual(rc, 3, printed)
+            self.assertIn("which no flaky line covers", err)
+
+    def ordinary(self, prose):
+        path, cited = "tests/restart.test.sh", "a live holder past the limit was NOT reaped"
+        source = self.SHELL + "".join(f'check $? "{t}"\n' for t in (
+            cited, "restarted", "did not restart", "the lock names the run that restarted"))
+        return run([f"{prose}\nflaky: o/r#12 {path}::{cited}"], issues={I12: tracker(key=("o/r", path, cited))},
+                   files={f"repos/o/r/contents/{path}": source})[:2]
+
+    def test_an_ordinary_title_in_plain_prose_is_not_a_test(self):
+        for prose in ("Merge this? It stops your agent from being restarted twice at once. It also fixes a flaky test.",
+                      "Merge? The old core did not restart, so the flaky test below was right. Restarted cores are fine.",
+                      "The fix for the flaky tests/restart.test.sh is ready. An agent restarted by hand is unaffected.",
+                      "The flaky test's own agent's restarted; it's fine."):
+            with self.subTest(prose=prose):
+                rc, err = self.ordinary(prose)
+                self.assertEqual(rc, "proceeded", err)
+
+    def test_an_ordinary_title_marked_as_a_test_needs_its_own_tracker(self):
+        for prose in ("Flaky too: `restarted` in tests/restart.test.sh. Merge?", "The flaky `restarted` one too?",
+                      'Is "Restarted" flaky as well?', "Flaky: \u201crestarted\u201d too. Merge?",
+                      "Another flake: restarted in tests/restart.test.sh. Merge?",
+                      "Another flake: tests/restart.test.sh, restarted. Merge?",
+                      "Another flake: tests/restart.test.sh::restarted. Merge?",
+                      "The restarted check flaked. Merge?", "The check restarted broke once more. Merge?",
+                      "A flake: the scenario did not restart. Merge?", "A flake in the check named restarted. Merge?",
+                      "One flake; did not restart also failed. Merge?", "The flaky restarted, too. Merge?"):
+            with self.subTest(prose=prose):
+                rc, err = self.ordinary(prose)
+                self.assertEqual(rc, 3)
+                self.assertIn("in tests/restart.test.sh, which no flaky line covers", err)
+
+    def test_a_long_title_in_plain_prose_still_needs_its_own_tracker(self):
+        rc, err = self.ordinary("One flake more, and the lock names the run that restarted. Merge?")
+        self.assertEqual(rc, 3)
+        self.assertIn("names the lock names the run that restarted in tests/restart.test.sh", err)
 
     def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
         for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);",

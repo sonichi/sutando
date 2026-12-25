@@ -11,6 +11,7 @@ isolate_os_environ()
 
 import importlib.util
 import inspect
+import json
 import os
 import tempfile
 import time
@@ -203,6 +204,76 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "ok")
         self.assertIn("older than 30m", verdict["detail"])
         self.assertIn("no claim older than 90m", verdict["detail"])
+
+    # --- held owner-private items ----------------------------------------
+
+    def _holds(self, record) -> None:
+        (self.ws / "state").mkdir(exist_ok=True)
+        (self.ws / "state" / "owner-private-holds.json").write_text(json.dumps(record))
+
+    def test_a_held_proactive_body_is_reported_with_why_it_is_held(self) -> None:
+        self._write("results/proactive-1786480017.txt", TWO_HOURS)
+        self._holds({"proactive-1786480017.txt": {"reason": "its members could not be read", "since": 1,
+                                                  "seen": time.time()},
+                     "junk": "not a record"})
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual(verdict["status"], "warn")
+        self.assertIn("held: its members could not be read", verdict["detail"])
+
+    def test_a_card_held_past_the_window_is_reported_and_a_fresh_one_is_not(self) -> None:
+        legacy = "a card post to a room has no stored owner and room record; held, not posted"
+        self._holds({"hitl:card-1": {"reason": legacy, "since": time.time() - TWO_HOURS, "seen": time.time()},
+                     "hitl:card-2": {"reason": "just now", "since": time.time(), "seen": time.time()},
+                     "hitl:card-3": {"reason": "resolved long ago", "since": 1, "seen": time.time() - TWO_HOURS}})
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual(verdict["status"], "warn")
+        self.assertIn("1 owner-private item(s) held unsent; oldest hitl:card-1", verdict["detail"])
+        self.assertIn("no stored owner and room record", verdict["detail"])
+
+    def test_the_list_command_names_each_held_item_and_exits_non_zero(self) -> None:
+        import contextlib
+        import io
+        import sys
+        sys.path.insert(0, str(REPO / "src"))
+        import owner_private_holds
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = owner_private_holds.main(["--workspace", str(self.ws)])
+        self.assertEqual((rc, out.getvalue().strip()), (0, "nothing is held"))
+        self._holds({"hitl:card-1": {"reason": "no stored owner and room record", "since": time.time() - TWO_HOURS,
+                                     "seen": time.time()},
+                     "hitl:card-3": {"reason": "not renewed", "since": 1, "seen": time.time() - TWO_HOURS}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = owner_private_holds.main(["--workspace", str(self.ws)])
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(rc, 3)
+        self.assertEqual(len(lines), 1, "a hold nothing has renewed is no longer listed")
+        self._holds({"hitl:card-1": {"reason": "held", "since": time.time() - TWO_HOURS, "seen": time.time()},
+                     "+overflow": {"hitl:a": time.time(), "hitl:b": time.time(), "hitl:c": 1}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = owner_private_holds.main(["--workspace", str(self.ws)])
+        self.assertIn("and 2 more held now, not listed", out.getvalue())
+        self.assertIn("(and 2 more held now, not listed)", hc.check_stale_proactive_backlog()["detail"])
+        self.assertTrue(lines[0].startswith("hitl:card-1\t2h00m\tno stored owner and room record"), lines)
+
+    def test_a_held_owner_notice_and_an_unreadable_ledger_are_reported(self) -> None:
+        (self.ws / "state").mkdir(exist_ok=True)
+        ledger = self.ws / "state" / "owner-notices.json"
+        ledger.write_text(json.dumps({'["k1", ""]': {
+            "name": "proactive-owner-notice-x", "state": "queued", "key": "k1", "since": 1,
+            "held": "its send has no known outcome"}}))
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual(verdict["status"], "warn")
+        self.assertIn("owner notice k1", verdict["detail"])
+        self.assertIn("no known outcome", verdict["detail"])
+        ledger.write_text("{not json")
+        (self.ws / "state" / "owner-private-holds.lane.json").write_text("{not json")
+        self._holds("not a record")
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual(verdict["status"], "warn")
+        self.assertIn("the owner-notice ledger", verdict["detail"])
 
 
 if __name__ == "__main__":

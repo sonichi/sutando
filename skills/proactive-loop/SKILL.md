@@ -59,8 +59,8 @@ caps this file and refuses date stamps in it).
    archive their own claims.
    Before idle: `python3 scripts/unanswered-tasks.py --workspace "$WORKSPACE" && bash scripts/core-status.sh idle "" --loop-complete`
    (1 = a task got no result, so idle does not run).
-1.5. **Connect waits.** `python3 skills/connect-apps/scripts/connectors.py rearm` restarts the waiter of
-   any pending connector wait that lost it; idempotent, and a failure never blocks the pass.
+1.5. **Connect waits.** `python3 skills/connect-apps/scripts/connectors.py rearm`.
+1.6. **Observed rooms.** `python3 skills/room-observe/scripts/observe_state.py flush`; a line is one DM (room-observe step 4).
 2. **Questions.** A question reaches the owner once, when asked (`scripts/ask-owner.py`). Flagless,
    `src/check-pending-questions.py` files the outbox, sends a stored card's one-time pointer, no
    reminders; `--notify` reminds only on his ask; `src/pending_questions_reader.py list` only on his
@@ -92,12 +92,11 @@ caps this file and refuses date stamps in it).
    The held set is edited only through
    `python3 skills/proactive-loop/scripts/idle-held.py --state "$WORKSPACE/state/idle-streak.json" --remove <id> --reason "<why>" --add <id>:<gate> --note <owner/repo#n>`
    (no whole-list interface; a removal needs a reason); audit notes with `--audit-notes "$PWD"` and
-   retire merged items. Pipe `idle-held.py … | idle-surface-hash.py --state …` for `post|quiet <hash>`.
-   On `post`, resolve with `python3 src/owner_channel.py --workspace "$WORKSPACE"`.
-   On `refuse`, neither send nor commit. On `allow`, send ONE FYI there, THEN repeat the pipe
-   with `--write` on `idle-held.py` AND `--commit` on `idle-surface-hash.py`.
-   Both are required: `--commit` alone loses edits and repeats stale holds. Never commit before
-   sending or build the held list from recall.
+   retire merged items. Pipe `idle-held.py … | idle-surface-hash.py --state … --episode` for `post|quiet <hash> <ep>`.
+   On `post`: `python3 src/owner_notice.py --key <hash> --episode <ep> --message "<FYI>"` queues ONE
+   FYI for the owner's DM, never a room. Only on `sent` (rerun next pass) repeat the pipe with
+   `--write` AND `--commit` (both, or edits are lost), then rerun it with `--ack`. No held list
+   from recall. A room post first asks `src/owner_channel.py --channel <room>`.
    `quiet` + owner active in the last ~30 min → still drop a one-line activity signal.
 6.7. **Failure closure.** Every reported failure ends with the mechanism that prevents its recurrence,
    linked, or the sentence "no mechanism exists, because X". A filed lesson is not a third option.

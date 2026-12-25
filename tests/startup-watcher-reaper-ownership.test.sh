@@ -364,7 +364,7 @@ else
   bad "identity changed before KILL: not escalated, both left alone" \
       "alive=$(kill -0 "$live12" 2>/dev/null && echo yes || echo no) sentinel=$([ -f "$f" ] && echo present || echo gone) ($out)"
 fi
-if printf '%s' "$out" | grep -q 'no longer proves to be this sentinel'"'"'s watcher'; then
+if grep -q 'no longer proves to be this sentinel'"'"'s watcher' <<<"$out"; then
   ok "identity changed before KILL: refusal is the reason, not an earlier return"
 else
   bad "identity changed before KILL: refusal is the reason, not an earlier return" "($out)"

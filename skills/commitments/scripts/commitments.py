@@ -369,7 +369,7 @@ def _surface_owner(rec: dict, room: Optional[str]) -> str:
     argv = [sys.executable, str(REPO / "scripts" / "ask-owner.py"), question, "--context", context]
     for option in options:
         argv += ["--option", option]
-    rc, out = triggers._run(argv + ["--unless-open"], timeout=120)
+    rc, out = triggers._run(argv + ["--acts-on-answer", "self", "--unless-open"], timeout=120)
     if rc == 127:
         return UNCERTAIN
     return SENT if rc == 0 else NOT_SENT

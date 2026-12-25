@@ -31,7 +31,7 @@ ADAPTERS = {
 class TestOwnerContract(unittest.TestCase):
     def test_invocation_is_stdin_safe(self):
         self.assertIn("< /dev/null", SANDBOXED_DELEGATION_CODEX)
-        self.assertIn("--sandbox read-only", SANDBOXED_DELEGATION_CODEX)
+        self.assertIn("confined_codex.py", SANDBOXED_DELEGATION_CODEX)
 
     def test_exit_code_is_not_evidence(self):
         """The quieter half: a hang announces itself, an exit-0 refusal does not."""

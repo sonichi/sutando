@@ -290,5 +290,33 @@ rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" TMUX_HOLD_AFTER_MODEL="$T/hold" TMUX_DIAL
 rm -f "$T/hold" "$T/state/model-switch.json"
 rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" run opus); [ "$rc" = 0 ] && grep -q -- "-l /model opus" "$TMUX_LOG" \
   && ok "70 with the hold named but not set the switch runs as before" || fail "70" "rc=$rc $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+# --- Claude Code echoes an id it does not know as it was typed, with no display name
+UNKNOWN="claude-opus-5-6 and saved as your default for new sessions\n     Claude Code doesn't recognize the model \"claude-opus-5-6\", so it assumes a context window of 1m tokens"
+rc=$(TMUX_ACCEPT_NAME="$UNKNOWN" run claude-opus-5-6); R=$(python3 -c "import json;print(json.load(open('$T/state/model-switch.json'))['model'])" 2>/dev/null)
+[ "$rc" = 0 ] && [ "$R" = "claude-opus-5-6" ] && ok "71 an id the CLI does not know, echoed as typed, is accepted" || fail "71" "rc=$rc R=$R $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+rc=$(TMUX_ACCEPT_NAME="claude-opus-5-65" run claude-opus-5-6 --accept-timeout 1); [ "$rc" = 8 ] && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "72 a longer id's line is not this one's: exit 8, NO record" || fail "72" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 70 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- Claude Code says the model cannot be used: exit 16 with its words, NO record; an older answer for another model is not one
+GONE="❯ /model haiku\n  ⎿  Model 'haiku' is not available for your account.\n────\n❯ \n────\n"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run haiku --accept-timeout 1); [ "$rc" = 16 ] && [ ! -e "$T/state/model-switch.json" ] && grep -q "cannot use 'haiku' here: Model 'haiku' is not available for your account" "$T/err" \
+  && ok "73 a model this account cannot use: exit 16 with the CLI's words, NO record" || fail "73" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run opus --accept-timeout 1); [ "$rc" = 8 ] && ok "74 ...and another model's answer says nothing about this one: exit 8" || fail "74" "rc=$rc $(cat "$T/err")"
+C="$(MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
+[ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list: env over manifest" || fail "75" "'$C' '$D'"
+
+# --- --tell-unsent: 17 only while nothing of the switch was typed
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus --tell-unsent); [ "$rc" = 17 ] && ! grep -q send-keys "$TMUX_LOG" && ok "76 --tell-unsent: a pane that could not be read before the send: exit 17, nothing typed" || fail "76" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus); [ "$rc" = 7 ] && ok "77 ...and without it the exit is 7 as before" || fail "77" "rc=$rc"
+rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "78 a switch typed and not accepted keeps its exit" || fail "78" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
+rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
+
+# --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
+O=""; for v in off on 0 ""; do O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done
+if [ -e "$HERE/.env" ]; then want="off on off $("$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; else want="off on off unset "; fi
+[ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 81 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

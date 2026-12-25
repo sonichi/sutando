@@ -778,6 +778,7 @@ class OwnerQuestion(_Ws):
                                               "Keep waiting=Leave it open",
                                               "Escalate=Ping Pro Dev again now, marked urgent"])
         self.assertIn("--unless-open", argv)
+        self.assertEqual(argv[argv.index("--acts-on-answer") + 1], "self", "the click comes back to this loop")
 
     @staticmethod
     def options(argv):

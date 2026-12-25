@@ -31,7 +31,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))  # src/
 from activity_bus import in_progress
-from delivery.readiness import read_ready_result
+from delivery.readiness import read_ready_result, read_ready_result_with_identity
 from file_lock import locked_file
 from local_task_protocol import (KNOWN_HEADER_KEYS, find_archived_task,  # noqa: E402
                                  find_result,
@@ -70,6 +70,14 @@ def _checked_task_id(task_id) -> "str | None":
     if ".." in tid or not _SAFE_TASK_ID.fullmatch(tid):
         return None
     return tid
+
+
+def read_scanned_result(path: Path, mtime_ns: int) -> "tuple[str, int] | None":
+    """Use a ready body only if it still belongs at the position we scanned."""
+    ready = read_ready_result_with_identity(path)
+    if ready is None or ready.identity.mtime_ns != mtime_ns:
+        return None
+    return ready.body, mtime_ns // 1_000_000_000
 
 
 class TasksView:
@@ -273,55 +281,43 @@ class TasksView:
     def _latest_result(self) -> dict | None:
         # Newest READY one: an unready newest file must not mask the answer
         # behind it, and must not be returned as an empty result either.
-        for p, _ts in self._result_files():
-            body = read_ready_result(p)
-            if body is not None:
-                return {"taskId": p.name.removesuffix(".txt"),
-                        "result": body, "latest": True}
+        for path, mtime_ns in self._result_files():
+            ready = read_scanned_result(path, mtime_ns)
+            if ready is not None:
+                return {"taskId": path.stem, "result": ready[0], "latest": True}
         return None
 
     def _result_files(self) -> "list[tuple[Path, int]]":
-        """(path, integer seconds), newest first by full filesystem precision.
-        Only `task-rtapi-` results: other sources must not leak into this channel.
-
-        Returns the mtime it already read rather than letting callers stat
-        again: archival unlinks a live name, so a second stat can raise on a
-        file that was present a moment earlier, and a caller that has already
-        read the body would lose an answer it holds.
-        """
+        """Runtime result paths and their scan mtimes in nanoseconds, newest first."""
         if not self.results_dir.is_dir():
             return []
         found = []
-        for f in self.results_dir.glob(f"{TASK_PREFIX}*.txt"):
+        for path in self.results_dir.glob(f"{TASK_PREFIX}*.txt"):
             try:
-                st = f.stat()
+                st = path.stat()
             except FileNotFoundError:
-                continue  # archived mid-scan — absent, not an error
+                continue  # archived mid-scan
             if stat_module.S_ISREG(st.st_mode):
-                found.append((f, int(st.st_mtime), st.st_mtime_ns))
-        found.sort(key=lambda entry: entry[2], reverse=True)
-        return [(path, ts) for path, ts, _ns in found]
+                found.append((path, st.st_mtime_ns))
+        found.sort(key=lambda entry: entry[1], reverse=True)
+        return found
 
     # ── task.list_results ────────────────────────────────────────────────────
     def list_results(self, limit: int = 50) -> dict:
         """Every available result (newest first) with a short preview, so a
         client can see what's there without knowing any id. Poll-state is not
         tracked yet — this lists ALL, not only un-fetched."""
-        files = self._result_files()
         out = []
         truncated = False
-        for f, ts in files:
-            body = read_ready_result(f)
-            if body is None:
-                continue  # not an answer yet; listed on a later call
+        for path, mtime_ns in self._result_files():
+            ready = read_scanned_result(path, mtime_ns)
+            if ready is None:
+                continue
             if len(out) >= limit:
                 truncated = True  # a READY result exists past the window
                 break
-            # `ts` comes from enumeration, so archiving between the body read
-            # and here cannot turn a held answer into a FileNotFoundError.
-            out.append({"taskId": f.name.removesuffix(".txt"),
-                        "ts": ts,
-                        "preview": body[:160]})
+            body, ts = ready
+            out.append({"taskId": path.stem, "ts": ts, "preview": body[:160]})
         return {"results": out,
                 **({"truncated": True} if truncated else {})}
 
