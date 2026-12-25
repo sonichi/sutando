@@ -78,6 +78,9 @@ TIMEOUT = TimeoutError("The read operation timed out")
 ODD = type("ReplyWasNoReply", (Exception,), {})("a broken answer, of a kind nobody here knows")
 
 
+one, discord_client = importlib.import_module("discord_one_try"), importlib.import_module("channels.discord.client")
+
+
 def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
@@ -724,7 +727,9 @@ class Discord(Base):
             return types.SimpleNamespace(bot=False, name="owner", create_dm=dm)
 
         async def dm():
-            return types.SimpleNamespace(id=4242)
+            async def put(*args, file=None):
+                self.send(4242, None, "file" if file else "text", os.path.basename(file[1]) if file else args[0])
+            return types.SimpleNamespace(id=4242, send=put)
         db._PROACTIVE_FENCE = None
         self.passes = 20 - passes
         with mock.patch.object(db, "_PROACTIVE_PROVIDER", types.SimpleNamespace(deliver=deliver)), \
@@ -902,6 +907,58 @@ class Discord(Base):
             asyncio.run(db.poll_dm_fallback())
         self.assertEqual((sorted(sent), self.left()), (["answer 1", "answer 2", "answer 3"], []))
 
+    def test_no_more_than_so_many_are_under_way_and_one_that_breaks_harms_no_other(self):
+        for n in (1, 2, 3):
+            (self.tasks / f"task-{n}.txt").write_text(f"id: task-{n}\nsource: voice\naccess_tier: owner\ntask: hi\n")
+            (self.results / f"task-{n}.txt").write_text("" if n == 2 else f"answer {n}")
+            os.utime(self.results / f"task-{n}.txt", (self.now - 100,) * 2)
+        with mock.patch.object(db, "FORWARDS_MAX", 0):
+            self.life("script", 3)
+        self.assertEqual(self.said(), [])
+        with mock.patch.object(db, "_forward", mock.AsyncMock(side_effect=OSError("broke"))):
+            self.life("script", 3)
+        self.assertEqual((self.said(), db._FORWARDS), ([], {}))
+        self.life("script", 3)
+        self.assertEqual((sorted(self.said()), self.left()), (["answer 1", "answer 3"], []), "an empty one is dropped")
+
+    def test_a_file_that_is_refused_after_the_text_ends_it(self):
+        self.broken = lambda kind, what: http(413) if kind == "file" else None
+        for way in ("own", "answer", "channel"):
+            with self.subTest(way=way):
+                self.setUp()
+                self.broken = lambda kind, what: http(413) if kind == "file" else None
+                self.way(way, f"The answer\n[file: {self.ws / 'plan.pdf'}]")
+                with mock.patch.object(db, "_is_path_sendable", lambda p: True):
+                    self.life(way, 8)
+                self.assertEqual((self.said().count("The answer"), len([k for k in self.kept() if "The answer" in k])), (1, 1))
+                self.assertIn("Part of my last message", self.told()[0])
+
+    def test_an_answer_that_is_there_is_delivered_even_if_the_note_about_it_breaks(self):
+        self.way("answer")
+        with mock.patch.object(db, "_emit_channel", side_effect=RuntimeError("log")):
+            self.life("answer", 4)
+        self.assertEqual((self.said(), self.left(), self.kept()), (["The answer"], [], []))
+
+    def test_an_answer_quotes_the_question_or_goes_without_after_a_plain_no_only(self):
+        for error, copies, told in ((http(400), 2, False), (http(502), 1, True)):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                self.way("answer")
+                (self.tasks / "task-1.txt").write_text("id: task-1\nsource: discord\ntask: hi\n")
+                tries = []
+
+                def broken(kind, what, error=error, tries=tries):
+                    if what == "The answer":
+                        tries.append(1)
+                        return error if len(tries) == 1 else None
+                    return None
+                self.broken = broken
+                with mock.patch.object(db, "_anchor_from_task_file", lambda _id: 7), \
+                        mock.patch.object(db.discord, "HTTPException", type(error), create=True), \
+                        mock.patch.object(db.discord, "MessageReference", lambda **k: k, create=True):
+                    self.life("answer", 5)
+                self.assertEqual((len(tries), any("couldn't confirm" in w for w in self.told())), (copies, told))
+
     def discord_tries(self, way, fails, seconds, restart_every, nap=0):
         """A message that fails each time, for so long: when it was tried, and what became of it."""
         self.setUp()
@@ -1062,6 +1119,65 @@ class DmResult(unittest.TestCase):
         self.assertEqual((self.codes(no), db.DM_RESULT[self.codes(no)]), (5, um.Fate.REFUSED))
         self.assertEqual(self.codes(unknown), 4)
         self.assertEqual((self.codes(yes, no), self.codes(yes, unknown), self.codes(yes, yes, no, files=1)), (3, 3, 3))
+
+    def test_a_message_that_was_never_offered_has_a_code_of_its_own(self):
+        dm = load("dm-result")
+        offline = types.SimpleNamespace(send_message=lambda *a: discord_client.DiscordRestClient("t", transport=refuse).send_message("2", {"content": "x"}))
+
+        def refuse(*_a, **_k):
+            raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+        good = {"_load_token": lambda: "t", "_resolve_owner_id": lambda t: "1", "_open_dm_channel": lambda *a: "2", "_client": lambda t: offline}
+        for broken in ({"_load_token": lambda: ""}, {"_resolve_owner_id": lambda t: ""}, {"_open_dm_channel": mock.Mock(side_effect=OSError)}, {}):
+            ended = []
+            with mock.patch.multiple(dm, **{**good, **broken}), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(dm.send_dm("hello", ended))
+                self.assertEqual(ended, [dm.NOT_OFFERED])
+                self.assertFalse(dm.send_dm("hello"))
+        self.assertIs(db.DM_RESULT[dm.NOT_OFFERED], um.Fate.NO_CONNECTION)
+
+    def test_a_connection_that_was_never_made_is_a_plain_no(self):
+        def refuse(*_a, **_k):
+            raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+        client = discord_client.DiscordRestClient("t", transport=refuse)
+        receipt, status, body = client.send_message_with_response("2", {"content": "x"})
+        self.assertEqual((receipt.outcome.name, receipt.detail, status, body), ("NOT_DELIVERED", discord_client.NEVER_LEFT, None, None))
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertEqual(client.upload_files("2", {"content": "x"}, [("plan.txt", b"x")]).detail, discord_client.NEVER_LEFT)
+        client = discord_client.DiscordRestClient("t", transport=mock.Mock(side_effect=TIMEOUT))
+        self.assertEqual(client.send_message("2", {"content": "x"}).outcome.name, "OUTCOME_UNKNOWN")
+        with self.assertRaises(ConnectionRefusedError) as never:
+            db.discord_proactive_send.deliver_text(types.SimpleNamespace(deliver=lambda *a: receipt), "2", "x", "id", lambda text: [text])
+        self.assertIs(um.fate(0, never.exception), um.Fate.NO_CONNECTION)
+
+
+class OneTry(unittest.TestCase):
+    def test_a_second_post_within_one_send_does_not_go_out(self):
+        """The hooks alone; tests/discord-bridge-killed.test.py runs them in the real library."""
+        def asks(method="POST", path="/api/v10/channels/1/messages"):
+            return one._starts(None, None, types.SimpleNamespace(method=method, url=types.SimpleNamespace(path=path)))
+
+        def answered(status):
+            return one._ended(None, None, types.SimpleNamespace(response=types.SimpleNamespace(status=status)))
+
+        async def send(*steps):
+            for step in steps:
+                await step
+            return "sent"
+
+        def post(*steps):
+            return asyncio.run(one.post(types.SimpleNamespace(send=send), *steps))
+        self.assertEqual(post(asks("GET", "/api/v10/users/1"), asks("GET", "/api/v10/users/1"), asks()), "sent")
+        self.assertEqual(post(asks(), answered(429), asks()), "sent", "a plain no may be followed by another try")
+        with self.assertRaises(one.SendNotRepeated) as stopped:
+            post(asks(), answered(502), asks())
+        self.assertIs(um.fate(0, stopped.exception), um.Fate.UNCONFIRMED)
+        asyncio.run(send(asks(), answered(502), asks()))        # not one of the bridge's sends: left alone
+        with mock.patch.dict(sys.modules, {"aiohttp": None}):
+            self.assertIsNone(one.trace())
+        hooks = types.SimpleNamespace(on_request_start=[], on_request_end=[])
+        with mock.patch.dict(sys.modules, {"aiohttp": types.SimpleNamespace(TraceConfig=lambda: hooks)}):
+            self.assertIs(one.trace(), hooks)
+        self.assertEqual((hooks.on_request_start, hooks.on_request_end), ([one._starts], [one._ended]))
 
 
 class Rule(unittest.TestCase):

@@ -2,7 +2,7 @@
 """Slack's own client posts a message once: after a cut connection it does not post it again by itself, and it still
 asks again where nothing is posted. The real slack_sdk against a stand-in for Slack on this computer.
 
-Run: python3 tests/slack-posts-once.test.py     (skipped without slack_sdk)
+Run: python3 tests/slack-posts-once.test.py     (the part with the real client is skipped without slack_sdk)
 """
 from _helpers.hermetic_env import isolate_os_environ
 
@@ -19,6 +19,7 @@ import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
@@ -80,6 +81,25 @@ class Wiring(unittest.TestCase):
         self.assertIn('_srd.ask_slack_once(getattr(built, "client", None))', (REPO / "src" / "slack-bridge.py").read_text())
         srd.ask_slack_once(types.SimpleNamespace())
         srd.ask_slack_once(None)
+
+    def test_only_the_calls_that_post_lose_the_second_try(self):
+        """With a stand-in for the library's handler, so it also runs where slack_sdk is missing."""
+        class Again:
+            def _can_retry(self, *, state, request, response=None, error=None):
+                return True
+        other = object()
+        client = types.SimpleNamespace(retry_handlers=[other, Again()])
+        modules = {"slack_sdk": types.ModuleType("slack_sdk"), "slack_sdk.http_retry": types.ModuleType("slack_sdk.http_retry"),
+                   "slack_sdk.http_retry.builtin_handlers": types.SimpleNamespace(ConnectionErrorRetryHandler=Again)}
+        with mock.patch.dict(sys.modules, modules):
+            srd.ask_slack_once(client)
+            srd.ask_slack_once(types.SimpleNamespace())
+        self.assertEqual((client.retry_handlers[0], len(client.retry_handlers)), (other, 2))
+        for call, again in (("chat.postMessage", False), ("files.completeUploadExternal", False), ("conversations.open", True)):
+            request = types.SimpleNamespace(url=f"https://slack.example/api/{call}?x=1")
+            self.assertIs(client.retry_handlers[1]._can_retry(state=None, request=request), again, call)
+        with mock.patch.dict(sys.modules, {**modules, "slack_sdk.http_retry.builtin_handlers": None}):
+            srd.ask_slack_once(client)
 
 
 if __name__ == "__main__":
