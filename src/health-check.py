@@ -9440,14 +9440,18 @@ def check_message_marks() -> dict:
     results = WORKSPACE_DIR / "results"
     if not results.is_dir():
         return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
-    from proactive_recovery import why_no_mark
-    why = why_no_mark(results)
-    if not why:
+    from proactive_recovery import try_a_mark
+    why, sure = try_a_mark(results)
+    if not why and (sure or os.name == "nt"):
         return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
+    if not why:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that cannot flush folders, as some network folders. The bridges send as "
+                          "usual, but after a power cut a message may come twice"}
     return {"name": "message-marks", "status": "warn",
-            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). A full disk, or a "
-                      "network folder that cannot link files or flush folders; each message waits up to a day and is "
-                      "then kept in results/undelivered/"}
+            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). The disk may "
+                      "be full, read-only or damaged, or unable to link files; each message waits up to a day and is then "
+                      "kept in results/undelivered/"}
 
 
 def check_proactive_quarantine() -> dict:

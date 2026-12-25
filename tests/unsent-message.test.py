@@ -118,6 +118,20 @@ def while_connecting(error):
 CONNECTING = while_connecting(OSError(errno.ENETUNREACH, "unreachable")), while_connecting(TimeoutError("timed out"))
 
 
+@contextlib.contextmanager
+def folders_answer(code):
+    """Every flush of a folder is answered with this error; files are flushed as usual."""
+    import stat
+    real = os.fsync
+
+    def sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, "the system's answer")
+        real(fd)
+    with mock.patch.object(os, "fsync", sync):
+        yield
+
+
 def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
@@ -738,16 +752,39 @@ class Chat:
                     self.assertIn("task-1" if not own else f"proactive-brief.to-{self.name}", gone)
                     self.assertEqual((self.marks(), self.said()), ([], ["The answer"] if error is None else [UNSURE if error is TIMEOUT else um.given_up(self.name)]))
 
-    def test_where_no_folder_can_ever_be_flushed_the_person_hears_of_it_after_a_day(self):
+    def test_where_folders_cannot_be_flushed_messages_go_out_as_usual(self):
+        """The system says that there is no such thing: twice after a power cut does less harm than silence."""
         for own in (False, True):
-            with self.subTest(own_message=own), mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EINVAL, "Invalid argument")):
+            for code in sorted({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}):
+                with self.subTest(own_message=own, code=errno.errorcode[code]), folders_answer(code):
+                    self.setUp()
+                    self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                    self.run_for(60)
+                    self.assertEqual((self.said(), self.tried, self.left(), self.marks(), pr._UNSETTLED), (["The answer"], 1, [], [], {}))
+                    self.assertEqual(pr.try_a_mark(self.results), ("", False))
+
+    def test_a_folder_that_fails_to_be_flushed_holds_the_message(self):
+        for own in (False, True):
+            for code in (errno.EIO, errno.ENOSPC, errno.EROFS):
+                with self.subTest(own_message=own, code=errno.errorcode[code]):
+                    self.setUp()
+                    self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                    with folders_answer(code):
+                        self.run_for(300)
+                        self.assertEqual((self.said(), self.tried), ([], 0))
+                    self.run_for(600)
+                    self.assertEqual((self.said(), self.tried), (["The answer"], 1))
+
+    def test_where_flushing_a_folder_always_fails_the_person_hears_of_it_after_a_day(self):
+        for own in (False, True):
+            with self.subTest(own_message=own), folders_answer(errno.EIO):
                 self.setUp()
                 self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
                 self.run_for(um.RETRY_FOR_S - 600)
                 self.assertEqual((self.tried, self.kept()), (0, []), "it waits")
                 self.run_for(3600)
                 self.assertEqual((self.said(), self.tried, [k for k in self.kept() if "The answer" in k]), ([um.given_up(self.name)], 1, ["The answer"]))
-                self.assertIn("Invalid argument", pr.why_no_mark(self.results))
+                self.assertIn("answer", pr.try_a_mark(self.results)[0])
 
     def test_the_line_about_a_dedup_report_is_owed_too(self):
         self.answer("task-1", "[deduped: task-2]")
@@ -864,6 +901,7 @@ class Discord(Base):
         (self.tasks / "task-1.txt").write_text("id: task-1\nsource: voice\naccess_tier: owner\ntask: hi\n")
         self.result = self.results / "task-1.txt"
         self.passes = 0
+        db.pending_replies.clear()      # an answer the test before left waiting is not this one's
 
         async def put(*args, file=None):
             self.send(77, None, "file" if file else "text", os.path.basename(file[1]) if file else args[0])
@@ -1098,6 +1136,19 @@ class Discord(Base):
                     whys = [w for w in self.told() if "Result delivery failed" in w]
                     self.assertEqual((len(asked), len(lines), len(whys)), (1, 1, way == "answer" and not restarted), self.told())
                     self.assertEqual([m for m in self.marks() if "not-sent" not in m.name], [])
+
+    def test_folders_that_cannot_be_flushed_and_those_that_fail(self):
+        for way in self.ROUTES:
+            for code, goes in ((errno.EINVAL, True), (errno.EIO, False)):
+                with self.subTest(way=way, code=errno.errorcode[code]), folders_answer(code):
+                    self.setUp()
+                    self.way(way)
+                    if way == "own":
+                        self.own(passes=3)
+                    else:
+                        # The script notes its send itself.
+                        self.life(way, 6, self.script if goes else lambda argv, **_: subprocess.CompletedProcess(argv, 6, "", ""))
+                    self.assertEqual((self.said().count("The answer"), self.told()), (int(goes), []))
 
     def test_two_lines_about_one_answer_are_each_written_once(self):
         """Asked in a channel: a line there, and one for the owner. The second cannot be written at first."""
@@ -1912,11 +1963,11 @@ class Rule(unittest.TestCase):
                 pr.settle_rest()
                 self.assertEqual(([p.name for p in Path(d).iterdir()], list((Path(d) / pr._MARKS).iterdir())), ([pr._MARKS], []))
 
-    def test_why_no_mark_leaves_nothing_behind(self):
+    def test_trying_a_mark_leaves_nothing_behind(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual((pr.why_no_mark(d), os.listdir(d)), ("", []))
+            self.assertEqual((pr.try_a_mark(d), os.listdir(d)), (("", os.name != "nt"), []))
             with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
-                self.assertIn("Operation not supported", pr.why_no_mark(d))
+                self.assertIn("Operation not supported", pr.try_a_mark(d)[0])
             self.assertEqual(os.listdir(d), [])
 
     def test_whether_the_next_part_may_go(self):

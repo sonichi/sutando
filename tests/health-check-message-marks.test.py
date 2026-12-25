@@ -29,11 +29,13 @@ class MessageMarks(unittest.TestCase):
             self.assertEqual(hc.check_message_marks()["status"], "ok", "no results folder")
             (Path(d) / "results").mkdir()
             self.assertEqual((hc.check_message_marks()["status"], list((Path(d) / "results").iterdir())), ("ok", []))
-            with mock.patch.object(proactive_recovery, "flush_folder", side_effect=OSError(errno.EINVAL, "Invalid argument")):
-                row = hc.check_message_marks()
-            self.assertEqual((row["name"], row["status"]), ("message-marks", "warn"))
-            for words in ("Invalid argument", "up to a day", "undelivered"):
-                self.assertIn(words, row["detail"])
+            for effect, words in (({"side_effect": OSError(errno.EIO, "Input/output error")}, ("Input/output error", "send nothing", "up to a day", "undelivered")),
+                                  ({"return_value": False}, ("cannot flush folders", "send as usual", "may come twice"))):
+                with mock.patch.object(proactive_recovery, "flush_folder", **effect):
+                    row = hc.check_message_marks()
+                self.assertEqual((row["name"], row["status"]), ("message-marks", "warn"))
+                for word in words:
+                    self.assertIn(word, row["detail"])
 
     def test_it_is_one_of_the_checks(self):
         self.assertIn("checks.append(check_message_marks())", (SRC / "health-check.py").read_text())

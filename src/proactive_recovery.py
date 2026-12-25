@@ -12,6 +12,7 @@ In the same folder `unsent_message.Tries` keeps how long a message has been trie
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
@@ -114,13 +115,23 @@ def write_flushed(target: Path, text: str, place) -> None:
     flush_folder(target.parent)
 
 
-def flush_folder(folder: Path) -> None:
-    """Windows cannot flush a folder: there a new name may be lost in a power cut."""
+# What a system answers that has no such thing for a folder, as some network folders; every other error is a failure.
+_NO_FOLDER_FLUSH = frozenset(getattr(errno, name, errno.EINVAL) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"))
+
+
+def flush_folder(folder: Path) -> bool:
+    """False where folders cannot be flushed at all, as on Windows: there a new name may be lost in a power cut, so a
+    message may come twice after one. That does less harm than holding all of them. Raises OSError when it failed."""
     if os.name == "nt":
-        return
+        return False
     fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
+        return True
+    except OSError as exc:
+        if exc.errno in _NO_FOLDER_FLUSH:
+            return False
+        raise
     finally:
         os.close(fd)
 
@@ -169,7 +180,8 @@ def settle(path: Path) -> bool:
     except FileNotFoundError:       # the whole folder is gone, and the mark with it
         gone = True
     except OSError as exc:
-        print(f"  [unsent] {Path(path).name}: its mark stays until its folder is flushed: {exc}", flush=True)
+        if mark not in _UNSETTLED:
+            print(f"  [unsent] {Path(path).name}: its mark stays until its folder is flushed: {exc}", flush=True)
         gone = False
     if gone:
         _UNSETTLED.pop(mark, None)
@@ -183,16 +195,16 @@ def settle_rest() -> None:
         settle(path)
 
 
-def why_no_mark(results_dir: Path) -> str:
-    """For the health check: why no send can be noted here, tried on a file of its own; "" when one can."""
+def try_a_mark(results_dir: Path) -> "tuple[str, bool]":
+    """For the health check, tried on a file of its own: why no send can be noted here, "" when one can; and whether the
+    note surely outlives a power cut."""
     folder = Path(results_dir) / _MARKS
     probe = (folder if folder.is_dir() else Path(results_dir)) / f".probe-{os.getpid()}"
     try:
         write_flushed(probe, "", os.link)
-        flush_folder(Path(results_dir))
-        return ""
+        return "", flush_folder(Path(results_dir))
     except OSError as exc:
-        return f"{type(exc).__name__}: {exc.strerror or exc}"
+        return f"{type(exc).__name__}: {exc.strerror or exc}", False
     finally:
         with contextlib.suppress(OSError):
             probe.unlink(missing_ok=True)
