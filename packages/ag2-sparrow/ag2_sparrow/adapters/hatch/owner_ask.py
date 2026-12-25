@@ -496,7 +496,7 @@ def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "
             return {"state": "answered already"}
         record = _read_again(cfg, result_dir, task_dir, tid, instance)
         if record["state"] != "approved" or run_out(record):
-            return record
+            return {**record, "state": "run out"} if run_out(record) else record
         record = {**record, "state": "used", "used_at": time.time()}
         task_hold.write_ask(result_dir, tid, record)
     return {**record, "spent": True}

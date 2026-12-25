@@ -1638,6 +1638,39 @@ class EveryState(Base):
         path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
         self.assertTrue(self.items()[TID]["held"], "the worker is not told to do it again")
 
+    def test_two_waiting_questions_keep_their_order_when_the_clock_is_put_right(self):
+        month = 30 * 24 * 3600
+        for older, younger in (("task-1784700000900", TID), (TID, "task-1784700000900")):
+            with self.subTest(older=older):
+                self.setUp()
+                self.wait_for_room(older, younger)
+                for n, tid in enumerate((older, younger)):
+                    record = task_hold.read_ask(self.results, tid)
+                    task_hold.write_ask(self.results, tid, {**record, "at": time.time() + month + 600 * n,
+                                                            "not_before": record["not_before"] + month})
+                self.space.full = False
+                for n in (1, 2, 3):
+                    self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+                self.assertEqual([task_hold.read_ask(self.results, t).get("question_id") for t in (older, younger)], ["q_1", "q_2"])
+
+    def test_a_yes_that_ran_out_is_not_called_approved(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        now = time.time()
+        err = io.StringIO()
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 120), contextlib.redirect_stderr(err):
+            code = cli.main(["approved", str(self.results / f"{TID}.txt")])
+        self.assertEqual(code, cli.REPLY_NOT_POSTED)
+        self.assertNotIn("is approved", err.getvalue())
+
+    def test_the_line_of_a_hold_from_a_clock_that_was_ahead_is_kept_for_later(self):
+        self.hold()
+        path = self.results / task_hold.HOLD_DIR / f"{TID}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        veto = task_hold.line_veto(self.results, TID, 0)
+        self.assertTrue(veto is None or isinstance(veto, task_hold.Defer), veto)
+
 
 class Answers(Base):
     def setUp(self):
