@@ -436,6 +436,48 @@ class NearestReset(Base):
                                        lambda e: qr.record_from_usage_report(e, week, T0, 1800), identity=None))
         self.assertEqual(ls.quota_resets(self.ws, [key("B")], T0 + 60)[1], {})
 
+    def _report_on(self, which, percent, at, reset=86400, **block):
+        """File a weekly_all report under `which` read `at` seconds after T0; `block` overrides its fields."""
+        import quota_record as qr
+        row = {"kind": "weekly_all", "percent": percent, "resets_at": None if reset is None else qr.iso(T0 + reset)}
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [row]}})
+        path = qr.quota_path(self.ws)
+
+        def build(seed):
+            rec = qr.record_from_usage_report(seed, week, T0 + at, 1800)
+            if rec is None:  # the writer itself refused it
+                return seed or None
+            rec[qr.USAGE_REPORT] = {k: v for k, v in {**rec[qr.USAGE_REPORT], **block}.items() if v is not None}
+            return rec
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def _used_up_stays(self):
+        self.assertIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0 + 60)[1])
+
+    def test_an_unknown_or_different_report_never_clears_a_used_up_account(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=100.0)
+        self._report_on("B", 36, -120)                              # older than the stored figure
+        self._used_up_stays()
+        self._report_on("B", 36, 0, reset=2 * 86400)                # another week's end: another account's
+        self._used_up_stays()
+        self._report_on("B", 36, 0, reset=None)                     # no reset time
+        self._used_up_stays()
+        self._report_on("B", 36, 0, read_at=None)                   # no read time
+        self._used_up_stays()
+        self._report_on("B", 36, 0, stale_after_s=None)             # no stale bound
+        self._used_up_stays()
+        self._report_on("B", 36, 0, read_at="not a time")
+        self._used_up_stays()
+
+    def test_a_report_filed_for_another_account_does_not_clear_this_one(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=100.0)
+        self.quota("C", weekly=86400, used=20.0)
+        self._report_on("C", 5, 0)                                  # same reset time, other account
+        self._used_up_stays()
+        self.assertEqual(ls.quota_resets(self.ws, [key("B"), key("C")], T0 + 60)[1].keys(), {key("B")})
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
