@@ -563,8 +563,8 @@ class RecoveryTest(unittest.TestCase):
         gw._post_ready_results(inflight)
         self.assertEqual(len(list(self.tasks.rglob('*.txt'))), 3)
         self.assertNotIn(HOLDER, self.server.accepted)
-        for tid in ('task-duplicate1', 'task-duplicate2'):
-            self.assertEqual(self.server.accepted[tid]['body'], dedup_recovery.NOT_CONFIRMED)
+        short, whole = sorted(self.server.accepted[tid]['body'] for tid in ('task-duplicate1', 'task-duplicate2'))
+        self.assertEqual((whole, whole.partition(" If you")[0]), (dedup_recovery.NOT_CONFIRMED, short), "asked to send again once")
         self.assertTrue(undelivered_quarantine.find_quarantined(self.results, HOLDER))
 
     def test_concurrent_decisions_wait_for_one_holder(self):

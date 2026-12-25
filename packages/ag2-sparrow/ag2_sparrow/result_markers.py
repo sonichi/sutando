@@ -514,6 +514,14 @@ def task_user_id(task_text: str | None) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def asker_and_place(task_text: str | None) -> tuple[str, str]:
+    """Who asked, and in which conversation; "" for what the task does not say."""
+    text = task_text or ""
+    who, room = _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
+    place = task_channel_id(text) or (room.group(1) if room else "")
+    return (who.group(1) if who else task_user_id(text) or ""), f"{task_source(text) or ''} {place}"
+
+
 def asker_is_agent(task_text: str | None) -> bool:
     """Whether an agent, not a person, asked this. The bridge's own headers say it: the sender's kind, the count of
     agent messages in a row, or the room's roster. Only where none of them does, the account's name decides."""
@@ -524,11 +532,13 @@ def asker_is_agent(task_text: str | None) -> bool:
     who = asked_by.group(1) if asked_by else task_user_id(text)
     if not who:
         return False
-    agents, members = (re.split(r"[,\s]+", m.group(1)) if (m := _TASK_ROSTER_RE[k].search(text)) else []
+    agents, members = (m.group(1) if (m := _TASK_ROSTER_RE[k].search(text)) else ""
                        for k in ("room_agent_members", "room_members"))
-    if who in agents:
+    if who in re.split(r"[,\s]+", agents):
         return True
-    return not (agents and who in members) and _AGENT_NAME_RE.fullmatch(who) is not None
+    # A list that ends in "(+3 more)" is cut: who is not on it may still be an agent.
+    whole = agents and not re.search(r"\(\+\d+ more\)", agents)
+    return not (whole and who in re.split(r"[,\s]+", members)) and _AGENT_NAME_RE.fullmatch(who) is not None
 
 
 def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> str | None:

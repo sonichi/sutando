@@ -11,8 +11,8 @@ edge makes the policy testable without a live bridge.
 """
 from __future__ import annotations
 
+import hashlib
 import os
-import re
 import sys
 import time
 import uuid
@@ -24,6 +24,7 @@ try:  # pragma: no cover - exercised by whichever context imports it
     from .local_task_protocol import (
         find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from .result_markers import (
+        asker_and_place,
         asker_is_agent,
         build_requeued_task,
         dedup_cross_channel_target,
@@ -41,6 +42,7 @@ except ImportError:  # pragma: no cover - flat src/ import path
     from local_task_protocol import (
         find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from result_markers import (
+        asker_and_place,
         asker_is_agent,
         build_requeued_task,
         dedup_cross_channel_target,
@@ -62,7 +64,6 @@ __all__ = [
     "report_disposition",
     "shown_holder",
     "report_record",
-    "about_words",
     "NO_ANSWER_FOUND",
     "SOMEBODY_ELSES",
     "ANOTHER_CHATS",
@@ -82,19 +83,38 @@ NOT_CONFIRMED = ("I can't confirm that you got an answer to your message. I put 
                  f"{_IF_NOT_SEEN}")
 
 
-def _for_asker(line: str, task_text) -> str:
-    """An agent would send its message again at once, as a new task that no limit counts: it is not asked to."""
-    return line.replace(f" {_IF_NOT_SEEN}", "").replace(f" {_AGAIN}", "") if asker_is_agent(task_text) else line
+# The same person in the same conversation is asked to send again once in this time, however many of theirs go wrong.
+ASK_AGAIN_EVERY_S = 3600.0
+_ASKED_DIR = ".asked-again"
 
 
-def about_words(line: str, task_text, limit: int = 60) -> str:
-    """`line` with the first words of the message it is about, for a place where it can't be a reply. The words go to
-    their own writer; no marker, mention or format in them survives."""
-    said = re.search(r"^task:[ \t]*(?:\[[^\]\n]*\][ \t]*)?(.*)$", task_text or "", re.MULTILINE)
-    words = " ".join(re.sub(r"[\[\]<>`*_~|\"]", " ", said.group(1)).split()) if said else ""
-    if len(words) > limit:
-        words = f"{words[:limit].rsplit(' ', 1)[0]}…"
-    return f'About "{words}": {line}' if words else line
+def _may_ask_again(results_dir: Path, task_id: str, task_text) -> bool:
+    """Whether this line may ask for the message once more. Each resend is a task of its own, so this alone ends a
+    circle with an agent nobody knows to be one. What cannot be noted is not asked."""
+    key = hashlib.sha256("\n".join(asker_and_place(task_text)).encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    folder, now = results_dir / _ASKED_DIR, time.time()
+    note = folder / key
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.iterdir():
+            if not 0 <= now - old.stat().st_mtime < ASK_AGAIN_EVERY_S:
+                old.unlink(missing_ok=True)
+        try:
+            with open(note, "x", encoding="utf-8") as f:
+                f.write(task_id)
+        except FileExistsError:
+            return note.read_text(encoding="utf-8") == task_id      # the same line, tried again
+    except OSError as e:
+        print(f"dedup {task_id}: not asked to send again, it could not be noted ({e})", file=sys.stderr)
+        return False
+    return True
+
+
+def _line_for(line: str, results_dir, task_id: str, task_text) -> str:
+    """An agent would send its message again at once: it is not asked to, and nobody is asked twice in an hour."""
+    if asker_is_agent(task_text) or not _may_ask_again(Path(results_dir), task_id, task_text):
+        return line.replace(f" {_IF_NOT_SEEN}", "").replace(f" {_AGAIN}", "")
+    return line
 
 
 def shown_holder(holder_id) -> str:
@@ -178,7 +198,7 @@ def plan_dedup_recovery(
     # `find_result` refuses a malformed id, so recovery would read "delivered
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):
-        return "report", _for_asker(NO_ANSWER_FOUND, orig_text)
+        return "report", _line_for(NO_ANSWER_FOUND, results_dir, task_id, orig_text)
     holder = resolve_holder_id(Path(tasks_dir), task_id, holder)
     holder_text = _read(find_result(Path(results_dir), holder)) if holder else None
 
@@ -202,16 +222,16 @@ def plan_dedup_recovery(
                           and task_source(orig_text) == task_source(holder_task)
                           and same_route)
             if not compatible:
-                return "report", _for_asker(NOT_CONFIRMED, orig_text)
+                return "report", _line_for(NOT_CONFIRMED, results_dir, task_id, orig_text)
             if state == "accepted":
                 return "honour", None
             if state == "pending":
                 return "wait", holder
-            return "report", _for_asker(NOT_CONFIRMED, orig_text)
+            return "report", _line_for(NOT_CONFIRMED, results_dir, task_id, orig_text)
     if decision == "honour" and not (cross_channel or cross_sender):
         return "honour", None
     if dedup_requeue_count(orig_text) >= 1:
-        return "report", _for_asker(line, orig_text)
+        return "report", _line_for(line, results_dir, task_id, orig_text)
 
     if (decision == "requeue" or cross_channel or cross_sender) and orig_text:
         body = build_requeued_task(
@@ -237,10 +257,10 @@ def plan_dedup_recovery(
         except OSError:
             # Cannot re-ask; fall through to telling the asker rather than
             # silently archiving against a delivery that never happened.
-            return "report", _for_asker(line, orig_text)
+            return "report", _line_for(line, results_dir, task_id, orig_text)
         return "requeue", new_task_id
 
-    return "report", _for_asker(line, orig_text)
+    return "report", _line_for(line, results_dir, task_id, orig_text)
 
 
 def _find_task(tasks_dir: Path, task_id: str) -> "Path | None":

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -213,6 +214,7 @@ class RelayFold(_Bridge):
             for accepted in (True, False):
                 n += 1
                 with self.subTest(name, accepted=accepted):
+                    shutil.rmtree(gw.RESULTS_DIR / dedup_recovery._ASKED_DIR, ignore_errors=True)    # each on its own
                     holder_id, asker_id = f"ask-holder-{n}", f"ask-asker-{n}"
                     holder = self.holder(holder_id, accepted, **holder_kw)
                     asker = self.serve(relay_ask(asker_id, **asker_kw))

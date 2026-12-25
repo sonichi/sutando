@@ -167,7 +167,7 @@ def _is_discord_channel_id(value: str) -> bool:
     """A snowflake, so a Telegram chat id or a Matrix room id can never be
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
-from result_markers import parse_markers, has_skip_action  # noqa: E402
+from result_markers import parse_markers, asker_is_agent, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
@@ -589,6 +589,14 @@ async def _as_a_reply(post, channel, words: str, message_id) -> None:
             raise
         print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
         await post(channel, words)
+
+
+def _asked_by_agent(task_id: str) -> bool:
+    found = find_task_file(TASKS_DIR, task_id)
+    try:
+        return found is not None and asker_is_agent(found.read_text(errors="replace"))
+    except OSError:
+        return False
 
 
 def _dedup_recover(task_id: str, holder_id, channel_id):
@@ -5101,12 +5109,14 @@ async def poll_results():
                         send = _answer_send(task_id, channel, result_file, tier=_guard_tier)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
+                            # A bridge takes a reply to its own message as addressed to it, also from a bot.
+                            _line_anchor = None if _asked_by_agent(task_id) else source_message_anchor
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
                                 save_pending_replies()
                             elif _act == "report" and send.start():
-                                await _as_a_reply(discord_one_try.post, channel, _pl, source_message_anchor)
+                                await _as_a_reply(discord_one_try.post, channel, _pl, _line_anchor)
                                 _delivered = True
                                 print(f"  [dedup] {report_record(task_id, _skip.extra, _pl)}", flush=True)
                         except Exception as e:

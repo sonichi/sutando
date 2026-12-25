@@ -178,19 +178,6 @@ class AsAReply(unittest.TestCase):
             H._seed(tg, td, "", H.ORIG + "source_message_id: 7\n")
             self.assertIsNone(tg._asked_in(H.TID))
 
-    def test_slack_quotes_the_message_where_there_is_no_thread(self):
-        sl = H._load("_rr_slack_words", "slack-bridge.py")
-        for thread, want in ((None, f'About "What is AG2Space?": {NO_ANSWER_FOUND}'), ("1.1", NO_ANSWER_FOUND)):
-            with self.subTest(thread=thread), tempfile.TemporaryDirectory() as td:
-                H._seed(sl, td, "", H.ORIG + "dedup_requeue_count: 1\n")
-                said, out = [], io.StringIO()
-                with mock.patch.object(sl, "_send_reply", lambda _c, _t, words, **_k: said.append(words) or True), \
-                        contextlib.redirect_stdout(out):
-                    self.assertEqual(sl._dedup_recover(H.TID, H.HOLDER, {"channel": "D1", "thread_ts": thread}), "archive")
-                self.assertEqual(said, [want])
-                self.assertNotIn("What is AG2Space", out.getvalue(), "nobody's words in the log")
-        self.assertEqual(sl._task_text("task-none"), "")
-
 
 class DiscordRealLoop(unittest.TestCase):
     """The production async branch, one pass, with a send that really fails."""
@@ -271,6 +258,19 @@ class DiscordRealLoop(unittest.TestCase):
             self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False,
                            orig="source_message_id: 42\n" + H.ORIG + "dedup_requeue_count: 1\n")
         self.assertEqual(asked, [(NO_ANSWER_FOUND, 42)])
+
+    def test_the_line_does_not_wake_the_agent_that_asked(self):
+        asked = []
+
+        async def reply(_post, _channel, words, message_id):
+            asked.append((words, message_id))
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(self.db, "_as_a_reply", reply):
+            self.db.pending_reply_anchors.clear()
+            self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False,
+                           orig="source_message_id: 42\nsender_kind: agent\n" + H.ORIG + "dedup_requeue_count: 1\n")
+            (self.db.TASKS_DIR / "task-folder.txt").mkdir()
+            self.assertFalse(self.db._asked_by_agent("task-folder"))
+        self.assertEqual([m for _w, m in asked], [None])
 
     def test_a_failed_report_retains_both_files(self):
         """The defect: the send raised and the question was archived regardless."""

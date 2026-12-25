@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import ast
 import io
+import os
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -20,7 +23,6 @@ sys.path.insert(0, str(REPO / "src"))
 from dedup_recovery import (  # noqa: E402
     ANOTHER_CHATS,
     NO_ANSWER_FOUND,
-    about_words,
     plan_dedup_recovery,
 )
 
@@ -182,6 +184,7 @@ class PlanTest(unittest.TestCase):
                                (f"user_id: {ann}\nroom_agent_members: @b.agent:x, {ann}\nroom_members: {ann}\n", True),
                                (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {dot}, {ann}\n", False),
                                (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {ann}\n", True),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x (+3 more)\nroom_members: {dot}, {ann}\n", True),
                                (f"user_id: {ann}\nasked_by: {dot}\n", True), (f"user_id: {dot}\nasked_by: {ann}\n", False)):
             for holder, state in (("", None), ("../x", None), (HOLDER, "failed")):
                 with self.subTest(headers=headers, holder=holder), tempfile.TemporaryDirectory() as td:
@@ -193,13 +196,32 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual((action, "again" in line), ("report", not agent), line)
                     self.assertTrue(line.startswith("I ") and line.endswith("."), line)
 
-    def test_a_few_words_say_which_message(self):
-        def about(body):
-            return about_words("LINE", f"id: t\nuser_id: 1\ntask: {body}\nmore\n")
-        self.assertEqual(about("[Slack @ann] What is the plan?"), 'About "What is the plan?": LINE')
-        self.assertEqual(about("[Slack @ann] " + "word " * 40), 'About "' + "word " * 11 + 'word…": LINE')
-        self.assertEqual(about("[Slack @ann] [file: /x/y] <!channel> *hi*"), 'About "file: /x/y !channel hi": LINE')
-        self.assertEqual((about("[Slack @ann] "), about_words("LINE", None)), ("LINE", "LINE"))
+    def test_the_same_person_in_the_same_place_is_asked_to_send_again_once_an_hour(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+
+            def asks(tid, who="ann", where="C1"):
+                (sp.tasks / f"{tid}.txt").write_text(
+                    f"id: {tid}\nsource: x\nchannel_id: {where}\nuser_id: {who}\ndedup_requeue_count: 1\ntask: hi\n")
+                action, line = plan_dedup_recovery(sp.results, sp.tasks, tid, HOLDER, where, NEW)
+                self.assertEqual(action, "report")
+                self.assertTrue(line.startswith("I haven't answered your message"), line)
+                return "send it to me again" in line
+            self.assertTrue(asks("task-1"))
+            self.assertTrue(asks("task-1"), "the same line, tried again")
+            self.assertFalse(asks("task-2"), "a resend: the circle ends here")
+            self.assertTrue(asks("task-3", who="bob"))
+            self.assertTrue(asks("task-4", where="C2"))
+            notes = sorted((sp.results / ".asked-again").iterdir())
+            self.assertEqual(len(notes), 3)
+            for note in notes:
+                os.utime(note, (time.time() - 3601,) * 2)
+            self.assertTrue(asks("task-5"), "an hour later")
+            self.assertEqual(len(list((sp.results / ".asked-again").iterdir())), 1, "old notes are gone")
+            shutil.rmtree(sp.results / ".asked-again")
+            (sp.results / ".asked-again").write_text("in the way")
+            self.assertFalse(asks("task-6"), "what cannot be noted is not asked")
 
     def test_unknown_holder_is_requeued(self):
         with tempfile.TemporaryDirectory() as td:
