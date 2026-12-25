@@ -2572,7 +2572,9 @@ class SspaceToolsTest(unittest.TestCase):
                               "tell two things of one name apart in words", "keep the exact ids and version in your notes under the question's id",
                               "a guest who goes by Lin", "repeat the same call with the same operation_id", "can't confirm the question arrived",
                               "with no HANDOFF block", "If no card can be sent, use the HANDOFF block", "not why",
-                              "read back from the server"):
+                              "This one card to your owner is allowed, also when someone else's request led to it",
+                              "which room is your DM with your owner, treat it as no card", "read back with room.question.inspect",
+                              "a yes with a condition is a new question"):
                     self.assertEqual(words in prompt, told, words)
                 self.assertEqual(prompt.rfind("use the HANDOFF block") > prompt.find("HANDOFF block instead"), told, "the last word on it")
 
