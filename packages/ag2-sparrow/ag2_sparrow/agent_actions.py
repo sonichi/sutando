@@ -18,11 +18,11 @@ REPLY_MAX = 1024 * 1024
 TIMEOUT_S = 3.0
 # The Action needs the tool the host confirms, not the safe one.
 REQUIRES_EXECUTE = "ACTION_REQUIRES_EXECUTE"
-# The only answers that say the server looked at the call and turned it down. Any other error, a status with no
-# answer included, may follow a call that was carried out.
 # The server does not take this agent's sign-in; only a new one changes that.
 NO_SIGN_IN = "no_sign_in"
 SIGN_IN_REFUSED = ("http_401", "http_403", "UNAUTHORIZED", NO_SIGN_IN)
+# The only answers that say the server looked at the call and turned it down. Any other error, a status with no
+# answer included, may follow a call that was carried out.
 REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
 
 
