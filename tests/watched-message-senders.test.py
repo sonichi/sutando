@@ -127,6 +127,63 @@ class DarkFolder(Base):
                         self.assertIs(read("not/an id"), False)
                     self.assertEqual((read("task-none"), read("task-old")), (False, False), "readable again")
 
+    def test_a_file_that_was_found_and_is_gone_when_it_is_read(self):
+        """Moved: read where it is now. Gone for good: held once, then as a task that has no file."""
+        real = Path.read_text
+
+        def then(away, times):
+            """Each read of task-x finds that `away` just happened to its file."""
+            left = [times]
+
+            def read(path, *a, **k):
+                if path.name.startswith("task-x") and left[0]:
+                    left[0] -= 1
+                    away(path)
+                return real(path, *a, **k)
+            return mock.patch.object(Path, "read_text", read)
+
+        def archived(path):
+            home = self.ws / "tasks" / "archive" / "2026-12"
+            home.mkdir(parents=True, exist_ok=True)
+            path.rename(home / path.name)
+
+        def claimed(path):
+            path.rename(path.with_name("task-x.claimed-core-1.txt"))
+        for wt in (watched_tasks, packaged):
+            read = lambda tid: wt.only_read(self.ws / "state", self.ws / "tasks", tid)  # noqa: B023,E731
+            for move in (archived, claimed):
+                for facts, want in ((OBSERVE, True), ("", False)):
+                    for child in (False, True):
+                        with self.subTest(module=wt.__name__, move=move.__name__, facts=facts, as_a_parent=child):
+                            self.setUp()
+                            path = self.task("task-x", facts)
+                            self.task("task-child", "parent_task: task-x\n")
+                            with then(move, 1):
+                                self.assertIs(read("task-child" if child else "task-x"), want)
+                            self.assertFalse(path.exists())
+                            if not child:
+                                self.assertIs(wt.file_only_read(path), want, "named by where it was")
+                                path = self.task("task-x", facts)
+                                with then(move, 1):
+                                    self.assertIs(wt.file_only_read(path), want)
+            for tid in ("task-x", "task-child"):
+                with self.subTest(module=wt.__name__, deleted="for good", asked=tid):
+                    self.setUp()
+                    self.task("task-x")
+                    self.task("task-child", "parent_task: task-x\n")
+                    with then(Path.unlink, 1):
+                        self.assertIsNone(read(tid), "held once")
+                    self.assertIs(read(tid), False, "then as a task that has no file")
+
+            def away_again(path):
+                archived(path) if "archive" not in str(path) else path.unlink()
+            self.setUp()
+            self.task("task-x")
+            with then(away_again, 2):
+                self.assertIsNone(read("task-x"), "it went away twice")
+            self.task("task-empty").write_text("")
+            self.assertIsNone(read("task-empty"), "an empty file says nothing")
+
     def test_a_task_whose_parent_cannot_be_looked_up_is_an_ordinary_one(self):
         """Only a parent known to be watched counts: a task made from a watched one has a header and a mark of its own."""
         self.task("task-child", "parent_task: task-gone\n")

@@ -17,6 +17,7 @@ import re
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -130,6 +131,30 @@ class AnyBridge(unittest.TestCase):
             for tid in ("task-old", "task-never", "task-live"):
                 self.assertTrue(self.claimed(self.pr.about_task_filename(tid, 1700, bridge), "words", bridge), "readable again")
         self.assertIs(self.wt.withheld("task-old.txt", self.state, self.tasks, "voice"), False)
+
+    def test_while_a_task_file_moves_or_is_deleted_nobody_claims_what_is_about_it(self):
+        real = Path.read_text
+        for watched in (True, False):
+            for bridge in (*ADDRESS, "voice"):
+                with self.subTest(watched=watched, bridge=bridge):
+                    path, left = self.task("task-moving", WATCHED if watched else ""), [1]
+                    home = self.tasks / "archive" / "2026-12"
+                    home.mkdir(parents=True, exist_ok=True)
+
+                    def read(p, *a, **k):
+                        if p == path and left[0]:                                       # noqa: B023
+                            left[0] = 0                                                 # noqa: B023
+                            p.replace(home / p.name) if watched else p.unlink()         # noqa: B023
+                        return real(p, *a, **k)
+
+                    def goes():
+                        if bridge == "voice":                                           # noqa: B023
+                            return self.wt.withheld("task-moving.txt", self.state, self.tasks, "voice") is False
+                        return self.claimed(self.pr.about_task_filename("task-moving", 1700, bridge), "words", bridge)  # noqa: B023
+                    with unittest.mock.patch.object(Path, "read_text", read):
+                        self.assertFalse(goes())
+                    self.assertEqual((left, goes()), ([0], not watched))
+                    (home / path.name).unlink(missing_ok=True)
 
     def test_a_mark_that_cannot_be_looked_up_counts(self):
         self.mark("task-x").parent.chmod(0)

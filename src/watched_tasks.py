@@ -120,14 +120,43 @@ def _look_up(tasks_dir: Path, task_id: str) -> "Path | None":
     return None
 
 
+_VANISHED = object()
+
+
+def _words_of(tasks_dir: Path, task_id: str, path: "Path | None"):
+    """The text of the task's file (`path`, else the one found); None when no folder has one. A file that was found and
+    is gone when it is read has moved, most likely to the archive: it is looked up once more, and _VANISHED when that
+    fails too. OSError when it or a folder cannot be read."""
+    found = False
+    for _ in range(2):
+        if path is not None:
+            try:
+                os.lstat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                path = None         # archived since it was named
+        here, path = path or _look_up(tasks_dir, task_id), None
+        if here is None:
+            break
+        try:
+            return here.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            found = True
+    return _VANISHED if found else None
+
+
 PARENTS_MAX = 16
 
 
-def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None,
-              parents: int = PARENTS_MAX) -> "bool | None":
+def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None) -> "bool | None":
     """Whether the task is of a message that was only read. None when it has no mark, and its own file (`path`, else
-    the one found) is there and cannot be read, or a folder it may be in cannot be looked into. Every folder looked
-    into and no such file is False. A sender goes on only at False."""
+    the one found) is there and cannot be read, is empty, or went away while it was read, or a folder it may be in
+    cannot be looked into. Every folder looked into and no such file is False. A sender goes on only at False."""
+    said = _only_read(Path(state_dir), Path(tasks_dir), task_id, path, PARENTS_MAX)
+    return None if said is _VANISHED else said
+
+
+def _only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None", parents: int):
+    """`only_read`, with _VANISHED told apart from the other unknowns: the next pass decides it."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -136,25 +165,25 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
     except (OSError, ValueError):
         return True
     try:
-        if path is None or not path.exists():       # archived since it was named
-            path = _look_up(tasks_dir, task_id)
+        text = _words_of(tasks_dir, task_id, path)
     except OSError:
         return None
-    if path is None:
+    if text is None:
         return False
-    try:
-        headers = local_task_protocol.parse_task_headers(path.read_text(encoding="utf-8", errors="replace")).headers
-    except FileNotFoundError:
-        return False
-    except OSError:
+    if text is _VANISHED:
+        return _VANISHED
+    if not text.strip():
         return None
+    headers = local_task_protocol.parse_task_headers(text).headers
     if agent_triggers.read_only_message(headers) or headers.get("only_read") == "true":
         return True
     # A parent that cannot be read or looked up is no fault of this task's: only one known to be watched counts. A
     # task made from a watched one has its own header and mark; holding here would keep ordinary answers back.
     parent = headers.get("parent_task") or ""
-    return bool(parents and local_task_protocol.valid_archive_lookup_id(parent) and parent != task_id
-                and only_read(state_dir, tasks_dir, parent, parents=parents - 1) is True)
+    if not parents or not local_task_protocol.valid_archive_lookup_id(parent) or parent == task_id:
+        return False
+    said = _only_read(state_dir, tasks_dir, parent, None, parents - 1)
+    return said if said is True or said is _VANISHED else False
 
 
 def file_only_read(task_file, state_dir: "Path | None" = None) -> "bool | None":

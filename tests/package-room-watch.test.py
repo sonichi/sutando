@@ -932,6 +932,36 @@ class HostResults(Base):
                 self.assertEqual([r["id"] for r in self.gw.results], tids, "and in the order they came")
                 self.assertEqual(self.folder_held(), [])
 
+    def test_an_answer_whose_task_is_archived_or_deleted_while_it_is_read(self):
+        """An old bridge's watched task, without a mark: archived in that moment, nothing goes out. An ordinary one
+        that is deleted in that moment waits for one pass."""
+        real = Path.read_text
+        for watched in (True, False):
+            with self.subTest(watched=watched), mock.patch.object(self.m, "_proactive_dispatch_veto", lambda *a: None):
+                tid = f"task-race{int(watched)}"
+                if watched:
+                    self.answered(tid, OWNER).unlink()
+                    self.m.watched_tasks.mark_path(self.m._STATE, tid).unlink()
+                else:
+                    self.plain(tid)
+                home = self.m.TASKS_DIR / "archive" / "2026-12"
+                home.mkdir(parents=True, exist_ok=True)
+                name = ABOUT % (tid, 1_700_000_000_000)
+                (self.m.RESULTS_DIR / name).write_text(f"[channel: {ROOM}]\n{self.SAID}")
+                left = [1]
+
+                def read(path, *a, **k):
+                    if path.name == f"{tid}.txt" and path.parent == self.m.TASKS_DIR and left[0]:  # noqa: B023
+                        left[0] = 0                                                                  # noqa: B023
+                        path.rename(home / path.name) if watched else path.unlink()                  # noqa: B023
+                    return real(path, *a, **k)
+                with mock.patch.object(Path, "read_text", read):
+                    self.m._post_proactive()
+                    self.assertEqual((left, [p for p in self.gw.posts if "secret plan" in json.dumps(p)]), ([0], []))
+                    self.assertEqual((self.m.RESULTS_DIR / name).exists(), not watched)
+                    self.assertEqual(self.sent(), [] if watched else [(ROOM, self.SAID)])
+                self.assertEqual(self.held(), {})
+
     def test_a_folder_fault_does_not_run_down_the_day_of_one_unreadable_file(self):
         self.plain("task-one", "unreadable")
         waiting = self.m.RESULTS_DIR / (ABOUT % ("task-one", 1_700_000_000_000))
