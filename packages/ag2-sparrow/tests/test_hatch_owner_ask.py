@@ -1606,15 +1606,29 @@ class EveryState(Base):
                 self.assertEqual((self.items(), self.said()), ({}, "Done already.\n"))
                 self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
 
-    def test_an_approval_nobody_uses_stays_listed_and_never_runs_out(self):
+    def test_an_approval_nobody_uses_runs_out_after_seven_days(self):
         self.hold()
         self.space.answer("approve")
         self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
         now = time.time()
-        with mock.patch("time.time", lambda: now + 30 * 24 * 3600):
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S - 60):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
             self.assertIn("owner_approved", self.items()[TID])
-        self.assertIsNone(self.said())
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 120):
+            self.assertNotIn(TID, self.items(), "not offered any more, before anything closed it")
+            self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+            self.assertIsNone(self.said())
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+            self.assertEqual((self.said(), self.record()["state"]), (f"{ASKER} {owner_ask.ENDED['unused']}\n", "unused"))
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0, "told once")
+
+    def test_an_approval_that_ran_out_adds_nothing_to_an_answer_given_elsewhere(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        self.sweep_at(owner_ask.EXPIRES_S + 120)
+        self.assertEqual(self.said(), "Done already.\n")
 
     def test_a_hold_made_under_a_clock_that_was_ahead_still_holds(self):
         self.hold()

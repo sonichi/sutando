@@ -485,7 +485,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 

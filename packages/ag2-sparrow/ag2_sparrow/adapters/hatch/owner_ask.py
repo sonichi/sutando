@@ -56,7 +56,9 @@ _QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
 ENDED = {"declined": "My owner said no to this.",
          "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
          "cancelled": "The question to my owner was closed without an answer, so I haven't done this.",
-         "changed": "The question I put to my owner no longer stands, so I haven't done this."}
+         "changed": "The question I put to my owner no longer stands, so I haven't done this.",
+         "unused": "My owner said yes, but it wasn't done within 7 days, so that yes no longer counts. Ask again if you still "
+                   "need it."}
 NEVER_ASKED = "I wasn't able to ask my owner within 7 days, so I haven't done this. Ask again if you still need it."
 
 
@@ -493,7 +495,7 @@ def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "
         if _cli.task_settled(result_dir, tid):
             return {"state": "answered already"}
         record = _read_again(cfg, result_dir, task_dir, tid, instance)
-        if record["state"] != "approved":
+        if record["state"] != "approved" or run_out(record):
             return record
         record = {**record, "state": "used", "used_at": time.time()}
         task_hold.write_ask(result_dir, tid, record)
@@ -519,7 +521,8 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
         now = "cancelled"  # the yes was taken back
     if now == "pending":
         return record
-    record = {**record, "state": now, "answered_at": time.time()}
+    if now != record["state"]:      # a yes read again is as old as it was
+        record = {**record, "state": now, "answered_at": time.time()}
     if now == "approved":
         task_hold.write_ask(result_dir, tid, record)  # before the release: an open item always says why
         task_hold.release(result_dir, tid)
@@ -536,6 +539,11 @@ def _end(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str
                         else ENDED[record["state"]]) + "\n")
     task_hold.write_ask(result_dir, tid, record)
     return record
+
+
+def run_out(record: dict) -> bool:
+    """Whether the owner's yes is too old to act on: it was for the time it was given in."""
+    return record["state"] == "approved" and time.time() - record.get("answered_at", record["at"]) >= EXPIRES_S
 
 
 def may_stand(record: dict) -> bool:
@@ -631,6 +639,8 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
                 continue
         elif done:
             continue
+        if state == "approved" and run_out(asks[held]):
+            continue        # closed by the next keepawake run
         if state == "approved":
             item = {**item, "owner_approved": _grant(asks[held], held, task_dir, result_dir)}
             item.pop("held", None)
@@ -688,12 +698,18 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
     no_room = False
     done, until = 0, clock() + SWEEP_BUDGET_S
     waiting = sorted((r.get("read_at", 0), r["at"], tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
-                     if (r["state"] == "open" or r["state"] in UNCONFIRMED
+                     if (r["state"] == "open" or run_out(r) or r["state"] in UNCONFIRMED
                          and time.time() - r["at"] > RETRY_AFTER_S) and (task_dir / f"{tid}.txt").exists())
     for _read_at, _at, tid, before in waiting:
         if clock() >= until:
             break
         try:
+            if before == "approved":
+                with task_hold.ask_lock(result_dir, tid):
+                    if run_out(record := task_hold.read_ask(result_dir, tid) or {"state": "none"}):
+                        _end(result_dir, task_dir, tid, {**record, "state": "unused"}, instance)
+                        done += 1
+                continue
             if before in UNCONFIRMED and _cli.task_settled(result_dir, tid):
                 continue        # answered meanwhile: its owner is not asked any more
             if before in UNCONFIRMED:
