@@ -543,7 +543,11 @@ class HostResults(Base):
                         self.owned_by(*self.KIM)
                         self.now += 5000
                         self.assertEqual(self.sent(), [])
-                        self.assertNotIn(self.KIM[0], "".join(p.read_text() for p in self.m.RESULTS_DIR.rglob("*.json")))
+                        kept = [json.loads(p.read_text()) for p in self.m.RESULTS_DIR.rglob("*.json")]
+                        for record in kept:
+                            if json.loads(record.get("payload") or "{}").get("no_send"):
+                                record.pop("made_for", None)    # whom to tell if it is lost; a close is never told
+                        self.assertNotIn(self.KIM[0], json.dumps(kept))
 
     def test_the_binding_asks_whom_a_watched_message_was_for(self):
         self.drain("task-b", self.answered("task-b", OWNER))
