@@ -58,11 +58,11 @@ def main() -> int:
         lane.drain()
         if lane.where("proactive-1") != "pending":
             break
-        now[0] += 31
+        now[0] += 901
     item = lane.items()[0]
     check(lane.where("proactive-1") == "undelivered" and item.get("reason") == "retry-window-exhausted",
           f"1. a refusal is retried on the backoff, then parked ({lane.where('proactive-1')}, {item.get('reason')})")
-    check(5 <= len(lane.posts) <= 30 and item.get("attempts") == len(lane.posts),
+    check(5 <= len(lane.posts) <= 130 and item.get("attempts") == len(lane.posts),
           f"1. bounded, and every attempt is counted on the item ({len(lane.posts)} POSTs, {item.get('attempts')} counted)")
 
     for reason, label in ((ConnectionRefusedError(61, "refused"), "refused"),

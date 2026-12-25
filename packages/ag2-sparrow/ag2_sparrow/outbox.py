@@ -901,6 +901,15 @@ def clear_dispatching(root: Path, item_id: str) -> None:
         _write_item(Path(root), item_id, d)
 
 
+def note_refusal(root: Path, item_id: str) -> int:
+    """Under the item lock: count one refusal of the kind that ends a send after a few. Kept apart from
+    `attempts`, so hours without a connection leave the whole count."""
+    d = _read_item(Path(root), item_id)
+    d["refusals"] = int(d.get("refusals", 0)) + 1
+    _write_item(Path(root), item_id, d)
+    return d["refusals"]
+
+
 def released_by_operator(d: dict) -> bool:
     """A person released this item for exactly its stored payload, destination included."""
     mark = d.get("operator_release")
@@ -1003,8 +1012,8 @@ class RetrySchedule:
             raise ValueError("minimum attempts must be a positive integer")
 
 
-# A reply sent under an id its server recognises: a resend cannot post it twice, so it outlasts a
-# long outage. Any other send keeps the short default.
+# A reply sent under an id its server keeps for days, or a message of the agent's own that provably never
+# left: a resend cannot post it twice, so it outlasts a long outage. Any other send keeps the short default.
 REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0)
 # A reply that goes out this long after it was written says when that was.
 LATE_REPLY_AFTER_S = 3600.0
@@ -1344,6 +1353,7 @@ def requeue_item_with_epoch(root: Path, item_id: str, *, reset_attempts: bool = 
             d["attempts"] = 0
             d.pop("retry", None)
         d.pop("dispatching", None)  # the operator's resend is deliberate
+        d.pop("refusals", None)
         d["requeued_at"] = time.time()
         d["requeued_by"] = operator or "unknown"
         d["requeue_reason"] = reason or ""

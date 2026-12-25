@@ -10167,9 +10167,11 @@ def _proactive_attachments(body: str) -> "list[str]":
     return [a.value for a in parsed.actions if a.kind == "attach"]
 
 
-def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> None:
+def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> "list[str]":
     """Upload a delivered proactive message's files to its room. The text is already sent,
-    so a refusal cannot go in-band: each outcome is logged, a refused file loudly."""
+    so a refusal cannot go in-band: each outcome is logged, a refused file loudly. Returns
+    (name, whether it surely did not arrive) for each that is not known to have gone out."""
+    missing = []
     for fp in attaches:
         ok, reason = _upload_attachment(room, fp)
         shown = team_result_guard.attachment_notice_name(fp, tier)
@@ -10177,6 +10179,9 @@ def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", t
             _log(f"attached {shown} to proactive {name} in {room}")
         else:
             _log(f"proactive {name}: attachment NOT sent to {room}: {shown} ({reason})")
+            missing.append((shown, not (reason == _MAYBE_SENT or reason.startswith(
+                ("network error", "HTTP 5", "HTTP 408")))))
+    return missing
 
 
 def _proactive_thread_root(body: str, name: str = "") -> "str | None":
@@ -10869,7 +10874,8 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,
                     tier: str = "owner") -> None:
     """Hand one claimed proactive file to the outbox, which owns the claim, the send and its
-    outcome, then move the file as that outcome says. An uncertain send is parked, not resent."""
+    outcome, then move the file as that outcome says. An uncertain send is parked, not resent:
+    the server keeps a message's key in memory only, so a repeat may post twice. The owner is told once."""
     core = _delivery_core("proactive")
     item_id = _proactive_item_id(f.stem, envelope["body"], envelope.get("attachments") or ())
     first_bound = _payload_binding((read_item(core.backend.root, item_id) or {}).get("payload"))
@@ -10879,7 +10885,13 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     payload = json.dumps(envelope, sort_keys=True).encode("utf-8")
     seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
     seen.clear()
-    core.backend.publish(item_id, payload)
+    try:
+        _PROACTIVE_SEND.written = claim.stat().st_mtime
+    except OSError:
+        _PROACTIVE_SEND.written = None
+    first = read_item(core.backend.root, item_id) is None
+    core.backend.publish(item_id, payload, **(
+        {"made_for": dict(zip(("agent", "owner"), _verified_connection()))} if first else {}))
     if (read_item(core.backend.root, item_id) or {}).get("reason") == _ROOM_UPGRADED:
         # Refused for an upgraded room, so it never posted: resent to the room resolved now.
         requeue_item_with_epoch(core.backend.root, item_id, reset_attempts=True, operator=core.worker,
@@ -10937,10 +10949,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _ENGINE_COUNTS["core_confirmed"] += 1
             _log(f"delivered proactive {f.name} to {room} ({item.get('provider_ref')})")
             # Only after this pass's own send: a resend never repeats an upload.
-            _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            missing = _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            _note_unsure_message(f.name, item_id, item, files=missing)
         else:
             _log(f"proactive {f.name} was already delivered to {room} "
                  f"({item.get('provider_ref') or 'receipt recorded'}) — archived, not sent again")
+            if result.status is DrainStatus.ATTEMPTED:  # stopped after the text: its files may not have gone out
+                _note_unsure_message(f.name, item_id, item, files=[
+                    (team_result_guard.attachment_notice_name(fp, tier), False)
+                    for fp in envelope.get("attachments") or []])
         return
     replacement = seen.get("room_upgraded")
     if replacement is not None and status != "PARKED":
@@ -10965,6 +10982,10 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             body_sha256 = hashlib.sha256(claim.read_bytes()).hexdigest()
         except OSError:
             body_sha256 = ""
+        lost = reason in ("retry-window-exhausted", "permanent-refusal")
+        if (lost or reason == "outcome-unknown") and not _note_unsure_message(f.name, item_id, item, lost=lost):
+            _hand_back(claim, f)                # noted first or not moved: its item is settled, so it is not sent
+            return
         retired = _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR)
         # No digest, no command: an unfiltered restore can install another generation's body.
         # A refusal spent its whole budget: a requeue that keeps the count gets one try.
@@ -11013,8 +11034,9 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     handles itself. Both are definite non-deliveries, so neither is ever parked as uncertain."""
     try:
         body = _lost_notice_at_send(dedupe_key.rsplit("#", 1)[0].rsplit("~", 1)[0], body)
+        note = late_reply_note(_PROACTIVE_SEND.__dict__.get("written"), time.time())
         # Sent under the send lock producers wait on, so the whole request is bounded.
-        return _post_room_message(room, body, dedupe_key, thread_root,
+        return _post_room_message(room, f"{note}\n\n{body}" if note else body, dedupe_key, thread_root,
                                   time.monotonic() + _delivery_destination.SEND_DEADLINE_S)
     except urllib.error.HTTPError as e:
         seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
@@ -11268,7 +11290,7 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                  **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
             DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
-                                else RetrySchedule() if withheld or proactive else REPLY_RETRY,
+                                else RetrySchedule() if withheld else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=_failed_in_place_of if relay else None),
             provider,
@@ -12243,6 +12265,33 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
     return True
 
 
+def _note_unsure_message(name: str, item_id: str, item: dict, *, lost: bool = False, files=()) -> bool:
+    """Keep what the owner is told about a message of the agent's own: that it may not have arrived, that it
+    surely did not (`lost`), or how many of `files` ((name, surely) each) are missing below it; its room, never
+    its words. Nothing is ever said about a notice. False when it could not be kept."""
+    if is_owner_notice(name) or (not files and item.get("status") == "DELIVERED"):
+        return True
+    key, run = item_id.replace("~", "-"), (item.get("retry") or {}).get("started_at")
+    known = _load_lost_replies()
+    if known is not None and key in known and known[key].get("run") == run:
+        return True
+    made_for = item.get("made_for") if isinstance(item.get("made_for"), dict) else {}
+    agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
+    room_id = ""
+    if agent and owner:                                 # nobody it is known to be for: kept without its room
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            room_id = str(json.loads(item.get("payload") or "").get("room_id") or "")
+    if known is None or not _change_lost_replies({key: {
+            "own": True, "files": len(files), "sure": lost or bool(files) and all(surely for _n, surely in files),
+            "room_id": room_id, "event_id": str(item.get("provider_ref") or "") if files and room_id else "",
+            "gave_up_at": time.time(), "run": run, "agent": agent, "owner": owner,
+            "written": _PROACTIVE_SEND.__dict__.get("written")}}):
+        _log_backoff((item_id, "unsure-message"),
+                     f"proactive {name}: may be missing, and the owner's notice about it could not be saved")
+        return False
+    return True
+
+
 # One notice names this many lost replies and counts the rest.
 LOST_REPLIES_SHOWN = 5
 
@@ -12255,16 +12304,20 @@ def _short(text: str) -> str:
 def _lost_reply_line(entry: dict, now: float) -> str:
     if entry.get("list_damaged"):
         return "some earlier answers, whose list was damaged"
-    room, written = str(entry.get("room") or ""), entry.get("written")
+    room, written, files = str(entry.get("room") or ""), entry.get("written"), entry.get("files") or 0
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
-    return ("one of my answers" + (f" in {room}" if room else "")
+    return ((f"{files} files for " if files > 1 else "a file for " if files else "")
+            + ("one of my messages" if entry.get("own") else "one of my answers") + (f" in {room}" if room else "")
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
-def _asked_link(entry: dict) -> str:
-    """A link to the message an entry's answer was for; the server decides who can open it."""
+def _about_link(entry: dict, owner_dm: str = "") -> str:
+    """A link to the message an entry is about, else to the room a message of the agent's own was for; the
+    server decides who can open it."""
     room_id, event_id = str(entry.get("room_id") or ""), str(entry.get("event_id") or "")
-    return room_link(room_id, event_id) if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id) else ""
+    if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id):
+        return room_link(room_id, event_id)
+    return room_link(room_id) if room_id and entry.get("own") and room_id != owner_dm else ""
 
 
 def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
@@ -12273,26 +12326,41 @@ def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> boo
 
 
 def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str = "") -> str:
-    """What the owner reads about these lost replies. It never quotes a question or names who asked: being in a
+    """What the owner reads: what surely did not arrive, then what may not have, in the words the other bridges use
+    (src/unsent_message.py). It never quotes a question, a message or a file's name, and names nobody: being in a
     room does not prove that its older messages may be read. For a room the owner `reads` it gives the room's name
-    and a link to the message, else neither. The text is offered only for the owner's own DM."""
+    and a link, else neither. A text is offered only for the owner's own DM."""
     if all(e.get("list_damaged") for e in entries):
         return "I couldn't get some answers through to the server, and my list of them was damaged."
-    entries = sorted(entries, key=lambda e: not e.get("room_id"))
-    shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
-             for e in entries[:LOST_REPLIES_SHOWN]]
-    offered = len(entries) == len(shown) and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
-    lines = [(_lost_reply_line(e, now), _asked_link(e)) for e in shown]
-    if len(entries) == 1:
-        (line, link), = lines
-        return (f"I couldn't get {line}{',' if ', written ' in line else ''} through to the server, so it probably "
-                "never arrived." + (f" It was for this message: {link}" if link else "")
-                + ("\n\nI still have the text, so ask me if you want it." if offered else ""))
-    more = len(entries) - len(lines)
-    return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
-            + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "") for line, link in lines)
-            + (f"\n- {more} more" if more else "")
-            + ("\n\nI still have the texts, so ask me if you want them." if offered else ""))
+    parts, left = [], LOST_REPLIES_SHOWN
+    for unsure in (False, True):
+        group = sorted((e for e in entries if bool(e.get("own") and not e.get("sure")) is unsure),
+                       key=lambda e: not e.get("room_id"))
+        if not group:
+            continue
+        shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
+                 for e in group[:max(1, left)]]
+        left -= len(shown)
+        more = len(group) - len(shown)
+        offered = not more and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
+        lines = [(_lost_reply_line(e, now), _about_link(e, owner_dm)) for e in shown]
+        if len(entries) == 1:
+            (line, link), = lines
+            files, comma = shown[0].get("files"), "," if ", written " in line else ""
+            text = (f"I couldn't confirm that {line}{comma} arrived." if unsure else f"I couldn't send {line}." if files else
+                    f"I couldn't get {line}{comma} through to the server, so it probably never arrived.")
+            about = "this message" if shown[0].get("event_id") else "this room"
+            tail = ("If you don't see it, ask me for it again." if unsure else "Ask me for it again if you want it."
+                    if files else "I still have the text, so ask me if you want it.")
+            return text + (f" It was for {about}: {link}" if link else "") + (f"\n\n{tail}" if offered else "")
+        head = ("I couldn't confirm that these arrived:" if unsure else
+                "I couldn't get these through to the server, so they probably never arrived:")
+        tail = ("If you don't see one of them, ask me for it again." if unsure else
+                "I still have the texts, so ask me if you want them.")
+        parts.append(head + "\n\n" + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "")
+                                                for line, link in lines)
+                     + (f"\n- {more} more" if more else "") + (f"\n\n{tail}" if offered else ""))
+    return "\n\n".join(parts)
 
 
 def _lost_notice_at_send(stem: str, body: str) -> str:
@@ -12350,7 +12418,8 @@ def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
             changed[tid] = {k: e[k] for k in ("gave_up_at", "run") if k in e} | {"state": outcomes[name]}
         else:
             changed[tid] = {k: v for k, v in e.items() if k not in ("state", "notice", "dm", "published")} | (
-                {"retry_at": time.time() + LOST_REPLIES_RETRY_S} if e.get("published") else {})
+                {"retry_at": time.time() + LOST_REPLIES_RETRY_S * 2 ** min(e.get("refused", 0), 5),
+                 "refused": e.get("refused", 0) + 1} if e.get("published") else {})
     for name, outcome in outcomes.items():
         if outcome == _NOTICE_UNKNOWN:
             _log(f"notice {name}: whether it reached the owner is not known; it is not sent again")
@@ -12398,7 +12467,7 @@ def _tell_lost_replies() -> None:
     queued = {tid: {**e, "state": _NOTICE_QUEUED, "notice": name[:-len(".txt")], "dm": room} for tid, e in mine.items()}
     # Recorded before it is written: a crash in between finds no file and no receipt, and queues it anew.
     if _change_lost_replies(queued) and _durable_write(
-            RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text)}\n"):
+            RESULTS_DIR / name, f"[channel: {room}]\n{text}\n"):
         _change_lost_replies({tid: {**e, "published": True} for tid, e in queued.items()})
 
 

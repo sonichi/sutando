@@ -63,6 +63,9 @@ CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 # resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
 DEAD_LETTER_ATTEMPTS = 9
 
+# A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
+SIGN_IN_REFUSAL_ATTEMPTS = 9
+
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
 
@@ -266,6 +269,9 @@ class AG2SpaceRoomMessageProvider:
                 raise ProviderBoundedRefused(
                     f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
                     ROOM_REFUSAL_ATTEMPTS) from e
+            if e.code in (401, 403):
+                raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
+                                             SIGN_IN_REFUSAL_ATTEMPTS) from e
             if is_retryable_http_status(e.code, auth_recoverable=True):
                 raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
             raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e

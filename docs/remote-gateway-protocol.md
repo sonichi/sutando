@@ -1123,8 +1123,9 @@ The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_or
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
 off it. It does not decide delivery; the outbox item's claim and dispatch mark do, so a file
 recovered back to `.txt` maps to the same item and is never sent twice. The outbox owns the claim, the retry and the outcome; the drain only
-moves the file as the outcome says. The room send is neither idempotent nor reconcilable,
-so:
+moves the file as the outcome says. The room send is neither idempotent
+nor reconcilable: the homeserver keeps a message's key in memory only, so after a restart the same key posts
+again, and no read the bridge may use returns a mark it could put into the event. So:
 
 - **Only a Matrix event id confirms.** It is recorded on the item (`provider_ref`) before
   the item is marked delivered; the file is then archived. A bare `{"ok": true}` never
@@ -1134,6 +1135,13 @@ so:
   (`outcome-unknown`) and moves the file to `results/undelivered/`. The log names the
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.
   A process that died after the event id was recorded settles the item as delivered.
+- **A send that surely never left** (a refused connection, an unknown host, a 429) is tried again for
+  up to 24 hours. A refused sign-in ends after 9 tries; hours without a connection are not counted.
+- **The owner is told.** A message that was parked as uncertain or given up on, and a file that did
+  not go out below its message, are told in the notice about lost replies, with its rules: once, only to
+  the owner the message was queued for, never quoting a text or a file's name, and with a link to the room
+  only when that owner is shown to be in it.
+  Nothing is said about such a notice itself.
 - **Unreadable item records.** An item record that exists but cannot be parsed is never
   read as a new item. It reads `PARKED` (`unreadable-item`) with its send in doubt, so no
   drain sends it. `outbox_cli.py --root <root> list` shows it by its file name

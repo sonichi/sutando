@@ -32,7 +32,7 @@ gb, _IMPORT_READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 
 from _helpers import proactive_lane as pl
 from ag2_sparrow.delivery_core import ProviderBoundedRefused, ProviderPermanentRefused, ProviderRefused
-from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceRoomMessageProvider
+from ag2_sparrow.delivery_core.provider_ag2space import SIGN_IN_REFUSAL_ATTEMPTS, AG2SpaceRoomMessageProvider
 import importlib.util
 import shlex
 import subprocess
@@ -264,12 +264,12 @@ def another_403_keeps_its_handling_and_stays_bounded() -> None:
     lane = pl.Lane(gb, ISO, refuse(403))
     lane.write("proactive-bare403.txt", "nudge\n")
     raised, parked = scan_for_an_hour(lane, "proactive-bare403")
-    check(raised == len(lane.posts) >= 1,
-          f"a 403 that names no room refusal still reaches the auth path on each send ({raised}/{len(lane.posts)})")
-    check(5 <= len(lane.posts) <= 40,
-          f"and is bounded by the retry window ({len(lane.posts)} sends in an hour of scans)")
+    check(raised == len(lane.posts) - 1 >= 1,
+          f"a 403 that names no room refusal reaches the auth path on each send but the last ({raised}/{len(lane.posts)})")
+    check(len(lane.posts) == SIGN_IN_REFUSAL_ATTEMPTS,
+          f"and is bounded by its own count ({len(lane.posts)} sends in an hour of scans)")
     check(lane.where("proactive-bare403") == "undelivered"
-          and [p.get("reason") for p in parked] == ["retry-window-exhausted"],
+          and [p.get("reason") for p in parked] == ["permanent-refusal"],
           f"then parks ({lane.where('proactive-bare403')}, {[p.get('reason') for p in parked]})")
 
 

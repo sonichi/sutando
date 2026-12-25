@@ -470,7 +470,7 @@ class OutageTest(unittest.TestCase):
 
     def test_an_id_that_is_no_event_makes_no_link(self):
         for event_id in ("", "x", "$a/../b", "$a b", "$a?via=evil"):
-            self.assertEqual(gw._asked_link({"room_id": ROOM, "event_id": event_id}), "")
+            self.assertEqual(gw._about_link({"room_id": ROOM, "event_id": event_id}), "")
 
     def test_an_owner_who_leaves_between_the_writing_and_the_sending_gets_the_bare_notice(self):
         for case, then in (("left", {ROOM: {AGENT, "@guest:example.org"}}), ("unreadable", {})):
@@ -627,8 +627,8 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(outbox.item_status(self.results / ".outbox", TID), "PARKED")
 
     def test_sends_no_server_recognises_keep_the_short_window(self):
-        for lane in ("proactive", "withheld"):
-            self.assertEqual(gw._delivery_core(lane).backend.retry_schedule, outbox.RetrySchedule())
+        self.assertEqual(gw._delivery_core("withheld").backend.retry_schedule, outbox.RetrySchedule())
+        self.assertEqual(gw._delivery_core("proactive").backend.retry_schedule, outbox.REPLY_RETRY)
         self.assertEqual(outbox.RetrySchedule().window_s, 600.0)
 
 

@@ -226,6 +226,10 @@ class DesignAClaimBackend:
         interrupted = isinstance(mark, dict) and mark.get("incarnation") != token.incarnation
         return (ref if isinstance(ref, str) and ref else None), interrupted
 
+    def note_refusal(self, item_id: str) -> int:
+        with outbox._item_lock(self.root, item_id):
+            return outbox.note_refusal(self.root, item_id)
+
     def _replace_refused_locked(self, item_id: str) -> bool:
         """Under the item lock and the claim: the replacement becomes the stored payload, once.
         The refused one is kept, the source proof carries over (the replacement answers the

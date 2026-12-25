@@ -118,7 +118,7 @@ def past_the_deadline(with_receipt: bool) -> None:
     for t in (0, 2, 6, 14, 30):
         now[0] = 1_000_000.0 + t
         lane.drain()
-    now[0] = 1_000_000.0 + 60
+    now[0] = 1_000_000.0 + 70
     item_id = gb._proactive_item_id("proactive-2", "late")
     real = gb._record_proactive_receipt
     if with_receipt:
@@ -141,7 +141,7 @@ def past_the_deadline(with_receipt: bool) -> None:
     posts = len(lane.posts)
     die_as_restart(lane, item_id)
     backend = lane.backend()
-    backend.clock = lambda: 1_000_000.0 + 700
+    backend.clock = lambda: 1_000_000.0 + 86_500
     lane.respond = lambda payload: {"ok": True, "event_id": "$again"}
     for _ in range(3):
         lane.drain()
@@ -161,7 +161,7 @@ def crash_after_final_refusal() -> None:
     for t in (0, 2, 6, 14):
         now[0] = 2_000_000.0 + t
         lane.drain()
-    now[0] = 2_000_000.0 + 601
+    now[0] = 2_000_000.0 + 86_401
     real = vendored.clear_dispatching
 
     def die(*a, **k):

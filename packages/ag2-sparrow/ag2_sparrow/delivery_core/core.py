@@ -106,8 +106,9 @@ class DeliveryCore:
         except ProviderIndeterminate as exc:
             return DeliveryOutcome.OUTCOME_UNKNOWN, None, None, False, str(exc)
         except ProviderRefused as exc:
-            spent = (isinstance(exc, ProviderBoundedRefused)
-                     and self.backend.attempts(item_id) + 1 >= exc.attempts)
+            count = getattr(self.backend, "note_refusal", None)
+            spent = isinstance(exc, ProviderBoundedRefused) and (
+                count(item_id) if callable(count) else self.backend.attempts(item_id) + 1) >= exc.attempts
             return (DeliveryOutcome.NOT_DELIVERED, None, None,
                     spent or isinstance(exc, ProviderPermanentRefused), str(exc))
 
