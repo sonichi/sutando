@@ -1175,8 +1175,8 @@ def _decision_text(task: dict) -> str:
     # Button replies can follow the broker's quoted context envelope; only the
     # text after it is the decision.
     text = local_task_protocol.reply_action_text(text)
-    text = re.sub(r"^\[AG2Space\s+[^\]]+\]\s*", "", text, count=1)
-    return text.strip()
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
+    return text[prefix.end() if prefix else 0:].strip()
 
 
 def _review_paths(directory: Path, strict: bool) -> list[Path]:

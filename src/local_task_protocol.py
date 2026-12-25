@@ -431,6 +431,9 @@ _MARKER_PRODUCTS = ("AG2 Space", "s.space")
 _QUOTED_BLOCK = re.compile(
     r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
 _JSON_DECODER = json.JSONDecoder()
+# The sender prefix the server puts before a message. One `\s`, not `\s+`: a second way to read the
+# same spaces makes a long run of them take seconds.
+SENDER_PREFIX_RE = re.compile(r"\[AG2Space\s[^\]]+\]\s*")
 
 
 def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
