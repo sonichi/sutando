@@ -193,15 +193,20 @@ folder's sign-in has switched, and no continue was sent for that switch yet
 (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
 send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. After typing the line the sender reads the pane once more and presses
 Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
-(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. When typing the
-line itself fails (exit 1 or 125), the sender re-reads the composer (bounded) and backspaces what is
+(else exit 9, "typed, not sent"). Before it types and before each Enter it asks one question of one fresh screen
+(`pane_gate.may_key`): the composer holds exactly what it must, the pane still waits, the cursor is in the box, and only
+rows Claude Code is known to draw stand below it (`pane_gate.unknown_below`: status and mode line, helper list, a limit it waits out; exit 11
+before typing, naming the first other row), so a dialog nobody has seen yet is never answered. Any failure after the line was typed is exit 125. When typing the
+line itself may have gone or not (exit 125; exit 1 of the fenced write is that nothing went), the sender re-reads the composer (bounded) and backspaces what is
 there only if the composer was empty before, now holds nothing but a prefix of the line, and is still
-in focus (the same pane, out of copy mode, nothing new below the prompt, the cursor on the prompt
-row, re-checked by tmux as the keys go); otherwise the draft is left, and a mode is never left for it. The exit is unchanged. The claim and its settling
+in focus (the same pane, out of copy mode, no dialog or picker below the prompt, whatever its clocks and counters
+say, the cursor where it was read, re-checked by tmux as the keys go); otherwise the draft is left, and a mode is never left for it. The exit is unchanged. A line
+that stands there later is taken out only while it is there whole: a beginning of it is a person's. The claim and its settling
 run under one lock, so overlapping monitors claim a switch once and tell the owner once, and a claim
 is made only for the folder's latest recorded switch, checked under the switch record's lock. Only an exit the
-sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
-other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
+sender gives before typing anything (2 to 8, and 11) gives the claim back (`pane_gate.send_verdict`); every
+other outcome, an undocumented exit included, keeps its claim as `unknown`, is typed once more at most (20 seconds
+later, while the core still stands there at an empty composer), and
 tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
 the core a message if it still shows its limit. Only a confirmed send is reported as answered.
 The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a

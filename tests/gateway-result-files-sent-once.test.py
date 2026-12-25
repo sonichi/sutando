@@ -343,6 +343,16 @@ class SentOnce(unittest.TestCase):
         self.passes(3)
         self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {TID: "New"}))
 
+    def test_closing_the_first_run_s_answer_leaves_the_files_of_a_later_run_open(self):
+        self.server.upload = urllib.error.URLError(ConnectionRefusedError())
+        for tid in (TID, f"{TID}~~2"):
+            self.reply(tid=tid)
+            gw._upload_result_file(tid, gw._answer_digest("x"), ROOM, str(self.file))
+        (self.results / f"{TID}.txt").unlink()
+        gw._close_result_files(TID, finished=True)
+        items = {i["item_id"].split("~~2~")[0]: i["status"] for i in outbox.list_items(gw._delivery_core("file").backend.root)}
+        self.assertEqual((items.pop(f"file~{TID}"), list(items.values())), ("READY", ["PARKED"]))
+
     def test_what_became_of_a_file_is_there_after_a_restart_in_every_state(self):
         for n, (state, upload, status, note) in enumerate((
                 ("waiting", urllib.error.URLError(ConnectionRefusedError()), "READY", None),
