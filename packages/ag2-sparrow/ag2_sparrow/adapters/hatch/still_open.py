@@ -6,8 +6,10 @@ Each is a message about the task under a fixed name. The drain withdraws it at i
 held, and the name's own traces (file, claim, outbox item) are the only record that it was said."""
 from __future__ import annotations
 
+import html
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 from ... import delivery_destination, outbox, proactive_routing, task_hold, task_io
@@ -17,8 +19,20 @@ WAIT_LINE = "I've got this. It needs a step I can't do in this run; I'll answer 
 OVERDUE_LINE = "I got this, but it isn't done yet. Please ask my owner if it's urgent."
 OWNER_OVERDUE_LINE = "I got this, but it isn't done yet. If it's urgent, please write to me again here."
 LATE_LINE = "I haven't finished this yet. If you still need it, please write to me again here."
-_A_LINE = re.compile(r"(?:@.{1,255}?\s)?(?:" + "|".join(
-    map(re.escape, (WAIT_LINE, OVERDUE_LINE, OWNER_OVERDUE_LINE, LATE_LINE))) + ")")
+_LINK = re.compile(r"\[([^\]]{1,255})\]\([^)]{1,2048}\)")
+_LEAD_LINK = re.compile(r"\s*(?:<a\s[^<>]{1,2048}>[^<>]{1,255}</a>|" + _LINK.pattern + r")[\s:,]*", re.I)
+
+
+def _plain(text: str) -> str:
+    """`text` without what a server or a client may add or change on its way: bold and code marks, tags, link
+    targets, curly quotes, odd spaces, letter case."""
+    text = unicodedata.normalize("NFKC", re.sub(r"[*_~`]|<[^<>]*>", "", _LINK.sub(r"\1", html.unescape(text))))
+    text = "".join("'" if c in "\u2018\u2019\u02bc\u2032" else c for c in text if unicodedata.category(c) != "Cf")
+    return " ".join(text.split()).casefold()
+
+
+_A_LINE = re.compile(r"(?:@\S{1,255}\s)?(?:" + "|".join(
+    re.escape(_plain(line)) for line in (WAIT_LINE, OVERDUE_LINE, OWNER_OVERDUE_LINE, LATE_LINE)) + ")")
 OVERDUE_S, LATE_S = 20 * 60, 30 * 60
 # Older than this, an overdue line would only surprise the room: an update must not speak up for a backlog.
 TOO_OLD_S = 2 * 60 * 60
@@ -75,6 +89,14 @@ def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> "bool |
         return cli._publish_once(_notice(result_dir, tid, ts), body)
 
 
+def is_a_line(task_file: Path) -> bool:
+    """Whether the message is nothing but one of these lines, to whomever: another agent's. It asks for nothing, and
+    a line back would have two agents answer each other for good. Words of the sender's own beside it make it a message."""
+    words = re.sub(r"[*_~`]", "", own_words(task_file))
+    lead = _LEAD_LINK.match(words)
+    return any(_A_LINE.fullmatch(_plain(w)) for w in (words, words[lead.end() if lead else 0:]))
+
+
 def is_message(item: dict) -> bool:
     return (item.get("event_type") or "room.mention") == "room.mention"
 
@@ -103,9 +125,8 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: 
             continue
     for item, arrived in items:
         tid, sender = item["task_id"], (item.get("sender") or "").lower()
-        # Another agent's own line of this kind gets none back, or two agents would answer each other for good.
         if (not is_message(item) or item.get("held") or sender == me
-                or _A_LINE.fullmatch(own_words(Path(item["task_file"])))):
+                or is_a_line(Path(item["task_file"]))):
             continue
         ts = _due(traces, result_dir, tid, arrived, now)
         if ts is None or any(

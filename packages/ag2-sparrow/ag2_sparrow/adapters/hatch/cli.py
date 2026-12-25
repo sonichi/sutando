@@ -1587,6 +1587,12 @@ def wait(args) -> int:
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
               file=sys.stderr)
         return REPLY_NOT_POSTED
+    if still_open.is_a_line(task_dir / f"{tid}.txt"):
+        answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
+        print(f"nothing posted: {tid} is only another agent's line about its own work, so nobody waits for a line. The "
+              "item is closed; it needs no HANDOFF. If you still need what you asked them for, write to them again",
+              file=sys.stderr)
+        return REPLY_NOT_POSTED
     try:
         new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:

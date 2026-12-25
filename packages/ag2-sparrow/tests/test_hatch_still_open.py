@@ -184,6 +184,55 @@ class StillOpen(unittest.TestCase):
                     self.task(age=late, extra=extra, text=text)
                     self.assertEqual((self.sweep(), self.lines()), (1, [self.body(still_open.OVERDUE_LINE)]))
 
+    LINES = (still_open.WAIT_LINE, still_open.OVERDUE_LINE, still_open.OWNER_OVERDUE_LINE, still_open.LATE_LINE)
+
+    def forms(self, line):
+        """The line of another agent as a server or a client may hand it on."""
+        said = f"{AGENT} {line}"
+        yield from (("as sent", said), ("alone", line), ("curly", said.replace("'", "\u2019")), ("bold", f"**{said}**"),
+                    ("bold words", f"{AGENT} **{line}**"), ("odd spaces", said.replace(" ", "\u00a0 ")), ("escaped", said.replace("'", "&#39;")),
+                    ("a mention link", f"[@Muse Agent](https://matrix.to/#/{AGENT}) {line}"),
+                    ("a mention link by name", f"**[Muse Agent](https://matrix.to/#/{AGENT})**: {line}"),
+                    ("an HTML mention", f'<a href="https://matrix.to/#/{AGENT}">Muse Agent</a>: {line}'),
+                    ("all of it", f"[Muse Agent](https://matrix.to/#/{AGENT}) *{line}*".replace("'", "\u2019")),
+                    ("a prefix", f"[AG2Space {ASKER}] {said}"))
+
+    def test_another_agents_line_gets_none_back_whatever_became_of_its_characters(self):
+        n = 0
+        for line in self.LINES:
+            for name, text in self.forms(line):
+                with self.subTest(name, line=line):
+                    for old in self.results.glob("proactive-*"):
+                        old.unlink()
+                    n += 1
+                    tid = f"task-17847100{n:05}"
+                    self.task(tid, age=still_open.OVERDUE_S + 60, text=text)
+                    self.assertEqual((self.sweep(), self.lines()), (0, []))
+                    code, said = self.wait(tid)
+                    self.assertEqual((code, self.lines()), (cli.REPLY_NOT_POSTED, []))
+                    self.assertIn("nobody waits for a line", said)
+
+    def test_wait_ends_another_agents_line_for_good(self):
+        self.task(text=still_open.WAIT_LINE, age=still_open.OVERDUE_S + 60)
+        self.wait()
+        self.assertEqual((self.results / f"{TID}.txt").read_text(), "[no-send]\n")
+        self.assertEqual(still_open.list_open_tasks(self.tasks, self.results), [], "never listed for a wake again")
+        posts: list = []
+        self.drain(posts)
+        self.assertEqual((self.sweep(), self.wait()[0], posts, self.lines()), (0, cli.REPLY_NOT_POSTED, [], []))
+
+    def test_a_person_who_quotes_a_line_in_any_form_is_told(self):
+        for line in self.LINES:
+            for name, text in self.forms(line):
+                for how, message in (("before", f"{text} Please hurry"), ("after", f"Please hurry, you said {text}"),
+                                     ("to the agent", f"{AGENT} you wrote: {text}"),
+                                     ("quote", f"> <{AGENT}> {text}  Please hurry")):
+                    with self.subTest(name, how=how, line=line):
+                        for old in (*self.tasks.iterdir(), *self.results.glob("proactive-*")):
+                            old.unlink()
+                        self.task(age=still_open.OVERDUE_S + 60, text=message)
+                        self.assertEqual(self.sweep(), 1)
+
     def test_the_owner_is_not_told_to_ask_their_owner(self):
         self.task(age=still_open.OVERDUE_S + 60, extra="access_tier: owner\n")
         self.sweep()
