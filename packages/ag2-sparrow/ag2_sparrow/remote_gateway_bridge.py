@@ -11011,6 +11011,7 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     """The proactive lane's sender: one room message POST, read for the two refusals the drain
     handles itself. Both are definite non-deliveries, so neither is ever parked as uncertain."""
     try:
+        body = _lost_notice_at_send(dedupe_key.rsplit("#", 1)[0].rsplit("~", 1)[0], body)
         # Sent under the send lock producers wait on, so the whole request is bounded.
         return _post_room_message(room, body, dedupe_key, thread_root,
                                   time.monotonic() + _delivery_destination.SEND_DEADLINE_S)
@@ -12259,10 +12260,50 @@ def _lost_reply_line(entry: dict, now: float) -> str:
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
-def _owner_reads(owner: str, room_id: str, owner_dm: str) -> bool:
+def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
     """Whether `owner` is shown, now, to be in the room a question was asked in. Unknown is no."""
-    return bool(room_id) and (room_id == owner_dm
-                              or owner in (_room_roster(room_id, OWNER_DM_SEND_CHECK_TIMEOUT_S) or ()))
+    return bool(room_id) and (room_id == owner_dm or timeout > 0 and owner in (_room_roster(room_id, timeout) or ()))
+
+
+def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str], bool]") -> str:
+    """What the owner reads about these lost replies. Only a question asked in a room the owner `reads` is
+    named, with its room; any other is counted."""
+    if all(e.get("list_damaged") for e in entries):
+        return "I couldn't get some answers through to the server, and my list of them was damaged."
+    entries = sorted(entries, key=lambda e: not e.get("asked"))
+    shown = [e if not (e.get("asked") or e.get("room")) or reads(str(e.get("room_id") or ""))
+             else {**e, "asked": "", "room": ""} for e in entries[:LOST_REPLIES_SHOWN]]
+    lines = [_lost_reply_line(e, now) for e in shown]
+    all_read = len(entries) == len(shown) and all(e.get("asked") for e in shown)
+    if len(entries) == 1:
+        return (f"I couldn't get {lines[0]}, through to the server, so it probably never arrived."
+                + (" I still have the text, so ask me if you want it." if all_read else ""))
+    more = len(entries) - len(lines)
+    return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
+            + "\n".join(f"- {line[0].upper()}{line[1:]}" for line in lines)
+            + (f"\n- {more} more" if more else "")
+            + ("\n\nI still have the texts, so ask me if you want them." if all_read else
+               "\n\nI still have the texts of the ones named here, so ask me if you want them."
+               if any(e.get("asked") for e in shown) else ""))
+
+
+def _lost_notice_at_send(stem: str, body: str) -> str:
+    """The text of notice `stem` as it leaves: `body` names nothing, and the questions are named here, each only
+    when its room's members, read now, show the owner. Every read shares one bound: the send lock is held."""
+    if not is_owner_notice(stem):
+        return body
+    entries = [e for e in (_load_lost_replies() or {}).values()
+               if e.get("state") == _NOTICE_QUEUED and e.get("notice") == stem]
+    end, rooms = time.monotonic() + OWNER_DM_SEND_CHECK_TIMEOUT_S, {}
+    if not entries:
+        return body
+    owner, owner_dm = str(entries[0].get("owner") or ""), str(entries[0].get("dm") or "")
+
+    def reads(room_id: str) -> bool:
+        if room_id not in rooms:
+            rooms[room_id] = _owner_reads(owner, room_id, owner_dm, end - time.monotonic())
+        return rooms[room_id]
+    return neutralize_markers(_lost_notice_text(entries, time.time(), reads))
 
 
 def _notice_outcome(entry: dict) -> "str | None":
@@ -12314,8 +12355,8 @@ def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
 def _tell_lost_replies() -> None:
     """One message to the owner about the replies given up on, once the server has answered again: sent
     into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
-    owner and their DM, which the send checks again; told only once the room confirmed it. A question and its
-    room are named only to an owner who is in that room."""
+    owner and their DM, which the send checks again; told only once the room confirmed it. The file
+    names no question and no room: those are added at the send, for an owner who is in that room then."""
     if not LOST_REPLIES_FILE.exists():
         return
     lost = _load_lost_replies()
@@ -12342,25 +12383,7 @@ def _tell_lost_replies() -> None:
                      "they were for another agent or owner than the one verified now")
     if not mine:
         return
-    entries = sorted(mine.values(), key=lambda e: not e.get("asked"))
-    rooms = {str(e.get("room_id") or "") for e in entries[:LOST_REPLIES_SHOWN] if e.get("asked") or e.get("room")}
-    read = {r for r in rooms if _owner_reads(owner, r, room)}
-    shown = [e if e.get("room_id") in read else {**e, "asked": "", "room": ""} for e in entries[:LOST_REPLIES_SHOWN]]
-    lines = [_lost_reply_line(e, now) for e in shown]
-    all_read = len(entries) == len(shown) and all(e.get("asked") for e in shown)
-    if set(mine) == {_DAMAGED}:
-        text = "I couldn't get some answers through to the server, and my list of them was damaged."
-    elif len(entries) == 1:
-        text = f"I couldn't get {lines[0]}, through to the server, so it probably never arrived."
-        text += " I still have the text, so ask me if you want it." if all_read else ""
-    else:
-        more = len(entries) - len(lines)
-        text = ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
-                + "\n".join(f"- {line[0].upper()}{line[1:]}" for line in lines)
-                + (f"\n- {more} more" if more else "")
-                + ("\n\nI still have the texts, so ask me if you want them." if all_read else
-                   "\n\nI still have the texts of the ones named here, so ask me if you want them."
-                   if any(e.get("asked") for e in shown) else ""))
+    text = _lost_notice_text(list(mine.values()), now, lambda _room: False)     # named only as it is sent
     # A worker's own lane posts only files that carry its worker's tag.
     worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
     name = owner_notice_filename(f"lost-replies-{time.time_ns()}", agent, owner, room, worker or None)
