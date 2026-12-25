@@ -13,7 +13,7 @@ exists only for CLI symmetry with the other verbs).
 """
 from __future__ import annotations
 
-from _gateway import gateway, http_json, degrade_reason_from, HTTPError, URLError
+from _gateway import gateway, http_json, degrade_reason_from, server_words, HTTPError, URLError
 
 
 def _result(ok, *, rooms=None, rooms_detailed=None, reason=None):
@@ -38,7 +38,7 @@ def joined_rooms(agent_mxid=None):
     if not isinstance(res, dict):
         return _result(False, reason="malformed gateway response")
     if res.get("error"):
-        return _result(False, reason=str(res["error"]))
+        return _result(False, reason=server_words(res))
     if res.get("ok") is False:
         return _result(False, reason=str(res.get("reason") or "gateway declined"))
     return _result(True, rooms=res.get("rooms") or [],

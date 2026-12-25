@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _gateway import MAY_HAVE_ARRIVED, error_answer, gate_allows, load_gate  # noqa: E402
+from _gateway import MAY_HAVE_ARRIVED, error_answer, gate_allows, load_gate, server_words  # noqa: E402
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -60,11 +60,6 @@ def _req(url: str, token: str, method: str = "GET", body=None):
         return status, None
 
 
-# Every field this tool writes; a room's settings that hold none of them are not settings.
-FIELDS = frozenset(("stripe", "baseColor", "corner", "shape", "colors", "names", "description", "canonicalDm",
-                    "decorators", "messageStyle", "highlightWeight"))
-
-
 def _says_ok(status, answer) -> bool:
     """Whether a request was answered with 200 and a JSON object that is no error."""
     return (status == 200 and isinstance(answer, dict) and not answer.get("error") and not answer.get("errcode")
@@ -72,7 +67,8 @@ def _says_ok(status, answer) -> bool:
 
 
 def _settings(status, cur, profile):
-    """The settings a read shows, {} when the server says there are none, None when the read shows neither."""
+    """The settings a read shows, {} when the server says there are none, None when the read shows neither. A room's
+    settings may hold fields this tool does not know; they are kept."""
     if status == 404 and isinstance(cur, dict) and cur.get("errcode") == "M_NOT_FOUND":
         return {}
     if not _says_ok(status, cur):
@@ -82,15 +78,21 @@ def _settings(status, cur, profile):
     if profile:
         found = cur.get("space.ag2.identity")
         return found if isinstance(found, dict) else None
-    return cur if FIELDS & cur.keys() else None
+    return cur
+
+
+def _shown(answer):
+    return {**answer, "error": server_words(answer)} if isinstance(answer, dict) and answer.get("error") else answer
 
 
 def _wrote(status, answer, **more) -> int:
     """Print what came of a write and return its exit code."""
     ok = _says_ok(status, answer)
-    out = {"ok": ok, "status": status, **more, "resp": answer}
+    out = {"ok": ok, "status": status, **more, "resp": _shown(answer)}
     if status == 200 and answer is None:
         out["reason"] = "the server's answer cannot be read" + MAY_HAVE_ARRIVED
+    elif status == 200 and not ok:
+        out["reason"] = "the server declined it"
     print(json.dumps(out))
     return 0 if ok else 1
 
@@ -154,7 +156,7 @@ def main(argv=None) -> int:
         st, cur = _req(f"{base}?user_id={uid}", token)
         content = _settings(st, cur, a.profile)
         if content is None:
-            print(json.dumps({"ok": False, "status": st, "resp": cur, "reason":
+            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur), "reason":
                               "the current settings could not be read, so nothing was written; --clear starts from none"}))
             return 1
     if a.stripe:

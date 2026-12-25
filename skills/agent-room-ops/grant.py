@@ -17,13 +17,13 @@ gate the actual write, so an under-privileged caller gets a clean error.
 from __future__ import annotations
 
 try:
-    from _gateway import degrade_reason_from, gateway, http_json, HTTPError
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
     from receipt import classify
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import degrade_reason_from, gateway, http_json, HTTPError
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
     from receipt import classify
 
 POLICY_TYPE = "space.ag2.policy"
@@ -93,7 +93,7 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"read current policy failed: {e}"}
     if isinstance(got, dict) and got.get("error"):
-        return {"ok": False, "reason": got["error"]}
+        return {"ok": False, "reason": server_words(got)}
     if not _says_the_policy(got):
         return {"ok": False, "reason": "read current policy failed: the answer does not say what the policy is; "
                                        "nothing was written"}
@@ -111,7 +111,7 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"policy write failed: {e}"}
     if isinstance(res, dict) and res.get("error"):
-        return {"ok": False, "reason": res["error"], "content": content}
+        return {"ok": False, "reason": server_words(res), "content": content}
     if isinstance(res, dict) and (res.get("ok") is False or res.get("errcode")):
         return {"ok": False, "reason": f"policy write failed: {res.get('errcode') or 'the server declined it'}",
                 "content": content}

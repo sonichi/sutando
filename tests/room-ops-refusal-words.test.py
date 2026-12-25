@@ -119,6 +119,30 @@ class Refused(unittest.TestCase):
             with self.subTest(body[:30], code=code):
                 self.assertIn(want, _gateway.degrade_reason_from(refusal(code, body, headers)))
 
+    def test_long_words_of_the_server_are_cut_and_nothing_that_counts_goes_with_them(self):
+        long, mark = "why " * 5000, "… (cut, 20000 characters in all"
+        for code, body, starts, ends in ((403, {"error": long}, "refused (403) (server said: why ", "))"), (401, {"error": long}, "auth failed", "(401) (server said: "),
+                                         (404, {"error": long}, "why ", ", HTTP 404)"), (500, {"error": long, "errcode": "M_UNKNOWN"}, "why ", ", M_UNKNOWN, HTTP 500)"),
+                                         (400, {"error": long, "code": "x" * 90}, "why ", ", HTTP 400)")):
+            with self.subTest(code):
+                why = _gateway.degrade_reason_from(refusal(code, json.dumps(body), {}))
+                self.assertTrue(why.startswith(starts), why[:80])
+                self.assertIn(mark, why)
+                self.assertIn(ends, why)
+                self.assertLess(len(why), _gateway.WORDS_MAX + 200)
+        self.assertEqual(_gateway.server_words({"error": "x" * _gateway.WORDS_MAX}), "x" * _gateway.WORDS_MAX, "whole up to the limit")
+        self.assertIn("Ray ID 8f1c2d3e4a5b6c7d-SFO", _gateway.degrade_reason_from(refusal(403, PAGE + long, RAY), write=True))
+
+    def test_every_command_cuts_what_an_answer_with_200_says(self):
+        long = json.dumps({"error": "why " * 5000, "errcode": "M_X"}).encode()
+        calls = (lambda: members.room_members(ROOM, ME), lambda: rooms.joined_rooms(ME), lambda: events.subscriptions(ME),
+                 lambda: resolve.resolve_in_room("peer", ROOM), lambda: grant.grant_room(ROOM, tiers={PEER: "guest"}))
+        for call in calls:
+            with mock.patch.object(_gateway, "http_request", return_value=(200, long, {})):
+                why = call()["reason"]
+            self.assertIn("… (cut, 20000 characters in all", str(why).replace("19999", "20000"))
+            self.assertLess(len(why), 700)
+
     def test_a_body_that_breaks_off_still_gives_a_reason(self):
         err = refusal(403, "", {})
         err.read = mock.Mock(side_effect=OSError("cut"))
@@ -143,8 +167,8 @@ class ReadThenWrite(unittest.TestCase):
     UNREAD = ((403, PAGE, RAY), (403, '{"errcode": "M_FORBIDDEN"}', {}), (404, "<html>nginx</html>", {}), (404, "404: Not Found", {}), (404, "", {}),
               (500, "{}", {}), (502, PAGE, RAY), (200, "<html>sign in</html>", {}), (200, "[1]", {}), (0, "", {}), (200, "", {}), (200, " \n", {}),
               (200, "null", {}), (200, '{"descr', {}), (200, '{"error": "try later"}', {}), (200, '{"errcode": "M_UNKNOWN"}', {}),
-              (200, '{"errcode": "M_NOT_FOUND"}', {}), (200, '{"ok": false}', {}), (200, '{"message": "try later"}', {}),
-              (200, '{"description": "kept", "error": "partly read"}', {}), (200, '{"displayname": "x"}', {}),
+              (200, '{"errcode": "M_NOT_FOUND"}', {}), (200, '{"ok": false}', {}),
+              (200, '{"description": "kept", "error": "partly read"}', {}),
               (200, '{"space.ag2.identity": {"description": "kept"}, "errcode": "M_UNKNOWN"}', {}))
 
     def display(self, answer, *flags, put=None):
@@ -178,8 +202,16 @@ class ReadThenWrite(unittest.TestCase):
                     code, said, wrote = self.display(answer, *flags)
                     self.assertEqual((code, said["ok"], wrote), (1, False, []))
                     self.assertIn("nothing was written", said["reason"])
-        code, _said, wrote = self.display((200, '{"space.ag2.identity": "odd"}', {}), "--profile")
-        self.assertEqual((code, wrote), (1, []))
+        for odd in ('{"space.ag2.identity": "odd"}', '{"displayname": "x"}'):
+            code, _said, wrote = self.display((200, odd, {}), "--profile")
+            self.assertEqual((code, wrote), (1, []), odd)
+
+    def test_fields_display_does_not_know_are_kept(self):
+        for old in ({"later": {"a": 1}}, {"later": [1], "description": "kept"}, {"stripe": False, "x": None}):
+            with self.subTest(old):
+                self.assertEqual(self.display((200, json.dumps(old), {}))[::2], (0, [{**old, "stripe": True}]))
+                own = json.dumps({"space.ag2.identity": old})
+                self.assertEqual(self.display((200, own, {}), "--profile")[::2], (0, [{"space.ag2.identity": {**old, "stripe": True}}]))
 
     def test_display_adds_to_what_it_read_and_starts_from_none_only_when_that_is_known(self):
         missing = (404, '{"errcode": "M_NOT_FOUND", "error": "Event not found."}', {})
@@ -215,7 +247,8 @@ class ReadThenWrite(unittest.TestCase):
 
     def test_a_display_write_is_done_only_when_the_answer_says_so(self):
         for body, ok, unsure in (("{}", True, False), ('{"event_id": "$e"}', True, False), ("", False, True), ("<html>x</html>", False, True),
-                                 ('{"errcode": "M_FORBIDDEN", "error": "no"}', False, False)):
+                                 ('{"errcode": "M_FORBIDDEN", "error": "no"}', False, False), ('{"ok": false}', False, False),
+                                 ('{"ok": false, "error": "no"}', False, False)):
             code, said, wrote = self.display((200, "{}", {}), put=(200, body, {}))
             self.assertEqual((code, said["ok"], len(wrote), UNSURE in said.get("reason", "")), (0 if ok else 1, ok, 1, unsure), body)
 

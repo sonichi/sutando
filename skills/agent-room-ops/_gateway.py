@@ -379,6 +379,27 @@ def degrade_reason(code):
 AUTH_STATUSES = frozenset({401, 403})
 
 
+WORDS_MAX = 500
+_ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def cut_words(text, *facts):
+    """A server's `text` as it is shown: whole up to WORDS_MAX, else its beginning and a mark that says so, with
+    `facts` (an error code, a status) that must not get lost with the rest."""
+    text = str(text)
+    if len(text) <= WORDS_MAX:
+        return text
+    return f"{text[:WORDS_MAX]}… ({', '.join([f'cut, {len(text)} characters in all', *map(str, facts)])})"
+
+
+def server_words(answer, *facts):
+    """The error text of an answer's JSON as it is shown, "" when it holds none; the error code beside it is kept."""
+    if not isinstance(answer, dict) or not answer.get("error"):
+        return ""
+    codes = [c for c in (answer.get("errcode"), answer.get("code")) if isinstance(c, str) and _ERROR_CODE.fullmatch(c)]
+    return cut_words(answer["error"], *codes, *facts)
+
+
 def degrade_reason_parsed(code, parsed, page=""):
     """degrade_reason() plus the server's own `{"error": ...}` text, read from a
     body the caller has ALREADY parsed. For the caller that must also inspect
@@ -389,7 +410,7 @@ def degrade_reason_parsed(code, parsed, page=""):
     if page:
         return page
     reason = degrade_reason(code)
-    server_msg = str(parsed.get("error")) if isinstance(parsed, dict) and parsed.get("error") else ""
+    server_msg = server_words(parsed, *([] if code in AUTH_STATUSES else [f"HTTP {code}"]))
     if not server_msg:
         return reason
     if code == 403:

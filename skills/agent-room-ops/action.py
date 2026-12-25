@@ -202,7 +202,7 @@ def _outcome(verb: str, env: Mapping[str, object], pp) -> dict:
         out["reason"] = ("waiting for its approval; do NOT run it again (it runs once approved): "
                          "check it with operation.inspect")
     else:
-        out["reason"] = said or f"the server did not complete it (status {env.get('status')!r})"
+        out["reason"] = _gateway.cut_words(said) or f"the server did not complete it (status {env.get('status')!r})"
     if isinstance(env.get("suggested_action"), str) and env["suggested_action"]:
         out["suggested_action"] = env["suggested_action"]
     return out

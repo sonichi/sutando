@@ -46,7 +46,7 @@ import json
 import re
 import unicodedata
 
-from _gateway import (gateway, http_request, http_json, degrade_reason_from, degrade_reason_parsed, error_answer,
+from _gateway import (gateway, http_request, http_json, cut_words, degrade_reason_from, degrade_reason_parsed, error_answer,
                       HTTPError, URLError)
 
 # Apostrophe look-alikes folded to U+0027 — the twin of `normalizeMentionText` in the
@@ -298,7 +298,7 @@ def parse_resolve_user_response(res) -> dict:
     if isinstance(err, str) and err.strip():
         text = err.strip()
         cands = _MXID_RE.findall(text) if text.lower().startswith("ambiguous") else []
-        return {**empty, "candidates": list(dict.fromkeys(cands)), "reason": text}
+        return {**empty, "candidates": list(dict.fromkeys(cands)), "reason": cut_words(text)}
     return {**empty, "reason": "malformed gateway response"}
 
 
@@ -362,7 +362,7 @@ def resolve_in_room(query: str, room_id: str) -> dict:
         # Read once: the parsed body feeds the reason and `op_unsupported`; an empty one is None, not `{}`.
         parsed, page = error_answer(e)
         reason = degrade_reason_parsed(e.code, parsed, page)
-        if not page and op_unsupported(e.code, parsed, reason):
+        if not page and op_unsupported(e.code, parsed, str(parsed.get("error") or "") if isinstance(parsed, dict) else ""):
             return {**out, "reason": reason, "unsupported": True}
         if e.code in (404, 405) and parsed is not None:
             answer = parse_resolve_user_response(parsed)
