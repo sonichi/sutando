@@ -226,7 +226,7 @@
       (consentKnown ? (myRow ? '  ·  you voted ' + myRow.cells.Choice : '  ·  you have not voted') : '  ·  your vote: ?');
     if (!consentKnown) {
       const note = show('warn', stopped === 'no'
-        ? 'You said no, so this page can\'t show which vote is yours. To be asked again, press Allow above the app, or open the app again.'
+        ? 'You said no, so this page can\'t show which vote is yours. To change that, press Allow above the app, then "Show my vote".'
         : stopped ? 'Allow the page to see who is who, then press "Show my vote".' : 'Allow the page to see who is who, and it will show your own vote and let you change it.');
       if (stopped) {
         const again = document.createElement('button');

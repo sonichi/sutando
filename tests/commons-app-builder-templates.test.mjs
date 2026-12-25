@@ -2508,6 +2508,7 @@ for (const a of ASKING) {
       const end = await timers.drain(() => {});
       check(`${a.t}/${how}-a-no-stops-the-asking`, () => {
         assert.match(r.text(), /You said no/);
+        assert.ok(r.text().includes(`press Allow above the app, then "${a.button}".`), r.text());
         assert.ok(end < 10000, `still asking at ${end} ms`);
       });
       st.say('yes');
