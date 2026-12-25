@@ -153,6 +153,9 @@ def quota_resets(ws: Path, keys: list, now: float) -> tuple:
         for end in (old.get("resets_at") if (old.get("used_pct") or 0) >= 100 else None, held):
             if isinstance(end, int) and end > now and (shown.get("used_pct") or 0) > REPORT_CLEARS_WEEK_PCT:
                 until.append(float(end))
+        used_up = quota_status.report_window(seats[key], "session", now) if isinstance(seats.get(key), dict) else None
+        if used_up and used_up["used_pct"] >= 100 and isinstance(used_up.get("resets_at"), int):
+            until.append(float(used_up["resets_at"]))  # a fresh report's used-up 5-hour row holds it
         if until:
             full[key] = max(until)
     return soonest, full

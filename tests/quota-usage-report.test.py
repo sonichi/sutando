@@ -413,6 +413,33 @@ class TwoReadingsOfTheWeek(unittest.TestCase):
         rec = qr.record_from_usage_report(rec, _week(60), T0, 1800)
         self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"], {"used_pct": 100.0, "resets_at": int(WEEK)})
 
+    def test_a_used_up_session_row_ahead_ends_the_limit_with_the_stored_five_hour_window_open(self):
+        rec = qr.record_from_statusline({}, _line(96, five=40, five_reset=T0 + 3600), T0 - 7200, by_reply=True)
+        rec = qr.record_with_rate_limit(rec, T0 - 600)
+        lanes = qr.lanes_from_usage_report(_report([
+            {"kind": "weekly_all", "percent": 96, "resets_at": _iso(WEEK)},
+            {"kind": "session", "percent": 100, "resets_at": _iso(T0 + 14400)}]))
+        rec = qr.record_from_usage_report(rec, lanes, T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["resumes_at"], int(T0 + 14400))
+
+    def test_equal_read_times_keep_the_stored_figure(self):
+        rec = qr.record_from_statusline({}, _line(50), T0, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(40), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"]["used_pct"], 50.0)
+
+    def test_a_kept_figures_own_time_is_its_checked_at_not_the_last_check(self):
+        rec = qr.record_from_statusline({}, _line(96), T0 - 600, by_reply=True)
+        rec = qr.record_from_statusline(rec, _line(50, five=10), T0 + 100, by_reply=True)  # 50 refused: 96 kept
+        rec = qr.record_from_usage_report(rec, _week(60), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 200)["seven_day"]["used_pct"], 60.0)
+
+    def test_a_refusal_of_unknown_time_stands_against_a_fresh_report(self):
+        rec = qr.record_from_statusline({}, _line(96, five=40), T0 - 600, by_reply=True)
+        rec = qr.record_with_rate_limit(rec, T0 - 300)
+        rec.pop("exhausted_since")
+        rec = qr.record_from_usage_report(rec, _week(60), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["resumes_at"], int(WEEK))
+
     def test_after_the_week_resets_the_new_weeks_report_is_shown(self):
         rec = qr.record_from_statusline({}, _line(99, reset=T0 + 100), T0 - 1000, by_reply=True)
         rec = qr.record_from_usage_report(rec, _week(2, T0 + 100 + 7 * 86400), T0 + 200, 1800)

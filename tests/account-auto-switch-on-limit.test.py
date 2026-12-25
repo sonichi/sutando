@@ -520,6 +520,35 @@ class NearestReset(Base):
         self.quota("C", weekly=3 * 86400)
         self.assertEqual(self.run_limit()["to"], key("C"))
 
+    def _stored_week(self, which, week_used, five_used, reports):
+        """`which` holds a stored week and 5-hour figure (no refusal), then a report of `reports` rows."""
+        import quota_record as qr
+        limits = {"seven_day": {"used_percentage": week_used, "resets_at": T0 + 86400},
+                  "five_hour": {"used_percentage": five_used, "resets_at": T0 + 3600}}
+        rows = [{"kind": k, "percent": p, "resets_at": qr.iso(T0 + r)} for k, p, r in reports]
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        path = qr.quota_path(self.ws)
+
+        def build(seed):
+            rec = qr.record_from_statusline(seed, {"rate_limits": limits}, T0 - 60)
+            return qr.record_from_usage_report(rec, lanes, T0 - 30, 1800)
+        qr.write_atomic(path, qr.route(qr.read(path), key(which), False, build, identity=None))
+
+    def test_a_used_up_five_hour_row_in_a_fresh_report_holds_an_account_whatever_its_week(self):
+        self.save("A", "B", "C")
+        self._stored_week("B", 100.0, 40.0, [("weekly_all", 36, 86400), ("session", 100, 14400)])
+        self.quota("C", weekly=3 * 86400)
+        self.assertIn(key("B"), ls.quota_resets(self.ws, [key("B")], T0)[1])
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
+    def test_the_gap_is_at_95_percent(self):
+        self.save("A", "B")
+        for shown, cleared in ((95.0, True), (95.1, False), (98.9, False), (37.0, True)):
+            with self.subTest(shown=shown):
+                self.quota("B", weekly=86400, used=100.0)
+                self.report("B", shown, -30)
+                self.assertEqual(key("B") not in ls.quota_resets(self.ws, [key("B")], T0)[1], cleared)
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
