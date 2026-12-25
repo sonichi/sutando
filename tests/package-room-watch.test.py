@@ -92,7 +92,14 @@ class Base(unittest.TestCase):
     def owned_by(self, owner, dm):
         """The bridge finds the agent's owner to be this one now. A message arriving from now on is served with them."""
         self.m._ROUTING.update(owner_dm=dm, checked_owner=owner)
+        self.registered(owner, dm)
+        self.m._HITL_OWNER.update(mxid="", at=0.0, bad_at=None)
         self.theirs = owner
+
+    def registered(self, owner, dm):
+        """The server's own word on who the owner is, read again for every send to them."""
+        self.gw.rows[AGENT] = {"owner": owner, "owner_dm_room": dm}
+        self.gw.members[dm] = [AGENT, owner]
 
     theirs = OWNER
 
@@ -480,33 +487,118 @@ class HostResults(Base):
                 with self.subTest(way=way.__name__, case=name):
                     tid = f"task-{way.__name__}{n}"
                     result = self.answered(tid, whose, legacy, labels=way == self.drain)
-                    self.owned_by(now, {OWNER: DM, self.KIM[0]: DM}.get(now, ""))
+                    self.owned_by(now, {OWNER: DM, self.KIM[0]: self.KIM[1]}.get(now, ""))
                     self.gw.results.clear()
                     way(tid, result)
-                    self.assertEqual(self.sent(), [(DM, self.SAID)] if told else [])
+                    self.assertEqual(self.sent(), [(DM if now == OWNER else self.KIM[1], self.SAID)] if told else [])
                     closed = [r for r in self.gw.results if r["id"] == tid]
                     self.assertEqual([r["body"] for r in closed], ["[no-send]"] if way != self.late else [])
-                    self.assertEqual("secret plan" in json.dumps(closed), told and way == self.drain, "its title and outcome")
+                    self.assertEqual("secret plan" in json.dumps(closed), False, "its title and outcome go nowhere")
 
     def test_a_dm_that_waits_across_a_change_is_not_sent(self):
         self.drain("task-wait", self.answered("task-wait", OWNER))
-        waiting, = self.m.RESULTS_DIR.glob("proactive-owner-mention-*")
+        waiting, = self.m.RESULTS_DIR.glob("proactive-owner-notice-watched-*")
         self.owned_by(*self.KIM)
         self.assertEqual((self.sent(), waiting.exists()), ([], False))
         self.owned_by(OWNER, DM)
         self.assertEqual(self.sent(), [], "nor later")
 
-    def test_a_dm_whose_task_is_gone_is_sent_only_when_it_was_no_watched_message(self):
-        plain = {k: v for k, v in WATCHED.items() if k not in ("watch_mode", "room_watch", "sender_may_ask")}
-        for tid, task, told in (("task-gone", {**WATCHED, "watched_for": OWNER}, False),
-                                ("task-om", {**plain, "owner_mentioned": "true"}, True)):
-            with self.subTest(tid):
-                self.assertTrue(self.m._write_task({**task, "id": tid, "task": "hi", "source_message_id": f"${tid}"}))
-                (self.m.RESULTS_DIR / f"{tid}.txt").write_text(self.SAID)
-                self.drain(tid, None)
-                for path in self.m.TASKS_DIR.rglob(f"{tid}*"):
-                    path.unlink()
-                self.assertEqual(self.sent(), [(DM, self.SAID)] if told else [])
+    def restart(self):
+        """A new process over the same state; the change of owner happened on the server."""
+        _, self.m = fake.connection(self.gw, AGENT, self.ws)
+        mock.patch.stopall()
+        self.start(self.m)
+        self.m.ROOM_WATCH, self.m.OBSERVE_PLAYBOOK_INSTALLED = False, lambda: True
+
+    def test_a_change_of_owner_at_any_step_reaches_nobody_else(self):
+        """Right after a step that asked, or resolved, or bound; what is left is tried again, and after a restart."""
+        steps = ("_connection_for", "_queue_watched_dm", "resolve_destination", "_owner_private_binding", "_hitl_owner",
+                 "_send_proactive", "_proactive_item_id", "_registry_owner")
+        for n, step in enumerate(steps):
+            for seen in (False, True):          # whether this bridge has read the change itself by then
+                for again in ("retry", "restart"):
+                    with self.subTest(after=step, seen=seen, again=again):
+                        self.setUp()
+                        tid, real, changed = f"task-race{n}", getattr(self.m, step), []
+                        result = self.answered(tid, OWNER)
+
+                        def then_change(*a, _real=real, **k):
+                            if step == "_send_proactive" and not changed:      # the last word before the outbox
+                                changed.append(1)
+                                self.owned_by(*self.KIM) if seen else self.registered(*self.KIM)
+                            out = _real(*a, **k)
+                            if not changed:
+                                changed.append(1)
+                                self.owned_by(*self.KIM) if seen else self.registered(*self.KIM)
+                            return out
+                        with mock.patch.object(self.m, step, then_change):
+                            self.drain(tid, result)
+                            sent = self.sent()
+                        self.assertTrue(changed, "the step was reached")
+                        self.assertEqual(sent, [], "not even while it changes")
+                        if again == "restart":
+                            self.restart()
+                        self.owned_by(*self.KIM)
+                        self.now += 5000
+                        self.assertEqual(self.sent(), [])
+                        self.assertNotIn(self.KIM[0], "".join(p.read_text() for p in self.m.RESULTS_DIR.rglob("*.json")))
+
+    def test_the_binding_asks_whom_a_watched_message_was_for(self):
+        self.drain("task-b", self.answered("task-b", OWNER))
+        waiting, = self.m.RESULTS_DIR.glob("proactive-owner-notice-watched-*")
+        self.assertEqual(self.m._owner_private_binding(waiting.name, DM), {"agent": AGENT, "owner": OWNER})
+        mark = self.m._watched_mark(self.m._watched_dm_token("task-b"))
+        for text in ('{"watched_for": "@kim:example.org"}', "{", '{"watched_for": 7}'):
+            mark.write_text(text)
+            self.assertIsNone(self.m._owner_private_binding(waiting.name, DM), text)
+        mark.unlink()
+        self.assertIsNone(self.m._owner_private_binding(waiting.name, DM), "no mark")
+
+    def test_a_dm_that_was_tried_before_a_change_is_not_rebound(self):
+        """The outbox holds it for A after a failed send; B is the owner when it is tried again."""
+        self.drain("task-tried", self.answered("task-tried", OWNER))
+        with mock.patch.object(self.m, "_post_room_message", side_effect=OSError("gateway unreachable")):
+            self.assertEqual(self.sent(), [])
+        self.restart()
+        self.owned_by(*self.KIM)
+        for _ in range(3):
+            self.now += 5000
+            self.assertEqual(self.sent(), [])
+
+    def test_a_dm_goes_out_once_after_a_failed_send_and_a_restart_with_the_same_owner(self):
+        self.drain("task-again", self.answered("task-again", OWNER))
+        self.gw.registry_down = True
+        self.assertEqual(self.sent(), [])
+        self.gw.registry_down = False
+        self.restart()
+        self.now += 5000
+        self.assertEqual(self.sent() + self.sent(), [(DM, self.SAID)])
+
+    def test_a_task_whose_file_is_gone_or_unreadable_or_stripped_stays_a_watched_one(self):
+        def gone(path):
+            path.unlink()
+
+        def unreadable(path):
+            path.chmod(0)
+
+        def stripped(path):
+            path.write_text("id: x\nchannel_kind: room\naccess_tier: owner\ntask: hi\n")
+        for n, hurt in enumerate((gone, unreadable, stripped)):
+            with self.subTest(hurt.__name__):
+                tid = f"task-hurt{n}"
+                result = self.answered(tid, OWNER)
+                hurt(self.m.TASKS_DIR / f"{tid}.txt")
+                self.assertTrue(self.m._is_only_read(tid))
+                self.gw.results.clear()
+                self.drain(tid, result)
+                self.assertEqual((self.sent(), [r["body"] for r in self.gw.results if r["id"] == tid]), ([], ["[no-send]"]))
+                (self.m.RESULTS_DIR / (ABOUT % (tid, 1_700_000_000_500 + n))).write_text(f"[channel: {ROOM}]\n{self.SAID}")
+                self.assertEqual(self.sent(), [])
+                (self.m.TASKS_DIR / f"{tid}.txt").unlink(missing_ok=True)
+
+    def test_a_watched_message_that_cannot_be_noted_as_one_is_not_queued(self):
+        (self.m._STATE / "watched-tasks").write_text("in the way")
+        self.assertEqual((self.serve("ask Robin"), self.task_files()), ("dropped", []))
 
     def test_a_message_the_engine_writes_about_the_task_goes_nowhere(self):
         """One about a task goes to its room or nowhere, and a watched room gets nothing."""

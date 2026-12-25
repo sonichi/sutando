@@ -343,7 +343,8 @@ from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
+                                OWNER_NOTICE_PREFIX, is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
+                                proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from .ag2space_links import room_link
@@ -1946,8 +1947,8 @@ def _guarded_result_labels(tid: str, generation=None) -> dict:
     labels.pop(result_labels.PARENT_KEY, None)
     if not labels:
         return {}
-    if _for_owner_now(tid) is False:
-        _log(f"result {tid}: its title and outcome are left out: {NOT_THEIRS}")
+    if _is_only_read(tid):
+        _log(f"result {tid}: its title and outcome are left out: they are of a message that is only read")
         return {}
     try:
         classify, _materialize, resolve, filter_enabled, *_ = _team_guard_fns()
@@ -8233,6 +8234,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Last, after every tier block: it keeps their limits and replaces their reply step.
     if agent_triggers.read_only_message(dict(
             ln.split(": ", 1) for ln in lines if ln.startswith(_READ_ONLY_FACTS))):
+        if not _mark_watched(tid, _watched_for(task)):
+            return None
         lines.extend(read_only_lines(f"results/{tid}.txt"))
     elif task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
@@ -10560,9 +10563,13 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
 
 def _owner_private_binding(name: str, room: str) -> "dict | None":
     """The agent and owner an owner-private message is queued for, stored with its outbox item;
-    None when either is unknown, or when an owner notice was written for another agent or room."""
+    None when either is unknown, or when an owner notice was written for another agent or room. One of a watched
+    message is bound only to the owner it was watched for."""
     agent, owner = _reenroll_identity(), _hitl_owner()
     if not (agent and owner and room):
+        return None
+    token = name.removeprefix(OWNER_NOTICE_PREFIX).rpartition("-b")[0]
+    if name.startswith(f"{OWNER_NOTICE_PREFIX}watched-") and _marked_for(token) != owner:
         return None
     if is_owner_notice(name) and (room != _ROUTING["owner_dm"]
                                   or owner_notice_binding(name) != owner_notice_bind(agent, owner, room)):
@@ -10917,13 +10924,11 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        if _owner_mention_dm_refused(f.name):
-            # The owner may have changed since it was queued: archived, never sent.
-            _log(f"proactive {f.name}: {NOT_THEIRS}; it goes nowhere")
-            _retire_proactive(claim, f, _archive_dir())
-            continue
-        if _about_read_only(f.name):
-            _log(f"proactive {f.name}: it is about a message that is only read, whose room gets nothing; it goes nowhere")
+        watched = about_task(f.name) or (f.name[len(_OWNER_MENTION_PREFIX):].partition(".")[0]
+                                         if f.name.startswith(_OWNER_MENTION_PREFIX) else "")
+        if watched and _is_only_read(watched):
+            # Its room gets nothing, and its result goes only as a notice bound to its owner.
+            _log(f"proactive {f.name}: it is about a message that is only read; it goes nowhere")
             _retire_proactive(claim, f, _archive_dir())
             continue
         if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
@@ -10985,6 +10990,10 @@ def _post_proactive() -> None:
             break
         if (dest_room and dest_room == _ROUTING["owner_dm"]) or is_owner_notice(f.name):
             bound = _owner_private_binding(f.name, dest_room)
+            if bound is None and _notice_of_another(f.name):
+                _log(f"proactive {f.name}: {NOT_THEIRS}; it goes nowhere")
+                _retire_proactive(claim, f, _archive_dir())
+                continue
             if bound is None:
                 _hold_checked(f.name, True)
                 _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM")
@@ -12264,6 +12273,8 @@ def _result_tier(tid: str) -> "str | None":
 def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     """Whether the room must not get this result (team_result_guard owns the rule).
     None = the task file exists but could not be read; the caller retries."""
+    if _is_only_read(tid):
+        return not team_result_guard.is_suppression_only(body)
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     if tfile is None:
         return False
@@ -12274,53 +12285,98 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     return team_result_guard.result_refused_by_room(text, body)
 
 
-def _about_read_only(name: str) -> bool:
-    """Whether this proactive is a message about a task that is only read. One about a task goes to that task's
-    room or nowhere, and such a room gets nothing."""
-    tid = about_task(name)
-    return bool(tid) and _is_only_read(tid)
+def _watched_dm_token(tid: str) -> str:
+    return f"watched-{hashlib.sha256(tid.encode('utf-8')).hexdigest()[:24]}"
+
+
+def _watched_mark(token: str) -> Path:
+    return _STATE / f"watched-tasks{_INST_SUFFIX}" / token
+
+
+def _mark_watched(tid: str, watched_for: str) -> bool:
+    """Note, before its file is published, that this task is of a message that is only read, and the owner the
+    server wrote on it. The mark outlives the file: a task that is gone, or whose file cannot be read, stays one
+    whose room gets nothing. What was noted first stands."""
+    mark = _watched_mark(_watched_dm_token(tid))
+    if not os.path.lexists(mark) and not _durable_write(mark, json.dumps({"watched_for": watched_for})):
+        _log(f"watched message {tid}: not noted as one — not queued, not acked")
+        return False
+    return True
+
+
+def _marked_for(token: str) -> str:
+    """The owner noted for a watched message, "" when none was or the mark cannot be read."""
+    owner = (_read_private_json(_watched_mark(token)) or {}).get("watched_for")
+    return owner if isinstance(owner, str) else ""
 
 
 def _is_only_read(tid: str) -> bool:
+    """Whether this task is of a message that is only read, by its mark or its headers."""
+    try:
+        _watched_mark(_watched_dm_token(tid)).lstat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return True
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     return tfile is not None and agent_triggers.read_only_task(tfile)
 
 
-def _for_owner_now(tid: str) -> "bool | None":
-    """Whether anything that comes of this task may reach the owner checked now (agent_triggers.for_owner). Asked
-    by every path out: a result's DM when it is queued and again when it is sent, and its Activity title and
-    outcome. False when the task cannot be read, None when there is no such task."""
+def _connection_for(tid: str) -> tuple:
+    """(agent, owner, owner DM) as checked now, when what comes of this watched message may reach that owner
+    (agent_triggers.for_owner); three empty words when not, or when the task is gone or cannot be read. One
+    reading: whoever queues for the owner binds these three, and nobody asks again who the owner is."""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
-    if tfile is None:
-        return None
     try:
         text = tfile.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
+    except (OSError, AttributeError):
+        return ("", "", "")
     refresh_routing()       # reads only when due
-    return team_result_guard.result_reaches_owner(text, _checked_connection()[1])
+    now = _checked_connection()
+    return now if team_result_guard.watched_result_reaches_owner(text, now[1]) else ("", "", "")
 
 
 def _owner_mention_dm_name(tid: str) -> str:
-    """The queued owner DM of tid's result. Its name says when the message was only read, for a send that no
-    longer finds the task."""
-    watched = _WATCHED_DM if _is_only_read(tid) else ""
-    return proactive_filename(f"owner-mention-{watched}{tid}", "ag2space")[:-len(".txt")]
+    return proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
 
 
 _OWNER_MENTION_PREFIX = "proactive-owner-mention-"
-_WATCHED_DM = "watched-"
 
 
-def _owner_mention_dm_refused(name: str) -> bool:
-    """Whether this queued owner DM is not for the owner checked now. With its task gone, one of a message that
-    was only read is refused, and any other goes as it always did."""
-    if not name.startswith(_OWNER_MENTION_PREFIX):
+def _queue_watched_dm(tid: str, text: str) -> bool:
+    """Hand the result of a message that is only read to its owner, as an owner notice: its name is bound to the
+    agent, the owner the server wrote on the message, and that owner's DM, and the send checks all three. When it
+    is not for the owner of now it goes nowhere. False = the write failed; retried next pass."""
+    stem = f"{OWNER_NOTICE_PREFIX}{_watched_dm_token(tid)}-b"
+    if not text.strip() or _proactive_handed_over(stem):
+        return True
+    agent, owner, room = _connection_for(tid)
+    if not (agent and owner and room):
+        _log(f"{tid}: {NOT_THEIRS}; its result goes nowhere")
+        return True
+    if not _mark_watched(tid, owner):
         return False
-    tid = name[len(_OWNER_MENTION_PREFIX):].partition(".")[0]
-    watched = tid.startswith(_WATCHED_DM)
-    theirs = _for_owner_now(tid.removeprefix(_WATCHED_DM))
-    return theirs is not True if watched else theirs is False
+    name = owner_notice_filename(_watched_dm_token(tid), agent, owner, room)
+    if not _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text).strip()}\n"):
+        return False
+    _log(f"read-only {tid}: its result is queued for the owner it was read for, not the room")
+    return True
+
+
+def _notice_of_another(name: str) -> bool:
+    """Whether this owner notice is of a watched message and was bound to another agent, owner or owner DM than
+    the ones checked now. Not while none is checked: it waits."""
+    now = _checked_connection()
+    return (name.startswith(f"{OWNER_NOTICE_PREFIX}watched-") and all(now)
+            and owner_notice_binding(name) != owner_notice_bind(*now))
+
+
+def _proactive_handed_over(name: str) -> bool:
+    """Whether a proactive file whose name starts so was handed to that leg (pending, claimed, sent or parked)."""
+    stem = glob.escape(name)
+    return (any(RESULTS_DIR.glob(f"{stem}*")) or any(UNDELIVERABLE_RESULTS_DIR.glob(f"{stem}*"))
+            or any(local_task_protocol.archive_names_with_prefix(d, name) for d in _archive_dirs()))
 
 
 def _owner_mention_dm_queued(tid: str) -> bool:
@@ -12358,12 +12414,11 @@ def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     refused = _owner_mention_refused(tid, raw)
     if not refused:
         return refused
-    if _for_owner_now(tid) is not True:
-        _log(f"{tid}: {NOT_THEIRS}; its result goes nowhere")
-        return True
+    if _is_only_read(tid):
+        return True if _queue_watched_dm(tid, parse_markers(raw).body) else None
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
-    _log(f"owner mention or read-only {tid}: result sent to the owner's DM, not the room")
+    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
     return True
 
 

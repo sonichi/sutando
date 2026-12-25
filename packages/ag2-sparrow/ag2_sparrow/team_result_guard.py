@@ -382,9 +382,9 @@ def result_refused_by_room(task_text, body: str) -> bool:
     return (is_owner_mention_task(task_text) or read_only_message(headers)) and not is_suppression_only(body)
 
 
-def result_reaches_owner(task_text, owner: str) -> bool:
-    """Whether anything of this task's result may reach `owner`, the owner checked now (agent_triggers.for_owner)."""
-    return for_owner(parse_task_headers(task_text or "").headers, owner)
+def watched_result_reaches_owner(task_text, owner: str) -> bool:
+    """Whether the result of a message that is only read may reach `owner`, the owner checked now (agent_triggers.for_owner)."""
+    return for_owner(parse_task_headers(task_text or "").headers, owner, read_only=True)
 
 
 VERDICT_DELIVER = "deliver"

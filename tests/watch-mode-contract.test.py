@@ -68,6 +68,7 @@ class _Gateway(unittest.TestCase):
                                lambda audience, **kw: OWNER_DM if audience == rgb.OWNER_PRIVATE else ""),
                   patch.object(rgb, "_save_inflight", lambda s: True),
                   patch.object(rgb, "refresh_routing", lambda *a, **k: None),
+                  patch.object(rgb, "_reenroll_identity", lambda: "@agent.agent:hs.example"),
                   patch.dict(rgb._ROUTING, checked_owner=OWNER, owner_dm=OWNER_DM)):
             p.start()
             self.addCleanup(p.stop)
@@ -84,9 +85,9 @@ class _Gateway(unittest.TestCase):
         rgb._post_ready_results({tid})
         self.assertEqual(len(self.posts), 1, "the room's turn closes exactly once")
         _, body, no_send = self.posts.pop()
-        watched = "watched-" if at.read_only_message(at._task_headers(rgb.find_task_file(rgb.TASKS_DIR, tid) or
-                                                                      rgb.find_archived_task(rgb.TASKS_DIR, tid))) else ""
-        dm = rgb.RESULTS_DIR / f"proactive-owner-mention-{watched}{tid}.to-ag2space.txt"
+        dms = [*rgb.RESULTS_DIR.glob(f"proactive-owner-notice-{rgb._watched_dm_token(tid)}-b*"),
+               *rgb.RESULTS_DIR.glob(f"proactive-owner-mention-{tid}.to-ag2space.txt")]
+        dm = dms[0] if dms else Path("none")
         return text, (body if not no_send else None), (dm.read_text() if dm.exists() else None), playbook
 
     def assert_read_only(self, tid, task):
@@ -329,12 +330,13 @@ class Marked(_Gateway):
         self.assertFalse(egress.result_refused_by_room("id: t\nwatch_mode: observe\ntask: hi\n", "[no-send]"))
 
     def test_a_task_that_is_gone_or_cannot_be_read_is_not_known_to_be_the_owners(self):
-        self.assertIsNone(rgb._for_owner_now("task-gone"))
+        nobody = ("", "", "")
+        self.assertEqual(rgb._connection_for("task-gone"), nobody)
         self.assertTrue(rgb._write_task({**MEMBER, "id": "task-locked", "task": "hi", "watch_mode": "observe", "watched_for": OWNER,
                                          "source_message_id": "$locked"}))
-        self.assertTrue(rgb._for_owner_now("task-locked"))
+        self.assertEqual(rgb._connection_for("task-locked")[1:], (OWNER, OWNER_DM))
         with patch.object(Path, "read_text", side_effect=PermissionError("no")):
-            self.assertIs(rgb._for_owner_now("task-locked"), False)
+            self.assertEqual(rgb._connection_for("task-locked"), nobody)
 
     def test_the_tier_refusal_notice_is_quiet_too(self):
         headers = {"user_id": "@member:hs.example", "channel_id": "!room:hs.example", "id": "t", "mentions_you": "true"}
