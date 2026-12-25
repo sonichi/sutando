@@ -66,6 +66,10 @@ DEAD_LETTER_ATTEMPTS = 9
 # A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
 SIGN_IN_REFUSAL_ATTEMPTS = 9
 
+# The only answers that prove a room send was refused before anything was posted. Every other one, a 408 or
+# a 425 included, can come from a hop in between after the message went on, so it proves nothing.
+NOT_ACCEPTED_STATUSES = frozenset({400, 401, 403, 404, 405, 411, 413, 414, 415, 422, 426, 429, 431})
+
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
 
@@ -262,8 +266,8 @@ class AG2SpaceRoomMessageProvider:
             resp = (self._send(room, body, idempotency_key, thread_root) if thread_root
                     else self._send(room, body, idempotency_key))
         except urllib.error.HTTPError as e:
-            if 500 <= e.code <= 599:
-                raise ProviderIndeterminate(f"gateway error for {item_id}: HTTP {e.code}") from e
+            if e.code not in NOT_ACCEPTED_STATUSES:
+                raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
             if room_refused_sender(e):
                 # Membership is not a credential; a few sends cover a join still landing.
                 raise ProviderBoundedRefused(
@@ -272,7 +276,7 @@ class AG2SpaceRoomMessageProvider:
             if e.code in (401, 403):
                 raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
                                              SIGN_IN_REFUSAL_ATTEMPTS) from e
-            if is_retryable_http_status(e.code, auth_recoverable=True):
+            if e.code == 429:
                 raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
             raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:

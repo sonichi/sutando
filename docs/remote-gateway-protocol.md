@@ -1130,7 +1130,8 @@ again, and no read the bridge may use returns a mark it could put into the event
 - **Only a Matrix event id confirms.** It is recorded on the item (`provider_ref`) before
   the item is marked delivered; the file is then archived. A bare `{"ok": true}` never
   confirms, and there is no setting that trusts it.
-- **An uncertain send is parked, never resent.** A timeout, a 5xx, an accept with no event
+- **An uncertain send is parked, never resent.** A timeout, a 408, 425 or 5xx, any other status not
+  listed in `NOT_ACCEPTED_STATUSES` (`delivery_core/provider_ag2space.py`), an accept with no event
   id, or a process that died after the send began leaves the item `PARKED`
   (`outcome-unknown`) and moves the file to `results/undelivered/`. The log names the
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.

@@ -4069,7 +4069,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, _NoRedirectedPost).open(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -4103,6 +4103,14 @@ def _whole_reply(path: str, resp, read):
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
+
+
+class _NoRedirectedPost(urllib.request.HTTPRedirectHandler):
+    """urllib follows a redirected POST as a GET. The POST was answered, so an error of that GET says nothing
+    about it: the redirect itself is the answer."""
+
+    def redirect_request(self, req, *args):
+        return super().redirect_request(req, *args) if req.get_method() in ("GET", "HEAD") else None
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:

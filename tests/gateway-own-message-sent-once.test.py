@@ -5,11 +5,16 @@ also told of one that was refused, and of a file below it that did not go out.""
 from __future__ import annotations
 
 import contextlib
+import errno
+import http.client as http_client
 import importlib.util
 import json
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -23,6 +28,7 @@ from _helpers import proactive_lane as pl  # noqa: E402
 from ag2_sparrow import outbox  # noqa: E402
 
 provider = sys.modules["ag2_sparrow.delivery_core.provider_ag2space"]
+ssl = importlib.import_module("ssl")
 ISO = pl.scratch("gw-own-message-")
 NAME, BODY = "proactive-1.txt", "Good morning, here is your brief."
 
@@ -61,6 +67,8 @@ class OwnMessage(unittest.TestCase):
             self.room.append(payload["body"])
         if answer == "died":
             raise Stopped
+        if answer == "408 after":
+            raise http(408)
         if answer == "lost after":
             raise urllib.error.URLError(TimeoutError("timed out"))
         return {"ok": True} if answer == "no id" else {"ok": True, "event_id": self.keys[payload["dedupe_key"]]}
@@ -106,7 +114,7 @@ class OwnMessage(unittest.TestCase):
         return item
 
     def test_a_message_that_may_have_arrived_is_sent_once_and_told_once(self):
-        for answer, copies in (("lost before", 0), ("lost after", 1), ("no id", 1)):
+        for answer, copies in (("lost before", 0), ("lost after", 1), ("408 after", 1), ("no id", 1)):
             with self.subTest(answer):
                 self.setUp()
                 self.answers = [answer]
@@ -307,6 +315,97 @@ class OwnMessage(unittest.TestCase):
             module.park_item(root, "i", "permanent-refusal")
             self.assertTrue(module.requeue_item_with_epoch(root, "i", reset_attempts=True))
             self.assertNotIn("refusals", module.read_item(root, "i"))
+
+
+# What each answer to a room send proves. `sent`: how often a server that always answers so gets the message.
+NEVER_LEFT = "no connection was made: tried again for a day"
+PASSING = "refused before anything was accepted, for now: tried again for a day"
+SIGN_IN = "refused before anything was accepted, the sign-in or the room: a few tries"
+FOR_GOOD = "refused before anything was accepted, for good: ends"
+UNCLEAR = "may have been posted: sent once, the owner is told"
+STATUSES = {
+    429: PASSING, 401: SIGN_IN, 403: SIGN_IN,
+    **dict.fromkeys((400, 404, 405, 411, 413, 414, 415, 422, 426, 431), FOR_GOOD),
+    # A hop between this computer and the server may give any of these after it passed the message on.
+    **dict.fromkeys((301, 302, 303, 304, 307, 308, 402, 406, 407, 408, 409, 410, 412, 417, 418, 421, 423, 424, 425,
+                     428, 451, 499, *range(500, 512), 520, 521, 522, 523, 524, 525, 526, 527, 530, 598, 599), UNCLEAR)}
+NETWORK = [
+    (urllib.error.URLError(ConnectionRefusedError(61, "refused")), NEVER_LEFT),
+    (urllib.error.URLError(socket.gaierror(8, "unknown host")), NEVER_LEFT),
+    # urllib does not say whether these came before, during or after the request was written.
+    *((error, UNCLEAR) for error in (
+        urllib.error.URLError(TimeoutError("connect or send")), TimeoutError("read"), socket.timeout("read"),
+        urllib.error.URLError(ConnectionResetError(54, "reset")), ConnectionResetError(54, "reset"),
+        urllib.error.URLError(BrokenPipeError(32, "pipe")), ConnectionAbortedError(53, "aborted"),
+        urllib.error.URLError(OSError(errno.ENETUNREACH, "unreachable")),
+        urllib.error.URLError(OSError(errno.EHOSTUNREACH, "no route")),
+        urllib.error.URLError(ssl.SSLError("handshake or later")),
+        urllib.error.URLError(OSError("Tunnel connection failed: 502")),
+        http_client.RemoteDisconnected("closed"), http_client.IncompleteRead(b"{"), http_client.BadStatusLine("x"),
+        json.JSONDecodeError("no JSON", "", 0)))]
+
+
+class WhatAnAnswerProves(unittest.TestCase):
+    def verdict(self, error):
+        def send(*_a):
+            raise error
+        try:
+            provider.AG2SpaceRoomMessageProvider(send, lambda *_a: None).deliver(
+                "i", json.dumps({"room_id": "!r:x", "body": "b"}).encode(), "i#0")
+        except provider.ProviderIndeterminate:
+            return UNCLEAR
+        except provider.ProviderPermanentRefused:
+            return FOR_GOOD
+        except provider.ProviderBoundedRefused:
+            return SIGN_IN
+        except provider.ProviderRefused:
+            return NEVER_LEFT if provider._never_connected(error) else PASSING
+        return "delivered"
+
+    def test_every_status(self):
+        for code in range(300, 600):
+            self.assertEqual(self.verdict(http(code)), STATUSES.get(code, UNCLEAR), code)
+        self.assertEqual({c for c, v in STATUSES.items() if v != UNCLEAR}, provider.NOT_ACCEPTED_STATUSES)
+
+    def test_every_network_error(self):
+        for error, proves in NETWORK:
+            self.assertEqual(self.verdict(error), proves, repr(error))
+
+    def test_the_shared_rule_for_other_senders_is_unchanged(self):
+        policy = sys.modules["ag2_sparrow.send_failure_policy"]
+        again = {c for c in range(300, 600) if policy.is_retryable_http_status(c)}
+        self.assertEqual(again, {408, 425, 429, *range(500, 600)})
+        with self.assertRaises(provider.ProviderIndeterminate):     # an answer's id is kept: tried again, never refused
+            provider.AG2SpaceResultProvider(mock.Mock(side_effect=http(408))).deliver("i", b'{"id": "i"}', "i#0")
+
+    def test_over_a_real_connection(self):
+        """The bridge's own request against a server that posts first and then answers badly."""
+        for name, answer, proves in (
+                ("408 after the post", b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n", UNCLEAR),
+                ("425 after the post", b"HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\n\r\n", UNCLEAR),
+                ("closed after the post", b"", UNCLEAR),
+                ("half an answer", b'HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{"ok"', UNCLEAR),
+                ("a redirect to a closed port", b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\n"
+                                                b"Content-Length: 0\r\n\r\n", UNCLEAR),
+                ("429", b"HTTP/1.1 429 Slow\r\nContent-Length: 0\r\n\r\n", PASSING)):
+            with self.subTest(name), socket.create_server(("127.0.0.1", 0)) as server:
+                got = []
+
+                def serve():
+                    conn, _addr = server.accept()
+                    with conn:
+                        data = conn.recv(65536)
+                        while b"dedupe_key" not in data:
+                            data += conn.recv(65536)
+                        got.append(data)
+                        conn.sendall(answer)
+                thread = threading.Thread(target=serve, daemon=True)
+                thread.start()
+                with mock.patch.object(gb, "URL", f"http://127.0.0.1:{server.getsockname()[1]}"), \
+                        mock.patch.object(gb, "TOKEN", "invented"), self.assertRaises(Exception) as failed:
+                    gb._post_room_message("!r:x", "b", "i#0", None, time.monotonic() + 5)
+                thread.join(5)
+                self.assertEqual((len(got), self.verdict(failed.exception)), (1, proves))
 
 
 if __name__ == "__main__":
