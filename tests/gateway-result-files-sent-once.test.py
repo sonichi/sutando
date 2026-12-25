@@ -192,7 +192,7 @@ class SentOnce(unittest.TestCase):
         self.reply()
         self.server.result = http_error(503)
         self.passes(1)
-        self.assertEqual(gw._result_files(TID, "another reply"), {})
+        self.assertEqual(gw._result_files(TID, "another reply", None), {})
         self.assertEqual(self.server.files, ["plan.txt"])
 
     def test_a_result_given_up_on_and_requeued_does_not_send_its_file_again(self):
@@ -235,30 +235,82 @@ class SentOnce(unittest.TestCase):
                 self.assertIn("plan.txt", self.server.replies[tid])
                 self.assertEqual(self.server.tries, 0)
 
-    def test_results_with_the_same_file_name_do_not_mix_and_the_list_is_bounded(self):
+    def test_results_with_the_same_file_name_do_not_mix(self):
         self.reply(tid="task-a")
         self.server.result = http_error(503)
         self.passes(1, tid="task-a")
         self.reply(tid="task-b")
         self.passes(1, tid="task-b")
         self.assertEqual(self.server.files, ["plan.txt", "plan.txt"])
-        for n in range(3):
-            with patch.object(gw, "_RESULT_FILES_KEPT", 2):
-                gw._note_result_file(f"task-{n}", "d", "/x", "sent")
-        self.assertLessEqual(len(gw._load_result_files()), 3)
 
     def test_a_reason_that_still_names_a_folder_is_not_shown(self):
         self.assertEqual(gw._attachment_note("/a/plan.txt", "read failed: /private/a/other"),
                          "[attachment not sent: plan.txt (it could not be read)]")
 
-    def test_a_damaged_list_does_not_stop_a_reply(self):
-        for damage in ("{", "[]", '{"task-1": 5}', '{"task-1": {"result": 1, "files": []}}', '{"task-1": {"at": "x"}}'):
+    def test_a_damaged_list_never_counts_as_an_empty_one(self):
+        for n, damage in enumerate(("{", "[]", '{"TID": 5}', '{"TID": {"result": 1, "files": [], "at": 1}}',
+                                    '{"TID": {"at": "x"}}')):
             with self.subTest(damage=damage):
-                self.server.replies, tid = {}, f"task-dam{abs(hash(damage)) % 10**6}"
-                gw.RESULT_FILES_FILE.write_text(damage.replace("task-1", tid))
+                self.server.files, self.server.tries, tid = [], 0, f"task-dam{n}"
                 self.reply(tid=tid)
-                self.passes(2, tid=tid)
-                self.assertEqual(self.server.replies, {tid: "Here it is"})
+                with patch.object(gw, "_deliver_result_payload", side_effect=Crash()):
+                    self.passes(1, tid=tid)                             # the file arrives, its text is not stored
+                self.assertEqual(self.server.files, ["plan.txt"])
+                gw.RESULT_FILES_FILE.write_text(damage.replace("TID", tid))
+                self.restart()
+                self.passes(5, step=300.0, restart=True, tid=tid)
+                self.assertEqual((self.server.tries, self.server.replies.get(tid)), (1, None))
+                (aside,) = self.state.glob("files.json.damaged-*")
+                self.assertEqual(aside.read_text(), damage.replace("TID", tid))
+                aside.unlink()
+                self.reply(tid=f"{tid}-new")                            # one first tried afterwards is not held up
+                self.passes(2, tid=f"{tid}-new")
+                self.assertEqual(self.server.replies[f"{tid}-new"], "Here it is")
+                self.now += gw.REPLY_RETRY.window_s
+                self.passes(3, tid=tid)
+                self.assertEqual(self.server.tries, 2)
+                self.assertTrue(self.server.replies[tid].endswith(f"\n\nHere it is\n{UNSURE}"))
+
+    def test_a_stored_text_needs_the_list_no_more(self):
+        self.reply()
+        self.server.result = http_error(503)
+        self.passes(2)
+        gw.RESULT_FILES_FILE.write_text("{")
+        self.server.result = None
+        self.passes(3, restart=True)
+        self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {TID: "Here it is"}))
+
+    def test_a_list_full_of_open_answers_drops_none_and_takes_no_new_file(self):
+        self.reply(tid="task-oldest")
+        with patch.object(gw, "_deliver_result_payload", side_effect=Crash()):
+            self.passes(1, tid="task-oldest")
+        doc = gw._load_result_files()
+        for n in range(gw._RESULT_FILES_KEPT + 20):
+            (self.results / f"task-open{n}.txt").write_text("x")
+            doc[f"task-open{n}"] = {"result": "d", "at": self.now + n, "files": {"/x": "sent"}}
+        gw.RESULT_FILES_FILE.write_text(json.dumps(doc))
+        self.now += 40 * 86400
+        self.restart()
+        self.reply(tid="task-late")
+        self.passes(2, tid="task-late")
+        self.assertEqual((self.server.tries, self.server.replies), (1, {}))
+        self.assertEqual(gw._load_result_files(), doc)
+        self.passes(3, tid="task-oldest")
+        self.assertEqual((self.server.files, self.server.tries), (["plan.txt"], 1))
+        self.now += gw.REPLY_RETRY.window_s
+        self.passes(3, tid="task-late")
+        self.assertIn("[attachment not sent: plan.txt (", self.server.replies["task-late"])
+        self.assertEqual(self.server.tries, 1)
+
+    def test_closed_answers_make_room_for_an_open_one(self):
+        gw.RESULT_FILES_FILE.write_text(json.dumps({f"task-gone{n}": {
+            "result": "d", "at": self.now - n, "files": {"/x": "sent"}} for n in range(gw._RESULT_FILES_KEPT)}))
+        self.reply()
+        self.server.result = http_error(503)
+        self.passes(1)
+        kept = gw._load_result_files()
+        self.assertEqual((len(kept), TID in kept, f"task-gone{gw._RESULT_FILES_KEPT - 1}" in kept),
+                         (gw._RESULT_FILES_KEPT, True, False))
 
 
 if __name__ == "__main__":

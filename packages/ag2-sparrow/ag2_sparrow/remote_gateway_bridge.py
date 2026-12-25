@@ -11076,37 +11076,51 @@ _UPLOAD_WAITS: "dict[str, tuple[int, float]]" = {}
 
 
 def _load_result_files() -> "dict | None":
-    """tid -> its entry; None when the file is there and could not be read, so nothing is judged by it."""
-    try:
-        doc = json.loads(RESULT_FILES_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        _log_backoff(("result-files",), f"the list of uploaded files was not read ({diagnostics.describe(e)})")
-        return {} if isinstance(e, ValueError) else None
-    return {k: v for k, v in doc.items() if isinstance(v, dict) and isinstance(v.get("at"), (int, float))
-            and isinstance(v.get("files"), dict)} if isinstance(doc, dict) else {}
+    """tid -> its entry; None when it cannot be read now, so nothing is judged by it. A damaged list leaves
+    a mark with its time: what became of the files of any answer first tried before that is not known."""
+    return _read_record(RESULT_FILES_FILE, lambda e: _is_time(e.get("at")) and isinstance(e.get("files"), dict),
+                        lambda: {"at": time.time(), "files": {}})
 
 
-def _result_files(tid: str, digest: str) -> "dict[str, str] | None":
-    """path -> what became of it, for the result with this digest: another text under the same id
-    is another reply, whose files are its own. None when that cannot be read now."""
+def _result_files(tid: str, digest: str, first: "float | None") -> "dict[str, str] | None":
+    """path -> what became of it, for the result with this digest, first tried at `first`: another text under
+    the same id is another reply, whose files are its own. None when that is not known."""
     with _RESULT_FILES_MUTEX:
         doc = _load_result_files()
     if doc is None:
         return None
-    entry = doc.get(tid) or {}
-    return dict(entry["files"]) if entry.get("result") == digest else {}
+    entry, damaged = doc.get(tid), doc.get(_DAMAGED)
+    if entry is None and damaged is not None and (first is None or first <= damaged["at"]):
+        return None
+    return dict(entry["files"]) if entry and entry.get("result") == digest else {}
+
+
+def _result_open(tid: str) -> bool:
+    """Whether this result may still be sent, so its files' record must stay."""
+    return (tid == _DAMAGED or os.path.lexists(RESULTS_DIR / f"{tid}.txt")
+            or os.path.lexists(disposal.pin_path(RESULTS_DIR, tid)))
+
+
+def _pruned_result_files(doc: dict, now: float, tid: str) -> dict:
+    """`doc` with room for `tid`: closed results' entries go when too old or too many. An open one always stays."""
+    if (tid in doc or len(doc) < _RESULT_FILES_KEPT) and all(now - v["at"] < _RESULT_FILES_KEPT_S for v in doc.values()):
+        return doc
+    live = {k: v for k, v in doc.items() if _result_open(k)}
+    closed = sorted(((k, v) for k, v in doc.items() if k not in live and now - v["at"] < _RESULT_FILES_KEPT_S),
+                    key=lambda e: e[1]["at"], reverse=True)
+    return {**live, **dict(closed[:max(0, _RESULT_FILES_KEPT - 1 - len(live))])}
 
 
 def _note_result_file(tid: str, digest: str, path: str, outcome: "str | None") -> bool:
-    """Durably record `outcome` for one file; None takes the mark back (nothing was sent)."""
+    """Durably record `outcome` for one file; None takes the mark back (nothing was sent). False when it could
+    not be: also for a new result while the list is full of open ones, whose entries are never dropped."""
     with _RESULT_FILES_MUTEX:
         now, held = time.time(), _load_result_files()
         if held is None:
             return False
-        newest = sorted(held.items(), key=lambda e: e[1]["at"])[-_RESULT_FILES_KEPT:]
-        doc = {k: v for k, v in newest if now - v["at"] < _RESULT_FILES_KEPT_S}
+        doc = _pruned_result_files(held, now, tid)
+        if tid not in doc and len(doc) >= _RESULT_FILES_KEPT:
+            return False
         entry = doc.get(tid) or {}
         files = dict(entry["files"]) if entry.get("result") == digest else {}
         files.pop(path, None)
@@ -11131,7 +11145,7 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
     mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
     first = _first_send_attempt(tid, rfile)
     waits = first is None or time.time() - first < REPLY_RETRY.window_s     # else the text goes without the file
-    files = _result_files(tid, digest)
+    files = _result_files(tid, digest, first)
     if files is None:
         return ("defer", "what became of it could not be read") if waits else ("note", _MAYBE_SENT)
     known = files.get(path)
@@ -12810,6 +12824,16 @@ def _offer_result(tid: str, rfile: Path, inflight: "set[str]", rooms: "dict[str,
 _REDIRECTED_NO_FILES = "a redirected reply carries no files; ask for it in this room"
 
 
+def _reply_waits(broker_tid: str, tid: str, generation) -> bool:
+    """Whether this very reply is in the outbox already, not yet delivered or refused."""
+    core = _delivery_core()
+    held = read_item(core.backend.root, broker_tid) or {}
+    pinned = _ATTEMPTS is not None
+    live = _live_source(disposal.pin_path(RESULTS_DIR, tid) if pinned else RESULTS_DIR / f"{tid}.txt", generation)
+    return (held.get("status") not in (None, *core.backend.TERMINAL) and live is not None
+            and held.get("source_ready_sha256") == source_digest(live))
+
+
 def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[str]") -> bool:
     """Deliver one ready result and retire it; whether the in-flight set changed."""
     changed = False
@@ -12941,6 +12965,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         _log(f"delivery deferred for {tid} — alias ledger unreadable")
         return changed
     _wire = _broker_tid(_delivery)
+    if attaches and _reply_waits(_wire, tid, generation):
+        attaches = []                           # the stored text is what goes out: its files were settled first
     if attaches:
         _media = _load_task_media()
         if _media is None:
