@@ -132,12 +132,10 @@ class DesignAClaimBackend:
             # A recorded receipt or an interrupted send is settled first, never spent as a retry.
             record = outbox._read_item(self.root, item_id)
             unsettled = outbox.dispatch_unsettled(record)
-            if not unsettled and outbox.too_late_to_repeat(record, self.clock()):
+            too_late = not unsettled and outbox.too_late_to_repeat(record, self.clock())
+            if too_late:
                 outbox.park_item(self.root, item_id, "outcome-unknown")
-                if recovered_torn:
-                    outbox._release_locked(self.root, item_id, worker)
-                return None
-            if self.retry_schedule is not None and not unsettled and not outbox.retry_ready_locked(
+            if too_late or self.retry_schedule is not None and not unsettled and not outbox.retry_ready_locked(
                     self.root, item_id, self.retry_schedule, self.clock()):
                 if recovered_torn:
                     outbox._release_locked(self.root, item_id, worker)

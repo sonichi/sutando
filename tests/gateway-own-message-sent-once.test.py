@@ -299,6 +299,26 @@ class OwnMessage(unittest.TestCase):
         self.drain(5)
         self.assertEqual((len(self.lane.posts), self.item()["reason"]), (1, "outcome-unknown"))
 
+    def test_the_core_s_outbox_keeps_the_mark_the_same_way(self):
+        spec = importlib.util.spec_from_file_location("core_outbox", Path(gb.__file__).parents[3] / "src" / "outbox.py")
+        core = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"core_outbox": core}), \
+                mock.patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
+            spec.loader.exec_module(core)
+        for module in (core, outbox):
+            root = Path(tempfile.mkdtemp(dir=ISO))
+            module._write_item(root, "i", {"item_id": "i", "status": "READY", "payload": "p", "retry": {"failures": 7}})
+            self.assertFalse(module.too_late_to_repeat(module.read_item(root, "i"), 0))
+            self.assertEqual([module.note_refusal(root, "i", at, maybe) for at, maybe in ((10, False), (20, True), (90, True))],
+                             [1, 2, 3])
+            item = module.read_item(root, "i")
+            self.assertEqual((item["maybe_posted"]["at"], item["retry"]["failures"]), (20, 0))
+            self.assertEqual([module.too_late_to_repeat(item, now) for now in (19, 20, 320, 321)], [True, False, False, True])
+            self.assertTrue(module.too_late_to_repeat({"maybe_posted": None}, 20))
+            module.park_item(root, "i", "permanent-refusal")
+            self.assertEqual([module.read_item(root, "i")[k] for k in ("reason", "ended_by")],
+                             ["outcome-unknown", "permanent-refusal"])
+
     def test_a_message_sent_again_by_hand_is_told_again_when_it_is_unclear_again(self):
         self.answers = ["lost after"]
         self.write()
