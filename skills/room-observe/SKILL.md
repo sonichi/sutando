@@ -40,11 +40,11 @@ Each output line is one room's batch, claimed for you to send: JSON with `room`,
 
 ```bash
 python3 skills/room-observe/scripts/observe_state.py classify --task-file <task> \
-  --owner '<owner mxid>' --owner-name '<owner display name>' --owner-name '<first name>' \
+  --owner-name '<owner display name>' --owner-name '<first name>' \
   [--answered] [--needs-input '<what you need from them>']
 ```
 
-- Whose message it is comes from the task's `watched_for` line, the owner checked when it arrived. `--owner` (`delegation.delegated_by` from `ag2.whoami`) counts only where that line is empty or missing.
+- Whose message it is comes from the task's `watched_for` line, the owner it was written for. You do not pass it. Where the line is empty or missing, it cannot be told, and `classify` prints `[no-send]`: do not tell your owner of it another way.
 - `--owner-name` takes each name the room shows for your owner.
 
 It prints one of two things:

@@ -47,7 +47,6 @@ REPORTED_TTL = 7 * 86400
 LEASE = 300
 UNSURE_AFTER = 3600
 DM_LIST = 10
-ANSWERS_KEPT = 500
 NOTICE_KEY = "room-observe"
 REASONS = ("owner_mentioned", "owner_named", "ask_owner", "unanswered_reply_to_owner", "needs_input")
 # Scripts written without spaces between words (and Korean, whose particles follow a name directly).
@@ -84,7 +83,6 @@ def _valid_entry(e) -> bool:
                 isinstance(b, dict) and isinstance(b.get("owner"), str) and isinstance(b.get("at"), _NUM)
                 for b in e["bound"].values())))
             and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
-            and (e.get("answers") is None or isinstance(e["answers"], dict))
             and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
                                    and isinstance(claim.get("expires"), _NUM)
                                    and (claim.get("handed") is None
@@ -236,11 +234,6 @@ def _reported(entry: dict, now: float) -> dict:
     got = entry.get("reported")
     if isinstance(got, list):  # the first format: a bare list of ids
         got = {e: now for e in got if isinstance(e, str)}
-    return _recent(got, now)
-
-
-def _recent(got, now: float) -> dict:
-    """The ids seen within REPORTED_TTL, of a record of id -> when."""
     if not isinstance(got, dict):
         return {}
     return {e: t for e, t in got.items() if isinstance(t, (int, float)) and now - t < REPORTED_TTL}
@@ -317,19 +310,16 @@ def enqueue(where: Where, room: str, item: dict, now: float) -> bool:
     return out[0]
 
 
-def drop(where: Where, room: str, gone, now: float, once: str = "") -> int:
+def drop(where: Where, room: str, gone, now: float) -> int:
     """Take queued items for which `gone(item)` out, never one already claimed, and remember them as over: the
-    same message delivered again is not queued again. `once`: the id of the message that answers them, which
-    does so the first time it is seen, never when it is delivered again. Returns how many went."""
-    if not once and not any(gone(i) for i in _entry(where, room).get("pending") or []):
+    same message delivered again is not queued again. Returns how many."""
+    if not any(gone(i) for i in _entry(where, room).get("pending") or []):
         return 0
     out: list = []
 
     def change(entry):
-        pending, seen = list(entry.get("pending") or []), _recent(entry.get("answers"), now)
-        over = [] if once in seen else [i for i in pending if gone(i)]
-        if once:
-            entry["answers"] = dict(list({**seen, once: seen.get(once, now)}.items())[-ANSWERS_KEPT:])
+        pending = list(entry.get("pending") or [])
+        over = [i for i in pending if gone(i)]
         entry["pending"] = [i for i in pending if i not in over]
         entry["reported"] = {**_reported(entry, now), **{i["event"]: now for i in over}}
         out.append(len(over))
@@ -511,25 +501,22 @@ def deliver(where: Where, claim: str, title: str, now: float) -> str:
 
 
 def reason_to_report(where: Where, text: str, names=(), answered: bool = False,
-                     needs_input: Optional[str] = None, *, now: float, owner: str = "",
+                     needs_input: Optional[str] = None, *, now: float,
                      log=lambda _line: None) -> Optional[str]:
     """owner_watch_reason for a task file's text, when `reports` allows any. The owner is the one the gateway wrote
-    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them. Only where that
-    line is empty (nobody was checked then) or missing (an older gateway) is it `owner`, else the one checked now."""
+    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them. Where that line is
+    empty (it could not be told) or missing (an older gateway) nobody is told: it is never filled in later."""
     headers = parse_task_headers_by_layout(text).headers
     room = str(headers.get("channel_id") or "")
     if not room or not reports(where, room, headers):
         return None
-    arrived_for = str(headers.get("watched_for") or "").strip()
-    owner = arrived_for or owner.strip() or owner_notice.home_of(where).connection()[1]
+    owner = str(headers.get("watched_for") or "").strip()
     why = owner_watch_reason(headers, sender_words(parse_task_headers(text)), owner, names, answered, needs_input)
     if not why:
         return None
     event = str(headers.get("source_message_id") or "")
     if not bind(where, room, event, owner, now):
         log(f"room-observe: {event or 'a message with no id'} is told to nobody: "
-            + ("it is for an owner this agent does not have now" if owner else "no owner is known"))
+            + ("it is for an owner this agent does not have now" if owner else "it does not say whose it was when it arrived"))
         return None
-    if not arrived_for:
-        log(f"room-observe: {event} does not say whose it was when it arrived; it is bound to the owner of now")
     return why

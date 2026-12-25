@@ -575,6 +575,32 @@ def _checked_connection() -> tuple:
     return (_reenroll_identity(), owner, room) if owner and room else ("", "", "")
 
 
+# A message counts for an owner only this long (s) after they were first checked: the two clocks may differ.
+OWNER_SINCE_MARGIN_S = 120.0
+
+
+def _owner_since() -> "tuple[str, float]":
+    """The owner checked now, and when this bridge first found them so; kept on disk. Any change, to nobody
+    and back to the same one included, starts anew, and so does a record that cannot be read or written."""
+    agent, owner, _dm = _checked_connection()
+    path = _STATE / f"watch-owner-since{_INST_SUFFIX}.json"
+    kept = _read_private_json(path) or {}
+    if (kept.get("agent"), kept.get("owner")) == (agent, owner) and type(kept.get("since")) in (int, float):
+        return owner, float(kept["since"])
+    now = time.time()
+    _durable_write(path, json.dumps({"agent": agent, "owner": owner, "since": now}))
+    return owner, now
+
+
+def _watched_for(task: dict) -> str:
+    """The owner a served message is proven to have been written for: the one checked now, if the server's time
+    of the message is after they were first checked. "" when that cannot be told; it is never filled in later.
+    The time stays the same when a task is served again, so a wait across a change of owner proves nothing."""
+    owner, since = _owner_since()
+    written = room_watcher.written_at(task)
+    return owner if owner and written is not None and written >= since + OWNER_SINCE_MARGIN_S else ""
+
+
 def _room_watcher() -> "room_watcher.Watcher | None":
     """The built-in watcher, while it is on, the host has no playbook of its own, and there is a checked owner
     DM to tell: without one the capability is not named, so the platform hands over no watched message."""
@@ -590,7 +616,8 @@ def _room_watcher() -> "room_watcher.Watcher | None":
 
 def _watched_message(task: dict) -> "bool | None":
     """Whether the built-in watcher took this served message: True, its turn is closed with nothing said.
-    False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again."""
+    False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again.
+    One not proven to be for the owner of now is closed too, and nobody is told."""
     if not ROOM_WATCH or _host_observes() or task.get("channel_kind") == "dm":
         return False
     headers = {**agent_triggers.served_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
@@ -599,11 +626,14 @@ def _watched_message(task: dict) -> "bool | None":
     read_only = agent_triggers.read_only_message(headers)
     try:
         watcher = _room_watcher()
-        if watcher is None and read_only:
-            raise RuntimeError("no checked owner DM now")
         if watcher is not None and task.get("ack_first") is not True:      # a voice ask answers no message
             room_watcher.answered(watcher, task, time.time())
-        why = room_watcher.take(watcher, task, headers, time.time()) if read_only else ""
+        why = ""
+        if read_only and agent_triggers.observed_message(headers):
+            if watcher is None or _watched_for(task) != watcher.owner:
+                _log(f"watched message {task.get('id')} is told to nobody: not proven to be for the owner checked now")
+            else:
+                why = room_watcher.take(watcher, task, headers, time.time())
     except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
         _log_backoff(("room-watch",), f"room watch: {diagnostics.describe(exc)}"
                      + (" — a watched message is left for a re-serve" if read_only else ""))
@@ -3117,6 +3147,7 @@ def refresh_routing(force: bool = False) -> None:
     elif candidate != _ROUTING["owner_dm"]:  # undecided: a new room is not adopted, the checked one stands
         _ROUTING["next"] = now + ROUTING_RETRY_S
         return
+    _owner_since()      # a change is noted when it is found, not when the next watched message comes
     if _uncommitted():  # until durably published, a cleared reading too
         record = _routing_record(_reenroll_identity(), URL, _ROUTING["owner_dm"], private=True,
                                  owner=_ROUTING.get("checked_owner", ""))
@@ -8051,7 +8082,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
             lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
             if f == "sender_may_ask" and agent_triggers.read_only_served(task):
-                lines.append(f"watched_for: {_one_line(_checked_connection()[1])}")
+                lines.append(f"watched_for: {_one_line(_watched_for(task))}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
@@ -9553,20 +9584,6 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
     return True
 
 
-def _waits_for_an_owner(task: dict, fates: "dict | None") -> bool:
-    """Whether a message that is only read is left unserved, to come again: no owner is checked yet, so it is
-    not known whose it is. One whose watch_mode is unknown is told to nobody and need not wait."""
-    facts = {**agent_triggers.served_facts(task), "channel_kind": task.get("channel_kind")}
-    if not agent_triggers.observed_message(facts) or _checked_connection()[1]:
-        return False
-    refresh_routing()       # reads only when due
-    if _checked_connection()[1]:
-        return False
-    _log_backoff((str(task.get("id") or ""), "watched-for"), f"watched message {task.get('id')} left for a re-serve: no owner is checked yet")
-    _set_fate(fates, task, "dropped")
-    return True
-
-
 def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
                       fates: "dict | None" = None, deferred: "list | None" = None) -> bool:
     """One served task that is not `ack_first`: consumed as a control, or queued and its
@@ -9592,7 +9609,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
-    if _settled_by_watcher(task, fates) or _waits_for_an_owner(task, fates):
+    if _settled_by_watcher(task, fates):
         return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
@@ -9721,7 +9738,7 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
                     dropped: "list | None" = None) -> bool:
     """A task served with `ack_first`: staged, acked on its own and published only once
     the ack is accepted, so a withdrawn ask never reaches the core. True once published."""
-    if _settled_by_watcher(task, fates) or _waits_for_an_owner(task, fates):
+    if _settled_by_watcher(task, fates):
         return False
     written = _write_task(task, hold=True)
     if written is None:

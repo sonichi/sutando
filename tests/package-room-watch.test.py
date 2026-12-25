@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import sys
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -70,6 +71,8 @@ class Base(unittest.TestCase):
         self.gw, self.n, self.now = Gateway(), 0, 1_000_000.0
         self.ws, self.m = fake.connection(self.gw, AGENT)
         self.start(self.m)
+        (self.m._STATE / "watch-owner-since.json").unlink()     # made at connect, by the real clock
+        self.owned_by(OWNER, DM, long_ago=True)
 
     def start(self, m):
         m.OBSERVE_PLAYBOOK_INSTALLED, m.ROOM_WATCH, m.TASK_INTAKE_GATE = None, self.on, None
@@ -78,10 +81,18 @@ class Base(unittest.TestCase):
         mock.patch.dict(m.os.environ, {"SPARROW_OWNER_NAMES": "Robin Vale, 张伟, Will"}).start()
         mock.patch.object(m.time, "time", lambda: self.now).start()
 
+    def owned_by(self, owner, dm, long_ago=False):
+        """The bridge finds the agent's owner to be this one: now, or for long already."""
+        self.m._ROUTING.update(owner_dm=dm, checked_owner=owner)
+        with mock.patch.object(self.m.time, "time", lambda: self.now - (10_000 if long_ago else 0)):
+            self.m._owner_since()
+
     def serve(self, words="hello all", **kw):
         """One served message through the real intake: what became of it."""
         self.n += 1
-        task = {**WATCHED, "id": f"task-w{self.n}", "task": words, "source_message_id": f"$m{self.n}", **kw}
+        self.now += 1       # the server's times are in whole seconds
+        written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
+        task = {**WATCHED, "timestamp": written, "id": f"task-w{self.n}", "task": words, "source_message_id": f"$m{self.n}", **kw}
         task = {k: v for k, v in task.items() if v is not None}
         fates: dict = {}
         self.m._take_served_task(task, set(), [], fates)
@@ -155,13 +166,28 @@ class Watching(Base):
     def owner_says(self, words, **kw):
         self.serve(words, **{"user_id": OWNER, "access_tier": "owner", "watch_mode": None, **kw})
 
-    def test_an_owner_message_answers_what_came_before_it_once(self):
-        old = dict(source_message_id="$old", id="task-old")
+    def stamp(self, ago=0):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - ago))
+
+    def test_an_owner_message_answers_only_what_was_written_before_it(self):
+        old = dict(source_message_id="$a-old", id="task-old", timestamp=self.stamp())
         self.owner_says("morning", **old)
+        for n in range(520):        # however much the owner writes in between
+            self.owner_says("more", source_message_id=f"$z{n:04}")
         self.serve("ask Robin about lunch")
-        for again in (("morning", old), ("morning all", {"replaces_event_id": "$old"}), ("hm", {"source_message_id": None})):
-            self.owner_says(again[0], **again[1])       # delivered again, an edit, one with no id: no answer to lunch
+        for again in (old, {**old, "id": "task-other"}, {"replaces_event_id": "$a-old"}, {"timestamp": None}, {"timestamp": "soon"},
+                      {"timestamp": self.stamp()}):
+            self.owner_says("morning", **again)     # delivered again, an edit, no usable time, the very same second
         self.assertIn("lunch", self.notes(after=200)[0])
+        self.serve("ask Robin about tea")
+        self.owner_says("yes to tea")
+        self.serve("ask Robin about the venue", timestamp=None, source_message_id="$no-time")
+        self.assertEqual(len(self.notes(after=5000)), 1, "one is answered; the other does not say whose it was")
+
+    def test_a_reply_by_the_owner_answers_whatever_the_clocks_say(self):
+        self.serve("ask Robin about lunch")
+        self.owner_says("noon", reply_to_event="$m1", timestamp=self.stamp())
+        self.assertEqual(self.notes(after=5000), [])
 
     def test_an_answered_question_delivered_again_stays_answered(self):
         for n, answer in enumerate((dict(user_id=OTHER, reply_to_event="$q0"), dict(user_id=OWNER, access_tier="owner", watch_mode=None))):
@@ -178,17 +204,17 @@ class Watching(Base):
             self.serve("noon is fine", **{"user_id": OTHER, **talk})
         self.assertIn("lunch", self.notes(after=200)[0])
 
-    def owned_by(self, owner, dm):
-        self.m._ROUTING.update(owner_dm=dm, checked_owner=owner)
-
     def test_a_message_read_for_one_owner_is_never_told_to_the_next(self):
-        q = dict(source_message_id="$q", id="task-q")
+        q = dict(source_message_id="$q", id="task-q", timestamp=self.stamp())
         with mock.patch.object(self.m, "refresh_routing"):
             self.serve("ask Robin about the secret plan", **q)
             self.owned_by("@kim:example.org", "!kimdm:example.org")
             self.serve("ask Robin about the secret plan", **q)          # served again, to the next owner's agent
             self.m._send_watch_notes()
-            self.serve("ask Robin about lunch", source_message_id="$k", id="task-k")    # Kim's own
+            self.now += 1000
+            self.serve("ask Robin about lunch", source_message_id="$k", id="task-k")
+            entry = json.loads((self.m._STATE / "room-observe.json").read_text())[ROOM]
+            self.assertEqual([(i["event"], i["owner"]) for i in entry["pending"]], [("$k", "@kim:example.org")], "a new one is Kim's")
             self.owned_by(OWNER, DM)
             self.assertEqual(self.notes(after=5000), [], "Kim's is not Robin's, and Robin's went with the change")
 
@@ -316,7 +342,14 @@ class Failing(Base):
         self.assertIn(CONTRACT["observe_capability"], self.m._declared_contracts())
         self.m._ROUTING.update(owner_dm="", checked_owner="")
         self.assertNotIn(CONTRACT["observe_capability"], self.m._declared_contracts())
-        self.assertEqual((self.serve("ask Robin"), self.task_files()), ("dropped", []))
+        q = dict(source_message_id="$q", id="task-q", timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now)))
+        self.assertEqual((self.serve("ask Robin", **q), self.task_files()), ("consumed", []))
+        self.now += 1000
+        self.owned_by("@kim:example.org", DM)
+        self.assertEqual(self.serve("ask Robin", **q), "consumed")
+        self.now += 1000
+        self.m._send_watch_notes()
+        self.assertFalse((self.m._STATE / "room-observe.json").exists(), "served again to a new owner: never theirs")
 
     def test_an_owner_dm_missed_at_connect_is_found_later(self):
         (self.m._STATE / "owner-routing.json").unlink()

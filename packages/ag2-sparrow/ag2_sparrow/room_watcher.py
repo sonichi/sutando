@@ -7,12 +7,15 @@ note in their DM, with room_observe's limits. An agent's message counts only whe
 
 A note is not sent when it is already answered: the first one of a room waits SETTLE_S, and an item goes when
 the owner writes in that room, or somebody else replies to that very message, before then. Nothing else is an
-answer: not other talk in its thread, not an edit, not a message seen before. If unsure, the note goes.
+answer: not other talk in its thread, not an edit, not what the owner wrote before the question was asked, by
+the server's time of both, however late or often it is delivered. If unsure, the note goes.
 
 Fails closed: `take` raises when it cannot keep an item, and the bridge then leaves the message unserved.
 """
 from __future__ import annotations
 
+import calendar
+import time
 from typing import Callable, NamedTuple
 
 from . import agent_triggers, local_task_protocol, owner_notice, room_observe
@@ -42,6 +45,14 @@ def words_of(task: dict) -> str:
     return " ".join(local_task_protocol.reply_action_text(str(task.get("task") or "")).split())
 
 
+def written_at(task: dict) -> "int | None":
+    """The server's time of a served message, in seconds; None when it does not say. A re-serve keeps it."""
+    try:
+        return calendar.timegm(time.strptime(str(task.get("timestamp") or ""), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
 def _is_agent(mxid: str) -> bool:
     return mxid.split(":", 1)[0].endswith(".agent")
 
@@ -49,11 +60,12 @@ def _is_agent(mxid: str) -> bool:
 def answered(w: Watcher, task: dict, now: float) -> None:
     """Every room message passes here: what it answers is no longer waiting for the owner."""
     room, sender = str(task.get("channel_id") or ""), str(task.get("user_id") or "")
-    event, about = (str(task.get(k) or "") for k in ("source_message_id", "reply_to_event"))
-    if not (room and sender and event) or task.get("replaces_event_id"):
+    about, written = str(task.get("reply_to_event") or ""), written_at(task)
+    if not (room and sender) or task.get("replaces_event_id"):
         return
-    if sender == w.owner:
-        room_observe.drop(w.home, room, lambda item: True, now, once=event)
+    if sender == w.owner and written is not None:
+        room_observe.drop(w.home, room, lambda item: item.get("event") == about
+                          or (item.get("written") is not None and item["written"] < written), now)
     elif about:
         room_observe.drop(w.home, room, lambda item: item["event"] == about and item.get("from") not in ("", sender), now)
 
@@ -77,7 +89,7 @@ def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
     room_observe.enqueue(w.home, room, {
         "event": event, "reason": why, "summary": _excerpt(w.clean(said)), "sender": label or "Someone", "from": sender,
         "room_name": " ".join(w.clean(str(task.get("room_name") or "")).split())[:80], "link": w.link(room, event),
-        "at": now, "owner": w.owner}, now)
+        "at": now, "written": written_at(task), "owner": w.owner}, now)
     return why
 
 

@@ -125,7 +125,8 @@ def read_ledger(workspace: "Path | Home") -> dict:
 
 def _write_ledger(home: Home, ledger: dict) -> None:
     """Every unacknowledged entry, and only the newest ACKED_KEPT acknowledged ones."""
-    acked = [k for k, e in ledger.items() if e.get("state") == ACKED]
+    acked = sorted((k for k, e in ledger.items() if e.get("state") == ACKED),
+                   key=lambda k: ledger[k].get("acked") or ledger[k].get("since") or 0)
     dropped = set(acked[:-ACKED_KEPT]) if len(acked) > ACKED_KEPT else set()
     write_state(home.state / LEDGER, {k: e for k, e in ledger.items() if k not in dropped})
 
@@ -261,8 +262,8 @@ def acknowledge(workspace: "Path | Home", key: str, episode: str = "") -> "tuple
         if entry is None or entry["state"] not in (DELIVERED, ACKED):
             return False, "there is no delivered notice for this key and episode to acknowledge"
         if entry["state"] == DELIVERED:
-            # Moved to the end: the bound drops the acknowledgements made longest ago.
-            ledger[entry_id(key, episode)] = {**ledger.pop(entry_id(key, episode)), "state": ACKED}
+            # With its time: the bound drops the acknowledgements made longest ago, and the file is sorted by name.
+            entry.update(state=ACKED, acked=time.time())
             _write_ledger(home, ledger)
         return True, "acknowledged"
 
