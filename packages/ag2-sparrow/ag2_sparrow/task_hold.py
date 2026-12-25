@@ -266,11 +266,24 @@ def read_checked(result_dir: Path, tid: str) -> "dict | None":
         os.close(dfd)
 
 
+def _lock_file(name: str, dfd: int) -> int:
+    """A lock file in the hold dir, made when it isn't there. macOS may answer "no such file" to one of two that make it
+    at the same moment; by the next try it is there."""
+    for left in range(19, -1, -1):
+        try:
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        except FileNotFoundError:
+            if not left:
+                raise
+            time.sleep(0.005)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 @contextlib.contextmanager
 def _locked(dfd: int):
     """Exclusive lock on the hold dir's own `.lock` (opened through `dfd`, never a symlink):
     every create and owned unlink in it is serialized against each other."""
-    fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    fd = _lock_file(LOCK_NAME, dfd)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -535,7 +548,7 @@ def ask_lock(result_dir: Path, tid: str, wait_s: float = ASK_LOCK_WAIT_S):
     server included. TimeoutError when another one holds it past `wait_s`."""
     dfd = _held_dir(result_dir, create=True)
     try:
-        fd = os.open(f"{_name(tid)[:-len('.json')]}.asklock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        fd = _lock_file(f"{_name(tid)[:-len('.json')]}.asklock", dfd)
     finally:
         os.close(dfd)
     try:
