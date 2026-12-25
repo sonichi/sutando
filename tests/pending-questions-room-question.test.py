@@ -1175,6 +1175,57 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
                 self.assertEqual(rc, 1, err)
                 self.assertIsNone(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"])
 
+    def _stamp(self, ask_id, seconds_from_now):
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(ask_id)
+        rec["saved_at"] = pqa._iso(time.time() + seconds_from_now)
+        asks._recs.write(ask_id, rec)
+
+    def _at(self, qid, field, seconds_from_now):
+        q = self.platform.questions[qid]["question"]
+        (q["accepted_answer"] if field == "accepted_at" else q)[field] = datetime.fromtimestamp(time.time() + seconds_from_now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_a_question_the_platform_does_not_hold_is_refused_and_the_row_stays_open(self):
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_nowhere")
+        self.assertEqual(rc, 1)
+        self.assertIn("rq_nowhere is not shown to be the question", err)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+
+    def test_a_card_answered_just_before_the_ask_was_recorded_is_an_old_yes_and_refused(self):
+        self.put(self.call, "rq_1")
+        self.platform.answer("rq_1")
+        self._stamp(self.ask_id, 0)
+        self._at("rq_1", "created_at", -20)         # inside the creation allowance
+        self._at("rq_1", "accepted_at", -10)        # but answered before the ask existed
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 1)
+        self.assertIn("is not shown to be the question", err)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
+
+    def test_a_card_that_is_another_asks_is_refused_even_with_the_same_words(self):
+        self.put(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        again = self.ask(self.task(name="task-2.txt"))
+        rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_1")
+        self.assertEqual(rc, 1)
+        self.assertIn("is not shown to be the question", err)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"])
+        self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_1")
+
+    def test_an_open_ask_with_other_words_does_not_stand_in_the_way(self):
+        room_db.ask_owner("Deploy now?", urgency="durable", task_file=self.task(name="task-3.txt"),
+                          workspace=self.ws, host=HOST, store=self.store, default_action="deploy")
+        self.put(self.call, "rq_1")
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, err)
+
+    def test_an_open_ask_with_the_same_words_recorded_after_the_card_is_not_its_ask(self):
+        self.put(self.call, "rq_1")
+        later = self.ask(self.task(name="task-2.txt"))
+        self._stamp(later["ask_id"], 3600)           # recorded long after the card was made
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, err)
+
     def test_the_woken_tasks_own_line_links_the_card_that_did_post_after_a_text(self):
         """Text went out; the first card was posted anyway and the owner tapped it. The woken task
         names that card in its line: `answered` checks it with the same proof and links it."""
