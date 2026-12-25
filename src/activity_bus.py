@@ -425,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
                                             worker=a.worker, ws=ws, ts=a.ts)
             elif a.task_id:
                 if "~" in a.task_id and not valid_local_task_id(a.task_id):
-                    print(f"not a task id: {a.task_id!r}", file=sys.stderr)
+                    print("--task-id is not a task id", file=sys.stderr)
                     return 2
                 item = LifecycleTransition(a.task_id, a.to_phase, reason=a.reason, worker=a.worker, ts=a.ts)
             else:
@@ -442,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         elif a.cmd == "stop-requested":
             if "~" in a.task_id and not valid_local_task_id(a.task_id):
-                print(f"not a task id: {a.task_id!r}", file=sys.stderr)
+                print("--task-id is not a task id", file=sys.stderr)
                 return 2
             state = store.apply(StopRequest(a.task_id))
         else:
@@ -451,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit:
         return 0
     except Exception as exc:  # noqa: BLE001 - never fail the delivery path
-        print(f"activity_bus: {exc}", file=sys.stderr)
+        from quiet_args import why
+        print(f"activity_bus: {why(exc)}", file=sys.stderr)
     return 0
 
 

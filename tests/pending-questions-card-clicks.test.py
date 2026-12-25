@@ -466,7 +466,7 @@ class AnswerGoesToItsAsker(_Room):
         self.assertTrue(new_token)
         self.assertNotEqual(new_token, old_token)
         stale = run(self.W1, "ack", ask_id, "--token", old_token, expected_exit=1)
-        self.assertIn(f"stale ack for {ask_id}", stale.stdout)
+        self.assertIn("stale ack for (what was given)", stale.stdout)
         self.assertEqual(self.m.get(card).status, STATUS_IN_PROGRESS)
         self.assertEqual(token_of(self.m, card), new_token)
 
@@ -1548,7 +1548,7 @@ class ActedOnAsAMessage(_Room):
         self.assertEqual((c["actionable"], c["retired"]), (False, True))
 
     def test_what_it_refuses_stays_as_it_was(self):
-        self.assertEqual(self.ack(), (1, f"no unsettled click for {self.ask_id}\n"))
+        self.assertEqual(self.ack(), (1, "no unsettled click for (what was given)\n"))
         click(self.m, self.card, "option-1")
         ok, why = room_db.ack_acted(self.ws, self.ask_id, self.m, caller="someone-else")
         self.assertEqual((ok, "only that session" in why), (False, True))

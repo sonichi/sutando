@@ -404,7 +404,7 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
         return 75
     inst = str(decision["instance"])
     if args.expect is not None and args.expect != inst:
-        _log(f"the core bridge is now {inst or 'the legacy one'}, not {args.expect or 'the legacy one'}; "
+        _log(f"the core bridge is now {inst or 'the legacy one'}, not the one --expect names; "
              "standing down for sparrowd's next scan")
         return 75
     try:

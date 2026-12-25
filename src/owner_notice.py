@@ -268,12 +268,12 @@ def main(argv=None) -> int:
     workspace = Path(a.workspace) if a.workspace else resolve_workspace()
     if a.ack:
         ok, why = acknowledge(workspace, a.key, a.episode)
-        print(f"{'acked' if ok else 'held'} {a.key} {why}")
+        print(f"acked {a.key} {why}" if ok else f"held: {why}")
         return 0 if ok else 3
     state, why = notify(workspace, a.key, a.message, a.episode)
-    print(f"{state} {a.key} {why}")
+    print(f"{state} {a.key} {why}" if state != HELD else f"{state}: {why}")
     if state == HELD:
-        print(f"owner_notice: {a.key} held: {why}", file=sys.stderr)
+        print(f"owner_notice: held: {why}", file=sys.stderr)
     return 0 if state == SENT else 3
 
 

@@ -233,7 +233,7 @@ def main() -> int:
           f"b) nothing is queued and the key is not surfaced: {first}, {again}, {queued(ws)}")
     if owner_notice is not None:
         rc, out = run(owner_notice.main, ["--key", "b1", "--message", FYI])
-        check(rc == 3 and out.startswith("held b1"), f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
+        check(rc == 3 and out.startswith("held: ") and "b1" not in out, f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
         gw.rows[AGENT_A]["owner_dm_room"] = DM_A
         reread(mod)
         run(owner_notice.main, ["--key", "b1", "--message", FYI])
@@ -666,7 +666,7 @@ def main() -> int:
         (ws / "state" / "owner-notices.json").write_text(text)
         rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
         ack = owner_notice.acknowledge(ws, "c1")
-        check(rc == 3 and out.startswith("held c1") and queued(ws) == [] and not ack[0]
+        check(rc == 3 and out.startswith("held: ") and "c1" not in out and queued(ws) == [] and not ack[0]
               and (ws / "state" / "owner-notices.json").read_text() == text,
               f"g) a ledger {label} queues nothing, says so and is left as found")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
