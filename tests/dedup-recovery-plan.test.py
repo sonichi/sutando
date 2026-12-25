@@ -202,8 +202,8 @@ class PlanTest(unittest.TestCase):
             sp.holder("")
 
             def asks(tid, who="ann", where="C1"):
-                (sp.tasks / f"{tid}.txt").write_text(
-                    f"id: {tid}\nsource: x\nchannel_id: {where}\nuser_id: {who}\ndedup_requeue_count: 1\ntask: hi\n")
+                named = "".join(f"{k}: {v}\n" for k, v in (("channel_id", where), ("user_id", who)) if v)
+                (sp.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: x\n{named}dedup_requeue_count: 1\ntask: hi\n")
                 action, line = plan_dedup_recovery(sp.results, sp.tasks, tid, HOLDER, where, NEW)
                 self.assertEqual(action, "report")
                 self.assertTrue(line.startswith("I haven't answered your message"), line)
@@ -215,6 +215,10 @@ class PlanTest(unittest.TestCase):
             self.assertTrue(asks("task-4", where="C2"))
             notes = sorted((sp.results / ".asked-again").iterdir())
             self.assertEqual(len(notes), 3)
+            for n, (who, where) in enumerate((("", ""), ("ann", ""), ("", "C1"))):
+                for tid in (f"task-{n}a", f"task-{n}b"):
+                    self.assertTrue(asks(tid, who, where), "it could be anybody's, so it is not counted")
+            self.assertEqual(sorted((sp.results / ".asked-again").iterdir()), notes)
             for note in notes:
                 os.utime(note, (time.time() - 3601,) * 2)
             self.assertTrue(asks("task-5"), "an hour later")
