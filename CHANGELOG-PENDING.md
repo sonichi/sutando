@@ -92,6 +92,9 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- ag2-sparrow: a download that announces no length, or is empty, is no longer kept as the whole file; an empty answer to a sent reply is sent again instead of counted as accepted; a file whose upload answer was cut is not uploaded again on every pass. ([#7583])
+- ag2-sparrow: behind a proxy that cuts long answers, one long task no longer keeps the tasks behind it from arriving (with a relay that knows `max_tasks`), the health check says that only short answers get through, and a reply whose answer arrived broken is sent again instead of getting stuck. ([#7581])
+- ag2-sparrow (Hatch): an agent that needs its owner's go right after an install, or whose computer can't read the agent list, looks up its direct chat with the owner at that moment instead of answering that it has none. When it can't look it up it says so, and the log says why. Who may see the card is unchanged: exactly the agent and its owner. ([#7579])
 - ag2-sparrow (antigravity-local): an owner's answer that names very many files no longer holds the connector: each path is looked at once, and past 200 different ones a file marker stays as text and says so. ([#7547])
 - Core and ag2-sparrow: a result with thousands of delivery markers, or with one that is never closed, no longer holds up the bridge that sends it. What each marker does is unchanged. ([#7546])
 - ag2-sparrow (Hatch): a listener ends up running the installed version. `install` and the 15-minute check restart one that still runs older files, at most once per version and not while an answer is in progress (45 minutes at most). Until then, when an update gave up, and when a copy cannot update itself, the agent reads unhealthy with the reason (`restart-pending`, `upgrade-failed`, `unsupported-install`) instead of healthy. A setup reply that arrives broken is logged with its size. ([#7553])

@@ -70,13 +70,14 @@ SETTLED_RESULT_CODES = {409: frozenset({"task_already_terminal", "stale_executio
                         400: frozenset({"waiting_input_without_blocker"})}
 
 
-def _settled_result_code(e: urllib.error.HTTPError) -> str:
+def _settled_result_code(e: urllib.error.HTTPError) -> "str | None":
+    """The code in `e`'s body that closes the item, "" when it names none, None when the body arrived broken."""
     if e.code not in SETTLED_RESULT_CODES:
         return ""
     try:
         body = json.loads((e.read() or b"").decode("utf-8", "replace") or "{}")
-    except (OSError, ValueError):
-        return ""
+    except (http.client.HTTPException, OSError, ValueError):
+        return None
     code = body.get("error_code") if isinstance(body, dict) else None
     return code if code in SETTLED_RESULT_CODES[e.code] else ""
 
@@ -91,8 +92,10 @@ class AG2SpaceResultProvider:
     def __init__(self, request: Callable[..., dict], *,
                  confirm_waits=CONFIRM_WAITS,
                  sleep: Callable[[float], None] = time.sleep,
-                 read_back: bool = True):
+                 read_back: bool = True,
+                 empty_is_lost: Callable[[], bool] = lambda: False):
         self._request = request
+        self._empty_is_lost = empty_is_lost
         self.read_back = read_back
         self._confirm_waits = tuple(confirm_waits)
         self._sleep = sleep
@@ -136,17 +139,21 @@ class AG2SpaceResultProvider:
                 return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED,
                                        provider_ref=f"settled:{settled}",
                                        detail=f"broker answered {e.code} {settled}")
+            if settled is None:
+                raise ProviderIndeterminate(f"gateway answered {item_id} with HTTP {e.code} and a broken body") from e
             # The bridge refreshes credentials through its polling loop.
             if not is_retryable_http_status(e.code, auth_recoverable=True):
                 raise ProviderPermanentRefused(
                     f"gateway refused {item_id}: HTTP {e.code}") from e
             raise ProviderIndeterminate(
                 f"gateway retryable response for {item_id}: HTTP {e.code}") from e
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
-            # urllib can't separate connect-refused from response-lost-
-            # after-send; the idempotent re-send resolves the ambiguity.
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
+            # urllib can't separate connect-refused from response-lost-after-send, and an answer cut on its way
+            # (a ValueError: no JSON) may follow a stored result; the idempotent re-send resolves the ambiguity.
             raise ProviderIndeterminate(
                 f"transport failure for {item_id}: {e}") from e
+        if not resp and self._empty_is_lost():
+            raise ProviderIndeterminate(f"empty answer for {item_id}")
         # A 2xx is the broker RECORDING the result, not its Matrix send; only an
         # explicit decline envelope on it is a refusal.
         if resp.get("ok") is False or resp.get("error") or resp.get("errcode"):
@@ -255,7 +262,7 @@ class AG2SpaceRoomMessageProvider:
             if is_retryable_http_status(e.code, auth_recoverable=True):
                 raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
             raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
             if _never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
