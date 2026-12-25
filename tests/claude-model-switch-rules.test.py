@@ -200,6 +200,26 @@ class Rules(unittest.TestCase):
                          "a default that is itself a 1M model is still the default")
         self.assertEqual(count("default", "Set model to Default (recommended)\nSet model to Opus 4.6 (1M context)\n"), "1")
 
+    def test_a_model_the_cli_says_cannot_be_used_is_told_from_one_not_checked(self):
+        say = "❯ /model {m}\n  ⎿  {said}\n────\n❯ \n"
+        for said in ("Model 'opus' not found", "Opus isn't available. Run /model to pick another model.",
+                     "Model 'opus' is restricted by your organization's settings.",
+                     "Opus with 1M context is not available for your account. Learn more: https://example.test",
+                     "It may not exist or you may not have access to it."):
+            self.assertEqual(rules.unavailable("opus", say.format(m="opus", said=said)), said)
+        wrapped = say.format(m="opus", said="Model 'opus' is restricted by your\n     organization's settings.")
+        self.assertIn("restricted by your organization", rules.unavailable("opus", wrapped))
+        for said in ("Set model to Opus 5.5 and saved as your default", "Unable to validate model: Network error."):
+            self.assertEqual(rules.unavailable("opus", say.format(m="opus", said=said)), "")
+        gone = say.format(m="opus", said="Model 'opus' not found")
+        self.assertEqual(rules.unavailable("haiku", gone), "", "another model's answer")
+        self.assertEqual(rules.unavailable("opus", gone + say.format(m="opus", said="Set model to Opus 5.5")), "", "the last one counts")
+        self.assertEqual(rules.unavailable("opus", None), "")
+        out = subprocess.run([sys.executable, str(REPO / "src" / "claude_model_switch.py"), "unavailable", "opus"], input=gone,
+                             capture_output=True, text=True)
+        self.assertEqual(out.stdout, "Model 'opus' not found\n")
+        self.assertEqual(rules.unavailable("opus", gone), bundled.unavailable("opus", gone))
+
     def test_the_input_box_is_read_by_the_cores_parser_not_a_copy(self):
         """One parser: the pane gate's names are src/pane_composer.py's own objects, the model switch
         calls the same module, and the Claude data both read with is one glyph and one footer."""

@@ -1477,11 +1477,40 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
             with _state_lock(workspace, SWITCH_FILE):
                 if not _current_switch(workspace, key):
                     return None
+                # An earlier word nobody saw taken may still stand in the box: a send refused for it gives its record back.
+                left = {"before": done} if isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
                 write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
-                                                     "state": "claimed"}, workspace=Path(workspace))
+                                                     "state": "claimed", **left}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
+
+
+# A worker seat's own record of its one continue; its writer is the pool's account move.
+SEAT_CONTINUE_FILE = "account-move-continue.json"
+# A continue nobody saw taken can stand in an input box this long and still be put down to its record.
+LEFT_CONTINUE_S = 6 * 3600.0
+# How a continue typed and never seen taken is recorded; a later switch of the account changes the word, not the box.
+LEFT_STATES = ("unknown", "superseded")
+
+
+def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = False,
+                  now: Optional[float] = None, older_than: float = 0.0) -> bool:
+    """Whether the account-switch continue typed for the core (or worker `seat`) may still stand in its input box:
+    recorded within LEFT_CONTINUE_S, never seen taken, not removed since. `removed` records that it was taken out."""
+    now = time.time() if now is None else now
+    try:
+        name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
+        with _state_lock(workspace, name):
+            rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+            if not isinstance(rec, dict) or rec.get("state") not in LEFT_STATES or rec.get("removed") \
+                    or not older_than <= now - float(rec.get("at") or 0) <= LEFT_CONTINUE_S:
+                return False
+            if removed:
+                write_status(name, {**rec, "removed": True}, workspace=Path(workspace))
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _current_switch(workspace: Path, key: str) -> bool:
@@ -1508,7 +1537,7 @@ def _newer_switch(held, key: str) -> bool:
 
 def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
-    "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
+    "unknown" keep the claim (an unknown one is never typed again; "removed" is one taken out again), "refused" gives it back so the
     next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
@@ -1516,10 +1545,13 @@ def settle_account_continue(workspace: Path, key: str, verdict: str, now: Option
             if isinstance(done, dict) and done.get("key") == key:
                 if verdict == "unknown" and done.get("state") == "unknown":
                     return
+                before = done.pop("before", None) or {}
+                if verdict == "removed":
+                    verdict, done["removed"] = "unknown", True
                 kept = {**done, "state": verdict}
                 if verdict == "unknown":
                     kept["unknown_at"] = time.time() if now is None else now
-                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else kept, workspace=Path(workspace))
+                write_status(ACCOUNT_CONTINUE_FILE, before if verdict == "refused" else kept, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
 
@@ -2742,6 +2774,10 @@ def main(argv=None) -> int:
     sub.add_parser("status", help="print the hold record")
     held = sub.add_parser("held", help="exit 0 and print the reason while a hold is in force")
     held.add_argument("--workspace", default="", help="the workspace to read (default: the resolved one)")
+    left = sub.add_parser("left-continue", help="exit 0 while an account-switch continue may stand unsent in a seat's input box")
+    left.add_argument("--workspace", required=True)
+    left.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
+    left.add_argument("--removed", action="store_true", help="record that it was taken out")
     sub.add_parser("clear", help="lift the hold now")
     rel = sub.add_parser("relaunch", help="restart a live core from outside it (the monitor's action)")
     rel.add_argument("--workspace", required=True)
@@ -2759,6 +2795,8 @@ def main(argv=None) -> int:
         return 0 if relaunch_core(Path(args.workspace), args.launcher or None, args.model or None,
                                   args.switch_entry or None, command=command, task=args.task or None,
                                   seat=args.seat or None) else 1
+    if args.cmd == "left-continue":
+        return 0 if left_continue(Path(args.workspace), args.seat or None, args.removed) else 1
     if args.cmd == "held":
         hold = active_hold(Path(args.workspace) if args.workspace else resolve_workspace())
         if hold:
