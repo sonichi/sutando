@@ -693,6 +693,18 @@ echo light >> asked; read line; {light}
     def test_an_answer_printed_before_a_slow_exit_counts(self):
         self.assertEqual(ur.fetch(self._cli("cat light.out; exec sleep 30"), str(self.root), timeout=2), _report())
 
+    def test_a_rate_limited_answer_does_not_start_a_second_request(self):
+        limited = json.loads(_answer(None, subtype="error", error="Request failed with status code 429"))
+        unread = [json.loads(_answer({"rate_limits_available": True, "rate_limits": limits}))
+                  for limits in (None, {"five_hour": {"utilization": 9}})]
+        refused = {"request": "get_usage", "reason": "refused", "error": "rate limited"}
+        for answer, why in ((limited, refused), *((a, {"request": "get_usage", "reason": "usage_not_read"}) for a in unread)):
+            with self.subTest(answer=answer):
+                self.asked.unlink(missing_ok=True)
+                (self.root / "answer").write_text(json.dumps(answer) + "\n")
+                self.assertEqual(self._why("cat answer", "cat slash.out; exit 0"), [why])
+                self.assertEqual(self.asked.read_text().split(), ["light"])
+
     def test_a_binary_that_cannot_start(self):
         with self.assertRaises(ur.FetchFailed) as got:
             ur.fetch(str(self.root / "gone"), str(self.root))

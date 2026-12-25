@@ -49,9 +49,10 @@ STALE_FACTOR = 3
 STATE_DIR = "quota-usage-report"
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
 # What a failure may be recorded as: the word is stored, never the text it was recognised in.
+RATE_LIMITED = "rate limited"
 ERRORS = (
     ("request not supported", r"unsupported control request|unknown option"),
-    ("rate limited", r"\brate.?limit|\btoo many requests\b|\bstatus(?: code)? 429\b"),
+    (RATE_LIMITED, r"\brate.?limit|\btoo many requests\b|\bstatus(?: code)? 429\b"),
     ("not signed in", r"\bnot logged in\b|\blogin expired\b|/login\b|\boauth token (?:revoked|expired|has expired)"
                       r"|\bauthentication_error\b|\bstatus(?: code)? 401\b"),
     ("server error", r"\boverloaded|\binternal server error\b|\bstatus(?: code)? 5\d\d\b"),
@@ -182,6 +183,14 @@ def parse_control(text: str) -> tuple:
     return None, None
 
 
+def _not_read(report: dict) -> bool:
+    """Whether the CLI says the account has plan limits yet gives no row list: its own read of them failed,
+    which is all it reports when that read was rate limited."""
+    limits = report.get("rate_limits")
+    return report.get("rate_limits_available") is True and not (
+        isinstance(limits, dict) and isinstance(limits.get("limits"), list))
+
+
 def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tuple:
     """(report, why it failed) of one request: no tools, no turns, no saved session, no setting source but
     the empty folder's own, so no user hook or MCP server runs. An answer with usable rows counts however the CLI ended."""
@@ -215,7 +224,7 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
     elif error is not None:
         why.update(reason="refused")
     elif report is not None:
-        why.update(reason="no_usable_row")
+        why.update(reason="usage_not_read" if _not_read(report) else "no_usable_row")
     else:
         why.update(reason="no_answer")
     if error is not None:
@@ -228,11 +237,13 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
 
 def fetch(binary: str, config_dir: str, timeout: float = FETCH_TIMEOUT_S) -> dict:
     """The usage report, by the light request, else by `/usage`; FetchFailed says why there is none.
-    After a timeout or a failed start `/usage` is not tried: it does the same work and more."""
+    After a timeout or a failed start `/usage` is not tried: it does the same work and more. Nor when the
+    first was rate limited or could not read the limits: it would ask the same endpoint again."""
     report, why = _attempt(GET_USAGE, binary, config_dir, timeout)
     if report is not None:
         return report
-    if why["reason"] in ("timeout", "not_started"):
+    if why["reason"] in ("timeout", "not_started", "usage_not_read") or RATE_LIMITED in (
+            why.get("error"), why.get("stderr")):
         raise FetchFailed([why])
     report, second = _attempt(SLASH_USAGE, binary, config_dir, timeout)
     if report is not None:
