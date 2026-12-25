@@ -442,7 +442,7 @@ def test_blocked_attachment_is_announced_to_the_recipient():
             msg_calls = [c for c in transport.calls if "/messages" in c["url"]]
             assert len(msg_calls) == 1
             body = msg_calls[0]["body"]["content"]
-            assert "not sent" in body, (
+            assert "I couldn't attach a file to this message." in body, (
                 f"a blocked attachment must be announced; body was {body!r}")
             assert "Here you go:" in body, "the real body must survive"
             assert real_but_blocked not in body, (
@@ -480,11 +480,40 @@ def test_missing_path_stays_silent_like_discord_bridge():
         msg_calls = [c for c in transport.calls if "/messages" in c["url"]]
         assert len(msg_calls) == 1
         body = msg_calls[0]["body"]["content"]
-        assert "not sent" not in body, (
+        assert "couldn't attach" not in body, (
             f"a non-existent path is a prose quotation — no notice; got {body!r}")
 
     _with_access_json(
         {"allowFrom": ["human-id"], "tierMap": {"human-id": "owner"}}, run)
+
+
+def test_several_blocked_attachments_are_counted():
+    import tempfile
+    files = [tempfile.mkstemp(suffix=".png") for _ in range(2)]
+    original_urlopen = dm.urllib.request.urlopen
+
+    def run():
+        for n, want in ((1, "I couldn't attach a file to this message. The dm-result log says which one."),
+                        (2, "I couldn't attach 2 files to this message. The dm-result log says which ones.")):
+            transport = _FakeTransport({
+                ("POST", "/users/@me/channels"): {"id": "dm-8"},
+                ("POST", "/channels/dm-8/messages"): {"id": "msg-8"},
+            })
+            _install_transport(transport)
+            try:
+                dm.send_dm("Here you go:" + "".join(f"\n[file: {path}]" for _fd, path in files[:n]))
+            finally:
+                _restore_transport(original_urlopen)
+            (call,) = [c for c in transport.calls if "/messages" in c["url"]]
+            body = call["body"]["content"]
+            assert body.endswith(want), body
+            assert not any(os.path.basename(path) in body for _fd, path in files), body
+    try:
+        _with_access_json({"allowFrom": ["human-id"], "tierMap": {"human-id": "owner"}}, run)
+    finally:
+        for fd, path in files:
+            os.close(fd)
+            os.unlink(path)
 
 
 def main():
@@ -501,6 +530,7 @@ def main():
         test_env_override_skips_access_json_entirely()
         test_blocked_attachment_is_announced_to_the_recipient()
         test_missing_path_stays_silent_like_discord_bridge()
+        test_several_blocked_attachments_are_counted()
 
     test_suite_never_appends_to_the_live_outbox_log(live, before)
     print("All send_dm integration tests passed.")

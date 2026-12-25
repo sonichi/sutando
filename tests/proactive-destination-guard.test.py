@@ -59,7 +59,7 @@ def main() -> int:
         body = f"[channel: D-OTHER]\n{text}"
         safe, reason = run(body, "other")
         check(f"redirected to a non-owner: {label} is withheld with the standard notice",
-              reason is not None and safe == guard.TEAM_LEAK_RESULT, f"{reason!r} {safe!r}")
+              reason is not None and safe == guard.HELD_BACK_MESSAGE, f"{reason!r} {safe!r}")
         safe, reason = run(text, "other")
         check(f"the same body to the owner DM is unchanged: {label}",
               reason is None and safe == text, f"{reason!r} {safe!r}")
@@ -78,7 +78,7 @@ def main() -> int:
     check("a clean redirected body keeps its own markers (attach is the transport's to authorize)",
           run(clean, "other") == (clean, None), repr(run(clean, "other")))
     safe, reason = run("[channel: D-OTHER]\ntoken inside", "team", scan=_leaky)
-    check("a secret in a redirected body is withheld", reason is not None and safe == guard.TEAM_LEAK_RESULT)
+    check("a secret in a redirected body is withheld", reason is not None and safe == guard.HELD_BACK_MESSAGE)
     check("the secret scan is not applied to the owner DM",
           run("token inside", "other", scan=_leaky) == ("token inside", None))
 
@@ -99,6 +99,18 @@ def main() -> int:
           and name("C:\\Users\\someone\\report.png", "guest") == "report.png"
           and name("/tmp/run/out.log", None) == "out.log"
           and name("", "other") == "(unnamed file)")
+
+    line = guard.file_left_out_line
+    check("a line about a file that is left out never has its folder; its name is only for the owner alone",
+          line("/Users/someone/x/a  report.png", guard.NOT_ALLOWED, True) == "I couldn't attach a report.png: I'm not allowed to send it."
+          and line("C:\\Users\\someone\\report.png", guard.NOT_FOUND, True) == "I couldn't attach report.png: I can't find it."
+          and line("/Users/someone/x/report.png", guard.NOT_ALLOWED, False) == "I couldn't attach a file to this message."
+          and line(None, guard.NOT_FOUND, False) == "I couldn't attach a file to this message."
+          and line("/x/report.png", guard.NOT_ALLOWED, True, 2) == "I couldn't attach 2 files to this message.")
+    inside = ("team", "tier", "marker", "non-owner", "suppress", "record", "withheld", "review", "deliver", "path", "allowlist")
+    for text in (guard.TEAM_LEAK_RESULT, guard.TEAM_LEAK_RESULT_MARKER, guard.TEAM_LEAK_RESULT_UNSAVED,
+                 guard.TEAM_SUPPRESS_RESULT, guard.HELD_BACK_MESSAGE, guard.NO_FILE_NAMED):
+        check(f"no internal word in {text[:40]!r}", not [w for w in inside if w in text.lower()])
 
     print()
     if FAILURES:

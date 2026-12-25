@@ -92,6 +92,7 @@ RESULTS_DIR = REPO / "results"
 # Discord would happily send was silently dropped from a Telegram reply.
 # Telegram inherits the complete canonical policy with no extra roots.
 from policy.egress.attachment import is_path_sendable as _is_path_sendable  # noqa: E402
+from policy.egress.result import NO_FILE_NAMED, NOT_ALLOWED, file_left_out_line  # noqa: E402
 
 
 # --- Config loading (independent of _is_path_sendable above) ---
@@ -271,6 +272,21 @@ def _resolve_proactive_owner_id(env_override: str | None, access_data: dict) -> 
     if tofu_owner is not None and tofu_owner in allow_list:
         return str(tofu_owner)
     return str(allow_list[0])
+
+
+def _owner_reads_alone(chat_id) -> bool:
+    """Whether this is the private chat of somebody named as the owner: by the setting, a tier, or the onboarding. The
+    first name on the list is only a guess. A private chat has its person's id, a group has another one."""
+    chat = str(chat_id)
+    if chat == (config_get_env_first("SUTANDO_DM_OWNER_ID", "") or "").strip():
+        return True
+    try:
+        access = json.loads(ACCESS_FILE.read_text())
+        allowed = [str(uid) for uid in access.get("allowFrom") or []]
+        tiers = {str(uid): tier for uid, tier in (access.get("tierMap") or {}).items()}
+        return chat in allowed and (tiers.get(chat) == "owner" or not tiers and str(access.get("tofuOwner")) == chat)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 def tofu_onboard(sender_id, username):
@@ -467,12 +483,12 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
             else:
                 print(f"  Send file failed: {fpath}", flush=True)
         elif os.path.isfile(fpath):
-            say(f"(file access denied: {fpath})")
+            say(file_left_out_line(fpath, NOT_ALLOWED, _owner_reads_alone(chat_id)))
             print(f"  BLOCKED file: {fpath}")
         elif not fpath:
             # An EMPTY target is malformed, not a prose quotation — surface it,
             # or a file-only result is retired with zero user-visible output.
-            say("(a file marker in this reply had no path — nothing attached)")
+            say(NO_FILE_NAMED)
             print("  file marker with EMPTY path — malformed, surfaced", flush=True)
         else:
             # Prose-quoted `[file:/path]` substrings extract as markers
