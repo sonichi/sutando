@@ -746,7 +746,7 @@ const SEATED = { 'seat.X': { id: 'u1', name: 'Tester' }, 'seat.O': { id: 'u2', n
   check('poll/refused-comment-is-reported', () => {
     const text = dom.body.textContent;
     assert.match(text, /comment was not/i, 'the refusal is shown: ' + text.slice(0, 200));
-    assert.match(text, /not allowed by the viewer/, 'with the reason');
+    assert.match(text, /comment was not: you said no\. To be asked again, press Allow above the app/, 'with the reason');
   });
   check('poll/refused-comment-keeps-the-text', () =>
     assert.equal(dom.byId.get('comment').value, 'New comment'));
@@ -2483,12 +2483,12 @@ const ASKING = [
   { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
     known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
     more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/,
-    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee'), added: /you voted Coffee/ },
+    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee'), added: /you voted Coffee/, near: (r) => r.byId.get('failed') || r.byId.get('notes') },
   { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
     known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
     more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/,
     press1: (r) => tap(r, 'list', 'Done'),
-    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); }, added: /New item/ },
+    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); }, added: /New item/, near: (r) => r.byId.get('list') },
 ];
 for (const a of ASKING) {
   const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
@@ -2688,7 +2688,7 @@ for (const a of ASKING) {
   }
   {
     // One row the host cannot name says nothing about the others.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true, (x) => {
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true, (x) => {
       const fast = x.art.personId;
       x.art.personId = async (cell) => { if (String(cell) === '@other:x') throw new Error('room members unavailable'); return fast(cell); };
       x.snapshot().rows.push(a.more());
@@ -2715,6 +2715,96 @@ for (const a of ASKING) {
     await timers.drain(() => {});
     check(`${a.t}/a-slow-first-read-does-not-hide-a-newer-change`, () => assert.match(r.text(), a.grown));
   }
+  for (const how of ['no', 'permission required', 'left the room']) {
+    // The same rows as before, and the permission is gone, or the viewer left: no remembered name counts.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text(), named = b.art.personId;
+    if (how === 'left the room') b.art.personId = async () => null;
+    else st.answer = how === 'no' ? 'no' : '';
+    b.fire();
+    await timers.drain(() => {}, 5000);
+    const gone = r.text();
+    b.art.personId = named;
+    st.say('yes');
+    if (how === 'no') press(r); else b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/known-rows-then-${how.replaceAll(' ', '-')}-forgets-who-is-who`, () => {
+      assert.match(before, a.known);
+      assert.doesNotMatch(gone, a.known);
+      if (how !== 'left the room') assert.match(gone, how === 'no' ? /You said no/ : /Allow the page to see who is who/);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // Many redraws while a call is held share it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    st.answer = '';
+    const calls = st.calls, t0 = timers.now();
+    for (let i = 1; i <= 20; i += 1) timers.at(t0 + i * 300, () => { b.fire(); });
+    timers.at(t0 + 10000, () => { st.many = st.calls - calls; st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/redraws-share-a-held-call`, () => {
+      assert.ok(st.many <= 3, `${st.many} calls`);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // "Don't allow" on the save itself: plain words by the control, gone once the page is allowed.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const refuse = async () => ({ ok: false, reason: 'not allowed by the viewer' });
+    b.art.db.write = refuse;
+    b.art.db.createRow = refuse;
+    const mid = {};
+    timers.at(1000, () => { st.say('no'); });
+    timers.at(4000, () => { mid.pressed = a.press1(r); });
+    await timers.drain(() => {});
+    mid.text = r.text();
+    mid.near = a.near(r).textContent;
+    mid.notes = r.byId.get('notes').textContent;
+    st.say('yes');
+    press(r);
+    await timers.drain(() => {});
+    check(`${a.t}/a-save-the-person-refused-says-so-in-plain-words`, () => {
+      assert.ok(mid.pressed);
+      assert.match(mid.near, /Not saved: you said no\. To be asked again, press Allow above the app, then try again\./);
+      assert.doesNotMatch(mid.text, /not allowed by the viewer/);
+      assert.doesNotMatch(mid.notes, /Not saved/);
+    });
+    check(`${a.t}/and-that-goes-once-the-page-is-allowed`, () => {
+      assert.match(r.text(), a.known);
+      assert.doesNotMatch(r.text(), /Not saved/);
+    });
+  }
+}
+{
+  // 60 voters, 20 names a second: a changed vote pressed while names come in edits the old one.
+  const { b, r, st, timers } = await mountAsking('poll', pollOpts({ rows: [own('r1', 'Tea')] }), true, (x, t) => {
+    const fast = x.art.personId;
+    let used = 0;
+    x.art.personId = async (cell) => {
+      if (!used) t.setTimeout(() => { used = 0; }, 1000);
+      used += 1;
+      if (used > 20) throw new Error('too many member requests');
+      return fast(cell);
+    };
+    const mine = x.snapshot().rows.pop();
+    for (let i = 0; i < 60; i += 1) x.snapshot().rows.push({ id: 'x' + i, cells: { Voter: 'P', Choice: 'Coffee', 'Created by': ['@p' + i + ':x'] } });
+    x.snapshot().rows.push(mine);
+  });
+  st.say('yes');
+  const mid = {};
+  timers.at(1600, () => { mid.early = r.text(); mid.pressed = tap(r, 'choices', 'Coffee'); });
+  await timers.drain(() => {});
+  check('poll/a-vote-changed-while-names-come-in-edits-the-old-one', () => {
+    assert.match(mid.early, /Finding out who is who/);
+    assert.ok(mid.pressed);
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 0);
+    assert.deepEqual(b.calls.filter((x) => x[0] === 'write').map((x) => x.slice(2, 5)), [['r1', 'Choice', 'Coffee']]);
+  });
 }
 
 if (unhandled.length) {
