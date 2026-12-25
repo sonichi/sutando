@@ -139,7 +139,7 @@ describe('the spoken block', () => {
 		assert.match(agent, /subscribe\('speech\.user_started', \([^)]*\) => \{ lastUserSpeechAt = Date\.now\(\);/);
 	});
 
-	it('an identical call during the spoken-turn wait is a duplicate, not a second task file', async () => {
+	it('an identical call during the spoken-turn wait is sent as its own task, marked as a possible repeat', async () => {
 		// The wait opens: no utterance of the current turn has landed and the owner spoke just now,
 		// so the first call waits the full cap. The second, 300 ms in, must meet its reservation.
 		setVoiceTurnsProvider(() => ({ items: [{ role: 'assistant', content: 'On it.' }], pendingInput: '', lastUserSpeechAt: Date.now() }));
@@ -151,9 +151,21 @@ describe('the spoken block', () => {
 		const second = await call();
 		const one = await first;
 		const files = readdirSync(join(TMP, 'tasks')).filter((f) => f.endsWith('.txt') && taskFile(f.slice(0, -4)).includes(`task: ${text}`));
-		assert.deepEqual({ statuses: [one.status, second.status], taskFiles: files.length }, { statuses: ['pending', 'duplicate'], taskFiles: 1 });
-		assert.equal(second.taskId, one.taskId);
-		assert.deepEqual(files, [`${one.taskId}.txt`]);
+		assert.deepEqual({ statuses: [one.status, second.status], taskFiles: files.length }, { statuses: ['pending', 'pending'], taskFiles: 2 });
+		assert.match(taskFile(second.taskId), new RegExp(`^possible_repeat_of: ${one.taskId}$`, 'm'));
+		assert.doesNotMatch(taskFile(one.taskId), /possible_repeat_of/);
+	});
+
+	it('two tasks in the same millisecond get two ids', async () => {
+		setVoiceTurnsProvider(null);
+		const real = Date.now; const frozen = real() + 60_000;
+		Date.now = () => frozen;
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const call = (task: string) => (workTool.execute as any)({ task }, null) as Promise<{ taskId: string }>;
+			const [a, b] = await Promise.all([call('water the plants'), call('feed the cat')]);
+			assert.notEqual(a.taskId, b.taskId);
+		} finally { Date.now = real; }
 	});
 
 	it('a task that could not be written releases its reservation, so a retry is not a duplicate', async () => {

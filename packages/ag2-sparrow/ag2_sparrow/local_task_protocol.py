@@ -182,7 +182,7 @@ KNOWN_HEADER_KEYS = (
     "thread_ts", "reply_thread_ts", "reply_to_event", "reply_to_me", "reply_to_sender",
     "addressed_to", "callSid", "caller",
     # The relay's judgement of a voice task: quick or long; the core dispatches on it.
-    "lane",
+    "lane", "possible_repeat_of",
     # The question episode a woken task resumes: its file is a new turn of an id answered before.
     "wake_episode",
     # The agent's earlier tasks in this room, as the broker served them: parent candidates.
