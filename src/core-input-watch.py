@@ -811,7 +811,7 @@ _AUTOCOMPACT = re.compile(r"^\s*\d+% until auto-compact\s*$")
 
 
 #: The effort level Claude Code draws at the right, over the input box ("● high · /effort"): no part of any turn.
-_EFFORT_ROW = re.compile(r"^ {20,}\S \w+ · /effort\s*$", re.M)
+_EFFORT_ROW = re.compile(r"^ {20,}\S \w+ · /effort[ \t]*$", re.M)
 
 
 def fable_refusal(pane: str, styled_pane: "str | None" = None):
