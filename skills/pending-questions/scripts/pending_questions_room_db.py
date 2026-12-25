@@ -854,9 +854,7 @@ def room_question_answered(workspace: Path, task: dict) -> list:
     if not tid:
         return out
     reconcile_room_asks(ws, task_id=tid, min_age=0, text=False)
-    # The woken task's own line names the question it was resumed for. That is room text, so it is
-    # only a candidate: an unlinked ask takes it when the platform's record of that question shows
-    # it is the ask's own (the same proof as `--asked`).
+    # The wake line's question id is room text: only a candidate, linked on `--asked`'s own proof.
     for ask_id, rec in RoomAsks(ws).entries():
         if rec.get("task_id") != tid or rec.get("question_id") or not isinstance(rec.get("options"), list):
             continue
