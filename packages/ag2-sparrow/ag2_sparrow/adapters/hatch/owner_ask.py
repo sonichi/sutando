@@ -16,8 +16,8 @@ import sys
 import time
 from pathlib import Path
 
-from ... import agent_actions, diagnostics, gateway_instance, task_hold
-from . import cli as _cli
+from ... import _dirs, agent_actions, delivery_destination, diagnostics, gateway_instance, proactive_routing, task_hold
+from . import cli as _cli, still_open
 from .task_fields import task_fields, valid_mxid
 
 ASK_TEXT_MAX = 1200
@@ -31,6 +31,10 @@ USED_QUIET_S = 3600.0
 RETRY_AFTER_S = 60.0
 UNCONFIRMED = ("sending", "unknown")
 SWEEP_BUDGET_S = 45.0
+# This long only refused sign-ins, and the asker and the owner are told; a slip or a new token being set ends sooner.
+REFUSED_TOLD_S = 3600.0
+OWNER_REFUSED = ("The server doesn't accept my sign-in for question cards. I can't confirm that my cards reach you, or read "
+                 "your answers to them. Please give me a new sign-in. Your answers count once it works.")
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
 ANSWERED_BY = {"answerable_by": "targets", "allow_free_text": False, "response_mode": "first"}
 NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
@@ -52,11 +56,25 @@ class NotAsked(Exception):
         self.why = why
 
 
+class NoSignIn(NotAsked):
+    """There is no token to call the server with."""
+
+
 def client(cfg: dict) -> agent_actions.Client:
     got = agent_actions.for_environ(dict(os.environ, AG2_DEVICE_ENV=str(_cli.device_env_path())))
     if got is None:
-        raise NotAsked("I'm not signed in here", "no relay token to call the server with")
+        raise NoSignIn("I'm not signed in here", "no relay token to call the server with")
     return got
+
+
+def _seen(record: dict, e: "Exception | None" = None) -> dict:
+    """`record` with since when the server has only refused this agent's sign-in; an answer (no `e`) ends that,
+    another failure says nothing about it."""
+    if e is None:
+        return {k: v for k, v in record.items() if k not in ("refused_since", "owner_told")}
+    if isinstance(e, NoSignIn) or getattr(e, "code", "") in agent_actions.SIGN_IN_REFUSED:
+        return {"refused_since": time.time(), **record}
+    return record
 
 
 def _plain(text: str, limit: int) -> str:
@@ -222,23 +240,27 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
 
 
 def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int) -> "str | None":
-    """The card's question id; None when a card may stand under this id that is not known to be this one."""
+    """The card's question id; None when a card may stand under this id that is not known to be this one.
+    After any failure the same call is made again: under its operation id the server answers with the card that
+    stands and posts no second one, so only a refusal at every try says that there is none."""
     lost = record.get("tried", False)
     for left in range(tries - 1, -1, -1):
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
                 return got["question_id"]
-            raise agent_actions.ActionError("room.question.ask named no question")
+            raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
-            if e.code in ("CONFLICT", "conflict", "http_409"):
-                return _earlier(call, record)
-            if not e.transient and lost:
-                return None  # an earlier try may have landed, so a refusal now proves nothing about it
+            taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
+            if taken and (found := _earlier(call, record)):
+                return found
             lost = lost or (e.transient and not isinstance(e, _DmHeld))
-            if not left and not lost:
-                raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
-            if not (e.transient and left):
+            record.update(_seen(record, e), tried=lost)
+            if not left:
+                if isinstance(e, _DmHeld) and not lost:
+                    raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
+                if taken or (lost and not e.transient):
+                    return None  # an earlier try may have landed, so a refusal now proves nothing about it
                 raise
         sleep(RETRY_S)
     raise AssertionError("unreachable")  # pragma: no cover
@@ -256,7 +278,14 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
-    call = client(cfg)
+    try:
+        call = client(cfg)
+    except NoSignIn as e:
+        if record is None:
+            raise
+        # The card may stand since an earlier try, so this is no "not asked".
+        task_hold.write_ask(result_dir, tid, _seen({**record, "tried": True}, e))
+        raise agent_actions.ActionError(str(e), code=agent_actions.NO_SIGN_IN, transient=True) from None
     try:
         if record is None:
             two = _who_first(call, cfg, sleep)
@@ -277,7 +306,8 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             raise
         task_hold.drop_ask(result_dir, tid)
         raise NotAsked("the question wasn't accepted", str(e)) from None
-    record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
+    record = {**(_seen(record) if question_id else record), "state": "open" if question_id else "unknown",
+              "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
     return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
 
@@ -323,7 +353,23 @@ def _read_again(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance:
         return record or {"state": "none"}
     record = {**record, "read_at": time.time()}
     task_hold.write_ask(result_dir, tid, record)
-    return _check(cfg, result_dir, task_dir, tid, record, instance)
+    try:
+        return _check(cfg, result_dir, task_dir, tid, record, instance)
+    except (agent_actions.ActionError, NotAsked) as e:
+        task_hold.write_ask(result_dir, tid, _seen(record, e))
+        raise
+
+
+def read_repeated(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> None:
+    """Read a card that a repeat found: the owner may have answered it before, and the repeat never says so. One
+    that cannot be read stays open for the next run."""
+    record = task_hold.read_ask(result_dir, tid) or {}
+    if not (record.get("tried") and record["state"] == "open"):
+        return
+    try:
+        check(cfg, result_dir, task_dir, tid, instance)
+    except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+        print(f"NOTE hold: the card of {tid} could not be read yet ({diagnostics.describe(e)})", file=sys.stderr)
 
 
 def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:
@@ -343,6 +389,9 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
     try:
         call = client(cfg)
         now = verdict(_question(call, record["question_id"], record["room"]), record)
+        if "refused_since" in record:
+            record = _seen(record)
+            task_hold.write_ask(result_dir, tid, record)
     except (agent_actions.ActionError, NotAsked):
         if record["state"] != "open" or time.time() - record["at"] < EXPIRES_S + EXPIRES_GRACE_S:
             raise
@@ -484,4 +533,38 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
             done += check(cfg, result_dir, task_dir, tid, instance)["state"] != before
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)
+    _tell_refused(cfg, result_dir, task_dir, instance)
     return done
+
+
+def _tell_refused(cfg: dict, result_dir: Path, task_dir: Path, instance: str) -> None:
+    """Once the sign-in was refused for REFUSED_TOLD_S: one still-open line to each asker, and one line to the owner
+    for all of it. The items stay open, since a card may stand and its answer counts once the sign-in works."""
+    late = {tid: r for tid, r in task_hold.asks(result_dir).items()
+            if (r["state"] == "open" or r["state"] in UNCONFIRMED) and (task_dir / f"{tid}.txt").exists()
+            and not _cli.task_settled(result_dir, tid) and time.time() - r.get("refused_since", time.time()) >= REFUSED_TOLD_S}
+    # A listener that is not connected can't send the line; the health check already says why.
+    up = late and _cli.check_sparrow(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance=instance)[0] == _cli.SPARROW_OK
+    if up and not any(r.get("owner_told") for r in late.values()):
+        since = int(min(r["refused_since"] for r in late.values()))
+        _cli._publish_once(result_dir / proactive_routing.proactive_filename(f"sign-in-refused-{since}"), OWNER_REFUSED + "\n")
+    for tid, seen in late.items():
+        with task_hold.ask_lock(result_dir, tid):
+            record = task_hold.read_ask(result_dir, tid)
+            if record is None or record.get("refused_since") != seen["refused_since"]:
+                continue
+            if not record.get("asker_told"):
+                _tell_asker(result_dir, task_dir, tid, record, instance)
+            task_hold.write_ask(result_dir, tid, {**record, "asker_told": True, **({"owner_told": True} if up else {})})
+
+
+def _tell_asker(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str) -> None:
+    fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
+    room, sender = fields.get("room_id") or "", fields.get("sender") or ""
+    if not room or sender.lower() == record["owner"].lower():
+        return  # the owner reads their own line
+    body = (f"[channel: {room}]\n" + (f"[thread: {fields['thread_root']}]\n" if fields.get("thread_root") else "")
+            + (f"{sender} " if valid_mxid(sender) else "") + still_open.OVERDUE_LINE + "\n")
+    with delivery_destination.send_lock(result_dir):
+        if not _cli.task_settled(result_dir, tid):
+            _cli._publish_once(result_dir / proactive_routing.about_task_filename(tid, int(record["refused_since"])), body)

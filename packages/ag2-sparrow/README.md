@@ -457,15 +457,19 @@ none back: the keepawake run skips it, and `wait` closes it with `[no-send]` and
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
 owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
-relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+relay token Sparrow already holds. When the server has refused that sign-in for an hour, the asker gets one
+"it isn't done yet" line and the owner one line that a new sign-in is needed; the item stays open, and an answer
+the owner gave meanwhile counts once the sign-in works. The proposal, the operation id (`hold-<task id>`) and the
 question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
 a repeat asks with the same words and never makes a second card. An id already used for other
 words is looked up: that card counts only when its question, DM, owner and words are these;
 otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
 item ends after 7 days like any other. (The server finds an earlier question by its operation
 id only when the ask named a task.) If the owner cannot be asked (no owner
-DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
-whether the card arrived, the room gets one line that says so instead of "I've asked my
+DM, no token, the server's own refusal at every try), `hold` tells the asker so and closes the item.
+After any other error the card may have been posted all the same, so the same call is made again under the
+same id, which gives back the card that stands and never a second one. If nobody can say
+even then whether the card arrived, the room gets one line that says so instead of "I've asked my
 owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
