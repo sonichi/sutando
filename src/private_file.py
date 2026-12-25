@@ -14,9 +14,11 @@ Stdlib only; vendored byte-identical into the ag2-sparrow package by tools/sync_
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import os
 import secrets
+import struct
 import sys
 import tempfile
 import time
@@ -29,6 +31,16 @@ PROBLEMS_NAME = "private-file-problems.jsonl"
 PROBLEMS_KEPT = 50
 APP_DATA_ENV = "SUTANDO_APP_SUPPORT"
 CREATE_TRIES = 8
+# Every folder the app keeps a credential file in, under its data folder: where a second name
+# of one can be. Kept the same as the list of files the app repairs when it starts.
+SIGN_IN_FOLDERS = (
+    "channels/*", "workspace/.claude-sutando/channels/*", "workspace/agents/*.bridge/channels/ag2space",
+    "workspace", "workspace/state", "workspace/state/auth", "workspace/state/metering",
+    "workspace/agent-instances/*", "workspace/.codex-sutando", "workspace/.claude-sutando",
+    "onboarding", "cloud-ssh", "connect-delivery", "accounts/codex", "accounts/codex-local/*",
+    "sparrow/agents/*", "sparrow/agents/*/codex-home", "sparrow/agents/*/claude-config")
+NO_ROOT = "the app's data folder is not known"
+UNLISTED = "Windows would not list its names here, and not all were found in the app's sign-in folders"
 
 
 class Facts(NamedTuple):
@@ -43,6 +55,10 @@ class Facts(NamedTuple):
 
 class NotPrivate(OSError):
     """A private file could not be created with the protected list, so nothing was written."""
+
+
+class NamesUnlisted(OSError):
+    """Windows refused to list a file's names (error 50); `names_in` can still ask for them."""
 
 
 class Repair(NamedTuple):
@@ -90,7 +106,7 @@ def why_names_not_ours(links: int, names: Optional[Sequence[tuple]], roots: Sequ
     if names is None or len(names) != links or len({path for path, _ in names}) != links:
         return "not all of its names could be listed"
     if not roots:
-        return "the app's data folder is not known"
+        return NO_ROOT
     if not all(set(above) & set(roots) for _, above in names):
         return "it has a name outside the app's data folder"
     return ""
@@ -100,18 +116,53 @@ def _app_roots() -> list:
     return [(os.environ.get(APP_DATA_ENV) or "").strip()]
 
 
-def _why_names_block(layer: Any, handle: int, facts: Facts, roots: Optional[Sequence]) -> str:
-    names, folders = None, []
+def sign_in_folders(path: Any, roots: Sequence) -> list:
+    """The folders another name of the sign-in file `path` can be in: its own, then each one
+    the app keeps sign-in files in under `roots`, found by listing, so one per local agent."""
+    found = [os.path.dirname(os.fspath(path))]
+    for root in filter(None, roots):
+        for pattern in SIGN_IN_FOLDERS:
+            found += sorted(glob.glob(os.path.join(glob.escape(os.fspath(root)), *pattern.split("/"))))
+    return list(dict.fromkeys(found))
+
+
+def parse_links(raw: bytes) -> list:
+    """(parent folder's 64-bit id as 8 bytes, name) per entry of a FILE_LINKS_INFORMATION."""
+    count, at, found = struct.unpack_from("<I", raw, 4)[0], 8, []
+    for _ in range(count):
+        step, parent, length = struct.unpack_from("<I4x8sI", raw, at)
+        name = raw[at + 20:at + 20 + 2 * length]
+        if len(name) != 2 * length or not length:
+            raise ValueError("a name runs past the answer")
+        found.append((parent, name.decode("utf-16-le")))
+        if not step:
+            break
+        at += step
+    if len(found) != count:
+        raise ValueError("fewer names than counted")
+    return found
+
+
+def _why_names_block(layer: Any, handle: int, facts: Facts, roots: Optional[Sequence], path: str = "") -> str:
+    names, folders, unlisted = None, [], False
+    roots = _app_roots() if roots is None else roots
     with contextlib.suppress(Exception):
-        found = list(layer.names(handle, facts.links))
+        try:
+            found = list(layer.names(handle, facts.links))
+        except NamesUnlisted:
+            unlisted = True
+            found = list(layer.names_in(handle, sign_in_folders(path, roots)))
         # A name added or removed while listing shows as changed facts on the same handle.
         if layer.facts(handle) == facts:
             names = found
-    if names is not None:
-        for root in filter(None, _app_roots() if roots is None else roots):
+    if names is not None or unlisted:
+        for root in filter(None, roots):
             with contextlib.suppress(Exception):
                 folders.append(layer.folder(os.fspath(root)))
-    return why_names_not_ours(facts.links, names, folders)
+    why = why_names_not_ours(facts.links, names, folders)
+    if why and unlisted:
+        return UNLISTED if folders else NO_ROOT
+    return why
 
 
 def _is_windows() -> bool:
@@ -242,7 +293,7 @@ def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] =
             skipped = why_not_repaired(facts)
             removed = others_with_access(facts) if facts.regular else ()
             if not skipped and removed:
-                skipped = _why_names_block(layer, handle, facts, roots)
+                skipped = _why_names_block(layer, handle, facts, roots, path)
             if skipped:
                 if removed:
                     report(path, f"open to another account and left alone: {skipped}")
@@ -269,6 +320,7 @@ _FILE_OBJECT, _OWNER, _DACL, _PROTECTED_DACL = 1, 0x1, 0x4, 0x80000000
 _NOT_FOUND = (2, 3)
 _READ_ATTRIBUTES, _BACKUP_SEMANTICS, _GUID_PATH, _ID_INFO = 0x80, 0x02000000, 0x1, 18
 _NO_MORE_NAMES, _MORE_DATA, _LONGEST_PATH, _VOLUME = 38, 234, 32768, "\\\\?\\Volume{"
+_NOT_SUPPORTED, _HARD_LINKS, _BUFFER_OVERFLOW = 50, 46, 0x80000005
 
 
 class _Handle:
@@ -283,7 +335,7 @@ class _Handle:
 
 
 class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow runs it
-    """The Win32 calls, behind the six methods the rest of the module uses."""
+    """The Win32 calls, behind the seven methods the rest of the module uses."""
 
     def __init__(self) -> None:
         import ctypes
@@ -492,6 +544,8 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
             held = c.create_unicode_buffer(size.value)
             search = k32.FindFirstFileNameW(own, 0, c.byref(size), held)
         if search in (None, self._invalid):
+            if c.get_last_error() == _NOT_SUPPORTED:
+                raise NamesUnlisted("the file's names are not listed here (Windows error 50)")
             raise self._failed("the file's names could not be listed")
         try:
             listed = [held.value]
@@ -516,6 +570,45 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
                 raise OSError("a listed name is not a path on the volume")
             with self._open(f"{volume}{above}\\", _BACKUP_SEMANTICS) as parent:
                 final = self._final(parent).rstrip("\\") + "\\" + last
+            with self._open(final, _OPEN_REPARSE_POINT) as named:
+                if self._identity(named) != mine:
+                    raise OSError("a listed name is another file")
+            found.append((final, self._above(final)))
+        return found
+
+    def _links(self, handle: int) -> list:
+        """parse_links of the open file's own answer (FileHardLinkInformation)."""
+        c = self.c
+        ask = c.WinDLL("ntdll").NtQueryInformationFile
+        ask.restype, ask.argtypes = c.c_long, [self.w.HANDLE, c.c_void_p, c.c_void_p, self.w.ULONG, c.c_int]
+        size = 4096
+        for _ in range(2):
+            held, block = c.create_string_buffer(size), (c.c_void_p * 2)()
+            status = ask(handle, block, held, size, _HARD_LINKS) & 0xFFFFFFFF
+            needed = struct.unpack_from("<I", held.raw)[0]
+            if status != _BUFFER_OVERFLOW or needed <= size:
+                break
+            size = needed
+        if status:
+            raise OSError(f"the file's names could not be asked (status {status:#x})")
+        return parse_links(held.raw)
+
+    def names_in(self, handle: int, folders: Sequence) -> list:
+        """names(), where Windows will not list them. Each name's folder id comes from the open
+        file and must be one of `folders`, opened by path without following a link; the name is
+        then opened there and proved to be this same file."""
+        mine, known = self._identity(handle), {}
+        for folder in folders:
+            with contextlib.suppress(OSError):
+                with self._open(folder, _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT) as held:
+                    known.setdefault(self._folder(held), self._final(held))
+        found = []
+        for parent, last in self._links(handle):
+            # FILE_ID_INFO is the volume serial then a 128-bit id; a 64-bit id is its low half.
+            inside = known.get(mine[:8] + parent + bytes(8))
+            if inside is None:
+                raise OSError("a name's folder is not one of the known folders")
+            final = inside.rstrip("\\") + "\\" + last
             with self._open(final, _OPEN_REPARSE_POINT) as named:
                 if self._identity(named) != mine:
                     raise OSError("a listed name is another file")

@@ -6073,7 +6073,7 @@ def _publish_task_steps_snapshot(inflight: set[str], live: "set[str] | None" = N
             continue
         if _ATTEMPTS is not None and isinstance(rec, dict) and rec.get("execution_generation") != gen:
             continue
-        if headers.get("task_id") != wire or headers.get("id") != tid:
+        if headers.get("task_id") != wire or headers.get("id") != tid or _is_only_read(tid):
             continue
         tasks[tid] = {"task_id": wire, "execution_generation": gen,
                       "room_id": headers.get("source_room_id") or headers.get("channel_id")}

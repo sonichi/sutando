@@ -87,7 +87,7 @@ MAP = {
     "src/undelivered_quarantine.py": "undelivered_quarantine.py",
     # the destined-proactive filename grammar every bridge and the voice drain read
     "src/proactive_routing.py": "proactive_routing.py",
-    # which tasks were only read; proactive_routing asks it before any bridge claims a file
+    # which tasks were only read; every sender that knows its task asks it, and proactive_routing before any claim
     "src/watched_tasks.py": "watched_tasks.py",
     # task ordering (urgent > normal > low, FIFO within a tier) for every inbox consumer
     # The notes for the owner about rooms an agent only reads, and the one way such a note is sent.

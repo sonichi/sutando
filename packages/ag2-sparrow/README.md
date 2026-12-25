@@ -458,8 +458,10 @@ words is looked up: that card counts only when its question, DM, owner and words
 otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
 item ends after 7 days like any other. (The server finds an earlier question by its operation
 id only when the ask named a task.) If the owner cannot be asked (no owner
-DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
-whether the card arrived, the room gets one line that says so instead of "I've asked my
+DM, no token, the server's own refusal at every try), `hold` tells the asker so and closes the item.
+After any other error the card may have been posted all the same, so the same call is made again under the
+same id, which gives back the card that stands and never a second one. If nobody can say
+even then whether the card arrived, the room gets one line that says so instead of "I've asked my
 owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
@@ -1400,12 +1402,12 @@ task delivery — a channel failure never affects the task loop.
 | Env | Meaning |
 |---|---|
 | `SPARROW_EVENTS` | `1` enables the event channel + consumer (default off) |
-| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
-| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_OBSERVE_REACT` | `1` enables the built-in 👀 observed-receipt (default off). Off by default because the receipt is scoped by room id alone — no owner/DM scope, allowlist, or mention test — so it must not react in shared rooms without an explicit choice |
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
+| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
+| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source

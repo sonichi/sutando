@@ -261,16 +261,25 @@ instead. While nobody has set it, those are answered as before.
 Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row, with the
 indented lines under it, is word for word one known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353
 and 2.1.358). One line of the menu that is not recognized, wherever it stands, and nothing counts as free. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
-exact version if listed, else the version of that family the menu lists. A menu that cannot be read (a window under about
-80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
+exact version if listed, else the version of that family the menu lists. In a low window the list scrolls: it is read
+once round with Down, one look per key, and put together by its numbers (`src/model_menu.py`); only Down and Escape are ever
+pressed there, and Claude Code must say afterwards that it kept the model. A gap, a number with two texts or a changed
+window makes it unclear. A row for a model picked by its id is known only in the exact form seen, and never free by
+itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
+menu that cannot be read (a window under about 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
 session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
 owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
-the launcher copied those in when the session started, so a later change would not show. Before the menu is opened and
+the launcher copied those in when the session started, so a later change would not show. Asked by hand,
+`switch-model.sh --auto-on-limit-setting`, `--auto-on-limit-owner` and `--choices` read the `.env` first too, and say on
+stderr when the session holds an older copy. Before the menu is opened and
 before the switch the setting is asked again and the session's model compared: turned off, or another model picked
 meanwhile, ends it. A switch refused before anything was typed
 (exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up
-the window; any other failure does. The limit card says what was tried. `python3 src/limit_auto_switch.py status`
+the window; any other failure does. The limit card says what was tried. When the monitor is restarted in the middle of a
+switch, the refusal is off the screen and no card follows: the next monitor tells the owner once that the session waits,
+while nobody went on there, and switches nothing. `python3 src/limit_auto_switch.py read-menu --session <tmux session> --workspace <workspace>` reads the menu
+of an idle session the same way, prints every row and what counts as free, and chooses nothing. `python3 src/limit_auto_switch.py status`
 reads, and only reads, what a limit would do now for each session.

@@ -304,8 +304,8 @@ GONE="❯ /model haiku\n  ⎿  Model 'haiku' is not available for your account.\
 rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run haiku --accept-timeout 1); [ "$rc" = 16 ] && [ ! -e "$T/state/model-switch.json" ] && grep -q "cannot use 'haiku' here: Model 'haiku' is not available for your account" "$T/err" \
   && ok "73 a model this account cannot use: exit 16 with the CLI's words, NO record" || fail "73" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run opus --accept-timeout 1); [ "$rc" = 8 ] && ok "74 ...and another model's answer says nothing about this one: exit 8" || fail "74" "rc=$rc $(cat "$T/err")"
-C="$(MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
-[ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list: env over manifest" || fail "75" "'$C' '$D'"
+C="$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
+[ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list, or the manifest's" || fail "75" "'$C' '$D'"
 
 # --- --tell-unsent: 17 only while nothing of the switch was typed
 rc=$(TMUX_FAIL_CAPTURE_N=3 run opus --tell-unsent); [ "$rc" = 17 ] && ! grep -q send-keys "$TMUX_LOG" && ok "76 --tell-unsent: a pane that could not be read before the send: exit 17, nothing typed" || fail "76" "rc=$rc $(cat "$T/err")"
@@ -315,8 +315,8 @@ rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run o
 rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
 
 # --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
-O=""; for v in off on 0 ""; do O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done
-if [ -e "$HERE/.env" ]; then want="off on off $("$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; else want="off on off unset "; fi
+O=""; for v in off on 0; do O="$O$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done; want="off on off "
+[ -e "$HERE/.env" ] || { O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT=off "$HERE/scripts/switch-model.sh" --auto-on-limit-owner)"; want="${want}unset"; }
 [ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
 
 echo; [ $fails -eq 0 ] && echo "switch-model: all 81 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

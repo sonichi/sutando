@@ -4,9 +4,10 @@
 The gateway writes a mark for such a task before it publishes it: `<state>/watched-tasks[.<instance>]/<token>`, a JSON
 object with the task and the owner it is watched for. The mark, or the task's own headers, make it a watched one.
 
-Whoever may claim, show or speak a file of `results/` asks `withheld` before it does: the bridges through
-`proactive_routing`, the voice agent as a command. A file about a watched task is nobody's to send: the gateway
-sets it aside.
+Whatever sends something because of a task asks here first (`only_read` with the task's id, `file_only_read` with
+its file): a watched message's room gets nothing, and its owner only the note bound to them. Whoever may claim, show
+or speak a file of `results/` asks `withheld`: the bridges through `proactive_routing`, the voice agent as a command.
+A file about a watched task is nobody's to send: the gateway sets it aside.
 
 CLI: python3 src/watched_tasks.py withheld --channel voice --state <dir> --tasks <dir> <file name>...
 prints yes, no or unknown for each name, in order.
@@ -22,12 +23,15 @@ from pathlib import Path
 
 try:  # the vendored package layout
     from . import agent_triggers, local_task_protocol, proactive_routing
-    from .task_archive import find_task_file
+    from .task_archive import find_task_file, task_id_from_filename
 except ImportError:
     import agent_triggers
     import local_task_protocol
     import proactive_routing
-    from task_archive import find_task_file
+    from task_archive import find_task_file, task_id_from_filename
+
+REFUSED = ("this message was only sent to you to read: nothing about it goes to its room, and its owner is told only "
+           "by the note your playbook makes. Nothing was sent")
 
 OWNER_MENTION_PREFIX = "proactive-owner-mention-"
 _TAGS_RE = re.compile(r"(?:\.by-[a-z0-9-]+)?(?:\.to-[a-z0-9_-]+)?\.txt\Z")
@@ -53,8 +57,9 @@ def remove_mark(state_dir: Path, task_id: str) -> None:
     mark_path(state_dir, task_id).unlink(missing_ok=True)
 
 
-def only_read(state_dir: Path, tasks_dir: Path, task_id: str) -> "bool | None":
-    """Whether the task is of a message that was only read; None when it has no mark and its file cannot be read."""
+def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None) -> "bool | None":
+    """Whether the task is of a message that was only read; None when it has no mark and its file (`path`, else the
+    one found) cannot be read. A sender goes on only at False."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -62,14 +67,25 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str) -> "bool | None":
         pass
     except (OSError, ValueError):
         return True
-    path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    if path is None or not path.exists():       # archived since it was named
+        path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
     if path is None:
         return False
     try:
         headers = local_task_protocol.parse_task_headers(path.read_text(encoding="utf-8", errors="replace")).headers
+    except FileNotFoundError:
+        return False
     except OSError:
         return None
     return agent_triggers.read_only_message(headers)
+
+
+def file_only_read(task_file, state_dir: "Path | None" = None) -> "bool | None":
+    """`only_read` for a task named by its file, live or archived; its marks are in the state folder beside `tasks/`."""
+    path = Path(task_file).absolute()
+    tasks = next((d for d in path.parents if d.name == "tasks"), path.parent)
+    task_id = task_id_from_filename(path.name) or path.stem
+    return only_read(state_dir or tasks.parent / "state", tasks, task_id, path)
 
 
 def _named_tasks(name: str) -> list:

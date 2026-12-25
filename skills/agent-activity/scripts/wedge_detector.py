@@ -18,6 +18,7 @@ from local_task_protocol import parse_task_headers, valid_local_task_id
 from task_lookup import find_result, find_task
 from ag2space_links import room_link
 from proactive_routing import proactive_filename
+from watched_tasks import only_read
 
 SILENCE_S = 180.0
 CONFIRM_S = 20.0
@@ -144,6 +145,8 @@ def _budget(state):
 
 def _owner_notice(workspace, task_id, state, path):
     if state["kind"] in _budget(state):
+        return
+    if only_read(workspace / "state", workspace / "tasks", task_id) is not False:
         return
     context = _notice_context(workspace, task_id)
     state["notified_kinds"] = sorted(set(_budget(state)) | {state["kind"]})
