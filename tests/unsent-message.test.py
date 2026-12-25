@@ -761,7 +761,7 @@ class Chat:
                     self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
                     self.run_for(60)
                     self.assertEqual((self.said(), self.tried, self.left(), self.marks(), pr._UNSETTLED), (["The answer"], 1, [], [], {}))
-                    self.assertEqual(pr.try_a_mark(self.results), ("", False))
+                    self.assertEqual(pr.try_a_mark(self.results), ("", False, True))
 
     def test_a_folder_that_fails_to_be_flushed_holds_the_message(self):
         for own in (False, True):
@@ -774,6 +774,20 @@ class Chat:
                         self.assertEqual((self.said(), self.tried), ([], 0))
                     self.run_for(600)
                     self.assertEqual((self.said(), self.tried), (["The answer"], 1))
+
+    def test_answers_go_out_on_a_disk_without_links(self):
+        """The bridges' own messages wait there, as on main: a claim needs a link."""
+        with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")):
+            for error, said in ((None, ["The answer"]), (TIMEOUT, [UNSURE])):
+                with self.subTest(error=repr(error)):
+                    self.setUp()
+                    self.answer("task-1", "The answer")
+                    self.broken = lambda kind, what, error=error: error if what == "The answer" else None
+                    for _ in range(3):
+                        self.run_for(300)
+                        self.bridge_died()
+                        self.restart()
+                    self.assertEqual((self.said(), self.tried), (said, len(said) + (error is not None)), "once, also after a restart")
 
     def test_where_flushing_a_folder_always_fails_the_person_hears_of_it_after_a_day(self):
         for own in (False, True):
@@ -1149,6 +1163,17 @@ class Discord(Base):
                         # The script notes its send itself.
                         self.life(way, 6, self.script if goes else lambda argv, **_: subprocess.CompletedProcess(argv, 6, "", ""))
                     self.assertEqual((self.said().count("The answer"), self.told()), (int(goes), []))
+
+    def test_answers_go_out_on_a_disk_without_links(self):
+        for way in ("script", "channel", "answer"):
+            with self.subTest(way=way), mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")):
+                self.setUp()
+                self.way(way)
+                self.life(way, 8)
+                self.bridge_died()
+                self.now += 900
+                self.life(way, 8)
+                self.assertEqual((self.said().count("The answer"), self.told()), (1, []))
 
     def test_two_lines_about_one_answer_are_each_written_once(self):
         """Asked in a channel: a line there, and one for the owner. The second cannot be written at first."""
@@ -1756,6 +1781,8 @@ class Rule(unittest.TestCase):
             for junk in ("not json", "[]"):
                 mine.write_text("The brief")
                 mark.write_text(junk)
+                self.assertEqual(pr.begin(mine, "slack"), pr.BUSY, "it may be being written")
+                os.utime(mark, (time.time() - 601,) * 2)
                 self.assertEqual(pr.begin(mine, "slack"), pr.CUT_OFF)
                 mine.unlink()
                 pr.recover_orphan_sending_files(root)
@@ -1965,10 +1992,88 @@ class Rule(unittest.TestCase):
 
     def test_trying_a_mark_leaves_nothing_behind(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual((pr.try_a_mark(d), os.listdir(d)), (("", os.name != "nt"), []))
+            self.assertEqual((pr.try_a_mark(d), os.listdir(d)), (("", os.name != "nt", True), []))
+            with mock.patch.object(os, "link", side_effect=OSError(errno.EIO, "Input/output error")):
+                self.assertIn("Input/output error", pr.try_a_mark(d)[0])
             with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
-                self.assertIn("Operation not supported", pr.try_a_mark(d)[0])
+                self.assertEqual(pr.try_a_mark(d), ("", os.name != "nt", False))
             self.assertEqual(os.listdir(d), [])
+
+    def test_a_disk_without_links_gets_its_mark_the_second_way(self):
+        real_open = os.open
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            mark = pr.note_beside(message, ".json")
+            for code in sorted({errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL, errno.EPERM}):
+                with self.subTest(code=errno.errorcode[code]), mock.patch.object(os, "link", side_effect=OSError(code, "no links")):
+                    self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+                    self.assertEqual(pr.read_note(mark)["pid"], os.getpid())
+                    self.assertEqual(pr.begin(message, "slack"), pr.CUT_OFF, "one send at a time")
+                    self.assertTrue(um.note_as_answer(d, f"note-{code}", "words"))
+                    self.assertEqual((Path(d) / f"note-{code}.txt").read_text(), "words\n")
+                    pr.clear_send(message)
+
+            def refused(path, flags, *more, **k):
+                if flags & os.O_EXCL:
+                    raise PermissionError(errno.EPERM, "not allowed")
+                return real_open(path, flags, *more, **k)
+            for code in (errno.EIO, errno.ENOSPC, errno.EACCES, errno.EPERM):
+                with self.subTest(holds=errno.errorcode[code]), mock.patch.object(os, "link", side_effect=OSError(code, "no")), \
+                        mock.patch.object(os, "open", refused):
+                    self.assertEqual((pr.begin(message, "slack"), mark.exists()), (pr.NO_MARK, False))
+            real_sync, calls = os.fsync, []
+
+            def sync(fd):
+                calls.append(fd)
+                if len(calls) == 2:         # the first is the private file's, the second the mark's own
+                    raise OSError(errno.ENOSPC, "full")
+                real_sync(fd)
+            with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")), mock.patch.object(os, "fsync", sync):
+                self.assertEqual((pr.begin(message, "slack"), mark.exists(), len(calls)), (pr.NO_MARK, False, 2), "taken back")
+
+    def test_an_empty_mark_is_one_being_written_until_it_is_ten_minutes_old(self):
+        """What a reader meets between the creation and the content, or after a kill there."""
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            mark = pr.note_beside(message, ".json")
+            killed = subprocess.run([sys.executable, "-c", (
+                "import os, sys\nsys.path[:0] = sys.argv[2:]\nimport errno, proactive_recovery as pr\n"
+                "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
+                "class Dies:\n    def __init__(self, *a): pass\n    def read_bytes(self): os._exit(9)\n"
+                "real = pr.Path\ndef path(p):\n    return Dies() if str(p).endswith('.tmp') else real(p)\n"
+                "place = pr.place_new\ndef dying(tmp, at):\n    pr.Path = path\n    return place(tmp, at)\npr.place_new = dying\n"
+                "pr.begin(real(sys.argv[1]), 'slack')\n"), str(message), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")], timeout=60)
+            self.assertEqual((killed.returncode, mark.read_bytes()), (9, b""))
+            self.assertEqual((pr.begin(message, "slack"), pr.begun_by_another(message)), (pr.BUSY, pr.BUSY))
+            os.utime(mark, (time.time() - 601,) * 2)
+            self.assertEqual((pr.begin(message, "slack"), pr.begun_by_another(message)), (pr.CUT_OFF, pr.CUT_OFF))
+
+    def test_two_processes_race_for_one_mark_without_links(self):
+        rounds = 150
+        racer = ("import os, sys\nsys.path[:0] = sys.argv[3:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
+                 "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
+                 "root, rounds = Path(sys.argv[1]), int(sys.argv[2])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
+                 "for n in range(rounds):\n"
+                 "    (root / f'here-{n}-{os.getpid()}').touch()\n"
+                 "    while len(list(root.glob(f'here-{n}-*'))) < 2: pass\n"
+                 "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nsys.stdin.readline()\n")
+        with tempfile.TemporaryDirectory() as d:
+            for n in range(rounds):
+                (Path(d) / f"task-{n}.txt").write_text("The answer")
+            racers = [subprocess.Popen([sys.executable, "-c", racer, d, str(rounds), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
+            for r in racers:
+                self.assertEqual(r.stdout.readline(), "ready\n")
+            for r in racers:
+                r.stdin.write("go\n")
+                r.stdin.flush()
+            said = [[r.stdout.readline().strip() for _ in range(rounds)] for r in racers]
+            for r in racers:
+                r.communicate("end\n", timeout=30)
+        self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
+        self.assertTrue(all(pr.SENDING in s for s in said), "neither won every round")
 
     def test_whether_the_next_part_may_go(self):
         for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):

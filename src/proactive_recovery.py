@@ -62,7 +62,7 @@ def begin(path: Path, bridge: str) -> str:
     placed = []
 
     def place(tmp, at):
-        os.link(tmp, at)
+        place_new(tmp, at)
         placed.append(at)
     try:
         if str(mark) in _UNSETTLED:         # of an earlier message of this name
@@ -99,8 +99,30 @@ def begun_by_another(path: Path) -> str:
     return BUSY if _sender_is_live(mark, read_note(mark)) else CUT_OFF
 
 
+def place_new(tmp: Path, at: Path) -> bool:
+    """Give a whole, flushed file its name, never over another: with a link. True when that was possible. On a disk that
+    has no links the name is created instead, and only one can win that too; for an instant it is there and empty."""
+    try:
+        os.link(tmp, at)
+        return True
+    except OSError as exc:
+        if exc.errno not in _NO_LINK:
+            raise
+    fd = os.open(at, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+    try:
+        with open(fd, "wb") as fh:
+            fh.write(Path(tmp).read_bytes())
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(at)
+        raise
+    return False
+
+
 def write_flushed(target: Path, text: str, place) -> None:
-    """Whole and flushed under a private name first; `place` is os.link (never over another) or os.replace; then the
+    """Whole and flushed under a private name first; `place` is place_new (never over another) or os.replace; then the
     folder is flushed, so that the name outlives a crash of the computer too. Raises OSError when a step fails."""
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
@@ -117,6 +139,8 @@ def write_flushed(target: Path, text: str, place) -> None:
 
 # What a system answers that has no such thing for a folder, as some network folders; every other error is a failure.
 _NO_FOLDER_FLUSH = frozenset(getattr(errno, name, errno.EINVAL) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"))
+# The same for a link. EPERM is what some formats answer; where it is a real refusal, creating the file fails as well.
+_NO_LINK = _NO_FOLDER_FLUSH | {errno.EPERM}
 
 
 def flush_folder(folder: Path) -> bool:
@@ -195,16 +219,17 @@ def settle_rest() -> None:
         settle(path)
 
 
-def try_a_mark(results_dir: Path) -> "tuple[str, bool]":
-    """For the health check, tried on a file of its own: why no send can be noted here, "" when one can; and whether the
-    note surely outlives a power cut."""
+def try_a_mark(results_dir: Path) -> "tuple[str, bool, bool]":
+    """For the health check, tried on a file of its own: why no send can be noted here, "" when one can; whether the
+    note surely outlives a power cut; and whether this disk has links."""
     folder = Path(results_dir) / _MARKS
     probe = (folder if folder.is_dir() else Path(results_dir)) / f".probe-{os.getpid()}"
     try:
-        write_flushed(probe, "", os.link)
-        return "", flush_folder(Path(results_dir))
+        linked = []
+        write_flushed(probe, "", lambda tmp, at: linked.append(place_new(tmp, at)))
+        return "", flush_folder(Path(results_dir)), linked[0]
     except OSError as exc:
-        return f"{type(exc).__name__}: {exc.strerror or exc}", False
+        return f"{type(exc).__name__}: {exc.strerror or exc}", False, False
     finally:
         with contextlib.suppress(OSError):
             probe.unlink(missing_ok=True)
@@ -296,6 +321,12 @@ def _is_anothers(pid: int) -> bool:
 def _sender_is_live(mark: Path, record: dict) -> bool:
     """Whether the bridge that began the send still runs. A pid given to another process since is not it. Where that
     cannot be told, the mark counts for as long as a send can take, and no longer."""
+    try:
+        lately = abs(time.time() - mark.stat().st_mtime) < SENDING_AT_MOST_S
+    except OSError:
+        return False
+    if not record:
+        return lately       # being written just now (`place_new`), or damaged
     pid = record.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
@@ -304,10 +335,7 @@ def _sender_is_live(mark: Path, record: dict) -> bool:
         return False
     if None not in (now.start_usec, record.get("start")):
         return now.start_usec == record["start"]
-    try:
-        return not _is_anothers(pid) and abs(time.time() - mark.stat().st_mtime) < SENDING_AT_MOST_S
-    except OSError:
-        return False
+    return lately and not _is_anothers(pid)
 
 
 def claim_for_delivery(path: Path, recipient: Optional[object]) -> Optional[Path]:

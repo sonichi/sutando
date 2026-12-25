@@ -26,6 +26,12 @@ import proactive_recovery  # noqa: E402
 class MessageMarks(unittest.TestCase):
     def test_each_state(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(hc, "WORKSPACE_DIR", Path(d)):
+            (Path(d) / "results").mkdir()
+            with mock.patch.object(proactive_recovery.os, "link", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
+                row = hc.check_message_marks()
+            self.assertEqual((row["status"], "second way" in row["detail"], "wait" in row["detail"]), ("warn", True, True))
+            self.assertEqual(list((Path(d) / "results").iterdir()), [])
+            (Path(d) / "results").rmdir()
             self.assertEqual(hc.check_message_marks()["status"], "ok", "no results folder")
             (Path(d) / "results").mkdir()
             self.assertEqual((hc.check_message_marks()["status"], list((Path(d) / "results").iterdir())), ("ok", []))

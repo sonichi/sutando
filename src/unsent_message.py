@@ -244,7 +244,7 @@ def _write_once(target: Path, words: str) -> bool:
         return True
 
     def place(tmp, at):
-        os.link(tmp, at)
+        proactive_recovery.place_new(tmp, at)
         _NOT_FLUSHED.add(str(at))
     try:
         proactive_recovery.write_flushed(target, words + "\n", place)
