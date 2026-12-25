@@ -1520,6 +1520,7 @@
 0 tests/tmux-pane-guard.test.py
 2 tests/tmux-pane-keys-hold.test.py
 71 tests/tmux-pane-keys.test.py
+60 tests/tmux-send-line-late-draw.test.py
 1 tests/tmux-probe.test.py
 1 tests/tmux-session-targets-are-exact.test.py
 0 tests/toml-fallback.test.py

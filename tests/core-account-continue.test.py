@@ -404,6 +404,28 @@ class CoreContinue(unittest.TestCase):
         self.assertFalse(clh._newer_switch("g:9", "f:1"), "another folder's claim is not newer")
         self.assertFalse(clh._current_switch(self.ws, "not-a-key"))
 
+    def test_a_continue_refused_after_a_later_switch_keeps_track_of_the_one_still_standing(self):
+        self.sign_in("B")
+        first = clh.claim_account_continue(self.ws, stopped_line=True)
+        clh.settle_account_continue(self.ws, first, "unknown")
+        self.sign_in("C")
+        second = clh.claim_account_continue(self.ws, stopped_line=True)
+        self.assertNotIn(second, (None, first))
+        self.assertFalse(clh.left_continue(self.ws), "a send under way is not one left there")
+        clh.settle_account_continue(self.ws, second, "refused")  # the box held the first one's word
+        self.assertTrue(clh.left_continue(self.ws))
+        self.assertEqual(clh.claim_account_continue(self.ws, stopped_line=True), second, "the later one may still go")
+        clh.settle_account_continue(self.ws, second, "sent")
+        self.assertFalse(clh.left_continue(self.ws))
+
+    def test_a_continue_the_sender_took_out_again_is_not_looked_for_later(self):
+        self.sign_in("B")
+        key = clh.claim_account_continue(self.ws, stopped_line=True)
+        clh.settle_account_continue(self.ws, key, "removed")
+        kept = json.loads((self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).read_text())
+        self.assertEqual((kept["state"], kept["removed"]), ("unknown", True))
+        self.assertFalse(clh.left_continue(self.ws), "one standing there now is a person's")
+
     def test_two_monitors_settling_an_unknown_send_at_once_tell_the_owner_once(self):
         self.sign_in("B")
         key = clh.claim_account_continue(self.ws, stopped_line=True)

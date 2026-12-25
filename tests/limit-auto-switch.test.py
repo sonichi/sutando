@@ -512,6 +512,149 @@ class Monitor(Base):
                                            "Usage limit reached", 1.0, True, step=broken)
         self.assertEqual((did, memo["settled"]), (None, True))
 
+    # Rows as Claude Code 2.1.353 drew them: its own error in one colour, a command's output in the default one.
+    ASKED = "\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231m%s\x1b[39m"
+    OWN = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[38;5;211m%s\x1b[39m"
+    PRINTED = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[39m%s"
+    OLDER = "You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
+    LIMIT = "You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"
+
+    def drawn(self, *rows, box=""):
+        line = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
+        styled = "\n".join([*rows, line, f"\x1b[39m❯\xa0{box}\x1b[7m \x1b[0m", line,
+                            "\x1b[39m  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;248m (shift+tab to cycle)\x1b[39m"])
+        return M._ANSI_SGR.sub("", styled), styled
+
+    def test_the_screen_a_closed_limit_menu_leaves_is_a_refused_turn(self):
+        """At a Fable limit with its menu closed: no completion line, and the limit named by the model."""
+        hint = "                \x1b[38;5;248mtmux focus-events off\x1b[39m"
+        for rows in ([self.ASKED % "count to three", self.OWN % self.LIMIT], [self.ASKED % "/startup", self.OWN % self.LIMIT, hint]):
+            pane, styled = self.drawn(*rows)
+            self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
+            state, _, prompt, kind = M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)
+            self.assertEqual((state, M.is_usage_limit(kind, prompt)), ("blocked-human", True))
+            self.assertIsNone(M.refused_turn(pane), "without its colours it is not told from quoted words")
+            self.assertTrue(M.limit_under_left_continue(*self.drawn(*rows, box="continue")))
+
+    def test_the_effort_level_drawn_over_the_box_hides_no_refusal(self):
+        effort, line = " " * 60 + "● high · /effort\n", "─" * 40 + "\n"
+        pane = ("❯ go on\n  ⎿  You've hit your usage limit · resets 3am\n✻ Brewed for 0s · done 3:51 PM\n" + effort + line + "❯ \n"
+                + line + "  ⏵⏵ bypass permissions on\n")
+        self.assertTrue(M.refused_turn(pane))
+        for mark in (self.OWN, self.OWN.replace("⎿", "⏺")):
+            pane, styled = self.drawn(self.ASKED % "go on", mark % self.OLDER, "✻ Brewed for 0s · done 3:51 PM",
+                                      " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
+            self.assertEqual(M.fable_refusal(pane, styled), self.OLDER)
+            self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[3], "fable-limit-refused")
+            self.assertIsNone(M.fable_refusal(pane), "without its colours")
+        pane, styled = self.drawn(self.ASKED % "go on", self.OWN % self.LIMIT, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
+        self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
+
+    def test_words_that_only_quote_a_limit_are_not_one(self):
+        asked, reply = self.ASKED % "what did it say?", "\x1b[38;5;231m\x1b[49m⏺\x1b[39m "
+        bang = "\x1b[38;5;211m\x1b[48;5;236m! \x1b[38;5;231mcat limits.log\x1b[39m"
+        done = "\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mBrewed for 3s · done 3:54 PM"
+        for what, rows in {
+            "a slash command's output": [self.ASKED % "/limits", self.PRINTED % self.LIMIT],
+            "a ! command's output": [bang, self.PRINTED % self.LIMIT],
+            "a ! command after a real limit": [asked, self.OWN % self.LIMIT, bang, self.PRINTED % self.LIMIT],
+            "a command's output in its own grey": [self.ASKED % "/limits", self.PRINTED % ("\x1b[38;5;245m" + self.LIMIT + "\x1b[39m")],
+            "a red word inside an output row": [self.ASKED % "/limits", self.PRINTED % ("log: \x1b[31m" + self.LIMIT + "\x1b[39m")],
+            "a quoted reply": [asked, reply + self.LIMIT],
+            "a quoted reply, finished": [asked, reply + self.LIMIT, done],
+            "a tool's output": [asked, reply + "Bash(cat limits.log)", self.PRINTED % self.LIMIT],
+            "a tool's failure in the error colour": [asked, reply + "Bash(cat limits.log)", self.OWN % self.LIMIT],
+            "a pasted log": [self.ASKED % self.LIMIT, "\x1b[48;5;236m  \x1b[38;5;231m" + self.LIMIT + "\x1b[39m\x1b[49m"],
+            "a model switched since": [asked, self.OWN % self.LIMIT, self.ASKED % "/model haiku", self.PRINTED % "Set model to Haiku 5.5"],
+            "nothing asked": [reply + "Hello.", self.OWN % self.LIMIT],
+        }.items():
+            with self.subTest(what):
+                pane, styled = self.drawn(*rows)
+                self.assertIsNone(M.refused_turn(pane, styled))
+                self.assertFalse(M.limit_under_left_continue(*self.drawn(*rows, box="continue")))
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[0], "idle-ready")
+                if what == "nothing asked":
+                    continue        # a worker's turn opens on no prompt row: the older words under it are a real refusal
+                # The older words, which the monitor answers with a switch of its own.
+                pane, styled = self.drawn(*(r.replace(self.LIMIT, self.OLDER) for r in rows))
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[::3], ("idle-ready", None))
+        pane, styled = self.drawn(self.ASKED % "count to three", self.OWN % self.LIMIT, box="a draft")
+        self.assertIsNone(M.refused_turn(pane, styled), "a draft in the box")
+
+    def test_a_quoted_limit_menu_or_wait_line_over_an_empty_box_is_no_gate(self):
+        """A dialog takes the input box's place, and the wait line stands under the box."""
+        menu = ("What do you want to do?\n     ❯ 1. Stop and wait for limit to reset\n     2. Wait here, then continue "
+                "automatically at 3am\n     enter to confirm · esc to cancel")
+        wait = "Usage limit reached · Continuing automatically at 8:40pm · esc to cancel"
+        offer = "You've reached your Fable limit\n  ❯ Switch to Opus and continue\n  Enter to confirm · Esc to cancel"
+        for said in (menu, wait, offer):
+            for row in (self.PRINTED % said, "⏺ " + said):
+                pane, styled = self.drawn(self.ASKED % "show me", row)
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[::3], ("idle-ready", None), row)
+        live = "❯ show me\n  ⎿  You've hit your usage limit\n" + "─" * 40 + "\n  " + menu + "\n"
+        self.assertTrue(M.is_usage_limit(*M._live_gate(live)))
+        pane, _ = self.drawn(self.ASKED % "show me", "⏺ Hello.")
+        self.assertEqual(M._live_gate(pane + "\n  ⚠ " + wait)[0], "usage-limit")
+
+    def test_an_error_colour_is_a_colour_and_no_grey(self):
+        for fg, error in {None: 0, "31": 1, "91": 1, "33": 1, "37": 0, "90": 0, "5;211": 1, "5;231": 0, "5;245": 0, "5;9": 1,
+                          "2;255;107;128": 1, "2;150;150;150": 0}.items():
+            self.assertEqual(M._is_error_colour(fg), bool(error), fg)
+        cells, fg = M._text_colours("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md", None)
+        self.assertEqual((cells, fg), ([("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")], "31"))
+
+    def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
+        import core_limit_hold
+        line = "─" * 40
+        pane = ("❯ check the inbox\n  ⎿  {said}\n✻ Cooked for 0s · done 1:53 PM\n" + line + "\n❯ {box}\n" + line
+                + "\n  ⏵⏵ bypass permissions on\n")
+        limit, fable = "You've hit your usage limit · resets 3am", ("You've reached your Fable limit. Run /usage-credits "
+                                                                   "to continue or switch models with /model.")
+        sent = []
+
+        def deliver(word, session, runtime, code=0, **k):
+            sent.append((word, session, k))
+            return mock.Mock(code=code)
+
+        def step(said=limit, box="continue", seat=None, **k):
+            shown = pane.format(said=said, box=box)
+            return M.left_continue_step(self.ws, "/s.sock", "sutando-core", shown, k.pop("runtime", "claude"), seat,
+                                        styled=shown.replace(said, "\x1b[38;5;211m" + said + "\x1b[39m"), **k)
+        kept = self.ws / "state" / core_limit_hold.ACCOUNT_CONTINUE_FILE
+        kept.parent.mkdir(exist_ok=True)
+
+        def record(**k):
+            kept.write_text(json.dumps({"key": "k:1", "at": M.time.time() - 480, "state": "unknown", **k}))
+        with mock.patch.object(M, "_pg_deliver", side_effect=deliver):
+            self.assertFalse(step(), "a word nobody recorded is not ours")
+            record()
+            for other in ({"said": "Interrupted"}, {"seat": "Worker one"},
+                          {"enabled": False}, {"runtime": "codex"}):
+                self.assertFalse(step(**other), other)
+            self.assertFalse(M.left_continue_step(self.ws, "/s.sock", "sutando-core", None, "claude", None))
+            self.assertEqual(sent, [])
+            for said in (limit, fable):
+                record()
+                self.assertTrue(step(said))
+                self.assertFalse(step(said), "once")
+            self.assertEqual(sent, [("continue", "sutando-core", {"socket_path": "/s.sock", "clear_own": True})] * 2)
+            record()
+        for bad in (OSError("no bash"), subprocess.TimeoutExpired("x", 60)):
+            with mock.patch.object(M, "_pg_deliver", side_effect=bad):
+                self.assertFalse(step())
+        with mock.patch.object(M, "_pg_deliver", side_effect=lambda *a, **k: deliver(*a, code=5, **k)):
+            self.assertFalse(step(), "the box no longer held exactly it")
+        self.assertTrue(core_limit_hold.left_continue(self.ws))
+        # A person's own "continue", typed after ours was gone, is theirs: seen gone once, the record is closed.
+        kept.write_text(json.dumps({"key": "k:1", "at": M.time.time() - 10, "state": "unknown"}))
+        step(box="")
+        self.assertTrue(core_limit_hold.left_continue(self.ws), "too early: the word may still be being drawn")
+        record()
+        step(box="something else")
+        self.assertFalse(core_limit_hold.left_continue(self.ws))
+        with mock.patch.object(M, "_pg_deliver", side_effect=AssertionError("typed by the person, never touched")):
+            self.assertFalse(step())
+
 
 class WorkerWatcher(unittest.TestCase):
     """The watcher as a worker's monitor: no `current` handed in, the runtime's real offer, and the

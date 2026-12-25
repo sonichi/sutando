@@ -69,9 +69,10 @@ ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
 ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
 UNCONFIRMED, MENU = "unconfirmed", "menu"
+NOT_TAKEN = sup.pane_gate.EXIT_STATUS[10]
 ADOPT, RESTART = "adopt", "restart"
 CONTINUE_LINE = "continue"
-CONTINUE_FILE = "account-move-continue.json"
+CONTINUE_FILE = "account-move-continue.json"  # core_limit_hold.SEAT_CONTINUE_FILE
 ADOPTED_FILE = "account-move-adopted.json"
 FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account by themselves; "
                 "they restart instead.")
@@ -441,7 +442,9 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
             verdict, why = "refused", "the sender could not be run"
         if verdict != "refused":  # an outcome nobody confirmed keeps its claim and is never replayed
             try:
-                clh.write_status(name, {**continued_for(workspace, wid), "state": verdict}, workspace=Path(workspace))
+                clh.write_status(name, {**continued_for(workspace, wid), "state": verdict,
+                                        **({"why": why} if verdict == "unknown" else {}),
+                                        **({"removed": True} if why == NOT_TAKEN else {})}, workspace=Path(workspace))
             except (OSError, ValueError):
                 pass
             return {"result": verdict, **({"why": why} if verdict == "unknown" else {})}
@@ -586,6 +589,9 @@ def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) ->
         return f"{name}: will use the new account from its next request"
     if status == CONTINUED:
         return f"{name}: sent continue (was stopped at its limit); switching on its next request"
+    if status == UNCONFIRMED and detail == NOT_TAKEN:
+        return (f"{name}: still stopped at its limit; continue was typed, but its Enter was not taken, so it was "
+                "removed again. Send it a message to resume it")
     if status == UNCONFIRMED:
         return (f"{name}: still stopped at its limit; continue may not have gone through (the sender could "
                 "not confirm it), so it is not typed again. Send it a message to resume it")
@@ -826,6 +832,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         st = continued.get(wid)
         w["status"] = (CONTINUED if st == "sent" else UNCONFIRMED if st and w.get("stopped")
                        else UNKNOWN if w["status"] == UNKNOWN else ADOPTING)
+        if w["status"] == UNCONFIRMED:
+            w["detail"] = str(continued_for(workspace, wid).get("why") or "")
     core = seen["core"]
     if core == ON_NEW and float(seen.get("core_at") or 0) < since:
         core = OLD

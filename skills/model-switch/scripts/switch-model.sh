@@ -231,8 +231,17 @@ fi
 # socket lock and refuses (5) on pending text, (7) on a failed inspection.
 SENDER="$REPO/scripts/tmux-send-line.sh"
 LIVE=""
+preflight() { bash "$SENDER" "$SESSION" "/model $MODEL" --socket "$SOCK" --refuse-if-pending --dry-run > /dev/null 2> "$REC_DIR/.send-preflight.err"; }
+# The account switch's own "continue", recorded as never seen taken, may still stand there. The sender removes it only
+# from a box that holds exactly it; any other text refuses the switch as before.
+left_continue() { "$PY" "$REPO/src/core_limit_hold.py" left-continue --workspace "$(dirname "$STATE_DIR")" --seat "$([ "$KIND" = worker ] && printf %s "$SESSION")" "$@"; }
 if [ -x "$SENDER" ] || [ -f "$SENDER" ]; then
-  bash "$SENDER" "$SESSION" "/model $MODEL" --socket "$SOCK" --refuse-if-pending --dry-run > /dev/null 2> "$REC_DIR/.send-preflight.err"; PRC=$?
+  preflight; PRC=$?
+  if [ "$PRC" = 5 ] && left_continue \
+     && bash "$SENDER" "$SESSION" continue --socket "$SOCK" --clear-own ${EXPECT[@]+"${EXPECT[@]}"} > /dev/null 2>&1; then
+    left_continue --removed; echo "switch-model: removed the account switch's unsent 'continue' from the input box first" >&2
+    preflight; PRC=$?
+  fi
   case $PRC in
     0) LIVE=1;;
     3) LIVE="";;
