@@ -23,13 +23,12 @@ A route that does not go through this module has no gate.
 from __future__ import annotations
 
 import ipaddress
-import os
 import secrets
-import tempfile
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
+import private_file
 from secret_compare import secret_equal
 from workspace_default import status_read_path
 
@@ -165,17 +164,7 @@ def local_api_token(workspace: Path, configured: str = "") -> str:
         pass
     value = secrets.token_urlsafe(32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(value + "\n")
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    private_file.replace_text(path, value + "\n", 0o600, suffix=".tmp")
     return value
 
 

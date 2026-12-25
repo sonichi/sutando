@@ -226,6 +226,32 @@ class TestTokenSecurity(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(token_path).st_mode), 0o600)
 
 
+    def test_on_windows_the_token_file_gets_the_protected_list_after_every_save(self):
+        from _helpers.private_file_windows import as_windows, fakes, open_to_another_account
+        d = ms365._secure_dir(os.path.join(self.tmp, "w"))
+        token_path = os.path.join(d, "o365_token.txt")
+
+        class _FakeBackend:
+            def __init__(self, token_path=None, token_filename=None):
+                self.dir, self.name = token_path, token_filename
+
+            def save_token(self, force=False):
+                with open(os.path.join(self.dir, self.name), "w") as f:
+                    f.write("refresh-token")
+                return True
+
+        record = os.path.join(self.tmp, "problems.jsonl")
+        with as_windows(record, app_data=fakes().APP, facts=open_to_another_account()) as win:
+            ms365._owner_only_backend(_FakeBackend, d).save_token()
+        self.assertEqual((win.opened, win.set), ([token_path], [(7, fakes().ME)]))
+        # Outside the app's data folder the helper's rule holds: reported, never changed.
+        with as_windows(record, facts=open_to_another_account()) as win:
+            ms365._restrict_token_file(d)
+        self.assertEqual((win.opened, win.set), ([token_path], []))
+        with open(record) as f:
+            self.assertIn("left alone", f.read())
+
+
 class TestAuthGuard(unittest.TestCase):
     def test_ensure_authenticated_exits_3_when_not_authed(self):
         acct = types.SimpleNamespace(is_authenticated=False)

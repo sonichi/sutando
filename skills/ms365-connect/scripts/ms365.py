@@ -137,8 +137,22 @@ def _restrict_token_file(token_dir, filename=_TOKEN_FILENAME):
     try:
         if os.path.exists(p):
             os.chmod(p, 0o600)
+            _repair_access(p)
     except OSError:
         pass
+
+
+def _repair_access(path):
+    """On Windows, where a mode protects nothing, give the token file a protected access list
+    (src/private_file.py); nothing elsewhere, or when the repo's src/ cannot be reached."""
+    try:
+        repo_src = str(Path(__file__).resolve().parents[3] / "src")
+        if repo_src not in sys.path:
+            sys.path.insert(0, repo_src)
+        import private_file  # noqa: E402
+    except ImportError:
+        return
+    private_file.repair(path)
 
 
 def _owner_only_backend(FileSystemTokenBackend, token_dir, filename=_TOKEN_FILENAME):

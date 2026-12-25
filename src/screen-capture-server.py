@@ -27,6 +27,7 @@ from pathlib import Path
 # Cross-platform OS helpers. `sutando_platform.notify` + `sutando_platform.capture_screen`
 # branch on sys.platform so the legacy macOS code paths stay verbatim.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import private_file  # noqa: E402
 from secret_compare import secret_equal  # noqa: E402
 from sutando_platform import screen_capture_permitted  # noqa: E402
 from sutando_platform import capture_screen as _platform_capture_screen, notify as _platform_notify, resize_image as _platform_resize_image, is_macos, is_windows  # noqa: E402
@@ -68,11 +69,7 @@ def _load_or_create_capture_token() -> str | None:
             _os.unlink(_CAPTURE_TOKEN_PATH)
         _os.makedirs(_os.path.dirname(_CAPTURE_TOKEN_PATH), exist_ok=True)
         tok = secrets.token_urlsafe(32)
-        nofollow = getattr(_os, "O_NOFOLLOW", 0)
-        fd = _os.open(_CAPTURE_TOKEN_PATH,
-                      _os.O_WRONLY | _os.O_CREAT | _os.O_EXCL | nofollow, 0o600)
-        _os.write(fd, tok.encode())
-        _os.close(fd)
+        private_file.replace_text(_CAPTURE_TOKEN_PATH, tok, 0o600)
         return tok
     except Exception:
         return None

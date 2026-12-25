@@ -202,7 +202,26 @@ def test_load_rejects_wrong_permissions() -> None:
            f"got {token!r}")
 
 
+def test_on_windows_the_token_is_born_private_or_not_written() -> None:
+    from _helpers.private_file_windows import as_windows
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "cfg", "screen-capture-token")
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+            with as_windows(os.path.join(td, "problems.jsonl")) as win:
+                token = sc._load_or_create_capture_token()
+            ok("windows: the token's temp file is created with the protected list",
+               [os.path.dirname(n) for n in win.created] == [os.path.dirname(tok_path)], f"created={win.created!r}")
+            with open(tok_path) as f:
+                ok("windows: the token is written whole", bool(token) and f.read() == token)
+            os.unlink(tok_path)
+            with as_windows(os.path.join(td, "problems.jsonl"), fail={"create": OSError("denied")}):
+                token = sc._load_or_create_capture_token()
+            ok("windows: no private file -> no token and nothing on disk",
+               token is None and os.listdir(os.path.dirname(tok_path)) == [], f"got {token!r}")
+
+
 test_load_creates_new_token_when_missing()
+test_on_windows_the_token_is_born_private_or_not_written()
 test_load_reuses_existing_valid_token()
 test_load_rejects_wrong_permissions()
 

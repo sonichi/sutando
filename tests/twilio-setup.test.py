@@ -450,6 +450,23 @@ class TwilioSetupTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o640)
         self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+2\n")
 
+    def test_on_windows_the_env_temp_file_is_born_private_whatever_mode_the_old_file_reports(self):
+        from _helpers.private_file_windows import as_windows
+        p = pathlib.Path(self.tmp, "win.env")
+        p.write_text("TWILIO_AUTH_TOKEN=secret\n")
+        os.chmod(p, 0o644)   # Windows reports an open mode for every file
+        record = pathlib.Path(self.tmp, "problems.jsonl")
+        with mock.patch.object(self.mod, "_WINDOWS", True, create=True):
+            with as_windows(record) as win:
+                self.mod.set_env_var(p, "TWILIO_PHONE_NUMBER", "+1")
+            self.assertEqual([os.path.dirname(n) for n in win.created], [os.path.realpath(self.tmp)])
+            self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+1\n")
+            with as_windows(record, fail={"create": OSError("denied")}):
+                with self.assertRaises(self.mod.private_file.NotPrivate):
+                    self.mod.set_env_var(p, "TWILIO_PHONE_NUMBER", "+2")
+        self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+1\n")
+        self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
+
     def test_set_env_var_replaces_a_leftover_temp_file_instead_of_failing(self):
         p = pathlib.Path(self.tmp, "l.env")
         p.write_text("A=1\n")

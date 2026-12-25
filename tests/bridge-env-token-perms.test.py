@@ -39,6 +39,7 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
+import contextlib
 import importlib.util
 import os
 import stat
@@ -48,6 +49,8 @@ import types
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+from _helpers.private_file_windows import as_windows, fakes, open_to_another_account  # noqa: E402
 
 
 def _stub_discord() -> None:
@@ -144,6 +147,7 @@ def _run_case(
     token_setup,
     assert_tokens,
     chmod_should_fail: bool = False,
+    windows: bool = False,
 ) -> list[str]:
     """Set up a hermetic env, import the bridge, and check the .env perms.
 
@@ -156,15 +160,20 @@ def _run_case(
     ACL-restricted file). The import MUST still succeed (the bridge warns and
     continues) and the tokens MUST still parse — the fix's whole point is that a
     non-chmod-able but readable token file no longer crashes the bridge at
-    startup. In that mode the file stays 0644 (chmod never applied)."""
+    startup. In that mode the file stays 0644 (chmod never applied).
+
+    When `windows` is True the import runs with src/private_file.py believing it
+    is on Windows (a fake Win32 layer), the `.env` open to another account and
+    under the app's data folder: the bridge MUST hand that file to the repair."""
     fails: list[str] = []
     saved_env = isolated_child_env()
     saved_modules = {
         k: sys.modules.get(k)
         for k in ("discord", "slack_bolt", "slack_bolt.adapter", "slack_bolt.adapter.socket_mode")
     }
+    win = None
     # Drop any already-imported copy of the bridge module so exec runs fresh.
-    for k in ("discord_bridge_perms_ut", "slack_bridge_perms_ut"):
+    for k in ("discord_bridge_perms_ut", "slack_bridge_perms_ut", "telegram_bridge_perms_ut"):
         sys.modules.pop(k, None)
 
     try:
@@ -199,12 +208,18 @@ def _run_case(
             os.chmod = _chmod_shim
 
         try:
-            if channel == "discord":
-                _stub_discord()
-                mod = _load_bridge("discord_bridge_perms_ut", filename)
-            else:
-                _stub_slack_bolt()
-                mod = _load_bridge("slack_bridge_perms_ut", filename)
+            with contextlib.ExitStack() as stack:
+                if windows:
+                    win = stack.enter_context(as_windows(ws_dir / "problems.jsonl", app_data=fakes().APP,
+                                                         facts=open_to_another_account()))
+                if channel == "discord":
+                    _stub_discord()
+                    mod = _load_bridge("discord_bridge_perms_ut", filename)
+                elif channel == "telegram":
+                    mod = _load_bridge("telegram_bridge_perms_ut", filename)
+                else:
+                    _stub_slack_bolt()
+                    mod = _load_bridge("slack_bridge_perms_ut", filename)
         except Exception as e:  # noqa: BLE001 — the whole point is import must NOT raise
             os.chmod = _real_chmod
             fails.append(f"{label}: bridge import crashed ({type(e).__name__}: {e}) — chmod failure must be non-fatal")
@@ -223,6 +238,13 @@ def _run_case(
             fails.append(f"{label}: .env perms should be 0600 after import, got {oct(after)}")
         else:
             print(f"  OK [{label}]: .env tightened 0644 -> 0600")
+
+        if windows:
+            if str(env_file) not in win.opened or win.set != [(7, fakes().ME)]:
+                fails.append(f"{label}: the .env was not given the protected list "
+                             f"(examined {win.opened!r}, set {win.set!r})")
+            else:
+                print(f"  OK [{label}]: .env handed to the repair, protected list set")
 
         for msg in assert_tokens(mod):
             fails.append(f"{label}: {msg}")
@@ -351,6 +373,26 @@ def main() -> int:
         assert_tokens=_slack_assert,
         chmod_should_fail=True,
     )
+
+    # ---- Windows: a mode protects nothing, so each bridge hands its .env to the repair ----
+    def _telegram_no_env(env):
+        env.pop("TELEGRAM_BOT_TOKEN", None)
+
+    def _telegram_assert(mod):
+        if getattr(mod, "TOKEN", None) != "telegram-token-from-file":
+            return [f"TOKEN should be parsed from .env, got {getattr(mod, 'TOKEN', None)!r}"]
+        return []
+
+    for channel, filename, contents, setup, check in (
+        ("discord", "discord-bridge.py", "DISCORD_BOT_TOKEN=discord-token-from-file\n", _discord_no_env, _discord_assert),
+        ("slack", "slack-bridge.py", 'SLACK_BOT_TOKEN="xoxb-from-file"\nSLACK_APP_TOKEN="xapp-from-file"\n',
+         _slack_no_env, _slack_assert),
+        ("telegram", "telegram-bridge.py", "TELEGRAM_BOT_TOKEN=telegram-token-from-file\n", _telegram_no_env,
+         _telegram_assert),
+    ):
+        fails += _run_case(label=f"{channel}/windows-repair", channel=channel, filename=filename,
+                           env_contents=contents, env_tokens={}, token_setup=setup, assert_tokens=check,
+                           windows=True)
 
     if fails:
         for f in fails:
