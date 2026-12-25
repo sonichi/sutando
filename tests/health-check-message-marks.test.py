@@ -20,6 +20,7 @@ sys.path.insert(0, str(SRC))
 spec = importlib.util.spec_from_file_location("health_check_marks", SRC / "health-check.py")
 hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
+import file_lock  # noqa: E402
 import proactive_recovery  # noqa: E402
 
 
@@ -31,6 +32,9 @@ class MessageMarks(unittest.TestCase):
                 row = hc.check_message_marks()
             self.assertEqual((row["status"], "second way" in row["detail"], "wait" in row["detail"]), ("warn", True, True))
             self.assertEqual(list((Path(d) / "results").iterdir()), [])
+            with mock.patch.object(file_lock, "lock_fd", side_effect=OSError(errno.ENOLCK, "No locks available")):
+                row = hc.check_message_marks()
+            self.assertEqual((row["status"], row["detail"].startswith("not sure"), "send as usual" in row["detail"]), ("warn", True, True))
             (Path(d) / "results").rmdir()
             self.assertEqual(hc.check_message_marks()["status"], "ok", "no results folder")
             (Path(d) / "results").mkdir()

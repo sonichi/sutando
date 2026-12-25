@@ -154,7 +154,7 @@ class Base(unittest.TestCase):
         self.chat, self.tried = [], 0       # what a person sees, as (place, thread, text or "file name")
         self.broken = lambda kind, what: None
         self.route_is_kept = True   # whether Slack's list of routes can be written
-        um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear()
+        um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear(), pr._TO_GO.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
@@ -208,7 +208,7 @@ class Base(unittest.TestCase):
         if self.gone is None:
             Base.gone = subprocess.Popen([sys.executable, "-c", ""])
             self.gone.wait()
-        um._UNTOLD.clear(), pr._HELD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear()        # it knew these only itself
+        um._UNTOLD.clear(), pr._HELD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear(), pr._TO_GO.clear()        # it knew these only itself
         for mark in self.marks():
             mark.write_text(json.dumps({**json.loads(mark.read_text()), "pid": self.gone.pid}))
         for claim in self.results.glob(".outbox*/.claims/*.claim"):
@@ -608,7 +608,7 @@ class Chat:
                     self.restart()
                 self.assertTrue(um.REFUSED_FOR_S <= at[-1] - at[0] <= um.REFUSED_FOR_S + um.RETRY_PAUSE_MAX_S + 60, at[-1] - at[0])
                 self.assertEqual((self.said(), len(self.kept()), self.left()), ([um.given_up(self.name)], 1, []))
-                self.assertEqual(list((self.results / pr._MARKS).iterdir()), [], "and nothing is left of it")
+                self.assertEqual([p.name for p in (self.results / pr._MARKS).iterdir()], [".lock"], "and nothing is left of it")
 
     def test_what_another_running_bridge_sends_is_left_alone(self):
         for own in (False, True):
@@ -761,7 +761,7 @@ class Chat:
                     self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
                     self.run_for(60)
                     self.assertEqual((self.said(), self.tried, self.left(), self.marks(), pr._UNSETTLED), (["The answer"], 1, [], [], {}))
-                    self.assertEqual(pr.try_a_mark(self.results), ("", False, True))
+                    self.assertEqual(pr.try_a_mark(self.results), ("", False, True, True))
 
     def test_a_folder_that_fails_to_be_flushed_holds_the_message(self):
         for own in (False, True):
@@ -2072,17 +2072,17 @@ class Rule(unittest.TestCase):
                     mark.write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5}))
                 with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")) if fails else contextlib.nullcontext():
                     pr.recover_orphan_sending_files(Path(d), "slack")
-                self.assertEqual(len(list((Path(d) / pr._MARKS).iterdir())), 3 if fails else 0)
+                self.assertEqual(len(list((Path(d) / pr._MARKS).glob("*.json"))), 3 if fails else 0)
                 pr.settle_rest()
-                self.assertEqual(([p.name for p in Path(d).iterdir()], list((Path(d) / pr._MARKS).iterdir())), ([pr._MARKS], []))
+                self.assertEqual(([p.name for p in Path(d).iterdir()], list((Path(d) / pr._MARKS).glob("*.json"))), ([pr._MARKS], []))
 
     def test_trying_a_mark_leaves_nothing_behind(self):
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual((pr.try_a_mark(d), os.listdir(d)), (("", os.name != "nt", True), []))
+            self.assertEqual((pr.try_a_mark(d), os.listdir(d)), (("", os.name != "nt", True, True), []))
             with mock.patch.object(os, "link", side_effect=OSError(errno.EIO, "Input/output error")):
                 self.assertIn("Input/output error", pr.try_a_mark(d)[0])
             with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
-                self.assertEqual(pr.try_a_mark(d), ("", os.name != "nt", False))
+                self.assertEqual(pr.try_a_mark(d), ("", os.name != "nt", False, True))
             self.assertEqual(os.listdir(d), [])
 
     def test_a_disk_without_links_gets_its_mark_the_second_way(self):
@@ -2201,6 +2201,93 @@ class Rule(unittest.TestCase):
                 mark.write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5, "id": "old", "of": of}))
                 pr.recover_orphan_sending_files(Path(d), "slack")
                 self.assertEqual(mark.exists(), stays, "another message has its name now" if not stays else of)
+
+    # What a second process does, without the harness: argv is the results folder, then the places of the modules.
+    OTHER = ("import os, sys, time\nsys.path[:0] = sys.argv[2:]\nimport proactive_recovery as pr\nfrom pathlib import Path\nroot = Path(sys.argv[1])\n")
+
+    def other(self, d, code):
+        process = subprocess.Popen([sys.executable, "-c", self.OTHER + code, str(d), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.kill(), process.wait(), process.stdin.close(), process.stdout.close()))
+        return process
+
+    def test_a_mark_placed_between_the_look_and_the_removal_survives(self):
+        """The other process has read the old mark's value and is about to remove it; meanwhile this one removes the old
+        mark and begins a new send of the same name."""
+        rounds = 40
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(d)
+            (root / pr._MARKS).mkdir()
+            sweeper = self.other(d, (
+                "real = pr.read_note\ndef look(mark):\n    found = real(mark)\n    print('looked', flush=True)\n"
+                "    until = time.monotonic() + 0.05\n    while time.monotonic() < until and not (root / f'{mark.stem}.placed').exists(): time.sleep(0.001)\n"
+                "    return found\npr.read_note = look\n"
+                "for line in sys.stdin:\n    pr._remove_mark(pr.note_beside(root / line.strip(), '.json'), 'old')\n    print('done', flush=True)\n"))
+            for n in range(rounds):
+                message = root / f"task-{n}.txt"
+                message.write_text("The answer")
+                mark = pr.note_beside(message, ".json")
+                mark.write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5, "id": "old"}))
+                sweeper.stdin.write(f"{message.name}\n")
+                sweeper.stdin.flush()
+                self.assertEqual(sweeper.stdout.readline(), "looked\n")
+                pr._remove_mark(mark, "old")
+                self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+                (root / f"task-{n}.placed").touch()
+                self.assertEqual(sweeper.stdout.readline(), "done\n")
+                self.assertEqual(pr.read_note(mark).get("id"), pr._MINE[str(mark)], f"round {n}: the mark of the new send is gone")
+
+    def test_a_process_that_dies_with_the_lock_or_hangs_with_it(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            (Path(d) / pr._MARKS).mkdir()
+            holder = self.other(d, "with pr._marks_lock(root / pr._MARKS) as held:\n    print(held, flush=True)\n    sys.stdin.readline()\n")
+            self.assertEqual(holder.stdout.readline(), "True\n")
+            with mock.patch.object(pr, "_LOCK_WAIT_S", 0.2):
+                self.assertEqual((pr.begin(message, "slack"), pr.note_beside(message, ".json").exists()), (pr.NO_MARK, False), "it waits")
+                self.assertIn("held", pr.try_a_mark(d).why)
+            holder.kill()
+            holder.wait()
+            self.assertEqual(pr.begin(message, "slack"), pr.SENDING, "the system freed it")
+
+    def test_a_disk_without_locks_goes_on_and_one_that_fails_holds(self):
+        import file_lock
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            for code in sorted({errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL, errno.ENOLCK}):
+                with self.subTest(goes=errno.errorcode[code]), mock.patch.object(file_lock, "lock_fd", side_effect=OSError(code, "no locks")):
+                    self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+                    pr.note_told(message)
+                    self.assertTrue(pr.was_told(message) and pr.clear_send(message))
+                    self.assertEqual(pr.try_a_mark(d)[2:], (True, False))
+            with mock.patch.object(file_lock, "lock_fd", side_effect=OSError(errno.EIO, "x")):
+                self.assertEqual(pr.begin(message, "slack"), pr.NO_MARK)
+
+    def test_an_own_mark_that_could_not_be_taken_away_is_still_known_as_ours(self):
+        """A message that was refused is tried again, and not counted as cut off."""
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            mark = pr.note_beside(message, ".json")
+            self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                self.assertFalse(pr.clear_send(message))
+                self.assertEqual((pr.begin(message, "slack"), pr.not_ours(message)), (pr.NO_MARK, ""))
+            before = pr.read_note(mark)["id"]
+            self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+            self.assertNotEqual(pr.read_note(mark)["id"], before)
+            self.assertEqual((pr.begin(message, "slack"), pr._TO_GO), (pr.CUT_OFF, {}), "one send at a time")
+
+    def test_a_sweep_leaves_a_mark_that_was_placed_since_it_looked(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            mark = pr.note_beside(message, ".json")
+            mark.parent.mkdir()
+            mark.write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5, "id": "new"}))
+            self.assertTrue(pr.settle(message, {"bridge": "slack", "pid": 1, "start": 5, "id": "old"}))
+            self.assertTrue(mark.exists())
 
     def test_whether_the_next_part_may_go(self):
         for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):

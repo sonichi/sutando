@@ -9441,7 +9441,11 @@ def check_message_marks() -> dict:
     if not results.is_dir():
         return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
     from proactive_recovery import try_a_mark
-    why, sure, links = try_a_mark(results)
+    why, sure, links, locks = try_a_mark(results)
+    if not why and links and not locks:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"not sure: {results} is on a disk that has no file locks. The bridges send as usual, but if two of "
+                          "them run at once, one may take the other's mark away, and after a crash a message may come twice"}
     if not why and links and (sure or os.name == "nt"):
         return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
     if not why and not links:
@@ -9455,7 +9459,7 @@ def check_message_marks() -> dict:
                           "usual, but after a power cut a message may come twice"}
     return {"name": "message-marks", "status": "warn",
             "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). The disk may "
-                      "be full, read-only or damaged; each message waits up to a day and is then "
+                      "be full, read-only or damaged, or a process hangs with the lock of the marks; each message waits up to a day and is then "
                       "kept in results/undelivered/"}
 
 
