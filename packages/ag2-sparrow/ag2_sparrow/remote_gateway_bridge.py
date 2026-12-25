@@ -339,6 +339,7 @@ from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine
+from .ag2space_links import room_link
 from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
@@ -12196,14 +12197,15 @@ def _change_lost_replies(entries: "dict[str, dict]") -> bool:
             return False
         newest = sorted({**lost, **entries}.items(), key=lambda e: e[1]["gave_up_at"], reverse=True)
         settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN)
-        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("asked", "room", "room_id")})
+        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("room", "room_id", "event_id")})
                 for n, (k, v) in enumerate((k, v) for k, v in newest if v.get("state") not in settled)]
         done = [(k, v) for k, v in newest if v.get("state") in settled][:max(0, LOST_REPLIES_KEPT - len(owed))]
         return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
 
 
 def _note_lost_reply(tid: str, record: dict, generation) -> bool:
-    """Keep what the owner is told about a reply given up on: which question, where, when it was written,
+    """Keep what the owner is told about a reply given up on: which message it was for (its room and event id,
+    never its words), when it was written,
     and the agent and owner it was for when it first entered delivery. False when it could not be kept.
     A lease close or a fold had nothing to show, so nothing was lost."""
     try:
@@ -12219,18 +12221,18 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
         return True
     made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
     agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
-    asked = room = room_id = ""
+    room = room_id = event_id = ""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     if tfile is not None and agent and owner:       # nobody it is known to be for: kept without its words
         try:
             task = local_task_protocol.parse_task_headers_trusted(
                 tfile.read_text(encoding="utf-8", errors="replace"))
-            asked = (task.body.strip().splitlines() or [""])[0]      # below it stand the bridge's own lines
-            room, room_id = (str(task.headers.get(k) or "") for k in ("room_name", "channel_id"))
+            room, room_id, event_id = (str(task.headers.get(k) or "")
+                                       for k in ("room_name", "channel_id", "source_message_id"))
         except OSError:
             pass
     if lost is None or not _change_lost_replies({tid: {
-            "asked": _short(asked), "room": _short(room), "room_id": room_id, "gave_up_at": time.time(), "run": run,
+            "room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
             "agent": agent, "owner": owner,
             "written": generation.mtime_ns / 1e9 if generation is not None else None}}):
         _log_backoff((tid, "lost-reply"),
@@ -12253,43 +12255,49 @@ def _short(text: str) -> str:
 def _lost_reply_line(entry: dict, now: float) -> str:
     if entry.get("list_damaged"):
         return "some earlier answers, whose list was damaged"
-    asked, room = str(entry.get("asked") or ""), str(entry.get("room") or "")
-    written = entry.get("written")
+    room, written = str(entry.get("room") or ""), entry.get("written")
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
-    return ((f'my answer to "{asked}"' if asked else "one of my answers") + (f" in {room}" if room else "")
+    return ("one of my answers" + (f" in {room}" if room else "")
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
+def _asked_link(entry: dict) -> str:
+    """A link to the message an entry's answer was for; the server decides who can open it."""
+    room_id, event_id = str(entry.get("room_id") or ""), str(entry.get("event_id") or "")
+    return room_link(room_id, event_id) if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id) else ""
+
+
 def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
-    """Whether `owner` is shown, now, to be in the room a question was asked in. Unknown is no."""
+    """Whether `owner` is shown, now, to be in the room. Unknown is no."""
     return bool(room_id) and (room_id == owner_dm or timeout > 0 and owner in (_room_roster(room_id, timeout) or ()))
 
 
-def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str], bool]") -> str:
-    """What the owner reads about these lost replies. Only a question asked in a room the owner `reads` is
-    named, with its room; any other is counted."""
+def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str = "") -> str:
+    """What the owner reads about these lost replies. It never quotes a question or names who asked: being in a
+    room does not prove that its older messages may be read. For a room the owner `reads` it gives the room's name
+    and a link to the message, else neither. The text is offered only for the owner's own DM."""
     if all(e.get("list_damaged") for e in entries):
         return "I couldn't get some answers through to the server, and my list of them was damaged."
-    entries = sorted(entries, key=lambda e: not e.get("asked"))
-    shown = [e if not (e.get("asked") or e.get("room")) or reads(str(e.get("room_id") or ""))
-             else {**e, "asked": "", "room": ""} for e in entries[:LOST_REPLIES_SHOWN]]
-    lines = [_lost_reply_line(e, now) for e in shown]
-    all_read = len(entries) == len(shown) and all(e.get("asked") for e in shown)
+    entries = sorted(entries, key=lambda e: not e.get("room_id"))
+    shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
+             for e in entries[:LOST_REPLIES_SHOWN]]
+    offered = len(entries) == len(shown) and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
+    lines = [(_lost_reply_line(e, now), _asked_link(e)) for e in shown]
     if len(entries) == 1:
-        return (f"I couldn't get {lines[0]}, through to the server, so it probably never arrived."
-                + (" I still have the text, so ask me if you want it." if all_read else ""))
+        (line, link), = lines
+        return (f"I couldn't get {line}{',' if ', written ' in line else ''} through to the server, so it probably "
+                "never arrived." + (f" It was for this message: {link}" if link else "")
+                + ("\n\nI still have the text, so ask me if you want it." if offered else ""))
     more = len(entries) - len(lines)
     return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
-            + "\n".join(f"- {line[0].upper()}{line[1:]}" for line in lines)
+            + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "") for line, link in lines)
             + (f"\n- {more} more" if more else "")
-            + ("\n\nI still have the texts, so ask me if you want them." if all_read else
-               "\n\nI still have the texts of the ones named here, so ask me if you want them."
-               if any(e.get("asked") for e in shown) else ""))
+            + ("\n\nI still have the texts, so ask me if you want them." if offered else ""))
 
 
 def _lost_notice_at_send(stem: str, body: str) -> str:
-    """The text of notice `stem` as it leaves: `body` names nothing, and the questions are named here, each only
-    when its room's members, read now, show the owner. Every read shares one bound: the send lock is held."""
+    """The text of notice `stem` as it leaves: `body` names nothing; rooms and links are added here, each only
+    when the room's members, read now, show the owner. Every read shares one bound: the send lock is held."""
     if not is_owner_notice(stem):
         return body
     entries = [e for e in (_load_lost_replies() or {}).values()
@@ -12303,7 +12311,7 @@ def _lost_notice_at_send(stem: str, body: str) -> str:
         if room_id not in rooms:
             rooms[room_id] = _owner_reads(owner, room_id, owner_dm, end - time.monotonic())
         return rooms[room_id]
-    return neutralize_markers(_lost_notice_text(entries, time.time(), reads))
+    return neutralize_markers(_lost_notice_text(entries, time.time(), reads, owner_dm))
 
 
 def _notice_outcome(entry: dict) -> "str | None":
@@ -12356,7 +12364,7 @@ def _tell_lost_replies() -> None:
     """One message to the owner about the replies given up on, once the server has answered again: sent
     into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
     owner and their DM, which the send checks again; told only once the room confirmed it. The file
-    names no question and no room: those are added at the send, for an owner who is in that room then."""
+    names no room: rooms and links are added at the send, for an owner who is in that room then."""
     if not LOST_REPLIES_FILE.exists():
         return
     lost = _load_lost_replies()
