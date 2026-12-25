@@ -45,7 +45,7 @@ TASK_FIELDS_STEP_S = 12
 
 def served(tid=TID):
     return {"id": tid, "task": "hi", "access_tier": "owner", "source": "ag2space",
-            "channel_id": "!r:x", "source_room_id": "!r:x", "source_message_id": "$e",
+            "channel_id": "!r:x", "source_room_id": "!r:x", "source_message_id": f"$e-{tid}",
             "user_id": "@bob:x"}
 
 

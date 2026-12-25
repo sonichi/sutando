@@ -432,7 +432,7 @@ _QUOTED_BLOCK = re.compile(
     r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
 _JSON_DECODER = json.JSONDecoder()
 # The sender prefix the server puts before a message.
-SENDER_PREFIX_RE = re.compile(r"\[AG2Space\s[^\]]+\]\s*")
+SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
 
 
 def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
@@ -445,7 +445,7 @@ def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, st
             continue
         try:
             record, end = _JSON_DECODER.raw_decode(text, m.end())
-        except ValueError:
+        except (ValueError, RecursionError):  # nested too deep to read is malformed too
             return None, None
         tail = len(text) - len(text[end:].lstrip())
         closer = next((f"[End {p} {kind}]" for p in _MARKER_PRODUCTS

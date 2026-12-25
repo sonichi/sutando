@@ -49,7 +49,7 @@ ROOM = "!shared:ag2.space"
 
 def _task(tid, **kw):
     t = {"id": tid, "task": "@chi can you look at the deck?", "source": "ag2space",
-         "channel_id": ROOM, "source_room_id": ROOM, "source_message_id": "$m1",
+         "channel_id": ROOM, "source_room_id": ROOM, "source_message_id": f"$m-{tid}",
          "user_id": "@alice:ag2.space", "access_tier": "team"}
     t.update(kw)
     return t

@@ -31,7 +31,7 @@ HELD_AWARE_ENV = "HATCH_HOOK_HELD_AWARE"
 CHANNEL_KINDS = ("dm", "room")
 # The gateway folds a message onto one line, so a reply fallback ("> <@sender> quoted"
 # lines, a blank line, the reply) arrives as "> <@sender> quoted  reply".
-_REPLY_FALLBACK = re.compile(r">\s?<[^>\s]+>.*?\s{2,}(?=\S)")
+_REPLY_FALLBACK = re.compile(r"\A>\s?<[^>\s]+>.*?(?<!\s)\s{2,}(?=\S)")
 
 
 def valid_mxid(value: str) -> bool:
@@ -60,6 +60,23 @@ def snippet(body: str) -> str:
     """The message's first line, sender prefix kept, without a reply fallback."""
     head, rest = _split(body.split("\n", 1)[0].strip())
     return (head + rest)[:SNIPPET_MAX]
+
+
+def own_words(task_file: Path) -> str:
+    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable. A prefix or a
+    quote that names no address may be words of theirs, so it stays."""
+    try:
+        parsed = attested_headers(task_file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    start = local_task_protocol.quoted_block_spans(parsed.body)[0]
+    text = parsed.body[start or 0:].strip()
+    head, rest = _split(text)
+    cut = text[:len(text) - len(rest)][len(head):]
+    named = [head.strip()[len("[AG2Space"):-1].strip()] if head else []
+    named += [cut.split("<", 1)[1].split(">", 1)[0]] if cut else []
+    lines = (rest if all(map(valid_mxid, named)) else text).splitlines()
+    return next((s for line in lines if (s := line.strip()) and not s.startswith(">")), "")
 
 
 def _field(headers: dict, key: str) -> "str | None":
