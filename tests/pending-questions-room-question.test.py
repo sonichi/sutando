@@ -1179,6 +1179,22 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertNotIn("holds no such question", out)
         self.assertEqual(len(self.proactive()), 1)
 
+    def test_only_the_text_after_a_refused_call_tells_the_owner_that_a_card_may_be_there(self):
+        """One plain last line; the question, its choices and the one `Reply here` are the same as in any other text."""
+        def texts():
+            return {n: (self.ws / "results" / n).read_text() for n in self.proactive()}
+        self.text_after_a_refused_repeat()
+        [refused] = texts().values()
+        self.assertEqual(refused.splitlines()[-1], "This may already be on screen as a card.")
+        silent = self.ask(self.task(name="task-2.txt"))
+        room_db.reconcile_room_asks(self.ws, now=time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5)
+        self.ask(self.task(task_text(rule=False), name="task-3.txt"), default_action=None, reason=None, options=())
+        [plain] = [t for n, t in texts().items() if silent["ask_id"] in n]
+        self.assertEqual(refused, plain + "\nThis may already be on screen as a card.\n")
+        self.assertEqual((refused.count("Merge #12 now?"), refused.count("Reply here"), refused.count("- Approve")), (1, 1, 1))
+        self.assertEqual(sum("on screen as a card" in t for t in texts().values()), 1)
+        self.assertEqual(len(texts()), 3)
+
     def closed_once(self, answer):
         cells = dict(self.row()["cells"])
         self.assertEqual(self.store.status_of(self.ask_id), "Answered")

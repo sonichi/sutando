@@ -117,7 +117,8 @@ is a room question, for the core and every pool worker alike:
   question is found; one that is found is linked instead; a record that leaves it open holds the ask
   and exits 1. A card may be on screen beside the text all the same (the server keeps no record of the
   card's operation): asked twice is better than never, and the first answer, by card or by text, closes
-  the one row; the second changes nothing. Both commands and the
+  the one row; the second changes nothing. That text's last line says so to the owner: "This may already
+  be on screen as a card." Both commands and the
   reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
   order, and its question id only after the rest: its own reference (operation id or client
   operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
