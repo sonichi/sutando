@@ -3,6 +3,7 @@
 
 Every command goes through its real call with a stand-in answer; nothing is posted anywhere."""
 import contextlib
+import http.client
 import importlib
 import io
 import json
@@ -138,7 +139,11 @@ class ReadThenWrite(unittest.TestCase):
 
     OLD = {"description": "kept", "names": {"w1": "Scout"}}
     UNREAD = ((403, PAGE, RAY), (403, '{"errcode": "M_FORBIDDEN"}', {}), (404, "<html>nginx</html>", {}), (404, "404: Not Found", {}), (404, "", {}),
-              (500, "{}", {}), (502, PAGE, RAY), (200, "<html>sign in</html>", {}), (200, "[1]", {}), (0, "", {}))
+              (500, "{}", {}), (502, PAGE, RAY), (200, "<html>sign in</html>", {}), (200, "[1]", {}), (0, "", {}), (200, "", {}), (200, " \n", {}),
+              (200, "null", {}), (200, '{"descr', {}), (200, '{"error": "try later"}', {}), (200, '{"errcode": "M_UNKNOWN"}', {}),
+              (200, '{"errcode": "M_NOT_FOUND"}', {}), (200, '{"ok": false}', {}), (200, '{"message": "try later"}', {}),
+              (200, '{"description": "kept", "error": "partly read"}', {}), (200, '{"displayname": "x"}', {}),
+              (200, '{"space.ag2.identity": {"description": "kept"}, "errcode": "M_UNKNOWN"}', {}))
 
     def display(self, answer, *flags, put=None):
         """(exit code, what display.py printed, the bodies it wrote) when its read gets `answer` = (status, body, headers)."""
@@ -190,6 +195,55 @@ class ReadThenWrite(unittest.TestCase):
             code, said, wrote = self.display((200, "{}", {}), put=put)
             self.assertEqual((code, len(wrote)), (1, 1))
             self.assertTrue(said["resp"]["error"].endswith(says), said)
+
+    def test_a_read_that_breaks_off_writes_nothing(self):
+        for broken in (http.client.IncompleteRead(b'{"descr'), http.client.RemoteDisconnected("gone"), TimeoutError("slow")):
+            sent, out = [], io.StringIO()
+
+            def server(req, timeout=None):
+                sent.append(req.get_method())
+                resp = mock.MagicMock(status=200)
+                resp.__enter__.return_value = resp
+                resp.read.side_effect = broken
+                return resp
+            env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
+            with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
+
+    def test_a_display_write_is_done_only_when_the_answer_says_so(self):
+        for body, ok, unsure in (("{}", True, False), ('{"event_id": "$e"}', True, False), ("", False, True), ("<html>x</html>", False, True),
+                                 ('{"errcode": "M_FORBIDDEN", "error": "no"}', False, False)):
+            code, said, wrote = self.display((200, "{}", {}), put=(200, body, {}))
+            self.assertEqual((code, said["ok"], len(wrote), UNSURE in said.get("reason", "")), (0 if ok else 1, ok, 1, unsure), body)
+
+    def test_a_refusal_in_the_servers_words_is_no_uncertain_one(self):
+        code, said, _wrote = self.display((200, "{}", {}), put=(403, '{"errcode": "M_FORBIDDEN", "error": "no power"}', {}))
+        self.assertEqual((code, said["status"], said["resp"]["error"]), (1, 403, "no power"))
+        for headers in ({}, {"Server": "cloudflare", "cf-ray": "8f1c2d3e4a5b6c7d-SFO"}):
+            for body in ('{"error": "no power"}', '{"error": "the cloudflare page is not yours"}'):
+                why = _gateway.degrade_reason_from(refusal(403, body, headers), write=True)
+                self.assertTrue(why.startswith("refused (403) (server said: "), why)
+                self.assertNotIn(UNSURE, why)
+
+    def test_what_came_of_a_grant_is_said_as_the_answer_says_it(self):
+        for wrote, ok, says in (({"event_id": "$e"}, True, None), ({}, True, "not confirmed"), (None, True, "not confirmed"),
+                                ({"ok": False}, False, "policy write failed"), ({"errcode": "M_FORBIDDEN"}, False, "M_FORBIDDEN")):
+            with self.subTest(wrote), mock.patch.object(grant, "gateway", return_value=(GATEWAY, {})), \
+                    mock.patch.object(grant, "http_json", side_effect=[(200, {"events": []}), (200, wrote)]):
+                res = grant.grant_room(ROOM, tiers={PEER: "guest"})
+                self.assertEqual(res["ok"], ok)
+                self.assertIn(says or "", res.get("reason") or "")
+
+    def test_grant_reads_an_empty_answer_of_the_real_gateway_as_unread(self):
+        for body in (b"", b"{}", b'{"error": "get_state failed (HTTP 500)"}', b'{"events": [], "ok": false}', b'{"events": [], "errcode": "M_UNKNOWN"}'):
+            with self.subTest(body), mock.patch.object(grant, "gateway", return_value=(GATEWAY, {})), \
+                    mock.patch.object(_gateway, "http_request", return_value=(200, body, {})) as asked:
+                self.assertFalse(grant.grant_room(ROOM, tiers={PEER: "guest"})["ok"])
+                self.assertEqual(asked.call_count, 1, "only the read")
+        with mock.patch.object(grant, "gateway", return_value=(GATEWAY, {})), \
+                mock.patch.object(_gateway, "http_request", side_effect=[(200, b'{"events": []}', {}), (200, b'{"event_id": "$e"}', {})]):
+            self.assertTrue(grant.grant_room(ROOM, tiers={PEER: "guest"})["ok"])
 
     def test_grant_writes_nothing_over_a_policy_it_could_not_read(self):
         policy = {"type": grant.POLICY_TYPE, "state_key": ""}

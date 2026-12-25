@@ -28,6 +28,7 @@ ENTIRE existing document, not just this run's keys). With --profile the
 room_id is ignored for the write but still required positionally.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -51,22 +52,47 @@ def _req(url: str, token: str, method: str = "GET", body=None):
     except urllib.error.HTTPError as e:
         parsed, page = error_answer(e)
         return e.code, {"error": page + (MAY_HAVE_ARRIVED if method != "GET" else "")} if page else parsed or {}
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         return 0, {"error": f"network error: {e}" + (MAY_HAVE_ARRIVED if method != "GET" else "")}
     try:
-        return status, json.loads(raw.decode() or "{}")
-    except ValueError:
+        return status, json.loads(raw.decode())
+    except ValueError:  # no JSON, a body of zero bytes included: it says nothing
         return status, None
+
+
+# Every field this tool writes; a room's settings that hold none of them are not settings.
+FIELDS = frozenset(("stripe", "baseColor", "corner", "shape", "colors", "names", "description", "canonicalDm",
+                    "decorators", "messageStyle", "highlightWeight"))
+
+
+def _says_ok(status, answer) -> bool:
+    """Whether a request was answered with 200 and a JSON object that is no error."""
+    return (status == 200 and isinstance(answer, dict) and not answer.get("error") and not answer.get("errcode")
+            and answer.get("ok") is not False)
 
 
 def _settings(status, cur, profile):
     """The settings a read shows, {} when the server says there are none, None when the read shows neither."""
     if status == 404 and isinstance(cur, dict) and cur.get("errcode") == "M_NOT_FOUND":
         return {}
-    if status != 200 or not isinstance(cur, dict):
+    if not _says_ok(status, cur):
         return None
-    found = cur.get("space.ag2.identity", {}) if profile else cur
-    return found if isinstance(found, dict) else None
+    if not cur:
+        return {}
+    if profile:
+        found = cur.get("space.ag2.identity")
+        return found if isinstance(found, dict) else None
+    return cur if FIELDS & cur.keys() else None
+
+
+def _wrote(status, answer, **more) -> int:
+    """Print what came of a write and return its exit code."""
+    ok = _says_ok(status, answer)
+    out = {"ok": ok, "status": status, **more, "resp": answer}
+    if status == 200 and answer is None:
+        out["reason"] = "the server's answer cannot be read" + MAY_HAVE_ARRIVED
+    print(json.dumps(out))
+    return 0 if ok else 1
 
 
 def main(argv=None) -> int:
@@ -116,8 +142,7 @@ def main(argv=None) -> int:
         st, out = _req(
             f"{hs}/_matrix/client/v3/rooms/{room}/state/m.room.avatar/?user_id={uid}",
             token, "PUT", {"url": a.room_avatar})
-        print(json.dumps({"ok": st == 200, "status": st, "resp": out}))
-        return 0 if st == 200 else 1
+        return _wrote(st, out)
 
     if a.profile:
         base = f"{hs}/_matrix/client/v3/profile/{uid}/space.ag2.identity"
@@ -168,8 +193,7 @@ def main(argv=None) -> int:
 
     body = {"space.ag2.identity": content} if a.profile else content
     st, out = _req(f"{base}?user_id={uid}", token, "PUT", body)
-    print(json.dumps({"ok": st == 200, "status": st, "content": content, "resp": out}))
-    return 0 if st == 200 else 1
+    return _wrote(st, out, content=content)
 
 
 if __name__ == "__main__":
