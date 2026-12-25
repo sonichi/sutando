@@ -86,7 +86,7 @@ cleanup_notifier() {
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context
   if [ -n "$event_dir" ]; then
-    rm -f "$event_dir/events"
+    rm -f "$event_dir/events" "$event_dir/announced" "$event_dir/announced.read"
     rm -rf "$event_dir/queue" 2>/dev/null || true
     rmdir "$event_dir" 2>/dev/null || true
   fi
@@ -574,7 +574,9 @@ mkfifo "$event_dir/events"
 queue_dir="$event_dir/queue"
 PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
-"$NOTIFIER_PY" -c \
+ANNOUNCED_LOG="$event_dir/announced"
+: > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
 watcher_pid=$!
@@ -820,6 +822,7 @@ while :; do
       log_notifier "watcher read failed before the retry deadline (status $rrc); leaving queued work unsent"
       exit 1
     fi
+    queue_lost_announcements
     process_announced_queue  # retry the same announced task; never rescans
     continue
   fi
