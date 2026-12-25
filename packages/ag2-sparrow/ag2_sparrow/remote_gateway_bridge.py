@@ -11129,9 +11129,11 @@ def _forget_result_files(tid: str) -> None:
 def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str) -> "tuple[str, str]":
     """("ok"|"note"|"defer", reason) for one file of a result, sent to the room at most once. The
     mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
+    first = _first_send_attempt(tid, rfile)
+    waits = first is None or time.time() - first < REPLY_RETRY.window_s     # else the text goes without the file
     files = _result_files(tid, digest)
     if files is None:
-        return "defer", "what became of it could not be read"
+        return ("defer", "what became of it could not be read") if waits else ("note", _MAYBE_SENT)
     known = files.get(path)
     if known == _FILE_SENT:
         return "ok", ""
@@ -11141,12 +11143,11 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
     if time.time() < due:
         return "defer", _NOT_CONNECTED
     if not _note_result_file(tid, digest, path, _FILE_STARTED):
-        return "defer", "its upload could not be recorded first"
+        return "defer" if waits else "note", "its upload could not be recorded first"
     ok, reason = _upload_attachment(room, path)
     if not ok and reason == _NOT_CONNECTED:
         _note_result_file(tid, digest, path, None)
-        first = _first_send_attempt(tid, rfile)
-        if first is None or time.time() - first < REPLY_RETRY.window_s:
+        if waits:
             _UPLOAD_WAITS[tid] = (failures + 1, time.time() + min(
                 REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)))
             return "defer", reason

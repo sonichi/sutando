@@ -974,7 +974,8 @@ in this room)]`. Every `[attachment not sent: …]` note names the file only, ne
 the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
 what became of it goes to `state/remote-result-files[.<instance>].json` from before the upload until
 the result is delivered, and a restart does not repeat it. The entry of a result that was given up on stays for
-30 days, so requeueing that result does not send its files again; at most 1000 entries are kept. After a 5xx, a `408`, a timeout, a broken
+30 days, so requeueing that result does not send its files again; at most 1000 entries are kept.
+While the list cannot be read or written the answer waits, for up to 24 hours; then its text goes without the file. After a 5xx, a `408`, a timeout, a broken
 or empty answer or a crash during the upload, the text says
 `[attachment <file name>: I couldn't confirm that the file arrived]`. Only when no connection was made
 at all is the file tried again, with the text held back, on the result's own schedule (up to 24 hours).

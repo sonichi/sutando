@@ -221,6 +221,20 @@ class SentOnce(unittest.TestCase):
         self.passes(2)
         self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {TID: "Here it is"}))
 
+    def test_a_list_that_cannot_be_kept_all_day_does_not_hold_the_text(self):
+        for name, broken in (("written", {"_note_result_file": lambda *_a: False}),
+                             ("read", {"_result_files": lambda *_a: None})):
+            with self.subTest(name), patch.multiple(gw, **broken):
+                tid = f"task-{name}"
+                self.server.tries = 0
+                self.reply(tid=tid)
+                self.passes(3, tid=tid)
+                self.assertNotIn(tid, self.server.replies)
+                self.now += gw.REPLY_RETRY.window_s + 60
+                self.passes(3, tid=tid)
+                self.assertIn("plan.txt", self.server.replies[tid])
+                self.assertEqual(self.server.tries, 0)
+
     def test_results_with_the_same_file_name_do_not_mix_and_the_list_is_bounded(self):
         self.reply(tid="task-a")
         self.server.result = http_error(503)
