@@ -710,6 +710,10 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
     return True
 
 
+#: A refused or lost call does not show that no card was posted: the server keeps no record to ask.
+MAYBE_A_CARD = "This may already be on screen as a card."
+
+
 def held_room_ask(ws: Path, ask_id: str) -> dict:
     rec = RoomAsks(ws).get(ask_id)
     if rec is None:
@@ -750,7 +754,7 @@ def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] =
     out = {"ask_id": ask_id, "heading": entry_heading(q.get("question", ""), float(q.get("asked_at") or 0)),
            "workspace": str(ws), "host": host or host_label(), "bridge": None, "channel": None, "where": None,
            "proactive_file": None, "send_error": None, "card": None,
-           "card_error": f"room question not asked ({' '.join(str(why or 'no reason given').split())[:200]})",
+           "maybe_card": True, "card_error": f"room question not confirmed ({' '.join(str(why or 'no reason given').split())[:200]})",
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None, "question": q}
     if rec.get("texted_at"):
         raise ValueError(f"{ask_id} was already asked as text; nothing changed")
@@ -893,7 +897,8 @@ def report_lines(out: dict) -> list:
                      "operation_id: the server returns the question that is there (it posts no second one) and "
                      "its question_id. Only if that repeat is itself refused, or the tool is unavailable: "
                      f"python3 scripts/ask-owner.py --not-asked {out['ask_id']} --why '<the error>' (asks it "
-                     "as text in the same DM, once the platform shows no question was posted)")
+                     f"once as text in the same DM). {MAYBE_A_CARD} Either answer closes the one row, so do "
+                     "not ask it again")
         lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
                      "and the marker lines every result for the owner carries (it is not posted while the "
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
@@ -917,7 +922,8 @@ def report_lines(out: dict) -> list:
     if out.get("card_error") and out.get("undeliverable"):
         lines.append(f"note: decision card not used ({out['card_error']}); not asked as text either")
     elif out.get("card_error"):
-        lines.append(f"note: decision card not used ({out['card_error']}); asked as text instead")
+        lines.append(f"note: decision card not used ({out['card_error']}); asked as text instead"
+                     + (f". {MAYBE_A_CARD}" if out.get("maybe_card") else ""))
     if out.get("card_note"):
         lines.append(f"note: {out['card_note']}; kept as the decision card, and no text was sent")
     if out.get("macos") is True:

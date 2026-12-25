@@ -344,7 +344,7 @@ class RowAndLink(_Ws):
         self.assertTrue(text.startswith(f"[channel: {DM}]"), text)
         self.assertIn("- Approve: merge it", text)
         self.assertIn(name, self.row()["body"], "the row names the text it was asked by")
-        self.assertIn("room question not asked (the platform holds no such question; ACTION_DENIED)",
+        self.assertIn("room question not confirmed (no question was found for it; ACTION_DENIED)",
                       "\n".join(room_db.report_lines(failed)))
 
 
@@ -1087,8 +1087,125 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
 
     def setUp(self):
         super().setUp()
+        patcher = mock.patch.dict(os.environ, {"AGENT_MXID": AGENT})        # the core's own agent on this host
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.out = self.ask(self.task())
         self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+
+    def refused(self, label, qid="rq_1"):
+        """Not linked, and the owner is asked again once at most, however often the passes run."""
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", qid)
+        self.assertEqual(rc, 1, label)
+        self.assertIn("is not shown to be the question", err)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], label)
+
+    def test_a_missing_or_unreadable_time_links_nothing(self):
+        self.put(self.call, "rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        whole = dict(q)
+        now = time.time()
+        bad = (None, "", "yesterday", "2026-13-99T99:99:99Z", now, int(now * 1000), True, [],
+               datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"))        # the last names no zone
+        for value in bad:
+            q["created_at"] = value
+            self.refused(("created_at", value))
+        del q["created_at"]
+        self.refused("no created_at")
+        q.update(whole)
+        self.platform.answer("rq_1")
+        for value in bad:
+            q["accepted_answer"]["accepted_at"] = value
+            self.refused(("accepted_at", value))
+        del q["accepted_answer"]["accepted_at"]
+        self.refused("no accepted_at")
+        q["accepted_answer"] = None
+        self.refused("answered, and no answer")
+        q["status"], q["accepted_answer"] = "pending", {"kind": "choice", "option_id": "approve", "respondent": OWNER}
+        self.refused("an answer of no time under another status")
+        q.update(whole)
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        for value in (None, "", "soon", 5):
+            asks._recs.write(self.ask_id, {**rec, "saved_at": value})
+            self.refused(("saved_at", value))
+        asks._recs.write(self.ask_id, rec)
+        q["created_at"] = datetime.now(timezone.utc).isoformat()
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0, "whole again, with microseconds")
+
+    def test_an_ask_that_names_no_agent_is_the_cores_own_and_without_that_links_nothing(self):
+        self.put(self.call, "rq_1")
+        self.assertIsNone(self.out["question"]["asked_by"])
+        q = self.platform.questions["rq_1"]["question"]
+        q["created_by"] = WORKER_AGENT
+        self.refused("another agent's question")
+        q["created_by"] = AGENT
+        with mock.patch.dict(os.environ, {"AGENT_MXID": ""}):
+            self.refused("this host names no agent")
+        with mock.patch("connections.primary_row", return_value={"agent_mxid": WORKER_AGENT}) as row:
+            self.refused("this workspace's one connection is another agent's")
+            row.assert_called_with(self.ws)
+        with mock.patch("connections.room_agent_mxid", return_value=""):
+            self.refused("the room's connection names none")
+        with mock.patch("connections.room_agent_mxid", side_effect=C.NoConnectionForRoom("none")):
+            self.refused("no connection serves the room")
+        with mock.patch("connections.room_agent_mxid", return_value=WORKER_AGENT):
+            self.refused("the room is another agent's")
+        with mock.patch.dict(os.environ, {"SUTANDO_WORKER_ID": W}):
+            rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, f"the core's ask, whichever session looks: {err}")
+
+    def test_a_question_that_cannot_be_linked_is_asked_as_text_once_and_never_in_a_loop(self):
+        self.put(self.call, "rq_1")
+        self.platform.answer("rq_1")
+        self.platform.questions["rq_1"]["question"]["created_at"] = None
+        self.refused("no time")
+        for i in range(1, 30):
+            room_db.reconcile_room_asks(self.ws, now=time.time() + i * (pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5))
+            [got] = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+            self.assertFalse(got["closed"], got)
+        self.assertEqual(len(self.proactive()), 1)
+        self.assertEqual((len(self.db.data), self.store.status_of(self.ask_id)), (1, "Open"))
+
+    def text_after_a_refused_repeat(self):
+        """The first call posted, its answer was lost, and the repeat was refused."""
+        self.put(self.call, "rq_1")
+        told = "\n".join(pqa.report_lines(self.out))
+        self.assertIn(pqa.MAYBE_A_CARD, told)
+        self.assertNotIn("platform shows", told)
+        rc, out, err = self.run_cli("--not-asked", self.ask_id, "--why", "the repeat was refused")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("This may already be on screen as a card.", out)
+        self.assertNotIn("holds no such question", out)
+        self.assertEqual(len(self.proactive()), 1)
+
+    def closed_once(self, answer):
+        cells = dict(self.row()["cells"])
+        self.assertEqual(self.store.status_of(self.ask_id), "Answered")
+        self.assertIn(answer, json.dumps(cells, ensure_ascii=False))
+        return cells
+
+    def test_the_card_answers_first_and_the_text_answer_then_does_nothing(self):
+        self.text_after_a_refused_repeat()
+        self.platform.answer("rq_1")
+        [got] = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+        self.assertTrue(got["closed"], got)
+        cells = self.closed_once("Approve")
+        ok, msg = room_db.resolve(self.ws, self.ask_id, "Answered", how="chat")
+        self.assertFalse(ok, msg)
+        self.assertEqual((self.closed_once("Approve"), len(self.db.data), len(self.proactive())), (cells, 1, 1))
+
+    def test_the_text_answers_first_and_a_tap_on_the_card_then_does_nothing(self):
+        self.text_after_a_refused_repeat()
+        ok, msg = room_db.resolve(self.ws, self.ask_id, "Answered", how="chat")
+        self.assertTrue(ok, msg)
+        cells = self.closed_once("answered in chat")
+        self.platform.answer("rq_1", option="hold")
+        for _ in range(3):
+            got = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+            self.assertTrue(all(not g["closed"] for g in got), got)
+            room_db.reconcile_room_asks(self.ws, now=time.time() + 2 * pqa.ROOM_QUESTION_LINK_GRACE_SEC)
+        self.assertEqual((self.closed_once("answered in chat"), len(self.db.data), len(self.proactive())), (cells, 1, 1))
 
     def put(self, call, qid):
         self.platform.operations_known = False

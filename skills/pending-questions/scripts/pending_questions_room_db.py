@@ -639,29 +639,57 @@ def _operation_unknown_to_server(ws: Path, rec: dict) -> bool:
     return state == room_q.ABSENT and why != "the operation was never dispatched"
 
 
+def _asker(ws: Path, rec: dict) -> str:
+    """The agent the ask was made as: the one it names, else (it names none for the core's own agent)
+    the core's agent on the connection that serves the ask's room. '' when neither can be told."""
+    named = (rec.get("question") or {}).get("asked_by")
+    if named:
+        return str(named)
+    try:
+        import connections  # noqa: PLC0415
+        from agent_display_name import agent_mxid  # noqa: PLC0415
+        env = {k: v for k, v in os.environ.items() if k != connections.SESSION_WORKER_ENV}
+        own = connections.room_agent_mxid(rec["room"], workspace=ws, environ=env)
+        if own is None:                         # one connection: this workspace's record, else the channel's file
+            own = str((connections.primary_row(ws) or {}).get("agent_mxid") or "").strip() or agent_mxid(env)
+        return own or ""
+    except Exception:  # noqa: BLE001 — an identity that cannot be read proves nothing
+        return ""
+
+
+def _instant(value) -> Optional[float]:
+    """Seconds since the epoch of the server's ISO time, which names its zone; None for anything else."""
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return at.timestamp() if at.tzinfo is not None else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
     """The question `only` as this ask's own, by the server's record of that question alone: its
     room, prompt, choices and the person asked are the ask's, its creator is the agent the ask
-    was made as (when the ask names one), and it was created no earlier than the ask was recorded.
+    was made as, and it was created, and answered if it was, no earlier than the ask was recorded.
     The server answers NOT_FOUND to `operation.inspect` for a question card, so its operation
-    cannot always be read. None when it is not shown, or when another open ask has the same facts
-    and so the facts cannot tell which of them it is."""
+    cannot always be read. None when any of that is missing or not shown, or when another open ask
+    has the same facts and so the facts cannot tell which of them it is."""
     room = rec["room"]
     if any(used.get("question_id") == only for _, used in RoomUsed(ws).entries()):
         return None                             # it answered an ask that is closed by now: an old yes
     state, rcpt, _ = room_q.inspect_question(ws, room, only)
     if state != room_q.FOUND:
         return None
-    asker = (rec.get("question") or {}).get("asked_by")
-    if room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
-                         options=rec["options"], creator=asker or None):
+    asker = _asker(ws, rec)
+    if not asker or room_q.mismatches(rcpt, owner=rec.get("owner"), room=room, prompt=rec.get("prompt"),
+                         options=rec["options"], creator=asker):
         return None
-    made, saved = _epoch_of(rcpt.get("created_at")), _epoch(rec.get("saved_at"))
-    if made is not None and saved and made < saved - CREATED_SKEW_SEC:
-        return None                             # asked before this ask was recorded
-    answered = _epoch_of(rcpt.get("accepted_at"))
-    if answered is not None and saved and answered < saved - ANSWERED_SKEW_SEC:
-        return None                             # answered before this ask existed: an old yes
+    made, saved = _instant(rcpt.get("created_at")), _instant(rec.get("saved_at"))
+    if made is None or saved is None or made < saved - CREATED_SKEW_SEC:
+        return None                             # asked before this ask was recorded, or nobody knows when
+    if rcpt["status"] == "answered" or any(rcpt.get(k) is not None for k in ("respondent", "answer_kind", "accepted_at")):
+        answered = _instant(rcpt.get("accepted_at"))
+        if answered is None or answered < saved - ANSWERED_SKEW_SEC:
+            return None                         # an old yes, or one of an unknown time
     facts = (room, rec.get("owner"), rec.get("prompt"), room_q.choices(rec["options"]))
     for _, other in RoomAsks(ws).entries():
         if other.get("operation_id") == rec["operation_id"]:
@@ -674,9 +702,9 @@ def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
                 room_q.choices(other.get("options"))) != facts:
             continue
         theirs = _epoch(other.get("saved_at"))
-        if made is not None and theirs and theirs > made + CREATED_SKEW_SEC:
+        if theirs and theirs > made + CREATED_SKEW_SEC:
             continue                            # recorded after the card was made: not its ask
-        if other.get("texted_at") and saved and theirs and saved - theirs >= SAME_ASK_APART_SEC:
+        if other.get("texted_at") and theirs and saved - theirs >= SAME_ASK_APART_SEC:
             continue                            # asked as text long before this one was recorded
         return None                             # the facts cannot tell which of the two it is
     return {"question_id": only, "operation": rec["operation_id"], "created_by": rcpt.get("created_by")}
@@ -754,8 +782,9 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
 
 
 def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
-    """The asker says it could not post it. Text goes out only once the platform holds no such
-    question; a posted one is linked, and an outcome that cannot be told is left held. The result
+    """The asker says it could not post it. A question found posted is linked, and an outcome the
+    records leave open is held. Else text goes out, once, though a card may be on screen all the same:
+    asked twice is better than never, and either answer closes the row. The result
     carries `verdict` (text | linked | waiting) and `message`."""
     ws = Path(workspace)
     rec = core_ask.held_room_ask(ws, ask_id)
@@ -774,7 +803,7 @@ def _epoch(stamp) -> float:
 
 def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "") -> tuple:
     """(linked | text | waiting, message, the link's or the text's own result) for one requested
-    question never linked. Text only when the platform holds no such question (`_posted_question`),
+    question never linked. Text only when no such question is found (`_posted_question`),
     and never with `text` off (a task just woken by an answer may be this very question's)."""
     state, found = _posted_question(ws, rec)
     if state == room_q.FOUND:
@@ -782,8 +811,8 @@ def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str
         return "linked", f"it was posted as room question {found['question_id']}; its row names it now", out
     if state != room_q.ABSENT or not text:
         return "waiting", WAITING, None
-    reason = "the platform holds no such question" + (f"; {why}" if why else "")
-    return "text", "the platform holds no such question; asked as text in the same DM instead", \
+    reason = "no question was found for it" + (f"; {why}" if why else "")
+    return "text", f"no question was found for it; asked as text in the same DM instead. {core_ask.MAYBE_A_CARD}", \
         _ask_as_text(ws, ask_id, reason)
 
 

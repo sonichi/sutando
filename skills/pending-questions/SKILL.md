@@ -106,15 +106,18 @@ is a room question, for the core and every pool worker alike:
   operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
   question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
   it. The id is proven by the server's own record of that question (`room.question.inspect`: room,
-  prompt, choices, the person asked, its creator and that it was created after the ask was recorded),
-  because `operation.inspect` answers NOT_FOUND for a question card; when another open ask has the very
-  same facts, the operation's record is needed too. After an answer that is cut off or unclear, the
+  prompt, choices, the person asked, its creator and that it was created, and answered if it was, after
+  the ask was recorded), because `operation.inspect` answers NOT_FOUND for a question card. A missing or
+  unreadable time, or an asking agent that cannot be told, links nothing: the row stays open. When
+  another open ask has the very same facts, the operation's record is needed too. After an answer that is cut off or unclear, the
   asker repeats the same `room.question.ask` call with the same operation id: the server returns the
   question already there, and its id is the one to link (a repeat after the owner has answered still
   says `pending`; only `room.question.inspect` shows the answer). Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
-  same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
-  such question; a question that did post is linked instead; an outcome that cannot be told leaves
-  the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
+  same look-up first: text goes out once in the same DM (`card_to_text`) when no such
+  question is found; one that is found is linked instead; a record that leaves it open holds the ask
+  and exits 1. A card may be on screen beside the text all the same (the server keeps no record of the
+  card's operation): asked twice is better than never, and the first answer, by card or by text, closes
+  the one row; the second changes nothing. Both commands and the
   reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
   order, and its question id only after the rest: its own reference (operation id or client
   operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
