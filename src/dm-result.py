@@ -57,6 +57,7 @@ from policy.egress.attachment import (  # noqa: E402
     SEND_ALLOWED_ROOTS as _SEND_ALLOWED_ROOTS,
 )
 from message_chunking import chunk_message, _is_fence_open_line  # noqa: E402  (Result Router S3 — shared fence-aware chunker; was a 4th private copy)
+from channels.discord.client import NEVER_LEFT  # noqa: E402
 from channels.discord.post_gate import make_client  # noqa: E402  — shared transport + injected post-gate
 from outbox import DeliveryOutcome  # noqa: E402
 
@@ -165,8 +166,29 @@ def _open_dm_channel(owner_id: str, token: str) -> str:
     raise RuntimeError("unexpected /users/@me/channels response (no id)")
 
 
-def send_dm(text: str) -> bool:
-    """Send text to the resolved owner's Discord DM."""
+# What became of the message, as an exit code for the bridge that called (its DM_RESULT). Any other code, a crash of
+# this script's among them, leaves that open.
+PARTLY_SENT, UNCONFIRMED, REFUSED, NOT_OFFERED = 3, 4, 5, 6
+NOT_MINE = 7        # another process is sending it, or took it away: leave it alone
+
+
+def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
+    """False, for a send that broke off; `ended` gets the exit code that says what became of it."""
+    if ended is not None:
+        if shown:
+            ended.append(PARTLY_SENT)
+        elif receipt is None or receipt.detail == NEVER_LEFT:
+            ended.append(NOT_OFFERED)
+        elif receipt.outcome is DeliveryOutcome.NOT_DELIVERED:
+            ended.append(REFUSED)
+        else:
+            ended.append(UNCONFIRMED)
+    return False
+
+
+def send_dm(text: str, ended: "list | None" = None, begin=lambda: None) -> bool:
+    """Send text to the resolved owner's Discord DM; `ended` as in `_break_off`. `begin` is asked right before the first
+    byte; when it answers with an exit code, nothing is sent."""
     # This sender only ever opens the owner's DM, so a [channel:] redirect names a
     # destination it cannot reach; refusing beats misrouting the body silently.
     redirects = [a.value for a in parse_markers(text).actions if a.kind == "redirect"]
@@ -176,23 +198,23 @@ def send_dm(text: str) -> bool:
             "which this sender cannot honor (owner DM only). Not sending.",
             file=sys.stderr,
         )
-        return False
+        return _break_off(ended, 0)
 
     token = _load_token()
     if not token:
         print("dm-result: DISCORD_BOT_TOKEN not found in .env", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     owner_id = _resolve_owner_id(token)
     if not owner_id:
         print("dm-result: could not resolve owner user ID (set SUTANDO_DM_OWNER_ID or populate access.json allowFrom)", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     try:
         channel_id = _open_dm_channel(owner_id, token)
     except Exception as e:
         print(f"dm-result: failed to open DM channel with {owner_id}: {e}", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     # Extract [file:|send:|attach:] markers. The WS-connected live
     # bridge calls `discord.File(path)` for each marker; this REST
@@ -265,6 +287,12 @@ def send_dm(text: str) -> bool:
     # across boundaries.
     client = _client(token)
     chunks = list(_chunk_for_discord(clean_text)) if clean_text else []
+    refused = begin()
+    if refused is not None:
+        print("dm-result: its send could not be noted, or has begun elsewhere. Not sending.", file=sys.stderr)
+        if ended is not None:
+            ended.append(refused)
+        return False
     for i, chunk in enumerate(chunks):
         receipt = client.send_message(channel_id, {"content": chunk})
         if receipt.outcome is not DeliveryOutcome.CONFIRMED:
@@ -275,7 +303,7 @@ def send_dm(text: str) -> bool:
                 f"({receipt.outcome.value}: {receipt.detail}) — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, i, receipt)
 
     # Attach files in batches of 10 (Discord per-message attachment
     # cap). Each batch goes as a separate multipart message with
@@ -298,7 +326,7 @@ def send_dm(text: str) -> bool:
                 f" — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, len(chunks) + batch_start)
         receipt = client.upload_files(channel_id, {"content": ""}, blobs)
         if receipt.outcome is not DeliveryOutcome.CONFIRMED:
             print(
@@ -308,7 +336,7 @@ def send_dm(text: str) -> bool:
                 f"({receipt.outcome.value}: {receipt.detail}) — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, len(chunks) + batch_start, receipt)
 
     file_summary = f", {len(sendable_files)} file(s)" if sendable_files else ""
     print(
@@ -338,6 +366,10 @@ def main():
     # Still honor the two conventional help flags before any voice/network
     # checks: otherwise `--help` is interpreted as message text and delivered
     # to the owner's DM.
+    marked: list = []
+
+    def begin():
+        return None
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
         print(USAGE)
         return
@@ -346,7 +378,16 @@ def main():
         if len(sys.argv) < 3:
             print("Usage: python3 src/dm-result.py --file path", file=sys.stderr)
             sys.exit(1)
-        text = Path(sys.argv[2]).read_text().strip()
+        path = Path(sys.argv[2])
+        text = path.read_text().strip()
+        if sys.argv[3:] == ["--marks"]:      # for the bridge: its mark, placed only once voice has not taken it
+            import proactive_recovery
+
+            def begin():
+                state = proactive_recovery.begin(path, "discord")
+                if state == proactive_recovery.SENDING:
+                    marked.append(path)
+                return {proactive_recovery.SENDING: None, proactive_recovery.NO_MARK: NOT_OFFERED}.get(state, NOT_MINE)
     else:
         text = " ".join(sys.argv[1:])
 
@@ -371,10 +412,15 @@ def main():
         return
 
     print("dm-result: voice client disconnected, sending to Discord DM")
-    if send_dm(text):
+    ended: list = []
+    if send_dm(text, ended, begin):
         sys.exit(0)
     else:
-        sys.exit(1)
+        if marked and ended and ended[0] in (REFUSED, NOT_OFFERED):
+            # Nothing arrived, so it may be tried again; the mark is this process's own, so nobody else takes it away.
+            import proactive_recovery
+            proactive_recovery.clear_send(marked[0])
+        sys.exit(ended[0] if ended else UNCONFIRMED)
 
 
 if __name__ == "__main__":

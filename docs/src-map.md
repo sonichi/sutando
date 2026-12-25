@@ -132,6 +132,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`discord_context_policy.py`** — Alias of `policy.context.discord` (phase-1a restructure); one transition window.
 - **`discord_delivery_provider.py`** — Alias of `channels.discord.delivery_provider` (phase-1a restructure); one transition window.
 - **`discord_http.py`** — Alias of `channels.discord.http` (phase-1a restructure); one transition window.
+- **`discord_one_try.py`** — One post to Discord is tried once.
 - **`discord_post_gate.py`** — Alias of `channels.discord.post_gate` (phase-1a restructure); one transition window.
 - **`discord_proactive_send.py`** — Send-leg of proactive text delivery through the shared DeliveryProvider.
 - **`discord_reader.py`** — Alias of `channels.discord.reader` (phase-1a restructure); one transition window.
@@ -353,9 +354,11 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`tmux_probe.py`** — Tri-state tmux session probe shared by every core-liveness reader.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
 - **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
+- **`tried_time.py`** — How long a message has been tried: the one rule for every sender that gives a message up after some time.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.
+- **`unsent_message.py`** — What becomes of a chat message that did not go out whole: the one rule for the Slack, Telegram and Discord bridges.
 - **`url-scheme.ts`** — Scheme normalization for URLs handed to Chrome via AppleScript.
 - **`util_paths.py`** — Resolve personal-asset paths with private-dir-first lookup.
 - **`util_paths.ts`** — TypeScript twin of src/util_paths.py — personal-asset path resolution.

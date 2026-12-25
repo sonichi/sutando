@@ -109,7 +109,8 @@ class DeliveryCore:
             spent = (isinstance(exc, ProviderBoundedRefused)
                      and self.backend.attempts(item_id) + 1 >= exc.attempts)
             return (DeliveryOutcome.NOT_DELIVERED, None, None,
-                    spent or isinstance(exc, ProviderPermanentRefused), str(exc))
+                    getattr(exc, "reason", "") if isinstance(exc, ProviderPermanentRefused)
+                    else "permanent-refusal" if spent else "", str(exc))
 
     def _reconcile(self, item_id: str, payload: bytes, key: str):
         """Resolve a prior ambiguity, or None when reconciliation resolved
@@ -187,7 +188,7 @@ class DeliveryCore:
                     outcome = DeliveryOutcome.NOT_DELIVERED
         # The ceiling rides WITH the completion: parking after the claim
         # is released lets a successor confirm in the gap.
-        terminal = {"terminal_reason": "permanent-refusal"} if permanent else {}
+        terminal = {"terminal_reason": permanent} if permanent else {}
         self._complete(token, outcome, destination=destination, ref=ref, **terminal)
         return DrainResult(status=DrainStatus.ATTEMPTED, outcome=outcome,
                            provider_ref=ref, detail=detail)

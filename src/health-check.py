@@ -9434,6 +9434,35 @@ def _park_reason_tally(kept) -> str:
     return ", ".join(f"{n} {r}" for r, n in sorted(counts.items()))
 
 
+def check_message_marks() -> dict:
+    """The Slack, Telegram and Discord bridges note each send on disk, flushed, before they post it. Where that fails they
+    hold every message back, for up to a day, and only then say that they could not deliver it."""
+    results = WORKSPACE_DIR / "results"
+    if not results.is_dir():
+        return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
+    from proactive_recovery import try_a_mark
+    why, sure, links, locks = try_a_mark(results)
+    if not why and links and not locks:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"not sure: {results} is on a disk that has no file locks. The bridges send as usual, but if two of "
+                          "them run at once, one may take the other's mark away, and after a crash a message may come twice"}
+    if not why and links and (sure or os.name == "nt"):
+        return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
+    if not why and not links:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that has no links. The bridges answer as usual, and note a send the "
+                          "second way, by creating its mark. Messages of their own, reminders for example, wait: claiming "
+                          "one needs a link" + ("" if sure or os.name == "nt" else ". After a power cut an answer may come twice")}
+    if not why:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that cannot flush folders, as some network folders. The bridges send as "
+                          "usual, but after a power cut a message may come twice"}
+    return {"name": "message-marks", "status": "warn",
+            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). The disk may "
+                      "be full, read-only or damaged, or a process hangs with the lock of the marks; each message waits up to a day and is then "
+                      "kept in results/undelivered/"}
+
+
 def check_proactive_quarantine() -> dict:
     """Report proactive bodies that were SAVED from deletion and then forgotten.
 
@@ -10512,7 +10541,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
     # On EACCES glob yields nothing and is_dir() either answers False or raises,
     # by version; iterdir raises on all, and only ENOENT means "nothing to park".
     try:
-        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox"))
+        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox")
+                       and not p.name.startswith(".outbox-result-files"))       # each answer names its own
     except FileNotFoundError:
         roots = []
     except OSError as exc:
@@ -10543,6 +10573,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             continue
         for d in outbox.list_items(root, status="PARKED"):
             iid = str(d.get("item_id") or "?")
+            if d.get("item_id") and outbox.closed_without_it(root, iid):
+                continue
             gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
             parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
         for d in outbox.list_items(root, status="QUEUED"):
@@ -14288,6 +14320,9 @@ def run_all_checks() -> list[dict]:
             except OSError:
                 pass
 
+        if name == "slack-bridge" and status == "ok" and (WORKSPACE_DIR / "state" / "slack-may-post-twice.txt").exists():
+            status, detail = "warn", ("the installed slack_sdk may post a message twice after a cut connection; "
+                                      "install the version the bridge knows, or report it")
         _bridge_row = {"name": name, "status": status, "detail": detail}
         if bridge_veto:
             _bridge_row["restart_veto"] = bridge_veto
@@ -14401,6 +14436,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
+    checks.append(check_message_marks())
     checks.append(check_stranded_destined_proactive())
     checks.append(check_stale_proactive_backlog())
     checks.append(check_task_watcher())

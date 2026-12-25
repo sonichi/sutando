@@ -39,6 +39,8 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/result_disposal.py
     packages/ag2-sparrow/ag2_sparrow/dedup_recovery.py
     packages/ag2-sparrow/ag2_sparrow/dotspace.py
+    packages/ag2-sparrow/ag2_sparrow/ag2space_links.py
+    packages/ag2-sparrow/ag2_sparrow/tried_time.py
     packages/ag2-sparrow/ag2_sparrow/lane_dedupe.py
     packages/ag2-sparrow/ag2_sparrow/file_lock.py
     packages/ag2-sparrow/ag2_sparrow/workspace_lock.py

@@ -9,14 +9,15 @@ is never blindly resent as if it had cleanly failed.
 
 Receipt -> exception mapping (send_failure_policy speaks exceptions):
 
-  OUTCOME_UNKNOWN -> send_failure_policy.UnconfirmedDelivery — transient
-                     WITH CAP: the retry stays visible to the bridge's
-                     attempt budget, bounded, then parks loudly.
+  OUTCOME_UNKNOWN -> send_failure_policy.UnconfirmedDelivery — it may have
+                     arrived, so the bridge puts the message away and
+                     says so once; it is not sent again.
   NOT_DELIVERED   -> ProviderSendFailed (permanent by default): Discord
                      answered and said no; a retry does not change a 4xx.
 """
 from __future__ import annotations
 
+import errno
 import json
 import sys
 from pathlib import Path
@@ -41,6 +42,7 @@ def deliver_text(provider, channel_id, text: str, item_id: str, chunker) -> int:
     is not CONFIRMED; the idempotency key is per-chunk so a caller's bounded
     retry re-offers the same chunk identity, never a new one."""
     from ag2_sparrow.delivery_core.contract import DeliveryOutcome as CO
+    from channels.discord.client import NEVER_LEFT
 
     sent = 0
     for i, chunk in enumerate(chunker(text)):
@@ -51,6 +53,8 @@ def deliver_text(provider, channel_id, text: str, item_id: str, chunker) -> int:
             raise UnconfirmedDelivery(
                 f"chunk {i + 1} unconfirmed: {receipt.detail} "
                 f"(after {sent} confirmed chunk(s))")
+        if receipt.outcome is not CO.CONFIRMED and not sent and receipt.detail == NEVER_LEFT:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, NEVER_LEFT)
         if receipt.outcome is not CO.CONFIRMED:
             raise ProviderSendFailed(
                 f"chunk {i + 1} refused: {receipt.detail}", sent)

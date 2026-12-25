@@ -39,6 +39,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'possible_repeat_of',
 	'wake_episode',
 	'recent_tasks',
+	'blocked_answer',
 	'owner_rules',
 	'thread_root',
 	'source_room_id',
