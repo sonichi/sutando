@@ -7,6 +7,8 @@ A bridge says how many parts a person can already see and what went wrong; `fate
 - NO_CONNECTION: it surely never left. It is tried again for up to a day.
 - REFUSED: the server said no. It is tried again for ten minutes.
 
+Neither ends before TRIES_MIN tries: a computer that slept through the time has not tried.
+
 The two times hold for the answers and the own messages of Slack and Telegram. Discord keeps its earlier ones: a
 forwarded answer of which nothing went out is tried for a day, an own message as `send_failure_policy` says.
 
@@ -34,6 +36,7 @@ from proactive_routing import proactive_filename
 RETRY_FOR_S = 24 * 3600.0
 RETRY_PAUSE_MAX_S = 300.0
 REFUSED_FOR_S = 600.0
+TRIES_MIN = 5
 
 
 class Fate(str, Enum):
@@ -84,20 +87,20 @@ def may_try_again(what: Fate) -> bool:
 
 
 class Tries:
-    """How long each message has failed in the same way, for a bridge whose sends are in no outbox. Kept in memory: a
-    restart starts the time again, and never sends a message that may have arrived."""
+    """How long and how often each message has failed in the same way, for a bridge whose sends are in no outbox. Kept
+    in memory: a restart starts both again, and never sends a message that may have arrived."""
 
     def __init__(self):
         self._since: dict = {}
 
     def over(self, key: str, what: Fate, now: Optional[float] = None) -> bool:
-        """Whether a message that may be tried again has been, for as long as it is worth."""
+        """Called after each failed try: whether the message was tried for as long and as often as it is worth."""
         now = time.time() if now is None else now
-        kind, since = self._since.get(key, (None, now))
+        kind, since, tries = self._since.get(key, (None, now, 0))
         if kind is not what:
-            since = now
-        self._since[key] = (what, since)
-        return now - since >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
+            since, tries = now, 0
+        self._since[key] = (what, since, tries + 1)
+        return tries + 1 >= TRIES_MIN and now - since >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
 
     def forget(self, key: str) -> None:
         self._since.pop(key, None)

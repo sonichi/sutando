@@ -328,6 +328,24 @@ class Chat:
                 self.assertIn("The answer", self.kept()[0])
                 self.assertEqual(self.left(), [])
 
+    def test_a_computer_that_slept_through_the_time_tries_again(self):
+        """One failed try, three days asleep, one more failed try: the next one works, and it arrives once."""
+        for error in (self.refusal(), OFFLINE):
+            failed = []
+
+            def broken(kind, what, error=error, failed=failed):
+                if what != "The answer" or len(failed) >= 2:
+                    return None
+                failed.append(1)
+                if len(failed) == 1:
+                    self.now, self.end = self.now + 3 * 86400, self.end + 3 * 86400
+                return error
+
+            def check(own, error=error, failed=failed):
+                self.assertEqual((self.said(), len(failed), self.kept(), self.left()), (["The answer"], 2, [], []), repr(error))
+                failed.clear()
+            self.both("The answer", broken, check, 1200)
+
     def setUp(self):
         super().setUp()
         self.start = self.now
@@ -473,6 +491,19 @@ class Rule(unittest.TestCase):
         loop = urllib.error.URLError("x")
         loop.reason = loop
         self.assertFalse(um.never_connected(loop))
+
+    def test_a_message_ends_after_its_time_and_five_tries(self):
+        refused, offline = um.Fate.REFUSED, um.Fate.NO_CONNECTION
+        for what, limit in ((refused, um.REFUSED_FOR_S), (offline, um.RETRY_FOR_S)):
+            quick = um.Tries()
+            self.assertEqual([quick.over("m", what, t) for t in (0, 1, 2, 3, 4, limit - 1, limit)], [False] * 6 + [True])
+            rare = um.Tries()
+            self.assertEqual([rare.over("m", what, n * 3 * 86400) for n in range(5)], [False] * 4 + [True], "nor for ever")
+        both = um.Tries()
+        self.assertEqual([both.over("m", w, n * 86400) for n, w in enumerate([refused] * 4 + [offline] * 5)], [False] * 8 + [True],
+                         "another reason counts from its own first try")
+        both.forget("m")
+        self.assertFalse(both.over("m", offline, 90 * 86400))
 
     def test_a_kept_message_never_replaces_another_and_a_failure_loses_nothing(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
