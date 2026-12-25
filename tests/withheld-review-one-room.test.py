@@ -303,7 +303,7 @@ class OneRoom(unittest.TestCase):
             gw._retry_withheld_reviews()
         said = [p["body"] for where, p in posted if where == "/v1/results"]
         self.assertEqual((len(said), len(posted)), (2, 2), posted)
-        self.assertTrue(all("Kept private" in words for words in said), said)
+        self.assertTrue(all("Kept private" in words and "write again" not in words for words in said), said)
         self.assertFalse(path.exists(), "still open")
         self.assertTrue((path.parent / "archive" / path.name).exists())
 
@@ -423,7 +423,9 @@ class OneRoom(unittest.TestCase):
         "a server error": ([(502, {"error": "send failed"})], "UUUUUU"), "taken without an id": (["no id"], "UUUUUU"),
         "stopped in the middle": ([("posted", Stopped())], "UUUUUU"), "the room was upgraded": ([UPGRADED], "UUUUUU"),
         "not in the room, for good": ([PLAIN] * 99, "UUUUUU"), "surely not in the room, for good": ([PROVED] * 99, "FFFFUU"),
-        "may not write there": ([MAY_NOT], "FFFFUU"), "no connection for hours": ("offline", "FFFFUU"),
+        "may not write there": ([MAY_NOT], "FFFFUU"), "no connection for hours": ("offline", "PPPPUU"),
+        "no connection for days": ("days", "FFFFUU"), "no answer, and 200 newer entries": ("full", "UUUUUU"),
+        "no answer, sent again by hand, no answer": ("again", "UUUUUU"),
         "asleep for hours": ("sleep", "PPPPUU"), "the bridge off for hours": ("off", "PPPPUU"),
         "the clock set back": ("back", "PPPPUU"), "the clock set forward": ("forward", "PPPPUU")}
 
@@ -435,6 +437,63 @@ class OneRoom(unittest.TestCase):
                     with self.subTest(card=card, state=state, next=name):
                         self.setUp()
                         self.release_meets(card, before, there, event, ends[column])
+
+    def release_told(self):
+        """A release without a card that got no answer, and whose owner has read the line about it."""
+        self.answers = [PLAIN] * 5
+        self.scan()
+
+        def gateway(_method, _where, payload=None, **_kw):
+            if payload.get("op") == "message":
+                raise TimeoutError("timed out")
+            return {"ok": True}
+        for p in (mock.patch.object(gw, "_tier_for", lambda *_a: "owner"), mock.patch.object(gw, "_req", gateway)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertTrue(gw._handle_review_decision({
+            "task": f"No {self.record()['review_id']}", "channel_id": OWNER_DM, "user_id": OWNER,
+            "access_tier": "owner", "id": "reply-1"}))
+        self.beats(60, 10)
+        (key, entry), = [(k, e) for k, e in gw._load_lost_replies().items() if e.get("release")]
+        self.assertTrue(gw._change_lost_replies({key: {
+            "gave_up_at": entry["gave_up_at"], "run": entry["run"], "state": gw._NOTICE_TOLD}}))
+        self.now += 1000
+
+    def test_the_first_answer_says_when_there_will_be_another(self):
+        for card in (True, False):
+            with self.subTest(card=card):
+                self.setUp()
+                self.answers = [] if card else [PLAIN] * 5
+                self.scan()
+                said = []
+                with mock.patch.object(gw, "_tier_for", lambda *_a: "owner"), mock.patch.object(gw, "_publish_review", lambda *_a: False), \
+                        mock.patch.object(gw, "_req", lambda _m, where, payload=None, **_k: said.append((where, payload["body"])) or {"ok": True}):
+                    gw._handle_review_decision({"task": f"No {self.record()['review_id']}", "channel_id": OLD if card else OWNER_DM,
+                                                "user_id": OWNER, "access_tier": "owner", "id": "reply-1"})
+                    gw._retry_withheld_reviews()
+                (answer,) = [body for where, body in said if where == "/v1/results"]
+                self.assertEqual(answer.endswith("room is pending. I'll write again only if it doesn't arrive."), not card, answer)
+
+    def releases_owed(self):
+        return [e for e in self.notices() if e.get("release")]
+
+    def test_a_release_that_was_told_is_not_told_again_once_the_list_is_full(self):
+        self.release_told()
+        self.beats(60, 10)
+        self.assertEqual(self.releases_owed(), [], "told once")
+        self.assertTrue(gw._change_lost_replies({
+            f"task-{n}": {"gave_up_at": self.now, "state": gw._NOTICE_TOLD} for n in range(gw.LOST_REPLIES_KEPT)}))
+        self.beats(60, 10)
+        self.assertEqual(self.releases_owed(), [], "and only once")
+
+    def test_a_release_sent_again_by_hand_that_is_lost_again_is_told_again(self):
+        self.release_told()
+        root = gw._withheld_outbox().backend.root
+        (item,) = gw.list_items(root)
+        self.assertEqual(item["status"], "PARKED")
+        gw.requeue_item_with_epoch(root, item["item_id"])
+        self.beats(60, 10)
+        self.assertEqual(len(self.releases_owed()), 1)
 
     def beats(self, seconds, step=1):
         for _ in range(int(seconds / step)):
@@ -480,6 +539,26 @@ class OneRoom(unittest.TestCase):
                 self.answers = [self.OFFLINE] * 9999
                 self.beats(3 * 3600, 300)
                 self.answers = []
+            if event == "days":
+                self.answers = [self.OFFLINE] * 9999
+                self.beats(30 * 3600, 900)
+                self.answers = []
+            if event in ("full", "again"):
+                self.answers = [self.LOST] * 2
+                self.beats(400, 10)             # also over the claim of a stopped process
+                first = [(k, e) for k, e in gw._load_lost_replies().items() if e.get("release")]
+                self.assertEqual(len(first), 0 if card else 1)
+                gw._change_lost_replies({k: {"gave_up_at": e["gave_up_at"], "run": e["run"], "state": gw._NOTICE_TOLD}
+                                         for k, e in first})
+                if event == "full":
+                    self.now += 10
+                    gw._change_lost_replies({f"task-{n}": {"gave_up_at": self.now, "state": gw._NOTICE_TOLD}
+                                             for n in range(gw.LOST_REPLIES_KEPT)})
+                else:
+                    root = gw._withheld_outbox().backend.root
+                    (item,) = gw.list_items(root)
+                    self.assertTrue(gw.requeue_item_with_epoch(root, item["item_id"], reset_attempts=True)[1])
+                    self.answers = [self.LOST]
             if event in ("back", "forward"):
                 self.set = 2 * 3600 * (1 if event == "forward" else -1)
             self.now += {"sleep": 3 * 3600, "off": 3 * 3600, "forward": 2 * 3600, "back": -2 * 3600}.get(
@@ -500,7 +579,7 @@ class OneRoom(unittest.TestCase):
             self.assertEqual(about, [])
             self.assertIn({"P": "Published to", "U": "could not be confirmed", "F": "publication failed"}[end], shown[-1])
         else:
-            self.assertEqual([e["sure"] for e in about], {"P": [], "U": [False], "F": [True]}[end])
+            self.assertEqual([e["sure"] for e in about], [] if event == "full" else {"P": [], "U": [False], "F": [True]}[end])
             for entry in about:
                 self.assertTrue(gw._lost_notice_text([entry], self.now, lambda _r: False, OWNER_DM).startswith(
                     f"I couldn't {'get' if end == 'F' else 'confirm that'} the result you released from review `wr_"))

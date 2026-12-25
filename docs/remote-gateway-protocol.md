@@ -1237,8 +1237,8 @@ again, and no read the bridge may use returns a mark it could put into the event
   - A review that an older version may have sent ends the same way at the update.
   - The result itself stays withheld and is settled. If the new room surely refuses too, the review is logged as
     `DROPPED` and the owner is told that it did not arrive. Any other failure keeps the result for the next pass.
-  - A release (`No`) that is not confirmed, or fails, shows in the review's card; without a known card the owner gets
-    one line.
+  - A release (`No`) waits up to a day for a connection, like a reply. One that is not confirmed, or fails, shows in the
+    review's card; without a known card the owner gets one line for each time it was sent (`release_told` on the record).
 - **A message about a task** is named `proactive-about-<task id>--<ts>.txt`
   (`proactive_routing.about_task_filename`). In the task's own room it posts in the task's
   thread: an ask already in a thread keeps that thread's root, a top-level ask is rooted at

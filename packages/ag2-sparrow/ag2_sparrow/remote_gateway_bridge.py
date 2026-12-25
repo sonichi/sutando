@@ -1495,17 +1495,19 @@ def _publish_review(path: Path, record: dict) -> bool:
         event_id = current.get("release_event_id")
         if isinstance(event_id, str) and event_id:
             return _commit_landed(path, record, current)
-        _tell_release_not_there(record, claim, False)
+        if _tell_release_not_there(record, claim, False, int(item.get("resend_epoch") or 0)):
+            team_result_guard.update_record(path, record, expect=version)
         if f"no-receipt:{item_id}" not in _REFUSED_REVIEW_PUBLICATIONS:
             _REFUSED_REVIEW_PUBLICATIONS.add(f"no-receipt:{item_id}")
             _log(f"withheld review {path.stem}: the outbox marks the release delivered but no "
                  "event id was recorded; it is left pending for the owner, not marked published")
         return False
     if item.get("status") == "PARKED":
-        _tell_release_not_there(record, claim, item.get("reason") in _DEFINITE_PUBLISH_FAILURES)
+        told = _tell_release_not_there(record, claim, item.get("reason") in _DEFINITE_PUBLISH_FAILURES,
+                                       int(item.get("resend_epoch") or 0))
         if item.get("reason") in _DEFINITE_PUBLISH_FAILURES:
             return _record_publish_failure(path, record, version, item.get("reason"))
-        if not record.get("publish_parked"):
+        if told or not record.get("publish_parked"):
             record.update({"publish_parked": str(item.get("reason")), "card_resolution_pending": True})
             if not team_result_guard.update_record(path, record, expect=version):
                 _stale_review_write(path, "parked publication")
@@ -1518,14 +1520,19 @@ def _publish_review(path: Path, record: dict) -> bool:
     return False
 
 
-def _tell_release_not_there(record: dict, claim, surely: bool) -> None:
-    """A review with a card shows there what became of its release; without one the owner gets one line."""
-    key = f"{record.get('review_id')}.release"
-    if record.get("dm_unconfirmed") and not _kept_lost(key, claim):
+def _tell_release_not_there(record: dict, claim, surely: bool, epoch: int = 0) -> bool:
+    """A review with a card shows there what became of its release; without one the owner gets one line, once for
+    each time it was sent (`epoch`). Whether `record` was changed: it remembers that, the list forgets old entries."""
+    key, run = f"{record.get('review_id')}.release", f"{claim}.{epoch}"
+    if not record.get("dm_unconfirmed") or record.get("release_told") == run:
+        return False
+    if not _kept_lost(key, run):
         _keep_lost(key, {
             "own": True, "release": str(record.get("review_id") or ""), "sure": surely, "room_id": "", "event_id": "",
-            "gave_up_at": time.time(), "run": claim, "agent": _reenroll_identity(),
+            "gave_up_at": time.time(), "run": run, "agent": _reenroll_identity(),
             "owner": str(record.get("owner") or ""), "written": None}, f"withheld review {key}: may not have arrived")
+    record["release_told"] = run
+    return True
 
 
 def _commit_landed(path: Path, record: dict, current: dict) -> bool:
@@ -1812,7 +1819,10 @@ def _claim_review_decision(task: dict, path: Path, updates: dict) -> "dict | Non
             "changed; please reply again."))
         claimed = None
     if claimed is not None and claimed.get("dm_unconfirmed"):
-        _queue_review_control_result(task, body=_resolved_review_body(claimed))     # no card is known to show it
+        body = _resolved_review_body(claimed)       # no card is known to show it, nor how a release ends
+        if claimed.get("status") == "publish_pending":
+            body += " I'll write again only if it doesn't arrive."
+        _queue_review_control_result(task, body=body)
     _queue_review_control_result(task)
     return claimed
 
@@ -11962,8 +11972,7 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                  blocked=lambda *a: _answer_blocked(*a),
                                                  **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
-            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
-                                else RetrySchedule() if withheld else REPLY_RETRY,
+            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=(_relay_in_place_of if relay else None if withheld or proactive or file
                                                  else _blocked_in_place_of), marks_refused=relay, dates_unclear=withheld or proactive),

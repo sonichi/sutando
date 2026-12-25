@@ -744,9 +744,9 @@ class OutageTest(unittest.TestCase):
         ((_room, text),) = self.server.dms
         self.assertIn("I couldn't get one of my answers", text)
 
-    def test_sends_no_server_recognises_keep_the_short_window(self):
-        self.assertEqual(gw._delivery_core("withheld").backend.retry_schedule, outbox.RetrySchedule())
-        self.assertEqual(gw._delivery_core("proactive").backend.retry_schedule, outbox.REPLY_RETRY)
+    def test_room_messages_outlast_an_outage_too_and_other_senders_keep_the_short_window(self):
+        for lane in ("withheld", "proactive"):
+            self.assertEqual(gw._delivery_core(lane).backend.retry_schedule, outbox.REPLY_RETRY)
         self.assertEqual(outbox.RetrySchedule().window_s, 600.0)
 
 
