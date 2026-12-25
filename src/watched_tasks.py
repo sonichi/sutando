@@ -41,8 +41,8 @@ def mark_path(state_dir: Path, task_id: str) -> Path:
 
 
 def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None) -> "bool | None":
-    """Whether the task is of a message that was only read; None when it has no mark and its file (`path`, else the
-    one found) cannot be read. A sender goes on only at False."""
+    """Whether the task is of a message that was only read; None when it has no mark and its own file (`path`, else
+    the one found) is there and cannot be read. No such file is False. A sender goes on only at False."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -50,7 +50,10 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
         pass
     except (OSError, ValueError):
         return True
-    path = path or find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    try:
+        path = path or find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    except OSError:         # a folder's fault, not this task's: as where no such file is found
+        path = None
     if path is None:
         return False
     try:

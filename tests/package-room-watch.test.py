@@ -596,6 +596,111 @@ class HostResults(Base):
                 self.assertEqual(self.sent(), [])
                 (self.m.TASKS_DIR / f"{tid}.txt").unlink(missing_ok=True)
 
+    PLAIN = {k: v for k, v in WATCHED.items() if k not in ("watch_mode", "room_watch", "sender_may_ask")}
+
+    def plain(self, tid, state="readable", where="."):
+        """An ordinary task, its file live or archived; `state` "unreadable" or "none" for no file at all."""
+        self.assertTrue(self.m._write_task({**self.PLAIN, "id": tid, "task": "hi", "source_message_id": f"${tid}"}))
+        path = self.m.TASKS_DIR / f"{tid}.txt"
+        if where != ".":
+            home = self.m.TASKS_DIR / where
+            home.mkdir(parents=True, exist_ok=True)
+            path = path.rename(home / path.name)
+        if state == "unreadable":
+            path.chmod(0)
+            self.addCleanup(lambda: path.exists() and path.chmod(0o600))
+        elif state == "none":
+            path.unlink()
+        return path
+
+    def held(self):
+        spec = importlib.util.spec_from_file_location("holds", REPO / "src" / "owner_private_holds.py")
+        holds = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(holds)
+        with mock.patch.object(holds, "status_path", lambda name, ws: self.m._STATE / name):
+            return {what: age for what, age, why in holds.held(self.ws, self.now) if why == self.m.TASK_UNREADABLE}
+
+    def test_a_message_about_a_task_that_cannot_be_read_waits_and_no_other_does(self):
+        names = {}
+        for n, (state, where, to) in enumerate((("unreadable", ".", "ag2space"), ("unreadable", "archive/2026-12", "ag2space"),
+                                                ("unreadable", ".", "discord"), ("readable", ".", "ag2space"),
+                                                ("readable", "archive/2026-12", "ag2space"), ("none", ".", "ag2space"))):
+            tid = f"task-say{n}"
+            self.plain(tid, state, where)
+            name = (ABOUT % (tid, 1_700_000_000_000 + n)).replace("to-ag2space", f"to-{to}")
+            names[name] = state == "unreadable"
+            (self.m.RESULTS_DIR / name).write_text(f"[channel: {ROOM}]\n{self.SAID} {n}")
+        (self.m.RESULTS_DIR / "proactive-1.to-ag2space.txt").write_text(f"[channel: {ROOM}]\n{self.SAID} plain")
+        read, real = [], Path.read_text
+
+        def seen(path, *a, **k):
+            read.append(path.name)
+            return real(path, *a, **k)
+        with mock.patch.object(self.m, "PROACTIVE_DISPATCH_GATE", None, create=True), \
+                mock.patch.object(self.m, "_proactive_dispatch_veto", lambda *a: None), mock.patch.object(Path, "read_text", seen):
+            said = [body for _, body in self.sent()]
+        self.assertEqual(sorted(s[-1] for s in said), ["3", "4", "5", "n"], "no such file is no reason to wait")
+        for name, waits in names.items():
+            self.assertEqual(((self.m.RESULTS_DIR / name).exists(), name in read), (waits, not waits), "held unread and unclaimed: " + name)
+        self.assertEqual(set(self.held()), {n for n, waits in names.items() if waits}, "and the health check names each")
+
+    def test_a_held_message_goes_out_once_its_task_can_be_read_and_is_set_aside_after_a_day(self):
+        path = self.plain("task-late", "unreadable")
+        name = ABOUT % ("task-late", 1_700_000_000_000)
+        waiting = self.m.RESULTS_DIR / name
+        waiting.write_text(f"[channel: {ROOM}]\n{self.SAID}")
+        for _ in range(3):
+            self.assertEqual((self.sent(), waiting.exists()), ([], True))
+            self.now += 1800
+        path.chmod(0o600)
+        with mock.patch.object(self.m, "_proactive_dispatch_veto", lambda *a: None):
+            self.assertEqual((self.sent(), self.held()), ([(ROOM, self.SAID)], {}))
+        path.chmod(0)
+        waiting.write_text(f"[channel: {ROOM}]\nAnother {self.SAID}")
+        for half_hours in range(47):
+            self.assertEqual((self.sent(), waiting.exists()), ([], True), half_hours)
+            self.now += 1800
+            self.m._UNREADABLE_HELD.clear()         # a restart in between keeps the day
+        self.now += 1800
+        self.assertEqual((self.sent(), waiting.exists(), self.held()), ([], False, {}))
+        aside, = self.m.UNDELIVERABLE_RESULTS_DIR.glob("proactive-about-task-late*")
+        self.assertIn(self.SAID, aside.read_text())
+
+    def test_a_result_whose_task_cannot_be_read_waits_alone_and_is_set_aside_after_a_day(self):
+        for where in (".", "archive/2026-12"):
+            with self.subTest(where=where):
+                self.setUp()
+                self.plain("task-dark", "unreadable", where)
+                self.plain("task-next")
+                dark, after = (self.m.RESULTS_DIR / f"{t}.txt" for t in ("task-dark", "task-next"))
+                dark.write_text(self.SAID)
+                after.write_text("an ordinary answer")
+                self.m._post_ready_results({"task-dark", "task-next"})
+                self.assertEqual([r["id"] for r in self.gw.results], ["task-next"], "the next answer of the room does not wait")
+                self.assertEqual((dark.exists(), set(self.held())), (True, {"result task-dark"}))
+                for _ in range(48):
+                    self.now += 1800
+                    self.m._post_ready_results({"task-dark"})
+                self.assertEqual((dark.exists(), len(self.gw.results), self.held()), (False, 1, {}))
+                self.assertEqual(len(list(self.m.UNDELIVERABLE_RESULTS_DIR.glob("task-dark*"))), 1)
+
+    def test_an_orphaned_result_whose_task_cannot_be_read_is_told(self):
+        self.plain("task-lost", "unreadable")
+        result = self.m.RESULTS_DIR / "task-lost.txt"
+        result.write_text(self.SAID)
+        self.orphan("task-lost", result)
+        entry = json.loads(self.m._private_holds_file().read_text())["result task-lost"]
+        self.assertEqual((entry["reason"], self.gw.results, result.exists()), (self.m.TASK_UNREADABLE, [], True))
+
+    def test_a_day_counts_from_when_the_task_could_not_be_read(self):
+        """Held for another reason before, or long ago: that time does not count."""
+        self.m._note_private_hold("x", "its room is not private")
+        self.now += 90_000
+        self.m._note_private_hold("x", "its room is not private")
+        self.assertFalse(self.m._held_as_unreadable("x"))
+        self.now += 90_000                          # not looked at for a day
+        self.assertFalse(self.m._held_as_unreadable("x"))
+
     def test_a_watched_message_that_cannot_be_noted_as_one_is_not_queued(self):
         (self.m._STATE / "watched-tasks").write_text("in the way")
         self.assertEqual((self.serve("ask Robin"), self.task_files()), ("dropped", []))
