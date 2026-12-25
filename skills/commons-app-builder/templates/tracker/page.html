@@ -139,7 +139,8 @@
   let busy = false, snapshot = null;
   // A create that answered "unknown" and whose row never showed up: creating stays off, since
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
-  let unsure = false, watch = null;
+  // settled: that row did show up after the wait, so the save's error text is out of date.
+  let unsure = false, watch = null, settled = false;
   const UNSURE = "We couldn't confirm the item was saved. Reload to check.";
 
   // Resolved into locals and returned, so an older overlapping render cannot overwrite a newer
@@ -164,7 +165,8 @@
     const late = setTimeout(() => ok(none), ms);
     call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
   });
-  // Each person is looked up once, and a page asking too fast is told so: wait, then go on.
+  // Each person is looked up once. Asked too fast, wait and go on; anything else that is not about
+  // permission concerns that one row, which is nobody's for this draw.
   const ids = new Map();
   const identify = async (cell) => {
     const key = String(cell);
@@ -172,7 +174,9 @@
       try {
         ids.set(key, (await art.personId(cell)) || null);   // null: they left the room
       } catch (e) {
-        if (!left || !/too many/i.test(String((e && e.message) || e))) throw e;
+        const why = String((e && e.message) || e);
+        if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
+        if (!left || !/too many|rate limit/i.test(why)) return null;
         await pause(1000);
       }
     }
@@ -193,7 +197,7 @@
       return answer;
     })();
     pending = call;
-    call.then((a) => { if (pending === call) pending = null; if (a === 'yes' && !asking) redraw(); });
+    call.then((a) => { if (pending === call) pending = null; if (a !== 'yes') return; if (watch && snapshot) watch(snapshot); if (!asking) redraw(); });
     return call;
   };
   const ask = async (wait) => {
@@ -320,6 +324,7 @@
           if (busy) return;
           busy = true;
           failure = null;
+          settled = false;
           b.disabled = true;
           // try/finally: a rejected write must still clear busy, or every control stays dead.
           let r = { ok: false, reason: '' };
@@ -364,7 +369,8 @@
   };
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
-  try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+  // A change that came while the read was on its way is newer than what the read brings.
+  try { const first = await db.read(id); if (!generation) await render(first); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
@@ -378,6 +384,7 @@
         if (waiting) return done(row);
         if (!row) return;
         unsure = false;
+        settled = true;
         if (late) late(row);
         if (snapshot) render(snapshot);
       };
@@ -387,7 +394,7 @@
         for (const row of snap.rows) {
           if (before.has(row.id) || !same(row)) continue;
           try {
-            const who = await art.personId(row.cells['Created by']);
+            const who = await identify(row.cells['Created by']);
             if (who && art.me && who === art.me.id) return end(row);
           } catch (e) { return; }
         }
@@ -409,6 +416,7 @@
     const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
     failure = null;
+    settled = false;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
@@ -431,7 +439,7 @@
       // is gone, so Add stays disabled.
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok && !unsure) fail('bad', r.reason || 'The item was not saved.');
+    if (!r.ok && !unsure && !settled) fail('bad', r.reason || 'The item was not saved.');
   };
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();

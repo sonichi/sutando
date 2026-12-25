@@ -113,7 +113,8 @@
   let titleProp = null, myRow = null, consentKnown = false, busy = false, snapshot = null;
   // A create that answered "unknown" and whose row never showed up: creating stays off, since
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
-  let unsure = false, watch = null;
+  // settled: that row did show up after the wait, so the save's error text is out of date.
+  let unsure = false, watch = null, settled = false;
   const UNSURE = "We couldn't confirm your vote was saved. Reload to check.";
   // A new vote this page saved: every choice stays off until it is drawn, since another choice
   // pressed before then would add a second vote. votedId: that vote's row id, when createRow gave one.
@@ -155,7 +156,8 @@
     const late = setTimeout(() => ok(none), ms);
     call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
   });
-  // Each person is looked up once, and a page asking too fast is told so: wait, then go on.
+  // Each person is looked up once. Asked too fast, wait and go on; anything else that is not about
+  // permission concerns that one row, which is nobody's for this draw.
   const ids = new Map();
   const identify = async (cell) => {
     const key = String(cell);
@@ -163,7 +165,9 @@
       try {
         ids.set(key, (await art.personId(cell)) || null);   // null: they left the room
       } catch (e) {
-        if (!left || !/too many/i.test(String((e && e.message) || e))) throw e;
+        const why = String((e && e.message) || e);
+        if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
+        if (!left || !/too many|rate limit/i.test(why)) return null;
         await pause(1000);
       }
     }
@@ -184,7 +188,7 @@
       return answer;
     })();
     pending = call;
-    call.then((a) => { if (pending === call) pending = null; if (a === 'yes' && !asking) redraw(); });
+    call.then((a) => { if (pending === call) pending = null; if (a !== 'yes') return; if (watch && snapshot) watch(snapshot); if (!asking) redraw(); });
     return call;
   };
   const ask = async (wait) => {
@@ -345,6 +349,7 @@
         const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
         busy = true;
         failure = null;
+        settled = false;
         lockChoices();
         const comment = $('comment').value.trim();
         let r = { ok: false, reason: '' };
@@ -401,7 +406,7 @@
           if (snapshot) await render(snapshot);
           else unlockChoices();
         }
-        if (!r.ok) { if (!unsure) fail('bad', r.reason || 'Your vote was not saved.'); }
+        if (!r.ok) { if (!unsure && !settled) fail('bad', r.reason || 'Your vote was not saved.'); }
         else if (commentResult && !commentResult.ok) {
           fail('warn', 'Your vote was saved, but the comment was not: ' +
             (commentResult.reason || 'refused') + '. Your text is still in the box.');
@@ -434,7 +439,8 @@
   };
 
   db.onChange(id, render);
-  try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+  // A change that came while the read was on its way is newer than what the read brings.
+  try { const first = await db.read(id); if (!generation) await render(first); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
@@ -448,6 +454,7 @@
         if (waiting) return done(row);
         if (!row) return;
         unsure = false;
+        settled = true;
         if (late) late(row);
         if (snapshot) render(snapshot);
       };
@@ -457,7 +464,7 @@
         for (const row of snap.rows) {
           if (before.has(row.id) || !same(row)) continue;
           try {
-            const who = await art.personId(row.cells['Created by']);
+            const who = await identify(row.cells['Created by']);
             if (who && art.me && who === art.me.id) return end(row);
           } catch (e) { return; }
         }
@@ -475,6 +482,7 @@
     const target = myRow ? myRow.id : null;          // fixed now; a retry never moves it
     busy = true;
     failure = null;
+    settled = false;
     refreshSaveComment();
     let res = { ok: false, reason: '' };
     try {

@@ -2240,7 +2240,8 @@ const fakeTimers = () => {
     // most: stop once the next timer is further away than this.
     drain: async (between, most = Infinity) => {
       const until = now + most;
-      for (;;) {
+      for (let fired = 0; ; fired += 1) {
+        if (fired > 400) { failures.push(`timers never stop: ${passed} checks in`); return now; }
         await settle(8); between(); await settle(8);
         if (!queue.length || Math.min(...queue.map((t) => t.at)) > until) return now;
         queue.sort((a, b) => a.at - b.at || a.id - b.id);
@@ -2459,9 +2460,10 @@ for (const c of CREATE_CONTROLS) {
 
 /* ===== an Allow that comes late is noticed without a room change or a reload ===== */
 // waits: the host holds personId open until the person answers, instead of refusing it.
-const mountAsking = async (template, opts, waits) => {
+const mountAsking = async (template, opts, waits, arm = () => {}) => {
   const b = single(opts);
   const timers = fakeTimers();
+  arm(b, timers);
   const st = { answer: '', calls: 0, held: [] };
   const fast = b.art.personId;
   b.art.personId = async (cell) => {
@@ -2481,12 +2483,12 @@ const ASKING = [
   { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
     known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
     more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/,
-    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee') },
+    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee'), added: /you voted Coffee/ },
   { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
     known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
     more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/,
     press1: (r) => tap(r, 'list', 'Done'),
-    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); } },
+    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); }, added: /New item/ },
 ];
 for (const a of ASKING) {
   const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
@@ -2668,6 +2670,50 @@ for (const a of ASKING) {
       assert.match(r.text(), a.known);
       assert.ok(!/who is who/.test(r.text()), r.text().slice(0, 300));
     });
+  }
+  for (const yes of [3000, 15000, 20900, 21000, 21100, 25000]) {
+    // The save gets no clear answer, its row shows, and the yes comes later: nothing says it failed.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    b.fail.bare = true;
+    let pressed = false;
+    timers.at(1000, () => { pressed = a.press2(r); });
+    timers.at(yes, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/unclear-save-then-a-yes-at-${yes}-says-no-failure`, () => {
+      assert.ok(pressed);
+      assert.match(r.text(), a.added);
+      assert.deepEqual(r.byId.get('notes').children.filter((x) => /bad/.test(x.className)).map((x) => x.textContent), []);
+      assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1);
+    });
+  }
+  {
+    // One row the host cannot name says nothing about the others.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true, (x) => {
+      const fast = x.art.personId;
+      x.art.personId = async (cell) => { if (String(cell) === '@other:x') throw new Error('room members unavailable'); return fast(cell); };
+      x.snapshot().rows.push(a.more());
+    });
+    st.say('yes');
+    await timers.drain(() => {});
+    check(`${a.t}/one-row-that-cannot-be-named-hides-no-other`, () => {
+      assert.match(r.text(), a.known);
+      assert.ok(!/who is who/.test(r.text()), r.text());
+    });
+  }
+  {
+    // A change that arrives while the first read is on its way is not drawn over by it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true, (x, t) => {
+      const read = x.art.db.read;
+      x.art.db.read = async (id) => {
+        const old = JSON.parse(JSON.stringify(await read(id)));
+        await new Promise((ok) => t.setTimeout(ok, 500));
+        return old;
+      };
+    });
+    timers.at(200, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+    timers.at(1000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/a-slow-first-read-does-not-hide-a-newer-change`, () => assert.match(r.text(), a.grown));
   }
 }
 
