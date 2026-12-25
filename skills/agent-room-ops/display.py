@@ -60,39 +60,53 @@ def _req(url: str, token: str, method: str = "GET", body=None):
         return status, None
 
 
-def _says_ok(status, answer) -> bool:
-    """Whether a request was answered with 200 and a JSON object that is no error."""
-    return (status == 200 and isinstance(answer, dict) and not answer.get("error") and not answer.get("errcode")
-            and answer.get("ok") is not False)
+DISPLAY, IDENTITY = "space.ag2.display", "space.ag2.identity"
+_EVENT_ID = re.compile(r"\$\S{1,254}")
 
 
-def _settings(status, cur, profile):
-    """The settings a read shows, {} when the server says there are none, None when the read shows neither. A room's
-    settings may hold fields this tool does not know; they are kept."""
-    if status == 404 and isinstance(cur, dict) and cur.get("errcode") == "M_NOT_FOUND":
-        return {}
-    if not _says_ok(status, cur):
+def _state_event(answer, kind):
+    """The content of the room's `kind` state event with the empty key in the room's list of state events; None when
+    the list holds none, or more than one, that is whole."""
+    if not isinstance(answer, list):
         return None
-    if not cur:
+    found = [e for e in answer if isinstance(e, dict) and e.get("type") == kind and e.get("state_key") == ""]
+    return found[0]["content"] if len(found) == 1 and isinstance(found[0].get("content"), dict) else None
+
+
+def _room_settings(status, answer):
+    """A room's display settings, {} when its state has none, None when the answer is not the room's state. The list
+    proves itself: each event says its type, and a room's state always holds the event that made the room."""
+    if status != 200 or _state_event(answer, "m.room.create") is None:
+        return None
+    if not any(isinstance(e, dict) and e.get("type") == DISPLAY and e.get("state_key") == "" for e in answer):
         return {}
-    if profile:
-        found = cur.get("space.ag2.identity")
-        return found if isinstance(found, dict) else None
-    return cur
+    return _state_event(answer, DISPLAY)
+
+
+def _own_settings(status, answer):
+    """The agent's own settings, {} when the server says there are none, else None. The answer proves itself by
+    holding the field that was asked for."""
+    if not isinstance(answer, dict):
+        return None
+    if status == 404 and answer.get("errcode") == "M_NOT_FOUND":
+        return {}
+    found = answer.get(IDENTITY)
+    whole = status == 200 and isinstance(found, dict) and not answer.get("error") and not answer.get("errcode")
+    return found if whole and answer.get("ok") is not False else None
 
 
 def _shown(answer):
     return {**answer, "error": server_words(answer)} if isinstance(answer, dict) and answer.get("error") else answer
 
 
-def _wrote(status, answer, **more) -> int:
-    """Print what came of a write and return its exit code."""
-    ok = _says_ok(status, answer)
+def _wrote(status, answer, profile=False, **more) -> int:
+    """Print what came of a write and return its exit code. Done is only what the homeserver's own receipt says: the
+    id of the new event, or for the profile, which has none, an empty object."""
+    receipt = answer.get("event_id") if isinstance(answer, dict) else None
+    ok = status == 200 and (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt)))
     out = {"ok": ok, "status": status, **more, "resp": _shown(answer)}
-    if status == 200 and answer is None:
-        out["reason"] = "the server's answer cannot be read" + MAY_HAVE_ARRIVED
-    elif status == 200 and not ok:
-        out["reason"] = "the server declined it"
+    if status == 200 and not ok:
+        out["reason"] = "the answer does not confirm the write" + MAY_HAVE_ARRIVED
     print(json.dumps(out))
     return 0 if ok else 1
 
@@ -147,16 +161,17 @@ def main(argv=None) -> int:
         return _wrote(st, out)
 
     if a.profile:
-        base = f"{hs}/_matrix/client/v3/profile/{uid}/space.ag2.identity"
+        base = read = f"{hs}/_matrix/client/v3/profile/{uid}/{IDENTITY}"
     else:
-        base = f"{hs}/_matrix/client/v3/rooms/{room}/state/space.ag2.display/"
+        read = f"{hs}/_matrix/client/v3/rooms/{room}/state"
+        base = f"{read}/{DISPLAY}/"
 
     content = {}
     if not a.clear:
-        st, cur = _req(f"{base}?user_id={uid}", token)
-        content = _settings(st, cur, a.profile)
+        st, cur = _req(f"{read}?user_id={uid}", token)
+        content = (_own_settings if a.profile else _room_settings)(st, cur)
         if content is None:
-            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur), "reason":
+            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None, "reason":
                               "the current settings could not be read, so nothing was written; --clear starts from none"}))
             return 1
     if a.stripe:
@@ -193,9 +208,9 @@ def main(argv=None) -> int:
     if a.highlight_weight:
         content["highlightWeight"] = a.highlight_weight
 
-    body = {"space.ag2.identity": content} if a.profile else content
+    body = {IDENTITY: content} if a.profile else content
     st, out = _req(f"{base}?user_id={uid}", token, "PUT", body)
-    return _wrote(st, out, content=content)
+    return _wrote(st, out, a.profile, content=content)
 
 
 if __name__ == "__main__":

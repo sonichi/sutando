@@ -169,7 +169,19 @@ class ReadThenWrite(unittest.TestCase):
               (200, "null", {}), (200, '{"descr', {}), (200, '{"error": "try later"}', {}), (200, '{"errcode": "M_UNKNOWN"}', {}),
               (200, '{"errcode": "M_NOT_FOUND"}', {}), (200, '{"ok": false}', {}),
               (200, '{"description": "kept", "error": "partly read"}', {}),
-              (200, '{"space.ag2.identity": {"description": "kept"}, "errcode": "M_UNKNOWN"}', {}))
+              (200, '{"space.ag2.identity": {"description": "kept"}, "errcode": "M_UNKNOWN"}', {}),
+              # Objects of somebody in between, and settings with nothing that says whose they are.
+              (200, '{"cloudflare_error": true}', {}), (200, '{"message": "try later", "status": 503}', {}), (200, '{"ok": true}', {}), (200, "{}", {}),
+              (200, json.dumps(OLD), {}), (200, json.dumps([OLD]), {}),
+              # A server that does not know the read.
+              (404, '{"errcode": "M_UNRECOGNIZED"}', {}), (405, '{"errcode": "M_UNRECOGNIZED"}', {}))
+
+    @staticmethod
+    def state(*display, create=True):
+        """The read of a room's state, with these events for the display settings."""
+        events = [{"type": "m.room.create", "state_key": "", "content": {"room_version": "10"}}] * create
+        events += [{"type": "m.room.member", "state_key": ME, "content": {"membership": "join"}}]
+        return 200, json.dumps(events + [{"type": "space.ag2.display", "state_key": "", **e} for e in display]), {}
 
     def display(self, answer, *flags, put=None):
         """(exit code, what display.py printed, the bodies it wrote) when its read gets `answer` = (status, body, headers)."""
@@ -179,7 +191,7 @@ class ReadThenWrite(unittest.TestCase):
             status, body, headers = answer
             if req.get_method() == "PUT":
                 wrote.append(json.loads(req.data))
-                status, body, headers = put or (200, "{}", {})
+                status, body, headers = put or (200, "{}" if "/profile/" in req.full_url else '{"event_id": "$e:hs.example"}', {})
             if not status:
                 raise urllib.error.URLError("down")
             if status != 200:
@@ -205,28 +217,35 @@ class ReadThenWrite(unittest.TestCase):
         for odd in ('{"space.ag2.identity": "odd"}', '{"displayname": "x"}'):
             code, _said, wrote = self.display((200, odd, {}), "--profile")
             self.assertEqual((code, wrote), (1, []), odd)
+        whole = {"content": self.OLD}
+        for name, answer in (("no event that made the room", self.state(create=False)), ("settings without it", self.state(whole, create=False)),
+                             ("no content", self.state({})), ("a content that is none", self.state({"content": None})), ("two of them", self.state(whole, whole)),
+                             ("a list of nothing", (200, "[]", {})), ("a room nobody knows", (404, '{"errcode": "M_NOT_FOUND"}', {}))):
+            code, _said, wrote = self.display(answer)
+            self.assertEqual((code, wrote), (1, []), name)
 
     def test_fields_display_does_not_know_are_kept(self):
         for old in ({"later": {"a": 1}}, {"later": [1], "description": "kept"}, {"stripe": False, "x": None}):
             with self.subTest(old):
-                self.assertEqual(self.display((200, json.dumps(old), {}))[::2], (0, [{**old, "stripe": True}]))
+                self.assertEqual(self.display(self.state({"content": old}))[::2], (0, [{**old, "stripe": True}]))
                 own = json.dumps({"space.ag2.identity": old})
                 self.assertEqual(self.display((200, own, {}), "--profile")[::2], (0, [{"space.ag2.identity": {**old, "stripe": True}}]))
 
     def test_display_adds_to_what_it_read_and_starts_from_none_only_when_that_is_known(self):
         missing = (404, '{"errcode": "M_NOT_FOUND", "error": "Event not found."}', {})
-        old = (200, json.dumps(self.OLD), {})
-        for answer, flags, want in ((old, (), {**self.OLD, "stripe": True}), (missing, (), {"stripe": True}), ((200, "{}", {}), (), {"stripe": True}),
+        old = self.state({"content": self.OLD})
+        for answer, flags, want in ((old, (), {**self.OLD, "stripe": True}), (self.state(), (), {"stripe": True}), (self.state({"content": {}}), (), {"stripe": True}),
+                                    (self.state({"content": {"later": 1}, "state_key": "other"}), (), {"stripe": True}),
                                     ((403, PAGE, RAY), ("--clear",), {"stripe": True}), (old, ("--clear",), {"stripe": True})):
             with self.subTest(answer[0], flags=flags):
                 self.assertEqual(self.display(answer, *flags)[::2], (0, [want]))
         own = (200, json.dumps({"space.ag2.identity": self.OLD}), {})
-        for answer, want in ((own, {**self.OLD, "stripe": True}), (missing, {"stripe": True}), ((200, "{}", {}), {"stripe": True})):
+        for answer, want in ((own, {**self.OLD, "stripe": True}), (missing, {"stripe": True}), ((200, '{"space.ag2.identity": {}}', {}), {"stripe": True})):
             self.assertEqual(self.display(answer, "--profile")[::2], (0, [{"space.ag2.identity": want}]))
 
     def test_a_display_write_behind_a_page_or_without_an_answer_may_have_arrived(self):
         for put, says in (((403, PAGE, RAY), BLOCKED + UNSURE), ((0, "", {}), UNSURE)):
-            code, said, wrote = self.display((200, "{}", {}), put=put)
+            code, said, wrote = self.display(self.state(), put=put)
             self.assertEqual((code, len(wrote)), (1, 1))
             self.assertTrue(said["resp"]["error"].endswith(says), said)
 
@@ -246,14 +265,18 @@ class ReadThenWrite(unittest.TestCase):
                 self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
 
     def test_a_display_write_is_done_only_when_the_answer_says_so(self):
-        for body, ok, unsure in (("{}", True, False), ('{"event_id": "$e"}', True, False), ("", False, True), ("<html>x</html>", False, True),
-                                 ('{"errcode": "M_FORBIDDEN", "error": "no"}', False, False), ('{"ok": false}', False, False),
-                                 ('{"ok": false, "error": "no"}', False, False)):
-            code, said, wrote = self.display((200, "{}", {}), put=(200, body, {}))
-            self.assertEqual((code, said["ok"], len(wrote), UNSURE in said.get("reason", "")), (0 if ok else 1, ok, 1, unsure), body)
+        receipt = '{"event_id": "$e:hs.example"}'
+        others = ("", "<html>x</html>", '{"errcode": "M_FORBIDDEN", "error": "no"}', '{"ok": false}', '{"ok": true}', '{"cloudflare_error": true}',
+                  '{"event_id": ""}', '{"event_id": "e"}', '{"event_id": "$a b"}', '{"event_id": 7}', "[]", "null")
+        absent = (404, '{"errcode": "M_NOT_FOUND"}', {})
+        for flags, read, done, unsure in (((), self.state(), receipt, (*others, "{}")), (("--profile",), absent, "{}", (*others, receipt))):
+            for body in (done, *unsure):
+                code, said, wrote = self.display(read, *flags, put=(200, body, {}))
+                self.assertEqual((code, said["ok"], len(wrote), UNSURE in said.get("reason", "")),
+                                 (0, True, 1, False) if body == done else (1, False, 1, True), (flags, body))
 
     def test_a_refusal_in_the_servers_words_is_no_uncertain_one(self):
-        code, said, _wrote = self.display((200, "{}", {}), put=(403, '{"errcode": "M_FORBIDDEN", "error": "no power"}', {}))
+        code, said, _wrote = self.display(self.state(), put=(403, '{"errcode": "M_FORBIDDEN", "error": "no power"}', {}))
         self.assertEqual((code, said["status"], said["resp"]["error"]), (1, 403, "no power"))
         for headers in ({}, {"Server": "cloudflare", "cf-ray": "8f1c2d3e4a5b6c7d-SFO"}):
             for body in ('{"error": "no power"}', '{"error": "the cloudflare page is not yours"}'):
