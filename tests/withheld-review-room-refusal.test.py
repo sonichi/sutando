@@ -50,7 +50,7 @@ def write_task(tasks, tid):
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     names = ("TASKS_DIR", "_STATE", "_WITHHELD_DM_CACHE", "_WITHHELD_CONTROL_DIR", "_LOG_DIR",
-             "_LOG_FILE", "_LOCK_WS", "_GATEWAY_OWNER_DM_HINT", "_reenroll_identity",
+             "_LOG_FILE", "_LOCK_WS", "LOST_REPLIES_FILE", "_GATEWAY_OWNER_DM_HINT", "_reenroll_identity",
              "_gateway_owner", "_req")
     saved = {n: getattr(m, n) for n in names if hasattr(m, n)}
     saved_output = dict(m._WITHHELD_TASK_OUTPUT)
@@ -59,6 +59,7 @@ with tempfile.TemporaryDirectory() as td:
     m.TASKS_DIR, m._STATE = tasks, root / "state"
     m._WITHHELD_DM_CACHE = m._STATE / "withheld-review-dm.json"
     m._WITHHELD_CONTROL_DIR = m._STATE / "withheld-review-control-results"
+    m.LOST_REPLIES_FILE = m._STATE / "lost.json"
     m._LOG_DIR, m._LOG_FILE, m._LOCK_WS = root / "logs", root / "logs" / "gateway-bridge.log", root
     m._GATEWAY_OWNER_DM_HINT = ""
     m._reenroll_identity = lambda: AGENT
@@ -150,7 +151,10 @@ with tempfile.TemporaryDirectory() as td:
         reason = settled[0][1] if settled else ""
         check(bool(settled) and "dropped" in reason, "the reason says the owner review was dropped")
         check(any("DROPPED" in line for line in logged), "and so does the log line")
-        check(record_of("task-dropped").get("status") == "pending_dm", "the record is kept on disk")
+        check((record_of("task-dropped").get("status"), record_of("task-dropped").get("dm_unconfirmed"))
+              == ("awaiting_owner", True), "the record is kept on disk, and the owner can decide it")
+        (told,) = m._load_lost_replies().values()
+        check((told["review"], told["sure"]) == (record_of("task-dropped")["review_id"], True), "and is told once")
 
         def refuse_then(tid, room, on_fifth):
             """The cached room refuses the agent; `on_fifth(record path)` runs as the fifth refusal is raised."""

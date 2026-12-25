@@ -1112,36 +1112,34 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             return None
     if "maybe_in_room" in (_read_review_json(artifact) or {}):
         return _review_unconfirmed(artifact, verdict, "its new private room refused the agent too")
-    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
-         f"and the next one refused the send too; the record stays at {artifact}")
-    return verdict._replace(reason=(
-        f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
-        f"the agent; the record stays at {artifact}"))
+    return _review_unconfirmed(artifact, verdict, f"the review room {why} and the next one surely refused the agent", True)
 
 
 class ReviewUnconfirmed(Exception):
     """A review that may stand in the room it was sent to, and is sent nowhere again."""
 
 
-def _review_unconfirmed(artifact: Path, verdict, why: str):
-    """Settle such a review: the owner is told once, and can still see it and decide. None when that could not be
-    recorded, so that the next pass does it."""
+def _review_unconfirmed(artifact: Path, verdict, why: str, surely_not: bool = False):
+    """Settle such a review, or one that is `surely_not` in any room: the owner is told once, and can still see it
+    and decide. None when that could not be recorded, so that the next pass does it."""
     record = _read_review_json(artifact) or {}
     review_id, owner = str(record.get("review_id") or artifact.stem), str(record.get("review_owner") or "")
     version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
     if not _kept_lost(review_id, review_id):
         _keep_lost(review_id, {
-            "own": True, "review": review_id, "room_id": "", "event_id": "", "gave_up_at": time.time(),
+            "own": True, "review": review_id, "sure": surely_not, "room_id": "", "event_id": "", "gave_up_at": time.time(),
             "run": review_id, "agent": _reenroll_identity(), "owner": owner, "written": None},
             f"withheld review {review_id}: may not have arrived")
     record.update({"status": "awaiting_owner", "owner": owner, "dm_event_id": "", "dm_unconfirmed": True,
                    "dm_room_id": str(tried.get("room") or "") if isinstance(tried, dict) else ""})
     if not team_result_guard.update_record(artifact, record, expect=version):
         return None
-    _log(f"withheld review {review_id}: whether it reached the owner is not known: {why}; it is sent to no other "
-         f"room, the owner is told once, and the record stays at {artifact}")
+    says, ended = (("DROPPED, not delivered to the owner", "dropped") if surely_not
+                   else ("whether it reached the owner is not known", "not confirmed"))
+    _log(f"withheld review {review_id}: {says}: {why}; it is sent to no other room, the owner is told once, and the "
+         f"record stays at {artifact}")
     return verdict._replace(reason=(
-        f"{verdict.reason}; owner review {review_id} not confirmed; the record stays at {artifact}"))
+        f"{verdict.reason}; owner review {review_id} {ended}; the record stays at {artifact}"))
 
 
 def _hold_review(artifact: Path, verdict, why: str):
@@ -1224,20 +1222,19 @@ def _route_withheld_review(path: Path) -> bool:
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
     tried = record.get("maybe_in_room")
-    if tried is None and not record.get("names_its_room"):      # written before: an earlier try may be there
-        known = _known_review_dm(owner)
-        record.update({"names_its_room": True, **({"maybe_in_room": {"room": known}} if known else {})})
+    if not record.get("names_its_room"):    # an older version may have tried it, in any room
+        record["maybe_in_room"] = {"room": _known_review_dm(owner)}
         if not team_result_guard.update_record(path, record, expect=version):
             return False
-        version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
+        raise ReviewUnconfirmed("an older version may have sent it")
     if tried is not None:       # a second room would hold the same review again
         room = _known_review_dm(owner)
         if not isinstance(tried, dict) or room != tried.get("room"):
             raise ReviewUnconfirmed("the room for private reviews is another one now")
     else:
         room = _owner_review_dm(owner)
-        # Before the first byte: a stop in the middle of a send leaves it.
-        record["maybe_in_room"] = {"room": room}
+        # Before the first byte: a stop in the middle of a send leaves it, and every later try counts from here.
+        record["maybe_in_room"] = {"room": room, **repeat_mark(time.time())}
         if not team_result_guard.update_record(path, record, expect=version):
             return False
         version = team_result_guard.record_version(record)
@@ -1254,20 +1251,14 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
-        if record["maybe_in_room"].get("refused") and too_late_to_repeat(
-                {"maybe_posted": record["maybe_in_room"]}, time.time()):
-            raise ReviewUnconfirmed("the room's refusal is too old for another try")
+        if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
+            raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
         try:
             answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
                           deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
         except Exception as exc:
-            if surely_not_posted(exc) or _review_room_upgraded(exc):
-                if index == 1 and tried is None:
-                    del record["maybe_in_room"]
-                    team_result_guard.update_record(path, record, expect=version)
-            elif (isinstance(exc, urllib.error.HTTPError) and room_refused_sender(exc)
-                  and not record["maybe_in_room"].get("refused")):
-                record["maybe_in_room"].update(repeat_mark(time.time()), refused=True)
+            if index == 1 and tried is None and (surely_not_posted(exc) or _review_room_upgraded(exc)):
+                del record["maybe_in_room"]
                 team_result_guard.update_record(path, record, expect=version)
             raise
         if not isinstance(answer, dict) or not answer.get("ok"):
@@ -1483,6 +1474,7 @@ def _publish_review(path: Path, record: dict) -> bool:
     # Only a string is a body: str() of a list or an int would publish its repr.
     body = _released_review_body(raw) if isinstance(raw, str) else ""
     if not room.startswith("!") or not body:
+        _tell_release_not_there(record, claim, True)
         return _record_publish_failure(path, record, version, "invalid origin/body")
     core, item_id = _withheld_outbox(), f"{record['review_id']}.{claim}"
     landed = _reread_record(path)
@@ -1503,12 +1495,14 @@ def _publish_review(path: Path, record: dict) -> bool:
         event_id = current.get("release_event_id")
         if isinstance(event_id, str) and event_id:
             return _commit_landed(path, record, current)
+        _tell_release_not_there(record, claim, False)
         if f"no-receipt:{item_id}" not in _REFUSED_REVIEW_PUBLICATIONS:
             _REFUSED_REVIEW_PUBLICATIONS.add(f"no-receipt:{item_id}")
             _log(f"withheld review {path.stem}: the outbox marks the release delivered but no "
                  "event id was recorded; it is left pending for the owner, not marked published")
         return False
     if item.get("status") == "PARKED":
+        _tell_release_not_there(record, claim, item.get("reason") in _DEFINITE_PUBLISH_FAILURES)
         if item.get("reason") in _DEFINITE_PUBLISH_FAILURES:
             return _record_publish_failure(path, record, version, item.get("reason"))
         if not record.get("publish_parked"):
@@ -1522,6 +1516,16 @@ def _publish_review(path: Path, record: dict) -> bool:
                  f"Check the room first; to send it again (a new dedupe key, so it may post "
                  f"twice): {_requeue_command(core.backend.root, item_id)}")
     return False
+
+
+def _tell_release_not_there(record: dict, claim, surely: bool) -> None:
+    """A review with a card shows there what became of its release; without one the owner gets one line."""
+    key = f"{record.get('review_id')}.release"
+    if record.get("dm_unconfirmed") and not _kept_lost(key, claim):
+        _keep_lost(key, {
+            "own": True, "release": str(record.get("review_id") or ""), "sure": surely, "room_id": "", "event_id": "",
+            "gave_up_at": time.time(), "run": claim, "agent": _reenroll_identity(),
+            "owner": str(record.get("owner") or ""), "written": None}, f"withheld review {key}: may not have arrived")
 
 
 def _commit_landed(path: Path, record: dict, current: dict) -> bool:
@@ -13008,6 +13012,8 @@ def _lost_reply_line(entry: dict, now: float) -> str:
         return "some earlier answers, whose list was damaged"
     if entry.get("review"):
         return f"a private review of a result I held back from a shared room (`{entry['review']}`)"
+    if entry.get("release"):
+        return f"the result you released from review `{entry['release']}`"
     room, written, files = str(entry.get("room") or ""), entry.get("written"), entry.get("files") or 0
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
     return ((f"{files} files for " if files > 1 else "a file for " if files else "")
@@ -13054,7 +13060,7 @@ def _lost_notice_words(entries: "list[dict]", now: float, reads: "Callable[[str]
                  for e in group[:max(1, left)]]
         left -= len(shown)
         more = len(group) - len(shown)
-        offered = not more and all(e.get("review") or owner_dm and e.get("room_id") == owner_dm for e in shown)
+        offered = not more and all(e.get("review") or e.get("release") or owner_dm and e.get("room_id") == owner_dm for e in shown)
         lines = [(_lost_reply_line(e, now), _about_link(e, owner_dm)) for e in shown]
         if len(entries) == 1:
             (line, link), = lines

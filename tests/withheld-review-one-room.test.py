@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -31,6 +32,11 @@ UPGRADED = (400, {"error": "not allowed: room upgraded", "reason": "room_upgrade
 BODY = "[channel: !elsewhere:example.org]\nrouted output\n"
 
 
+_DEAD = subprocess.Popen([sys.executable, "-c", "pass"])
+_DEAD.wait()
+DEAD = _DEAD.pid
+
+
 class Stopped(BaseException):
     """The process dies here."""
 
@@ -43,9 +49,11 @@ class OneRoom(unittest.TestCase):
         self.state, self.tasks = root / "state", root / "tasks"
         self.state.mkdir()
         self.tasks.mkdir()
+        (root / "results").mkdir()
         self.now, self.answers, self.sent, self.there, self.created = 1_800_000_000.0, [], [], [], []
+        self.keys, self.says = {}, {}
         for name, value in {
-                "TASKS_DIR": self.tasks, "_STATE": self.state, "_LOG_DIR": root / "logs",
+                "RESULTS_DIR": root / "results", "_WITHHELD_OUTBOX": None, "TASKS_DIR": self.tasks, "_STATE": self.state, "_LOG_DIR": root / "logs",
                 "_WITHHELD_DM_CACHE": self.state / "withheld-review-dm.json",
                 "_WITHHELD_CONTROL_DIR": self.state / "control", "_GATEWAY_OWNER_DM_HINT": "",
                 "LOST_REPLIES_FILE": self.state / "lost.json", "_LOST_UNSAVED": {}, "_LOST_UNSAVED_READ": False,
@@ -56,8 +64,9 @@ class OneRoom(unittest.TestCase):
             p = mock.patch.object(gw, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for name in ("time", "monotonic"):
-            p = mock.patch.object(gw.time, name, lambda: self.now)
+        self.set = 0        # by how much the wall clock was set; the other one goes on
+        for name, clock in (("time", lambda: self.now), ("monotonic", lambda: self.now - self.set)):
+            p = mock.patch.object(gw.time, name, clock)
             p.start()
             self.addCleanup(p.stop)
         self.cache(OLD)
@@ -72,17 +81,26 @@ class OneRoom(unittest.TestCase):
             return {"ok": True, "room_id": NEW}
         self.assertEqual(payload["op"], "message")
         self.sent.append(payload["room_id"])
-        answer = self.answers.pop(0) if self.answers else "ok"
+        answer = self.answers.pop(0) if self.answers else self.says.get(payload["room_id"], "ok")
         if isinstance(answer, tuple) and answer[0] == "posted":
-            self.there.append((payload["room_id"], payload["dedupe_key"]))
+            self.post(payload)
             answer = answer[1]
         if isinstance(answer, tuple):
             raise urllib.error.HTTPError("https://gw.invalid/v1/room", answer[0], "x", {},
                                          io.BytesIO(json.dumps(answer[1]).encode()))
         if isinstance(answer, BaseException):
             raise answer
-        self.there.append((payload["room_id"], payload["dedupe_key"]))
+        if answer == "no id":
+            return answer
+        self.post(payload)
         return {"ok": True, "event_id": f"$e{len(self.sent)}"}
+
+    def post(self, payload):
+        """The homeserver knows a repeat for half an hour. `there` lists every copy it really posted."""
+        copy = (payload["room_id"], payload["dedupe_key"])
+        if not 0 <= self.now - self.keys.get(copy, -10**9) <= 1800:
+            self.there.append(copy)
+        self.keys[copy] = self.now
 
     def scan(self, tid="task-1", seconds=60):
         """One pass a second, as the result drain does."""
@@ -105,7 +123,8 @@ class OneRoom(unittest.TestCase):
         return [e for e in (gw._load_lost_replies() or {}).values()]
 
     def copies(self):
-        """How many rooms hold a part of the review."""
+        """How many rooms hold a part of the review; no room holds one twice."""
+        self.assertEqual(len(self.there), len(set(self.there)), self.there)
         return len({room for room, _key in self.there})
 
     def kept(self, got):
@@ -187,7 +206,7 @@ class OneRoom(unittest.TestCase):
         self.assertTrue(real(path, record, expect=version))
         self.answers = [PROVED] * 9
         self.kept(self.scan())
-        self.assertEqual(self.sent, [OLD] * 5)
+        self.assertEqual(self.sent, [])
 
     def test_a_sleep_right_before_the_request(self):
         self.answers = [("posted", PLAIN)]
@@ -201,6 +220,47 @@ class OneRoom(unittest.TestCase):
         with mock.patch.object(gw, "_review_messages", lid_closed):
             self.kept(self.scan())
         self.assertEqual(self.sent, [OLD])
+
+    def test_a_review_that_got_no_answer_hours_ago_is_not_sent_again(self):
+        for name, first in (("no answer", TimeoutError("timed out")), ("a server error", (502, {"error": "send failed"})),
+                            ("a stop in the middle", Stopped())):
+            with self.subTest(name):
+                self.setUp()
+                self.answers = [("posted", first)]
+                try:
+                    self.scan(seconds=1)
+                except Stopped:
+                    pass
+                self.now += 3 * 3600                # the server has forgotten the key
+                self.restart()
+                self.kept(self.scan())
+                self.assertEqual(self.there.count(self.there[0]), 1, "a second copy in the same room")
+
+    def test_a_release_decided_without_a_card_that_does_not_arrive_is_told(self):
+        for name, error in (("no answer", TimeoutError("timed out")),
+                            ("refused for good", urllib.error.HTTPError("https://gw.invalid", 403, "x", {}, io.BytesIO(
+                                json.dumps(MAY_NOT[1]).encode())))):
+            with self.subTest(name):
+                self.setUp()
+                self.answers = [PLAIN] * 5
+                self.scan()
+                rid, said = self.record()["review_id"], []
+
+                def gateway(_method, where, payload=None, error=error, said=said, **_kw):
+                    if where == "/v1/results":
+                        said.append(payload["body"])
+                    elif payload["op"] == "message":
+                        raise error
+                    return {"ok": True}
+                with mock.patch.object(gw, "_tier_for", lambda *_a: "owner"), mock.patch.object(gw, "_req", gateway), \
+                        mock.patch.object(gw, "_WITHHELD_OUTBOX", None):
+                    self.assertTrue(gw._handle_review_decision({
+                        "task": f"No {rid}", "channel_id": OWNER_DM, "user_id": OWNER, "access_tier": "owner", "id": "reply-1"}))
+                    for _ in range(5):
+                        gw._retry_withheld_reviews()
+                        self.now += 60
+                told = any("could not be confirmed" in words or "publication failed" in words for words in said)
+                self.assertTrue(told or len(self.notices()) > 1, said)
 
     def test_the_next_review_goes_to_a_new_room(self):
         self.answers = [PLAIN] * 5
@@ -258,6 +318,192 @@ class OneRoom(unittest.TestCase):
             self.assertIsNone(self.scan()[0])
         self.kept(self.scan())
         self.assertEqual(self.sent, [OLD] * 5)
+
+
+    # What may have happened to a review before the next thing does, and how many of its two parts are in the old room.
+    LOST, OFFLINE = TimeoutError("timed out"), urllib.error.URLError(ConnectionRefusedError(61, "refused"))
+    STATES = {
+        "never tried": ([], 0), "no connection so far": ([OFFLINE] * 2, 0), "surely not in the room": ([PROVED] * 2, 0),
+        "refused, may be there": ([("posted", PLAIN)], 1), "no answer, may be there": ([("posted", LOST)], 1),
+        "stopped in the middle": ([("posted", Stopped())], 1), "its first part is there": (["ok", OFFLINE], 1),
+        "tried by the older version": ([("posted", LOST)], 1)}
+    # D: in the old room, once. M: in a new room, and none of it in the old one. Kept, and the owner is told once:
+    # U: not confirmed, N: not delivered.
+    NEXT = {
+        "it is taken": ([], "DDDDDDDU"), "sign-in refused": ([(401, {"error": "unauthorized"})], "DDDDDDDU"),
+        "not in the room": ([PLAIN], "DDDDDDDU"), "surely not in the room": ([PROVED], "DDDDDDDU"),
+        "no answer": ([LOST], "DDDDDDDU"), "no answer, but it is there": ([("posted", LOST)], "DDDDDDDU"),
+        "a server error": ([(502, {"error": "send failed"})], "DDDDDDDU"), "no connection": ([OFFLINE], "DDDDDDDU"),
+        "stopped in the middle": ([("posted", Stopped())], "DDDDDDDU"), "a restart": ("restart", "DDDDDDDU"),
+        "not in the room, for good": ({OLD: PLAIN}, "UUUUUUUU"), "surely not in the room, for good": ({OLD: PROVED}, "MMMUUUUU"),
+        "surely in no room": ({OLD: PROVED, NEW: PROVED}, "NNNUUUUU"),
+        "may not write there": ([MAY_NOT], "MMMUUUUU"), "the room was upgraded": ([UPGRADED], "MMMUUUUU"),
+        "server errors for hours": ([(502, {"error": "send failed"})] * 9999, "UUUUUUUU"),
+        "no connection for hours": ("offline", "DDDUUUUU"), "asleep for hours": ("sleep", "DDDUUUUU"),
+        "the bridge off for hours": ("off", "DDDUUUUU"), "the clock set back": ("back", "DDDUUUUU"),
+        "the clock set forward": ("forward", "DDDUUUUU"), "another review room": ("moved", "MMMUUUUU")}
+
+    def test_every_state_of_a_review_meets_whatever_comes_next(self):
+        """No part twice in one room, no part in two rooms, never silence."""
+        for column, (state, (before, there)) in enumerate(self.STATES.items()):
+            for name, (event, ends) in self.NEXT.items():
+                with self.subTest(state=state, next=name):
+                    self.setUp()
+                    self.review_meets(state, before, there, event, ends[column])
+
+    def passes(self, seconds, step=1):
+        got = None
+        for _ in range(int(seconds / step)):
+            try:
+                got = self.scan(seconds=1)
+            except Stopped:
+                self.restart()
+            self.now += step - 1
+        return got
+
+    def review_meets(self, state, before, there, event, end):
+        self.answers = list(before)
+        while self.answers:
+            self.passes(1)
+        self.assertEqual(len(self.there), there)
+        if state == "tried by the older version":
+            path = gw.team_result_guard.withheld_review_artifact(self.state, "task-1", BODY)
+            record = self.record()
+            version = gw.team_result_guard.record_version(record)
+            for new in ("names_its_room", "maybe_in_room"):
+                del record[new]
+            self.assertTrue(gw.team_result_guard.update_record(path, record, expect=version))
+        if isinstance(event, list):
+            self.answers = list(event)
+        elif isinstance(event, dict):
+            self.says = event
+        elif event in ("restart", "off"):
+            self.restart()
+        elif event == "moved":
+            self.cache(NEW)
+        if event == "offline":
+            self.answers = [self.OFFLINE] * 9999
+            self.passes(3 * 3600, 60)
+            self.answers = []
+        if event in ("back", "forward"):
+            self.set = 2 * 3600 * (1 if event == "forward" else -1)
+        self.now += {"sleep": 3 * 3600, "off": 3 * 3600, "forward": 2 * 3600, "back": -2 * 3600}.get(
+            event if isinstance(event, str) else "", 0)
+        got = self.passes(120) or (None, "")
+        if got[0] is None:
+            got = self.passes(1200, 10)
+        record, rooms = self.record(), {room for room, _part in self.there}
+        self.assertEqual(got[0], "[no-send]")
+        notices = self.notices()
+        self.assertEqual(("N" if notices[0]["sure"] else "U") if record.get("dm_unconfirmed")
+                         else {OLD: "D", NEW: "M"}[record["dm_room_id"]], end, record)
+        self.assertEqual((len(self.there), len(rooms) <= 1), (len({p for _r, p in self.there}), True), self.there)
+        self.assertEqual(len(notices), int(end in "UN"))
+        if end == "N":
+            self.assertEqual(self.there, [])
+        if end in "DM":
+            self.assertEqual(self.known(), {(OLD if end == "D" else NEW, part) for _room, part in self.there})
+            self.assertEqual(len(self.known()), 2)
+
+    def known(self):
+        return set(self.there)
+
+
+    # The same for a result the owner released with "No", with a card of its review and without one.
+    RELEASES = {
+        "never tried": ([], 0), "no connection so far": ([OFFLINE] * 2, 0), "sign-in refused": ([(401, {"error": "unauthorized"})] * 2, 0),
+        "surely not in the room": ([PROVED] * 2, 0), "refused, may be there": ([("posted", PLAIN)], 1),
+        "stopped in the middle": ([("posted", Stopped())], 1)}
+    # P: published. The owner is told in the card, else by one line: U: not confirmed, F: failed.
+    NEXT_RELEASE = {
+        "it is taken": ([], "PPPPPU"), "sign-in refused": ([(401, {"error": "unauthorized"})], "PPPPPU"),
+        "not in the room": ([PLAIN], "PPPPPU"), "surely not in the room": ([PROVED], "PPPPPU"),
+        "no connection": ([OFFLINE], "PPPPPU"), "a restart": ("restart", "PPPPPU"),
+        "no answer": ([LOST], "UUUUUU"), "no answer, but it is there": ([("posted", LOST)], "UUUUUU"),
+        "a server error": ([(502, {"error": "send failed"})], "UUUUUU"), "taken without an id": (["no id"], "UUUUUU"),
+        "stopped in the middle": ([("posted", Stopped())], "UUUUUU"), "the room was upgraded": ([UPGRADED], "UUUUUU"),
+        "not in the room, for good": ([PLAIN] * 99, "UUUUUU"), "surely not in the room, for good": ([PROVED] * 99, "FFFFUU"),
+        "may not write there": ([MAY_NOT], "FFFFUU"), "no connection for hours": ("offline", "FFFFUU"),
+        "asleep for hours": ("sleep", "PPPPUU"), "the bridge off for hours": ("off", "PPPPUU"),
+        "the clock set back": ("back", "PPPPUU"), "the clock set forward": ("forward", "PPPPUU")}
+
+    def test_every_state_of_a_release_meets_whatever_comes_next(self):
+        """At most one copy in the room, and the owner always learns how it ended."""
+        for card in (True, False):
+            for column, (state, (before, there)) in enumerate(self.RELEASES.items()):
+                for name, (event, ends) in self.NEXT_RELEASE.items():
+                    with self.subTest(card=card, state=state, next=name):
+                        self.setUp()
+                        self.release_meets(card, before, there, event, ends[column])
+
+    def beats(self, seconds, step=1):
+        for _ in range(int(seconds / step)):
+            try:
+                gw._retry_withheld_reviews()
+            except Stopped:
+                self.release_restart()
+            self.now += step
+
+    def release_restart(self):
+        gw._WITHHELD_OUTBOX = None
+        for claim in gw.RESULTS_DIR.glob(".outbox-withheld-review/**/*.claim"):
+            claim.write_text(json.dumps({**json.loads(claim.read_text()), "pid": DEAD, "start_usec": None}))
+
+    def release_meets(self, card, before, there, event, end):
+        self.answers = [] if card else [PLAIN] * 5
+        self.scan()
+        self.assertEqual(self.record().get("dm_unconfirmed"), None if card else True)
+        self.there, self.answers, shown = [], [], []
+        path, real = gw.team_result_guard.withheld_review_artifact(self.state, "task-1", BODY), gw._publish_review
+
+        def gateway(method, where, payload=None, **kw):
+            if where == "/v1/results" or payload["op"] == "edit":
+                shown.extend([payload["body"]] if where != "/v1/results" else [])
+                return {"ok": True}
+            answer = self.gateway(method, where, payload, **kw)
+            return {"ok": True} if answer == "no id" else answer
+        with mock.patch.object(gw, "_tier_for", lambda *_a: "owner"), mock.patch.object(gw, "_req", gateway):
+            with mock.patch.object(gw, "_publish_review", lambda *_a: False):
+                self.assertTrue(gw._handle_review_decision({
+                    "task": f"No {self.record()['review_id']}", "channel_id": OLD if card else OWNER_DM, "user_id": OWNER,
+                    "access_tier": "owner", "id": "reply-1"}))
+            self.assertIs(gw._publish_review, real)
+            self.answers = list(before)
+            while self.answers:
+                self.beats(1)
+            self.assertEqual(len(self.there), there)
+            if isinstance(event, list):
+                self.answers = list(event)
+            elif event in ("restart", "off"):
+                self.release_restart()
+            if event == "offline":
+                self.answers = [self.OFFLINE] * 9999
+                self.beats(3 * 3600, 300)
+                self.answers = []
+            if event in ("back", "forward"):
+                self.set = 2 * 3600 * (1 if event == "forward" else -1)
+            self.now += {"sleep": 3 * 3600, "off": 3 * 3600, "forward": 2 * 3600, "back": -2 * 3600}.get(
+                event if isinstance(event, str) else "", 0)
+            self.beats(60, 2)
+            self.beats(1200, 60)
+            if event == "back":
+                self.beats(3 * 3600, 600)           # a claim of the stopped process counts as fresh until then
+        live = path if path.exists() else path.parent / "archive" / path.name
+        record = json.loads(live.read_text())
+        ended = {"published": "P", "publish_failed": "F"}.get(record["status"], "U" if record.get("publish_parked") else "?")
+        self.assertEqual(ended, end, record)
+        self.assertLessEqual(len(self.there), 1, self.there)
+        if end != "U":
+            self.assertEqual(len(self.there), int(end == "P"))
+        about = [e for e in self.notices() if e.get("release")]
+        if card:
+            self.assertEqual(about, [])
+            self.assertIn({"P": "Published to", "U": "could not be confirmed", "F": "publication failed"}[end], shown[-1])
+        else:
+            self.assertEqual([e["sure"] for e in about], {"P": [], "U": [False], "F": [True]}[end])
+            for entry in about:
+                self.assertTrue(gw._lost_notice_text([entry], self.now, lambda _r: False, OWNER_DM).startswith(
+                    f"I couldn't {'get' if end == 'F' else 'confirm that'} the result you released from review `wr_"))
 
 
 if __name__ == "__main__":

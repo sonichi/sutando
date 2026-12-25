@@ -1228,14 +1228,17 @@ again, and no read the bridge may use returns a mark it could put into the event
   new private room. This one follows them only when it surely is not in the old room: every try so far never
   connected, was the 401 `unauthorized`, a 403 with `"posted": false`, or the 400 "room upgraded", and no part of it
   was accepted. (With `reason: send_not_allowed` there is no second try in the old room.)
-  - The room is written on the record (`maybe_in_room`) before the first byte and taken back only by such an answer,
-    so a stop in the middle of a send counts too. A record that names a room is never sent to another one.
+  - The room and the time are written on the record (`maybe_in_room`) before the first byte and taken back only by such
+    an answer, so a stop in the middle of a send counts too. A record that names a room is never sent to another one,
+    and to that one only for `REPEAT_WITHIN_S` after that time, whatever the tries met: checked before each request.
   - Else the review ends as not confirmed: it is kept, the owner gets one line in the notice about lost replies that
     names its id, and `Yes wr_...` / `No wr_...` is accepted in the old room and in the owner's DM. Asked for it, the
     agent shows the record from `state/withheld-team-results/`, in that DM only.
-  - It ends the same way when a plain 403 is older than `REPEAT_WITHIN_S`, as after a bridge that was off.
+  - A review that an older version may have sent ends the same way at the update.
   - The result itself stays withheld and is settled. If the new room surely refuses too, the review is logged as
-    `DROPPED` with the path of its record. Any other failure keeps the result for the next pass, in the same room.
+    `DROPPED` and the owner is told that it did not arrive. Any other failure keeps the result for the next pass.
+  - A release (`No`) that is not confirmed, or fails, shows in the review's card; without a known card the owner gets
+    one line.
 - **A message about a task** is named `proactive-about-<task id>--<ts>.txt`
   (`proactive_routing.about_task_filename`). In the task's own room it posts in the task's
   thread: an ask already in a thread keeps that thread's root, a top-level ask is rooted at
