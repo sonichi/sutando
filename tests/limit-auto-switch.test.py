@@ -195,12 +195,28 @@ class Policy(Base):
         self.assertEqual(manifest["config"]["MODEL_SWITCH_AUTO_ON_LIMIT"], "off")
         (repo / ".env").write_text("OTHER=1\nMODEL_SWITCH_AUTO_ON_LIMIT=on  # the owner's\n")
         self.assertEqual(self.setting(repo), "on", "the host .env outranks the manifest")
-        self.assertEqual(self.setting(repo, {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}), "off", "and env outranks it")
+        old = {"MODEL_SWITCH_AUTO_ON_LIMIT": "off"}
+        self.assertEqual(self.setting(repo, old), "on", "an old copy in the session's environment does not hide it")
+        self.assertEqual(self.setting(repo, {**old, "SUTANDO_TEST_MODE": "1"}), "off", "a test may override it")
+        ask = lambda flag, env: subprocess.run(["bash", str(repo / "scripts" / "switch-model.sh"), flag],  # noqa: E731
+                                               capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin", **env})
+        for flag in ("--auto-on-limit-setting", "--auto-on-limit-owner"):
+            got = ask(flag, old)
+            self.assertEqual((got.stdout, got.stderr.strip()), ("on\n", "switch-model: MODEL_SWITCH_AUTO_ON_LIMIT is read from the "
+                                                                "host's .env; this session still holds an older copy: off"))
+            self.assertEqual(ask(flag, {"MODEL_SWITCH_AUTO_ON_LIMIT": "on"}).stderr, "", "nothing to say when they agree")
+        (repo / ".env").write_text("OTHER=1\n")
+        self.assertEqual(ask("--auto-on-limit-owner", old).stdout, "unset\n", "the manifest's off, copied in, is nobody's word")
+        got = ask("--auto-on-limit-setting", {"MODEL_SWITCH_AUTO_ON_LIMIT": "on"})
+        self.assertEqual((got.stdout, "from this session's environment" in got.stderr), ("on\n", True), "with no .env, it says where")
+        (repo / ".env").write_text("MODEL_SWITCH_CHOICES=opus=Mine\n")
+        self.assertEqual(ask("--choices", {"MODEL_SWITCH_CHOICES": "opus=Old"}).stdout, "opus=Mine\n")
         self.assertFalse(las.setting_on(lambda *a, **k: (_ for _ in ()).throw(OSError())))
 
     def test_the_setting_is_read_through_skill_config_not_a_copy(self):
         src = (REPO / "skills" / "model-switch" / "scripts" / "switch-model.sh").read_text()
-        self.assertIn('src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT', src)
+        self.assertIn('src/skill_config.py" value "$1"', src)
+        self.assertIn("owner_value MODEL_SWITCH_AUTO_ON_LIMIT", src)
 
 
 
@@ -304,6 +320,9 @@ class Free(Base):
         self.assertEqual([a for a in result_markers.parse_markers(line).actions], [], "no marker in it acts")
         self.assertEqual(line.count("\n"), 1)
         self.assertEqual(las.quoted("Opus 5.5 · For complex work"), "Opus 5.5 · For complex work")
+        price = "Opus 5.6 · $4.50/$20 per Mtok"
+        self.nothing(PICKER.replace(free, price), las.UNREAD, "Opus " + price)
+        self.assertEqual(las.quoted("[thread: $5abc] $root $$ $HOME costs $5"), "(thread: $5abc) root HOME costs $5")
         self.nothing("❯ \n  nothing of a menu\n", las.UNREAD)
         self.assertNotIn("words I do not know", self.lines()[-1].read_text())
 
@@ -316,6 +335,20 @@ class Free(Base):
                        "  Select model\n  something new entirely\n", (MENUS / "2.1.353-60-columns.txt").read_text()):
             self.nothing(picker, las.UNREAD)
             self.assertEqual(self.keys, ["Escape"], "the menu it opened is closed")
+
+    def test_a_monitor_stopped_between_the_menu_and_the_switch_leaves_word_that_the_session_waits(self):
+        run, memo = Runner(), {}
+        self.assertEqual(self.one(memo, run), las.ASKED)
+        self.assertEqual(self.one(memo, run, pane=PICKER), las.READ)
+        self.assertTrue(las.left_unfinished(self.ws, "sutando-core", None, 1005.0))
+        self.assertEqual(self.lines()[-1].read_text(), "I hit a usage limit. The automatic switch was interrupted before it changed "
+                                                       "anything. The session waits for you.\n")
+        self.assertFalse(las.left_unfinished(self.ws, "sutando-core", None, 1006.0), "once")
+        self.assertEqual(self.step({}, run, now=1010.0), las.SPENT)
+        self.assertFalse(las.left_unfinished(self.ws, "sutando-worker-x", "Worker one", 1006.0), "nothing of that session's")
+        self.assertEqual(self.step({}, Runner(), seat="Worker one", now=1020.0), las.SWITCHED)
+        self.assertFalse(las.left_unfinished(self.ws, "sutando-worker-x", "Worker one", 1030.0), "a finished one says nothing")
+        self.assertIn("left_unfinished(workspace, a.session", (REPO / "src" / "core-input-watch.py").read_text())
 
     def test_no_free_model_left_or_no_menu_changes_nothing_and_the_owner_hears_that_the_session_waits(self):
         only = PICKER

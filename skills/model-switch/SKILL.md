@@ -268,7 +268,10 @@ owner. A model Claude Code says this account cannot use (exit 16) is skipped for
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
-the launcher copied those in when the session started, so a later change would not show. Before the menu is opened and
+the launcher copied those in when the session started, so a later change would not show. Asked by hand,
+`switch-model.sh --auto-on-limit-setting`, `--auto-on-limit-owner` and `--choices` read the `.env` first too, and say on
+stderr when the session holds an older copy. If the monitor is stopped between the menu and the switch, the next one tells
+the owner that the session waits. Before the menu is opened and
 before the switch the setting is asked again and the session's model compared: turned off, or another model picked
 meanwhile, ends it. A switch refused before anything was typed
 (exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up

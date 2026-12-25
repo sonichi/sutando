@@ -274,6 +274,18 @@ def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], not
     return NONE
 
 
+def left_unfinished(workspace: Path, session: str, seat: Optional[str], now: Optional[float] = None) -> bool:
+    """A monitor just started: when the one before it was stopped after opening the model menu and before switching,
+    the refusal is off the screen and nobody would say so. The owner is told once; True when he was."""
+    now = time.time() if now is None else now
+    row = spent(workspace, session, now)
+    if not row or row.get("result") != ASKED or not _keep(workspace, session, {**row, "result": "interrupted"}, now):
+        return False
+    who = f"{seat} hit a usage limit" if seat else "I hit a usage limit"
+    return tell_owner(workspace, f"{who}. The automatic switch was interrupted before it changed anything. "
+                                 "The session waits for you.", now)
+
+
 def _held(memo: Dict, workspace: Path, session: str, had: Optional[dict], what: str, rc: int, now: float) -> str:
     """Nothing was typed: tried again later, and the window is not spent for it."""
     tries = memo.get("tries", 0) + 1
@@ -290,7 +302,8 @@ def quoted(text: str, most: int = 120) -> str:
     """Words off a screen, safe to put in a message to the owner: one line, shortened, no control characters, and nothing
     in it left to act as a result marker ([...]), a mention (@, #, !), a link or formatting."""
     text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in text)
-    text = text.translate(str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")", "@": " at ", **dict.fromkeys("#!`*_~|\\$", " ")}))
+    text = text.translate(str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")", "@": " at ", **dict.fromkeys("#!`*_~|\\", " ")}))
+    text = re.sub(r"\$(?!\d)", " ", text)       # kept only as the sign of a price
     text = re.sub(r"(?i)(?<=[a-z0-9])\.(?=[a-z])|(?<=[a-z])\.(?=[a-z0-9])", " . ", text).replace("://", " : ")
     text = " ".join(text.split())
     return text if len(text) <= most else text[:most - 1].rstrip() + "…"

@@ -2168,6 +2168,9 @@ def main():
             lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
             lambda *parts: print(*parts, file=_sys.stderr, flush=True))
     tick = None
+    if a.auto_answer:
+        import limit_auto_switch
+        limit_auto_switch.left_unfinished(workspace, a.session, a.seat or None)
     if a.seat and not a.once:
         import core_monitor_reload
         tick = core_monitor_reload.TickLock(a.out)
