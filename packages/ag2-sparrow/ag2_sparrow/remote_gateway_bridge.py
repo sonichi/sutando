@@ -10994,6 +10994,8 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _log(f"proactive {f.name} PARKED to {UNDELIVERABLE_RESULTS_DIR.name}/ ({reason}"
                  f"{': ' + result.detail if result.detail else ''}) — it will NOT be re-sent. "
                  f"To send it again: {how}")
+        if reason == "retry-window-exhausted" and "auth" in seen:
+            raise seen["auth"]                  # the last try's refused sign-in reaches the poll loop as each did
         return
     _hand_back(claim, f)  # still owed: the outbox's retry schedule decides when it is tried again
     if result.status is DrainStatus.ATTEMPTED:
