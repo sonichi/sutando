@@ -1226,6 +1226,40 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
         self.assertEqual(rc, 0, err)
 
+    def test_a_used_card_never_counts_again_whatever_the_clocks_say(self):
+        """Asked again right after the yes, or by a computer whose clock is behind the server's."""
+        self.put(self.call, "rq_old")
+        room_db.room_question_linked(self.ws, self.ask_id, "rq_old")
+        self.platform.answer("rq_old")
+        self.assertTrue(room_db.room_question_answered(self.ws, WAKE)[0]["closed"])
+        again = self.ask(self.task(name="task-2.txt"))["ask_id"]
+        for ahead in (0, 300):
+            with self.subTest(server_ahead=ahead):
+                self._at("rq_old", "created_at", ahead - 20)
+                self._at("rq_old", "accepted_at", ahead - 2)
+                self.assertEqual(self.run_cli("--asked", again, "--question-id", "rq_old")[0], 1)
+                room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_old"]})
+                self.assertIsNone(pqa.RoomAsks(self.ws).get(again)["question_id"])
+
+    def test_the_used_card_is_written_before_the_asks_own_record_goes_and_is_dropped_with_the_others(self):
+        self.put(self.call, "rq_old")
+        room_db.room_question_linked(self.ws, self.ask_id, "rq_old")
+        self.platform.answer("rq_old")
+        real = pqa.RoomAsks.delete
+        seen = []
+
+        def crash_before_delete(asks, ask_id):
+            seen.append(sorted(n for n, _ in room_db.RoomUsed(self.ws).entries()))
+            raise OSError("crash")
+        with mock.patch.object(pqa.RoomAsks, "delete", crash_before_delete):
+            with self.assertRaises(OSError):
+                room_db.room_question_answered(self.ws, WAKE)
+        self.assertEqual(seen, [[self.ask_id]], "the used card was recorded first")
+        self.assertIsNotNone(pqa.RoomAsks(self.ws).get(self.ask_id), "the crash left the ask for the next pass")
+        far = time.time() + room_db.ROOM_ASK_KEEP_SEC + 10
+        room_db.reconcile_room_asks(self.ws, now=far)
+        self.assertEqual(room_db.RoomUsed(self.ws).entries(), [], "bounded: dropped once older than any question")
+
     def test_the_woken_tasks_own_line_links_the_card_that_did_post_after_a_text(self):
         """Text went out; the first card was posted anyway and the owner tapped it. The woken task
         names that card in its line: `answered` checks it with the same proof and links it."""

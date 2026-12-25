@@ -56,7 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_outbox import RoomAnswers, RoomAsks
+from pending_questions_outbox import RoomAnswers, RoomAsks, RoomUsed
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, OPEN_RAW, TERMINAL, GuardFailed, Outbox, Question,
@@ -647,6 +647,8 @@ def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
     cannot always be read. None when it is not shown, or when another open ask has the same facts
     and so the facts cannot tell which of them it is."""
     room = rec["room"]
+    if any(used.get("question_id") == only for _, used in RoomUsed(ws).entries()):
+        return None                             # it answered an ask that is closed by now: an old yes
     state, rcpt, _ = room_q.inspect_question(ws, room, only)
     if state != room_q.FOUND:
         return None
@@ -793,6 +795,9 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     ws = Path(workspace)
     now = time.time() if now is None else now
     asks, out = RoomAsks(ws), []
+    for used_id, used in RoomUsed(ws).entries():
+        if now - _epoch(used.get("saved_at")) > ROOM_ASK_KEEP_SEC:
+            RoomUsed(ws).delete(used_id)
     for ask_id, rec in asks.entries():
         saved = _epoch(rec.get("saved_at"))
         if now - saved > ROOM_ASK_KEEP_SEC:
@@ -830,6 +835,8 @@ def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
     except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
         ok, msg = False, f"not closed ({type(e).__name__}: {e})"
     if ok or msg.startswith(REFUSED_PREFIX):
+        if rcpt.get("question_id"):
+            RoomUsed(ws).save(ask_id, rcpt["question_id"])    # before the ask's own record goes
         RoomAnswers(ws).delete(ask_id)
         RoomAsks(ws).delete(ask_id)
     else:
