@@ -77,7 +77,7 @@ def main() -> int:
     for asleep, offline in ((0, 300), (3 * 86400, 60), (0, 0)):
         now[0] += asleep
         down[0] = bool(offline)
-        for _ in range(offline or 60):
+        for _ in range(offline or 1000):
             lane.drain()
             now[0] += 1
     arrived = [i.get("status") for i in lane.items()]
