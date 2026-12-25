@@ -12,7 +12,6 @@ its file): a watched message's room gets nothing, and its owner only the note bo
 """
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -90,8 +89,10 @@ def folder_unreadable(tasks_dir: Path) -> bool:
 
 def _look_up(tasks_dir: Path, task_id: str) -> "Path | None":
     """The task's file, None when every folder was looked into and none has it; OSError when one could not be."""
+    if not local_task_protocol.valid_archive_lookup_id(task_id):
+        return None         # no file has such a name
     path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
-    if path is not None or not local_task_protocol.valid_archive_lookup_id(task_id):
+    if path is not None:
         return path
     for folder in _folders(tasks_dir):
         try:
@@ -99,9 +100,6 @@ def _look_up(tasks_dir: Path, task_id: str) -> "Path | None":
             return folder / f"{task_id}.txt"
         except FileNotFoundError:
             continue
-        except OSError as e:
-            if e.errno != errno.ENAMETOOLONG:
-                raise
     return None
 
 

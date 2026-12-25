@@ -343,9 +343,10 @@ from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                OWNER_NOTICE_PREFIX, is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
+                                is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
                                 proactive_item_id,
                                 read_attachment, resolve_attachment_path)
+from .proactive_routing import OWNER_NOTICE_PREFIX
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from .ag2space_links import room_link
 from . import account_identity, owner_notice, room_watcher, team_result_guard
@@ -12283,10 +12284,10 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
         return not team_result_guard.is_suppression_only(body)
     if known is None:
         return None
-    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
-    if tfile is None:
-        return False
     try:
+        tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+        if tfile is None:
+            return False
         text = tfile.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -12420,8 +12421,8 @@ def _connection_for(tid: str) -> tuple:
     """(agent, owner, owner DM) as checked now, when what comes of this watched message may reach that owner
     (agent_triggers.for_owner); three empty words when not, or when the task is gone or cannot be read. One
     reading: whoever queues for the owner binds these three, and nobody asks again who the owner is."""
-    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     try:
+        tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
         text = tfile.read_text(encoding="utf-8", errors="replace")
     except (OSError, AttributeError):
         return ("", "", "")
