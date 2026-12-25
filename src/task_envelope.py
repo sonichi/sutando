@@ -42,6 +42,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import private_file  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
 STAMP_PREFIX = "envelope_hmac: v1:"
@@ -83,17 +84,18 @@ def load_or_create_key(workspace: Path | None = None) -> bytes:
     except FileNotFoundError:
         pass
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f".tmp{os.getpid()}")
-    # 0600 at open: write_text-then-chmod leaves a umask-default (0644)
-    # window in which any local process can read the durable key.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(secrets.token_hex(32))
-    # First writer wins across concurrent bridges: link() refuses to clobber.
+    # Private before a byte is written (0600; on Windows the protected list, or NotPrivate
+    # with nothing created): the link below shares that protection with the key's name.
+    fd, name = private_file.open_temp(p, 0o600)
+    tmp = Path(name)
     try:
-        os.link(tmp, p)
-    except FileExistsError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(secrets.token_hex(32))
+        # First writer wins across concurrent bridges: link() refuses to clobber.
+        try:
+            os.link(tmp, p)
+        except FileExistsError:
+            pass
     finally:
         tmp.unlink(missing_ok=True)
     return _parse_key(p.read_text(encoding="utf-8").strip(), p)
@@ -169,10 +171,14 @@ def attested_task_headers(text: str, workspace: Path | None = None):
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or argv[1] not in ("stamp", "verify"):
-        print("usage: task_envelope.py stamp|verify <file>", file=sys.stderr)
+    if len(argv) != 3 or argv[1] not in ("stamp", "verify", "ensure-key"):
+        print("usage: task_envelope.py stamp|verify <file> | ensure-key <workspace>", file=sys.stderr)
         return 2
     p = Path(argv[2])
+    if argv[1] == "ensure-key":
+        # For a writer that cannot make a private file itself; prints nothing of the key.
+        load_or_create_key(p)
+        return 0
     text = p.read_text(encoding="utf-8")
     if argv[1] == "stamp":
         p.write_text(stamp_text(text), encoding="utf-8")

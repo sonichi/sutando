@@ -450,8 +450,10 @@ words is looked up: that card counts only when its question, DM, owner and words
 otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
 item ends after 7 days like any other. (The server finds an earlier question by its operation
 id only when the ask named a task.) If the owner cannot be asked (no owner
-DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
-whether the card arrived, the room gets one line that says so instead of "I've asked my
+DM, no token, the server's own refusal at every try), `hold` tells the asker so and closes the item.
+After any other error the card may have been posted all the same, so the same call is made again under the
+same id, which gives back the card that stands and never a second one. If nobody can say
+even then whether the card arrived, the room gets one line that says so instead of "I've asked my
 owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
