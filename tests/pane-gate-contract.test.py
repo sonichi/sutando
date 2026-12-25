@@ -1335,12 +1335,12 @@ class CliInProcess(unittest.TestCase):
     def test_unknown_runtime_is_rejected_by_the_parser(self):
         rc, out, err = self._main(["classify", "--runtime", "agy"], "")
         self.assertEqual((rc, out), (2, ""))
-        # argparse quotes the choices on some Pythons and not on others: assert the
-        # rejection, the rejected value and the offered choices, never the punctuation.
-        rejection = [ln for ln in err.splitlines() if "invalid choice" in ln]
+        # The offered choices, never the rejected value: what was typed is not printed back (quiet_args).
+        rejection = [ln for ln in err.splitlines() if "can't be used" in ln]
         self.assertEqual(len(rejection), 1, err)
-        for word in ("agy", "claude", "codex"):
+        for word in ("--runtime", "claude", "codex"):
             self.assertIn(word, rejection[0])
+        self.assertNotIn("agy", err)
 
     def _deliver_via_main(self, args, returncode, stdout="", stderr=""):
         """main() has no runner seam: deliver's default runner is bound at definition, so stub

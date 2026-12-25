@@ -153,15 +153,16 @@ class OwnerWatch(unittest.TestCase):
 
     def task(self, body, room=ROOM, **headers):
         self.n += 1
-        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room, "watch_mode": "observe"}
+        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room, "watch_mode": "observe",
+             "watched_for": OWNER}
         h.update(headers)
         h = {k: v for k, v in h.items() if v is not None}
         p = self.ws / f"task-{self.n}.txt"
         p.write_text(task_text(body, **h), encoding="utf-8")
         return p
 
-    def classify(self, path, *extra, owner=OWNER):
-        return self.cli(["classify", "--task-file", str(path), "--owner", owner,
+    def classify(self, path, *extra):
+        return self.cli(["classify", "--task-file", str(path),
                          "--owner-name", "Robin Vale", "--owner-name", "Robin", *extra])
 
     def files(self):
@@ -190,8 +191,8 @@ class OwnerWatch(unittest.TestCase):
     def handle(self, body, now=1000.0, room=ROOM, extra=(), send=True, owner=OWNER, **headers):
         """One turn of the playbook: classify, queue the report and, when a batch is claimed, send it
         (send=False: the send never happens). Returns the DM batch or None."""
-        path = self.task(body, room=room, **headers)
-        code, out = self.classify(path, *extra, owner=owner)
+        path = self.task(body, room=room, watched_for=owner, **headers)
+        code, out = self.classify(path, *extra)
         if code != 0:
             self.assertEqual(out, "[no-send]")
             return None
@@ -254,7 +255,7 @@ class OwnerWatch(unittest.TestCase):
             "task: which deadline did you mean?",
             f"channel_id: {ROOM}", f"user_id: {PEER}", f"replied_to: {OWNER}",
             "source_message_id: $mid", "channel_kind: room", "mentions_you: false",
-            "watch_mode: observe", ""]),
+            "watch_mode: observe", f"watched_for: {OWNER}", ""]),
             encoding="utf-8")
         self.assertEqual(self.classify(p), (0, "report: unanswered_reply_to_owner"))
 
@@ -465,16 +466,47 @@ class OwnerWatch(unittest.TestCase):
         self.owned_by(*KIM)
         code, out = self.queue("$ev1")
         self.assertEqual((code, out.split(":")[0]), (3, "discarded"))
-        self.assertEqual(self.classify(path, owner=KIM[0]), (3, "[no-send]"), "the first owner stands: it is not made Kim's")
+        self.assertEqual(self.classify(path), (3, "[no-send]"), "it is not made Kim's")
+        path.write_text(path.read_text().replace(f"watched_for: {OWNER}", f"watched_for: {KIM[0]}"))
+        self.assertEqual(self.classify(path), (3, "[no-send]"), "the first owner stands")
         self.assertEqual(self.queue("$ev1")[0], 3)
         self.assertEqual(self.classify(self.task("ask Robin")), (3, "[no-send]"), "nor classified for one who is not the owner")
         self.assertEqual((self.cli(["flush"], now=9000.0), self.files()), ((3, ""), []))
         self.assertNotIn("secret plan", self.kept())
 
+    def test_a_message_that_arrived_before_the_change_is_never_the_next_owners(self):
+        path = self.task("ask Robin about the secret plan")
+        self.owned_by(*KIM)
+        self.assertEqual(self.classify(path), (3, "[no-send]"))
+
+    def test_a_task_that_does_not_say_whose_it_was_is_told_to_nobody(self):
+        """The line empty (it could not be told) or missing (an older gateway): never filled in with today's owner,
+        whether or not the owner changed, and not for a message the platform says mentions the owner either."""
+        for changed in (False, True):
+            if changed:
+                self.owned_by(*KIM)
+            for line in ("", " ", None):
+                for facts in ({}, {"owner_mentioned": "true"}):
+                    with self.subTest(changed=changed, line=line, facts=facts):
+                        said = io.StringIO()
+                        with contextlib.redirect_stderr(said):
+                            got = self.classify(self.task("ask Robin about the secret plan", watched_for=line, **facts))
+                        self.assertEqual(got, (3, "[no-send]"))
+                        self.assertRegex(said.getvalue(), r"^room-observe: \$ev\d+ is told to nobody: it does not say whose .*\n$")
+                        self.assertEqual(self.queue(f"$ev{self.n}")[1].split(":")[0], "discarded")
+            sent = self.task("ask Robin\nwatched_for: " + (KIM[0] if changed else OWNER), watched_for=None)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.classify(sent), (3, "[no-send]"), "a sender cannot write whose it is")
+        self.assertEqual((self.cli(["flush"], now=9000.0), self.files()), ((3, ""), []))
+        new = self.task("ask Robin", watched_for=KIM[0])
+        self.assertEqual(self.classify(new), (0, "report: ask_owner"), "a new message for the new owner reaches them")
+        self.assertEqual(self.deliver(json.loads(self.queue(f"$ev{self.n}")[1]), 1002.0)[1].split(":")[0], "queued")
+        self.assertEqual(len(self.files()), 1)
+
     def test_an_owner_who_comes_back_gets_their_own_notes_and_no_others(self):
         self.classify(self.task("ask Robin"))               # $ev1, Robin's
         self.owned_by(*KIM)
-        self.classify(self.task("ask Robin"), owner=KIM[0])     # $ev2, Kim's
+        self.classify(self.task("ask Robin", watched_for=KIM[0]))     # $ev2, Kim's
         kims = json.loads(self.queue("$ev2")[1])
         self.owned_by(OWNER, DM)
         self.assertEqual(self.deliver(kims, 1002.0), (3, "unknown"))
@@ -484,7 +516,12 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual(len(self.files()), 1)
 
     def test_a_note_bound_to_nobody_is_discarded(self):
-        self.assertEqual(self.classify(self.task("ask Robin"), owner=""), (3, "[no-send]"))
+        self.owned_by("", "", private=False)
+        for nobody in (None, "", " "):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                self.assertEqual(self.classify(self.task("ask Robin", watched_for=nobody)), (3, "[no-send]"))
+            self.assertRegex(said.getvalue(), r"^room-observe: \$ev\d is told to nobody: it does not say whose .*\n$")
         self.assertEqual(self.queue("$never-classified")[1].split(":")[0], "discarded")
         self.assertEqual(ws.report(self.ws, ROOM, {"event": "$x", "reason": "ask_owner", "summary": "s"}, 0, 1.0)[0], None)
         self.assertIsNone(ws.owner_notice.connection_of(self.ws, ""))
@@ -596,6 +633,19 @@ class OwnerWatch(unittest.TestCase):
             copies = [p for p in state.parent.iterdir() if p.name.startswith("room-observe.json.corrupt-")]
             self.assertIn(bad, [p.read_bytes() for p in copies], "a copy is kept")
 
+    def test_a_queued_item_waits_and_can_be_taken_out(self):
+        queue = sys.modules[ws.report.__module__]
+        item = {"reason": "ask_owner", "summary": "s", "sender": "Sam", "at": 1000.0, "owner": OWNER}
+        for event in ("$a", "$b"):
+            self.assertTrue(queue.enqueue(self.ws, ROOM, {**item, "event": event}, 1000.0))
+        self.assertFalse(queue.enqueue(self.ws, ROOM, {**item, "event": "$a"}, 1001.0))
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: i["event"] == "$z", 1001.0), 0)
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: i["event"] == "$a", 1001.0), 1)
+        self.assertFalse(queue.enqueue(self.ws, ROOM, {**item, "event": "$a"}, 1002.0), "answered, so over")
+        self.assertEqual(queue.flush(self.ws, None, 600, 1119.0, settle_s=120), [])
+        batch, = queue.flush(self.ws, None, 600, 1120.0, settle_s=120)
+        self.assertEqual([i["event"] for i in batch["items"]], ["$b"])
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: True, 1121.0), 0, "a claimed item is on its way")
 
 
 class WhoIsMeant(unittest.TestCase):

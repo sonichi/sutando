@@ -147,7 +147,7 @@ class Launch:
 
     def __call__(self, argv, **kw):
         self.calls.append((argv, kw))
-        return mock.Mock(pid=4242)
+        return mock.Mock(pid=os.getpid())      # a worker that still runs; a made-up number may be a process that ends
 
 
 def codex_read_from(home_holder):

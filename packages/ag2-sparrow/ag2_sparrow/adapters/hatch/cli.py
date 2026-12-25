@@ -42,6 +42,7 @@ from ...delivery_core import WITHDRAWN
 from ...proactive_routing import about_task_filename
 from ...result_markers import parse_markers
 from ...service_manager import _systemctl, _systemd_run, systemd_user_available  # noqa: F401
+from ...watched_tasks import REFUSED as ONLY_READ
 from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
@@ -1573,6 +1574,19 @@ def _lane_homeserver(cfg: dict, instance: str) -> str:
     return snap[1] if snap else ""
 
 
+def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
+    """Whether no line and no card may go out for `tid`, after printing why. A message that cannot be read may have
+    been addressed to the agent, so nobody is told to close it."""
+    known = owner_ask.read_only(cfg, tid)
+    if known:
+        print(f"{outcome}: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+    elif known is None:
+        print(f"{outcome}: it isn't certain whether this message was addressed to you, because its task file {tid}.txt, or "
+              "the earlier message it answers, can't be read now. It stays open. Read the message again, and answer it with "
+              "reply if it was addressed to you", file=sys.stderr)
+    return known is not False
+
+
 def wait(args) -> int:
     """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
     was told, by this call or before."""
@@ -1582,6 +1596,8 @@ def wait(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
+    if _nothing_goes_out(cfg, tid, "nothing posted"):
+        return REPLY_NOT_POSTED
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     if not fields.get("room_id") or not still_open.is_message(fields):
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
@@ -1626,6 +1642,8 @@ def hold(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
+    if _nothing_goes_out(cfg, tid, "NOT held"):
+        return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
         print(f"error: --ask reads your recommendation and the exact proposal on stdin, 1 to "

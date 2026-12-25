@@ -628,6 +628,14 @@ class LimitMenu(NoticeBase):
         self.assertEqual(self.queued(), [], "and the message is not told")
         self.assertEqual(quota_card.load(self.root).get("tasks") or {}, {})
 
+    def test_a_message_of_the_owner_that_was_only_read_gets_no_card(self):
+        quota_card.remember_room(self.root, DM)
+        self.assertEqual(self.tick(TURN_MENU), "quota-card")
+        self.task("task-w1", "to the others: lunch?", kind="room", extra="watch_mode: observe\n")
+        self.task("task-w2", "agent, hello?", kind="room", extra="room_watch: observe\nsender_may_ask: true\n")
+        self.assertEqual(self.tick(TURN_MENU, 600.0), "quota-task-card x1", "only the one that asks this agent")
+        self.assertEqual(sorted(quota_card.load(self.root)["tasks"]["task-w1"]), ["skip"])
+
     def test_a_task_card_the_bridge_dropped_is_queued_again_once(self):
         quota_card.remember_room(self.root, DM)
         self.task("task-d", "hello")

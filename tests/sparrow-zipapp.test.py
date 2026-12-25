@@ -41,7 +41,7 @@ def test_archive_contents(pyz):
                    if n != "__main__.py" and not n.startswith("ag2_sparrow/"))
     assert not stray, f"pyz ships files outside the package: {stray}"
     assert not [n for n in names if "__pycache__" in n or n.endswith(".pyc")], names
-    assert "ag2_sparrow.remote_gateway_bridge" in zipfile.ZipFile(pyz).read("__main__.py").decode()
+    assert "ag2_sparrow.command" in zipfile.ZipFile(pyz).read("__main__.py").decode()
     assert pyz.read_bytes().startswith(b"#!/usr/bin/env python3\n")
     print(f"PASS pyz ships all {len(pkgs)} packages and {len(_sources())} modules, nothing else")
 
