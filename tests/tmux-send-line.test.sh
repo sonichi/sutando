@@ -34,7 +34,7 @@ case " $* " in
     if [ -n "${TMUX_PANE_TEXT_SENT:-}" ] && grep -qE -- " Enter( |$)" "$TMUX_LOG"; then printf '%b' "$TMUX_PANE_TEXT_SENT"
     elif [ "$n" -ge 2 ] && [ -n "${TMUX_PANE_TEXT_AFTER+x}" ]; then printf '%b' "$TMUX_PANE_TEXT_AFTER"
     else printf '%b' "${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi ;;
-  *" display-message "*"cursor_y"*) printf '%s %s %s\n' "${TMUX_PANE_ID_AFTER:-%1}" "${TMUX_CURSOR_Y:-0}" "${TMUX_IN_MODE:-0}";;
+  *" display-message "*"cursor_y"*) printf '%s %s %s 0\n' "${TMUX_PANE_ID_AFTER:-%1}" "${TMUX_CURSOR_Y:-0}" "${TMUX_IN_MODE:-0}";;
   *" display-message "*"pane_id"*) printf '%s\n' "${TMUX_PANE_ID-%1}";;
   *" display-message "*) printf '%s\n' "${TMUX_PANE_WIDTH:-80}";;
   *" send-keys "*" -l "*) [ -n "${TMUX_HANG_LITERAL:-}" ] && exec sleep 60;;
@@ -84,7 +84,7 @@ fk(){ : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"; local e=(); while [ "$1" != -- ]; do
 bspaces(){ grep -o BSpace "$TMUX_LOG" | wc -l | tr -d ' '; }
 for c in "1 cont 4" "125 continue 8" "1 contin 6"; do set -- $c
   rc=$(fk PANEKEYS_LITERAL_RC=$1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $2\\n}" -- --refuse-if-pending --require-stopped)
-  [ "$rc" = "$1" ] && [ "$(bspaces)" = "$3" ] && ! grep -q -- "-- Enter" "$TMUX_LOG" && grep -q "removed the partly typed '$2'" "$T/err" && grep -qF -- '--fence-keys #{&&:#{&&:#{==:#{pane_id},%1},#{==:#{cursor_y},4}},#{==:#{pane_in_mode},0}}' "$TMUX_LOG" && ok "U1 the write fails ($1) leaving '$2' → $3 backspaces, no Enter, exit $1" || fail "U1 $c" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
+  [ "$rc" = "$1" ] && [ "$(bspaces)" = "$3" ] && ! grep -q -- "-- Enter" "$TMUX_LOG" && grep -q "removed the partly typed '$2'" "$T/err" && grep -qF -- '--fence-keys #{&&:#{&&:#{==:#{pane_id},%1},#{==:#{cursor_x} #{cursor_y},0 4}},#{==:#{pane_in_mode},0}}' "$TMUX_LOG" && ok "U1 the write fails ($1) leaving '$2' → $3 backspaces, no Enter, exit $1" || fail "U1 $c" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
 done
 for after in "cont and mine" "my own words" ""; do
   rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $after\\n}" -- --refuse-if-pending --require-stopped)

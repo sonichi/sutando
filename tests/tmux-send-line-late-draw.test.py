@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -57,6 +58,9 @@ def draw():
         rows += ["", "  ⏺ main"] + ["  ◯ general-purpose  waiting on %d shells · Rebase a branch      %dm %ds · ↓ %d.%dk tokens" % (n % 7, i, n % 60, n % 900, n % 10) for i in range(2 + n % 4)] + ["  ↓ %d more" % (n % 5)]
     if say.get("below") == "banner": rows.insert(-1 - (len(rows) - prompt - 2 if say.get("helpers") else 0), "  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel")
     rows += {"banner": [], "picker": ["", " Select a worker", "   1. one", "   2. two", " Enter to confirm · Esc to cancel"], None: []}[say.get("below")]
+    # What stands below the box, from a file: another one once the word is typed, or once an Enter came.
+    late = say.get("then") and (os.path.exists(d + "/enters") if say["then"] == "enter" else text)
+    if say.get("rows") or late: rows = rows[:prompt] + open(d + ("/late" if late else "/below")).read().rstrip("\n").split("\n")
     sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows) + "\x1b[%d;%dH" % (prompt, 3 + len(text)))
     sys.stdout.flush()
 draw(); open(d + "/up", "w").close()
@@ -104,22 +108,23 @@ while True:
 '''
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
-class LateDraw(unittest.TestCase):
+class OnTmux(unittest.TestCase):
     SEAT = "sutando-core"
 
-    def pane(self, **say):
+    def pane(self, rows="", then_rows="", **say):
         self.dir = Path(tempfile.mkdtemp(prefix="ld", dir="/tmp"))
         self.sock = str(self.dir / "s")
-        (self.dir / "say.json").write_text(json.dumps(say))
+        (self.dir / "say.json").write_text(json.dumps({**say, "rows": bool(rows)}))
+        (self.dir / "below").write_text(rows)
+        (self.dir / "late").write_text(then_rows)
         (self.dir / "pane.py").write_text(PANE)
         (self.dir / "models").write_text((REPO / "tests/fixtures/claude-model-menu/2.1.353-80-columns.txt").read_text())
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.addCleanup(subprocess.run, ["tmux", "-S", self.sock, "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", self.SEAT, "-e", "SUTANDO_CORE_RUNTIME=claude", "-x", "100", "-y", "30",
+        subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", self.SEAT, "-e", "SUTANDO_CORE_RUNTIME=claude", "-x", str(say.get("columns", 100)), "-y", "30",
                         f"exec '{sys.executable}' {self.dir}/pane.py {self.dir}"], check=True, capture_output=True)
         self.until((self.dir / "up").exists)
-        self.until(lambda: ("What do you want" if say.get("menu") else "bypass permissions") in self.screen())
+        self.until(lambda: ("What do you want" if say.get("menu") else "❯" if rows else "bypass permissions") in self.screen())
 
     def until(self, true):
         end = time.time() + 60
@@ -147,6 +152,9 @@ class LateDraw(unittest.TestCase):
     def box(self):
         return [ln for ln in self.screen().splitlines() if ln.startswith("❯")][-1][1:].strip()
 
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class LateDraw(OnTmux):
     def test_a_pane_that_draws_at_once_or_late_gets_its_enter_once(self):
         for late in (0, 2.5):
             with self.subTest(late=late):
@@ -214,7 +222,7 @@ class LateDraw(unittest.TestCase):
         for draft, more, why in (("continue", {"below": "picker"}, "a dialog stands below it"),
                                  ("continue", {"below": "picker", "helpers": True}, "a dialog stands below it"),
                                  ("continue the report", {"helpers": True}, "does not hold exactly 'continue'"),
-                                 ("Continue", {"helpers": True}, "does not hold exactly 'continue'"), ("", {}, "does not hold exactly 'continue'")):
+                                 ("Continue", {"helpers": True}, "does not hold exactly 'continue'")):
             with self.subTest(draft=draft, **more):
                 self.pane(draft=draft, **more)
                 self.assertEqual(self.send("--clear-own"), 5)
@@ -225,6 +233,51 @@ class LateDraw(unittest.TestCase):
         self.assertEqual(self.send("--clear-own"), 5)
         self.assertIn("it is not in focus", self.said)
         self.assertEqual(self.box(), "continue")
+
+    def test_an_empty_box_is_done_at_once(self):
+        self.pane()
+        began = time.time()
+        self.assertEqual(self.send("--clear-own"), 0, self.said)
+        self.assertLess(time.time() - began, 5, "and is not looked at for ten seconds")
+
+    def while_a_person_types(self, start, words="could you check"):
+        """--clear-own while the session takes our word after all, `start(sender)` having let it, and a person then types
+        `words` key by key into the box. The box once all is done."""
+        self.pane(draft="continue", helpers=True)
+        def tmux(*argv):
+            subprocess.run(["tmux", "-S", self.sock, *argv], check=True, capture_output=True)
+        sender = start(tmux)
+        tmux("send-keys", "-t", self.SEAT, "Enter")
+        for ch in words:
+            tmux("send-keys", "-t", self.SEAT, "-l", ch)
+            time.sleep(0.1)
+        self.said = sender.communicate(timeout=60)[1]
+        time.sleep(0.5)
+        return self.box()
+
+    def clearing(self):
+        return subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, "--clear-own"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def test_a_person_who_types_as_our_word_leaves_the_box_loses_no_letter(self):
+        def after_a_failed_look(tmux):       # the box could not be reached at first, so it is looked at again
+            tmux("copy-mode", "-t", self.SEAT)
+            sender = self.clearing()
+            time.sleep(2)
+            self.assertIsNone(sender.poll())
+            tmux("send-keys", "-t", self.SEAT, "-X", "cancel")
+            return sender
+
+        def at(delay):
+            def start(tmux):
+                sender = self.clearing()
+                time.sleep(delay)
+                return sender
+            return start
+        for what, start in [("looked at again", after_a_failed_look)] + [(d, at(d)) for d in (0.2, 0.4, 0.6, 0.8, 1.0)]:
+            with self.subTest(what):
+                self.assertEqual(self.while_a_person_types(start), "could you check", self.said)
+                self.assertIn(self.got(), ("", "continue\n"))
 
     def switch(self, record):
         """switch-model.sh to haiku on this pane, with `record` as what is kept of the core's continue."""
@@ -301,6 +354,97 @@ class LateDraw(unittest.TestCase):
         self.until((self.dir / "ws/state/core-supervisor.json").exists)
         time.sleep(3)
         self.assertEqual((self.got("enters"), self.box()), ("", "continue the report"))
+
+
+RULE, MODE = "─" * 60 + "\n", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
+# Dialogs and pickers Claude Code might draw below its box, none of which it is known to.
+SHAPES = (
+    "  Delete it? (yes/no)\n",
+    "  Delete it? [Y/n]\n",
+    "  Do you want to proceed?\n  › Yes\n    No\n",
+    "  Do you want to proceed?\n  ❯ Yes\n    No\n",
+    "  Pick one\n  ◉ Opus\n  ○ Haiku\n",
+    "  Pick some\n  [x] Opus\n  [ ] Haiku\n",
+    "  ☐ Opus\n  ☑ Haiku\n",
+    "  Press Enter to continue\n",
+    "  Press any key to continue\n",
+    "  Allow Bash(rm x)?\n  Yes    No\n  Tab to amend\n",
+    "  a) once\n  b) always\n",
+    "  Name the branch:\n  Enter to submit · Esc to go back\n",
+    "  Search sessions\n  Type to filter\n  one\n  two\n",
+    "  Background tasks\n  shell 1 running\n  esc to close\n",
+    "  ↑/↓ to select · x to stop · Enter to view\n",
+    "  Background tasks\n  ▸ shell 1 (running)\n    shell 2 (running)\n  ↑/↓ to select · Enter to view · x to stop · ← to go back\n",
+    "  1: Yes\n  2: No\n",
+    "  /model   Switch the model\n  /mcp     Manage servers\n",
+    "  ║ Really? ║\n",
+    "  ╭───────╮\n   Really?\n",
+    "  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n  1. Stop\n",
+    "  Password for keychain:\n",
+)
+PLACES = {"below the box": lambda shape: RULE + shape, "below the status line": lambda shape: RULE + MODE + shape,
+          "above the status line": lambda shape: RULE + shape + MODE}
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class BelowTheBox(OnTmux):
+    """Our word and its Enter go only while nothing but Claude Code's own rows stands below the input box."""
+
+    def each(self, todo, cases):
+        """`todo(pane, case)` for every case, three at a time, each on a tmux server of its own."""
+        def one(case):
+            pane = type(self)(self._testMethodName)
+            try:
+                return case, todo(pane, case), pane.said
+            finally:
+                pane.doCleanups()
+        with ThreadPoolExecutor(3) as pool:
+            return list(pool.map(one, cases))
+
+    def test_with_an_unknown_shape_there_nothing_is_typed_and_nothing_is_pressed(self):
+        def shapes(pane, place):
+            out = []
+            for shape in SHAPES:
+                if not out:
+                    pane.pane(rows=PLACES[place](shape), helpers=True)
+                (pane.dir / "next").write_text(PLACES[place](shape))
+                os.replace(pane.dir / "next", pane.dir / "below")
+                last = shape.rstrip("\n").split("\n")[-1].strip()
+                pane.until(lambda: last in pane.screen())
+                code = pane.send()
+                out.append((shape, code, pane.box() if "❯ Yes" not in shape else "", pane.got("enters"), pane.said))
+            return out
+        for place, results, _ in self.each(shapes, PLACES):
+            self.assertEqual(len(results), 22)
+            for shape, code, box, enters, said in results:
+                with self.subTest(place, shape=shape):
+                    self.assertIn(code, (5, 8, 11), said)       # 5, 8: its rows were read as a draft, or as no limit any more
+                    self.assertEqual((box, enters), ("", ""))
+                    self.assertIn("not sent", said)
+
+    def test_one_that_comes_after_the_word_gets_no_enter_and_one_after_an_enter_no_second(self):
+        def late(pane, case):
+            shape, then = case
+            pane.pane(then_rows=RULE + shape + MODE, then=then, helpers=True, ignore=99)
+            code = pane.send()
+            return code, pane.box(), pane.got("enters"), pane.got()
+        cases = [(s, "word") for s in (SHAPES[0], SHAPES[4], SHAPES[8])] + [(SHAPES[0], "enter")]
+        for (shape, then), got, said in self.each(late, cases):
+            with self.subTest(shape, then=then):
+                self.assertEqual(got, (10, "", "x" if then == "enter" else "", ""), said)
+                self.assertIn(shape.split("\n")[0].strip(), said, "the first line it did not know is named")
+
+    def test_with_what_real_sessions_drew_there_it_goes_out(self):
+        seen = sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt"))
+        self.assertGreaterEqual(len(seen), 9)
+
+        def real(pane, path):
+            rows = path.read_text().replace(" · esc to interrupt", "")     # drawn while a turn runs, and such a one gets no word
+            pane.pane(rows=rows, helpers=True, columns=len(rows.split("\n")[0]))
+            return pane.send(), pane.got(), pane.got("enters")
+        for path, got, said in self.each(real, seen):
+            with self.subTest(path.stem):
+                self.assertEqual(got, (0, "continue\n", "x"), said)
 
 
 if __name__ == "__main__":

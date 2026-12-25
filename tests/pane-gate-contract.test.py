@@ -1950,6 +1950,31 @@ class DialogBelow(unittest.TestCase):
                 if "❯" not in dialog:       # its marked row is read as the prompt: no frame below that one
                     self.assertIn("a dialog stands below it", why)
 
+    def test_only_rows_claude_code_is_known_to_draw_there_let_a_key_through(self):
+        bypass = "  ⏵⏵ bypass permissions on"
+        known = [self.CHROME % (1, 1, 1, 1, 1), "", bypass + " · 1 shell, 1 monitor · esc to interrupt · ↓ to man…\n",
+                 bypass + " (shift+tab to cycle) · esc to interrupt · ← for ag…\n", bypass + " · 3 shells, 2 moni…\n",
+                 bypass + " · 3 shells, 2 monitors · 1 feedback draft\n  ⧉  a-page\n", "  ⏵⏵ auto mode on · esc to interrupt · ← 2 agents\n",
+                 "  ⏵⏵ accept edits on (shift+tab to cycle)\n", "  Other 9 · 5h 12.5% · 7d 3%\n" + bypass + "\n",
+                 "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n" + bypass + "\n",
+                 "  ⚠ Usage limit reached · Continuing shortly · esc to cancel\n" + bypass + "\n",
+                 *(p.read_text() for p in sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt")))]
+        for below in known:
+            self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
+        for row in ("Delete it? (yes/no)", "◉ Opus", "Opus", "Opus Sonnet Haiku", "Really? · 7d 3%", "◯ general-purpose  a helper with no list above it",
+                    "⏵⏵ bypass permissions on · Yes", "⏵⏵ bypass permissions on · Pick on…", "⏵⏵ bypass permissions on        Not logged in",
+                    "⚠ Usage limit reached · Continuing automatically at 8pm · stop it?", "› main"):
+            for below in (f"  {row}\n", f"{bypass}\n  {row}\n", f"  {row}\n{bypass}\n"):
+                why = pg.unknown_below(self.BOX + below, pg.CLAUDE, 100)
+                self.assertTrue(why and (row[:60] in why or "a dialog" in why or "frame" in why), (row, why))
+
+    def test_the_rows_a_long_line_of_ours_wraps_onto_are_its_own(self):
+        line = "Read " + "x" * 115
+        pane = "─" * 60 + "\n❯ " + line[:58] + "\n" + line[58:118] + "\n" + line[118:] + "\n" + "─" * 60 + "\n"
+        self.assertEqual(pg.prompt_line(pane, pg.CLAUDE, 60).text, line)
+        self.assertIsNone(pg.unknown_below(pane, pg.CLAUDE, 60, line))
+        self.assertIsNotNone(pg.unknown_below(pane + "  Delete it? (yes/no)\n", pg.CLAUDE, 60, line))
+
     def test_a_box_cut_off_by_the_screen_is_not_read(self):
         for capture in ("❯ continue\n", "no prompt at all\n"):
             self.assertEqual(pg.dialog_below(capture, pg.CLAUDE, 100), "its frame is not on the screen")
@@ -1959,6 +1984,10 @@ class DialogBelow(unittest.TestCase):
             with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + below), contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(pg.main(["dialog-below", "--runtime", "claude", "--width", "100"]), code)
             self.assertEqual(out.getvalue(), said)
+        with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + "  Password:\n"), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.main(["unknown-below", "--runtime", "claude", "--staged", "continue"]), pg.EXIT_UNSAFE)
+        self.assertEqual(out.getvalue(), "a line this does not know stands below it: 'Password:'\n")
+        self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "unknown"))
 
 
 if __name__ == "__main__":

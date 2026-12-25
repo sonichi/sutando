@@ -423,8 +423,10 @@ confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did n
 its claim, and the card says continue may not have gone through while the seat still shows its limit. It is
 typed once more, and never a third time, when the seat still stands there at an empty composer 20 seconds later; a
 word left in the composer is taken out by the seat's monitor first. The same holds for a confirmed one while the CLI
-still shows its stopped-continue line below the last turn: none ran since. The card closes only once each seat
-that was stopped, and the core, no longer stands at its limit. Claude Code's usage-limit menu takes no typed
+still shows its stopped-continue line below the last turn: none ran since. The card remembers each seat that
+stood at its limit, and the core, and closes only once each was seen at work or at its prompt afterwards: one that is
+closed, signed out, back at a shell, or stopped with a person's words in its box keeps it open, and its row says which.
+After a day it closes with "I stopped tracking this". Claude Code's usage-limit menu takes no typed
 line: within `SWITCH_FRESH_S` of a switch it gets at most one Escape per switch (no option chosen;
 the switch is the owner's answer to that limit). The pane is read just before the send, and the
 Escape goes through the fenced key sender: the tmux server sends it only while each row of that menu,

@@ -71,8 +71,13 @@ ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
 UNCONFIRMED, MENU, WENT_ON = "unconfirmed", "menu", "went-on"
 # What `stopped` says of a session at its limit with our own word still in its input box: its monitor takes it out.
 LEFT = "left"
+# Where a session that stood at its limit is now (whereabouts). Only GOING ends what the card tracks of it; STOOD is the
+# row of one that is none of GOING and AT_LIMIT, with the reason as its detail.
+GOING, AT_LIMIT, DRAFT, SIGNED_OUT, CLOSED, NO_PROMPT, GONE = (
+    "going", "at-limit", "draft", "signed-out", "closed", "no-prompt", "gone")
+STOOD, CORE = "stood", "core"
 CORE_SESSION = "sutando-core"
-NOT_TAKEN = sup.pane_gate.EXIT_STATUS[10]
+NOT_TAKEN, BELOW = (sup.pane_gate.EXIT_STATUS[n] for n in (10, 11))
 ADOPT, RESTART = "adopt", "restart"
 CONTINUE_LINE = "continue"
 CONTINUE_FILE = "account-move-continue.json"  # core_limit_hold.SEAT_CONTINUE_FILE
@@ -445,6 +450,8 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
                                 require_stopped=True, runner=runner,
                                 script=Path(repo) / "scripts" / "tmux-send-line.sh")
             verdict, why = gate.send_verdict(sent.code), sent.status
+            if why == BELOW:
+                why = f"{BELOW}: {sent.message.splitlines()[-1].split('not sent: ', 1)[-1]}" if sent.message else BELOW
         except subprocess.TimeoutExpired:
             verdict, why = "unknown", "the sender did not finish"
         except OSError:
@@ -552,14 +559,39 @@ def _stopped(text: str) -> str:
     return stopped_at_limit(text) or (LEFT if gate.staged_stop_holds(text, gate.CLAUDE, CONTINUE_LINE) else "")
 
 
+def whereabouts(text: str, state: str = "exists") -> str:
+    """Where a session is by its tmux `state` and screen: GOING (a turn, or its prompt with no stop on it), AT_LIMIT,
+    DRAFT (at its limit, a person's unsent words in the box), SIGNED_OUT, CLOSED, NO_PROMPT, DIALOG or UNREAD."""
+    if state == "absent":
+        return CLOSED
+    if state != "exists" or not text or not text.strip():
+        return UNREAD
+    if _stopped(text):
+        return AT_LIMIT
+    gate = sup.pane_gate
+    typed = gate.prompt_line(text, gate.CLAUDE)
+    if typed is not None and typed.text and gate.staged_stop_holds(text, gate.CLAUDE, typed.text):
+        return DRAFT
+    kind = sup.classify_pane_text(text, "claude")
+    if kind in (ps.PANE_WORKING, ps.PANE_BACKGROUND, ps.PANE_IDLE):
+        return GOING
+    if kind == ps.PANE_LOGGED_OUT or (kind == ps.PANE_GATE and gate.classify_pane(text, gate.CLAUDE).reason == "login"):
+        return SIGNED_OUT
+    return AT_LIMIT if kind == ps.PANE_LIMIT else NO_PROMPT if kind == ps.PANE_UNKNOWN else DIALOG
+
+
 def look(workspace, to: str, runner=subprocess.run) -> dict:
-    """{"core": status, "core_at": its launch time, "workers": {wid: {status, label, why, detail, stopped,
-    launched_at}}} for the sessions on the core's folder (`stopped`: _stopped, `core_stopped` the core's). Read only."""
+    """{"core": status, "core_at": its launch time, "workers": {wid: {status, label, why, detail, stopped, where,
+    launched_at}}} for the sessions on the core's folder (`stopped`: _stopped, `where`: whereabouts, `core_stopped` and
+    `core_where` the core's). Read only."""
     import core_limit_hold as clh
     core = clh.running_account(workspace) or UNKNOWN if core_runs_claude() else None
+    screen = capture(rem.sw.default_socket(), CORE_SESSION, runner) if core is not None else ""
     out = {"core": core if core in (None, UNKNOWN) else ON_NEW if core == to else OLD, "workers": {},
-           "core_at": clh._launch_record(workspace).get("at"),
-           "core_stopped": _stopped(capture(rem.sw.default_socket(), CORE_SESSION, runner)) if core is not None else ""}
+           "core_at": clh._launch_record(workspace).get("at"), "core_stopped": _stopped(screen),
+           "core_below": (sup.pane_gate.unknown_below(screen, sup.pane_gate.CLAUDE) or "") if screen.strip() else "",
+           "core_where": whereabouts(screen, "exists" if screen.strip() else rem.sw.session_state(
+               CORE_SESSION, rem.sw.default_socket(), runner=runner)) if core is not None else ""}
     for wid, row in sorted(_workers(workspace).items()):
         if (row.get("runtime") or "claude") != "claude" or row.get("state") == "retired":
             continue
@@ -567,7 +599,7 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         if not shares_folder(workspace, wid, session):
             continue
         entry = {"label": sup.pr.display_label(row, wid)[:LABEL_MAX], "why": "", "detail": "", "stopped": "",
-                 "seen": False, "launched_at": clh._launch_record(workspace, session).get("at")}
+                 "where": CLOSED, "launched_at": clh._launch_record(workspace, session).get("at")}
         launched = clh.running_account(workspace, session)
         state = rem.sw.session_state(session, socket, runner=runner) if socket else "absent"
         if sup.is_paused(workspace, wid) or state == "absent":
@@ -583,11 +615,13 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         if entry["status"] in (UNKNOWN, ON_NEW, OLD) and state == "exists":
             text = capture(socket, session, runner)
             entry["stopped"] = _stopped(text)
-            entry["seen"] = bool(text.strip())
+            entry["where"] = whereabouts(text)
             if entry["status"] == OLD:
                 why, detail = unsafe(text, workspace=workspace, socket=socket, session=session,
                                      watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
                 entry.update(why=why, detail=detail)
+        elif entry["status"] != NOT_RUNNING:
+            entry["where"] = UNREAD
         out["workers"][wid] = entry
     return out
 
@@ -599,11 +633,25 @@ def line(name: str, status: str, why: str = "", detail: str = "", note: str = ""
     return f"{text} {note}" if note else text
 
 
+# What the card says of a session that stood at its limit and was not seen to go on since.
+STOOD_WORDS = {
+    CLOSED: "closed while it stood at its limit; its work goes on only once it is started again",
+    GONE: "stood at its limit and is no longer one of the sessions on this sign-in folder, so it was not seen to go on",
+    SIGNED_OUT: "signed out while it stood at its limit; it goes on only once it is signed in again",
+    NO_PROMPT: "stood at its limit, and its window no longer shows Claude Code (it may have ended there)",
+    DRAFT: "stopped at its limit, with unsent words in its input box, which are left alone; it goes on once they are sent",
+    AT_LIMIT: "restarted on the new account, and stopped at a usage limit",
+    DIALOG: "stood at its limit, and its screen now asks something; it was not seen to go on yet",
+    UNREAD: "stood at its limit, and its screen cannot be read now; it was not seen to go on yet"}
+
+
 def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) -> str:
     if status == ON_NEW:
         return f"{name}: on the new account ✓"
     if status == ADOPTING:
         return f"{name}: will use the new account from its next request"
+    if status == STOOD:
+        return f"{name}: {STOOD_WORDS.get(detail, STOOD_WORDS[UNREAD])}"
     if status == WENT_ON:
         return f"{name}: was stopped at its limit and has gone on"
     if status == CONTINUED:
@@ -618,6 +666,8 @@ def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) ->
         return (f"{name}: on Claude Code's usage-limit menu, which takes no typed continue. Choose an option "
                 "on its usage-limit card (or press Esc in its pane); it then uses the new account from its "
                 "next request")
+    if status == STOPPED and detail.startswith(BELOW):
+        return f"{name}: stopped at its limit; continue is not typed while {detail[len(BELOW) + 2:] or 'a dialog stands below its box'}"
     if status == STOPPED:
         return f"{name}: stopped at its limit; continue not sent yet ({detail or 'its screen did not allow it'})"
     if status == MOVING:
@@ -649,7 +699,10 @@ def render(state: dict) -> tuple:
         "The core: " + {ON_NEW: "on the new account ✓", UNKNOWN: "its account was not recorded at launch"}
         .get(state["core"], old_core)]
     if rows and state.get("core_stopped"):
-        rows = ["The core: stopped at its limit; its own monitor sends it continue"]
+        rows = [_line("The core", STOPPED, "", f"{BELOW}: {state['core_below']}") if state.get("core_below")
+                and state["core_stopped"] != "menu" else "The core: stopped at its limit; its own monitor sends it continue"]
+    elif rows and state.get("core_stood"):
+        rows = [_line("The core", STOOD, "", state["core_stood"])]
     actions = []
     for wid, w in sorted(state["workers"].items(), key=lambda kv: kv[1]["label"]):
         rows.append(line(w["label"], w["status"], w.get("why", ""), w.get("detail", ""),
@@ -807,10 +860,32 @@ def _settled_state(state) -> str:
     return "sent" if state in ("sent", None) else "unknown"
 
 
+def _standing(workspace, stood: dict, sid: str, label: str, where: str, key: str) -> bool:
+    """Keep in `stood` ({id: {"label", "on"}}) that session `sid` stood at its limit since switch `key`: seen there, or a
+    continue sent for it. True once it was seen going on after that."""
+    import core_limit_hold as clh
+    if where in (AT_LIMIT, DRAFT):
+        stood[sid] = {"label": label, "on": False}
+    elif sid not in stood:
+        if sid == CORE:
+            try:
+                rec = json.loads(clh.status_read_path(clh.ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec = {}
+        else:
+            rec = continued_for(workspace, sid)
+        if not isinstance(rec, dict) or rec.get("key") != key:
+            return False
+        stood[sid] = {"label": label, "on": False}
+    if where == GOING:
+        stood[sid]["on"] = True
+    return stood[sid]["on"]
+
+
 def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     """The pass with no stored sign-in file: nothing restarts. For each switch of the folder's sign-in
-    (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue; the
-    card closes once each that stood at the limit has gone on."""
+    (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue; the card closes once each
+    session that stood at the limit, the core too, was seen going on, or after CARD_GIVE_UP_S, saying so."""
     import core_limit_hold as clh
     from hitl.cards import choice_request
     from hitl.schema import STATUS_IN_PROGRESS
@@ -828,6 +903,10 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
     subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
+    stood = {k: dict(v) for k, v in (subj.get("stood") or {}).items()}
+    _standing(workspace, stood, CORE, "The core", seen["core_where"], key)
+    for wid, w in seen["workers"].items():
+        _standing(workspace, stood, wid, w["label"], w["where"], key)
     sent, held = [], {}  # held: why each seat still on the menu got no Escape, for the pass's log
     for wid, w in seen["workers"].items():
         # On the new account only on evidence: a launch on it since the switch.
@@ -851,16 +930,24 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         elif wid not in continued and continued_for(workspace, wid).get("key") == key:
             continued[wid] = _settled_state(continued_for(workspace, wid).get("state"))  # its watcher sent it
         st = continued.get(wid)
-        gone_on = st and w["seen"] and not w["stopped"] and w["why"] not in (DIALOG, UNREAD)
-        w["status"] = (WENT_ON if gone_on else CONTINUED if st == "sent" else UNCONFIRMED if st
+        w["status"] = (WENT_ON if stood.get(wid, {}).get("on") else CONTINUED if st == "sent" else UNCONFIRMED if st
                        else UNKNOWN if w["status"] == UNKNOWN else ADOPTING)
         if w["status"] == UNCONFIRMED:
             w["detail"] = str(continued_for(workspace, wid).get("why") or "")
     core = seen["core"]
     if core == ON_NEW and float(seen.get("core_at") or 0) < since:
         core = OLD
-    state = {**subj, "mode": ADOPT, "core": core, "core_stopped": seen.get("core_stopped") or "", "workers": seen["workers"],
-             "continued": continued}
+    for wid, was in stood.items():
+        w = seen["workers"].get(wid)
+        if was["on"] or wid == CORE or (w and w["where"] == AT_LIMIT and w["status"] != ON_NEW):
+            continue
+        if w is None:
+            w = seen["workers"][wid] = {"label": was["label"], "why": "", "where": GONE, "stopped": ""}
+        w.update(status=STOOD, detail=w["where"])
+    core_on = stood.get(CORE, {"on": True})["on"]
+    state = {**subj, "mode": ADOPT, "core": core, "core_stopped": seen.get("core_stopped") or "",
+             "core_below": seen.get("core_below") or "", "workers": seen["workers"],
+             "core_stood": "" if core_on else seen["core_where"], "continued": continued, "stood": stood}
     message, actions = render(state)
     if card is None:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
@@ -875,8 +962,10 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
     # Closed once every session that stood at the limit has gone on, not once nothing is left to send.
-    standing = needs_owner(state) or any(w["status"] == CONTINUED for w in state["workers"].values()) or bool(seen.get("core_stopped"))
+    standing = needs_owner(state) or not all(was["on"] for was in stood.values())
     done = not standing or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
+    if done and standing:
+        message += "\n\nI stopped tracking this; a session that still stands at its limit goes on once you send it a message."
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:
         _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))

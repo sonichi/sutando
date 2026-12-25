@@ -405,6 +405,48 @@ def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optio
     return f"a dialog stands below it ({kind})" if kind else None
 
 
+# What Claude Code draws below its input box while nothing there takes keys, each row as real screens showed it.
+_MODE_PART = r"""(?:\d+\ (?:shell|monitor|background\ task|agent|feedback\ draft)s?(?:,\ \d+\ (?:shell|monitor|background\ task|agent)s?)*
+    |esc\ to\ interrupt|←\ for\ agents|←\ \d+\ agents?|↓\ to\ manage)"""
+_MODE_ROW = re.compile(rf"""(?:⏵⏵|⏸)\ (?:bypass\ permissions|accept\ edits|auto\ mode|plan\ mode)\ on(?:\ \(shift\+tab\ to\ cycle\))?
+    (?:\ ·\ {_MODE_PART})*(?:\ ·\ (?P<cut>[^·]*)…)?""", re.X)
+_MODE_WORDS = ("esc to interrupt", "← for agents", "↓ to manage")
+_BELOW_ROWS = (
+    re.compile(r"─+"),
+    # The status line Sutando sets: the model first, or a share of a limit.
+    re.compile(r"(?:Opus|Sonnet|Haiku|Fable) \d[\w.]*(?: \([^)]*\))?(?: · .*)?|claude-[a-z]+-[\w.\[\]-]+(?: · .*)?|[^·?:]{2,40} · (?:5h|7d) [\d.]+%.*"),
+    re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
+    re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
+    re.compile(r"⧉\s+[\w. -]+"),
+    re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
+)
+_HELPER_HEAD, _HELPER_ROW = "⏺ main", re.compile(r"◯ [\w:.-]+ {2,}\S.*|[↑↓] \d+ more")
+
+
+def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0, staged: str = "") -> Optional[str]:
+    """Why no key may be typed into, or sent from, the composer: a dialog below it (dialog_below), or the first row there
+    that is not one Claude Code draws with its composer in use. A picker nobody has seen yet is thus never answered.
+    `staged`: the line a sender typed there, whose wrapped rows are its own."""
+    capture = (_unstaged(capture, adapter, staged, width) if staged else None) or capture
+    why = dialog_below(capture, adapter, width)
+    if why:
+        return why
+    helpers = False
+    for raw in after_prompt(capture, adapter, width).splitlines():
+        row = _SGR.sub("", raw).strip()
+        if not row or any(rx.fullmatch(row) for rx in _BELOW_ROWS):
+            continue
+        mode = _MODE_ROW.fullmatch(row)
+        cut = (mode and mode["cut"]) or ""
+        if mode and (not cut or any(w.startswith(cut) for w in _MODE_WORDS) or re.fullmatch(r"\d+ [a-z ]*(?:, \d+ [a-z ]*)*", cut)):
+            continue
+        helpers = helpers or row == _HELPER_HEAD
+        if helpers and (row == _HELPER_HEAD or _HELPER_ROW.fullmatch(row)):
+            continue
+        return f"a line this does not know stands below it: '{row[:60]}'"
+    return None
+
+
 def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeAdapter) -> Optional[str]:
     """The gate kind holding the pane, or None. An empty composer at the bottom means no
     dialog owns the input -- UNLESS a gate has appeared BELOW that composer line since it
@@ -744,9 +786,15 @@ def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: s
                       or_sign_in_stop: bool = True, width: int = 0) -> bool:
     """After a sender typed `staged`: the composer holds exactly that text, and with it taken out the
     pane still waits on the limit alone (or, with `or_sign_in_stop`, shows the stopped-continue line)."""
+    blank = _unstaged(capture, adapter, staged, width)
+    return blank is not None and (limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter)))
+
+
+def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, width: int = 0) -> Optional[str]:
+    """`capture` with exactly `staged` taken out of its composer, None when that holds anything else."""
     line = prompt_line(capture, adapter, width) if capture else None
     if line is None or line.text != staged:
-        return False
+        return None
     rows = capture.splitlines()
     i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
     glyph = _prompt_glyph(rows[i], adapter)
@@ -754,8 +802,7 @@ def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: s
     # A line longer than the pane wraps onto rows of its own, which go with it.
     while width > 0 and i + 1 < len(rows) and staged and rows[i + 1].strip() and _SGR.sub("", rows[i + 1]).strip() in staged:
         del rows[i + 1]
-    blank = "\n".join(rows)
-    return limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter))
+    return "\n".join(rows)
 
 
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
@@ -774,12 +821,12 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
                8: "not-limited", 9: "typed-not-sent",
-               10: "typed-not-taken"}
+               10: "typed-not-taken", 11: "not-clear-below"}
 
 
 # The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
 # key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
-REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8}), "codex": frozenset({2, 3, 4, 6, 8})}
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 6, 8})}
 
 
 def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
@@ -944,10 +991,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
+        if name == "unknown-below":
+            p.add_argument("--staged", default="", help="the line already typed into the composer")
         if name == "classify":
             p.add_argument("--json", action="store_true")
         if name in ("classify", "safe"):
@@ -1084,8 +1133,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "after":
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
-    if a.cmd == "dialog-below":
-        why = dialog_below(_read_stdin(), adapter, a.width)
+    if a.cmd in ("dialog-below", "unknown-below"):
+        text = _read_stdin()
+        why = dialog_below(text, adapter, a.width) if a.cmd == "dialog-below" else unknown_below(text, adapter, a.width, a.staged)
         if why:
             print(why)
         return EXIT_UNSAFE if why else 0

@@ -199,6 +199,11 @@ class CoreContinue(unittest.TestCase):
         self.assertEqual(self.claim()["state"], "sent")
         self.assertEqual(self.calls[0], ("continue", True, True), "through the one guarded sender, both guards on")
 
+    def test_a_dialog_below_the_box_leaves_its_continue_unspent(self):
+        self.sign_in("B")
+        self.assertEqual(M.account_continue_step(self.ws, BANNER + "  Delete it? (yes/no)\n", "claude", None), (None, None))
+        self.assertEqual(M.account_continue_step(self.ws, BANNER, "claude", None)[0], ("continue", "Enter"))
+
     def test_an_unknown_outcome_stays_claimed_and_is_never_typed_again(self):
         for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):

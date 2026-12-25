@@ -133,7 +133,7 @@ from delivery.pane_gate import (  # noqa: E402
     COMPOSER_PLACEHOLDER, FABLE_TEXT, SGR_STRIP as _ANSI_SGR, TURN_DONE, TURN_SHORT,
     classify_pane as _pg_classify_pane, composer_text as _pg_composer_text, gate_evidence,
     slash_menu_gate_rows,
-    is_usage_limit, limit_banner, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in,
+    is_usage_limit, limit_banner, limit_baseline, limit_holds, limit_step, live_tail, stopped_by_sign_in, unknown_below,
     deliver as _pg_deliver, send_verdict,
     prompt_line as _pg_prompt_line, refusal_line, strip_limit_banners, turn_running,
 )
@@ -267,8 +267,8 @@ def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=No
     if not enabled or seat or runtime not in (None, "claude") or not styled:
         return None, None
     stopped = stopped_by_sign_in(styled, CLAUDE)
-    if not (stopped or limit_holds(styled, CLAUDE)):
-        return None, None
+    if not (stopped or limit_holds(styled, CLAUDE)) or unknown_below(styled, CLAUDE):
+        return None, None       # the sender refuses the second too; the claim is kept for when it is gone
     key = core_limit_hold.claim_account_continue(workspace, now, stopped_line=stopped)
     return (CONTINUE_AFTER_ACCOUNT_CHANGE, key) if key else (None, None)
 

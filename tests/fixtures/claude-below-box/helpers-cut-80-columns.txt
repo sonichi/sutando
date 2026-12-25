@@ -1,0 +1,9 @@
+[38;5;244m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mFable 5.2 · 7d 5% · Fable 8% · me@example.com · me@example.com's Organizatio…[39m
+  [38;5;211m⏵⏵ bypass permissions on[38;5;246m · [38;5;44m23 background tasks[38;5;246m · esc to interrupt · ↓ to ma…[39m
+
+  [1m⏺ main[0m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 2 shells · Rebase the branch onto the newest m…[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 1 shell · Check the tests of the new command[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 2 shells · Read the docs of the new command[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 1 shell · Write the summary of the second roun…[39m
