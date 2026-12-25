@@ -1462,7 +1462,9 @@ class Discord(Base):
         return at
 
     def told(self):
-        return [p.read_text().strip() for p in self.results.glob("proactive-not-sent-*.to-discord.txt")] or [
+        """The lines, by the name of their file: the one about the message is before the owner's own (`…-why`)."""
+        lines = sorted(self.results.glob("proactive-not-sent-*.to-discord.txt"), key=lambda p: p.name.split(".")[0])
+        return [p.read_text().strip() for p in lines] or [
             w for w in self.said() if w != "The answer"]
 
     def test_restarts_and_sleep_neither_stretch_nor_cut_the_time(self):
