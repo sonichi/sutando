@@ -1574,6 +1574,19 @@ def _lane_homeserver(cfg: dict, instance: str) -> str:
     return snap[1] if snap else ""
 
 
+def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
+    """Whether no line and no card may go out for `tid`, after printing why. A message that cannot be read may have
+    been addressed to the agent, so nobody is told to close it."""
+    known = owner_ask.read_only(cfg, tid)
+    if known:
+        print(f"{outcome}: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+    elif known is None:
+        print(f"{outcome}: it isn't certain whether this message was addressed to you, because its task file {tid}.txt can't "
+              "be read now. It stays open. Read the message again, and answer it with reply if it was addressed to you",
+              file=sys.stderr)
+    return known is not False
+
+
 def wait(args) -> int:
     """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
     was told, by this call or before."""
@@ -1583,8 +1596,7 @@ def wait(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
-    if owner_ask.only_read(cfg, tid):
-        print(f"nothing posted: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+    if _nothing_goes_out(cfg, tid, "nothing posted"):
         return REPLY_NOT_POSTED
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     if not fields.get("room_id") or not still_open.is_message(fields):
@@ -1630,8 +1642,7 @@ def hold(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
-    if owner_ask.only_read(cfg, tid):
-        print(f"NOT held: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+    if _nothing_goes_out(cfg, tid, "NOT held"):
         return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
