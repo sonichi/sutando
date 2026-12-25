@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""No bridge claims a proactive file about a message that was only read, whatever address it has.
+
+The shared claim rules of the Discord, Slack and Telegram bridges, on one workspace: by file tag, by an address in
+the body, and by the owner's last activity. The gateway's own part (it sets such a file aside) is in
+tests/package-room-watch.test.py.
+
+Run: python3 tests/watched-proactive-any-bridge.test.py
+"""
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
+import io
+import json
+import re
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+import proactive_routing as pr  # noqa: E402
+import watched_tasks as wt  # noqa: E402
+
+ADDRESS = {"discord": "123456789012345678", "slack": "C0123456789", "telegram": "987654321"}
+WATCHED, ORDINARY = "watch_mode: observe\n", ""
+
+
+class AnyBridge(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        self.state, self.tasks = self.ws / "state", self.ws / "tasks"
+        self.state.mkdir()
+        self.tasks.mkdir()
+        self.activity = self.state / "last-owner-activity.json"
+
+    def task(self, tid, facts="", where="."):
+        path = self.tasks / where / f"{tid}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"id: {tid}\n{facts}task: hi\n")
+        return path
+
+    def mark(self, tid):
+        path = wt.mark_path(self.state, tid)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{}")
+        return path
+
+    def claimed(self, name, body, bridge):
+        self.activity.write_text(json.dumps({"channel": bridge}))
+        if bridge == "slack":       # as slack-bridge asks: the body first, then _slack_claims_name
+            return pr.body_claimable_by(body, bridge) and pr.claims_unless_routed_elsewhere(name, self.activity, bridge, body=body)
+        return pr.should_claim_proactive_peeked(name, body, self.activity, bridge)
+
+    def routes(self, tid):
+        """Each way a file about `tid` can be meant for a bridge."""
+        for bridge, address in ADDRESS.items():
+            yield bridge, pr.about_task_filename(tid, 1700, bridge), "words of the room"
+            yield bridge, pr.about_task_filename(tid, 1700), "words of the room"
+            yield bridge, pr.about_task_filename(tid, 1700), f"[channel: {address}]\nwords of the room"
+            for form in ("owner-mention-{}", "result-{}-1700", "timeout-{}-1700", "note-{}"):
+                yield bridge, f"proactive-{form.format(tid)}.txt", "words of the room"
+
+    def test_a_file_about_a_watched_message_is_claimed_by_no_bridge(self):
+        self.task("task-live", WATCHED)
+        self.task("task-archived", WATCHED, "archive/2026-12")
+        self.mark("task-gone")
+        self.mark("task-beta~gone")
+        self.mark("task-stripped")
+        self.task("task-stripped")
+        self.mark("task-unreadable")
+        self.task("task-unreadable").chmod(0)
+        self.task("task-dark", WATCHED).chmod(0)        # no mark and unreadable: cannot be told
+        self.task("task-unknown", "watch_mode: later\n")
+        for tid in ("task-live", "task-archived", "task-gone", "task-beta~gone", "task-stripped", "task-unreadable",
+                    "task-dark", "task-unknown"):
+            for bridge, name, body in self.routes(tid):
+                with self.subTest(bridge=bridge, name=name, body=body):
+                    self.assertFalse(self.claimed(name, body, bridge))
+
+    def test_any_other_file_goes_as_before(self):
+        self.task("task-live")
+        self.mark("task-1")
+        for tid in ("task-live", "task-gone", "task-1-2", "task-12"):
+            for bridge, name, body in self.routes(tid):
+                if tid == "task-1-2" and "about" not in name and "owner-mention" not in name and "1700" not in name:
+                    continue        # its number may be a time stamp: read as the watched task's
+                if bridge == "telegram" and "channel:" in body:
+                    continue
+                with self.subTest(bridge=bridge, name=name, body=body):
+                    self.assertTrue(self.claimed(name, body, bridge))
+        for bridge in ADDRESS:
+            self.assertTrue(self.claimed("proactive-1700.txt", "good morning", bridge))
+            self.assertTrue(self.claimed(pr.proactive_filename(1700, bridge), "good morning", bridge))
+
+    def test_an_owner_notice_is_its_own_bridges_alone(self):
+        good = pr.owner_notice_filename("watched-1", "@a:x", "@o:x", "!r:x")
+        for name in (good, good.replace(".to-ag2space", ""), good.replace("ag2space", "discord")):
+            for bridge in ADDRESS:
+                with self.subTest(bridge=bridge, name=name):
+                    self.assertFalse(self.claimed(name, "hi", bridge))
+
+    def test_a_mark_that_cannot_be_looked_up_counts(self):
+        self.mark("task-x").parent.chmod(0)
+        self.addCleanup(lambda: (self.state / "watched-tasks").chmod(0o700))
+        self.assertTrue(wt.only_read(self.state, self.tasks, "task-never-seen"))
+
+    def test_the_command_the_voice_agent_asks(self):
+        self.task("task-w", WATCHED)
+        self.task("task-dark").chmod(0)
+        for tid, said in (("task-w", "yes"), ("task-dark", "yes"), ("task-o", "no")):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                wt.main(["proactive", pr.about_task_filename(tid, 1), "--state", str(self.state), "--tasks", str(self.tasks)])
+            self.assertEqual(out.getvalue().strip(), said)
+
+    def test_every_bridge_asks_the_shared_rule_before_it_claims(self):
+        """The rule, then the claim, in each bridge's own loop over proactive files."""
+        for name, rule, claim in (("discord", r"and _discord_claims\(f\)", r"_proactive_fence\(\)\.claim\(f\)"),
+                                  ("slack", r"if not _slack_claims_name\(f\.name, peek\)", r"claim_for_delivery\(f, owner_id\)"),
+                                  ("telegram", r"if not should_claim_proactive_peeked\(", r"claim_for_delivery\(")):
+            src = (ROOT / "src" / f"{name}-bridge.py").read_text()
+            asked, claimed = re.search(rule, src), re.search(claim, src)
+            self.assertTrue(asked and claimed and asked.start() < claimed.start(), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

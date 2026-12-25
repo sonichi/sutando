@@ -11,6 +11,8 @@
 import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
@@ -21,6 +23,7 @@ import { tryStampText } from './task_envelope.js';
 import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
+import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
@@ -1036,6 +1039,34 @@ export function _shouldFallthrough(file: string): boolean {
 	return file.startsWith('task-') || file.startsWith('voice-') || file.startsWith('proactive-');
 }
 
+const WATCHED_TASKS_SCRIPT = fileURLToPath(new URL('./watched_tasks.py', import.meta.url));
+const WATCHED_ASK_AGAIN_MS = 60_000;
+const _aboutWatched = new Map<string, { hold: boolean; until: number }>();
+
+function askWatchedTasks(file: string): string {
+	const py = resolvePython();
+	if (!py) throw new Error('python unavailable');
+	return execFileSync(py, [WATCHED_TASKS_SCRIPT, 'proactive', file, '--state', STATE_DIR, '--tasks', TASK_DIR],
+		{ timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+}
+
+/** Whether a proactive file is about a message that was only read, which is not to be spoken.
+ *  src/watched_tasks.py decides, once per file; when it cannot be asked the file is held and asked again later. */
+export function aboutWatchedTask(file: string, now = Date.now(), ask = askWatchedTasks): boolean {
+	if (!file.startsWith('proactive-') || !file.includes('task-')) return false;
+	const known = _aboutWatched.get(file);
+	if (known && now < known.until) return known.hold;
+	let said = '';
+	try {
+		said = ask(file);
+	} catch (err) {
+		console.error(`${ts()} [TaskBridge] ${file}: could not be asked whether its task was only read; held:`, err);
+	}
+	const hold = said !== 'no';
+	_aboutWatched.set(file, { hold, until: said ? Infinity : now + WATCHED_ASK_AGAIN_MS });
+	return hold;
+}
+
 /** Mirrors proactive_routing._DESTINATION_RE on a proactive-* name. */
 export const DESTINED_PROACTIVE_RE = /^proactive-.*\.to-[a-z0-9_-]+\.txt$/;
 
@@ -1935,7 +1966,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				// race by gating the fallthrough to filenames task-bridge
 				// legitimately consumes. See _shouldFallthrough for the
 				// allowlisted prefixes.
-				if (!_shouldFallthrough(file)) continue;
+				if (!_shouldFallthrough(file) || aboutWatchedTask(file)) continue;
 				if (result) {
 					console.log(`${ts()} [TaskBridge] Result ${file}: ${result.slice(0, 100)}`);
 					// Delivery affinity (owner-hit 2026-07-09 05:04): a task that
