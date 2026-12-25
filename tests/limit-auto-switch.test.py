@@ -324,8 +324,11 @@ class Monitor(Base):
             self.assertEqual(M.fable_refusal(pane, styled), self.OLDER)
             self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[3], "fable-limit-refused")
             self.assertIsNone(M.fable_refusal(pane), "without its colours")
-        pane, styled = self.drawn(self.ASKED % "go on", self.OWN % self.LIMIT, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
-        self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
+        for more in ([], [""], ["", ""]):       # empty rows between it and the box
+            shown = self.drawn(self.ASKED % "go on", self.OWN % self.LIMIT, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m", *more)
+            self.assertEqual(M.refused_turn(*shown), ("turn-rejected", self.LIMIT), more)
+            shown = self.drawn(self.ASKED % "go on", self.OWN % self.OLDER, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m", *more)
+            self.assertEqual(M.fable_refusal(*shown), self.OLDER, more)
 
     def test_words_that_only_quote_a_limit_are_not_one(self):
         asked, reply = self.ASKED % "what did it say?", "\x1b[38;5;231m\x1b[49m⏺\x1b[39m "
