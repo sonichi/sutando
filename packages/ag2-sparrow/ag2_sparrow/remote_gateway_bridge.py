@@ -12277,9 +12277,12 @@ def _result_tier(tid: str) -> "str | None":
 
 def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     """Whether the room must not get this result (team_result_guard owns the rule).
-    None = the task file exists but could not be read; the caller retries."""
-    if _is_only_read(tid):
+    None = the task file could not be read or looked up; the caller retries."""
+    known = _only_read(tid)
+    if known:
         return not team_result_guard.is_suppression_only(body)
+    if known is None:
+        return None
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     if tfile is None:
         return False
@@ -12309,7 +12312,7 @@ def _marked_for(token: str) -> str:
 
 def _only_read(tid: str) -> "bool | None":
     """Whether this task is of a message that is only read, by its mark or its headers; None when its file is there
-    and cannot be read."""
+    and cannot be read, or a folder it may be in cannot be looked into."""
     return watched_tasks.only_read(_STATE, TASKS_DIR, tid)
 
 
@@ -12336,6 +12339,33 @@ def _held_as_unreadable(what: str) -> bool:
     return now - float(entry.get("since") or now) >= UNREADABLE_ASIDE_S
 
 
+TASK_FOLDER = "the task folder"
+TASK_FOLDER_UNREADABLE = "it cannot be read, so every answer whose task file is not found waits, however long"
+_TASK_FOLDER_HELD = {"noted": True}     # a record of an earlier process is cleared by the first good look
+
+
+def _task_folder_unreadable() -> bool:
+    """Whether a folder of tasks cannot be looked into now. That holds every answer at once, so it is noted once, for
+    the health check, and never sets one aside."""
+    if watched_tasks.folder_unreadable(TASKS_DIR):
+        _TASK_FOLDER_HELD["noted"] = True
+        _note_private_hold(TASK_FOLDER, TASK_FOLDER_UNREADABLE)
+        _log_backoff(("task-folder",), f"{TASK_FOLDER} {TASK_FOLDER_UNREADABLE}")
+        return True
+    if _TASK_FOLDER_HELD["noted"]:
+        _TASK_FOLDER_HELD["noted"] = False
+        _clear_private_hold(TASK_FOLDER)
+    return False
+
+
+def _held_by_its_folder(what: str) -> bool:
+    """For an answer that cannot be told: whether a folder is why. The day of a single task file does not run then."""
+    if not _task_folder_unreadable():
+        return False
+    _clear_private_hold(what)
+    return True
+
+
 def _no_longer_unreadable(what: str) -> None:
     if what in _UNREADABLE_HELD:
         _UNREADABLE_HELD.discard(what)
@@ -12352,25 +12382,33 @@ def _about_only_read(name: str) -> "bool | None":
 def _home_of_unsent(name: str) -> "Path | bool | None":
     """Where the drain puts this proactive file instead of sending it; False to go on with it. One about a message
     that is only read goes to the archive: its room gets nothing, and its result goes only as a notice bound to its
-    owner. While that is not known: None, it waits as it is, and after a day it goes to undelivered/."""
+    owner. While that is not known: None, it waits as it is. After a day it goes to undelivered/, when it is its own
+    task file that cannot be read; a folder that cannot be looked into is waited out."""
     told = _about_only_read(name)
     if told is False:
         _no_longer_unreadable(name)
+        if _TASK_FOLDER_HELD["noted"]:
+            _task_folder_unreadable()
         return False
     if told:
         _log(f"proactive {name}: it is about a message that is only read; it goes nowhere")
         return _archive_dir()
-    if not _held_as_unreadable(name):
+    if _held_by_its_folder(name) or not _held_as_unreadable(name):
         return None
     _log(f"proactive {name}: {TASK_UNREADABLE}, for a day now; set aside in {UNDELIVERABLE_RESULTS_DIR.name}/")
     return UNDELIVERABLE_RESULTS_DIR
 
 
 def _result_held_for_its_task(tid: str, rfile: Path) -> bool:
-    """Whether a written result waits because its task file cannot be read; after a day it goes to undelivered/."""
+    """Whether a written result waits because its task file cannot be read (after a day it goes to undelivered/) or
+    a folder of tasks cannot be looked into (it waits as long as that lasts)."""
     if not os.path.lexists(rfile) or _only_read(tid) is not None:
         _no_longer_unreadable(f"result {tid}")
+        if _TASK_FOLDER_HELD["noted"]:
+            _task_folder_unreadable()
         return False
+    if _held_by_its_folder(f"result {tid}"):
+        return True
     if _held_as_unreadable(f"result {tid}"):
         _quarantine_undelivered(rfile, tid, f"{TASK_UNREADABLE}, for a day now", requeueable=False,
                                 not_requeueable_because="it was not sent; read it there")
@@ -12407,6 +12445,8 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
     if not text.strip() or _proactive_handed_over(stem):
         return True
     agent, owner, room = _connection_for(tid)
+    if not (agent and owner and room) and _task_folder_unreadable():
+        return False
     if not (agent and owner and room):
         _log(f"{tid}: {NOT_THEIRS}; its result goes nowhere")
         return True
@@ -13112,6 +13152,8 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
         # Before any orphan policy: a relay ask's result goes back in flight for the drain,
         # and waits while that cannot be told; it is never relabelled or quarantined here.
         if _relay_orphan(tid, inflight) is not False:
+            continue
+        if _result_held_for_its_task(tid, rfile):
             continue
         task = find_task_file(TASKS_DIR, tid) or _archived_task_file(tid)
         if task is not None:

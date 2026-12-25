@@ -27,6 +27,8 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+from _helpers import dark_folder
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -729,6 +731,65 @@ class HostResults(Base):
         self.orphan("task-lost", result)
         entry = json.loads(self.m._private_holds_file().read_text())["result task-lost"]
         self.assertEqual((entry["reason"], self.gw.results, result.exists()), (self.m.TASK_UNREADABLE, [], True))
+
+    def folder_held(self):
+        found = json.loads(self.m._private_holds_file().read_text()) if self.m._private_holds_file().exists() else {}
+        return [k for k in found if k != self.m._PRIVATE_HOLDS_OVERFLOW]
+
+    def test_a_folder_that_cannot_be_looked_into_holds_every_answer_and_sets_none_aside(self):
+        """Its live or its archived folder: the answers of tasks in it, and of those with no file, wait past a day, are
+        noted once as the folder's fault, and go out in order once it can be read."""
+        for where, way in ((w, y) for w in (".", "archive", "archive/2026-12") for y in dark_folder.WAYS if y != "no names"):
+            self.setUp()
+            with self.subTest(folder=where, way=way), mock.patch.object(self.m, "_proactive_dispatch_veto", lambda *a: None):
+                tids = [f"task-wait{n}" for n in range(3)]
+                for tid in tids:
+                    self.plain(tid, where={"archive": "archive/2026-12"}.get(where, where))
+                    (self.m.RESULTS_DIR / f"{tid}.txt").write_text(f"answer of {tid}")
+                names = [ABOUT % (tid, 1_700_000_000_000 + n) for n, tid in enumerate((*tids, "task-with-no-file"))]
+                for n, name in enumerate(names):
+                    (self.m.RESULTS_DIR / name).write_text(f"[channel: {ROOM}]\n{self.SAID} {n}")
+                (self.m.RESULTS_DIR / "proactive-1.to-ag2space.txt").write_text(f"[channel: {ROOM}]\n{self.SAID} plain")
+                before = sorted(p.name for p in self.m.RESULTS_DIR.glob("*task-*"))
+                with dark_folder.dark(self.m.TASKS_DIR / where, way):
+                    self.assertEqual([b[-5:] for _, b in self.sent()], ["plain"], "one that names no task goes")
+                    for _ in range(30):
+                        self.now += 3000
+                        self.assertEqual(self.sent(), [])
+                        self.m._post_ready_results(set(tids))
+                    self.orphan(tids[0], self.m.RESULTS_DIR / f"{tids[0]}.txt")
+                    self.assertEqual((self.gw.results, sorted(p.name for p in self.m.RESULTS_DIR.glob("*task-*"))), ([], before))
+                    self.assertEqual(self.folder_held(), [self.m.TASK_FOLDER], "said once, not for each answer")
+                self.assertEqual([b[-1] for _, b in self.sent()], ["0", "1", "2", "3"])
+                for _ in tids:
+                    self.m._post_ready_results(set(tids))
+                self.assertEqual([r["id"] for r in self.gw.results], tids, "and in the order they came")
+                self.assertEqual(self.folder_held(), [])
+
+    def test_a_folder_fault_does_not_run_down_the_day_of_one_unreadable_file(self):
+        self.plain("task-one", "unreadable")
+        waiting = self.m.RESULTS_DIR / (ABOUT % ("task-one", 1_700_000_000_000))
+        waiting.write_text(f"[channel: {ROOM}]\n{self.SAID}")
+        for _ in range(40):
+            self.sent()
+            self.now += 1800
+        with dark_folder.dark(self.m.TASKS_DIR, "stand-in"):
+            self.assertEqual((self.sent(), self.folder_held()), ([], [self.m.TASK_FOLDER]))
+        for _ in range(40):
+            self.now += 1800
+            self.assertEqual((self.sent(), waiting.exists()), ([], True), "its day began again")
+
+    def test_a_note_for_the_owner_waits_for_the_folder(self):
+        result = self.answered("task-noted", OWNER)
+        with dark_folder.dark(self.m.TASKS_DIR, "stand-in"):
+            self.drain("task-noted", result)
+        self.assertEqual((self.sent(), result.exists(), self.gw.results), ([], True, []))
+        self.drain("task-noted", result)
+        self.assertEqual(self.sent(), [(DM, self.SAID)])
+
+    def test_a_result_is_refused_by_no_room_and_given_to_none_while_that_cannot_be_told(self):
+        with dark_folder.dark(self.m.TASKS_DIR, "stand-in"):
+            self.assertIsNone(self.m._owner_mention_refused("task-any", "words"))
 
     def test_a_day_counts_from_when_the_task_could_not_be_read(self):
         """Held for another reason before, or long ago: that time does not count."""
