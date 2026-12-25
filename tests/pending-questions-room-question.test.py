@@ -53,6 +53,7 @@ ask_owner_cli = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ask_owner_cli)
 PLATFORM_READ = room_q.platform_read
 
+ANSWERED_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 HOST = "test-host"
 W = "7c700e11" + "0" * 24
 WORKER_AGENT = "@helper:alpha-fixture.test"
@@ -86,11 +87,11 @@ class Platform:
                                    "status": "succeeded", "result": {"question_id": qid},
                                    "binding": {"actor": AGENT}}
 
-    def answer(self, qid, option="approve", by=OWNER, status="answered"):
+    def answer(self, qid, option="approve", by=OWNER, status="answered", when=None):
         q = self.questions[qid]["question"]
         q["status"] = status
         q["accepted_answer"] = {"kind": "choice", "option_id": option, "respondent": by,
-                                "accepted_at": "2026-12-13T01:00:00Z"} if by else None
+                                "accepted_at": when or ANSWERED_AT} if by else None
 
     def __call__(self, workspace, verb, room, name, arguments=None, **_):
         self.calls.append((verb, room, name))
@@ -416,7 +417,7 @@ class Answered(_Ws):
             rc = reader.main(["answered", "--task-file", str(tf), "--workspace", str(self.ws)])
         self.assertEqual(rc, 0, buf.getvalue())
         self.assertIn(f"- [{out['ask_id']}] question rq_11: chose \"Hold: wait for the CLA\" (option option-1), "
-                      f"by {OWNER} at 2026-12-13T01:00:00Z", buf.getvalue())
+                      f"by {OWNER} at {ANSWERED_AT}", buf.getvalue())
         self.assertEqual(self.store.status_of(out["ask_id"]), "Answered")
 
     def test_no_wake_line_is_no_answer(self):
@@ -575,7 +576,7 @@ class Verify(_Ws):
         self.assertEqual(rc, 0, out)
         for line in ('question_id: "rq_1"', f'created_by: "{AGENT}"', f'respondent: "{OWNER}"',
                      'option_id: "approve"', 'option_label: "Approve: merge it"',
-                     'accepted_at: "2026-12-13T01:00:00Z"', 'status: "answered"', f'target_members: ["{OWNER}"]',
+                     f'accepted_at: "{ANSWERED_AT}"', 'status: "answered"', f'target_members: ["{OWNER}"]',
                      "verified: the platform's record shows it answered by one of its target members"):
             self.assertIn(line, out)
         rc, out = self.run_reader("--question-id", "rq_1", "--room", DM, "--json")
@@ -1153,6 +1154,46 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_first")
         self.assertEqual(rc, 1, "the first ask's card is not the second's")
         self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_first")
+
+    def test_an_old_yes_never_counts_for_a_new_question(self):
+        """An agent asks, the owner approves, the question is closed and its record deleted. Soon
+        after, the agent asks exactly the same again and names the OLD card for the new ask."""
+        self.put(self.call, "rq_old")
+        room_db.room_question_linked(self.ws, self.ask_id, "rq_old")
+        self.platform.answer("rq_old")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertTrue(got["closed"], got)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id))
+        time.sleep(1.1)
+        again = self.ask(self.task(name="task-2.txt"))
+        for gap in (6, 60, 290):
+            with self.subTest(gap=gap):
+                old = self.platform.questions["rq_old"]["question"]
+                old["accepted_at"] = datetime.fromtimestamp(time.time() - gap, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                old["created_at"] = datetime.fromtimestamp(time.time() - gap - 30, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_old")
+                self.assertEqual(rc, 1, err)
+                self.assertIsNone(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"])
+
+    def test_the_woken_tasks_own_line_links_the_card_that_did_post_after_a_text(self):
+        """Text went out; the first card was posted anyway and the owner tapped it. The woken task
+        names that card in its line: `answered` checks it with the same proof and links it."""
+        self.put(self.call, "rq_1")
+        self.platform.answer("rq_1")
+        rc, _, _ = self.run_cli("--not-asked", self.ask_id, "--why", "the answer was cut off")
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id).get("question_id"))
+        [got] = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+        self.assertEqual((got["question_id"], got["closed"]), ("rq_1", True), got)
+        self.assertEqual(self.store.status_of(self.ask_id), "Answered")
+
+    def test_a_wake_line_naming_a_card_that_is_not_this_asks_links_nothing(self):
+        self.put(self.call, "rq_1")
+        self.platform.answer("rq_1")
+        q = self.platform.questions["rq_1"]["question"]
+        q["prompt"] = "Something else?"
+        got = room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1", "../x", 5]})
+        self.assertTrue(all(not g["closed"] for g in got), got)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"])
 
     def _texted_earlier(self, seconds_ago):
         """The first ask went out as text `seconds_ago` seconds before the second is recorded."""

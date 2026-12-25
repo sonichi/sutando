@@ -622,7 +622,10 @@ def _reconcile_now(ws: Path, out: dict) -> None:
         out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
 
 
-CREATED_SKEW_SEC = 300.0
+CREATED_SKEW_SEC = 30.0
+# An answer that came before the ask was recorded is an older ask's: nothing answers a question
+# that is not asked yet, so this is only the clocks' allowance.
+ANSWERED_SKEW_SEC = 5.0
 # Two asks with the same words recorded closer together than this cannot be told apart by the
 # question alone; an earlier one that went out as text and was recorded this long before is not it.
 SAME_ASK_APART_SEC = 600.0
@@ -654,6 +657,9 @@ def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
     made, saved = _epoch_of(rcpt.get("created_at")), _epoch(rec.get("saved_at"))
     if made is not None and saved and made < saved - CREATED_SKEW_SEC:
         return None                             # asked before this ask was recorded
+    answered = _epoch_of(rcpt.get("accepted_at"))
+    if answered is not None and saved and answered < saved - ANSWERED_SKEW_SEC:
+        return None                             # answered before this ask existed: an old yes
     facts = (room, rec.get("owner"), rec.get("prompt"), room_q.choices(rec["options"]))
     for _, other in RoomAsks(ws).entries():
         if other.get("operation_id") == rec["operation_id"]:
@@ -848,6 +854,19 @@ def room_question_answered(workspace: Path, task: dict) -> list:
     if not tid:
         return out
     reconcile_room_asks(ws, task_id=tid, min_age=0, text=False)
+    # The woken task's own line names the question it was resumed for. That is room text, so it is
+    # only a candidate: an unlinked ask takes it when the platform's record of that question shows
+    # it is the ask's own (the same proof as `--asked`).
+    for ask_id, rec in RoomAsks(ws).entries():
+        if rec.get("task_id") != tid or rec.get("question_id") or not isinstance(rec.get("options"), list):
+            continue
+        for qid in (task or {}).get("wake_questions") or ():
+            if not isinstance(qid, str) or not core_ask.QUESTION_ID_RE.match(qid):
+                continue
+            state, found = _posted_question(ws, rec, only=qid)
+            if state == room_q.FOUND:
+                _link(ws, ask_id, found)
+                break
     for ask_id, rec in RoomAsks(ws).entries():
         if rec.get("task_id") != tid:
             continue
