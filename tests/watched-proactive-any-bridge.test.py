@@ -120,12 +120,19 @@ class AnyBridge(unittest.TestCase):
 
     def test_the_command_the_voice_agent_asks(self):
         self.task("task-w", WATCHED)
+        self.task("task-o")
         self.task("task-dark").chmod(0)
-        for tid, said in (("task-w", "yes"), ("task-dark", "yes"), ("task-o", "no")):
-            out = io.StringIO()
-            with redirect_stdout(out):
-                self.wt.main(["proactive", self.pr.about_task_filename(tid, 1), "--state", str(self.state), "--tasks", str(self.tasks)])
-            self.assertEqual(out.getvalue().strip(), said)
+        self.mark("task-gone")
+        self.mark("task-1")
+        notice = self.pr.owner_notice_filename("watched-1", "@a:x", "@o:x", "!r:x")
+        names = {self.pr.about_task_filename("task-w", 1): "yes", "task-w.txt": "yes", "task-gone.txt": "yes",
+                 "task-dark.txt": "unknown", "task-o.txt": "no", "task-1-2.txt": "no", "proactive-1700.txt": "no",
+                 notice: "yes", notice.replace(".to-ag2space", ""): "yes", "proactive-owner-notice-watched-1.txt": "yes",
+                 "proactive-owner-notice-watched-1.to-ag2spac.txt": "yes"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.wt.main(["withheld", "--channel", "voice", "--state", str(self.state), "--tasks", str(self.tasks), *names])
+        self.assertEqual(dict(zip(names, out.getvalue().split())), names)
 
     def test_every_bridge_asks_the_shared_rule_before_it_claims(self):
         """The rule, then the claim, in each bridge's own loop over proactive files."""

@@ -287,14 +287,12 @@ def nobody_may_send(name, state_file_path: Path, this_channel: str) -> bool:
     """Whether a bridge must leave a proactive file alone whatever its tag, its address or the owner's activity say:
     it is about a message that was only read, or that cannot be told, or it is an owner notice, which only its own
     bridge can check. Asked before every claim; the workspace is the activity file's."""
-    if is_owner_notice(name) and this_channel != OWNER_NOTICE_BRIDGE:
-        return True
     try:
-        from .watched_tasks import names_watched_task  # noqa: PLC0415 - it imports this module
+        from .watched_tasks import withheld  # noqa: PLC0415 - it imports this module
     except ImportError:
-        from watched_tasks import names_watched_task  # noqa: PLC0415
+        from watched_tasks import withheld  # noqa: PLC0415
     state = Path(state_file_path).parent
-    return names_watched_task(name, state, state.parent / "tasks") is not False
+    return withheld(name, state, state.parent / "tasks", this_channel) is not False
 
 
 def should_claim_proactive_file(name, state_file_path: Path,

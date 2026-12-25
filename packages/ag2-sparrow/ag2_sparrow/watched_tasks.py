@@ -4,11 +4,12 @@
 The gateway writes a mark for such a task before it publishes it: `<state>/watched-tasks[.<instance>]/<token>`, a JSON
 object with the task and the owner it is watched for. The mark, or the task's own headers, make it a watched one.
 
-Every bridge that may claim a `results/proactive-*.txt` file asks `names_watched_task` before it does, through
-`proactive_routing`; the voice agent asks it as a command. A file about a watched task is nobody's to send: the
-gateway sets it aside.
+Whoever may claim, show or speak a file of `results/` asks `withheld` before it does: the bridges through
+`proactive_routing`, the voice agent as a command. A file about a watched task is nobody's to send: the gateway
+sets it aside.
 
-CLI: python3 src/watched_tasks.py proactive <file name> --state <dir> --tasks <dir>    prints yes or no
+CLI: python3 src/watched_tasks.py withheld --channel voice --state <dir> --tasks <dir> <file name>...
+prints yes, no or unknown for each name, in order.
 """
 from __future__ import annotations
 
@@ -72,8 +73,10 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str) -> "bool | None":
 
 
 def _named_tasks(name: str) -> list:
-    """The tasks a proactive file's name may say it is about; without the shared grammar, with and without a
-    trailing number, as either may be the id."""
+    """The tasks a file's name may say it is about: a result's own, or a proactive message's; without the shared
+    grammar, with and without a trailing number, as either may be the id."""
+    if name.startswith("task-"):
+        return [name.removesuffix(".txt")]
     about = proactive_routing.about_task(name)
     if about:
         return [about]
@@ -85,19 +88,29 @@ def _named_tasks(name: str) -> list:
 
 
 def names_watched_task(name, state_dir: Path, tasks_dir: Path) -> "bool | None":
-    """Whether a proactive file is about a task that was only read; None when that cannot be told."""
+    """Whether a result or a proactive file is about a task that was only read; None when that cannot be told."""
     said = [only_read(state_dir, tasks_dir, task_id) for task_id in _named_tasks(Path(name).name)]
     return True if True in said else None if None in said else False
 
 
+def withheld(name, state_dir: Path, tasks_dir: Path, channel: str) -> "bool | None":
+    """Whether `channel` must leave a file of `results/` alone: it is about a message that was only read, or it is
+    an owner notice, well formed or not, which only its own bridge can check. None when that cannot be told."""
+    if proactive_routing.is_owner_notice(name) and channel != proactive_routing.OWNER_NOTICE_BRIDGE:
+        return True
+    return names_watched_task(name, state_dir, tasks_dir)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("what", choices=["proactive"])
-    ap.add_argument("name")
+    ap.add_argument("what", choices=["withheld"])
+    ap.add_argument("names", nargs="+")
+    ap.add_argument("--channel", required=True)
     ap.add_argument("--state", required=True)
     ap.add_argument("--tasks", required=True)
     args = ap.parse_args(argv)
-    print("no" if names_watched_task(args.name, Path(args.state), Path(args.tasks)) is False else "yes")
+    for name in args.names:
+        print({True: "yes", False: "no"}.get(withheld(name, Path(args.state), Path(args.tasks), args.channel), "unknown"))
     return 0
 
 
