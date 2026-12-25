@@ -1246,6 +1246,39 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         room_db.reconcile_room_asks(self.ws, now=time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5)
         self.assertEqual(len(self.proactive()), 2, "without a tap, on the usual pass, whatever the journal says")
 
+    def test_a_question_closed_meanwhile_does_not_go_out_as_text(self):
+        """Answered in chat before its card was linked: no later pass, no `--not-asked` and no tap asks it again."""
+        def passes():
+            for i in range(1, 4):
+                self.assertEqual({v for _, v, _ in room_db.reconcile_room_asks(
+                    self.ws, now=time.time() + i * (pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5))}, {"waiting"})
+        self.put(self.call, "rq_1")
+        for how, status in (("chat", "Answered"), ("superseded", "Resolved")):
+            with self.subTest(status):
+                self.assertTrue(room_db.resolve(self.ws, self.ask_id, status, how=how)[0])
+                passes()
+                rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "the repeat was refused")
+                self.assertEqual(rc, 1)
+                self.assertIn(f"it is closed already ({status})", err)
+                self.unmark(self.ask_id)
+                self.platform.answer("rq_1")
+                room_db.room_question_answered(self.ws, {**WAKE, "wake_questions": ["rq_1"]})
+                self.assertEqual((self.proactive(), self.store.status_of(self.ask_id)), ([], status))
+                pqa.RoomAsks(self.ws).delete(self.ask_id)
+                self.db.data.clear()
+                self.out = self.ask(self.task())
+                self.ask_id, self.call = self.out["ask_id"], self.out["room_question"]
+                self.put(self.call, "rq_1")
+        with mock.patch.object(room_db, "room_store", return_value=(None, "no room")):
+            self.assertTrue(room_db.HeldRecords(self.ws).close(self.ask_id, "Answered"))
+            passes()
+        self.assertEqual(self.proactive(), [], "closed here while the database was away")
+
+    def test_a_question_whose_row_cannot_be_read_is_still_asked(self):
+        with mock.patch.object(self.store, "status_of", side_effect=OSError("offline")):
+            [(_, verdict, _)] = room_db.reconcile_room_asks(self.ws, now=time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5)
+        self.assertEqual((verdict, len(self.proactive())), ("text", 1))
+
     def test_an_ask_without_a_mark_is_still_linked_by_the_servers_own_operation(self):
         self.platform.post(self.call, "rq_1")
         self.unmark(self.ask_id)

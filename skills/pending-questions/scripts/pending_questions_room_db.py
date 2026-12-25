@@ -728,6 +728,20 @@ def _link(ws: Path, ask_id: str, found: dict) -> dict:
     return out
 
 
+def _closed_already(ws: Path, ask_id: str) -> str:
+    """How the question was closed meanwhile, in chat for example: by a close recorded here or by its row.
+    '' for an open one, and for one whose row cannot be read now: asked twice is better than never."""
+    held = HeldRecords(ws).closes().get(ask_id)
+    if held:
+        return str(held["status"])
+    try:
+        store, _ = room_store(ws)
+        status = store.status_of(ask_id) if store is not None else None
+    except Exception:  # noqa: BLE001 — a row that cannot be read closes nothing
+        return ""
+    return status if status in TERMINAL else ""
+
+
 def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
     out = core_ask.room_question_failed(ws, ask_id, why)
     _reconcile_now(ws, out)
@@ -788,6 +802,8 @@ def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str
         state = room_q.ABSENT                   # without a mark nothing will ever link it
     if state != room_q.ABSENT or not text:
         return "waiting", WAITING, None
+    if closed := _closed_already(ws, ask_id):
+        return "waiting", f"it is closed already ({closed}), so it is not asked again", None
     reason = "no question was found for it" + (f"; {why}" if why else "")
     return "text", f"no question was found for it; asked as text in the same DM instead. {core_ask.MAYBE_A_CARD}", \
         _ask_as_text(ws, ask_id, reason)
@@ -883,7 +899,7 @@ def room_question_answered(workspace: Path, task: dict) -> list:
             if state == room_q.FOUND:
                 _link(ws, ask_id, found)
                 break
-            if not rec.get("texted_at") and _tapped_in_vain(ws, rec, qid):
+            if not rec.get("texted_at") and _tapped_in_vain(ws, rec, qid) and not _closed_already(ws, ask_id):
                 _ask_as_text(ws, ask_id, "the owner answered a card that cannot be tied to it")
                 break
     for ask_id, rec in RoomAsks(ws).entries():

@@ -151,7 +151,8 @@ is a room question, for the core and every pool worker alike:
 - **Reminder and fallback.** A request never linked is looked up 30 minutes after it was recorded,
   then at most once every 30 minutes, on each reconcile pass: a posted question is linked; text is
   the fallback only when the platform holds no such operation and the journal shows no ask of that
-  task that may have posted, with the same last line. When that cannot be told, the request stays the ask with no text
+  task that may have posted, with the same last line, and only while its row is open: one answered in chat
+  meanwhile is not asked again. When that cannot be told, the request stays the ask with no text
   beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
 - **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
   [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
