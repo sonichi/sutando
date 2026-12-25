@@ -496,6 +496,18 @@ class HostResults(Base):
         self.owned_by(OWNER, DM)
         self.assertEqual(self.sent(), [], "nor later")
 
+    def test_a_dm_whose_task_is_gone_is_sent_only_when_it_was_no_watched_message(self):
+        plain = {k: v for k, v in WATCHED.items() if k not in ("watch_mode", "room_watch", "sender_may_ask")}
+        for tid, task, told in (("task-gone", {**WATCHED, "watched_for": OWNER}, False),
+                                ("task-om", {**plain, "owner_mentioned": "true"}, True)):
+            with self.subTest(tid):
+                self.assertTrue(self.m._write_task({**task, "id": tid, "task": "hi", "source_message_id": f"${tid}"}))
+                (self.m.RESULTS_DIR / f"{tid}.txt").write_text(self.SAID)
+                self.drain(tid, None)
+                for path in self.m.TASKS_DIR.rglob(f"{tid}*"):
+                    path.unlink()
+                self.assertEqual(self.sent(), [(DM, self.SAID)] if told else [])
+
     def test_a_message_the_engine_writes_about_the_task_goes_nowhere(self):
         """One about a task goes to its room or nowhere, and a watched room gets nothing."""
         for n, (now, start) in enumerate(((OWNER, ""), (self.KIM[0], ""), (OWNER, f"[channel: {ROOM}]\n"))):

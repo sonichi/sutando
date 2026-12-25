@@ -84,7 +84,9 @@ class _Gateway(unittest.TestCase):
         rgb._post_ready_results({tid})
         self.assertEqual(len(self.posts), 1, "the room's turn closes exactly once")
         _, body, no_send = self.posts.pop()
-        dm = rgb.RESULTS_DIR / f"proactive-owner-mention-{tid}.to-ag2space.txt"
+        watched = "watched-" if at.read_only_message(at._task_headers(rgb.find_task_file(rgb.TASKS_DIR, tid) or
+                                                                      rgb.find_archived_task(rgb.TASKS_DIR, tid))) else ""
+        dm = rgb.RESULTS_DIR / f"proactive-owner-mention-{watched}{tid}.to-ag2space.txt"
         return text, (body if not no_send else None), (dm.read_text() if dm.exists() else None), playbook
 
     def assert_read_only(self, tid, task):

@@ -10917,8 +10917,7 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        whose = _owner_mention_tid(f.name)
-        if whose and _for_owner_now(whose) is not True:
+        if _owner_mention_dm_refused(f.name):
             # The owner may have changed since it was queued: archived, never sent.
             _log(f"proactive {f.name}: {NOT_THEIRS}; it goes nowhere")
             _retire_proactive(claim, f, _archive_dir())
@@ -12279,7 +12278,11 @@ def _about_read_only(name: str) -> bool:
     """Whether this proactive is a message about a task that is only read. One about a task goes to that task's
     room or nowhere, and such a room gets nothing."""
     tid = about_task(name)
-    tfile = (find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)) if tid else None
+    return bool(tid) and _is_only_read(tid)
+
+
+def _is_only_read(tid: str) -> bool:
+    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     return tfile is not None and agent_triggers.read_only_task(tfile)
 
 
@@ -12299,16 +12302,25 @@ def _for_owner_now(tid: str) -> "bool | None":
 
 
 def _owner_mention_dm_name(tid: str) -> str:
-    return proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
+    """The queued owner DM of tid's result. Its name says when the message was only read, for a send that no
+    longer finds the task."""
+    watched = _WATCHED_DM if _is_only_read(tid) else ""
+    return proactive_filename(f"owner-mention-{watched}{tid}", "ag2space")[:-len(".txt")]
 
 
 _OWNER_MENTION_PREFIX = "proactive-owner-mention-"
+_WATCHED_DM = "watched-"
 
 
-def _owner_mention_tid(name: str) -> str:
-    """The task whose result this queued owner DM is, "" for any other file."""
-    tid = name.removeprefix(_OWNER_MENTION_PREFIX).partition(".")[0] if name.startswith(_OWNER_MENTION_PREFIX) else ""
-    return tid if tid and name == f"{_owner_mention_dm_name(tid)}.txt" else ""
+def _owner_mention_dm_refused(name: str) -> bool:
+    """Whether this queued owner DM is not for the owner checked now. With its task gone, one of a message that
+    was only read is refused, and any other goes as it always did."""
+    if not name.startswith(_OWNER_MENTION_PREFIX):
+        return False
+    tid = name[len(_OWNER_MENTION_PREFIX):].partition(".")[0]
+    watched = tid.startswith(_WATCHED_DM)
+    theirs = _for_owner_now(tid.removeprefix(_WATCHED_DM))
+    return theirs is not True if watched else theirs is False
 
 
 def _owner_mention_dm_queued(tid: str) -> bool:
