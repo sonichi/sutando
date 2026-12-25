@@ -1224,12 +1224,16 @@ def _route_withheld_review(path: Path) -> bool:
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
     tried = record.get("maybe_in_room")
+    if tried is None and not record.get("names_its_room"):      # written before: an earlier try may be there
+        known = _known_review_dm(owner)
+        record.update({"names_its_room": True, **({"maybe_in_room": {"room": known}} if known else {})})
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
     if tried is not None:       # a second room would hold the same review again
         room = _known_review_dm(owner)
         if not isinstance(tried, dict) or room != tried.get("room"):
             raise ReviewUnconfirmed("the room for private reviews is another one now")
-        if tried.get("refused") and too_late_to_repeat({"maybe_posted": tried}, time.time()):
-            raise ReviewUnconfirmed("the room's refusal is too old for another try")
     else:
         room = _owner_review_dm(owner)
         # Before the first byte: a stop in the middle of a send leaves it.
@@ -1250,6 +1254,9 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
+        if record["maybe_in_room"].get("refused") and too_late_to_repeat(
+                {"maybe_posted": record["maybe_in_room"]}, time.time()):
+            raise ReviewUnconfirmed("the room's refusal is too old for another try")
         try:
             answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
                           deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
@@ -1611,7 +1618,8 @@ def _outbox_cli_command(root, *args: str, program: str = "python3 src/outbox_cli
 
 
 def _requeue_command(root, item_id: str) -> str:
-    return _outbox_cli_command(root, "requeue", item_id)
+    refused = (read_item(root, item_id) or {}).get("refusals")
+    return _outbox_cli_command(root, "requeue", item_id, *(["--reset-attempts"] if refused else []))
 
 
 def _reread_record(path: Path) -> dict:
@@ -11966,7 +11974,7 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
                                defer_idempotent_resend=not (withheld or proactive or file),
-                               park_interrupted_send=proactive or file),
+                               park_interrupted_send=withheld or proactive or file),
             worker=("withheld-review-publication" if withheld else "gateway-proactive-drain"
                     if proactive else "gateway-file-drain" if file else "gateway-result-drain"),
             revalidate=(lambda *a: _proactive_dispatch_veto(*a)) if proactive else None)

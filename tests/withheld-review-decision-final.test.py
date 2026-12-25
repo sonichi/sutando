@@ -1290,8 +1290,8 @@ def owner_died(path, rid, claimed, age=3600):
                                       "claimed_at": data["claimed_at"] - age}))
 
 
-for stage, expected_posts in (("before-claim", 1), ("before-post", 1), ("after-post", 2),
-                              ("after-delivered", 1)):
+for stage, expected_posts, ends in (("before-claim", 1, "published"), ("before-post", 0, "publish_pending"),
+                                    ("after-post", 1, "publish_pending"), ("after-delivered", 1, "published")):
     path, rid, claimed, room_req = release(f"crash-{stage}", lambda: {"event_id": "$c"})
     crashed = []
 
@@ -1328,8 +1328,8 @@ for stage, expected_posts in (("before-claim", 1), ("before-post", 1), ("after-p
     bridge._WITHHELD_OUTBOX = None  # the restart builds a fresh outbox and provider
     run_publish(path, claimed, room_req)
     _live, record = final_record(path)
-    check(len(shared_posts()) - before == expected_posts and record["status"] == "published"
-          and record.get("published_event_id") == "$c",
+    check(len(shared_posts()) - before == expected_posts and record["status"] == ends
+          and record.get("published_event_id") == ("$c" if ends == "published" else None),
           f"crash {stage}: {len(shared_posts()) - before} POSTs (outbox bound {expected_posts}), "
           f"{record['status']}, event id {record.get('published_event_id')!r}")
 

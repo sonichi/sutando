@@ -162,7 +162,8 @@ message; the explicit `Yes wr_…` / `No wr_…` form is also accepted in the sa
 owner DM. Sender tier, owner MXID, DM room, and review id/reply event must all
 match. A review whose arrival could not be confirmed is told to the owner once, with its id: when the owner
 asks for it, show the record's `withheld_body` in the owner's DM only, where `Yes wr_…` / `No wr_…` then
-decides it. Review DMs, publication retries, and decision-result acknowledgements
+decides it. A release that may have been published, also one a crash interrupted, is not sent a second time: it
+stays `publish_pending`, and the log names the command to send it again. Review DMs, publication retries, and decision-result acknowledgements
 are durable and idempotent, so a retry neither spams the owner nor publishes the
 result twice.
 

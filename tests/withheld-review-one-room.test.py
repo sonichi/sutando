@@ -176,6 +176,32 @@ class OneRoom(unittest.TestCase):
         self.kept(self.scan())
         self.assertEqual(self.sent, [OLD])
 
+    def test_a_review_of_the_older_version_may_have_been_tried(self):
+        real = gw.team_result_guard.update_record
+        with mock.patch.object(gw.team_result_guard, "update_record", lambda *_a, **_k: False):
+            self.scan(seconds=1)
+        path = gw.team_result_guard.withheld_review_artifact(self.state, "task-1", BODY)
+        record = self.record()
+        version = gw.team_result_guard.record_version(record)
+        del record["names_its_room"]
+        self.assertTrue(real(path, record, expect=version))
+        self.answers = [PROVED] * 9
+        self.kept(self.scan())
+        self.assertEqual(self.sent, [OLD] * 5)
+
+    def test_a_sleep_right_before_the_request(self):
+        self.answers = [("posted", PLAIN)]
+        self.scan(seconds=1)
+        self.now += 2
+        real = gw._review_messages
+
+        def lid_closed(record):
+            self.now += 3 * 3600
+            return real(record)
+        with mock.patch.object(gw, "_review_messages", lid_closed):
+            self.kept(self.scan())
+        self.assertEqual(self.sent, [OLD])
+
     def test_the_next_review_goes_to_a_new_room(self):
         self.answers = [PLAIN] * 5
         self.scan()
