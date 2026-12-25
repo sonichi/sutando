@@ -8,6 +8,7 @@ line to the asker. An id already used for other words is looked up and adopted o
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from ... import agent_actions, diagnostics, task_hold
+from ... import agent_actions, diagnostics, gateway_instance, task_hold
 from . import cli as _cli
 from .task_fields import task_fields, valid_mxid
 
@@ -104,20 +105,69 @@ def _same_card(question: dict, record: dict) -> bool:
     return options == OPTIONS and all(question.get(k) == v for k, v in want.items())
 
 
+DM_INCOMPLETE = "I couldn't look up our direct chat: the answer arrived incomplete"
+DM_UNSEEN = "the owner DM could not be read"
+
+
 class _DmHeld(agent_actions.ActionError):
     """The owner's DM is not confirmed as this agent's and this owner's alone, so nothing was sent."""
 
 
-def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
-    """Why nothing may go to the owner's DM now, or None. It may only when the record's owner is the registered
-    owner and exactly the two are in the room. The relay is asked first, once: another owner or none, someone else, a
-    missing member or an unclear list there is final. Only what it could not read is asked over `call`, which must confirm both."""
+def _bridge(cfg: dict):
+    """The bridge module, reading the relay as this install's own agent."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
                       ("AGENT_MXID", "AGENT_MXID")):
         if cfg.get(key):
             os.environ[name] = cfg[key]
     from ... import remote_gateway_bridge as bridge
+    return bridge
+
+
+def _find_dm(cfg: dict, call: agent_actions.Client, agent: str, sleep, tries: int) -> str:
+    """The agent's DM with its owner as the server names it now, for when Sparrow has read none. Only where to ask:
+    `_dm_hold` still proves, before each send, that exactly the two are in it. NotAsked says whether the server
+    named no DM or could not be read, and the log says why."""
+    bridge = _bridge(cfg)
+    if bridge._reenroll_identity() != agent:
+        raise NotAsked("I'm signed in here as another agent", "the relay token is another agent's")
+    reads = (("over the relay", lambda: bridge._registry_row(agent, bridge.OWNER_DM_SEND_CHECK_TIMEOUT_S)),
+             ("over MCP", lambda: call.tool("agent.setup.steps", {}).get("result")))
+    for left in range(tries - 1, -1, -1):
+        room, said, unread, broken = "", [], False, False
+        for road, read in reads:
+            try:
+                got, why = read(), "no answer about this agent"
+            except Exception as e:  # noqa: BLE001 - a road that fails leaves the other
+                got, why = None, f"not read ({diagnostics.describe(e)})"
+                broken |= isinstance(e, (json.JSONDecodeError, ConnectionResetError, http.client.IncompleteRead))
+            if isinstance(got, dict) and str(got.get("id") or got.get("agent_mxid") or "").lower() == agent.lower():
+                named = got.get("owner_dm_room", agent)  # a row without the field says nothing either
+                room = gateway_instance.owner_room_candidate(named, agent)
+                why = "found" if room else "names none" if named is None or named == "" else "names no usable room"
+                unread, broken = unread or why == "names no usable room", broken or why == "names no usable room"
+            else:
+                unread = True
+            said.append(f"{road}: {why}")
+            if room:
+                break
+        bridge._append_log_file("[remote-gateway-bridge] owner DM: Sparrow had read none; "
+                                + diagnostics.scrub("; ".join(said)))
+        if room:
+            return room
+        if not unread:
+            raise NotAsked("I have no direct chat with them", "the server names no owner DM: " + "; ".join(said))
+        if left:
+            sleep(RETRY_S)
+    raise NotAsked(DM_INCOMPLETE if broken
+                   else "I couldn't look up our direct chat just now", "the owner DM was not read: " + "; ".join(said))
+
+
+def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
+    """Why nothing may go to the owner's DM now, or None. It may only when the record's owner is the registered
+    owner and exactly the two are in the room. The relay is asked first, once: another owner or none, someone else, a
+    missing member or an unclear list there is final. Only what it could not read is asked over `call`, which must confirm both."""
+    bridge = _bridge(cfg)
     two, room = {k: record[k] for k in ("agent", "owner")}, record["room"]
     if bridge._reenroll_identity() != two["agent"]:
         return "the card is another agent's"
@@ -138,7 +188,8 @@ def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None
     # Only to the file: this can run in the hook's step, whose stdout is its answer. No id is in it.
     bridge._append_log_file("[remote-gateway-bridge] owner card: " + diagnostics.scrub(
         f"{said}; {'sent' if over_mcp == 'confirmed' else 'held'}"))
-    return None if over_mcp == "confirmed" else f"the owner DM is not confirmed: {said}"
+    unseen = facts.members == bridge.NOT_READ and over_mcp.startswith("not read")
+    return None if over_mcp == "confirmed" else f"{DM_UNSEEN if unseen else 'the owner DM is not confirmed'}: {said}"
 
 
 def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
@@ -177,7 +228,9 @@ def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int
                 return None  # an earlier try may have landed, so a refusal now proves nothing about it
             lost = lost or (e.transient and not isinstance(e, _DmHeld))
             if not left and not lost:
-                raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
+                # An id with no server part whose room nobody can read may be the front of one that was cut.
+                cut = ":" not in record["room"] and str(e).startswith(DM_UNSEEN)
+                raise NotAsked(DM_INCOMPLETE if cut else "I can't confirm that our direct chat is private", str(e)) from None
             if not (e.transient and left):
                 raise
         sleep(RETRY_S)
@@ -199,9 +252,9 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     call = client(cfg)
     try:
         if record is None:
-            if not dm:
-                raise NotAsked("I have no direct chat with them", "Sparrow has read no owner DM")
-            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **_who(call, cfg),
+            two = _who(call, cfg)
+            dm = dm or _find_dm(cfg, call, two["agent"], sleep, tries or TRIES)
+            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
                       "prompt": prompt_for(fields, proposal), "at": time.time()}
         else:
             record = {**record, "tried": True}  # its writer may have sent it before it stopped

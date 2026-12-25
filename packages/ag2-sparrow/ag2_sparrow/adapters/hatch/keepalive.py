@@ -21,6 +21,7 @@ watchdog-and-probe pair too."""
 from __future__ import annotations
 
 import calendar
+import contextlib
 import datetime
 import hashlib
 import math
@@ -1947,7 +1948,8 @@ def main(args) -> int:
     if args.action == "keepawake":
         return keepawake(cfg, log)
     if args.action == "health":
-        row = health_row(cfg, log)
+        with contextlib.redirect_stdout(sys.stderr):  # stdout is the row alone
+            row = health_row(cfg, log)
         if row is not None:
             print(json.dumps(row, sort_keys=True))
         return 0
