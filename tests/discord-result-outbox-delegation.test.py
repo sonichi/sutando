@@ -70,17 +70,10 @@ with tempfile.TemporaryDirectory() as td:
     check(outbox.item_status(drd.result_backend(rd).root, "task-L") is None,
           "…and reading it writes NOTHING to the outbox (read-only compat)")
 
-    # retry-variant contract (the two-line follow-up API): re-readied, then
-    # parked at the attempt cap — never an infinite retry loop
-    t3 = drd.claim_for_send(rd, "task-R")
-    for i in range(drd.PARK_AT_ATTEMPTS):
-        check(drd.failed(rd, t3) is True, f"failed() attempt {i+1} completes")
+    # released: re-readied each time; when to stop is unsent_message.Tries' to say
+    for i in range(8):
         t3 = drd.claim_for_send(rd, "task-R")
-        if t3 is None:
-            break
-    check(t3 is None and outbox.item_status(
-              drd.result_backend(rd).root, "task-R") == "PARKED",
-          "failed() re-readies until the cap, then parks (no infinite retry)")
+        check(t3 is not None and drd.release(rd, t3) is True, f"release {i+1} puts it back")
 
     # unreadable legacy sentinel dir (permission denied): OSError arm -> False
     import os as _os

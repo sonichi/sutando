@@ -17,7 +17,6 @@ import outbox
 import result_audit
 
 WORKER = "discord-results"
-PARK_AT_ATTEMPTS = 5
 
 _BACKENDS: dict = {}
 
@@ -77,12 +76,9 @@ def confirm(results_dir: Path, token: ClaimToken, destination: str) -> bool:
     return ok
 
 
-def failed(results_dir: Path, token: ClaimToken) -> bool:
-    """NOT_DELIVERED: re-readied for the next pass; parks at the attempt cap
-    so an unsendable result cannot retry forever (duplicate-generator rule)."""
-    return result_backend(results_dir).complete(
-        token, DeliveryOutcome.NOT_DELIVERED,
-        park_at_attempts=PARK_AT_ATTEMPTS)
+def release(results_dir: Path, token: ClaimToken) -> bool:
+    """Back in the queue. How often and how long it is tried is unsent_message.Tries' to say."""
+    return result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED)
 
 
 def failed_terminal(results_dir: Path, token: ClaimToken) -> bool:
