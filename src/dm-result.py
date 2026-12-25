@@ -262,7 +262,8 @@ def send_dm(text: str, ended: "list | None" = None, begin=lambda: None) -> bool:
     blocked = [p for p in rejected_files if os.path.isfile(p)]
     if blocked:
         # Neither path nor name: the marker could have come from untrusted input. Both are in stderr above.
-        notice = file_left_out_line(None, NOT_ALLOWED, False)
+        notice = (f"{file_left_out_line(None, NOT_ALLOWED, False, len(blocked))} "
+                  f"The dm-result log says which {'one' if len(blocked) == 1 else 'ones'}.")
         clean_text = f"{clean_text}\n\n{notice}" if clean_text else notice
 
     # An all-marker / all-whitespace body becomes empty after strip.

@@ -487,6 +487,35 @@ def test_missing_path_stays_silent_like_discord_bridge():
         {"allowFrom": ["human-id"], "tierMap": {"human-id": "owner"}}, run)
 
 
+def test_several_blocked_attachments_are_counted():
+    import tempfile
+    files = [tempfile.mkstemp(suffix=".png") for _ in range(2)]
+    original_urlopen = dm.urllib.request.urlopen
+
+    def run():
+        for n, want in ((1, "I couldn't attach a file to this message. The dm-result log says which one."),
+                        (2, "I couldn't attach 2 files to this message. The dm-result log says which ones.")):
+            transport = _FakeTransport({
+                ("POST", "/users/@me/channels"): {"id": "dm-8"},
+                ("POST", "/channels/dm-8/messages"): {"id": "msg-8"},
+            })
+            _install_transport(transport)
+            try:
+                dm.send_dm("Here you go:" + "".join(f"\n[file: {path}]" for _fd, path in files[:n]))
+            finally:
+                _restore_transport(original_urlopen)
+            (call,) = [c for c in transport.calls if "/messages" in c["url"]]
+            body = call["body"]["content"]
+            assert body.endswith(want), body
+            assert not any(os.path.basename(path) in body for _fd, path in files), body
+    try:
+        _with_access_json({"allowFrom": ["human-id"], "tierMap": {"human-id": "owner"}}, run)
+    finally:
+        for fd, path in files:
+            os.close(fd)
+            os.unlink(path)
+
+
 def main():
     # Baseline taken before ANY test runs, so the final assertion covers every
     # send in this file — not just the ones the regression itself makes.
@@ -501,6 +530,7 @@ def main():
         test_env_override_skips_access_json_entirely()
         test_blocked_attachment_is_announced_to_the_recipient()
         test_missing_path_stays_silent_like_discord_bridge()
+        test_several_blocked_attachments_are_counted()
 
     test_suite_never_appends_to_the_live_outbox_log(live, before)
     print("All send_dm integration tests passed.")

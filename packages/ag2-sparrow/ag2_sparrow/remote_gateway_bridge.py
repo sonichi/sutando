@@ -11081,7 +11081,7 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
     if withheld is None:
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
-    return team_result_guard.TEAM_LEAK_RESULT, True
+    return team_result_guard.HELD_BACK_MESSAGE, True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,

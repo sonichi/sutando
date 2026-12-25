@@ -271,13 +271,18 @@ def _resolve_proactive_owner_id(env_override: str | None, access_data: dict) -> 
 
 
 def _owner_reads_alone(chat_id) -> bool:
-    """A private chat has its person's id, a group has another one."""
+    """Whether this is the private chat of somebody named as the owner: by the setting, a tier, or the onboarding. The
+    first name on the list is only a guess. A private chat has its person's id, a group has another one."""
+    chat = str(chat_id)
+    if chat == (config_get_env_first("SUTANDO_DM_OWNER_ID", "") or "").strip():
+        return True
     try:
         access = json.loads(ACCESS_FILE.read_text())
-    except (OSError, ValueError):
-        access = {}
-    owner = _resolve_proactive_owner_id((config_get_env_first("SUTANDO_DM_OWNER_ID", "") or "").strip(), access)
-    return owner is not None and str(chat_id) == str(owner)
+        allowed = [str(uid) for uid in access.get("allowFrom") or []]
+        tiers = {str(uid): tier for uid, tier in (access.get("tierMap") or {}).items()}
+        return chat in allowed and (tiers.get(chat) == "owner" or not tiers and str(access.get("tofuOwner")) == chat)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 def tofu_onboard(sender_id, username):

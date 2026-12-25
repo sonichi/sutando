@@ -150,6 +150,22 @@ class Telegram(Case):
                 self.no_path(said)
 
 
+    def test_a_guess_or_a_damaged_list_gives_no_name(self):
+        tg = self.load("telegram")
+        for access, want in (({"allowFrom": ["5", "6"]}, UNNAMED), (["5"], UNNAMED), ({"allowFrom": "5", "tierMap": ["5"]}, UNNAMED),
+                             ({"allowFrom": 5}, UNNAMED), ({"allowFrom": ["5"], "tofuOwner": "5"}, NAMED),
+                             ({"allowFrom": ["5", "6"], "tierMap": {"6": "owner"}, "tofuOwner": "5"}, UNNAMED),
+                             ({"allowFrom": ["6"], "tierMap": {"5": "owner"}}, UNNAMED)):
+            with self.subTest(access=access):
+                where = self.dir / "access.json"
+                where.write_text(json.dumps(access))
+                said = []
+                with mock.patch.object(tg, "api", lambda _m, **k: said.append(k["text"]) or {"ok": True}), \
+                        mock.patch.object(tg, "ACCESS_FILE", where), contextlib.redirect_stdout(io.StringIO()):
+                    tg.send_reply("5", f"Here it is\n[file: {self.file}]")
+                self.assertEqual(said, ["Here it is", want])
+
+
 class Slack(Case):
     def test_the_owners_direct_message_a_channel_and_somebody_else(self):
         sl = self.load("slack")

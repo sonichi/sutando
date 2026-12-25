@@ -496,6 +496,12 @@ def notice_class() -> list:
             fails.append(f"{name}: expected the marker notice, got {o[:60]!r}")
         if "content" in o.lower():
             fails.append(f"{name}: notice asserts a content conclusion the guard never evaluated")
+    unasked, held = guard.guard_proactive_for_destination(
+        "An ordinary line.", "!room:example.org", "!dm:example.org", "guest", REPO, secret_filter=_leaky)
+    if held is None:
+        fails.append("the message was not held back (fixture broken)")
+    elif "answer" in unasked.lower():
+        fails.append(f"nobody asked, and the room reads of an answer: {unasked!r}")
     out2, reason2 = guard.guard_result_for_tier(
         "the token is ghp_" + "a" * 36, "team", REPO, secret_filter=_leaky)
     if reason2 is None:

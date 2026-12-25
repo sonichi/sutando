@@ -225,8 +225,8 @@ def main(argv):
     listed = "\n".join(f"    {p}  ({why})" for p, why in bad)
     _deny(
         "RESULT FILE-MARKER GUARD: this result body attaches a file the bridge will "
-        "REFUSE to send, so the owner would receive a literal "
-        "'(file not allowed: …)' line and no attachment — while the task still "
+        "REFUSE to send, so the owner would only read that a file couldn't be "
+        "attached, and get no attachment — while the task still "
         "archives as delivered.\n\n"
         f"Unsendable for {scope}:\n{listed}\n\n"
         f"Deliverable roots/prefixes (src/send_allowlist.py):\n{roots}\n\n"

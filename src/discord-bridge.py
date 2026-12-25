@@ -5779,7 +5779,7 @@ async def poll_proactive():
                                             # here reads as a successful attach.
                                             await discord_one_try.post(
                                                 _target_ch,
-                                                file_left_out_line(fpath, NOT_ALLOWED, _dest_tier == "owner"))
+                                                file_left_out_line(fpath, NOT_ALLOWED, getattr(_target_ch, "id", None) == dm.id))
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
                                                 f"(not in allowlist): {fpath}",
@@ -6145,7 +6145,7 @@ async def _forward(f: Path, size: int) -> None:
                             print("  [dm-fallback channel-redirect] file marker with "
                                   "EMPTY path — malformed, surfaced", flush=True)
                         elif _outcome == _ATTACH_REFUSED:
-                            await _put(file_left_out_line(fpath, NOT_ALLOWED, _fb_tier == "owner"))
+                            await _put(file_left_out_line(fpath, NOT_ALLOWED, False))
                             print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
                 except Exception as e:
                     print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)

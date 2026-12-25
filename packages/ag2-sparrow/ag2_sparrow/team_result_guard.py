@@ -53,16 +53,16 @@ except ImportError:
     from policy.egress import account_identity
 
 # Read by whoever asked, so: no tier, no marker, no record. The reason of the verdict goes to the log.
-TEAM_LEAK_RESULT = (
-    "I have an answer, but I can't show it here, because it may contain something private. "
-    "My owner can look at it."
-)
+TEAM_LEAK_RESULT = "I have an answer, but I can't show it here, because it may contain something private."
+
+# The same for a message that nobody there asked for.
+HELD_BACK_MESSAGE = "I have a message for this chat, but I can't show it here, because it may contain something private."
 
 # Safe to name: what it asks for is the sender's own. Content/secret
 # classes stay generic — naming those would confirm probe hits.
 TEAM_LEAK_RESULT_MARKER = (
     "I have an answer, but I can't show it here, because it asks for something that only my owner may ask for, "
-    "such as attaching a file or sending it somewhere else. My owner can look at it."
+    "such as attaching a file or sending it somewhere else."
 )
 
 TEAM_LEAK_RESULT_UNSAVED = (
@@ -80,11 +80,11 @@ TEAM_SUPPRESS_RESULT = (
 NO_FILE_NAMED = "I meant to attach a file here, but didn't say which one. Ask me if something is missing."
 
 
-def file_left_out_line(path, why: str, owner_alone: bool) -> str:
+def file_left_out_line(path, why: str, owner_alone: bool, count: int = 1) -> str:
     """The line about a file that is not attached. Its name is for the owner, and only where nobody else reads;
-    where it lies on this computer is for nobody."""
-    if not owner_alone:
-        return "I couldn't attach a file to this message."
+    where it lies on this computer is for nobody. Several at once are only counted."""
+    if not owner_alone or count > 1:
+        return f"I couldn't attach {'a file' if count == 1 else f'{count} files'} to this message."
     name = " ".join(attachment_notice_name(path, "").split())
     return f"I couldn't attach {name}: {why}."
 
@@ -1389,6 +1389,6 @@ def guard_proactive_for_destination(body: str, destination, owner_destination, d
     # The whole body: a file its markers attach goes to that audience too.
     if account_identity.discloses(body):
         return account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL
-    safe, reason = guard_result_for_tier(parse_markers(body or "").body, destination_tier, repo,
-                                         secret_filter, scan_sensitive_data, honor_suppressions=False)
-    return (body, None) if reason is None else (safe, reason)
+    reason = guard_result_for_tier(parse_markers(body or "").body, destination_tier, repo,
+                                   secret_filter, scan_sensitive_data, honor_suppressions=False)[1]
+    return (body, None) if reason is None else (HELD_BACK_MESSAGE, reason)

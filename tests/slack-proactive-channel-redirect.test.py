@@ -224,7 +224,7 @@ def main() -> int:
     check("the delivery log shows the parsed body, not the raw markers",
           len(sent) == 1 and "[channel:" not in sent[0], repr(sent))
 
-    from policy.egress.result import TEAM_LEAK_RESULT as NOTICE
+    from policy.egress.result import HELD_BACK_MESSAGE as NOTICE
 
     leak = "copy failed: [Errno 2] No such file: /Users/someone/private/plan.md"
     posts, case_log = deliver("proactive-leak-other.txt", f"[channel: D0STRANGER]\n{leak}\n")

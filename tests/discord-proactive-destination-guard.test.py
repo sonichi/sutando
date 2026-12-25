@@ -189,7 +189,7 @@ def _fallback(body, classify=None):
 
 
 def main() -> int:
-    from policy.egress.result import TEAM_LEAK_RESULT as NOTICE
+    from policy.egress.result import HELD_BACK_MESSAGE as NOTICE
     leak = "copy failed: [Errno 2] No such file: /Users/someone/private/plan.md"
 
     posts = _one(f"[channel: {GUILD}]\n{leak}\n")
@@ -227,6 +227,20 @@ def main() -> int:
     check("g) dm-fallback: clean prose is delivered and its refusal notice names no path",
           (GUILD, "weekly summary") in posts and "I couldn't attach a file to this message." in texts and not any("report" in t for t in texts)
           and not any("/Users/" in t for t in texts), repr(posts))
+
+    # A second person with an owner entry is not the one this message was made for.
+    peer = _one(f"[channel: {OWNER_PEER_DM}]\nweekly summary\n[attach: /Users/someone/private/report.png]\n", classify=refused)
+    peer += _fallback(f"[channel: {OWNER_PEER_DM}]\nweekly summary\n[attach: /Users/someone/private/report.png]\n", classify=refused)
+    check("h) somebody else's DM reads no file name, whatever their tier",
+          [t for _c, t in peer] == ["weekly summary", "I couldn't attach a file to this message."] * 2, repr(peer))
+    private = Path(tempfile.mkdtemp(prefix="destguard-private-")) / "report.png"
+    private.write_bytes(b"png")
+    sendable, db._is_path_sendable = db._is_path_sendable, lambda _p: False
+    try:
+        own = _one(f"weekly summary\n[attach: {private}]\n")
+    finally:
+        db._is_path_sendable = sendable
+    check("h) the owner's own DM reads the name", (OWNER_DM, "I couldn't attach report.png: I'm not allowed to send it.") in own, repr(own))
 
     src = (REPO / "src" / "discord-bridge.py").read_text()
     check("the bridge delegates to the shared guard and notice policy",
