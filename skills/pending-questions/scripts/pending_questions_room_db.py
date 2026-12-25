@@ -1066,6 +1066,12 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
     if ask is None:
         out["verdict"] = "not_found"
         return out
+    # Cards here are this host's: they never speak for a row whose key names another host.
+    if "~" in given and given.split("~", 1)[1] != (host_suffix(store.host) if store and store.host else None):
+        why = f"the row cannot be read ({out['row_error']})" if out["row_error"] else (
+            "that row belongs to another computer; its card is not on this one")
+        out["verdict"], out["why"] = ("not_verified", why) if cells or out["row_error"] else ("not_found", None)
+        return out
     manager = manager or cards.manager_for(ws)
     found, out["unreadable_cards"] = cards.cards_of(manager, ask)
     out["cards"] = len(found)
