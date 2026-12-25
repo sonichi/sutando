@@ -172,6 +172,31 @@ class StillOpen(unittest.TestCase):
                     continue
                 self.assertEqual((self.sweep(), self.lines()), (0, []))
 
+    def test_no_line_about_a_message_that_was_only_read(self):
+        for n, facts in enumerate(("watch_mode: observe\nwatched_for: @owner:example.org\n", "watch_mode: observe\n",
+                                   "room_watch: observe\nsender_may_ask: false\n")):
+            with self.subTest(facts):
+                self.clear()
+                tid = f"task-17848800{n:05}"
+                self.task(tid, extra=facts, age=still_open.OVERDUE_S + 60)
+                code, said = self.wait(tid)
+                self.assertEqual((code, self.sweep(), self.lines()), (cli.REPLY_NOT_POSTED, 0, []), said)
+                self.assertIn("only sent to you to read", said)
+        self.clear()
+        self.task(age=still_open.OVERDUE_S + 60)
+        self.assertEqual((self.sweep(), len(self.lines())), (1, 1), "an ordinary one gets its line as before")
+
+    def test_wait_does_not_know_whom_a_message_it_cannot_read_was_for(self):
+        self.clear()
+        self.task()
+        (self.tasks / f"{TID}.txt").write_text("")
+        code, said = self.wait()
+        self.assertEqual((code, self.lines()), (cli.REPLY_NOT_POSTED, []), said)
+        self.assertIn("isn't certain whether this message was addressed to you", said)
+        self.assertIn("or the earlier message it answers, can't be read", said)
+        self.assertNotIn("[no-send]", said)
+        self.assertFalse((self.results / f"{TID}.txt").exists(), "not closed")
+
     def test_a_reply_to_the_line_is_somebody_waiting(self):
         """The task as the relay sends a reply: the quoted message first, then the sender's own words."""
         late = still_open.OVERDUE_S + 60

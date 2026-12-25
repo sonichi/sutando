@@ -42,7 +42,6 @@ core's agent. Anywhere else the core's agent posts, as before.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import datetime
@@ -182,10 +181,10 @@ def resolve(names: "list[str]", roster: dict) -> "tuple[list[dict], int]":
     is carried to the exit so the caller sees somebody was skipped."""
     out, worst = [], 0
     actor_of, covered = _actor_map(roster), {}
-    for name in names:
+    for n, name in enumerate(names, 1):
         entry = roster.get(name)
         if entry is None:
-            print(f"UNKNOWN reviewer '{name}' — not in {roster_path()}; "
+            print(f"UNKNOWN reviewer, name {n} of {len(names)} — not in {roster_path()}; "
                   "add them from the map, do not guess", file=sys.stderr)
             worst = max(worst, 2)
             continue
@@ -697,7 +696,7 @@ def ask_subjects(message: str, prs) -> "tuple[set, str]":
     if prs:
         bad = [u for u in prs if _full_pr_ref(u) is None]
         if bad:
-            return set(), f"not a full github.com/<owner>/<repo>/pull/<n> URL: {', '.join(bad)}"
+            return set(), "a --pr is not a full github.com/<owner>/<repo>/pull/<n> URL"
         named = {}
         for r, n in map(_full_pr_ref, prs):
             named.setdefault((_repo_key(r), n), (r, n))
@@ -912,12 +911,13 @@ def resolve_body(message, body_file) -> str:
     from body_file import read_body_file
     text = read_body_file(body_file)
     if not text.strip():
-        raise SystemExit(f"ERROR: --body-file {body_file!r} is empty — refusing to send")
+        raise SystemExit("ERROR: the --body-file is empty — refusing to send")
     return text
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    from quiet_args import QuietParser, unsaid
+    ap = QuietParser()
     ap.add_argument("--reviewers", required=True,
                     help="comma-separated roster keys")
     ap.add_argument("--message", default=None)
@@ -961,13 +961,13 @@ def main() -> int:
                          "posted (false = refused before sending, null = may have posted)")
     a = ap.parse_args()
     if a.repo is not None and not _REPO_SLUG.fullmatch(a.repo):
-        print(f"REFUSED: --repo {a.repo!r} is not OWNER/NAME (one slash, GitHub-legal "
+        print("REFUSED: --repo is not OWNER/NAME (one slash, GitHub-legal "
               "segments) — a repo GitHub cannot find checks nobody.", file=sys.stderr)
         return 7
     if a.task:
         log = _correlation()
         if log is not None and not log.is_task_id(a.task):
-            print(f"REFUSED: --task {a.task!r} is not a task id (the task file's `id:` header).", file=sys.stderr)
+            print("REFUSED: --task is not a task id (the task file's `id:` header).", file=sys.stderr)
             return 7
     a.message = resolve_body(a.message, a.body_file)
     subjects = set()
@@ -1020,7 +1020,7 @@ def main() -> int:
                     if can is None and not refs:
                         # A typed repo whose probe cannot answer may itself be wrong; a URL's
                         # repo was read from a real PR, so only the flag refuses here.
-                        print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
+                        print(f"REFUSED: the --repo given: gate capability {why_cap} for "
                               f"'{t['name']}' ({login}) — a probe that cannot answer checks "
                               "nobody. Fix the repo name, or drop --repo and pass "
                               "--no-repo '<reason>'.",
@@ -1105,7 +1105,7 @@ def main() -> int:
                     where = (f"{t['stand']} is absent from its recorded room {t['room']} "
                              f"too ({why2}) — the roster entry is stale; resolve this "
                              "person's Stand before addressing them anywhere")
-                print(f"{t['name']}: NOT REACHABLE in {a.room} ({why}) — {where}. "
+                print(f"{t['name']}: NOT REACHABLE in the --room given ({unsaid(why, a.room)}) — {where}. "
                       "Not sending.", file=sys.stderr)
                 refusal_rc = max(refusal_rc, 5)
                 continue
@@ -1132,7 +1132,7 @@ def main() -> int:
     # The two-reviewer rule exists so one person being busy cannot stall a PR.
     # A notice asks for nothing, so it cannot stall anything by going to one.
     if a.send and a.kind == "ask" and len(targets) < 2 and not a.allow_single:
-        print(f"REFUSED: {len(targets)} reviewer(s) resolved from {names!r}; the rule is at "
+        print(f"REFUSED: {len(targets)} reviewer(s) resolved from {len(names)} name(s); the rule is at "
               "least TWO, so one being busy cannot stall the PR. Name another reviewer, "
               "or pass --allow-single '<reason>'.", file=sys.stderr)
         # A failed name is WHY the count is short and is the actionable half.

@@ -24,6 +24,10 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py; first, before a login is read
+    import bridge_args
+    bridge_args.check(sys.argv, __doc__)
+
 # startup.sh redirects stdout to a log file, which makes CPython block-buffer
 # it — diagnostic prints (e.g. api()'s "API error ..." lines) sit invisible in
 # the buffer for hours, and SIGTERM kills the process without flushing, losing
@@ -793,7 +797,7 @@ def log_privacy_setting(get_me):
 
 def main():  # pragma: no cover
     global _TOFU_ENROLLMENT_CODE
-    _single_instance_acquire("telegram-bridge")
+    _single_instance_acquire("telegram-bridge", TOKEN)
     print("Telegram bridge started. Polling for messages...", flush=True)
     print(log_privacy_setting(lambda: api("getMe")), flush=True)
     # Restart-safety: sweep orphan `.sending` files before the poll

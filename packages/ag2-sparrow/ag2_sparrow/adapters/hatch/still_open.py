@@ -221,6 +221,7 @@ def _due(traces: dict, result_dir: Path, tid: str, arrived: float, now: float) -
 def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: "float | None" = None) -> int:
     """Say the line that is due for each message still open that is neither held nor answered. One line speaks for
     every open message its sender had written in that room by then."""
+    from . import owner_ask
     now, me, said = time.time() if now is None else now, (cfg.get("AGENT_MXID") or "").lower(), 0
     items, traces = [], _traces(result_dir)
     if traces is None:
@@ -233,7 +234,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: 
     for item, arrived in items:
         tid, sender = item["task_id"], (item.get("sender") or "").lower()
         if (not is_message(item) or item.get("held") or sender == me
-                or is_a_line(Path(item["task_file"]), result_dir)):
+                or is_a_line(Path(item["task_file"]), result_dir) or owner_ask.only_read(cfg, tid)):
             continue
         ts = _due(traces, result_dir, tid, arrived, now)
         if ts is None or any(

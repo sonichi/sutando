@@ -11,6 +11,8 @@
 import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
@@ -21,6 +23,7 @@ import { tryStampText } from './task_envelope.js';
 import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
+import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
@@ -1039,6 +1042,52 @@ export function _shouldFallthrough(file: string): boolean {
 	return file.startsWith('task-') || file.startsWith('voice-') || file.startsWith('proactive-');
 }
 
+const WATCHED_TASKS_SCRIPT = fileURLToPath(new URL('./watched_tasks.py', import.meta.url));
+const WITHHELD_ASK_AGAIN_MS = 60_000;
+const WITHHELD_ASK_AT_ONCE = 200;
+type Withheld = 'yes' | 'no' | 'unknown' | 'failed';
+const _withheld = new Map<string, { said: Withheld; until: number }>();
+let _withheldAsking = false;
+
+/** Asks src/watched_tasks.py, in the background, which of these results/ files voice must leave alone. */
+function askWithheld(files: string[], done: (said: string[] | null) => void): void {
+	const py = resolvePython();
+	if (!py) { done(null); return; }
+	execFile(py, [WATCHED_TASKS_SCRIPT, 'withheld', '--channel', 'voice', '--state', STATE_DIR, '--tasks', TASK_DIR, ...files],
+		{ timeout: 10_000 }, (err, stdout) => done(err ? null : String(stdout).trim().split('\n')));
+}
+
+/** The files voice may not show, log or speak now: about a message that was only read, an owner notice, or not told
+ *  yet. `again` runs once an answer is in. When nobody can be asked, only voice's own tasks go on. */
+export function withheldFromVoice(files: string[], again: () => void, now = Date.now(), ask = askWithheld): Set<string> {
+	const results = files.filter(f => f.startsWith('task-') || f.startsWith('proactive-'));
+	const present = new Set(results);
+	for (const known of _withheld.keys()) if (!present.has(known)) _withheld.delete(known);
+	const open = results.filter(f => !((_withheld.get(f)?.until ?? 0) > now));
+	if (open.length > 0 && !_withheldAsking) {
+		_withheldAsking = true;
+		const asked = open.slice(0, WITHHELD_ASK_AT_ONCE);
+		ask(asked, said => {
+			_withheldAsking = false;
+			const whole = said !== null && said.length === asked.length;
+			if (!whole) console.error(`${ts()} [TaskBridge] ${asked.length} result file(s) could not be checked for watched messages; asked again later`);
+			asked.forEach((f, i) => {
+				const word: Withheld = !whole ? 'failed' : said[i] === 'yes' || said[i] === 'no' ? said[i] : 'unknown';
+				_withheld.set(f, { said: word, until: word === 'yes' || word === 'no' ? Infinity : now + WITHHELD_ASK_AGAIN_MS });
+			});
+			again();
+		});
+	}
+	const ours = (f: string) => {
+		const id = _offlineCopyTask(f) ?? f.replace(/\.txt$/, '');
+		return _pendingTasks.has(id) || _isVoiceTask(id);
+	};
+	return new Set(results.filter(f => {
+		const said = _withheld.get(f)?.said;
+		return !(said === 'no' || (said === 'failed' && ours(f)));
+	}));
+}
+
 /** Mirrors proactive_routing._DESTINATION_RE on a proactive-* name. */
 export const DESTINED_PROACTIVE_RE = /^proactive-.*\.to-[a-z0-9_-]+\.txt$/;
 
@@ -1719,33 +1768,16 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 	}
 	console.log(`${ts()} [TaskBridge] Watching for results in ${RESULT_DIR}`);
 
-	// Check every 2 seconds for new result files
-	setInterval(() => {
-		// Defensive try/catch around the timeout-check loop. Without this,
-		// a single throw during _pendingTasks iteration (corrupt entry,
-		// race with concurrent delete/set, unhandled rejection in a
-		// destructure of `pending`) takes down the visible behavior of
-		// this tick — the readdir block below has its own try/catch, but
-		// the loop above did not. Observed live 2026-05-16: post-restart
-		// voice-agent's result-watcher fell silent (no TaskBridge log
-		// lines across 30+ minutes) while the 30s health monitor's
-		// setInterval kept firing normally — same Node process, same
-		// event loop, so the only differential was an early throw in
-		// this body that propagated past the setInterval callback.
-		try {
-			_sweepTimeouts(onResult);
-		} catch (err) {
-			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
-		}
-
+	const scan = (): void => {
 		try {
 			const files = readdirSync(RESULT_DIR).filter(f => f.endsWith('.txt')).sort();
 			if (files.length === 0) return;
 
 			const clientConnected = isClientConnected();
+			const withheld = withheldFromVoice(files.filter(f => !_deliveredResults.has(f)), scan);
 
 			for (const file of files) {
-				if (_deliveredResults.has(file)) continue;
+				if (_deliveredResults.has(file) || withheld.has(file)) continue;
 				const path = join(RESULT_DIR, file);
 				// `[dm-only]` is a Discord-routing privacy marker (see
 				// src/result_markers.py) — on the Python bridge side it suppresses
@@ -1992,5 +2024,27 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				console.error(`${ts()} [TaskBridge] result-scan threw (non-fatal):`, err);
 			}
 		}
+	};
+
+	// Check every 2 seconds for new result files
+	setInterval(() => {
+		// Defensive try/catch around the timeout-check loop. Without this,
+		// a single throw during _pendingTasks iteration (corrupt entry,
+		// race with concurrent delete/set, unhandled rejection in a
+		// destructure of `pending`) takes down the visible behavior of
+		// this tick — the readdir block below has its own try/catch, but
+		// the loop above did not. Observed live 2026-05-16: post-restart
+		// voice-agent's result-watcher fell silent (no TaskBridge log
+		// lines across 30+ minutes) while the 30s health monitor's
+		// setInterval kept firing normally — same Node process, same
+		// event loop, so the only differential was an early throw in
+		// this body that propagated past the setInterval callback.
+		try {
+			_sweepTimeouts(onResult);
+		} catch (err) {
+			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
+		}
+
+		scan();
 	}, 2000);
 }

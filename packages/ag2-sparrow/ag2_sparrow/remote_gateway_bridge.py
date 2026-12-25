@@ -339,8 +339,7 @@ from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_r
 from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
-from . import undelivered_quarantine
-from .ag2space_links import room_link
+from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
@@ -348,17 +347,19 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
                                 proactive_item_id,
                                 read_attachment, resolve_attachment_path)
+from .proactive_routing import OWNER_NOTICE_PREFIX
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
-from . import account_identity, team_result_guard
+from .ag2space_links import room_link
+from . import account_identity, owner_notice, room_watcher, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command, installed_package, lane_dedupe
+from . import bridge_args, health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
+from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
@@ -565,12 +566,90 @@ OBSERVE_PLAYBOOK_INSTALLED: "Callable[[], bool] | None" = None
 def _declared_contracts() -> list:
     """The contracts the heartbeat declares and every poll names again, asked each time."""
     words = [VOICE_OUTCOME_CONTRACT]
-    try:
-        if OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True:
-            words.append(OBSERVE_CAPABILITY)
-    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
-        pass
+    if _host_observes() or _room_watcher() is not None:
+        words.append(OBSERVE_CAPABILITY)
     return words
+
+
+def _host_observes() -> bool:
+    try:
+        return OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True
+    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
+        return False
+
+
+# The bridge's own quiet watching (room_watcher.py), for an engine with no playbook for it.
+ROOM_WATCH = os.environ.get("SPARROW_ROOM_WATCH") == "1"
+ROOM_WATCH_TICK_S = 10.0
+_ROOM_WATCH_NEXT = {"at": 0.0}
+
+
+def _checked_connection() -> tuple:
+    """(agent, owner, owner DM) as checked now, asked anew each time; three empty words while unchecked."""
+    owner, room = str(_ROUTING.get("checked_owner") or ""), _ROUTING["owner_dm"]
+    return (_reenroll_identity(), owner, room) if owner and room else ("", "", "")
+
+
+NOT_THEIRS = "the server does not say it is for the owner checked now"
+
+
+def _watched_for(task: dict) -> str:
+    """The agent's owner as the server wrote it on this message when it arrived there, "" when it did not. Only
+    that says whose it is: a stored task keeps it through every re-serve, and nothing here fills it in."""
+    owner = task.get("watched_for")
+    return owner if isinstance(owner, str) and gateway_instance.MATRIX_USER_RE.fullmatch(owner) else ""
+
+
+def _room_watcher() -> "room_watcher.Watcher | None":
+    """The built-in watcher, while it is on, the host has no playbook of its own, and there is a checked owner
+    DM to tell: without one the capability is not named, so the platform hands over no watched message."""
+    owner = _checked_connection()[1]
+    if not ROOM_WATCH or not owner or _host_observes():
+        return None
+    state = _STATE / f"room-watch{_INST_SUFFIX}" if _INST_SUFFIX else _STATE
+    return room_watcher.Watcher(
+        owner_notice.Home(state, RESULTS_DIR, _checked_connection), owner,
+        room_watcher.owner_names(os.environ.get("SPARROW_OWNER_NAMES")),
+        lambda text: filter_chat_secrets(text).text, room_link)
+
+
+def _watched_message(task: dict) -> "bool | None":
+    """Whether the built-in watcher took this served message: True, its turn is closed with nothing said.
+    False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again.
+    One the server does not say is for the owner of now is closed too, and nobody is told."""
+    if not ROOM_WATCH or _host_observes() or task.get("channel_kind") == "dm":
+        return False
+    headers = {**agent_triggers.served_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
+    if task.get("owner_mentioned") == "true":
+        headers["owner_mentioned"] = "true"
+    read_only = agent_triggers.read_only_message(headers)
+    try:
+        watcher = _room_watcher()
+        if watcher is not None and task.get("ack_first") is not True:      # a voice ask answers no message
+            room_watcher.answered(watcher, task, time.time())
+        why = ""
+        if read_only and agent_triggers.observed_message(headers):
+            if watcher is None or not agent_triggers.for_owner({**headers, "watched_for": _watched_for(task)}, watcher.owner):
+                _log(f"watched message {task.get('id')}: {NOT_THEIRS}; nobody is told")
+            else:
+                why = room_watcher.take(watcher, task, headers, time.time())
+    except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
+        _log_backoff(("room-watch",), f"room watch: {diagnostics.describe(exc)}"
+                     + (" — a watched message is left for a re-serve" if read_only else ""))
+        return None if read_only else False
+    if why:
+        _log(f"watched message {task.get('id')} kept for the owner ({why})")
+    return read_only
+
+
+def _send_watch_notes() -> None:
+    if not ROOM_WATCH or time.monotonic() < _ROOM_WATCH_NEXT["at"]:
+        return
+    _ROOM_WATCH_NEXT["at"] = time.monotonic() + ROOM_WATCH_TICK_S
+    refresh_routing()       # reads only when due; an owner DM missed at connect is found, a shared one dropped
+    watcher = _room_watcher()
+    if watcher is not None:
+        room_watcher.send_due(watcher, time.time())
 
 
 def _poll_proof() -> str:
@@ -1810,18 +1889,35 @@ def _retry_review_control_results() -> None:
     except OSError:
         return
     for path in paths:
-        record = _read_private_json(path)
-        if not record or not record.get("id"):
-            continue
-        if not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
-            continue
-        try:
-            _req("POST", "/v1/results", {
-                "id": record["id"], "body": record.get("body") or "[no-send]",
-                **_result_contract(False)})
-            path.unlink(missing_ok=True)
-        except Exception as exc:  # noqa: BLE001 — next poll retries
+        if not _post_control_result(path):
+            return
+
+
+def _post_control_result(path: Path) -> bool:
+    """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
+    task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
+    False when the gateway took nothing at all, so the others can wait for the next poll."""
+    record = _read_private_json(path)
+    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+        return True
+    try:
+        answer = _req("POST", "/v1/results", {
+            "id": record["id"], "body": record.get("body") or "[no-send]",
+            **_result_contract(False)})
+        if not answer and _empty_is_lost():
+            _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
+            return True
+    except (http.client.IncompleteRead, ValueError) as exc:     # this one's answer broke; the next may arrive
+        _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+        return True
+    except Exception as exc:  # noqa: BLE001 — next poll retries
+        code = getattr(exc, "code", None)
+        if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
+        _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
+    path.unlink(missing_ok=True)
+    return True
 
 
 def _is_redelivery_control(body: str) -> bool:
@@ -1863,6 +1959,9 @@ def _guarded_result_labels(tid: str, generation=None) -> dict:
                                 getattr(generation, "digest", None))
     labels.pop(result_labels.PARENT_KEY, None)
     if not labels:
+        return {}
+    if _only_read(tid) is not False:
+        _log(f"result {tid}: its title and outcome are left out: they are of a message that is only read")
         return {}
     try:
         classify, _materialize, resolve, filter_enabled, *_ = _team_guard_fns()
@@ -3236,6 +3335,10 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
     except Exception as e:  # noqa: BLE001 — failure isolation per cycle
         _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
     try:
+        _send_watch_notes()
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: room-watch notes error (isolated): {diagnostics.describe(e)}")
+    try:
         if not _outbound_spent():
             _post_proactive()
     except Exception as e:  # noqa: BLE001
@@ -3250,6 +3353,10 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
             _retry_pending_acks(inflight)
     except Exception as e:  # noqa: BLE001
         _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
+    try:
+        _sweep_watched_marks(inflight)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: watched marks error (isolated): {diagnostics.describe(e)}")
     for tid in [t for t in first_seen if t not in inflight]:
         ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
         _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
@@ -6056,7 +6163,7 @@ def _publish_task_steps_snapshot(inflight: set[str], live: "set[str] | None" = N
             continue
         if _ATTEMPTS is not None and isinstance(rec, dict) and rec.get("execution_generation") != gen:
             continue
-        if headers.get("task_id") != wire or headers.get("id") != tid:
+        if headers.get("task_id") != wire or headers.get("id") != tid or _only_read(tid) is not False:
             continue
         tasks[tid] = {"task_id": wire, "execution_generation": gen,
                       "room_id": headers.get("source_room_id") or headers.get("channel_id")}
@@ -8210,6 +8317,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 lines.append(f"agent_chain_run: {int(_run)}")
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
             lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
+            if f == "sender_may_ask" and agent_triggers.read_only_served(task):
+                lines.append(f"watched_for: {_one_line(_watched_for(task))}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
@@ -8304,6 +8413,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Last, after every tier block: it keeps their limits and replaces their reply step.
     if agent_triggers.read_only_message(dict(
             ln.split(": ", 1) for ln in lines if ln.startswith(_READ_ONLY_FACTS))):
+        if not _mark_watched(tid, _watched_for(task)):
+            return None
         lines.extend(read_only_lines(f"results/{tid}.txt"))
     elif task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
@@ -8476,7 +8587,7 @@ _SERVED_AS_IS = {
                                  "timestamp")},
     **{(k,): _SHAPE_EVENT for k in _SERVED_EVENTS},
     **{(k,): _SHAPE_ACCOUNT for k in ("user_id", "asked_by", "addressed_to", "reply_to_sender", "replied_to",
-                                      "thread_starter", "mentions", RESERVE_INTAKE_OWNER)},
+                                      "thread_starter", "mentions", "watched_for", RESERVE_INTAKE_OWNER)},
     **{(k,): _SHAPE_ROSTER for k in ("room_members", "room_agent_members")},
     **{(k,): _SHAPE_WORD for k in ("source", "channel_kind", "source_kind", "picker_command")},
     **{(k,): _SHAPE_FLAG for k in ("mentions_you", "replied_to_you", "you_in_thread", "reply_to_me")},
@@ -9750,6 +9861,34 @@ def _isolated(task: dict, take, *args, fates: "dict | None" = None) -> bool:
     return False
 
 
+def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
+    """Whether the built-in watcher decided this task: closed with nothing said, or left unserved."""
+    watched = _watched_message(task)
+    if watched is False:
+        return False
+    if watched:
+        _queue_review_control_result(task)
+        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
+    _set_fate(fates, task, "consumed" if watched else "dropped")
+    return True
+
+
+def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
+    """Whether this message is only read and not for the owner checked now: closed with nothing said, and no task
+    file is written, so no engine sees it."""
+    if not agent_triggers.read_only_served(task):
+        return False
+    refresh_routing()       # reads only when due
+    facts = {**agent_triggers.served_facts(task), "channel_kind": task.get("channel_kind"), "watched_for": _watched_for(task)}
+    if agent_triggers.for_owner(facts, _checked_connection()[1]):
+        return False
+    _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
+    _queue_review_control_result(task)
+    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _set_fate(fates, task, "consumed")
+    return True
+
+
 def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
                       fates: "dict | None" = None, deferred: "list | None" = None) -> bool:
     """One served task that is not `ack_first`: consumed as a control, or queued and its
@@ -9774,6 +9913,8 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
+        return False
+    if _settled_by_watcher(task, fates) or _closed_for_nobody(task, fates):
         return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
@@ -9902,6 +10043,8 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
                     dropped: "list | None" = None) -> bool:
     """A task served with `ack_first`: staged, acked on its own and published only once
     the ack is accepted, so a withdrawn ask never reaches the core. True once published."""
+    if _settled_by_watcher(task, fates) or _closed_for_nobody(task, fates):
+        return False
     written = _write_task(task, hold=True)
     if written is None:
         _set_fate(fates, task, "dropped")       # _write_task logged why
@@ -10627,9 +10770,13 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
 
 def _owner_private_binding(name: str, room: str) -> "dict | None":
     """The agent and owner an owner-private message is queued for, stored with its outbox item;
-    None when either is unknown, or when an owner notice was written for another agent or room."""
+    None when either is unknown, or when an owner notice was written for another agent or room. One of a watched
+    message is bound only to the owner it was watched for."""
     agent, owner = _reenroll_identity(), _hitl_owner()
     if not (agent and owner and room):
+        return None
+    token = name.removeprefix(OWNER_NOTICE_PREFIX).rpartition("-b")[0]
+    if name.startswith(f"{OWNER_NOTICE_PREFIX}watched-") and _marked_for(token) != owner:
         return None
     if is_owner_notice(name) and (room != _ROUTING["owner_dm"]
                                   or owner_notice_binding(name) != owner_notice_bind(agent, owner, room)):
@@ -10921,6 +11068,15 @@ def _post_proactive() -> None:
     for f in sorted(RESULTS_DIR.glob("proactive-*.txt")):
         if _outbound_spent():
             break                       # a one-pass bridge's budget is spent: the rest waits, unclaimed
+        home = _home_of_unsent(f.name)  # asked before anything of the file is read or claimed
+        if home is not False:
+            aside = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
+            with contextlib.suppress(OSError):      # another process took it: it is theirs
+                if home is not None:
+                    f.rename(aside)
+                    _retire_proactive(aside, f, home)
+                    _no_longer_unreadable(f.name)
+            continue
         # PEEK before claiming: a file explicitly routed to a non-Matrix
         # destination ([channel: <discord/slack id>]) belongs to that bridge —
         try:
@@ -11002,7 +11158,7 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
+        if route == "send" and room_override and f.name.startswith(watched_tasks.OWNER_MENTION_PREFIX):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)
             if not room_override:
@@ -11061,6 +11217,10 @@ def _post_proactive() -> None:
             break
         if (dest_room and dest_room == _ROUTING["owner_dm"]) or is_owner_notice(f.name):
             bound = _owner_private_binding(f.name, dest_room)
+            if bound is None and _notice_of_another(f.name):
+                _log(f"proactive {f.name}: {NOT_THEIRS}; it goes nowhere")
+                _retire_proactive(claim, f, _archive_dir())
+                continue
             if bound is None:
                 _hold_checked(f.name, True)
                 _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM")
@@ -11424,6 +11584,9 @@ def _dedup_plan(tid: str, holder_id: str | None, inflight: "set[str] | None" = N
     `inflight`, the re-ask is durably in flight before it is published.
     """
     room = _load_task_rooms().get(tid, "")
+    known = _only_read(tid)
+    if known is not False:              # only read: nobody waits for an answer, so none is asked for again
+        return "honour" if known else "defer", None, room
 
     def _commit(new_id: str) -> bool:
         """Persist routing for the re-ask before it becomes visible."""
@@ -12886,30 +13049,280 @@ def _result_tier(tid: str) -> "str | None":
 
 def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     """Whether the room must not get this result (team_result_guard owns the rule).
-    None = the task file exists but could not be read; the caller retries."""
-    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
-    if tfile is None:
-        return False
+    None = the task file could not be read or looked up; the caller retries."""
+    known = _only_read(tid)
+    if known:
+        return not team_result_guard.is_suppression_only(body)
+    if known is None:
+        return None
     try:
+        tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+        if tfile is None:
+            return False
         text = tfile.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     return team_result_guard.result_refused_by_room(text, body)
 
 
-def _reaches_owner(tid: str) -> bool:
-    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+def _mark_watched(tid: str, watched_for: str) -> bool:
+    """Note, before its file is published, that this task is of a message that is only read, and the owner the
+    server wrote on it. The mark outlives the file: a task that is gone, or whose file cannot be read, stays one
+    whose room gets nothing. What was noted first stands; a new use of it starts its days again (_sweep_watched_marks)."""
+    mark = watched_tasks.mark_path(_STATE, tid)
+    with _WATCHED_MARKS_LOCK:
+        try:
+            if os.path.lexists(mark):
+                os.utime(mark)
+                return True
+            if _durable_write(mark, json.dumps({"task": tid, "watched_for": watched_for})):
+                return True
+        except OSError as e:
+            _log(f"watched message {tid}: its mark cannot be renewed ({diagnostics.describe(e)})")
+    _log(f"watched message {tid}: not noted as one — not queued, not acked")
+    return False
+
+
+_WATCHED_MARKS_LOCK = threading.Lock()
+WATCHED_MARK_KEEP_S = 7 * 86400.0
+_WATCHED_MARK_SWEEP_S = 3600.0
+_WATCHED_MARKS_A_SWEEP = 200
+_watched_marks_next = 0.0
+
+
+def _sweep_watched_marks(inflight: "set[str]") -> None:
+    """Remove the marks that are no longer needed, each as the last thing of its task: unused for
+    WATCHED_MARK_KEEP_S, its result settled (an archived copy, so no later one is ever sent), nothing of it left to
+    send, and its archived task file saying the same as the mark. Whatever cannot be told keeps its mark."""
+    global _watched_marks_next
+    now = time.time()
+    if now < _watched_marks_next:
+        return
+    _watched_marks_next = now + _WATCHED_MARK_SWEEP_S
+    with _WATCHED_MARKS_LOCK:
+        try:
+            with os.scandir(watched_tasks.marks_dir(_STATE, _INST_SUFFIX)) as found:
+                old = [e.name for e in found if now - e.stat(follow_symlinks=False).st_mtime > WATCHED_MARK_KEEP_S]
+            if not old:
+                return
+            waiting = [n for d in (RESULTS_DIR, UNDELIVERABLE_RESULTS_DIR) if d.exists() for n in os.listdir(d)]
+            items = [p for box in RESULTS_DIR.glob(".outbox*") if (box / ITEMS_DIR).exists()
+                     for p in (box / ITEMS_DIR).iterdir()]
+            held = _load_held()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            _log(f"watched marks: not swept ({diagnostics.describe(e)})")
+            return
+        gone = 0
+        for token in old:
+            tid = (_read_private_json(watched_tasks.marks_dir(_STATE, _INST_SUFFIX) / token) or {}).get("task")
+            if (isinstance(tid, str) and watched_tasks.token(tid) == token and tid not in inflight
+                    and held is not None and not _accepted_task_live(tid, held)
+                    and not any(tid in n or token in n for n in waiting)
+                    and not _unsent_item(items, token, tid)
+                    and _delivered_copy_exists(tid) and _archive_says_the_same(tid)):
+                watched_tasks.remove_mark(_STATE, tid)
+                gone += 1
+                if gone == _WATCHED_MARKS_A_SWEEP:
+                    _watched_marks_next = now
+                    break
+    if gone:
+        _log(f"watched marks: {gone} removed, their archived tasks say the same")
+
+
+def _unsent_item(items: "list[Path]", token: str, tid: str) -> bool:
+    """Whether an outbox item of this task was not delivered: waiting, parked for a person, or not to be read."""
+    # An item's file name starts with its id, cleaned and cut (outbox._safe_key).
+    parts = {token} | {re.sub(r"[^\w.-]", "_", t)[:48] for t in (tid, _broker_tid(tid))}
+    for item in items:
+        if any(part in item.name for part in parts):
+            try:
+                if json.loads(item.read_text(encoding="utf-8")).get("status") != "DELIVERED":
+                    return True
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, AttributeError):
+                return True
+    return False
+
+
+def _archive_says_the_same(tid: str) -> bool:
+    """Whether the task is archived and out of the queue, and its file alone tells what its mark does."""
+    if find_task_file(TASKS_DIR, tid) is not None:
+        return False
     try:
-        return team_result_guard.result_reaches_owner(tfile.read_text(encoding="utf-8", errors="replace"))
+        headers = local_task_protocol.parse_task_headers(
+            _archived_task_file(tid).read_text(encoding="utf-8", errors="replace")).headers
     except (OSError, AttributeError):
-        return True     # it was readable a moment ago; a DM too many is the safe mistake
+        return False
+    said = agent_triggers.read_only_message(headers) or headers.get("only_read") == "true"
+    return said and headers.get("watched_for", "") == _marked_for(watched_tasks.token(tid))
+
+
+def _marked_for(token: str) -> str:
+    """The owner noted for a watched message, "" when none was or the mark cannot be read."""
+    owner = (_read_private_json(watched_tasks.marks_dir(_STATE, _INST_SUFFIX) / token) or {}).get("watched_for")
+    return owner if isinstance(owner, str) else ""
+
+
+def _only_read(tid: str) -> "bool | None":
+    """Whether this task is of a message that is only read, by its mark or its headers; None when its file is there
+    and cannot be read, or a folder it may be in cannot be looked into."""
+    return watched_tasks.only_read(_STATE, TASKS_DIR, tid)
+
+
+def _is_only_read(tid: str) -> bool:
+    """Known to be one. Where nothing may go out while that is not known, ask `_only_read(tid) is not False`."""
+    return _only_read(tid) is True
+
+
+TASK_UNREADABLE = "its task file cannot be read, so whether the message was only read is not known"
+UNREADABLE_ASIDE_S = 86400.0
+_UNREADABLE_HELD: "set[str]" = set()
+
+
+def _held_as_unreadable(what: str) -> bool:
+    """Record that `what` waits for its task file (the health check lists it); True once it has for a day."""
+    now = time.time()
+    entry = (_read_private_json(_private_holds_file()) or {}).get(what)
+    if not (isinstance(entry, dict) and entry.get("reason") == TASK_UNREADABLE
+            and now - float(entry.get("seen") or 0) <= _PRIVATE_HOLD_EXPIRES_S):
+        _clear_private_hold(what)       # held for something else, or long ago: its day starts now
+        entry = {}
+    _UNREADABLE_HELD.add(what)
+    _note_private_hold(what, TASK_UNREADABLE)
+    return now - float(entry.get("since") or now) >= UNREADABLE_ASIDE_S
+
+
+TASK_FOLDER = "the task folder"
+TASK_FOLDER_UNREADABLE = "it cannot be read, so every answer whose task file is not found waits, however long"
+_TASK_FOLDER_HELD = {"noted": True}     # a record of an earlier process is cleared by the first good look
+
+
+def _task_folder_unreadable() -> bool:
+    """Whether a folder of tasks cannot be looked into now. That holds every answer at once, so it is noted once, for
+    the health check, and never sets one aside."""
+    if watched_tasks.folder_unreadable(TASKS_DIR):
+        _TASK_FOLDER_HELD["noted"] = True
+        _note_private_hold(TASK_FOLDER, TASK_FOLDER_UNREADABLE)
+        _log_backoff(("task-folder",), f"{TASK_FOLDER} {TASK_FOLDER_UNREADABLE}")
+        return True
+    if _TASK_FOLDER_HELD["noted"]:
+        _TASK_FOLDER_HELD["noted"] = False
+        _clear_private_hold(TASK_FOLDER)
+    return False
+
+
+def _held_by_its_folder(what: str) -> bool:
+    """For an answer that cannot be told: whether a folder is why. The day of a single task file does not run then."""
+    if not _task_folder_unreadable():
+        return False
+    _clear_private_hold(what)
+    return True
+
+
+def _no_longer_unreadable(what: str) -> None:
+    if what in _UNREADABLE_HELD:
+        _UNREADABLE_HELD.discard(what)
+        _clear_private_hold(what)
+
+
+def _about_only_read(name: str) -> "bool | None":
+    """_only_read for the task a proactive file's name says it is about, whatever address it has; False when it names none."""
+    return watched_tasks.names_watched_task(name, _STATE, TASKS_DIR)
+
+
+def _home_of_unsent(name: str) -> "Path | bool | None":
+    """Where the drain puts this proactive file instead of sending it; False to go on with it. One about a message
+    that is only read goes to the archive: its room gets nothing, and its result goes only as a notice bound to its
+    owner. While that is not known: None, it waits as it is. After a day it goes to undelivered/, when it is its own
+    task file that cannot be read; a folder that cannot be looked into is waited out."""
+    told = _about_only_read(name)
+    if told is False:
+        _no_longer_unreadable(name)
+        if _TASK_FOLDER_HELD["noted"]:
+            _task_folder_unreadable()
+        return False
+    if told:
+        _log(f"proactive {name}: it is about a message that is only read; it goes nowhere")
+        return _archive_dir()
+    if _held_by_its_folder(name) or not _held_as_unreadable(name):
+        return None
+    _log(f"proactive {name}: {TASK_UNREADABLE}, for a day now; set aside in {UNDELIVERABLE_RESULTS_DIR.name}/")
+    return UNDELIVERABLE_RESULTS_DIR
+
+
+def _result_held_for_its_task(tid: str, rfile: Path) -> bool:
+    """Whether a written result waits because its task file cannot be read (after a day it goes to undelivered/) or
+    a folder of tasks cannot be looked into (it waits as long as that lasts)."""
+    if not os.path.lexists(rfile) or _only_read(tid) is not None:
+        _no_longer_unreadable(f"result {tid}")
+        if _TASK_FOLDER_HELD["noted"]:
+            _task_folder_unreadable()
+        return False
+    if _held_by_its_folder(f"result {tid}"):
+        return True
+    if _held_as_unreadable(f"result {tid}"):
+        _quarantine_undelivered(rfile, tid, f"{TASK_UNREADABLE}, for a day now", requeueable=False,
+                                not_requeueable_because="it was not sent; read it there")
+        _no_longer_unreadable(f"result {tid}")
+    return True
+
+
+def _connection_for(tid: str) -> tuple:
+    """(agent, owner, owner DM) as checked now, when what comes of this watched message may reach that owner
+    (agent_triggers.for_owner); three empty words when not, or when the task is gone or cannot be read. One
+    reading: whoever queues for the owner binds these three, and nobody asks again who the owner is."""
+    try:
+        tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+        text = tfile.read_text(encoding="utf-8", errors="replace")
+    except (OSError, AttributeError):
+        return ("", "", "")
+    refresh_routing()       # reads only when due
+    now = _checked_connection()
+    return now if team_result_guard.watched_result_reaches_owner(text, now[1]) else ("", "", "")
 
 
 def _owner_mention_dm_name(tid: str) -> str:
     return proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
 
 
-_OWNER_MENTION_PREFIX = "proactive-owner-mention-"
+def _queue_watched_dm(tid: str, text: str) -> bool:
+    """Hand the result of a message that is only read to its owner, as an owner notice: its name is bound to the
+    agent, the owner the server wrote on the message, and that owner's DM, and the send checks all three. When it
+    is not for the owner of now it goes nowhere. False = the write failed; retried next pass."""
+    stem = f"{OWNER_NOTICE_PREFIX}{watched_tasks.token(tid)}-b"
+    if not text.strip() or _proactive_handed_over(stem):
+        return True
+    agent, owner, room = _connection_for(tid)
+    if not (agent and owner and room) and _task_folder_unreadable():
+        return False
+    if not (agent and owner and room):
+        _log(f"{tid}: {NOT_THEIRS}; its result goes nowhere")
+        return True
+    if not _mark_watched(tid, owner):
+        return False
+    name = owner_notice_filename(watched_tasks.token(tid), agent, owner, room)
+    if not _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text).strip()}\n"):
+        return False
+    _log(f"read-only {tid}: its result is queued for the owner it was read for, not the room")
+    return True
+
+
+def _notice_of_another(name: str) -> bool:
+    """Whether this owner notice is of a watched message and was bound to another agent, owner or owner DM than
+    the ones checked now. Not while none is checked: it waits."""
+    now = _checked_connection()
+    return (name.startswith(f"{OWNER_NOTICE_PREFIX}watched-") and all(now)
+            and owner_notice_binding(name) != owner_notice_bind(*now))
+
+
+def _proactive_handed_over(name: str) -> bool:
+    """Whether a proactive file whose name starts so was handed to that leg (pending, claimed, sent or parked)."""
+    stem = glob.escape(name)
+    return (any(RESULTS_DIR.glob(f"{stem}*")) or any(UNDELIVERABLE_RESULTS_DIR.glob(f"{stem}*"))
+            or any(local_task_protocol.archive_names_with_prefix(d, name) for d in _archive_dirs()))
 
 
 def _owner_mention_dm_queued(tid: str) -> bool:
@@ -12941,18 +13354,17 @@ def _queue_owner_mention_dm(tid: str, text: str) -> bool:
 def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     """Every result consumer asks this first, before the tier guard.
 
-    True = an owner-mention or read-only result the room must not get: its DM is queued and the
-    caller closes the room lease silently. False = deliver as usual. None = retry.
+    True = an owner-mention or read-only result the room must not get: its DM is queued, unless it is not
+    for the owner of now, and the caller closes the room lease silently. False = deliver as usual. None = retry.
     """
     refused = _owner_mention_refused(tid, raw)
     if not refused:
         return refused
-    if not _reaches_owner(tid):
-        _log(f"{tid}: its watch_mode is not known here; its result goes nowhere")
-        return True
+    if _is_only_read(tid):
+        return True if _queue_watched_dm(tid, parse_markers(raw).body) else None
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
-    _log(f"owner mention or read-only {tid}: result sent to the owner's DM, not the room")
+    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
     return True
 
 
@@ -13128,6 +13540,8 @@ def _post_ready_results(inflight: set[str]) -> None:
             inflight.discard(tid); changed = True
             continue
         rfile = RESULTS_DIR / f"{tid}.txt"
+        if _result_held_for_its_task(tid, rfile):
+            continue                            # and no later reply of its room waits for it
         reply_room = _reply_room(tid, rfile, rooms)
         if reply_room and (reply_room in held or _room_busy(reply_room)):
             held.add(reply_room)
@@ -13606,12 +14020,15 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
         # and waits while that cannot be told; it is never relabelled or quarantined here.
         if _relay_orphan(tid, inflight) is not False:
             continue
+        if _result_held_for_its_task(tid, rfile):
+            continue
         task = find_task_file(TASKS_DIR, tid) or _archived_task_file(tid)
         if task is not None:
             try:
                 headers = local_task_protocol.parse_task_headers(
                     task.read_text(encoding="utf-8", errors="replace")).headers
             except OSError:
+                _result_held_for_its_task(tid, rfile)
                 continue
             # Cron completions belong to the local scheduler, not a gateway lease.
             # Leave their delivery and retirement to the local consumers.
@@ -14889,7 +15306,10 @@ def main() -> int | None:
 
 
 def run() -> None:
-    """Process entry: main(), then a bounded exit with the code it returned."""
+    """Process entry: main(), then a bounded exit with the code it returned. A flag never starts the bridge, which
+    has none; a plain word is another launcher's, whose command line this process still carries."""
+    bridge_args.check(sys.argv, "Usage: python3 -m ag2_sparrow.remote_gateway_bridge\n\nStarts the listener for one agent; "
+                      "the command for it is ag2-sparrow.", flags_only=True)
     code = main()
     if code:
         _exit_bounded(code)

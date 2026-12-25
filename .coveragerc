@@ -51,6 +51,7 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/vault_set_grammar.py
     packages/ag2-sparrow/ag2_sparrow/send_failure_policy.py
     packages/ag2-sparrow/ag2_sparrow/proactive_recovery.py
+    packages/ag2-sparrow/ag2_sparrow/bridge_args.py
     packages/ag2-sparrow/ag2_sparrow/outbox.py
     packages/ag2-sparrow/ag2_sparrow/outbox_adapter.py
     packages/ag2-sparrow/ag2_sparrow/proactive_routing.py

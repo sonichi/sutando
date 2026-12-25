@@ -86,10 +86,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict] = None,
               headers: Optional[Mapping[str, str]] = None, timeout: float = HTTP_TIMEOUT_S,
-              max_bytes: int = REPLY_MAX) -> Reply:
+              max_bytes: int = REPLY_MAX, page: Optional[Callable[..., str]] = None) -> Reply:
     """One JSON request and its answer, whatever the status. Only https, or plain http to this
     machine; a redirect is never followed. A body that is not a JSON object, or is longer than
-    `max_bytes`, reads as {}."""
+    `max_bytes`, reads as {}. `page(status, headers, raw)` may say that an error answer is not
+    the server's own, which is then raised; a 401 stays an answer, since callers sign in again on it."""
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     if not (parts.scheme == "https" and host) and not (parts.scheme == "http" and host in _LOOPBACK):
@@ -108,6 +109,9 @@ def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict
     except urllib.error.HTTPError as exc:
         status, raw, got = exc.code, exc.read(max_bytes), exc.headers
         exc.close()
+        why = page(status, got, raw) if page and status != 401 else ""
+        if why:
+            raise ProvisionError(why) from None
     except (urllib.error.URLError, OSError) as exc:
         raise TransportError(type(getattr(exc, "reason", exc)).__name__) from None
     try:
@@ -442,6 +446,7 @@ class Actions:
     def __init__(self, gateway_url: str, bearer: str, request: Callable[..., Reply], known: list):
         self.gateway, self.bearer, self.request, self.known = gateway_url, bearer, request, known
         self._mcp_url = self._access = ""
+        self.sent = False  # whether any request of the last `tool` may have reached the server's tools
 
     def _connect(self) -> None:
         status, _, body = self.request("GET", self.gateway.rstrip("/") + DISCOVERY_PATH, bearer=self.bearer)
@@ -459,9 +464,11 @@ class Actions:
     def tool(self, name: str, arguments: dict) -> dict:
         """One tools/call; the tool's answer, with `is_error` set on a tool error. A rejected
         delegation is minted once more."""
+        self.sent = False
         for attempt in (0, 1):
             if attempt or not self._access:
                 self._connect()
+            self.sent = True
             status, _, rpc = self.request(
                 "POST", self._mcp_url, bearer=self._access, headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
                 payload={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -469,6 +476,8 @@ class Actions:
             result = rpc.get("result") if status == 200 else None
             env = envelope(result) if isinstance(result, dict) else {}
             if attempt == 0 and (status == 401 or env.get("code") == MCP_AUTH_CODE):
+                # Only the server's own refusal of the sign-in proves that the tool did not run; a 401 may be anybody's.
+                self.sent = env.get("code") != MCP_AUTH_CODE
                 continue
             break
         if not isinstance(result, dict):

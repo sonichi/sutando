@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Smoke-test a built ag2-sparrow entry: with no token it must exit non-zero
-naming REMOTE_TASK_TOKEN, and never with a traceback (a missing module).
+naming REMOTE_TASK_TOKEN, and never with a traceback (a missing module). With --help it
+prints its usage and exits 0, with a word it does not know 64: neither starts it.
 
 With --confined-codex the command is the confined runner: with no codex on PATH, its
 --check must say so and exit 3, which shows the runner itself starts.
@@ -32,6 +33,14 @@ def check_fails_without_token(cmd: list, cwd: str) -> str:
     return r.stderr.strip()
 
 
+def check_words(cmd: list, cwd: str) -> None:
+    for word, code in (("--help", 0), ("status", 64)):
+        r = subprocess.run([*cmd, word], capture_output=True, text=True, cwd=cwd, env=minimal_env(cwd), timeout=60)
+        said = r.stderr if code else r.stdout
+        assert r.returncode == code and "Usage: ag2-sparrow" in said, f"{cmd} {word}: exit {r.returncode}:\n{r.stdout}\n{r.stderr}"
+        assert "REMOTE_TASK_TOKEN" not in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
 def check_runner_starts(cmd: list, cwd: str) -> str:
     env = dict(minimal_env(cwd), PATH="/nonexistent")
     r = subprocess.run(cmd + ["--check"], capture_output=True, text=True, cwd=cwd, env=env, timeout=60)
@@ -48,6 +57,8 @@ def main(argv=None) -> int:
     with tempfile.TemporaryDirectory() as d:
         home = os.path.realpath(d)
         msg = check_runner_starts(cmd, home) if runner else check_fails_without_token(cmd, home)
+        if not runner:
+            check_words(cmd, home)
     print(f"PASS {' '.join(cmd)} {'starts' if runner else 'fails cleanly without a token'}: {msg}")
     return 0
 

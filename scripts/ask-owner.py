@@ -68,6 +68,7 @@ from result_publish import worker_published_path
 from result_markers import neutralize_markers
 from skill_roots import declared, declared_scripts, declared_values, skill_roots
 from util_paths import host_label
+from watched_tasks import REFUSED as ONLY_READ, file_only_read
 
 RECORDS = "ask-owner"
 GATE = "owner_question_gate"
@@ -309,6 +310,9 @@ def main(argv=None) -> int:
         print("ask-owner: this card is for something you will do yourself; if another agent will act on the "
               "answer, stop: that agent must ask (say which with --acts-on-answer self|<agent id>).", file=sys.stderr)
     ws = _workspace(args)
+    if args.task_file and file_only_read(args.task_file) is not False:
+        print(f"ask-owner: {ONLY_READ}.", file=sys.stderr)
+        return 3
     card = {"default": args.default, "reason": args.reason, "options": list(args.option),
             "kind": args.kind, "users_get_it": args.users_get_it, "work_together": args.work_together,
             "acts_on_answer": acts}
