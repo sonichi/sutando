@@ -1477,8 +1477,9 @@ class EveryState(Base):
                 asked = len(self.space.asks())
                 self.space.answer("approve") if name == "open" else None
                 self.sweep_at(-3600)
-                self.assertEqual((len(self.space.asks()), self.said()), (asked, None), "a record from the future is left alone")
-                self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 61)
+                self.assertEqual((len(self.space.asks()), self.said()), (asked, None))
+                self.assertIsNotNone(self.record(), "still ours")
+                self.sweep_at(-3600 + owner_ask.NO_PLACE_WAIT_S + 61)
                 self.assertEqual((self.record()["state"], self.space.posted), ("approved" if name == "open" else "open", ["q_1"]))
 
     def test_no_room_and_another_owner(self):
@@ -1558,6 +1559,70 @@ class EveryState(Base):
                 self.answer_task(qid="q_unknown")
                 self.items()
                 self.assertEqual((len(self.space.asks()), self.space.posted, self.said()), (asked, [], "Done already.\n"))
+
+    def test_an_answered_item_holds_no_younger_question_back(self):
+        old = "task-1784700000900"
+        for name in ("answered", "answered and archived", "gone"):
+            with self.subTest(name):
+                self.setUp()
+                self.wait_for_room(old, TID)
+                (self.results / f"{old}.txt").write_text("Done already.\n")
+                if name != "answered":
+                    (self.tasks / f"{old}.txt").unlink()
+                if name == "gone":
+                    (self.results / f"{old}.txt").unlink()
+                self.space.full = False
+                for n in (1, 2, 3):
+                    self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+                self.assertEqual(self.record()["state"], "open")
+
+    def test_a_question_asked_under_a_clock_that_was_a_month_ahead(self):
+        self.wait_for_room(TID)
+        month = 30 * 24 * 3600
+        record = self.record()
+        task_hold.write_ask(self.results, TID, {**record, "at": record["at"] + month, "not_before": record["not_before"] + month})
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.sweep_at(2 * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual(self.record()["state"], "open", "a quarter of an hour at most, as the table says")
+
+    def test_a_yes_for_an_item_that_got_its_answer_gives_no_go(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual(self.record()["state"], "approved")
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+        self.assertEqual((self.record()["state"], self.items()), ("approved", {}), "nor is it listed")
+
+    def test_open_then_answered_elsewhere_then_the_owners_yes(self):
+        self.hold()
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        for option in ("approve", "decline"):
+            with self.subTest(option):
+                self.space.answer(option)
+                self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                self.answer_task()
+                self.assertEqual((self.items(), self.said()), ({}, "Done already.\n"))
+                self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+
+    def test_an_approval_nobody_uses_stays_listed_and_never_runs_out(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        now = time.time()
+        with mock.patch("time.time", lambda: now + 30 * 24 * 3600):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+            self.assertIn("owner_approved", self.items()[TID])
+        self.assertIsNone(self.said())
+
+    def test_a_hold_made_under_a_clock_that_was_ahead_still_holds(self):
+        self.hold()
+        path = self.results / task_hold.HOLD_DIR / f"{TID}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        self.assertIn("already held", self.hold()[1])
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        self.assertTrue(self.items()[TID]["held"], "the worker is not told to do it again")
 
 
 class Answers(Base):

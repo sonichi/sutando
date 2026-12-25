@@ -447,6 +447,30 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
         os.close(dfd)
 
 
+# The moments a hold or a card record keeps, all of them past when they were written.
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at",
+            "refused_from", "refused_at")
+
+
+def settle_clock(result_dir: Path) -> None:
+    """Bring each moment that lies ahead of the clock back to now: the clock was set back since it was written, and an
+    item would else be left alone until the clock has caught up."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return
+    try:
+        for name in os.listdir(dfd):
+            if not (name.endswith((".json", ".ask")) and valid_tid(name.rpartition(".")[0])):
+                continue
+            with _locked(dfd):
+                record, now = _json_at(dfd, name, _ASK_MAX_BYTES)[0] or {}, time.time()
+                ahead = {k: now for k in _MOMENTS if (bounded_number(record.get(k), 0, _MAX_EPOCH) or 0) > now + SINCE_SKEW_S}
+                if ahead:
+                    _replace_at(dfd, name, {**record, **ahead})
+    finally:
+        os.close(dfd)
+
+
 def prune(result_dir: Path, task_dir: Path) -> None:
     """Drop the holds of tasks no longer in `task_dir` (answered and archived)."""
     dfd = _open_dir(result_dir, create=False)
@@ -474,7 +498,7 @@ def _ask_fields(record) -> "dict | None":
     texts = ("operation_id", "room", "agent", "owner", "prompt")
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
-            and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))
+            and isinstance(record.get("question_id", ""), str) and bounded_number(record.get("at"), 0, _MAX_EPOCH) is not None
             and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record

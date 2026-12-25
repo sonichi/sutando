@@ -349,7 +349,7 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             raise
         task_hold.write_ask(result_dir, tid, _seen(record, e))  # an earlier card may stand: no "not asked"
         raise agent_actions.ActionError(str(e), code=agent_actions.NO_SIGN_IN, transient=True) from None
-    if record is not None and record.get("card") == NO_ROOM and (_waits(record) or _waits_ahead(result_dir, tid, record["at"])):
+    if record is not None and record.get("card") == NO_ROOM and (_waits(record) or _waits_ahead(result_dir, _task_dir(cfg), tid, record["at"])):
         raise agent_actions.ActionError("it isn't this question's turn yet", code=NO_PLACE, transient=True)
     try:
         if record is None:
@@ -358,7 +358,7 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
                       "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT}
             record["arguments"] = _arguments(record)
-            if ahead := _waits_ahead(result_dir, tid):
+            if ahead := _waits_ahead(result_dir, _task_dir(cfg), tid):
                 record.update(card=NO_ROOM, not_before=ahead)
                 raise agent_actions.ActionError("an older question waits for a place", code=NO_PLACE, transient=True)
         record.setdefault("card", MAY_STAND)
@@ -384,17 +384,22 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
 
 
+def _task_dir(cfg: dict) -> Path:
+    return Path(cfg.get("TASK_DIR") or _dirs.task_dir())
+
+
 def _waits(record: dict) -> bool:
     """Whether the server said to come back later. A longer wait than it can say means that the clock was set back."""
     return 0 < record.get("not_before", 0) - time.time() <= NO_PLACE_WAIT_S
 
 
-def _waits_ahead(result_dir: Path, tid: str, at: float = float("inf")) -> float:
+def _waits_ahead(result_dir: Path, task_dir: Path, tid: str, at: float = float("inf")) -> float:
     """When the oldest question from before `at` that waits for a place is asked again, 0.0 when none waits: a younger
     one goes behind it."""
     now = time.time()
     return min((r["not_before"] for t, r in task_hold.asks(result_dir).items() if t != tid and r["state"] == "sending"
-                and r.get("card") == NO_ROOM and r.get("not_before") and r["at"] < at and now - r["at"] < EXPIRES_S), default=0.0)
+                and r.get("card") == NO_ROOM and r.get("not_before") and r["at"] < at and now - r["at"] < EXPIRES_S
+                and (task_dir / f"{t}.txt").exists() and not _cli.task_settled(result_dir, t)), default=0.0)
 
 
 def _still_no_room(result_dir: Path, tid: str) -> bool:
@@ -483,8 +488,10 @@ def read_repeated(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instanc
 
 def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:
     """Read the card once more and spend its approval, in one hold of its lock: `state` is "used", with `spent`
-    True for the one caller that may act. Any other state gives no go."""
+    True for the one caller that may act. Any other state gives no go, nor does a task that got its answer meanwhile."""
     with task_hold.ask_lock(result_dir, tid):
+        if _cli.task_settled(result_dir, tid):
+            return {"state": "answered already"}
         record = _read_again(cfg, result_dir, task_dir, tid, instance)
         if record["state"] != "approved":
             return record
@@ -677,6 +684,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
     ends. One that cannot be read is skipped, never waited for. A send not confirmed is first made again under
     its own operation id, the oldest first: after the server said "no room" no younger one is tried for a place, while one
     that can't be tried for another reason holds nobody back."""
+    task_hold.settle_clock(result_dir)
     no_room = False
     done, until = 0, clock() + SWEEP_BUDGET_S
     waiting = sorted((r.get("read_at", 0), r["at"], tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()

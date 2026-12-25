@@ -1653,6 +1653,7 @@ def hold(args) -> int:
         return 2
     try:
         task_hold.prune(result_dir, task_dir)
+        task_hold.settle_clock(result_dir)
         held = task_hold.read(result_dir, tid)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
