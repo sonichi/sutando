@@ -72,11 +72,14 @@ output.write_text(json.dumps({'schema':1,'proposals':[row]}))
         late = self.root / 'late-write'
         child = self.root / 'child.py'
         child.write_text("import signal,time,pathlib\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(1)\npathlib.Path(" + repr(str(late)) + ").write_text('late')\ntime.sleep(20)\n")
-        self.consumer.write_text("import subprocess,sys,pathlib,time\np=subprocess.Popen([sys.executable," + repr(str(child)) + "],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\npathlib.Path(" + repr(str(child_pid)) + ").write_text(str(p.pid))\ntime.sleep(20)\n")
+        # Write-then-rename: a timeout between create and write must never leave an empty pid file.
+        self.consumer.write_text("import os,subprocess,sys,pathlib,time\np=subprocess.Popen([sys.executable," + repr(str(child)) + "],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\npathlib.Path(" + repr(str(child_pid) + '.tmp') + ").write_text(str(p.pid))\nos.replace(" + repr(str(child_pid) + '.tmp') + "," + repr(str(child_pid)) + ")\ntime.sleep(20)\n")
         self.configure_readback('same')
         result, state = self.call('timeout')
-        pid = int(child_pid.read_text())
+        pid = int(child_pid.read_text()) if child_pid.exists() else None
         def cleanup():
+            if pid is None:
+                return
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
