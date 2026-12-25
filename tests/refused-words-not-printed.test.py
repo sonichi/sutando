@@ -86,7 +86,7 @@ class Refused(unittest.TestCase):
         sub.add_argument("--to", required=True)
         for line, want in ((["--count", TOKEN, "go"], "argument --count: this value can't be used"), (["--coun", TOKEN], "a word it does not know"),
                            (["go"], "the following arguments are required: --to"), (["go", "--to", "a", TOKEN], "a word it does not know"),
-                           ([TOKEN], "argument cmd: this value can't be used")):
+                           ([TOKEN], "argument cmd: this value can't be used (choose from go)")):
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ended:
                 ap.parse_args(line)

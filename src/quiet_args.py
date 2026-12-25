@@ -13,7 +13,10 @@ class QuietParser(argparse.ArgumentParser):
     def error(self, message: str):
         named = re.match(r"argument ([^:]+): ", message)      # the parser's own name of it, never what was typed
         if named:
-            message = f"argument {named.group(1)}: this value can't be used"
+            name = named.group(1)
+            action = next((a for a in self._actions if name in ("/".join(a.option_strings), a.metavar, a.dest)), None)
+            choices = ", ".join(map(str, action.choices)) if action is not None and action.choices else ""
+            message = f"argument {name}: this value can't be used" + (f" (choose from {choices})" if choices else "")
         elif message.startswith(("unrecognized arguments", "ambiguous option")):
             message = "a word it does not know"
         self.print_usage(sys.stderr)
