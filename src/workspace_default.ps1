@@ -86,6 +86,8 @@ print(resolve_workspace(), end="")
 function Resolve-SutandoLaunchRoute {
     # 'powershell' or 'posix': the same answer as `sutando-config.sh launch-route`.
     # With no usable Python or bash the route is 'powershell', the Windows default.
+    # Why a setting was not used goes to stderr, from the reader that answered; one that failed stays quiet.
+    $ErrorActionPreference = 'Continue'     # a reader's stderr line is a message here, not a failure
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
     $code = @'
 import os
@@ -105,16 +107,26 @@ print(resolve_launch_route(), end="")
         foreach ($candidate in $candidates) {
             try {
                 $prefixArgs = @($candidate | Select-Object -Skip 1)
-                $route = (& $candidate[0] @prefixArgs -c $code 2>$null)
-                if ($LASTEXITCODE -eq 0 -and $route) { return "$route".Trim() }
+                $said = @(& $candidate[0] @prefixArgs -c $code 2>&1)
+                $route = $said | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
+                if ($LASTEXITCODE -eq 0 -and $route) {
+                    $said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+                        ForEach-Object { [Console]::Error.WriteLine($_.Exception.Message) }
+                    return "$route".Trim()
+                }
             } catch {
                 # Try the next interpreter.
             }
         }
         if (Get-Command bash -ErrorAction SilentlyContinue) {
             try {
-                $route = (& bash (Join-Path $repo 'scripts/sutando-config.sh') launch-route 2>$null)
-                if ($LASTEXITCODE -eq 0 -and $route) { return "$route".Trim() }
+                $said = @(& bash (Join-Path $repo 'scripts/sutando-config.sh') launch-route 2>&1)
+                $route = $said | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
+                if ($LASTEXITCODE -eq 0 -and $route) {
+                    $said | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+                        ForEach-Object { [Console]::Error.WriteLine($_.Exception.Message) }
+                    return "$route".Trim()
+                }
             } catch {
                 # fall through to the default
             }

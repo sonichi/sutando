@@ -39,7 +39,8 @@ try {
         @{ Body = '{}'; Route = 'powershell' },
         @{ Body = '{"launch": {"windows_route": "powershell"}}'; Route = 'powershell' },
         @{ Body = '{"launch": {"windows_route": "posix"}}'; Route = 'posix' },
-        @{ Body = '{"launch": {"windows_route": "bash"}}'; Route = 'powershell' }
+        @{ Body = '{"launch": {"windows_route": "bash"}}'; Route = 'powershell'; Why = "got 'bash'; using powershell" },
+        @{ Body = '{"launch": '; Route = 'powershell'; Why = 'cannot read launch\.windows_route' }
     )
     foreach ($case in $cases) {
         Set-Content -LiteralPath $config -Encoding utf8 -Value $case.Body
@@ -62,7 +63,31 @@ try {
             if ($code -ne 1 -or $out -match 'started') { throw "Guard let the posix route through: exit $code, $out" }
             if ($out -notmatch 'bash src/startup\.sh') { throw "Guard did not name the other launcher: $out" }
         }
+        # A setting that was not used is explained in one line; a good one says nothing.
+        $lines = @($out -split '\r?\n' | Where-Object { $_ -match 'sutando config:' })
+        if ($case.Why) {
+            if ($lines.Count -ne 1 -or $lines[0] -notmatch $case.Why) { throw "Expected one line saying why for $($case.Body), got: $out" }
+        } elseif ($lines.Count) {
+            throw "A good config was explained: $out"
+        }
+        $answer = @(& pwsh -NoProfile -Command ". '$((Join-Path $repo 'src/workspace_default.ps1') -replace "'", "''")'; Resolve-SutandoLaunchRoute" 2>$null)
+        if ($answer.Count -ne 1 -or $answer[0] -ne $case.Route) { throw "The function returned more than the route: $answer" }
     }
+
+    # A Python that cannot answer (the Store stub, for one) is passed over without a word.
+    $stubDir = Join-Path $temp 'stub'
+    New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $stubDir 'python.cmd') -Encoding ascii -Value '@echo stub was asked 1>&2', '@exit /b 9009'
+    Set-Content -LiteralPath $config -Encoding utf8 -Value '{}'
+    $savedPath = $env:PATH
+    try {
+        $env:PATH = "$stubDir;$env:PATH"
+        $out = (& pwsh -NoProfile -File $guardScript 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    if ($code -ne 0 -or $out -notmatch 'started' -or $out -match 'stub was asked') { throw "A failed Python was not passed over quietly: exit $code, $out" }
 
     # The same readers from a checkout whose path holds an apostrophe, asked from a folder outside it.
     $copy = Join-Path $temp "it's here"
