@@ -450,7 +450,7 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
 
 
 # The moments a hold or a card record keeps, all of them past when they were written.
-_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at",
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at", "held_at",
             "refused_from", "refused_at")
 
 
@@ -492,7 +492,8 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused",
+              "doing", "held", "done", "not_done", "unconfirmed", "changed_since")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
@@ -587,3 +588,40 @@ def asks(result_dir: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return {tid: record for tid, record in read.items() if record is not None}
+
+
+_SENDERS_FILE = "ask-senders.json"
+SENDERS_DAY_S, SENDERS_DAY_MAX = 24 * 3600.0, 200
+
+
+def admit_ask(result_dir: Path, tid: str, sender: str, per_day: int, open_each: int, open_all: int) -> str:
+    """"" when `sender`, who is not the owner, may cause one more card, which counts from here on; else "day",
+    "sender" or "all", the limit that is reached. The same task counts once, however often it asks. Counted in one
+    locked step; a count that cannot be read raises, so no card goes out on it."""
+    now, key = time.time(), sender_key(sender)
+    waiting = {t: r.get("sender_key") for t, r in asks(result_dir).items()
+               if r.get("sender_key") and r["state"] in ("sending", "unknown", "open")}
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        with _locked(dfd):
+            record, why = _json_at(dfd, _SENDERS_FILE, _ASK_MAX_BYTES)
+            if record is None and why:
+                raise OSError(f"the count of question cards is unusable: {why}")
+            kept = [row for row in (record or {}).get("cards", []) if now - row[2] < SENDERS_DAY_S]
+            if any(row[0] == tid for row in kept):
+                return ""
+            if sum(row[1] == key for row in kept) >= per_day or len(kept) >= SENDERS_DAY_MAX:
+                return "day"
+            if sum(k == key for t, k in waiting.items() if t != tid) >= open_each:
+                return "sender"
+            if len(waiting.keys() - {tid}) >= open_all:
+                return "all"
+            _replace_at(dfd, _SENDERS_FILE, {"cards": kept + [[tid, key, now]]})
+            return ""
+    finally:
+        os.close(dfd)
+
+
+def sender_key(sender: str) -> str:
+    """How `admit_ask` knows a sender's open cards."""
+    return hashlib.sha256(sender.lower().encode("utf-8")).hexdigest()[:24]

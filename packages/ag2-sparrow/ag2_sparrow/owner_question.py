@@ -47,6 +47,7 @@ OWNER_REFUSED = ("The server doesn't accept my sign-in for question cards. I can
                  "your answers to them. Please give me a new sign-in. Your answers count once it works.")
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
 ANSWERED_BY = {"answerable_by": "targets", "allow_free_text": False, "response_mode": "first"}
+NOT_WRITTEN = "(not written yet)"
 NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
 _ANSWER_BLOCK = "[AG2 Space answer to your room question"
 _QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
@@ -100,13 +101,18 @@ class Host:
         """Tell the asker, once, that the task is not done yet."""
         raise NotImplementedError
 
+    def tell(self, tid: str, key: str, body: str) -> None:
+        """Tell the asker something while the task stays open. Told again under the same `key`, it says nothing. Only an
+        adapter that puts the three acts of owner_request on cards needs it."""
+        raise NotImplementedError
+
 
 class NotAsked(Exception):
-    """No card stands for the item. `why` is one plain clause for the asker's room."""
+    """No card stands for the item. `why` is one plain clause for the asker's room, `line` a whole one in its place."""
 
-    def __init__(self, why: str, detail: str = ""):
+    def __init__(self, why: str, detail: str = "", line: str = ""):
         super().__init__(detail or why)
-        self.why = why
+        self.why, self.line = why, line
 
 
 def read_only(host: Host, tid: str) -> "bool | None":
@@ -198,7 +204,7 @@ def _who_first(call: agent_actions.Client, host: Host, sleep) -> dict:
 
 def _arguments(record: dict) -> dict:
     """What the card is asked with, kept from its first try: the server refuses a repeat whose arguments differ in anything."""
-    return record.get("arguments") or {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
+    return record.get("arguments") or {"prompt": record["prompt"], "options": record.get("options") or OPTIONS, "target_members": [record["owner"]],
             **ANSWERED_BY, "expires_in_seconds": EXPIRES_S}
 
 
@@ -400,13 +406,14 @@ def _send(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep) -> dict:
-    """The item's card record, sending the card when none stands. NotAsked when no card could be sent."""
+def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep, about=None) -> dict:
+    """The item's card record, sending the card when none stands. NotAsked when no card could be sent. `about`: given
+    this agent and its owner, what the record of a card that owner_request writes holds."""
     with task_hold.ask_lock(host.result_dir, tid):
-        return _ensure(host, tid, fields, dm, proposal, sleep)
+        return _ensure(host, tid, fields, dm, proposal, sleep, about=about)
 
 
-def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0) -> dict:
+def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0, about=None) -> dict:
     record = task_hold.read_ask(host.result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
@@ -430,13 +437,17 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
         if record is None:
             two = _who_first(call, host, sleep)
             dm = dm or _find_dm(host, call, two["agent"], sleep, tries or TRIES)
-            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
-                      "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT}
-            record["arguments"] = _arguments(record)
+            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two, "at": time.time(), "card": NEVER_SENT,
+                      **({"prompt": NOT_WRITTEN, **about(two)} if about else {"prompt": prompt_for(fields, proposal)})}
+            if not about:
+                record["arguments"] = _arguments(record)
             if ahead := _waits_ahead(host, tid):
                 record.update(card=NO_ROOM, not_before=ahead)
                 raise agent_actions.ActionError("an older question waits for a place", code=NO_PLACE, transient=True)
         record.setdefault("card", MAY_STAND)
+        if record.get("act") and record["card"] != MAY_STAND:
+            from . import owner_request  # it imports this module
+            record = owner_request.renewed(call, host, tid, record)
         task_hold.write_ask(host.result_dir, tid, record)
         # Written right before each call as one that may stand: this process may stop before it hears the answer.
         question_id = _send(host, call, record, sleep, tries or TRIES, first,
@@ -563,6 +574,8 @@ def use(host: Host, tid: str) -> dict:
     with task_hold.ask_lock(host.result_dir, tid):
         if host.settled(tid):
             return {"state": "answered already"}
+        if (task_hold.read_ask(host.result_dir, tid) or {}).get("act"):
+            return {"state": "for the listener itself to do"}     # owner_act spends that yes
         record = _read_again(host, tid)
         if record["state"] != "approved" or run_out(record):
             return {**record, "state": "run out"} if run_out(record) else record
@@ -584,7 +597,9 @@ def _check(host: Host, tid: str, record: dict) -> dict:
         if record["state"] != "open" or time.time() - record.get("sent_at", record["at"]) < EXPIRES_S + EXPIRES_GRACE_S:
             raise
         now = "expired"  # never readable, and past its own end: nobody waits on it for good
-    if now == "approved" and _who(call, host) != {k: record[k] for k in ("agent", "owner")}:
+    if now == "approved" and (two := _who(call, host)) != {k: record[k] for k in ("agent", "owner")}:
+        if two["agent"] != record["agent"]:
+            raise NotAsked("I'm signed in here as another agent", "the relay token is another agent's")
         now = "changed"  # a yes counts only while the one who gave it owns this agent
     if now == "pending" and record["state"] == "approved":
         now = "cancelled"  # the yes was taken back
@@ -594,7 +609,8 @@ def _check(host: Host, tid: str, record: dict) -> dict:
         record = {**record, "state": now, "answered_at": time.time()}
     if now == "approved":
         task_hold.write_ask(host.result_dir, tid, record)  # before the release: an open item always says why
-        task_hold.release(host.result_dir, tid)
+        if not record.get("act"):       # no turn runs on that yes: owner_act does what was approved
+            task_hold.release(host.result_dir, tid)
         return record
     return _end(host, tid, record)
 
@@ -626,7 +642,7 @@ def may_stand(record: dict) -> bool:
 
 def not_asked_line(sender: str, e: NotAsked) -> str:
     return ((f"{sender} " if valid_mxid(sender) else "")
-            + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+            + (f"{e.line}\n" if e.line else f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n"))
 
 
 def _tell_not_asked(host: Host, tid: str, e: NotAsked) -> None:
