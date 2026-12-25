@@ -167,23 +167,26 @@ def report_window(record: Any, kind: str, now: Optional[float] = None,
     return _lane(rep.get(kind), at) if rep else None
 
 
-def _week_read_at(record: dict) -> Optional[float]:
-    """When the record's 7-day figure was last read: its `checked_at` when it was kept past a refused
+def _read_at(record: dict, short: str) -> Optional[float]:
+    """When the record's `short` window was last read: its `checked_at` when it was kept past a refused
     reading, else the record's last check."""
     kept = record.get(quota_record.CHECKED_AT)
-    at = qa.parse_when(kept.get("7d")) if isinstance(kept, dict) else None
+    at = qa.parse_when(kept.get(short)) if isinstance(kept, dict) else None
     return at if at is not None else qa.parse_when(record.get("last_checked"))
 
 
 def shown_week(record: dict, win: Optional[dict], at: float, since: Optional[float]) -> Optional[tuple]:
     """(the 7-day window to show, when it was read) when a fresh usage report's all-model week is newer than the
-    record's own figure, names its reset, and the figure is not a used-up one of unknown time; else None."""
+    record's own figure and names its reset; None when the figure is used up and still open (the switch goes by
+    it), or used up with no known time."""
     rep = report_window(record, "weekly_all", at, since)
     own = _own_report(record, at) if rep is not None else None
     if rep is None or own is None or rep["resets_at"] is None:
         return None
     if win is not None:
-        held = _week_read_at(record)
+        held = _read_at(record, "7d")
+        if win["used_pct"] >= 100 and (win["resets_at"] is None or win["resets_at"] > at):
+            return None
         if (held is None and win["used_pct"] >= 100) or (held is not None and own[1] <= held):
             return None
     return rep, own[1]
@@ -208,8 +211,8 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
     window the status line did not report comes from a fresh usage report's session row. With `since`
     (when the session moved to the record's account), a usage report read before it gives nothing.
-    With `shown` (what the app displays, never what decides) the 7-day window is a newer fresh report's,
-    and `last_checked` its read time, while no limit stands; every other field is the record's."""
+    With `shown` (what the app displays, never what decides) the 7-day window is a newer fresh report's while
+    no limit stands, with the report's 5-hour row too when that is newer; `last_checked` is the older shown figure's."""
     if not isinstance(record, dict):
         return None
     at = time.time() if now is None else now
@@ -229,7 +232,12 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     block["last_checked"] = _epoch(qa.observed_at(record))
     newer = shown_week(record, windows.get("seven_day"), at, since) if shown and state == "allowed" else None
     if newer:
-        block["seven_day"], block["last_checked"] = newer[0], int(newer[1])
+        read = newer[1]
+        five_at = _read_at(record, "5h") if _window(record, "5h") else read
+        sess = report_window(record, "session", at, since)
+        if sess and sess["resets_at"] is not None and read > (five_at or 0):
+            block["five_hour"], five_at = sess, read        # one time, true for both figures
+        block["seven_day"], block["last_checked"] = newer[0], int(min(read, five_at if five_at is not None else read))
     lanes = scoped_lanes(record, at, since) if scoped else []
     if lanes:
         block["weekly_scoped"] = lanes

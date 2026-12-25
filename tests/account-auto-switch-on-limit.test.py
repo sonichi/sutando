@@ -509,6 +509,19 @@ class NearestReset(Base):
                 got = [{"A": v for v in d.values()} for d in (soonest, full)]
                 self.assertEqual(got, main[name])
 
+    def test_the_account_choice_cannot_see_the_shown_week(self):
+        import quota_record as qr
+        import quota_status as qs
+        self.save("A", "B")
+        rec = qr.record_from_statusline({}, {"rate_limits": {"seven_day": {
+            "used_percentage": 100, "resets_at": T0 + 86400}}}, T0 - 600, by_reply=True)
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("A"), False, lambda e: rec, identity=None))
+        fake = ({"used_pct": 1.0, "resets_at": int(T0 + 60)}, T0)
+        with mock.patch.object(qs, "shown_week", return_value=fake):
+            soonest, full = ls.quota_resets(self.ws, [key("A")], T0)
+        self.assertEqual((soonest, full), ({key("A"): T0 + 86400}, {key("A"): T0 + 86400}))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)

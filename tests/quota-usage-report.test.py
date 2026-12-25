@@ -364,7 +364,8 @@ class ShownWeek(unittest.TestCase):
     def test_the_shown_week_is_the_fresh_reports_and_the_deciding_one_is_the_stored_figure(self):
         rec = qr.record_from_usage_report(self._stored(), _week(36), T0, 1800)
         shown = qs.project(rec, now=T0 + 600, shown=True)
-        self.assertEqual((shown["seven_day"], shown["last_checked"]), ({"used_pct": 36.0, "resets_at": int(WEEK)}, int(T0)))
+        self.assertEqual(shown["seven_day"], {"used_pct": 36.0, "resets_at": int(WEEK)})
+        self.assertEqual(shown["last_checked"], int(T0 - 600), "the 5-hour figure beside it was read then")
         self.assertEqual(qs.project(rec, now=T0 + 600)["seven_day"]["used_pct"], 99.0)
         self.assertEqual(qs.project(rec, now=T0 + 600)["last_checked"], int(T0 - 600))
 
@@ -402,13 +403,46 @@ class ShownWeek(unittest.TestCase):
         rec = qr.record_from_usage_report(rec, _week(60), T0, 1800)
         self.assertEqual(qs.project(rec, now=T0 + 200, shown=True)["seven_day"]["used_pct"], 60.0)
 
+    def _both(self, week, five, five_reset=T0 + 3600):
+        return qr.lanes_from_usage_report(_report([
+            {"kind": "weekly_all", "percent": week, "resets_at": _iso(WEEK)},
+            {"kind": "session", "percent": five, "resets_at": _iso(five_reset)}]))
+
+    def test_the_time_is_never_newer_than_the_five_hour_figure_beside_it(self):
+        rec = qr.record_from_usage_report(self._stored(at=T0 - 7200), _week(36), T0, 1800)
+        shown = qs.project(rec, now=T0 + 600, shown=True)
+        self.assertEqual((shown["five_hour"]["used_pct"], shown["seven_day"]["used_pct"]), (40.0, 36.0))
+        self.assertEqual(shown["last_checked"], int(T0 - 7200))
+
+    def test_a_report_that_names_both_windows_gives_both(self):
+        rec = qr.record_from_usage_report(self._stored(at=T0 - 7200), self._both(36, 12), T0, 1800)
+        shown = qs.project(rec, now=T0 + 600, shown=True)
+        self.assertEqual((shown["five_hour"]["used_pct"], shown["seven_day"]["used_pct"], shown["last_checked"]),
+                         (12.0, 36.0, int(T0)))
+        self.assertEqual(qs.project(rec, now=T0 + 600)["five_hour"]["used_pct"], 40.0, "what decides is unchanged")
+
+    def test_a_five_hour_figure_newer_than_the_report_is_kept(self):
+        rec = qr.record_from_statusline({}, _line(96, five=5), T0 - 600, by_reply=True)
+        rec = qr.record_from_statusline(rec, _line(50, five=10), T0 + 100, by_reply=True)
+        rec = qr.record_from_usage_report(rec, self._both(60, 7), T0, 1800)
+        shown = qs.project(rec, now=T0 + 200, shown=True)
+        self.assertEqual((shown["five_hour"]["used_pct"], shown["seven_day"]["used_pct"], shown["last_checked"]),
+                         (10.0, 60.0, int(T0)))
+
+    def test_a_used_up_week_that_keeps_the_account_out_is_shown_as_used_up(self):
+        rec = qr.record_from_usage_report(self._stored(week=100), _week(36), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 600, shown=True)["seven_day"]["used_pct"], 100.0)
+
+    def test_once_the_report_goes_stale_the_stored_figure_and_its_old_time_come_back(self):
+        rec = qr.record_from_usage_report(self._stored(), _week(36), T0, 1800)
+        back = qs.project(rec, now=T0 + 1801, shown=True)
+        self.assertEqual((back["seven_day"]["used_pct"], back["last_checked"]), (99.0, int(T0 - 600)))
+
     def test_the_block_the_app_gets_is_the_shown_one_and_nothing_that_decides_asks_for_it(self):
         with mock.patch.object(qs, "_core_record", return_value=({"x": 1}, None)), \
                 mock.patch.object(qs, "project", return_value=None) as project:
             qs.read(Path("/nonexistent"), now=T0)
         self.assertTrue(project.call_args.kwargs.get("shown"))
-        src = (ROOT / "skills" / "account-switch" / "scripts" / "limit_switch.py").read_text(encoding="utf-8")
-        self.assertNotIn("shown=True", src)
 
 
 class Projection(unittest.TestCase):
