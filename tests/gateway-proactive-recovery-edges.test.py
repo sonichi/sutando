@@ -318,7 +318,13 @@ def park_races_a_delivery() -> None:
             fired.append(True)
             core = gb._delivery_core("proactive")
             saved = gb.RESULTS_DIR, gb._req
-            gb.RESULTS_DIR, gb._req = lane.results, lane._req
+
+            def stored_room_still_named(method, path, payload=None, timeout=None, **kw):
+                # The racing drainer sends while the registry still names the stored room as the owner DM.
+                if method == "GET" and path == "/v1/agents":
+                    return pl.registry_reply(gb, method, path, payload, pl.OWNER_DM)
+                return lane._req(method, path, payload, timeout, **kw)
+            gb.RESULTS_DIR, gb._req = lane.results, stored_room_still_named
             try:
                 core.deliver_one(item_id, vendored.read_item(root, item_id)["payload"].encode())
             finally:

@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 57 of them, including outbox.py and its
+canonical for those modules — currently 59 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -52,6 +52,8 @@ MAP = {
     # where the gateway credentials come from and which source wins; parsing and masking are
     # the generated gateway_credentials contract it imports
     "src/gateway_credential_sources.py": "gateway_credential_sources.py",
+    # the one temp-and-replace writer for a private file; gateway_credential_sources writes through it
+    "src/private_file.py": "private_file.py",
     # the non-blocking, bounded reader every adapter uses for a credential file
     "src/bounded_file_read.py": "bounded_file_read.py",
     # which homeservers are DotSpaces; the bridge's IPv4 preference asks it per gateway host
@@ -59,11 +61,15 @@ MAP = {
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
+    # whether an outgoing text tells a non-owner this install's account; the guard calls it
+    "src/policy/egress/account_identity.py": "account_identity.py",
     # which digests a Team result may carry; the guard and the chat filter share it
     "src/policy/egress/public_digest.py": "public_digest.py",
     # its config declaration; the helper reads it from beside itself
     "src/policy/egress/public_digest.manifest.json": "public_digest.manifest.json",
     "src/policy/guardrail.py": "team_guardrail.py",
+    # the runner the guardrail's delegation line names, by its path beside the guardrail
+    "src/policy/confined_codex.py": "confined_codex.py",
     "src/vault_set_grammar.py": "vault_set_grammar.py",
     "src/send_failure_policy.py": "send_failure_policy.py",
     # send_failure_policy.resolve_failed_send imports it; vendoring one without

@@ -10,7 +10,11 @@ Steps, all against the repo's default branch on GitHub:
      `class` (its body runs to the next line indented no deeper), or a quoted title of a
      test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
      extent runs until that line's brackets close), or a top-level key of the object a
-     `defineSurface('name', {...})` call registers (from the key to the end of its value).
+     `defineSurface('name', {...})` call registers (from the key to the end of its value), or a check
+     a shell suite reports (`check $? "title"`, `ok "title"` / `bad "title"`, `echo "FAIL: title"`)
+     or a script-style Python suite does (`check("title", condition)`, by its own reporter):
+     the calls that report it and the lines just above them. A part filled in at run time reads as `…`,
+     and NAME may be the title as the run printed it: `waits (6s)` finds `waits (…s)`.
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's declaration line (not a preceding decorator). Lines from commits with no linked GitHub account, or
@@ -53,7 +57,9 @@ REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-r
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
-                       read_key, runs_in, scenarios)
+                       read_key, runs_in, scenarios, written_name)
+from python_checks import python_check_extent  # noqa: E402
+from shell_scenarios import shell_extent  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 _spec = importlib.util.spec_from_file_location("pr_opener", REPO / NOTIFY.parent / "pr_opener.py")
@@ -220,6 +226,10 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
                                 "hide where it ends")
     if kind == "key":
         first, last = key_extent(text, scenario, i)
+    elif kind == "shell":
+        first, last = shell_extent(text, scenario)
+    elif kind == "check":
+        first, last = python_check_extent(text, scenario)
     else:
         first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
     return first, last, i + 1
@@ -435,7 +445,12 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
         branch = default_branch(gh, a.repo)
         ref = head_sha(gh, a.repo, branch)
         try:
-            span = locate_with_declaration(file_text(gh, a.repo, path, ref), a.scenario)
+            text = file_text(gh, a.repo, path, ref)
+            written = written_name(text, a.scenario)
+            if written != a.scenario:
+                print(f"{a.scenario!r} is the check the file titles {written!r}; that is its name from here on")
+                a.scenario = written
+            span = locate_with_declaration(text, a.scenario)
         except AmbiguousScenario as amb:
             print(f"flaky-to-author: {len(amb.lines)} scenarios in {path} on {branch} are titled "
                   f"{a.scenario!r} (lines {', '.join(map(str, amb.lines))}); no author can be named. "

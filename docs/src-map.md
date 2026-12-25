@@ -123,6 +123,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`dedup_soundness.py`** — Is a `[deduped: X]` sound?
 - **`detached_action.py`** — Run an action that can kill its caller (a restart of the session the caller lives in) in its own session, and know its outcome by a deadline.
 - **`detached_login.py`** — The process side of a sign-in that outlives the call that started it: a CLI's own sign-in run by a small detached supervisor, recorded by pid AND start time so that only that very process is ever signalled, and one lock over its state dir.
+- **`dialog_command.py`** — The command a Claude Code permission dialog asks about, read from a pane capture.
 - **`discord-bridge.py`** — Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 - **`discord-read.py`** — Read recent messages from a Discord channel via REST API.
 - **`discord_access.py`** — Shared Discord collaborator policy and verified task admission.
@@ -171,10 +172,12 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`install-health-check-launchd.sh`** — Install / uninstall the launchd-supervised health-check FALLBACK job.
 - **`install-sutando-app-launchd.sh`** — Install / uninstall / check the launchd-supervised Sutando.app job.
 - **`issued_cards.py`** — The agent panel cards this agent itself posted, so a card click counts only as an answer to one of them.
+- **`keychain_service.py`** — Shared macOS Keychain resolution for Claude Code CLI credentials.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.
 - **`limit_auto_switch.py`** — On a usage limit, switch the session to the next model that has quota, once, when the owner has turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
-- **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour"), as regex text shared by every reader of a refused turn or a limit banner.
+- **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour", "Fable"), as regex text shared by every reader of a refused turn or a limit banner.
+- **`line-lock.sh`** — Sourced: one automated line at a time per session, from its first byte to its Enter.
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
@@ -206,9 +209,12 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`overlay-manager-ui.ts`** — Overlay Manager view for the Sutando web UI.
 - **`owner_activity.py`** — Atomic publication of the owner's most recent messaging activity.
 - **`owner_channel.py`** — May the core speak in this channel?
+- **`owner_notice.py`** — A notice for the owner alone goes to the owner's DM through the proactive outbox, or nowhere.
+- **`owner_private_holds.py`** — Every owner-private message, card and notice that is held unsent, and why.
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
 - **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
+- **`pane_typist.py`** — A person's turn at an agent's keyboard: a short lease on one pane that holds automated senders back.
 - **`peer-watch.py`** — Read a peer host's restart-watch signal WITHOUT confusing a stale view for a dead peer.
 - **`pending_questions_reader.py`** — The one way core reads owner pending questions: through the store adapter an installed skill declares in its manifest (`pending_questions_store`), loaded by the path an edge injects — core names no skill, scans no root and carries no question schema.
 - **`pending_questions_triage.py`** — Triage-queue policy for owner pending questions: ranking, re-check verdict, dismissal.
@@ -219,6 +225,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`port_pressure.py`** — Ephemeral-port pressure probe (macOS).
 - **`presenter-mode.ts`** — Provider-neutral presenter-mode sentinel policy — TS twin of src/presenter_mode.py (#2501).
 - **`presenter_mode.py`** — Provider-neutral presenter-mode sentinel policy.
+- **`private_file.py`** — Write a file only its owner may open, atomically, and keep an existing one that way.
 - **`proactive_claim_fence.py`** — Proactive claim lifecycle on the outbox ClaimBackend seam.
 - **`proactive_dispatch_gate.py`** — Whether a proactive message about a task may still be sent, asked right before the send.
 - **`proactive_recovery.py`** — Restart recovery for proactively delivered result files.
@@ -266,6 +273,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`schedule-crons-session-hint.sh`** — SessionStart hook — reminds the core agent to run /startup at the start of every session (including post-compaction restarts).
 - **`screen-capture-server.py`** — Screen capture HTTP server — runs in a terminal (has Screen Recording permission on macOS; needs no special setup on Windows).
 - **`scroll-wheel.swift`** — scroll-wheel.swift — Send OS-level scroll wheel events to Chrome
+- **`seat_guard.py`** — Whose task this is, and whether it is still open: the one rule every answerer asks.
 - **`seat_inbox.py`** — Which seat an inbox belongs to, judged from the inbox itself and the workspace's records.
 - **`secret_compare.py`** — Constant-time equality for a presented credential string against an expected one.
 - **`secret_scanner.py`** — Library-based secret detection for inbound bridge messages.
@@ -303,6 +311,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`startup.sh`** — Sutando startup — starts available services + the selected core CLI.
 - **`station_stamp.py`** — The desktop's station stamp: what the running core's sutando-station server was started with.
 - **`status_ack_policy.py`** — Whether to send one task's initial status acknowledgement, what it says, and where it goes.
+- **`stop-child.sh`** — shellcheck shell=bash Stop a process that may miss a TERM: ask again, each time only while it is provably the same process.
 - **`stop.sh`** — Stop all Sutando services (shortcut for restart.sh --stop-only)
 - **`stop_hook_repeat.py`** — The Stop hook's same-queue repeat counter, per runtime instance.
 - **`stop_hook_unwatched.py`** — The Stop hook's consecutive-unwatched-turn-end counter, per runtime instance.
@@ -334,6 +343,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`team_result_guard.py`** — Alias of `policy.egress.result` (phase-1a restructure); one transition window.
 - **`telegram-bridge.py`** — Telegram bridge for Sutando — polls bot messages, writes to tasks/, sends replies from results/.
 - **`telemetry.py`** — Anonymous, opt-out product telemetry for Sutando (PostHog).
+- **`terminal_session.py`** — One interface to the terminal an agent runs in: start, send, read, status, attach, stop.
 - **`tmp-paths.ts`** — Shared cross-platform temp-file paths used by both writers and readers.
 - **`tmux-pane-keys.sh`** — tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t TARGET [--timeout SECS] [--expected-pid PID] -- <send-keys args...> tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t PANE [--timeout SECS] --fence PREDICATE ACTION Leaves pane mode and sends in one tmux step, bounded; or runs ACTION only while the format PREDICATE holds for PANE, else orphans the ticket (exit 1, nothing sent).
 - **`tmux-probe-cli.py`** — Tiny CLI over tmux_probe.has_session(), for callers (start-cli.sh's relay loop) that cannot import Python but must not duplicate its ABSENT_SIGNATURES.
@@ -341,6 +351,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`tmux_pane_keys.py`** — Shared tmux pane-key argv and crash-safe send guard.
 - **`tmux_probe.py`** — Tri-state tmux session probe shared by every core-liveness reader.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
+- **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.
@@ -407,6 +418,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.
 - **`launch-path.sh`** — Launch-PATH policy shared by the runtime launchers and health-check's restart env: the engine-owned directories a core launch needs that a launchd job's PATH lacks.
 - **`restart-guard.sh`** — Shared policy for both runtime launchers: a `--restart` issued from inside the core session kill-sessions the very agent running the command.
+- **`restart-lock.sh`** — The graceful-restart lock's guard: every read-then-change of that lock, by the orchestrator or a launcher, runs whole under one kernel lock, which the kernel frees if the process dies.
 - **`restart-prep.sh`** — Graceful-restart Phase-1 prep; see notes/graceful-restart-design.md.
 - **`start-cli.sh`** — Canonical persistent-core launcher.
 - **`stop-core.sh`** — src/agent/stop-core.sh — stop ONLY the core CLI tmux session (sonichi#2401).
@@ -470,6 +482,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/delivery/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_screen_record.py`** — A local-only copy of the drawn "belongs to another account" screen, with every name replaced.
 - **`channel_key.py`** — Per-channel pull path for task-result files in `results/`.
 - **`codex_pickup.py`** — Codex idle pickup: correlate a completed parent turn and keep bounded local timing evidence.
 - **`codex_recovery.py`** — Bounded Codex liveness probes; terminal errors never acknowledge or replay an owner task.
@@ -563,6 +576,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`confined_codex.py`** — Run one non-owner codex turn that can read its own folder and nothing of the owner's, or refuse.
 - **`guardrail.py`** — The Team-tier guardrail prose, shared by every surface that admits Team work.
 
 ## `src/policy/context/`
@@ -573,6 +587,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/egress/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_identity.py`** — Whether an outgoing text tells someone other than the owner which account this install is signed in to.
 - **`attachment.py`** — Shared file-attachment allowlist for `[file:|send:|attach:]` markers.
 - **`public_digest.py`** — Which 64-hex digests in an outgoing body have verified public provenance.
 - **`result.py`** — Final scan applied to a Team-tier result before any router reads its markers.
@@ -608,3 +623,4 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 - **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
 - **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.
+- **`review_pr_files.py`** — Fill a folder with what a confined PR review may read: the PR's diff and its changed files, nothing else.

@@ -8,6 +8,7 @@ left out of the list, so that hook never wakes a worker for it."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ipaddress
 import json
 import os
@@ -172,10 +173,14 @@ def main(argv=None) -> int:
     if not args.task_dir.is_dir():
         print(f"task dir not found: {args.task_dir}", file=sys.stderr)
         return 2
-    if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
-        from . import hook_fetch
-        hook_fetch.maybe_fetch()
-    items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+    with contextlib.redirect_stdout(sys.stderr):  # stdout is the answer, one JSON list: nothing else may print there
+        if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
+            from . import hook_fetch
+            hook_fetch.maybe_fetch()
+        items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+        if items and task_hold.asks(args.result_dir):
+            from . import cli, owner_ask
+            items = owner_ask.apply(items, cli._installed_config(), args.task_dir, args.result_dir, args.gateway_instance)
     if os.environ.get(HELD_AWARE_ENV) != "1":
         items = [item for item in items if not item.get("held")]
     json.dump(items, sys.stdout)

@@ -251,7 +251,8 @@ def _quota_freshness(data: dict, quota_file) -> dict:
             ts = quota_file.stat().st_mtime
         except OSError:
             return {"age_h": None, "stale": True}
-    age_h = max(0.0, (datetime.now().timestamp() - ts) / 3600.0)
+    from quota_availability import lag_s
+    age_h = max(0.0, (datetime.now().timestamp() - ts + lag_s(data)) / 3600.0)
     return {"age_h": round(age_h, 1), "stale": age_h >= QUOTA_STALE_HOURS}
 
 

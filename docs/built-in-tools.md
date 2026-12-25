@@ -514,7 +514,8 @@ live conversation does not. Details: `skills/runtime-switch/SKILL.md`.
 Triggers: "how much quota do I have", "am I near the limit", "when does it reset", and any paused
 or refused core turn. Read `<workspace>/state/quota-state.json` (written by the credential proxy,
 `skills/quota-tracker`): `utilization_5h` and `utilization_7d` (0..1 of each window used),
-`resets_at_5h` / `resets_at_7d` (ISO times), `last_checked` (ISO). A `last_checked` older than
+`resets_at_5h` / `resets_at_7d` (ISO times), `last_checked` (ISO), and `checked_at`,
+the earlier time of a window that was not read then. A time older than
 6 hours, or no file, means the quota is **unknown**: say so, do not quote stale numbers.
 `python3 skills/quota-tracker/scripts/read-quota.py` prints the same with remaining percentages and
 `--gate` exits non-zero when the core is not routed through the proxy or the state is stale.

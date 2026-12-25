@@ -99,6 +99,8 @@ def seat_env(root: str, mxid: str) -> "tuple[dict, str]":
         problem = f"{seat} is not a seat .env"
     if not problem and _sources.named_token_file(env) != own:
         problem = f"the seat {seat} names a token file other than its own, {own}"
+    if not problem:
+        _sources.repair_seat_credentials(seat)
     return ({}, problem) if problem else (env, "")
 
 

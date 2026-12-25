@@ -217,6 +217,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home)
+        self.track_sparrows()
         self.tasks = self.home / "task_dir"
         self.results = self.home / "result_dir"
         self.tasks.mkdir()
@@ -243,6 +244,30 @@ class Base(unittest.TestCase):
         ensure = mock.patch.object(keepalive, "ensure_sparrow", return_value=0)
         ensure.start()
         self.addCleanup(ensure.stop)
+
+    def track_sparrows(self):
+        """Keep every Sparrow stand-in started in this process, and end them before the folder is removed: one
+        writes its lock and status into `state` after the line a test waits for, and outlives the test."""
+        self.sparrows = sparrows = []
+
+        class Popen(subprocess.Popen):
+            def __init__(self, args, *a, **kw):
+                super().__init__(args, *a, **kw)
+                if not isinstance(args, (str, bytes)) and Path(os.fsdecode(args[0])).name == hatch_cli.SPARROW_COMMAND:
+                    self.detached = bool(kw.get("start_new_session"))
+                    sparrows.append(self)
+        patch = mock.patch.object(subprocess, "Popen", Popen)
+        patch.start()
+        self.addCleanup(self.end_sparrows)
+        self.addCleanup(patch.stop)
+
+    def end_sparrows(self):
+        for proc in self.sparrows:
+            # One keepalive detached has nobody else to reap it, so while poll() is None its pid is still its own.
+            # Its group too: the helpers it runs are its children. One a test started, that test kills and reaps.
+            if proc.detached and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(10)
 
     def hook_ran(self, age_s=0, sha=None, state=None):
         """The stamp the hook script writes each run, `age_s` old, for script `sha`."""
@@ -2769,7 +2794,7 @@ class Keepalive(Base):
             self.addCleanup(marker.chmod, 0o600)
             self.assertEqual(self.health()["reason"], keepalive.TASK_NOT_PICKED_UP, "chmod 000")
 
-    def test_a_hold_on_a_task_the_outbox_already_answered_reads_stuck(self):
+    def test_a_hold_on_a_task_the_outbox_already_answered_is_neither_held_nor_stuck(self):
         self.installed()
         self.keepawake_at(time.time() - 60)
         self.hook_ran()
@@ -2778,11 +2803,12 @@ class Keepalive(Base):
         task_hold.place(self.results, tid)
         self.assertEqual(self.health()["reason"], keepalive.TASK_HELD, "control")
         outbox.record_delivered(self.results / ".outbox", tid)  # delivered, archive failed
-        self.assertEqual(self.health()["reason"], keepalive.TASK_NOT_PICKED_UP)
+        row = self.health()
+        self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
 
     def test_an_unlistable_task_dir_reports_neither_held_nor_stuck(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
-            self.assertEqual(keepalive.open_tasks({}, time.time()), (None, None, {}))
+            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}))
 
     def test_the_health_command_survives_a_path_with_a_space(self):
         command = keepalive.health_command("/opt/my tools/ag2-sparrow-hatch")
@@ -2917,8 +2943,8 @@ class Keepalive(Base):
                       self.cli("verify").stdout)
 
 
-class StartSparrow(Base):
-    """install leaves a Sparrow running and connected, with no manual stop on an upgrade."""
+class StandInSparrow(Base):
+    """What install and keepawake find running: a process that holds the lock and reports as Sparrow does."""
     cli, state = Cli.cli, Cli.state
     crons = Keepalive.crons
     task = Keepalive.task
@@ -3015,19 +3041,6 @@ class StartSparrow(Base):
             {"connected": True, "ts": int(time.time()) - 5, "error": None}))
         return proc
 
-    def test_each_fixture_sparrow_is_waited_for_by_its_own_pid(self):
-        # The holder's argv is read from the live process, so a readiness file an earlier
-        # call left behind must not satisfy the next one.
-        first, second = self.old_sparrow(), self.old_sparrow()
-        try:
-            self.assertNotEqual(first.pid, second.pid)
-            for proc in (first, second):
-                self.assertTrue((self.home / f"old-sparrow-ready.{proc.pid}").exists(),
-                                f"old_sparrow returned before pid {proc.pid} was ready")
-        finally:
-            self.done_with(first)
-            self.done_with(second)
-
     def sparrow_cmdline(self, proc):
         """keepalive._proc, reading `proc`'s argv from the fixture on hosts without /proc (macOS)."""
         real_proc = keepalive._proc
@@ -3043,6 +3056,26 @@ class StartSparrow(Base):
         while not path.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         return path.read_text().strip()
+
+    def cfg(self):
+        return {"STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
+
+
+class StartSparrow(StandInSparrow):
+    """install leaves a Sparrow running and connected, with no manual stop on an upgrade."""
+
+    def test_each_fixture_sparrow_is_waited_for_by_its_own_pid(self):
+        # The holder's argv is read from the live process, so a readiness file an earlier
+        # call left behind must not satisfy the next one.
+        first, second = self.old_sparrow(), self.old_sparrow()
+        try:
+            self.assertNotEqual(first.pid, second.pid)
+            for proc in (first, second):
+                self.assertTrue((self.home / f"old-sparrow-ready.{proc.pid}").exists(),
+                                f"old_sparrow returned before pid {proc.pid} was ready")
+        finally:
+            self.done_with(first)
+            self.done_with(second)
 
     def test_nothing_running_install_starts_sparrow_with_the_health_command(self):
         r = self.install()
@@ -3071,9 +3104,6 @@ class StartSparrow(Base):
         self.assertIsNone(old.poll())
         self.assertFalse(self.seen.exists())
         self.assertIn("sparrow: running and connected", r.stdout)
-
-    def cfg(self):
-        return {"STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
 
     def keepawake(self, env):
         """keepawake against the old Sparrow, its environment read as `env`."""
@@ -5476,6 +5506,10 @@ class Hold(Base):
         self.mxid = AGENT
         self.lane_record = True  # the drain has published its lane, as self.mxid
         self.send_lock = True  # and declares the send-lock protocol
+        # The owner's card has its own suite (test_hatch_owner_ask.py): here it always stands.
+        card = mock.patch.object(hatch_cli.owner_ask, "ensure", return_value={"state": "open", "operation_id": "hold-x"})
+        card.start()
+        self.addCleanup(card.stop)
 
     def env(self):
         env = py_env(self.home)
@@ -7931,7 +7965,7 @@ class DeliveryDestination(unittest.TestCase):
                 mock.patch.object(gb, "_STATE", state), \
                 mock.patch.object(gb, "_reenroll_identity", return_value="@a:ag2.space"):
             self.assertFalse(gb._room_is_deliverable_here("!r:ag2.space"))
-        d.assert_called_once_with("!r:ag2.space", "ag2.space")
+        d.assert_called_once_with("!r:ag2.space", "ag2.space", gb._serves_bare_room)
         with mock.patch.object(delivery_destination, "route", return_value=("x", None, "")) as r:
             self.assertEqual(gb._proactive_route("b"), ("x", None, ""))
         r.assert_called_once_with("b", skip_after_channel=gb.DELIVERY_SKIP_AFTER_CHANNEL)

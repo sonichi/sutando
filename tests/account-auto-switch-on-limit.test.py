@@ -312,6 +312,7 @@ class Policy(Base):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 60)
         self.sign_in("B")                              # the owner's own switch, a minute ago
+        clh.observe_session_switch(self.ws, None, T0 - 45)   # on record before the core was launched again
         self.moved_to("B", T0 - 30)
         claim = clh.claim_account_continue(self.ws, T0 - 20, stopped_line=True)
         self.assertTrue(claim)
@@ -320,6 +321,68 @@ class Policy(Base):
         self.assertEqual((out["status"], out["why"], self.switches), (ls.BUSY, "continue-open", []))
         self.assertEqual(clh.confirm_account_continue(self.ws, True, T0 + 1), "resumed")
         self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
+
+    def session_after_a_move(self, to, gen=1):
+        """The core, not launched again, confirmed on `to` since its folder moved there."""
+        import json as _json
+        epoch = clh.last_signin_change(self.ws, self.cfg)["epoch"]
+        (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "epoch": epoch,
+            "requests_ms": 9.0, "grown": 2, "confirmed": T0 - 600}))
+
+    def test_a_limit_after_the_folder_moved_under_the_session_marks_no_account_and_moves_nothing_however_late(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")                              # the folder moves; the core is not launched again
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.session_after_a_move("B")
+        self.assertEqual(clh.limit_account(self.ws), key("B"), "confirmed on B: the limit reads as B's")
+        for now in (T0 - 3400, T0, T0 + 3601, T0 + 86400):   # the same failure, or a new one: it names no request
+            out = self.run_limit(now=now, reset_at=now + 3600)
+            self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), now)
+            self.assertEqual(ls.limited(self.ws, now), {}, "neither account is marked limited")
+            self.assertEqual(self.on(), key("B"), "and the folder stays where it is")
+            self.assertNotIn(out["status"], cqn.AUTO_HANDLED, "so the monitor's own limit card tells the owner")
+
+    def test_once_the_session_is_launched_again_its_limit_marks_the_folders_account_and_switches(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.session_after_a_move("B")
+        self.assertEqual(self.run_limit(reset_at=T0 + 3600)["status"], ls.UNATTRIBUTED)
+        self.moved_to("B", T0 - 60)                    # launched again, on B
+        out = self.run_limit(reset_at=T0 + 3600)
+        self.assertEqual((out["status"], out["from"], self.switches), (ls.SWITCHED, key("B"), [out["to"]]))
+        self.assertIn(key("B"), ls.limited(self.ws, T0 + 1), "B's own limit")
+
+    def test_a_switch_record_corrupted_after_an_away_and_back_cannot_repair_itself_into_no_change(self):
+        """The folder went A, B, A under the core. The record is corrupted, a monitor's reading rewrites it,
+        and a late failure of B arrives."""
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.sign_in("A")
+        clh.observe_session_switch(self.ws, None, T0 - 1800)
+        record = self.ws / "state" / clh.SWITCH_FILE
+        for broken in ("{not json", "[]", "null"):
+            record.write_text(broken)
+            clh.observe_session_switch(self.ws, None, T0 - 60)  # the monitor's repair
+            out = self.run_limit(reset_at=T0 + 3600)
+            self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), broken)
+            self.assertEqual(ls.limited(self.ws, T0), {}, "neither account is marked limited")
+            self.assertEqual(self.on(), key("A"))
+            self.assertFalse(clh.limit_attributable(self.ws))
+
+    def test_a_limit_first_recorded_after_a_relaunch_is_unattributed(self):
+        self.save("A", "B")
+        clh.observe_session_switch(self.ws, None, T0 - 60)
+        self.sign_in("B")
+        self.moved_to("B", T0 - 30)                    # launched again before anything read the change
+        clh.observe_session_switch(self.ws, None, T0 - 20)
+        self.assertEqual(self.run_limit()["status"], ls.UNATTRIBUTED, "what was read between is not known")
+        self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
 
     def test_the_order_is_most_recently_used_unless_the_owner_set_one(self):
         self.save("A", "B", "C", "D", at={"B": T0 - 300, "C": T0 - 100, "D": T0 - 200})
@@ -554,8 +617,7 @@ class Monitor(Base):
         import runtime_models
         self.offer = []
         for target, name, value in ((limit_auto_switch, "setting_on", lambda run=None: False),
-                                    (runtime_models, "offer", lambda *a: list(self.offer)),
-                                    (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}])):
+                                    (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}] + self.offer)):
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -616,7 +678,7 @@ class Monitor(Base):
 
     def test_a_models_own_limit_switches_no_account_while_another_model_can_go_on(self):
         self.save("A", "B")
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         self.tick(FABLE_MENU)
         self.tick(FABLE_MENU)
         self.assertEqual((self.asks, self.switches, self.on(), self.lines()), ([], [], key("A"), []))
@@ -630,7 +692,7 @@ class Monitor(Base):
 
     def test_an_account_wide_limit_still_switches_the_account_with_other_models_offered(self):
         self.save("A", "B")
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         self.tick(BANNER)
         self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
 
@@ -638,7 +700,7 @@ class Monitor(Base):
         settled = ("blocked-human", "usage-limit", "You've reached your Fable limit · resets 3am")
         asked = []
         auto = cqn.AutoSwitch(lambda *a: asked.append(a) or {"status": "switched"}, log=lambda *a: None)
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=time.time(), seat=SEAT,
                            label="worker One", retry_cmd=["true"], auto=auto)
         self.assertEqual(asked, [])

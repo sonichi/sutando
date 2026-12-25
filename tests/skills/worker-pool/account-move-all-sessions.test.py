@@ -1102,6 +1102,34 @@ class AdoptionEdges(Pool):
                 self.cycle()
                 self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
 
+    def test_an_enter_that_was_never_taken_is_said_as_that_and_not_typed_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 10
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.assertEqual(len(self.typed), 1)
+        self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
+        self.assertFalse(clh.left_continue(self.ws, self.session(W1)), "a continue standing there later is a person's")
+
+    def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
+        self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        seat = self.session(W1)
+        self.assertFalse(clh.left_continue(self.ws, seat))
+        self.send_code = 9
+        self.assertEqual(self.go()["result"], "unknown")
+        at = pam.continued_for(self.ws, W1)["at"]
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, None, now=at + 480), "the core's is its own")
+        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 7 * 3600))
+        self.assertTrue(clh.left_continue(self.ws, seat, removed=True, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertEqual(clh.main(["left-continue", "--workspace", str(self.ws), "--seat", seat]), 1)
+        self.assertEqual(self.go()["result"], "already", "its one continue stays spent")
+
     def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
         self.sign_in("B")
@@ -1248,6 +1276,39 @@ class AdoptionEdges(Pool):
         self.go()
         self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
 
+    def test_what_is_drawn_under_the_key_hint_is_not_part_of_the_menu(self):
+        wide = "  " + "status text " * 10
+        for under in (RULE + "❯ \n" + RULE + wide + "\n", wide + "\n"):
+            self.assertEqual(pam.menu_context(MENU + under), pam.menu_context(MENU), under[:20])
+        no_hint = MENU.replace("Enter to confirm · Esc to cancel\n", "")
+        self.assertNotIn(wide, pam.menu_context(no_hint + RULE + wide + "\n"), "a rule ends the panel too")
+        self.panes[self.session(W1)] = MENU + wide + "\n"
+        self.sign_in("B")
+        self.go()
+        self.assertEqual(self.escapes, [], "anything drawn under the hint means the rows are not holding the input")
+
+    def test_an_escape_not_sent_says_why_on_the_card_and_in_each_pass(self):
+        rows, around = ["❯ 1. a", "  2. b"], ["heading", "hint"]
+        ok = ["%1", "9", "0", "0", "0", "3", "4", "2", "5", "0"]
+        for want, args in {
+            "": (rows, around, ok),
+            "the menu was gone when it was read again": ([], [], []),
+            "tmux could not read the pane": (rows, around, []),
+            "choice 2 is not drawn as one screen row": (rows, around, ok[:6] + ["0"] + ok[7:]),
+            "line 1 around the menu is not drawn as one screen row": (rows, around, ok[:7] + ["0"] + ok[8:]),
+            "a running turn's line is on the screen": (rows, around, ok[:-1] + ["7"]),
+        }.items():
+            self.assertEqual(pam._undrawn(*args), want)
+        self.assertEqual(pam._undrawn(rows, [], ok), "", "the rows alone identify the menu")
+        self.panes[self.session(W1)] = MENU
+
+        def cannot_run(argv, **kw):
+            if argv[:1] == ["bash"]:
+                raise OSError("no bash")
+            return self.runner(argv, **kw)
+        self.assertEqual(pam.send_menu_escape(self.socket, self.session(W1), cannot_run),
+                         ("not-sent", "the key sender could not be run"))
+
     def test_a_menu_whose_heading_or_working_state_changed_before_dispatch_gets_no_key(self):
         # The numbered choices stay drawn where they were; only what surrounds them changes.
         heading = MENU.replace("What do you want to do?", "Allow this command to run?")
@@ -1275,7 +1336,6 @@ class AdoptionEdges(Pool):
         self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
 
     def test_a_heading_or_hint_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
-        # The choices stay drawn; the heading or key hint read is gone when the fence would be built.
         for name, after in (("heading", MENU.replace("What do you want to do?", "Allow this command to run?")),
                             ("key hint", MENU.replace("Enter to confirm · Esc to cancel", "Enter to confirm"))):
             with self.subTest(case=name):
@@ -1284,17 +1344,16 @@ class AdoptionEdges(Pool):
                 self.panes[self.session(W1)] = MENU
                 self.sign_in("B")
                 self.before_screen = lambda: self.panes.__setitem__(self.session(W1), after)
-                self.assertEqual(self.go()["result"], "menu")
-                self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
-                self.assertEqual(pam.continued_for(self.ws, W1), {})
+                self.go()
+                self.assertEqual(self.escapes, [])
 
-    def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_no_key(self):
+    def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_the_key(self):
         bare = "\n".join(pam.menu_rows(MENU)) + "\n"
         self.assertEqual((pam.stopped_at_limit(bare), pam.menu_context(bare)), ("menu", []))
         self.panes[self.session(W1)] = bare
         self.sign_in("B")
-        self.assertEqual(self.go()["result"], "menu")
-        self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
+        self.go()
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
 
     def test_only_a_live_numbered_menu_has_rows_to_fence(self):
         self.assertEqual(pam.menu_rows(""), [])
@@ -1507,8 +1566,18 @@ class RealMenuFence(unittest.TestCase):
         return (self.dir / "bytes").read_bytes()
 
     def test_escape_reaches_the_menu_still_drawn(self):
-        self.assertEqual(pam.send_menu_escape(self.sock, "w"), "sent")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w"), ("sent", ""))
         self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
+
+    def test_a_line_drawn_under_the_menu_gets_no_key_however_wide(self):
+        # Anything under the key hint (here a line wider than the 120-wide pane) means the rows are not holding the input.
+        shown = MENU + "  " + "status text " * 14 + "\n"
+        (self.dir / "other").write_text(shown)
+        (self.dir / "swap").touch()
+        self.wait(lambda: "status text" in pam.capture(self.sock, "w", subprocess.run))
+        self.assertEqual(pam.stopped_at_limit(pam.capture(self.sock, "w", subprocess.run)), "menu")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w")[0], "not-sent")
+        self.assertEqual((self.dir / "bytes").read_bytes(), b"")
 
     def test_a_screen_redrawn_in_place_with_the_same_metadata_gets_no_key(self):
         self.redrawn_before_the_send("ask again")
@@ -1532,7 +1601,7 @@ class RealMenuFence(unittest.TestCase):
                 self.wait(lambda: shows in pam.capture(self.sock, "w", subprocess.run))
                 seen.append(pam._screen(self.sock, "w", subprocess.run))
             return subprocess.run(argv, **kw)
-        self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), "not-sent")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w", runner), ("not-sent", "the key sender withheld it (exit 1)"))
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0], seen[1], "process, cursor and history size did not change with the screen")
         self.assertTrue(seen[0])

@@ -121,9 +121,9 @@ class SharedPolicyInSrc(unittest.TestCase):
 
     def test_refusal_rule(self):
         task = "id: t\nowner_mentioned: true\ntask: hi\n"
-        self.assertTrue(egress.owner_mention_result_refused_by_room(task, "tell Chi"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room(task, "[no-send]"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
+        self.assertTrue(egress.result_refused_by_room(task, "tell Chi"))
+        self.assertFalse(egress.result_refused_by_room(task, "[no-send]"))
+        self.assertFalse(egress.result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
 
     def test_instruction_lines(self):
         from policy.guardrail import owner_mention_lines
@@ -312,6 +312,11 @@ class OrphanSweepRefusesTheRoom(_DeliveryHarness):
             self.sweep("task-om-orphan3", "tell Chi", owner_mentioned="true")
         self.assertEqual(self.posts, [])
         self.assertTrue((rgb.RESULTS_DIR / "task-om-orphan3.txt").exists())
+
+    def test_aged_observed_result_is_not_recovered_into_the_room(self):
+        self.sweep("task-om-orphan4", "They picked Tuesday", mentions_you="false", watch_mode="observe")
+        self.assertEqual([p for p in self.posts if p[0] == "task-om-orphan4"], [("task-om-orphan4", "[no-send]", True)])
+        self.assertIn("They picked Tuesday", self.dm_file("task-om-orphan4").read_text())
 
     def test_aged_ordinary_result_is_still_recovered(self):
         self.sweep("task-om-orphan2", "late answer")

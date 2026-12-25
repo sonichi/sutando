@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import card_ask, card_words, connector_cards
+from .agent_triggers import read_only_message
 
 ANSWERED = "[no-send] the card answers\n"
 # A room is no place for a switch; anyone but the owner hears one line (card_words, shared with the core).
@@ -87,9 +88,11 @@ class Desk:
             self.publish(result_file, self.quoted(verdict.say) + "\n")
             return "card-refused"
         ask, _, words = said.strip().partition(" ")
+        if read_only_message(sent):
+            return ""       # a message that is only read asks this agent nothing
         if agent_card.owner_may_act(sent, dm_only=False) is not None:
             # Anyone else asking which account or model, or to switch, is answered here; other words go on.
-            return self.not_owner(sent, ask, said, result_file)
+            return self.not_owner(sent, said, result_file)
         if in_room(sent):
             return self.in_room(ask, said, result_file)
         if agent_card.owner_may_act(sent) is not None:
@@ -167,28 +170,32 @@ class Desk:
                 return "card-in-room"
         return ""
 
-    def not_owner(self, sent, ask, said, result_file) -> str:
+    def not_owner(self, sent, said, result_file) -> str:
         """A sender who is not the owner asking which account or model this agent is on, or asking it to switch
         (a slash command, a named pick, or the card words), in a room or a DM: one line, in their language,
         and no card. Team: the model's name for a model question, else that only the owner may switch or hear
-        about the account. Guest: to ask the owner. '' for any other words, and for any other sender."""
+        about the account. Guest: to ask the owner. '' for any other sender, and for a message that is more than
+        that one ask (card_words.lone_ask): it is the agent's, never answered here."""
         tier = sender_tier(sent)
-        said = said.strip()
+        said = card_words.lone_ask(said)
         if not tier or not said:
             return ""
+        ask, _, rest = said.partition(" ")
+        # "/model opus" is a request to switch; "/model is broken" is news for the agent.
+        slash = not rest.strip() or card_words.names_a_pick("use " + rest.strip())
         kinds, switch = set(), card_ask.names_a_pick(said)
         for card in self.cards:
             named = getattr(card, "named_in", None)
             asks = getattr(card, "asks", None)
-            if ask.lower() == card.ASK or (named and named(said)):
+            if (slash and ask.lower() == card.ASK) or (named and named(said)):
                 kinds.add(card.KIND)
                 switch = True
-            elif asks and asks(said):
+            elif asks and asks(said) and card_words.only_asks(said, request=True):
                 kinds.add(card.KIND)
-        kinds |= card_words.owner_only_kinds(said)     # any length: the account and model are not the model's to tell
+        kinds |= card_words.owner_only_kinds(said)
         if not kinds and not switch:
             return ""
-        switch = switch or card_ask.switches(said)
+        switch = switch or (card_ask.switches(said) and card_words.only_asks(said, request=True))
         told = tier == "team" and not switch and "model" in kinds
         line = card_words.not_owner_line(tier, kinds, switch, card_words.is_zh(said), self.model_name() if told else "")
         self.say_to_non_owner(result_file, self.quoted(line) + "\n")

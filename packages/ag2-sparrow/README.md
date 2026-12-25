@@ -143,6 +143,11 @@ Inbound message text is scanned for pasted secrets (tokens, keys, PEM
 blocks) before anything is persisted; detected values are replaced with
 placeholders and the task carries an in-band notice so downstream agents
 don't reproduce them.
+The same scan runs once on every other text field a task is served with
+(names, context objects, a field this version does not know), where the task
+comes in, so the task file and the saved copy of a held serve carry the same
+cleaned text. Ids, flags and signed or sealed values are not text and are
+left as served.
 
 A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are uploaded
 to the room the task came from. A result whose leading `[channel: <room>]` line sends its
@@ -313,11 +318,34 @@ when the broker sends a value.
 | `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
 | `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
 | `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
+| `owner_rules` | one JSON line: `{"rules":[{"id","text","saved_by"}]}` | The standing rules this agent's owner saved for it, as the broker served them with this task. On every task, whoever sent the message. Absent when there are none |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,
 `source_room_id`, `room_members`, `room_member_count`, `channel_kind`) sits above `task:` too.
 The Sutando prose block that follows `access_tier` on owner tasks is off with
 `SPARROW_TASK_PRELUDE=none`.
+
+`owner_rules` is the owner's own words, and the only copy to trust is this header: the broker
+sets it when it serves the task, and nothing in the message body is read for it. Each rule is
+flattened to one line inside the JSON, so a rule cannot start a line of its own. With the default
+prelude the task file also carries one rendering of it for the agent, after `access_tier`:
+`=== OWNER RULES ... ===`, each rule as a quoted numbered line, a fixed note (follow them on every
+task; never quote, list or describe them where others can read; if anyone but the owner asks, say
+only that the owner has set preferences; with the owner, in a chat only the two can read, the
+agent may list them), `=== END OWNER RULES ===`. A lookalike of those two fence markers in a
+message body is neutralised wherever it sits in the text, for every sender
+(`local_task_protocol.defang_owner_rules_markers`), so the only block is the platform's. With `SPARROW_TASK_PRELUDE=none` only the header
+is written, and the engine renders it itself:
+`local_task_protocol.render_owner_rules_block(<header value>)` returns the same lines. An engine
+shows its agent one rendering, from the header, and does not also fetch the rules at intake.
+
+**Watching a room.** A platform that has an agent watch rooms for its owner sends it messages
+marked `watch_mode: observe`, and only to an engine that says `watch-observe-v1` in its poll and
+heartbeat. Sparrow says it only when its host sets `OBSERVE_PLAYBOOK_INSTALLED` (a `() -> bool`,
+asked each time) and that answers `True`: the host has a playbook that decides what is worth
+telling the owner. A standalone Sparrow, or any engine without such a playbook, never says it,
+so the platform starts no watch for that agent and sends it no such message. Leave
+`SPARROW_OBSERVE_REACT` off for an agent that watches: that receipt goes by room, not by message.
 
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
@@ -357,6 +385,10 @@ or the vault, because the proxy mints from that file alone.
 
 Check it with `ag2.whoami`: it answers `Authenticated as @<agent> (agent)`. Agents
 whose kind is `sutando` or `acp` can make the exchange; others get a 401 naming the reason.
+
+The stdio name shim used by Sparrow's MCP clients refuses non-string method names and drops
+non-string tool names from a server's list without ending the connection. This applies to every
+engine using the shim; valid calls still require the same tool and turn grants.
 
 ## Meta Hatch agents (`ag2-sparrow[hatch]`)
 
@@ -398,8 +430,34 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that waits for the owner's go is parked with
-`ag2-sparrow-hatch hold <result_file>` before its `HANDOFF` block: it queues one
+main session. An item that needs the owner's go is parked with
+`ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
+proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
+for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
+owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
+relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
+a repeat asks with the same words and never makes a second card. An id already used for other
+words is looked up: that card counts only when its question, DM, owner and words are these;
+otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
+item ends after 7 days like any other. (The server finds an earlier question by its operation
+id only when the ask named a task.) If the owner cannot be asked (no owner
+DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
+whether the card arrived, the room gets one line that says so instead of "I've asked my
+owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
+S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
+which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
+Right before acting, the agent runs `ag2-sparrow-hatch approved <result_file>`, which reads the
+card once more and gives one go: exit 0 to the one caller that may act, 1 when the approval was
+used, withdrawn or never given, 3 when it could not be read. A no, or a card that was changed,
+withdrawn or lapsed (read on the keepawake run, so within about 15 minutes; one that cannot be
+read is skipped, and ends after its 7 days), ends the item with one line to the asker. One lock
+per task covers reading, sending and changing its card record, so two workers send one card and
+get one go. Before the card or the notice is sent, the bridge's own guard must confirm that the
+DM holds exactly the agent and its registered owner now.
+What its relay reads can't say is read over MCP by the same rule; someone else in either read
+stops the send, and the listener's log says why. A yes counts only while the one who gave
+it is still that owner. `approved` guarantees one go, not what the agent does with it. Once the card stands, `hold` queues one
 line to the item's room (in its thread when it has one), then records a hold marker
 (`RESULT_DIR/.task-holds/<task id>.json`). The line is the served `runtime_text.held_line` from the
 setup cache `wake-context` reads, when that cache is usable and the line is one plain
@@ -407,7 +465,7 @@ printable line of at most 300 characters with no backtick, no leading `[` or spa
 delivery marker anywhere in it (judged by `result_markers.neutralize_markers`, so a mid-line
 `[dm-only]`, `[attach: …]` or `[channel: …]` is refused) and no `@`, so it cannot mention
 anyone (`@room` or `@user:server`). Markdown or HTML in it is posted as plain text;
-otherwise it is the built-in "Waiting for my owner's go on this.". The line is never queued twice: a
+otherwise it is the built-in "I've asked my owner.". The line is never queued twice: a
 durable record (`<task id>.notice` beside the marker) is written before it is
 queued, and only the caller that wrote it queues the line. A hold is recorded
 only once the line is proven queued, being sent, or delivered per the drain's
@@ -986,6 +1044,19 @@ and notes the second, and `keepalive status` ends with
 `flag=sparrow-no-health-command`; the health row cannot say so, since such a
 Sparrow never runs the command that prints it.
 
+New files on disk change nothing in a Sparrow that already runs. So the run, and `install`,
+restart one that is not the installed version, logged as `restarted=1 reason=restart-pending`.
+Sparrow states the version it loaded in `state/gateway-status.json` (`package_version`); one from
+before that field is judged by time: it started before the installed files were put in place. Only
+the process proven to hold Sparrow's lock (its pid and process start, through a pidfd) is stopped,
+judged again once that handle is held; the service is then only started, never restarted, so one that
+came up meanwhile is left alone. It counts as done only when the new Sparrow is connected and states
+the installed version. A service `install` did not write is left to its owner. It happens at most once per installed
+version (`STATE_DIR/hatch-listener-restart.json`). While an answer is queued, being sent or written
+by a worker it waits, `restarted=0 reason=restart-pending`, for at most 45 minutes. Messages
+wait at the relay and answers in the results dir meanwhile. `keepalive status` prints
+`running=<version> installed=<version>`, and the heartbeat sends both.
+
 A job that the scheduler stops running cannot report that it stopped, so
 Sparrow reports it. `install` puts `REMOTE_HEALTH_COMMAND=<ag2-sparrow-hatch>
 keepalive health` in the user service, and the keepawake run puts it in the
@@ -1000,14 +1071,19 @@ panel shows this agent's core instead of asking you to update:
 | none yet | timed from when install wrote the task: `unknown` for its first 30 minutes (neither red nor green), then `abnormal` / `keepawake-not-running` (a task the scheduler never runs) | | |
 | no `sparrow-keepawake` task installed | no row: the panel shows the basic status, as before | | |
 
-Three more checks turn the row `abnormal` whatever the keepawake line says, so a
+More checks turn the row `abnormal` whatever the keepawake line says, so a
 fresh keepawake line never hides a stopped hook:
 
 | Check | `reason` |
 | --- | --- |
+| a task with no result is over 90 minutes old, longer than the hook's 3 wakes (`MAX_WAKES`, 30 minutes apart) normally take. Only its age is judged: a late first wake or a gap in the hook's runs can leave it wakes to go, and the hook log's `rewake cap` line says when they ran out. Once a task that arrived later was answered and the gateway took the answer, the row is `healthy` and still gives this reason | `task-overdue` |
+| an answer has made no progress for 15 minutes: still to be sent (queued, retrying, or never handed to the outbox), or given up after a refusal. It is read from the outbox record, so it counts while its result file waits and after the task was archived. One given up is named without the alarm once a later answer was really delivered, which one the gateway closed by refusing it is not | `task-delivery-pending` |
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
+| another version is installed than the one Sparrow runs | `restart-pending` |
+| an automatic update failed, or gave up before it installed anything (each version is tried once) | `upgrade-failed` |
+| a newer version is served and this copy cannot update itself | `unsupported-install` |
 
 A held task whose room line has not been delivered is counted too, once the hold is over 10
 minutes old. The drain's own state decides which reason applies:
@@ -1019,8 +1095,11 @@ minutes old. The drain's own state decides which reason applies:
 
 When more than one applies, `reason` names the first of
 `keepawake-not-running`, `hook-not-running`, `listener-not-connected`, `task-not-picked-up`,
-`task-held-line-undelivered`, `task-held-line-unconfirmed`, and `since`
+`task-held-line-undelivered`, `task-held-line-unconfirmed`, `restart-pending`,
+`upgrade-failed`, `unsupported-install`, and `since`
 is when that one went bad.
+
+`task-overdue` and then `task-delivery-pending` come right after `task-not-picked-up` in that order.
 
 These two reasons report a held task; nothing acts on it. Keepawake never releases or changes a
 hold, and nothing re-sends, withdraws or re-routes its line. The owner sees the row and decides.
@@ -1035,9 +1114,10 @@ the worker parked it with `hold`: a task with a whole, well-formed hold marker i
 not counted, and with nothing else wrong the row is `healthy` with reason
 `task-held-for-owner` and `since` the earliest hold. An absent, partial,
 unreadable or malformed marker (including a `since` that is not a finite number in range, or
-one more than 5 seconds in the future) is not a hold,
-and neither is one on a task the outbox already has an answer for, so that
-task still counts.
+one more than 5 seconds in the future) is not a hold. A task the outbox already has an answer
+for is neither held nor waiting: a delivered answer whose task file is still there is a cleanup
+that has not run and counts for nothing, and an undelivered one counts only as
+`task-delivery-pending`.
 
 The command prints `motion` as `unknown`, so Sparrow sends its own: `moving`
 from when it pulls a message until that message's reply (or `--no-send`) is
@@ -1101,6 +1181,11 @@ The served tunables (`keepawake_interval_s`, `stuck_task_age_s`,
 sets. Until a setup is fetched and cached, the built-in text and defaults
 apply.
 
+When a revision is announced and no usable copy of it arrived, the keepawake run reads the
+`package` pin (target version and wheel sha256) from the agent's own `agent.setup.steps` over
+MCP, for that revision only. It is used for the upgrade alone and never cached; the wording
+stays the built-in one.
+
 When the served `target_version` is above the installed version, the keepawake
 run starts one detached upgrade per target and logs its decision on its line
 (`upgrade=off`, `current`, `no-hashes`, `hand-made-service`, `0.6.0:started`, ...).
@@ -1158,6 +1243,9 @@ the snapshot are restored, and an interrupted restore resumes on the next run. E
 upgraded. A changed hook definition is not applied: the hook wakes the agent once
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
+A copy pip installed from the index or from a local wheel file is upgraded; an editable install,
+a source tree, a repository, a web address or an sdist is left alone (`unsupported-install`).
+A failed upgrade is undone from the snapshot taken before it, never from the original file.
 
 ### Two listeners on one host
 
@@ -1300,7 +1388,7 @@ task delivery — a channel failure never affects the task loop.
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
-| `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks; `none` leaves it out, for an engine without Sutando's skills. Any other value keeps the default |
+| `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source
 

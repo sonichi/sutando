@@ -16,7 +16,7 @@ import os
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason,
+from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason,
                     quote, HTTPError, URLError)
 from relations import RelationError, relation_fields
 import action as _action
@@ -206,6 +206,9 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         return _result(False, room_id=room_id, reason=f"stat failed: {e}")
     if size > MAX_BYTES:
         return _result(False, room_id=room_id, path=path, reason=f"file exceeds {MAX_BYTES} bytes")
+    refused = account_refusal(room_id, caption, files=(path,))
+    if refused:
+        return _result(False, room_id=room_id, reason=refused)
     try:
         with open(path, "rb") as f:
             content = f.read()
