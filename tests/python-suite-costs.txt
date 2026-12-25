@@ -138,7 +138,6 @@
 1 tests/agents-md-sync.test.py
 1 tests/agy-start-cli.test.py
 2 tests/anchored-edit.test.py
-0 tests/answer-format.test.py
 0 tests/app-checkwatcher-drain-before-wait.test.py
 0 tests/app-checkwatcher-ps-fallback.test.py
 1 tests/approval-covers-base.test.py
@@ -910,7 +909,6 @@
 0 tests/obsidian-mirror-task-id.test.py
 1 tests/onboarding-status-check.test.py
 0 tests/open-app-windows.test.py
-0 tests/open-sutando-ref-parse.test.py
 0 tests/openai-tts.test.py
 0 tests/orphan-result-routes.test.py
 0 tests/os-probes-swiftc-guard.test.py
