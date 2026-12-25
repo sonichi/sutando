@@ -126,6 +126,45 @@ class ProjectorTests(unittest.TestCase):
         # failed after landing. (The fake numbers successes only, hence $ev1.)
         self.assertEqual(self.send.sent[0]["dedupe_key"], self.send.sent[1]["dedupe_key"])
 
+    def test_a_card_whose_first_answer_was_cut_is_found_again_by_its_own_key_and_not_posted_twice(self):
+        """The relay posted the card and the answer never arrived; the card moved on before a retry.
+        The relay answers a repeated key with the first message, so the repeat gives the event id to
+        edit, and the room shows one card."""
+        posted = {}
+
+        class Relay:
+            cut = True
+
+            def __call__(self, payload):
+                if payload["op"] == "edit":
+                    posted[payload["event_id"]] = payload
+                    return {"ok": True, "event_id": payload["event_id"]}
+                eid = posted.setdefault(payload["dedupe_key"], {"event_id": f"$m{len(posted) + 1}"})["event_id"]
+                posted.setdefault(eid, payload)
+                if self.cut:
+                    self.cut = False
+                    raise ConnectionError("answer cut off")
+                return {"ok": True, "event_id": eid}
+        relay = Relay()
+        req = self.mgr.create(make_req())
+        with self.assertRaises(ConnectionError):
+            project(self.mgr, relay, ROOM)
+        self.mgr.cancel(req.id)
+        done = project(self.mgr, relay, ROOM)
+        self.assertEqual(len(done), 1)
+        messages = {k for k in posted if k.startswith("hitl:")}
+        self.assertEqual(messages, {f"hitl:{req.id}:1"}, "no second key was ever posted")
+        edited = posted[done[0][1]]
+        self.assertEqual(edited["extra_content"][WIRE_FIELD]["status"], "cancelled")
+        self.assertEqual(self.mgr.projection_target(req.id), done[0][1])
+
+    def test_a_card_never_cut_posts_once_and_is_then_edited_as_before(self):
+        req = self.mgr.create(make_req())
+        project(self.mgr, self.send, ROOM)
+        self.mgr.cancel(req.id)
+        project(self.mgr, self.send, ROOM)
+        self.assertEqual([p["op"] for p in self.send.sent], ["message", "edit"])
+
     def test_edit_target_survives_multiple_transitions(self):
         req = self.mgr.create(make_req())
         project(self.mgr, self.send, ROOM)

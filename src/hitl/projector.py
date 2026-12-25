@@ -121,6 +121,30 @@ def _status(exc: BaseException) -> Optional[int]:
     return code if isinstance(code, int) else None
 
 
+def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, payload: Dict,
+                target: Optional[str]) -> Optional[str]:
+    """The event id to edit for `req`, which may be one this process never heard of. The first post
+    of a card is tried under its own key: when its answer was cut off and the card moved on before
+    a retry, that key is still the card on screen, and the relay answers a repeated key with the
+    first message and posts no second one. Repeating it gives that event id to edit; nothing is
+    recorded about a post until it is made, so a card never posted is simply posted by the repeat."""
+    if target:
+        return target
+    ledger = manager.store.projection(req.id)
+    tried = ledger.get("posted_revision")
+    if not isinstance(tried, int):
+        manager.record_notice(req.id, {"posted_revision": req.revision})
+        return None
+    if tried >= req.revision:
+        return None
+    first = send(wire_safe({**payload, "dedupe_key": f"hitl:{req.id}:{tried}", "op": "message"}))
+    event_id = str(first.get("event_id") or "") if isinstance(first, dict) else ""
+    if not event_id:
+        return None
+    manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"]})
+    return event_id
+
+
 def _send_card(send: Sender, payload: Dict, target: Optional[str]) -> Tuple[Dict, bool]:
     """Send one card revision -> (answer, created). An EDIT the relay answers 404 for has a
     target this homeserver does not hold, so the revision is sent again as a new card; a 404
@@ -255,6 +279,7 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
             "extra_content": {WIRE_FIELD: req.to_wire()},
         }
         try:
+            target = _first_card(manager, send, req, payload, target)
             answer, created = _send_card(send, payload, target)
         except Exception as e:  # noqa: BLE001 — classified; anything not this card's re-raises
             code = _refusal_code(e)

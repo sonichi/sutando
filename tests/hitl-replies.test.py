@@ -321,6 +321,30 @@ class ReplyHandlerTests(unittest.TestCase):
         self.assertEqual(self.mgr.get(self.req.id).status, "pending")
         self.assertEqual(sum("rejected" in l for l in self.logs), 2)
 
+    def test_the_same_tap_delivered_again_or_pressed_again_after_the_agent_acted_is_not_a_refusal(self):
+        self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
+        self.assertEqual((self.h.last_outcome, self.mgr.get(self.req.id).status), ("applied", "in_progress"))
+        for label, eid, finish in (("delivered again", "$e1", False), ("pressed again", "$e2", False),
+                                   ("pressed after it resolved", "$e3", True)):
+            with self.subTest(label):
+                if finish:
+                    self.mgr.resolve(self.req.id)
+                self.h.offer(event(reply_for(self.req, "allow"), eid=eid))
+                self.assertEqual(self.h.last_outcome, "duplicate", "quiet, not rejected")
+                self.assertEqual(self.h.last_reason, "")
+        self.assertFalse(any("rejected" in l for l in self.logs))
+
+    def test_another_button_after_the_agent_acted_or_a_cancelled_card_is_still_a_refusal(self):
+        self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
+        self.h.offer(event(reply_for(self.req, "deny"), eid="$e2"))
+        self.assertEqual(self.h.last_outcome, "rejected")
+        other = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="again", guard="hook:xyz",
+            actions=[Action(id="allow", kind="allow_once", label="Allow")]))
+        self.mgr.cancel(other.id)
+        self.h.offer(event(reply_for(other, "allow"), eid="$e3"))
+        self.assertEqual(self.h.last_outcome, "rejected")
+
     def test_unknown_action_and_unknown_requirement_are_rejected(self):
         self.h.offer(event(reply_for(self.req, "nope")))
         self.assertEqual(self.mgr.get(self.req.id).status, "pending")
