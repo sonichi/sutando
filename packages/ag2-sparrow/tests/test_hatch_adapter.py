@@ -1010,7 +1010,7 @@ class HookTimeBudget(Base):
             self.fail(f"the hook outlived its {step}s step bound: the child survived SIGTERM")
         self.assertLess(time.monotonic() - start, step + 5)
         self.assertIn("SILENT", self.events_list())
-        self.assertTrue(wait_exited(int(pid_file.read_text())), "the child survived its SIGKILL")
+        self.assertTrue(wait_exited(int(pid_file.read_text())), "the child survived its SIGKILL")  # pragma: no cover - run by the publish job, which measures nothing
         self.assertTrue(self.lock_is_free())
 
     def test_a_child_that_outlives_the_hook_does_not_hold_its_lock(self):
