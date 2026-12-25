@@ -100,6 +100,8 @@ class Report:
         kept = _load(self.path) if self.path else {}
         if kept.get("runtime") == runtime:
             self.held.update({k: kept[k] for k in self.held if k in kept})
+        elif kept:
+            _remove(self.path)          # another runtime's: nothing of it is this one's to carry
         self._at = 0.0
 
     def _tell(self, confirm: bool = False, **changes) -> None:
@@ -182,6 +184,27 @@ def _model_id(value: Any) -> Optional[str]:
     mid = re.sub(r"[^A-Za-z0-9._+\[\]-]+", "-", value.strip())
     mid = re.sub(r"^[^A-Za-z0-9]+", "", mid)[:64]
     return mid if mid and _MODEL_ID.fullmatch(mid) else None
+
+
+def _remove(path) -> None:
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def runtime_of(command: str) -> Optional[str]:
+    """The runtime whose connector writes a report, named by its install command; None for a command that writes none."""
+    m = re.fullmatch(r"ag2-sparrow-([a-z0-9]+)-local", str(command))
+    return m.group(1) if m else None
+
+
+def drop_other_runtimes(state_dir, command: str) -> None:
+    """The shared installer, connecting `state_dir` for `command`: a report another runtime left there is removed."""
+    path = Path(str(state_dir)) / FILE
+    kept = _load(path)
+    if kept and kept.get("runtime") != runtime_of(command):
+        _remove(path)
 
 
 def profile(report: dict, now: float) -> Optional[dict]:

@@ -222,6 +222,43 @@ class Reading(Base):
         self.write(model=self.MODEL, email="owner@example.com", at=int(self.now), signin_at=int(self.now + 20))
         self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
 
+    def test_a_new_connector_takes_away_what_another_runtime_left_before_its_first_word(self):
+        left = {"at": int(self.now), "model": {"id": "gpt-5.5", "name": "GPT-5.5"}, "email": "owner@example.com",
+                "signin_at": int(self.now), "quota": {"status": "ok", "checked_at": int(self.now), "windows": [
+                    {"label": "5-hour", "used_pct": 40.0, "resets_at": None}]}}
+        for old, new in (("codex", "antigravity"), ("antigravity", "codex")):
+            with self.subTest(new=new):
+                self.write(runtime=old, **left)
+                self.assertIsNotNone(self.blocks()[0], "the old one is read until then")
+                rr.Report(self.state, new)
+                self.assertEqual(self.blocks(), (None, None))
+
+    def test_a_connector_started_again_keeps_its_own_report(self):
+        self.write(runtime="codex", at=int(self.now), model={"id": "gpt-5.5", "name": "GPT-5.5"})
+        rr.Report(self.state, "codex")
+        self.assertEqual(self.blocks()[0]["model"]["id"], "gpt-5.5")
+
+    def _connect(self, command):
+        """The shared installer's wiring of this state folder for the runtime `command` installs."""
+        from ag2_sparrow import connect_bridge as cb, connect_common as cm
+        cfg = {"BRIDGE_STATE_DIR": str(self.state)}
+        with mock.patch.object(cm, "work_root", return_value=str(self.root)), \
+                mock.patch.object(cb, "launch_env", return_value=({}, "")), \
+                mock.patch.object(cb, "bridge_owner", return_value=None), \
+                mock.patch.object(cm, "pending_start", return_value=None), \
+                mock.patch.object(cb, "_declare", return_value=""):
+            return cb.wire_bridge(cfg, command, None)
+
+    def test_connecting_the_state_folder_for_another_runtime_removes_the_report_and_the_same_runtime_keeps_it(self):
+        path = self.write(runtime="codex", at=int(self.now), model={"id": "gpt-5.5", "name": "GPT-5.5"})
+        self.assertEqual(self._connect("ag2-sparrow-codex-local"), "")
+        self.assertTrue(path.exists(), "connected again for the same runtime")
+        for command in ("ag2-sparrow-openclaw", "ag2-sparrow-antigravity-local"):
+            with self.subTest(command):
+                path = self.write(runtime="codex", at=int(self.now), model={"id": "gpt-5.5", "name": "GPT-5.5"})
+                self.assertEqual(self._connect(command), "")
+                self.assertFalse(path.exists())
+
     def test_an_address_confirmed_at_every_turn_is_still_sent_on_the_second_day(self):
         report = rr.Report(self.state, "antigravity", clock=lambda: self.now)
         for turn in range(4):                       # one turn every 20 hours, told as report_turn does

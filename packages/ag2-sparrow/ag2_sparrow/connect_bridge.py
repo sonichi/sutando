@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import _dirs, agent_identity, connect_common as cm, gateway_credential_sources as _sources
+from . import _dirs, agent_identity, connect_common as cm, gateway_credential_sources as _sources, runtime_report
 from .bounded_file_read import read_regular
 
 # Who runs the agent's bridge: this install's own unit, a host supervisor from a declaration, or
@@ -555,6 +555,7 @@ def wire_bridge(cfg: dict, command: str, bridge: cm.Shape) -> str:
     if problem:
         return problem
     bridge_state(cfg).mkdir(parents=True, exist_ok=True)
+    runtime_report.drop_other_runtimes(bridge_state(cfg), command)
     # Inside an install, the bridge starts only once its session holds the root (cm.await_started).
     pending = cm.pending_start(bridge_owner(bridge, command))
     if mode != UNIT:
