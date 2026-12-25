@@ -167,6 +167,25 @@ def report_window(record: Any, kind: str, now: Optional[float] = None,
     return _lane(rep.get(kind), at) if rep else None
 
 
+def _week_read_at(record: dict) -> Optional[float]:
+    """When the record's 7-day figure was read: its reply's time when a reply dated it, else its check."""
+    item = (record.get(quota_record.REPLY_DATED) or {}).get("7d") \
+        if record.get(quota_record.DATED_BY) == quota_record.DATED_BY_REPLY else None
+    at = qa.parse_when(item.get("at")) if isinstance(item, dict) else None
+    return at if at is not None else qa.parse_when(record.get("last_checked"))
+
+
+def _fresher_week(record: dict, win: Optional[dict], at: float, since: Optional[float]) -> Optional[dict]:
+    """The 7-day window: the fresh usage report's all-model week when it was read after the record's own
+    figure, else that figure."""
+    rep = report_window(record, "weekly_all", at, since)
+    read = _own_report(record, at)[1] if rep is not None else None
+    if rep is None or read is None:
+        return win
+    held = _week_read_at(record) if win is not None else None
+    return rep if held is None or read > held else win
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -194,6 +213,8 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
         win = _window(record, short)
         if win is not None:
             windows[name] = win
+    if (week := _fresher_week(record, windows.get("seven_day"), at, since)) is not None:
+        windows["seven_day"] = week
     if "five_hour" not in windows and (session := report_window(record, "session", at, since)) is not None:
         windows["five_hour"] = session
     if not windows:

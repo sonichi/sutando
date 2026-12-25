@@ -354,6 +354,18 @@ class Projection(unittest.TestCase):
         self.assertEqual(qs.project(_record(five=False), now=T0 + 60)["five_hour"]["used_pct"], 33.0)
         self.assertNotIn("five_hour", qs.project(_record(five=False), now=T0 + 7200))
 
+    def test_the_week_is_the_fresher_of_a_reply_dated_figure_and_the_report(self):
+        rec = _record()
+        rec["usage_report"]["weekly_all"] = {"used_pct": 36.0, "resets_at": qr.iso(T0 + 86400)}
+        rec.update(utilization_7d=0.99, dated_by="reply", last_checked=qr.iso(T0 - 45000))
+        rec["reply_dated"] = {"7d": {"utilization": 0.99, "resets_at": qr.iso(T0 + 86400), "at": qr.iso(T0 - 45000)}}
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"], {"used_pct": 36.0, "resets_at": int(T0 + 86400)})
+        rec["reply_dated"]["7d"]["at"] = qr.iso(T0 + 30)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"]["used_pct"], 99.0)
+        rec["reply_dated"]["7d"]["at"] = qr.iso(T0 - 45000)
+        self.assertEqual(qs.project(rec, now=T0 + 1801)["seven_day"]["used_pct"], 99.0, "a stale report is not shown")
+        self.assertEqual(qs.project(rec, now=T0 + 60, since=T0 + 30)["seven_day"]["used_pct"], 99.0)
+
     def test_a_lane_change_is_a_move(self):
         a = qs.project(_record(), now=T0 + 60, scoped=True)
         b = json.loads(json.dumps(a))
