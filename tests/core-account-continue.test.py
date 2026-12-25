@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -425,6 +426,40 @@ class CoreContinue(unittest.TestCase):
         kept = json.loads((self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).read_text())
         self.assertEqual((kept["state"], kept["removed"]), ("unknown", True))
         self.assertFalse(clh.left_continue(self.ws), "one standing there now is a person's")
+
+    def test_a_continue_nobody_saw_taken_is_sent_once_more_while_the_core_stands_there(self):
+        for outcome, removed in ((125, False), (10, True), (subprocess.TimeoutExpired("send", 60), False)):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.tick(BANNER)
+                self.sign_in("B")
+                self.outcome = outcome
+                self.tick(BANNER)
+                self.assertEqual((self.claim()["state"], bool(self.claim().get("removed"))), ("unknown", removed))
+                self.outcome = None
+                self.tick(BANNER)
+                self.assertEqual((len(self.calls), self.typed), (1, []), "it gets a moment to answer")
+                (self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).write_text(json.dumps(
+                    {**self.claim(), "unknown_at": time.time() - clh.CONTINUE_AGAIN_S}))
+                self.tick(BANNER.replace("❯ \n", "❯ my own words\n"))
+                self.assertEqual(self.typed, [], "not beside anything in the box")
+                self.assertNotIn("again", self.claim())
+                self.tick(BANNER)
+                self.assertEqual((self.typed, self.claim()["state"], self.claim()["again"]), (["continue"], "sent", True))
+                (self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).write_text(json.dumps({**self.claim(), "state": "unknown", "at": 1.0}))
+                for pane in (BANNER, LOGIN_STOPPED):
+                    self.tick(pane)
+                self.assertEqual(self.typed, ["continue"], "never a third")
+
+    def test_a_running_turn_does_not_vouch_for_a_word_that_still_stands_in_the_box(self):
+        self.tick(BANNER)
+        self.sign_in("B")
+        self.outcome = 125
+        self.tick(BANNER)
+        self.tick(WORKING.replace("❯ \n", "❯ continue\n"))
+        self.assertEqual(self.claim()["state"], "unknown", "so its monitor still knows it for ours and takes it out")
+        self.tick(WORKING)
+        self.assertEqual(self.claim()["state"], "sent")
 
     def test_two_monitors_settling_an_unknown_send_at_once_tell_the_owner_once(self):
         self.sign_in("B")

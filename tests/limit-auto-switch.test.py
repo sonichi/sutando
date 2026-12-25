@@ -1573,6 +1573,21 @@ class Monitor(Base):
         self.assertFalse(core_limit_hold.left_continue(self.ws))
         with mock.patch.object(M, "_pg_deliver", side_effect=AssertionError("typed by the person, never touched")):
             self.assertFalse(step())
+        # Not at a limit: taken out as well, however old the record, once it has stood there so long that nobody is typing it.
+        kept.write_text(json.dumps({"key": "k:1", "at": M.time.time() - 9 * 3600, "state": "unknown", "told": True}))
+        idle, stood, sent[:] = "● Done.\n" + pane.format(said="fine", box="{box}"), {}, []
+
+        def later(at, box="continue"):
+            shown = idle.replace("{box}", box)
+            return M.left_continue_step(self.ws, "/s.sock", "sutando-core", shown, "claude", None, styled=shown, stood=stood, now=at)
+        with mock.patch.object(M, "_pg_deliver", side_effect=lambda *a, **k: deliver(*a, code=5, **k)):
+            self.assertEqual([later(at) for at in (100.0, 130.0, 159.0, 160.0, 161.0, 219.0, 220.0)], [False] * 7)
+            self.assertEqual(len(sent), 2, "not at every look when the sender cannot")
+        with mock.patch.object(M, "_pg_deliver", side_effect=deliver):
+            self.assertFalse(later(230.0, "continue the report"))
+            kept.write_text(json.dumps({"key": "k:1", "at": M.time.time(), "state": "unknown"}))
+            self.assertEqual([later(at) for at in (240.0, 299.0, 300.0, 400.0, 500.0)], [False, False, True, False, False], "once")
+            self.assertEqual(len(sent), 3)
 
 
 class WorkerWatcher(unittest.TestCase):

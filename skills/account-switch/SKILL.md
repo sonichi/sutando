@@ -326,7 +326,8 @@ Claude core's switch is made, the card also starts the worker pool's pass
 (`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
 and its outcome adds one sentence saying so. The pool keeps one card, "Moving sessions to the new
 account". With no stored sign-in file nothing restarts: each session "will use the new account from its
-next request", and a worker stopped at its usage limit is sent "continue" once. With one, the card says
+next request", and a worker stopped at its usage limit is sent "continue" once (once more if
+nobody saw it taken and the worker still stands there); the card closes when each has gone on. With one, the card says
 why and the pool falls back to restarting each worker that shares the core's folder into its own
 conversation once its turn and background work have ended ("Move now" for background work). Nothing
 claims a session is on the new account before a launch record shows it. Codex workers and workers with

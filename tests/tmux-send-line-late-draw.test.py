@@ -50,12 +50,19 @@ def draw():
     top += ["✳ Thinking… (2s · esc to interrupt)"] if turn else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
     if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if turn else [])
-    rows = top + model + [RULE, "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
-    sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows) + "\x1b[%d;%dH" % (len(top + model) + 2, 3 + len(text)))
+    rows = top + model + ["  a line of work"] * (int(time.time() * 2) % 3 if say.get("moves") else 0) + [RULE, "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
+    prompt = len(rows) - 2
+    if say.get("helpers"):          # as with running helpers: clocks, token counts and the length of the list change all the time
+        n = int(time.time() * 5)
+        rows += ["", "  ⏺ main"] + ["  ◯ general-purpose  waiting on %d shells · Rebase a branch      %dm %ds · ↓ %d.%dk tokens" % (n % 7, i, n % 60, n % 900, n % 10) for i in range(2 + n % 4)] + ["  ↓ %d more" % (n % 5)]
+    if say.get("below") == "banner": rows.insert(-1 - (len(rows) - prompt - 2 if say.get("helpers") else 0), "  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel")
+    rows += {"banner": [], "picker": ["", " Select a worker", "   1. one", "   2. two", " Enter to confirm · Esc to cancel"], None: []}[say.get("below")]
+    sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows) + "\x1b[%d;%dH" % (prompt, 3 + len(text)))
     sys.stdout.flush()
 draw(); open(d + "/up", "w").close()
 while True:
-    wait = min([max(0, t - time.time()) for t in (due, pending, redraw) if t], default=None)
+    alive = say.get("helpers") or say.get("moves")
+    wait = min([max(0, t - time.time()) for t in (due, pending, redraw, alive and time.time() + 0.15) if t], default=None)
     if select.select([0], [], [], wait)[0]:
         for ch in os.read(0, 1024).decode().replace("\x1b[B", "\x0e").replace("\x1bOB", "\x0e"):
             if models and ch == "\x0e": down += 1; continue
@@ -93,6 +100,7 @@ while True:
     if redraw and say.get("frozen"): redraw = None
     if due is not None and time.time() >= due:
         draw(); due = None
+    elif alive and due is None and not redraw: draw()
 '''
 
 
@@ -186,6 +194,37 @@ class LateDraw(unittest.TestCase):
                 self.pane(draft=draft)
                 self.assertEqual(self.send("--clear-own"), rc, self.said)
                 self.assertEqual((self.box(), self.got("enters")), (left, ""))
+
+    def test_running_helpers_whose_clocks_tick_do_not_keep_our_word_in_the_box(self):
+        for more, ignore, sent in (({}, 99, (10, "", "xxx")), ({"moves": True}, 1, (0, "continue\n", "xx"))):
+            with self.subTest(more):
+                self.pane(draft="continue", helpers=True, **more)
+                self.assertEqual(self.send("--clear-own"), 0, self.said)
+                self.assertEqual((self.box(), self.got("enters")), ("", ""))
+                self.pane(ignore=ignore, helpers=True, **more)      # an Enter not taken is seen as that
+                self.assertEqual((self.send(), self.got(), self.got("enters")), sent, self.said)
+                self.assertEqual(self.box(), "")
+
+    def test_the_banner_of_a_limit_it_waits_out_does_not_keep_our_word_in_the_box_either(self):
+        self.pane(draft="continue", below="banner", helpers=True)
+        self.until(lambda: "Continuing automatically" in self.screen())
+        self.assertEqual((self.send("--clear-own"), self.box()), (0, ""), self.said)
+
+    def test_nothing_is_pressed_with_a_picker_below_or_other_text_in_the_box_and_it_says_why(self):
+        for draft, more, why in (("continue", {"below": "picker"}, "a dialog stands below it"),
+                                 ("continue", {"below": "picker", "helpers": True}, "a dialog stands below it"),
+                                 ("continue the report", {"helpers": True}, "does not hold exactly 'continue'"),
+                                 ("Continue", {"helpers": True}, "does not hold exactly 'continue'"), ("", {}, "does not hold exactly 'continue'")):
+            with self.subTest(draft=draft, **more):
+                self.pane(draft=draft, **more)
+                self.assertEqual(self.send("--clear-own"), 5)
+                self.assertIn(why, self.said)
+                self.assertEqual((self.box(), self.got("enters")), (draft, ""))
+        self.pane(draft="continue")
+        subprocess.run(["tmux", "-S", self.sock, "copy-mode", "-t", self.SEAT], check=True)
+        self.assertEqual(self.send("--clear-own"), 5)
+        self.assertIn("it is not in focus", self.said)
+        self.assertEqual(self.box(), "continue")
 
     def switch(self, record):
         """switch-model.sh to haiku on this pane, with `record` as what is kept of the core's continue."""

@@ -1927,5 +1927,39 @@ class HourWindowLimitWording(unittest.TestCase):
                 self.assertFalse(pg.limit_line(line))
 
 
+class DialogBelow(unittest.TestCase):
+    """What stands under the input box: its own chrome may change as it likes, a dialog may not be there."""
+
+    BOX = "─" * 60 + "\n❯ continue\n" + "─" * 60 + "\n"
+    CHROME = ("  Opus 5.6 · 5h 18%% · 7d 38%%\n  ⏵⏵ bypass permissions on · %d background tasks · ↓ to manage\n\n"
+              "  ⏺ main\n  ◯ general-purpose  waiting on %d shells · Rebase 2. a branch   4m %ds · ↓ %d.5k tokens\n  ↓ %d more\n")
+
+    def test_the_chrome_whatever_its_numbers_is_no_dialog(self):
+        for n in (1, 2, 30, 59):
+            for chrome in (self.CHROME % (n, n, n, n, n), "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n",
+                           "  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n  ⏵⏵ bypass permissions on\n"):
+                self.assertIsNone(pg.dialog_below(self.BOX + chrome, pg.CLAUDE, 100), chrome)
+
+    def test_a_dialog_below_it_is_one_with_or_without_a_key_hint(self):
+        for dialog in (" Pick one\n   1. Opus\n   2. Haiku\n Enter to confirm · Esc to cancel\n", "  ╭ Select a model ╮\n  › 1. Opus\n",
+                       "  Delete it? (y/n)\n", "  │ Really? │\n",
+                       "  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n  2. Add funds\n  Enter to confirm · Esc to cancel\n"):
+            for chrome in ("", self.CHROME % (1, 1, 1, 1, 1)):
+                why = pg.dialog_below(self.BOX + chrome + dialog, pg.CLAUDE, 100)
+                self.assertIsNotNone(why, dialog)
+                if "❯" not in dialog:       # its marked row is read as the prompt: no frame below that one
+                    self.assertIn("a dialog stands below it", why)
+
+    def test_a_box_cut_off_by_the_screen_is_not_read(self):
+        for capture in ("❯ continue\n", "no prompt at all\n"):
+            self.assertEqual(pg.dialog_below(capture, pg.CLAUDE, 100), "its frame is not on the screen")
+
+    def test_the_command_says_why_and_exits_by_it(self):
+        for below, code, said in (("", 0, ""), ("  Delete it? (y/n)\n", pg.EXIT_UNSAFE, "a dialog stands below it (unlisted)\n")):
+            with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + below), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(["dialog-below", "--runtime", "claude", "--width", "100"]), code)
+            self.assertEqual(out.getvalue(), said)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1456,11 +1456,24 @@ def observe_session_switch(workspace: Path, seat: Optional[str] = None,
         return None
 
 
+# A continue nobody saw taken is looked at again this long after it was typed.
+CONTINUE_AGAIN_S = 20.0
+
+
+def continue_again(rec, now: Optional[float] = None, stopped_line: bool = False) -> bool:
+    """Whether a session that stands stopped at an empty input box may be sent the continue of record `rec` once more:
+    nobody saw it taken, or (`stopped_line`) the CLI still shows below its last turn that it stopped for the change, so
+    that none ran since. Once per switch: a second one is never followed by a third."""
+    now = time.time() if now is None else now
+    return bool(isinstance(rec, dict) and not rec.get("again") and (rec.get("state") == "unknown" or (stopped_line and rec.get("state")))
+                and now - float(rec.get("unknown_at") or rec.get("at") or 0) >= CONTINUE_AGAIN_S)
+
+
 def claim_account_continue(workspace: Path, now: Optional[float] = None,
                            stopped_line: bool = False) -> Optional[str]:
     """The switch key to send the core's one "continue" for, claimed, else None: its folder's sign-in
     switched (switch_due), the folder holds no stored sign-in file, and no continue was claimed for
-    that switch yet. A claim that cannot be recorded is None."""
+    that switch yet, or one that is due again (continue_again). A claim that cannot be recorded is None."""
     switch = observe_session_switch(workspace, None, now)
     if not switch_due(switch, now, stopped_line) or stored_signin(_launch_config_dir()):
         return None
@@ -1471,14 +1484,16 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
                 done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 done = {}
-            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
+            same = isinstance(done, dict) and done.get("key") == key
+            if same and not continue_again(done, now, stopped_line) or isinstance(done, dict) and _newer_switch(done.get("key"), key):
                 return None
             # The switch lock is held through the claim write, so no switch is recorded between them.
             with _state_lock(workspace, SWITCH_FILE):
                 if not _current_switch(workspace, key):
                     return None
                 # An earlier word nobody saw taken may still stand in the box: a send refused for it gives its record back.
-                left = {"before": done} if isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
+                left = {"before": done} if same or isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
+                left.update({"again": True} if same else {})
                 write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
                                                      "state": "claimed", **left}, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -1488,8 +1503,6 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
 
 # A worker seat's own record of its one continue; its writer is the pool's account move.
 SEAT_CONTINUE_FILE = "account-move-continue.json"
-# A continue nobody saw taken can stand in an input box this long and still be put down to its record.
-LEFT_CONTINUE_S = 6 * 3600.0
 # How a continue typed and never seen taken is recorded; a later switch of the account changes the word, not the box.
 LEFT_STATES = ("unknown", "superseded")
 
@@ -1497,14 +1510,14 @@ LEFT_STATES = ("unknown", "superseded")
 def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = False,
                   now: Optional[float] = None, older_than: float = 0.0) -> bool:
     """Whether the account-switch continue typed for the core (or worker `seat`) may still stand in its input box:
-    recorded within LEFT_CONTINUE_S, never seen taken, not removed since. `removed` records that it was taken out."""
+    typed, never seen taken, and not removed or seen gone since, however long ago. `removed` records that it was taken out."""
     now = time.time() if now is None else now
     try:
         name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
         with _state_lock(workspace, name):
             rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
             if not isinstance(rec, dict) or rec.get("state") not in LEFT_STATES or rec.get("removed") \
-                    or not older_than <= now - float(rec.get("at") or 0) <= LEFT_CONTINUE_S:
+                    or now - float(rec.get("at") or 0) < older_than:
                 return False
             if removed:
                 write_status(name, {**rec, "removed": True}, workspace=Path(workspace))
@@ -1537,7 +1550,7 @@ def _newer_switch(held, key: str) -> bool:
 
 def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
-    "unknown" keep the claim (an unknown one is never typed again; "removed" is one taken out again), "refused" gives it back so the
+    "unknown" keep the claim (an unknown one is typed once more at most; "removed" is one taken out again), "refused" gives it back so the
     next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):

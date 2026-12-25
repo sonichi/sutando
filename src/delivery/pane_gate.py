@@ -375,6 +375,36 @@ def gate_evidence(tail: str, styled_tail: Optional[str] = None,
     return "\n".join(kept)
 
 
+def _newer_gate(newer: str, adapter: RuntimeAdapter) -> Optional[str]:
+    """The dialog or picker drawn in `newer`, the rows below a composer line; None when they hold none."""
+    menu_gates = slash_menu_gate_rows(newer, adapter=adapter)
+    newer = gate_evidence(newer, adapter=adapter)
+    if not newer or not adapter.await_hint.search(newer):
+        return "unlisted" if menu_gates else None
+    for kind, rx in adapter.gate_signatures:
+        if rx.search(newer):
+            return kind
+    # An await hint we cannot name is an UNRECOGNISED dialog, not the absence of one.
+    # Falling through to "no gate" let a stale empty composer vouch for a live dialog.
+    return "unlisted"
+
+
+# What a dialog or picker looks like even without a key hint: a numbered choice, a drawn box, a yes/no question.
+_DIALOG_SHAPE = re.compile(r"^\s*(?:[❯›»>]\s*)?\d{1,2}[.)]\s+\S|^\s*[╭╰┌└│┃]|[(\[]y/n[)\]]", re.I | re.M)
+
+
+def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optional[str]:
+    """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
+    below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
+    whose clocks, counters and list of helpers change all the time and say nothing."""
+    if not composer_frame_visible(capture, adapter):
+        return "its frame is not on the screen"
+    # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
+    below = "\n".join(ln for ln in after_prompt(capture, adapter, width).splitlines() if not LIMIT_WAIT.search(ln))
+    kind = _newer_gate(below, adapter) or ("unlisted" if _DIALOG_SHAPE.search(below) else None)
+    return f"a dialog stands below it ({kind})" if kind else None
+
+
 def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeAdapter) -> Optional[str]:
     """The gate kind holding the pane, or None. An empty composer at the bottom means no
     dialog owns the input -- UNLESS a gate has appeared BELOW that composer line since it
@@ -389,16 +419,7 @@ def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeA
         footer_hits = list(adapter.idle_ready.finditer(tail))
         beyond_footer = tail[footer_hits[-1].end():] if footer_hits else ""
         newer = "\n".join(part for part in (following, beyond_footer) if part.strip())
-        menu_gates = slash_menu_gate_rows(newer, adapter=adapter)
-        newer = gate_evidence(newer, adapter=adapter)
-        if not newer or not adapter.await_hint.search(newer):
-            return "unlisted" if menu_gates else None
-        for kind, rx in adapter.gate_signatures:
-            if rx.search(newer):
-                return kind
-        # An await hint we cannot name is an UNRECOGNISED dialog, not the absence of one.
-        # Falling through to "no gate" let a stale empty composer vouch for a live dialog.
-        return "unlisted"
+        return _newer_gate(newer, adapter)
     styled = "\n".join(_tail_lines(capture))
     menu_gates = slash_menu_gate_rows(tail, styled, adapter)
     tail = gate_evidence(tail, styled, adapter)
@@ -923,7 +944,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "safe"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
@@ -1063,6 +1084,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "after":
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
+    if a.cmd == "dialog-below":
+        why = dialog_below(_read_stdin(), adapter, a.width)
+        if why:
+            print(why)
+        return EXIT_UNSAFE if why else 0
     if a.cmd == "limit-holds":
         text = _read_stdin()
         if a.staged is not None:

@@ -897,7 +897,7 @@ class Adoption(Pool):
         self.cycle()
         self.assertEqual(self.continues(), [(self.session(W1), "continue",
                                              ("--refuse-if-pending", "--require-stopped"))])
-        self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
+        self.assertEqual(self.row(W1), "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
         for _ in range(4):  # still on the banner: it is not typed again
             self.cycle(advance=900.0)
         self.assertEqual(len(self.continues()), 1)
@@ -1018,8 +1018,13 @@ class Adoption(Pool):
         self.sign_in("B")
         self.assertEqual(self.cycle()["result"], "carded")
         self.send_code = None
+        self.assertEqual(self.cycle()["result"], "updated")
+        self.assertFalse(self.card().terminal, "sent, and still standing at its limit: not resolved")
+        self.assertIn("Mars: sent continue, and not seen to go on yet", self.row(W1))
+        self.panes[self.session(W1)] = WORKING
         self.assertEqual(self.cycle()["result"], "closed")
         self.assertTrue(self.card().terminal)
+        self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
         asked = len(self.continues())
         for _ in range(3):
             self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
@@ -1082,36 +1087,99 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "sent")
         self.assertEqual(self.go()["result"], "already")
 
-    def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
+    def test_an_unconfirmed_send_is_typed_once_more_at_most_and_never_shown_as_sent(self):
         for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):
                 self.setUp()
                 self.panes[self.session(W1)] = BANNER
                 self.sign_in("B")
                 self.send_code = outcome
-                self.cycle()
-                self.send_code = None
+                self.cycle(advance=0)
+                self.cycle(advance=clh.CONTINUE_AGAIN_S - 1)
+                self.assertEqual(len(self.typed), 1, "the session gets a moment to answer")
                 for _ in range(3):
                     self.cycle()
-                self.assertEqual(len(self.typed), 1, "an outcome nobody confirmed is not replayed")
+                self.assertEqual(len(self.typed), 2, "still standing there: once more, and that is all")
                 self.assertIn("continue may not have gone through", self.row(W1))
                 self.assertNotIn("sent continue", self.row(W1))
                 self.assertFalse(self.card().terminal, "the card stays while it is still stopped")
                 self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["result"], "skipped")
                 self.panes[self.session(W1)] = IDLE  # it left the limit
                 self.cycle()
-                self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
+                self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
+                self.assertTrue(self.card().terminal)
 
-    def test_an_enter_that_was_never_taken_is_said_as_that_and_not_typed_again(self):
+    def test_a_worker_with_our_unsent_word_in_its_box_still_stands_there(self):
+        """As it happened: the word was typed and its Enter not taken; the box then hid the limit from the card."""
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 125
+        self.cycle(advance=0)
+        self.send_code = None
+        for held in (BANNER, AFTER_MENU, LOGIN_STOPPED):
+            self.panes[self.session(W1)] = held.replace("❯ \n", "❯ continue\n")
+            self.cycle()
+            self.assertIn("still stopped at its limit", self.row(W1))
+            self.assertFalse(self.card().terminal)
+        self.assertEqual(len(self.typed), 1, "nothing is typed beside it")
+        self.panes[self.session(W1)] = LOGIN_STOPPED        # its monitor took the word out
+        self.cycle()
+        self.assertEqual(len(self.typed), 2)
+        self.assertIn("sent continue, and not seen to go on yet", self.row(W1))
+        self.assertFalse(self.card().terminal)
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertEqual((self.row(W1), self.card().terminal), ("Mars: was stopped at its limit and has gone on", True))
+
+    def test_a_worker_that_ran_nothing_since_the_change_is_sent_it_once_more_though_it_was_seen_sent(self):
+        self.panes[self.session(W1)] = LOGIN_STOPPED
+        self.sign_in("B")
+        for _ in range(4):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2, "the CLI's own line below its last turn says that none ran since")
+
+    def test_a_dialog_or_an_unread_screen_is_not_taken_for_gone_on(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 5
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = ""
+        self.cycle()
+        self.assertNotIn("has gone on", self.row(W1))
+        self.assertFalse(self.card().terminal)
+
+    def test_the_card_waits_for_the_core_too(self):
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = BANNER
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.sign_in("B")
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertIn("The core: stopped at its limit", self.card().message)
+        self.assertFalse(self.card().terminal)
+        self.panes["sutando-core"] = WORKING
+        self.cycle()
+        self.assertTrue(self.card().terminal)
+        self.assertEqual([t for t in self.typed if t[0] == "sutando-core"], [], "its own monitor sends the core's")
+
+    def test_an_enter_that_was_never_taken_is_said_as_that_and_typed_once_more(self):
         self.panes[self.session(W1)] = BANNER
         self.sign_in("B")
         self.send_code = 10
         self.cycle()
-        self.send_code = None
-        self.cycle()
         self.assertEqual(len(self.typed), 1)
         self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
         self.assertFalse(clh.left_continue(self.ws, self.session(W1)), "a continue standing there later is a person's")
+        self.send_code = None
+        for _ in range(3):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2)
 
     def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
         self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)
@@ -1124,11 +1192,11 @@ class AdoptionEdges(Pool):
         at = pam.continued_for(self.ws, W1)["at"]
         self.assertTrue(clh.left_continue(self.ws, seat, now=at + 480))
         self.assertFalse(clh.left_continue(self.ws, None, now=at + 480), "the core's is its own")
-        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 7 * 3600))
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 7 * 3600), "it is ours however long it stands there")
         self.assertTrue(clh.left_continue(self.ws, seat, removed=True, now=at + 480))
         self.assertFalse(clh.left_continue(self.ws, seat, now=at + 480))
         self.assertEqual(clh.main(["left-continue", "--workspace", str(self.ws), "--seat", seat]), 1)
-        self.assertEqual(self.go()["result"], "already", "its one continue stays spent")
+        self.assertEqual(self.go(now=at + 5)["result"], "already", "its one continue stays spent for now")
 
     def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
@@ -1497,7 +1565,7 @@ class AdoptionEdges(Pool):
         pm._continue_instead(self.ws, REPO, W1, self.runner)  # the seat's watcher got there first
         self.panes[self.session(W1)] = IDLE
         self.cycle()
-        self.assertIn("sent continue", self.row(W1))
+        self.assertIn("has gone on", self.row(W1))
         sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))  # restarted since
         self.cycle()
         self.assertEqual(self.row(W1), "Mars: on the new account ✓")
@@ -1618,7 +1686,8 @@ class CardWording(unittest.TestCase):
         A = pam.ADOPT
         self.assertEqual(self.rows(A, pam.ADOPTING), "Mars: will use the new account from its next request")
         self.assertEqual(self.rows(A, pam.CONTINUED),
-                         "Mars: sent continue (was stopped at its limit); switching on its next request")
+                         "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
+        self.assertEqual(self.rows(A, pam.WENT_ON), "Mars: was stopped at its limit and has gone on")
         self.assertEqual(self.rows(A, pam.STOPPED, detail="pending"),
                          "Mars: stopped at its limit; continue not sent yet (pending)")
         self.assertEqual(self.rows(A, pam.ON_NEW), "Mars: on the new account ✓")

@@ -321,15 +321,26 @@ def forget_left_continue(workspace, record, pane, now=None):
 LEFT_DRAWN_S = 60.0
 
 
-def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True, styled=None):
-    """Take the account switch's own "continue", recorded as never seen taken, out of the box of a session that
-    stands at a limit (the sender removes it only from a box that holds exactly it). True when it was removed: the
-    limit is then read, switched or carded as on any other session."""
+def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True, styled=None, stood=None, now=None):
+    """Take the account switch's own "continue", recorded as never seen taken, out of the box (the sender removes it
+    only from a box that holds exactly it): at once from a session that stands at a limit, and from any other once it
+    has stood there for LEFT_DRAWN_S (`stood`, kept by the caller), so that nobody is typing it now. True when it was
+    removed: the limit is then read, switched or carded as on any other session."""
     record = session if seat else None
     if enabled and runtime in (None, "claude"):
         forget_left_continue(workspace, record, pane)
-    if not enabled or runtime not in (None, "claude") or not limit_under_left_continue(pane, styled):
+    if not enabled or runtime not in (None, "claude"):
         return False
+    if not limit_under_left_continue(pane, styled):
+        stood, now = {} if stood is None else stood, time.time() if now is None else now
+        if _box_row(pane)[2] != CONTINUE_AFTER_ACCOUNT_CHANGE[0]:
+            stood.clear()
+        elif now - stood.setdefault("since", now) >= LEFT_DRAWN_S:
+            stood["since"] = now        # not removed for a dialog, say: looked at again as long after
+        else:
+            return False
+        if not stood:
+            return False
     if not core_limit_hold.left_continue(workspace, record) or _held("removing the unsent continue"):
         return False
     try:
@@ -2162,6 +2173,7 @@ def main():
     account_memo = {}
     resumed_at = None
     idle_ticks = 0
+    stood = {}
     login_since = None
     prev_pane = None
     still = None
@@ -2213,7 +2225,7 @@ def main():
         if owes_memo.get("asked") != asked:
             continue  # the query took time: act only on a frame captured after it, with its answer cached
         if left_continue_step(workspace, a.socket, a.session, pane, runtime, a.seat, a.auto_answer,
-                              styled=styled_pane):
+                              styled=styled_pane, stood=stood):
             continue  # read again without the word
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
                                                    owes_work=owes)
@@ -2326,7 +2338,8 @@ def main():
             if verdict == "sent":
                 last_answered = {"kind": "account-continue", "key": ckey, "at": time.time()}
         if a.auto_answer and not a.seat and runtime in (None, "claude") and styled_pane:
-            core_limit_hold.confirm_account_continue(workspace, turn_running(styled_pane, CLAUDE))
+            core_limit_hold.confirm_account_continue(workspace, turn_running(styled_pane, CLAUDE)
+                                                     and _box_row(pane)[2] != CONTINUE_AFTER_ACCOUNT_CHANGE[0])
         dkey = dismiss_step(state_dir, a.session, state, kind, prompt, clock, time.time(), a.auto_answer)
         if dkey and send_keys(a.socket, a.session, dkey):
             self_opened_gate.clear(state_dir, a.session)
