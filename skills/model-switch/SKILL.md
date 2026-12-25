@@ -274,6 +274,10 @@ limit, since no card follows once the menu has taken the refusal off the screen.
 Right after a change of the account the limit on screen may be the old account's: for two minutes after the change, or after
 the "continue" sent for it, nothing is switched, asked or said. Then it goes on only when that continue went out or the
 session made requests since, else half an hour after the change. A change in the middle of a switch ends it without a word.
+A changed sign-in that nobody has recorded counts from when it was first seen, also across a restart of the monitor; several
+of them in a row keep it quiet for ten minutes at most.
+The account card and a worker's "has stood still" card come once the two minutes are over, and say when the limit may still
+be the previous account's. All of it is counted by the monitor's own running time, so a clock that is set changes nothing.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:

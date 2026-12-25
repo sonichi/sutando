@@ -1873,14 +1873,15 @@ def limit_reset(text, now=None):
 _MENU_RESUME = re.compile(r"\bcontinue automatically at\b", re.I)
 
 
-def quota_step(quota, limited, text, now=None, note=""):
+def quota_step(quota, limited, text, now=None, note="", switched=False):
     """The core's quota notice (core_quota_notice): the account card once per limit, cleared once the
     pane shows the core idle or working again. Never fatal to the monitor."""
     if quota is None:
         return ""
     try:
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
-                         credits=core_quota_notice.credits_offered(text, quota.workspace), note=note) \
+                         credits=core_quota_notice.credits_offered(text, quota.workspace), note=note,
+                         **({"switched": True} if switched else {})) \
             if limited else quota.cleared()
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
@@ -1924,12 +1925,13 @@ def _clock(at):
     return time.strftime("%-I:%M %p", time.localtime(at))
 
 
-def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=None):
+def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=None, limit=""):
     """The one card for a worker that is still on its usage-limit menu a minute after its account moved:
     which worker stands still, since when, and that one tap on Continue makes it go on (the existing Retry now
     for a seat: Escape through the guarded sender, then continue, checked, restarted if still blocked). One per
     seat and move (its guard), cleared when the seat leaves the menu. Never raises. True only when the card is
-    posted (or already open for this screen); False when it could not be, or another card of the seat is open."""
+    posted (or already open for this screen); False when it could not be, or another card of the seat is open.
+    `limit`: "new" when it is known to be the new account's own limit, "unknown" when it may be either's."""
     try:
         import hashlib
         from hitl import recovery, tui_gate
@@ -1940,8 +1942,12 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
             return False
         who = label or seat
         when = f" since {_clock(since)}" if since else ""
-        text = (f"{who} has stood still{when}: after its account moved it is still on its usage-limit menu. "
-                "One tap on Continue makes it go on. If it is still stuck after that, it is restarted; "
+        why = {"new": "the account it moved to is at its usage limit too. Continue tries again now; it goes on once that limit "
+                      "resets, or on another account.",
+               "unknown": "after its account moved it still stands at a usage limit, which may be the previous account's. "
+                          "One tap on Continue makes it try again."}.get(
+            limit, "after its account moved it is still on its usage-limit menu. One tap on Continue makes it go on.")
+        text = (f"{who} has stood still{when}: {why} If it is still stuck after that, it is restarted; "
                 "the restart keeps its conversation and its waiting tasks.")
         req = tui_gate.requirement_for("blocked-human", "limit-menu-after-switch", prompt, seat, "awaiting user: usage-limit menu",
                                        text, runtime=runtime, guard=guard, controls=[recovery.RETRY_NOW])
@@ -1998,7 +2004,8 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                         return []
                 note = " ".join(filter(None, (tried, note)))
             if not seat and quota is not None and usage:
-                quota_step(quota, True, prompt, now, note=note)
+                unsure = core_limit_hold.account_change(workspace, None, now).get("waits")
+                quota_step(quota, True, prompt, now, note=note, **({"switched": True} if unsure else {}))
                 carded = card_replaces_notice(quota, kind, prompt, now)
                 if not carded:
                     quota.yield_to_notice()
@@ -2010,9 +2017,11 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 if owed:
                     at = time.time() if now is None else now
                     waited = core_limit_hold.note_seat_waiting(workspace, seat, owed, at)
-                    if hitl is not None and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S \
+                    change = core_limit_hold.account_change(workspace, seat, at)
+                    if hitl is not None and not change.get("quiet") and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S \
                             and core_limit_hold.seat_card_due(workspace, seat, at):
-                        if stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited):
+                        if stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited,
+                                           limit="unknown" if change.get("waits") else "new" if change else ""):
                             core_limit_hold.mark_seat_carded(workspace, seat)
                         else:
                             core_limit_hold.note_seat_card_tried(workspace, seat, at)
