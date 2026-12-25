@@ -1131,15 +1131,16 @@ again, and no read the bridge may use returns a mark it could put into the event
   the item is marked delivered; the file is then archived. A bare `{"ok": true}` never
   confirms, and there is no setting that trusts it.
 - **An uncertain send is parked, never resent.** A timeout, any error status (a 429 too) other
-  than the two refusals below, a redirect, an accept with no event
+  than the one refusal below, a redirect, an accept with no event
   id, or a process that died after the send began leaves the item `PARKED`
   (`outcome-unknown`) and moves the file to `results/undelivered/`. The log names the
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.
   A process that died after the event id was recorded settles the item as delivered.
 - **A send that surely never left** (a refused connection, an unknown host) is tried again for up to 24 hours.
-  Two refusals are trusted, each only word for word (`delivery_core/provider_ag2space.py`): a 401 `unauthorized`,
-  given before the message is read, is tried 9 times, so a renewed sign-in delivers it; the 403 that says the
-  sender is not in the room is tried 5 times, for a join still landing. Hours without a connection are not counted.
+  One refusal is trusted, word for word (`delivery_core/provider_ag2space.py`): the 401 `unauthorized`, given
+  before the message is read, is tried 9 times, so a renewed sign-in delivers it. Hours without a connection are
+  not counted. A 403 that says the sender is not in the room is not trusted: the gateway writes it after its own
+  post to the homeserver, so it proves nothing about that post.
 - **The owner is told.** A message that was parked as uncertain or given up on, and a file that did
   not go out below its message, are told in the notice about lost replies, with its rules: once, only to
   the owner the message was queued for, never quoting a text or a file's name, and with a link to the room

@@ -139,8 +139,8 @@ class Handler(BaseHTTPRequestHandler):
             if STATE["force_room_502"]:
                 self.send_response(502); self.end_headers(); return
             if STATE["force_room_refused"]:  # pragma: no cover - the server thread is outside the gate's trace
-                self.send_response(403); self.end_headers()
-                self.wfile.write(b'{"error": "send failed: sender is not in this room (HTTP 403)"}'); return
+                self.send_response(401); self.end_headers()
+                self.wfile.write(b'{"error": "unauthorized"}'); return
             STATE["room_posts"].append(post)
             if STATE["force_room_400_body"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps(STATE["force_room_400_body"]).encode()
@@ -1704,7 +1704,10 @@ def main() -> int:
     _lane = rtc._delivery_core("proactive").backend
     (rtc.RESULTS_DIR / "proactive-t2.txt").write_text("nudge two")
     STATE["force_room_refused"] = True
-    rtc._post_proactive()
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
     STATE["force_room_refused"] = False
     check((rtc.RESULTS_DIR / "proactive-t2.txt").exists()
           and len(STATE["room_posts"]) == 1,
@@ -1924,7 +1927,10 @@ def main() -> int:
     # never of an attempt.
     (rtc.RESULTS_DIR / "proactive-r3.txt").write_text("failing nudge\n")
     STATE["force_room_refused"] = True
-    rtc._post_proactive()
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
     STATE["force_room_refused"] = False
     _it3 = _receipt("proactive-r3")
     check(_it3.get("status") != "DELIVERED" and "destination" not in _it3

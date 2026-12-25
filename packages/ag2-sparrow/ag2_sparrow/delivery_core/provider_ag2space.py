@@ -42,8 +42,7 @@ from typing import Callable, Optional
 
 from ..outbox import DeliveryOutcome as OutboxOutcome
 from ..outbox_adapter import classify_response
-from ..send_failure_policy import (ROOM_REFUSAL_ATTEMPTS, is_retryable_http_status,
-                                   is_room_membership_refusal)
+from ..send_failure_policy import is_retryable_http_status, is_room_membership_refusal
 
 from .contract import (DeliveryAttempt, DeliveryOutcome, DeliveryReceipt, ProviderBoundedRefused,
                        ProviderCapabilities, ProviderIndeterminate,
@@ -66,10 +65,9 @@ DEAD_LETTER_ATTEMPTS = 9
 # A room send whose sign-in is refused wakes the sign-in recovery each time: about eight minutes of that.
 SIGN_IN_REFUSAL_ATTEMPTS = 9
 
-# The two refusals of a room send this trusts, word for word as the gateway gives them: before
-# it reads the message, and the message op when the homeserver answered that the sender is not in the room.
+# The one refusal of a room send this trusts, word for word: the gateway gives it before it reads the message.
+# A refusal it words after its own post to the homeserver is no receipt that nothing was posted.
 SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
-NOT_IN_ROOM_REFUSED = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
 
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
@@ -284,11 +282,6 @@ class AG2SpaceRoomMessageProvider:
             if answer == SIGN_IN_REFUSED:
                 raise ProviderBoundedRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}",
                                              SIGN_IN_REFUSAL_ATTEMPTS) from e
-            if answer == NOT_IN_ROOM_REFUSED:
-                # Membership is not a credential; a few sends cover a join still landing.
-                raise ProviderBoundedRefused(
-                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
-                    ROOM_REFUSAL_ATTEMPTS) from e
             # Any other answer can come from a hop in between after the message went on.
             raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:

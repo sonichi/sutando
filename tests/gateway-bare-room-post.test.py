@@ -90,8 +90,7 @@ class Drain(unittest.TestCase):
         if op == "message":
             self.posts.append((payload["room_id"], payload["body"]))
             if self.refuse:
-                raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(
-                    b'{"error": "send failed: sender is not in this room (HTTP 403)"}'))
+                raise self.refuse
         return {"ok": True, "event_id": "$sent:alpha-fixture.net"}
 
     def queue(self, target=BARE, name="proactive-1800000001.txt", age=0.0):
@@ -163,17 +162,18 @@ class Drain(unittest.TestCase):
         self.assertEqual(self.posts, [(BARE, "hello")])
 
     def test_a_room_that_refuses_the_agent_parks_the_message_with_a_log_line(self):
-        self.refuse = True
+        self.refuse = urllib.error.HTTPError("/v1/room", 403, "Forbidden", {}, io.BytesIO(
+            b'{"error": "send failed: sender is not in this room (HTTP 403)"}'))
         f, mod = self.queue(), self.lane()
         now = self.clock(mod)
         with mock.patch("time.time", lambda: now[0]):
             for _ in range(12):
                 mod._post_proactive()
                 now[0] += 60
-        self.assertEqual(len(self.posts), 5, "the room-refusal budget")
+        self.assertEqual(len(self.posts), 1, "it proves nothing about the post before it")
         self.assertFalse(f.exists())
         self.assertEqual(len(list((self.ws / "results" / "undelivered").glob("proactive-1800000001*"))), 1)
-        self.assertEqual(len(self.said("PARKED to undelivered/ (permanent-refusal")), 1)
+        self.assertEqual(len(self.said("may have reached")), 1)
 
     def test_an_old_file_never_tried_is_set_aside_not_posted(self):
         old, fresh = self.queue(age=DAY + 60), self.queue(name="proactive-1800000002.txt", age=DAY - 3600)
@@ -185,7 +185,7 @@ class Drain(unittest.TestCase):
         self.assertEqual(len(self.said("proactive-1800000001.txt NOT sent")), 1)
 
     def test_a_file_already_tried_keeps_its_retries_past_a_day(self):
-        self.refuse = True
+        self.refuse = urllib.error.URLError(ConnectionRefusedError(61, "refused"))
         self.queue(age=DAY - 60)
         mod = self.lane()
         now = self.clock(mod)
