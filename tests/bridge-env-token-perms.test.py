@@ -185,7 +185,8 @@ def _run_case(
         env_file.write_text(env_contents)
         os.chmod(env_file, 0o644)  # world-readable — the condition the fix must fix
 
-        if _mode(env_file) != 0o644:
+        modes_hold = _mode(env_file) == 0o644
+        if not modes_hold and not windows:
             # Some filesystems clamp perms; skip rather than false-fail.
             print(f"  SKIP [{label}]: fs won't honor 0644 (got {oct(_mode(env_file))})")
             return fails
@@ -228,7 +229,9 @@ def _run_case(
             os.chmod = _real_chmod
 
         after = _mode(env_file)
-        if chmod_should_fail:
+        if not modes_hold:
+            print(f"  NOTE [{label}]: fs won't honor 0644, so the mode is not checked")
+        elif chmod_should_fail:
             # chmod raised → perms unchanged; the win is that import survived.
             if after != 0o644:
                 fails.append(f"{label}: expected .env to stay 0644 when chmod fails, got {oct(after)}")
