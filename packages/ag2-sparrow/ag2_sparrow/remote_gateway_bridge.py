@@ -12195,7 +12195,7 @@ def _change_lost_replies(entries: "dict[str, dict]") -> bool:
             return False
         newest = sorted({**lost, **entries}.items(), key=lambda e: e[1]["gave_up_at"], reverse=True)
         settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN)
-        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("asked", "room")})
+        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("asked", "room", "room_id")})
                 for n, (k, v) in enumerate((k, v) for k, v in newest if v.get("state") not in settled)]
         done = [(k, v) for k, v in newest if v.get("state") in settled][:max(0, LOST_REPLIES_KEPT - len(owed))]
         return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
@@ -12218,18 +12218,18 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
         return True
     made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
     agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
-    asked = room = ""
+    asked = room = room_id = ""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
     if tfile is not None and agent and owner:       # nobody it is known to be for: kept without its words
         try:
             task = local_task_protocol.parse_task_headers_trusted(
                 tfile.read_text(encoding="utf-8", errors="replace"))
             asked = (task.body.strip().splitlines() or [""])[0]      # below it stand the bridge's own lines
-            room = str(task.headers.get("room_name") or "")
+            room, room_id = (str(task.headers.get(k) or "") for k in ("room_name", "channel_id"))
         except OSError:
             pass
     if lost is None or not _change_lost_replies({tid: {
-            "asked": _short(asked), "room": _short(room), "gave_up_at": time.time(), "run": run,
+            "asked": _short(asked), "room": _short(room), "room_id": room_id, "gave_up_at": time.time(), "run": run,
             "agent": agent, "owner": owner,
             "written": generation.mtime_ns / 1e9 if generation is not None else None}}):
         _log_backoff((tid, "lost-reply"),
@@ -12257,6 +12257,12 @@ def _lost_reply_line(entry: dict, now: float) -> str:
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
     return ((f'my answer to "{asked}"' if asked else "one of my answers") + (f" in {room}" if room else "")
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
+
+
+def _owner_reads(owner: str, room_id: str, owner_dm: str) -> bool:
+    """Whether `owner` is shown, now, to be in the room a question was asked in. Unknown is no."""
+    return bool(room_id) and (room_id == owner_dm
+                              or owner in (_room_roster(room_id, OWNER_DM_SEND_CHECK_TIMEOUT_S) or ()))
 
 
 def _notice_outcome(entry: dict) -> "str | None":
@@ -12308,7 +12314,8 @@ def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
 def _tell_lost_replies() -> None:
     """One message to the owner about the replies given up on, once the server has answered again: sent
     into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
-    owner and their DM, which the send checks again; told only once the room confirmed it."""
+    owner and their DM, which the send checks again; told only once the room confirmed it. A question and its
+    room are named only to an owner who is in that room."""
     if not LOST_REPLIES_FILE.exists():
         return
     lost = _load_lost_replies()
@@ -12336,18 +12343,24 @@ def _tell_lost_replies() -> None:
     if not mine:
         return
     entries = sorted(mine.values(), key=lambda e: not e.get("asked"))
-    lines = [_lost_reply_line(e, now) for e in entries[:LOST_REPLIES_SHOWN]]
-    tail = "I still have the text, so ask me if you want it."
+    rooms = {str(e.get("room_id") or "") for e in entries[:LOST_REPLIES_SHOWN] if e.get("asked") or e.get("room")}
+    read = {r for r in rooms if _owner_reads(owner, r, room)}
+    shown = [e if e.get("room_id") in read else {**e, "asked": "", "room": ""} for e in entries[:LOST_REPLIES_SHOWN]]
+    lines = [_lost_reply_line(e, now) for e in shown]
+    all_read = len(entries) == len(shown) and all(e.get("asked") for e in shown)
     if set(mine) == {_DAMAGED}:
         text = "I couldn't get some answers through to the server, and my list of them was damaged."
     elif len(entries) == 1:
-        text = f"I couldn't get {lines[0]}, through to the server, so it probably never arrived. {tail}"
+        text = f"I couldn't get {lines[0]}, through to the server, so it probably never arrived."
+        text += " I still have the text, so ask me if you want it." if all_read else ""
     else:
         more = len(entries) - len(lines)
         text = ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
                 + "\n".join(f"- {line[0].upper()}{line[1:]}" for line in lines)
                 + (f"\n- {more} more" if more else "")
-                + "\n\nI still have the texts, so ask me if you want them.")
+                + ("\n\nI still have the texts, so ask me if you want them." if all_read else
+                   "\n\nI still have the texts of the ones named here, so ask me if you want them."
+                   if any(e.get("asked") for e in shown) else ""))
     # A worker's own lane posts only files that carry its worker's tag.
     worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
     name = owner_notice_filename(f"lost-replies-{time.time_ns()}", agent, owner, room, worker or None)

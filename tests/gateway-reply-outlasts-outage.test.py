@@ -45,6 +45,7 @@ class Gateway:
         self.lands = False              # whether a failing request still lands
         self.dead = False
         self.posts, self.accepted = 0, {}
+        self.rooms = {ROOM: {AGENT, OWNER, "@guest:example.org"}}
         self.owner, self.members, self.dms, self.dm_trouble = OWNER, {AGENT, OWNER}, [], None
 
     def request(self, method, path, payload=None, **_kw):
@@ -92,7 +93,7 @@ class OutageTest(unittest.TestCase):
                 _verified_connection=lambda: (AGENT, self.owner), _reenroll_identity=lambda: AGENT,
                 _hitl_owner=lambda: self.owner, refresh_routing=lambda *_a: None, _PROACTIVE_CORE=None,
                 _room_is_deliverable_here=lambda _room: True, _HOLD_BACKOFF={}, _hold_not_due=lambda _w: False,
-                _room_seen=lambda *_a: (frozenset(self.server.members), "", True),
+                _room_seen=self.room_seen,
                 _post_proactive_message=self.post_dm).items():
             stack.enter_context(patch.object(gw, name, value))
         stack.enter_context(patch.dict(gw._ROUTING, {"owner_dm": OWNER_DM, "checked_owner": OWNER}))
@@ -118,6 +119,10 @@ class OutageTest(unittest.TestCase):
         if trouble:
             raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b"{}"))
         return {"event_id": f"$event{len(self.server.dms)}"}
+
+    def room_seen(self, room, _timeout):
+        ids = self.server.members if room == OWNER_DM else self.server.rooms.get(room)
+        return (frozenset(ids), "", True) if ids is not None else (frozenset(), "HTTP 403", False)
 
     def lose(self, **kw):
         """A reply given up on, and the server answering again."""
@@ -414,6 +419,40 @@ class OutageTest(unittest.TestCase):
         self.server.members = {AGENT, OWNER}
         self.drain(3)
         self.assertIn("What is the plan?", self.server.dms[0][1])
+
+    def test_a_question_is_named_only_to_an_owner_shown_to_be_in_its_room(self):
+        partly = (frozenset({AGENT, OWNER}), "an error beside the list", True)
+        for case, rooms, seen, named in (
+                ("in the room", {ROOM: {AGENT, OWNER}}, None, True),
+                ("not in the room", {ROOM: {AGENT, "@guest:example.org"}}, None, False),
+                ("members unreadable", {}, None, False),
+                ("an answer that is not the whole list", {}, partly, False),
+                ("the owner's own DM", {}, "dm", True)):
+            with self.subTest(case):
+                tid = f"task-{case}".replace(" ", "-").replace("'", "")
+                self.server.dms.clear()
+                self.server.rooms = rooms
+                self.lose(tid=tid)
+                if seen == "dm":
+                    gw._change_lost_replies({tid: {**gw._load_lost_replies()[tid], "room_id": OWNER_DM}})
+                with patch.object(gw, "_room_seen", lambda room, t: partly if seen is partly and room == ROOM
+                                  else self.room_seen(room, t)):
+                    self.drain(3)
+                ((_room, text),) = self.server.dms
+                self.assertEqual(("What is the plan?" in text, "Launch" in text, "ask me" in text), (named,) * 3)
+                self.assertIn("written on January", text)
+
+    def test_a_notice_about_several_names_only_what_the_owner_may_read(self):
+        entry = {"gave_up_at": self.now - 1, "agent": AGENT, "owner": OWNER, "room": "Launch"}
+        gw._change_lost_replies({"task-a": {**entry, "asked": "Question A?", "room_id": ROOM},
+                                 "task-b": {**entry, "asked": "Question B?", "room_id": "!private:example.org"}})
+        self.polled()
+        self.drain(2)
+        ((_room, text),) = self.server.dms
+        self.assertIn("Question A?", text)
+        self.assertNotIn("Question B?", text)
+        self.assertIn("- One of my answers\n", text)
+        self.assertIn("the texts of the ones named here", text)
 
     def test_a_reply_that_entered_delivery_with_no_verified_owner_is_held_without_its_words(self):
         self.owner = ""
