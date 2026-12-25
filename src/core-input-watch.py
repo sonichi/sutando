@@ -192,14 +192,11 @@ _AUTO_ANSWER = {
     # Matched only with the caret ON "Switch to <fallback> and continue" under the Fable
     # text, so Enter is that switch and spends nothing (owner 2026-09-02).
     "fable-limit": "Enter",
-    # The same limit refused as a finished turn, with no dialog to focus: the switch is typed.
-    # The model is the model card's first choice that is not Fable (limit_auto_switch.after_fable).
-    "fable-limit-refused": ("/model {model}", "Enter"),
 }
 
 #: Typed only once a later tick reads the pane idle-ready again, so a picker or a slow
 #: switch never receives it; `continue` resumes the refused turn.
-_FOLLOW_UP = {"fable-limit-refused": ("continue", "Enter")}
+_FOLLOW_UP = {"switched": ("continue", "Enter")}
 FOLLOW_UP_WINDOW_S = 120.0
 
 #: A typed answer re-arms only after this long: a switch that did not take would otherwise
@@ -650,35 +647,7 @@ def auto_answer(kind):
     """
     if kind in _HUMAN_GATES:
         return None
-    key = _AUTO_ANSWER.get(kind)
-    return tuple(step.replace("{model}", _after_fable()) for step in key) if isinstance(key, tuple) else key
-
-
-#: How long after the monitor typed its own `/model` a dialog asking to confirm that switch is taken for it.
-OWN_SWITCH_S = 60.0
-
-
-def own_switch_confirm(kind, prompt, answered, now):
-    """"Enter" when the screen is Claude Code's "Switch model?" for the switch the monitor itself just typed (the
-    conversation is cached), its caret on "Yes, switch to <that model>"; else None. Any other dialog is a person's."""
-    if kind != "selection" or not answered or answered.get("kind") != "fable-limit-refused" or answered.get("confirmed") \
-            or not 0 <= now - answered["at"] <= OWN_SWITCH_S or "Switch model?" not in (prompt or ""):
-        return None
-    model = answered["key"][0].partition(" ")[2]
-    row = re.search(r"^\s*❯\s*1\.\s*Yes, switch to (.+?)\s*$", prompt, re.M)
-    family = re.search(r"opus|sonnet|haiku", model)
-    return "Enter" if row and (row.group(1) == model or (family and family.group(0) in row.group(1).lower())) else None
-
-
-#: The model of the last look and when: a refusal stands on screen for many ticks.
-_AFTER_FABLE = {}
-
-
-def _after_fable():
-    if time.monotonic() - _AFTER_FABLE.get("at", float("-inf")) > 60:
-        import limit_auto_switch
-        _AFTER_FABLE.update(at=time.monotonic(), model=limit_auto_switch.after_fable())
-    return _AFTER_FABLE["model"]
+    return _AUTO_ANSWER.get(kind)
 
 
 def _live_tails(pane: str, styled_pane: "str | None" = None):
@@ -1472,29 +1441,30 @@ def session_model(workspace, seat=None):
     return recovery_actions.session_model(workspace, seat)
 
 
-def respect_off(state, detail, kind, off=None):
-    """(state, detail, kind) with Claude Code's own Fable offers left to the owner while he said the automatic model
-    switch is off: a refused turn is then a limit like any other, its dialog one nobody answers for him."""
+def own_offer(state, detail, kind, off=None):
+    """((state, detail, kind), own): Claude Code's own Fable refusal is a turn refused for a limit like any other, and
+    `own` says the automatic switch may answer it while nobody said off (limit_auto_switch). Its "Switch to ... and
+    continue" row is pressed as before, unless the owner said off: then it is his."""
     human = {"fable-limit-refused": "turn-rejected", "fable-limit": "fable-limit-unfocused"}.get(kind)
+    if kind == "fable-limit":
+        import limit_auto_switch
+        human = human if (off or limit_auto_switch.turned_off)() else None
     if not human:
-        return state, detail, kind
-    import limit_auto_switch
-    if not (off or limit_auto_switch.turned_off)():
-        return state, detail, kind
-    return "blocked-human", f"awaiting user: {human}", human
+        return (state, detail, kind), False
+    return ("blocked-human", f"awaiting user: {human}", human), kind == "fable-limit-refused"
 
 
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
-                     enabled=True, step=None, send=None):
+                     enabled=True, step=None, send=None, pane=None, own=False):
     """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
     usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and after an Escape it
-    sent there once this session is idle-ready; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
+    sent there once this session is idle-ready, or while the model menu it opened is up; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
     at_limit = state in ("blocked-human", "blocked-known") and is_usage_limit(kind, prompt) \
         and auto_answer(kind) is None
     resume = memo.get("escaped") and not memo.get("settled") and state == "idle-ready"
     if at_limit:
         memo = dict(memo, seen=now)
-    elif not resume:
+    elif not resume and (memo.get("asked_at") is None or memo.get("settled")):
         return None, ({} if now - memo.get("seen", now) > AUTO_SWITCH_KEEP_S else memo)
     if not enabled or memo.get("settled"):
         return None, memo
@@ -1508,7 +1478,8 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
         did = (step or limit_auto_switch.step)(
             memo, workspace, socket, session, runtime, prompt if at_limit else None, seat=seat, current=current,
             menu=at_limit and tui_gate.parse_options(prompt)[1] is not None,
-            send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now)
+            send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now, pane=pane, own=own,
+            ready=bool(at_limit or state == "idle-ready"))
     except Exception as exc:  # noqa: BLE001 - the card follows as before
         print(f"limit auto-switch failed: {exc}", file=_sys.stderr, flush=True)
         memo["settled"] = True
@@ -1519,8 +1490,8 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
 def auto_switch_outcome(did, now):
     """(follow-up owed, acted): a switch owes `continue` once idle; a switch or its menu's Escape is this
     tick's one action, so no other key and no card follows it."""
-    follow = {"key": _FOLLOW_UP["fable-limit-refused"], "at": now} if did == "switched" else None
-    return follow, did in ("switched", "escaped", "unavailable")
+    follow = {"key": _FOLLOW_UP["switched"], "at": now} if did == "switched" else None
+    return follow, did in ("switched", "escaped", "unavailable", "asked", "read")
 
 
 def host_reports(state, kind, states=(), kinds=()):
@@ -2233,7 +2204,7 @@ def main():
             process=(base.get("signals") or {}).get("process", True), prev_pane=prev_pane,
             runtime=runtime, styled_pane=styled_pane, limit_stale=limit_stale, still_s=still_s,
             hook=hook_verdict(a.socket, a.session, state_dir, time.time()))
-        state, detail, kind = respect_off(state, detail, kind)
+        (state, detail, kind), own = own_offer(state, detail, kind)
         prev_pane = pane
         if pane and pane.strip():
             last_live_pane = pane
@@ -2278,7 +2249,7 @@ def main():
             last_answered = {"kind": kind, "key": "continue-account", "at": time.time()}
         # The owner's automatic switch on a usage limit, before any card or hold for it.
         auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
-                                               state, kind, prompt, time.time(), a.auto_answer)
+                                               state, kind, prompt, time.time(), a.auto_answer, pane=pane, own=own)
         auto_follow, auto_acted = auto_switch_outcome(auto_did, time.time())
         follow_up = auto_follow or follow_up
         # A passive monitor acts on nothing; a worker seat acts only with its pool's restart.
@@ -2292,14 +2263,6 @@ def main():
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
-        if a.auto_answer and own_switch_confirm(seen_kind, seen_prompt, last_answered, time.time()):
-            last_answered["confirmed"] = True   # once, whatever the key did
-            send_keys(a.socket, a.session, "Enter")
-            if follow_up:
-                follow_up["at"] = time.time()
-            if not a.once:
-                _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
-                continue
         # The actor: only a settled, allowlisted gate is typed at, once per instance.
         key = answer_step(state, kind, prompt, answered_prompt, a.auto_answer)
         if isinstance(key, tuple) and time.time() - typed_at.get(kind, 0.0) < TYPED_ANSWER_COOLDOWN_S:

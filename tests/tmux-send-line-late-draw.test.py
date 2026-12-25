@@ -33,12 +33,15 @@ MENU = ["❯ check the inbox", FABLE,
         "  2. Wait here, then continue automatically at Nov 15 at 6am", "  3. Add funds to continue with usage credits",
         "  Enter to confirm · Esc to cancel"]
 menu = bool(say.get("menu"))
+models = False      # its own /model menu, as 2.1.353 drew it
 RULE = "─" * 60
 tty.setraw(0)
 pending = redraw = None
 text, ignore, turn, due = say.get("draft", ""), say.get("ignore", 0), False, None
 model = []
 def draw():
+    if models:
+        sys.stdout.write("\x1b[H\x1b[2J" + open(d + "/models").read().rstrip().replace("\n", "\r\n")); sys.stdout.flush(); return
     if menu:
         sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(MENU)); sys.stdout.flush(); return
     top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
@@ -53,6 +56,10 @@ while True:
     wait = min([max(0, t - time.time()) for t in (due, pending, redraw) if t], default=None)
     if select.select([0], [], [], wait)[0]:
         for ch in os.read(0, 1024).decode():
+            if models:
+                if ch == "\x1b": models = False; model += ["❯ /model", "  \u23bf  Kept model as Fable 5.2"]
+                else: open(d + "/answered", "a").write("x")
+                continue
             if menu:
                 if ch == "\r": open(d + "/answered", "a").write("x")
                 menu = ch != "\x1b"
@@ -66,7 +73,10 @@ while True:
                     redraw = time.time() + 1.2
                 elif text:
                     open(d + "/taken", "a").write(text + "\n")
-                    if text.startswith("/model"): model.append("  \u23bf  Set model to Haiku 4.5 and saved as your default")
+                    if text == "/model": models = True
+                    elif text.startswith("/model"):
+                        name = (text.split("claude-")[-1] if "claude-" in text else text.split()[-1] + "-5-5").split("-", 1)
+                        model += ["❯ " + text, "  \u23bf  Set model to " + name[0].capitalize() + " " + name[-1].replace("-", ".") + " and saved as your default"]
                     else: turn = True
                     text = ""
             elif ch in "\x7f\x08": text = text[:-1]
@@ -92,6 +102,7 @@ class LateDraw(unittest.TestCase):
         self.sock = str(self.dir / "s")
         (self.dir / "say.json").write_text(json.dumps(say))
         (self.dir / "pane.py").write_text(PANE)
+        (self.dir / "models").write_text((REPO / "tests/fixtures/claude-model-menu/2.1.353-80-columns.txt").read_text())
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.addCleanup(subprocess.run, ["tmux", "-S", self.sock, "kill-server"], capture_output=True)
         subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", self.SEAT, "-e", "SUTANDO_CORE_RUNTIME=claude", "-x", "100", "-y", "30",
@@ -215,10 +226,7 @@ class LateDraw(unittest.TestCase):
         ws = self.dir / "ws"
         (ws / "state").mkdir(parents=True)
         (ws / ".claude-sutando").mkdir()
-        kept = {"core-account-continue.json": record, "gateway-status.json": {"connected": True, "ts": time.time(), "last_ok_ts": time.time()},
-                "runtime-models.claude.json": {"v": 1, "runtime": "claude", "at": time.time(), "entries": [
-                    {"key": "fable", "label": "Fable 5.2", "model": "Fable 5.2", "arg": "claude-fable-5-2", "current": True},
-                    {"key": "haiku", "label": "Haiku 4.5", "model": "Haiku 4.5", "arg": "claude-haiku-4-5", "current": False}]}}
+        kept = {"core-account-continue.json": record, "gateway-status.json": {"connected": True, "ts": time.time(), "last_ok_ts": time.time()}}
         for name, value in kept.items():
             (ws / "state" / name).write_text(json.dumps(value))
         (ws / "state" / "core-model").write_text("claude-fable-5-2\n")
@@ -235,15 +243,14 @@ class LateDraw(unittest.TestCase):
         self.addCleanup(proc.kill)
 
     def test_a_session_at_its_limit_with_our_continue_left_is_switched_without_a_tap(self):
-        # The CLI's own Fable refusal is answered with Opus by the monitor itself; any other limit by limit_auto_switch.py.
-        haiku, opus = ("claude-haiku-4-5", "haiku"), ("opus", "claude-opus-5-6")
-        for screen, models in (({"limit": "usage"}, haiku), ({"limit": "usage", "menu": True}, haiku), ({"limit": "own"}, haiku),
-                               ({"limit": "Fable"}, opus)):
+        for screen in ({"limit": "usage"}, {"limit": "usage", "menu": True}, {"limit": "own"}, {"limit": "Fable"}):
             with self.subTest(screen):
                 self.pane(draft="continue", **screen)
                 self.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown", "told": True})
-                self.until(lambda: self.got().count("\n") >= 2)
-                self.assertIn(self.got(), [f"/model {m}\ncontinue\n" for m in models], "switched, then the refused turn goes on")
+                self.until(lambda: self.got().count("\n") >= 3)
+                self.assertEqual(self.got(), "/model\n/model claude-opus-5-5\ncontinue\n",
+                                 "the menu is read and closed, the free model set, and the refused turn goes on")
+                self.assertEqual(self.got("answered"), "", "nothing is chosen in a menu")
                 self.assertTrue(json.loads(self.kept.read_text())["removed"])
 
     def test_a_session_at_its_limit_with_another_draft_is_left_alone(self):

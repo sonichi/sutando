@@ -102,8 +102,10 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
             # A row whose own description says it is billed apart (extra usage, credits) is a
             # purchase however its label reads: it never becomes a button.
             row = (_codex_entry if runtime == "codex" else _claude_entry)(hit.group(2))
-            rows.append(dict(row, billed=bool(_BILLED.search(hit.group(2)))))
-        elif not line.strip() or (rows and not trailing and line.startswith(" " * 6)):
+            rows.append(dict(row, text=hit.group(2)))
+        elif rows and not trailing and line.startswith(" " * 6) and line.strip():
+            rows[-1]["text"] += " " + line.strip()  # wrapped: its billing may stand here
+        elif not line.strip():
             continue
         else:
             (trailing if rows else leading).append(line.strip())
@@ -112,12 +114,49 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
             or (footer is not None and not any(footer.search(t) for t in trailing))):
         return []
     seen, out = set(), []
+    notes = " ".join(trailing + leading)
     for row in rows[:MAX_ENTRIES]:
-        billed = row.pop("billed")
+        text = row.pop("text")
+        billed = bool(_BILLED.search(text))
+        if runtime != "codex" and (not _free_row(text) or _BILLED.search(notes)):
+            row["unclear"] = True  # not known to be free: a button for it says so, nothing picks it by itself
         if row["key"] not in seen and _plain(row["label"]) and not billed:
             seen.add(row["key"])
             out.append(row)
     return out
+
+
+#: Claude Code's own words for a row that costs nothing extra, read off 2.1.353 and 2.1.358. A row is free only when all
+#: of it is one of these; a new wording is unclear until it is added here.
+_FREE_WORDS = ("Most efficient for simpler tasks", "For your toughest challenges", "For complex work and everyday tasks",
+               "Fastest for quick answers")
+_FREE_ROW = re.compile(r"(?:Default \(recommended\)|(?P<label>Opus|Sonnet|Haiku|Fable))(?: ✔)?\s{2,}"
+                       r"(?P<model>Opus|Sonnet|Haiku|Fable) \d+(?:\.\d+)* · (?:%s)" % "|".join(map(re.escape, _FREE_WORDS)))
+#: Everything else that may stand in the menu; a line it does not know may qualify any row above it.
+_KNOWN_LINES = re.compile(
+    r"(?:Your pick is the default for new sessions\. For other models, use --model\.)?"
+    r"\|(?:[○◔◐◑◕●] \w+ effort(?: \(default\))? ←/→ to adjust )?"
+    r"(?:↑/↓ to navigate · )?s to use this session only · enter to save · esc to cancel")
+
+
+def _free_row(text: str) -> bool:
+    m = _FREE_ROW.fullmatch(text.strip())
+    return bool(m) and m.group("label") in (None, m.group("model"))
+
+
+def free_models(pane: Optional[str]) -> Optional[List[Dict]]:
+    """The rows of Claude Code's model menu, open at the bottom of `pane`, that are known to cost nothing extra: the
+    whole row in words known to be free. None when no menu is up or a line in it is not known, so nothing is."""
+    rows = parse_picker(pane, "claude")
+    if not rows:
+        return None
+    lines = pane[list(_PICKER_HEAD["claude"].finditer(pane))[-1].end():].splitlines()
+    at = [i for i, ln in enumerate(lines) if _ROW.match(ln)]
+    end = next((i for i in range(at[-1], len(lines)) if not lines[i].strip()), len(lines))
+    around = [" ".join(" ".join(part).split()) for part in (lines[:at[0]], lines[end:])]
+    if not _KNOWN_LINES.fullmatch("|".join(around)):
+        return None
+    return [r for r in rows if not r.get("unclear")]
 
 
 _FOOTER = {"claude": re.compile(r"Esc to cancel", re.I), "codex": None}
@@ -220,6 +259,11 @@ def offer(workspace: Path, runtime: Optional[str], current: Optional[str], limit
             if e.get("arg") and e.get("arg") != "default" and not _same(e, current) and not _same(e, limited)]
 
 
+def shown_as(entry: Dict) -> str:
+    """A row's name for a person: one whose cost its menu did not say in known words says so."""
+    return entry["label"] + (" (may cost extra)" if entry.get("unclear") else "")
+
+
 def summary(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str]) -> Optional[str]:
     """One card line naming every model the runtime offers, the one in use and the capped one marked."""
     rows = entries(workspace, runtime)
@@ -230,7 +274,7 @@ def summary(workspace: Path, runtime: Optional[str], current: Optional[str], lim
         alias = e.get("arg") == "default"  # it follows whatever the runtime defaults to
         marks = [m for m, on in (("in use", e.get("current") or (not alias and _same(e, current))),
                                  ("hit its limit", not alias and _same(e, limited))) if on]
-        names.append(e["label"] + (f" ({', '.join(marks)})" if marks else ""))
+        names.append(shown_as(e) + (f" ({', '.join(marks)})" if marks else ""))
     return "This runtime offers: " + " · ".join(names) + "."
 
 

@@ -281,7 +281,7 @@ class TestClassify(unittest.TestCase):
         st, _d, prompt, kind = compose_state(_FABLE_REFUSED_MONITOR, "idle", True, styled_pane=_own(_FABLE_REFUSED_MONITOR))
         self.assertEqual((st, kind), ("blocked-known", "fable-limit-refused"))
         self.assertIn("reached your Fable limit", prompt)
-        self.assertEqual(auto_answer("fable-limit-refused"), ("/model claude-opus-5-6", "Enter"))
+        self.assertIsNone(auto_answer("fable-limit-refused"), "nothing is typed for it unseen: limit_auto_switch reads the menu first")
 
     def test_the_2026_10_19_worker_pane_is_switched(self):
         st, _d, prompt, kind = compose_state(_FABLE_REFUSED_20261019, "idle", True, styled_pane=_own(_FABLE_REFUSED_20261019))
@@ -1309,10 +1309,10 @@ class TestComposerText(unittest.TestCase):
 class TestAutoAnswer(unittest.TestCase):
     """M4 decision safety: only strictly-safe gates auto-answer; all else escalates."""
 
-    def test_allowlist_is_exactly_press_enter_and_the_fable_switches(self):
+    def test_allowlist_is_exactly_press_enter_and_the_fable_switch_row(self):
         self.assertEqual(auto_answer("press-enter"), "Enter")
         self.assertEqual(auto_answer("fable-limit"), "Enter")
-        self.assertEqual(set(_mod._AUTO_ANSWER), {"press-enter", "fable-limit", "fable-limit-refused"})
+        self.assertEqual(set(_mod._AUTO_ANSWER), {"press-enter", "fable-limit"})
 
     def test_login_never_auto_answered(self):
         self.assertIsNone(auto_answer("login"))
@@ -1477,6 +1477,19 @@ class TestCodexIdleIsNotHung(unittest.TestCase):
             self.assertEqual(json.load(f)["state"], "idle-ready")
 
 
+_SWITCH = "the automatic switch"
+
+
+def _switches(sent):
+    """auto_switch_step standing in for the whole switch: it answers the CLI's own Fable refusal once an episode."""
+    def step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now, enabled=True, own=False, **k):
+        if not (own and enabled and state == "blocked-human") or memo.get("settled"):
+            return None, memo
+        sent.append((socket, session, _SWITCH))
+        return "switched", {"settled": True}
+    return step
+
+
 class TestMainAutoAnswerWiring(unittest.TestCase):
     """One --once tick against a Fable-limit pane: the key is typed through send_keys
     and the signal file records it; --no-auto-answer only reports."""
@@ -1500,6 +1513,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
                 patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
                 patch.object(_mod, "gateway_alive", lambda *a: True), \
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "auto_switch_step", _switches(sent)), \
                 patch.object(_mod, "send_keys", lambda s, sess, k: sent.append((s, sess, k)) or True), \
                 patch.object(sys, "argv", argv):
             main()
@@ -1529,9 +1543,9 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
 
     def test_a_refused_turn_types_only_the_switch_on_its_tick(self):
         sent, payload = self._tick([], pane=_own(_FABLE_REFUSED_MONITOR))
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter"))])
-        self.assertEqual(payload["auto_answered"]["kind"], "fable-limit-refused")
-        self.assertEqual(payload["auto_answered"]["episode"], payload["auto_answered"]["at"])
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", _SWITCH)])
+        self.assertEqual((payload["state"], payload["kind"]), ("blocked-human", "turn-rejected"), "a refused turn like any other")
+        self.assertNotIn("auto_answered", payload)
 
     def test_no_auto_answer_flag_reports_only(self):
         sent, payload = self._tick(["--no-auto-answer"])
@@ -1576,6 +1590,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
                 patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
                 patch.object(_mod, "gateway_alive", lambda *a: True), \
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "auto_switch_step", _switches(sent)), \
                 patch.object(_mod, "send_keys",
                              lambda s, sess, k: sent.append((s, sess, k)) or k not in fail_keys), \
                 patch.object(_mod, "_sleep", fake_sleep), \
@@ -1591,28 +1606,21 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         # plain idle pane (no refusal line) fires it instead of re-typing.
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter")),
+            ("/tmp/x.sock", "sutando-core", _SWITCH),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
-
-    def test_the_dialog_the_typed_switch_opens_is_confirmed_once_and_the_turn_goes_on(self):
-        dialog = ("  Switch model?\n  This conversation is cached for the current model.\n\n  ❯ 1. Yes, switch to claude-opus-5-6\n"
-                  "    2. No, go back\n\n  enter to confirm · esc to cancel\n")
-        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), dialog, dialog, _IDLE])
-        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), "Enter", ("continue", "Enter")])
-        self.assertEqual(self._ticks([dialog, dialog]), [], "one a person opened is theirs")
 
     def test_a_draft_at_idle_ready_holds_the_follow_up_in_the_loop(self):
         draft = _IDLE.replace("❯ ", "❯ half-typed reply")
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), draft, draft])
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter"))])
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", _SWITCH)])
 
     def test_a_second_refusal_within_the_cooldown_is_not_retyped(self):
         # tick2 (idle) resets answered_prompt; tick3's recurring refusal must
         # not be retyped inside TYPED_ANSWER_COOLDOWN_S.
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE, _own(_FABLE_REFUSED_MONITOR)])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter")),
+            ("/tmp/x.sock", "sutando-core", _SWITCH),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
 
@@ -1659,16 +1667,16 @@ class TestResumeAfterSignIn(unittest.TestCase):
         both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both, both])
         self.assertEqual([k for _s, _x, k in sent],
-                         [("/model claude-opus-5-6", "Enter"), ("continue", "Enter"), ("/startup", "Enter")])
+                         [_SWITCH, ("continue", "Enter"), ("/startup", "Enter")])
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both])
-        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), ("continue", "Enter")])
+        self.assertEqual([k for _s, _x, k in sent], [_SWITCH, ("continue", "Enter")])
 
     def test_a_failed_follow_up_send_still_spends_the_capture(self):
         # The follow-up's Enter failed: "continue" may sit staged in the composer, so the
         # boot prompt must wait for a fresh capture instead of submitting "continue/startup".
         both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both], fail_keys=(("continue", "Enter"),))
-        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), ("continue", "Enter")])
+        self.assertEqual([k for _s, _x, k in sent], [_SWITCH, ("continue", "Enter")])
 
     def test_resume_step_skips_codex_and_honours_the_cooldown(self):
         rs = _mod.resume_step
@@ -2258,7 +2266,7 @@ class TestMonitorLoopRecapturesAfterTheOwesQuery(unittest.TestCase):
                 on_query(frames)
             return answer
 
-        def switch(memo, ws, sock, sess, runtime, seat, state, kind, prompt, now, enabled=True):
+        def switch(memo, ws, sock, sess, runtime, seat, state, kind, prompt, now, enabled=True, **k):
             seen.append((state, kind))
             return None, memo
         argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", "sutando-worker-1",

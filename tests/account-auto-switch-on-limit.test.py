@@ -617,9 +617,7 @@ class Monitor(Base):
         import runtime_models
         self.offer = []
         for target, name, value in ((limit_auto_switch, "setting_on", lambda run=None: False),
-                                    (runtime_models, "offer", lambda *a: list(self.offer)),
-                                    (limit_auto_switch, "card_choices", lambda *a: []),
-                                    (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}])):
+                                    (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}] + self.offer)):
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -680,7 +678,7 @@ class Monitor(Base):
 
     def test_a_models_own_limit_switches_no_account_while_another_model_can_go_on(self):
         self.save("A", "B")
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         self.tick(FABLE_MENU)
         self.tick(FABLE_MENU)
         self.assertEqual((self.asks, self.switches, self.on(), self.lines()), ([], [], key("A"), []))
@@ -694,7 +692,7 @@ class Monitor(Base):
 
     def test_an_account_wide_limit_still_switches_the_account_with_other_models_offered(self):
         self.save("A", "B")
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         self.tick(BANNER)
         self.assertEqual((self.switches, self.on()), ([key("B")], key("B")))
 
@@ -702,7 +700,7 @@ class Monitor(Base):
         settled = ("blocked-human", "usage-limit", "You've reached your Fable limit · resets 3am")
         asked = []
         auto = cqn.AutoSwitch(lambda *a: asked.append(a) or {"status": "switched"}, log=lambda *a: None)
-        self.offer = [{"arg": "opus", "label": "Opus"}]
+        self.offer = [{"arg": "claude-opus-4-6", "label": "Opus 4.6", "model": "Opus 4.6"}]
         M.limit_reply_step(self.ws, settled, settled, BANNER, "claude", now=time.time(), seat=SEAT,
                            label="worker One", retry_cmd=["true"], auto=auto)
         self.assertEqual(asked, [])

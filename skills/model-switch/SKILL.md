@@ -257,17 +257,20 @@ model's own, while another model is offered, never moves the shared sign-in to a
 refusal that says "switch models with /model", and its "Switch to … and continue" row): the limit card follows
 instead. While nobody has set it, those are answered as before.
 
-**Which model.** The first of the model card's choices (`switch-model.sh --choices`), so `Opus 5.6`, which
-Claude Code's own `opus` gives only from 2.1.354 on; once Claude Code's own `/model` menu was read (`state/runtime-models.claude.json`), only choices whose
-family it listed, then its other rows. Claude Code's own Fable refusal ("switch models with /model") is answered by
-the monitor with the first choice that is not Fable, unless the owner said off, and the dialog that switch opens
-("Switch model?", for a cached conversation) is confirmed. Never one that can cost
-extra: no 1M-context model, and none the menu marks as billed apart; when no other is left, nothing is changed and the
-limit card says so. A model Claude Code says this account cannot use (exit
-16) is skipped for the window and the next one tried. The monitor reads the setting and the choices from the host's
-`.env`, then the manifest, never from its own environment: the launcher copied those in when the session started, so
-a later change would not show. Before every try the setting is asked again and the session's
-model compared: turned off, or another model picked meanwhile, ends it. A switch refused before anything was typed
+**Which model.** Never one that can cost extra. The monitor types `/model` once into the empty input box, reads Claude
+Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row is in
+words known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353 and 2.1.358) and the menu holds no line
+it does not know. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
+exact version if listed, else the version of that family the menu lists. A menu that cannot be read (a window under about
+80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
+session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
+owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
+Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
+
+The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
+the launcher copied those in when the session started, so a later change would not show. Before the menu is opened and
+before the switch the setting is asked again and the session's model compared: turned off, or another model picked
+meanwhile, ends it. A switch refused before anything was typed
 (exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up
 the window; any other failure does. The limit card says what was tried. `python3 src/limit_auto_switch.py status`
 reads, and only reads, what a limit would do now for each session.
