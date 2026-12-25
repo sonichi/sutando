@@ -76,7 +76,7 @@ SH
 for erc in 75 124 1 125; do
   : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"
   PATH="$T/bin:$PATH" PANEKEYS_ENTER_RC=$erc TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="$STOPPED_TYPED" bash "$FK/scripts/tmux-send-line.sh" probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped > "$T/out" 2> "$T/err"; rc=$?
-  [ "$rc" = 125 ] && grep -q -- "-l continue" "$TMUX_LOG" && ok "RS9 Enter step fails ($erc) after the line was typed → 125 (unknown), never a refusal" || fail "RS9 Enter $erc" "rc=$rc $(cat "$T/err")"
+  [ "$rc" = "$([ $erc = 1 ] && echo 9 || echo 125)" ] && grep -q -- "-l continue" "$TMUX_LOG" && ok "RS9 Enter step fails ($erc) after the line was typed → $rc (unknown), never a refusal" || fail "RS9 Enter $erc" "rc=$rc $(cat "$T/err")"
 done
 # The line's own write fails: what it may have left in a composer that was empty is removed, and only that.
 fk(){ : > "$TMUX_LOG"; rm -f "$TMUX_LOG.n"; local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift

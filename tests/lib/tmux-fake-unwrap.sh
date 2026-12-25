@@ -7,9 +7,12 @@
 if [ "${1:-}" = -u ]; then shift; fi
 if [ "${1:-}" = -S ] && [ "${3:-}" = if-shell ]; then
   _tfu_sock="$2"
-  _tfu_mode="${5%% ; *}"
-  _tfu_cmd="${5#copy-mode -q -t * ; }"
+  _tfu_all="$5"
   sh -c "$4" || exit 0
+  # Keys behind a fence: its predicate is taken to hold (a fake has no cursor), and what it guards has the usual form.
+  case "$_tfu_all" in 'if-shell '*'copy-mode '*) eval "set -- $_tfu_all"; _tfu_all="$6" ;; esac
+  _tfu_mode="${_tfu_all%% ; *}"
+  _tfu_cmd="${_tfu_all#copy-mode -q -t * ; }"
   eval "set -- $_tfu_mode"
   "$0" -S "$_tfu_sock" "$@"
   eval "set -- $_tfu_cmd"

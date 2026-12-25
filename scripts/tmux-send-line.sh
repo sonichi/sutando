@@ -127,7 +127,7 @@ keys() { pane_keys "$@"; local rc=$?
 PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
 DRAW_S=10  # how long Claude Code may take to draw a key it was given
 # What the composer shows of the line this run typed: staged (exactly it, on a pane that still waits), full (exactly
-# it, but the pane waits no more), below and why (exactly it, but no key may go: clear_below), part (nothing or a beginning of it: still being drawn), other, or unread.
+# it, but the pane waits no more), below and why (exactly it, but no key may go: clear_below), more (it, and letters behind it), part (nothing or a beginning of it: still being drawn), other, or unread.
 composer() {
   local cap now
   cap="$(_capture)" || { echo unread; return; }
@@ -135,7 +135,7 @@ composer() {
     if clear_below "$cap" "$LINE"; then echo staged; else echo "below: ${WHY:-what stands below it could not be read}"; fi; return
   fi
   now="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo unread; return; }
-  if [ "$now" = "$LINE" ]; then echo full; elif [ "${LINE#"$now"}" != "$LINE" ] || [ -z "$now" ]; then echo part; else echo other; fi
+  if [ "$now" = "$LINE" ]; then echo full; elif [ "${now#"$LINE"}" != "$now" ]; then echo more; elif [ "${LINE#"$now"}" != "$LINE" ] || [ -z "$now" ]; then echo part; else echo other; fi
 }
 # Takes the line out of a composer that holds exactly it: 0 once it stands there no more, 1 with why (WHY) when it does or
 # may. Looked at again only while the whole line is there: what else stands in the box, a beginning of it too, is a person's.
@@ -185,35 +185,49 @@ fi
 if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
   # Seconds by the clock, not by count: together they stay inside a caller's 60 s however slow a look is.
   STEP=0.25; TAKE_S=3; ENTERS=3; T0=$SECONDS
+  cursor() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{cursor_x} #{cursor_y}' 2>/dev/null; }
+  person() { echo "tmux-send-line: somebody types behind '$LINE': no Enter, and nothing is removed" >&2; exit 9; }
   while :; do
-    SEEN="$(composer)"
-    case "$SEEN" in staged|other) break ;; esac
+    AT="$(cursor)"; SEEN="$(composer)"       # the cursor right behind the word belongs to the look that saw nothing else
+    [ "$SEEN" != staged ] || [ "$AT" = "$(cursor)" ] || SEEN=moved
+    case "$SEEN" in staged|other|more) break ;; esac
     [ $((SECONDS - T0)) -lt "$DRAW_S" ] || break
     sleep "$STEP"
   done
+  [ "$SEEN" != more ] || person
   if [ "$SEEN" != staged ]; then
     case "$SEEN" in full|below*) clear_own ;; *) false ;; esac && { echo "tmux-send-line: pane changed after the write — Enter withheld ($SEEN); '$LINE' was removed again" >&2; exit 10; }
     echo "tmux-send-line: pane changed after the write (composer or limit: $SEEN) — '$LINE' typed, Enter withheld" >&2; exit 9
   fi
-  # A repeated Enter goes only where the line still stands: the server checks the cursor, right behind it, too.
-  cursor() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{cursor_x} #{cursor_y}' 2>/dev/null; }
+  # Each Enter goes only where the line still stands, alone: the server checks the cursor, right behind it, too.
   # The prompt's row is read each time: a list of helpers below it that grows moves it, and that is no Enter taken.
   stands() {
     ROW="$(_capture | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || ROW=""
     STANDS="#{&&:#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_x},$AT}},#{&&:#{==:#{cursor_y},$ROW},#{==:#{pane_in_mode},0}}}"
     [ -z "${EXPECT[1]:-}" ] || STANDS="#{&&:$STANDS,#{==:#{pane_pid},${EXPECT[1]}}}"
   }
-  AT="$(cursor)"; AT="${AT%% *}"; AT="${AT//[!0-9]/}"
+  AT="${AT%% *}"; AT="${AT//[!0-9]/}"
   # tmux dates a pane's last output to the second: past that second, a later date is output that followed the Enter.
   drawn() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{window_activity}' 2>/dev/null | tr -dc '0-9'; }
   settle() { local t0=$SECONDS; while DREW="$(drawn)"; [ -n "$DREW" ] && [ "$(date +%s)" -le "$DREW" ] && [ $((SECONDS - t0)) -lt 2 ]; do sleep "$STEP"; done; }
-  settle; keys Enter
+  settle
+  for look in 1 2 3 4 5 6 7 8; do     # exit 1 of a fenced key: the screen moved between the look and the key, and none went
+    [ -n "$AT" ] || break
+    stands; pane_keys --fence-keys "$STANDS" Enter; RC=$?
+    [ "$RC" = 1 ] || { look=went; [ "$RC" = 0 ] || { echo "tmux-send-line: send-keys failed" >&2; exit 125; }; break; }
+    SEEN="$(composer)"
+    case "$SEEN" in staged) sleep 0.1 ;; more) person ;; *) break ;; esac
+  done
+  if [ "$look" != went ]; then
+    case "$SEEN" in staged|full|below*) clear_own && { echo "tmux-send-line: Enter withheld ($SEEN); '$LINE' was removed again" >&2; exit 10; } ;; esac
+    echo "tmux-send-line: pane changed after the write (composer or limit: $SEEN) — '$LINE' typed, Enter withheld" >&2; exit 9
+  fi
   for ((e = 1; ; e++)); do
     T0=$SECONDS; REDREW=""
     while [ $((SECONDS - T0)) -lt "$DRAW_S" ]; do
       AT_LOOK="$(drawn)"
       SEEN="$(composer)"
-      case "$SEEN" in staged|below*) ;; *) echo "sent '$LINE' to $SESSION"; exit 0 ;; esac
+      case "$SEEN" in staged|below*) ;; more) person ;; *) echo "sent '$LINE' to $SESSION"; exit 0 ;; esac
       # Another Enter only on proof the window has drawn since the last: one still pending may open a menu this would answer.
       if [ -n "$DREW" ] && [ -n "$AT_LOOK" ] && [ "$AT_LOOK" -gt "$DREW" ]; then REDREW=1; [ $((SECONDS - T0)) -lt "$TAKE_S" ] || break; fi
       sleep "$STEP"
@@ -227,7 +241,7 @@ if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
     [ "$look" = stood ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
     [ -n "$REDREW" ] && [ "$e" -lt "$ENTERS" ] && [ -n "$AT" ] && [ -n "$ROW" ] || break
     settle; SEEN="$(composer)"
-    case "$SEEN" in staged) ;; below*) break ;; *) echo "sent '$LINE' to $SESSION"; exit 0 ;; esac
+    case "$SEEN" in staged) ;; below*) break ;; more) person ;; *) echo "sent '$LINE' to $SESSION"; exit 0 ;; esac
     for look in 1 2 3; do       # 1: the screen moved between the look and the key, and none went
       stands; pane_keys --fence-keys "$STANDS" Enter; [ $? = 1 ] || break  # sent or not known: the next look decides
     done

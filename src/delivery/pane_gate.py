@@ -397,7 +397,7 @@ def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optio
     """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
     below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
     whose clocks, counters and list of helpers change all the time and say nothing."""
-    if not composer_frame_visible(capture, adapter):
+    if not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
         return "its frame is not on the screen"
     # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
     below = "\n".join(ln for ln in after_prompt(capture, adapter, width).splitlines() if not LIMIT_WAIT.search(ln))
@@ -417,10 +417,13 @@ _BELOW_ROWS = (
     re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
     re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
     re.compile(r"⧉\s+\S.*"),
-    re.compile(r"(?:✔ )?Update installed · .*"),
+    re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
+               r"|\d+ MCP servers? \w+|\d+% until auto-compact|Context left until auto-compact)\b.*"),
     re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
 )
-_HELPER_HEAD, _HELPER_ROW = re.compile(r"⏺ ma(?:in|…).*|↑ \d+ more.*"), re.compile(r"⏺ main.*|◯ \S.*|[↑↓] \d+ more.*")
+# What a known row may not carry, to its right either: a choice or a question. One hint of its own ends in a question mark.
+_ASKS = re.compile(r"[(\[] ?y(?:es)? ?/ ?no? ?[)\]]|[❯›◉○☐☑▸]|\[[ xX]\]|(?:^|\s)\d[.):] |\bpress (?:any|enter|a key)\b|\bpassword\b|(?<!wrong model)\?\s*$", re.I)
+_HELPER_HEAD, _HELPER_ROW = re.compile(r"⏺ ma(?:in|…).*|↑ \d+ more.*"), re.compile(r"⏺ main.*|◯ [\w:.-]+(?: {2,}\S.*| ?…)|[↑↓] \d+ more.*")
 
 
 def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0, staged: str = "") -> Optional[str]:
@@ -434,10 +437,11 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
     helpers, first = False, True
     for raw in after_prompt(capture, adapter, width).splitlines():
         row = _SGR.sub("", raw).strip()
-        if not row or any(rx.fullmatch(row) for rx in _BELOW_ROWS):
+        asks = bool(_ASKS.search(row))
+        if not row or not asks and any(rx.fullmatch(row) for rx in _BELOW_ROWS):
             continue
-        status, first = first and _STATUS_ROW.fullmatch(row), False
-        mode = _MODE_ROW.fullmatch(row)
+        status, first = first and not asks and _STATUS_ROW.fullmatch(row), False
+        mode = None if asks else _MODE_ROW.fullmatch(row)
         if status or (mode and (mode["cut"] is None or any(m.startswith(mode["cut"].rstrip()) for m in _MODES))):
             continue
         helpers = helpers or bool(_HELPER_HEAD.fullmatch(row))
@@ -445,8 +449,8 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
             continue
         # Named for the owner's card, and logged: never an account or a usage figure off somebody's own status line.
         if re.search(r"@|\d\s*%", row):
-            return "a status line this does not know stands below it"
-        return f"a line this does not know stands below it: '{row.split(' · ')[0][:40]}'"
+            return "an unknown status line stands below its input box"
+        return f"an unknown line stands below its input box: '{row.split(' · ')[0][:40]}'"
     return None
 
 

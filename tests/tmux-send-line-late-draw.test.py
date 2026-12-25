@@ -259,6 +259,25 @@ class LateDraw(OnTmux):
         return subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, "--clear-own"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
+    def test_a_person_who_types_behind_our_word_has_it_neither_sent_nor_removed(self):
+        """Their letters come right after ours, before our first Enter, at different moments of the sender's looks."""
+        for delay in (0.0, 0.1, 0.2, 0.4, 0.8, 1.2):
+            with self.subTest(delay=delay):
+                self.pane(helpers=True)
+                sender = subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, "--refuse-if-pending", "--require-stopped"],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                self.until(lambda: self.box() == "continue")
+                time.sleep(delay)
+                for ch in " with the":
+                    subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", self.SEAT, "-l", ch], check=True)
+                    time.sleep(0.05)
+                self.said = sender.communicate(timeout=90)[1]
+                if self.got():          # our Enter was first: the word alone went, and their letters are their next line
+                    self.assertEqual((self.got(), sender.returncode, self.box()), ("continue\n", 0, "with the"), self.said)
+                else:
+                    self.assertEqual((sender.returncode, self.box(), self.got("enters")), (9, "continue with the", ""), self.said)
+                    self.assertIn("somebody types behind 'continue'", self.said)
+
     def test_a_person_who_types_as_our_word_leaves_the_box_loses_no_letter(self):
         def after_a_failed_look(tmux):       # the box could not be reached at first, so it is looked at again
             tmux("copy-mode", "-t", self.SEAT)
@@ -438,12 +457,16 @@ class BelowTheBox(OnTmux):
         seen = sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt"))
         self.assertGreaterEqual(len(seen), 9)
 
+        notes = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()
+        seen += [Path(f"/{i}") for i in range(len(notes))]
+
         def real(pane, path):
-            rows = path.read_text().replace(" · esc to interrupt", "")     # drawn while a turn runs, and such a one gets no word
-            pane.pane(rows=rows, helpers=True, columns=len(rows.split("\n")[0]))
+            text = path.read_text() if path.suffix else RULE + "  Opus 5.6 · 7d 3%\n  ⏵⏵ bypass permissions on · " + notes[int(path.name)] + "\n"
+            rows = text.replace(" · esc to interrupt", "")     # drawn while a turn runs, and such a one gets no word
+            pane.pane(rows=rows, helpers=True, columns=max(80, len(rows.split("\n")[0])) if path.suffix else 100)
             return pane.send(), pane.got(), pane.got("enters")
         for path, got, said in self.each(real, seen):
-            with self.subTest(path.stem):
+            with self.subTest(path.stem if path.suffix else notes[int(path.name)]):
                 self.assertEqual(got, (0, "continue\n", "x"), said)
 
 

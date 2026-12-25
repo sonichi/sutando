@@ -1169,7 +1169,7 @@ class AdoptionEdges(Pool):
         self.assertEqual([t for t in self.typed if t[0] == "sutando-core"], [], "its own monitor sends the core's")
 
     def test_a_dialog_below_the_box_is_named_on_the_card_and_counts_as_not_continued(self):
-        said = "tmux-send-line: not sent: a line this does not know stands below it: 'Delete it? (yes/no)'"
+        said = "tmux-send-line: not sent: an unknown line stands below its input box: 'Delete it? (yes/no)'"
         real = self.runner
 
         def runner(argv, **kw):
@@ -1182,7 +1182,7 @@ class AdoptionEdges(Pool):
         with patch.object(self, "runner", runner):
             for _ in range(3):
                 self.cycle()
-        why = "stopped at its limit; continue is not typed while a line this does not know stands below it: 'Delete it? (yes/no)'"
+        why = "stopped at its limit; continue is not typed while an unknown line stands below its input box: 'Delete it? (yes/no)'"
         self.assertEqual(self.row(W1), f"Mars: {why}")
         self.assertIn(f"The core: {why}", self.card().message)
         self.assertEqual(pam.continued_for(self.ws, W1), {}, "its one continue is not spent")
@@ -1198,6 +1198,7 @@ class AdoptionEdges(Pool):
         ("a shell", "me@mac work % \n", "its window no longer shows Claude Code"),
         ("their words, limit", BANNER.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
         ("their words, sign-in", LOGIN_STOPPED.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
+        ("their words behind ours", AFTER_MENU.replace("❯ \n", "❯ continue with the\n"), "with unsent words in its input box"),
         ("a question", "Do you want to proceed?\n❯ 1. Yes\n  2. No\n", "its screen now asks something"),
         ("no answer", "", "its screen cannot be read now"))
 

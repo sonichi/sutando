@@ -1977,13 +1977,30 @@ class DialogBelow(unittest.TestCase):
                     "⚠ Usage limit reached · Continuing automatically at 8pm · stop it?", "› main"):
             for below in (f"  {row}\n", f"{bypass}\n  {row}\n", f"  {row}\n{bypass}\n"):
                 why = pg.unknown_below(self.BOX + below, pg.CLAUDE, 100)
-                self.assertTrue(why and (row.split(" · ")[0][:40] in why or "a status line" in why or "a dialog" in why or "frame" in why), (row, why))
+                self.assertTrue(why and (row.split(" · ")[0][:40] in why or "status line" in why or "a dialog" in why or "frame" in why), (row, why))
         self.assertIn("'Sonnet 5.6'", pg.unknown_below(self.BOX + f"  Opus 5.6\n  Sonnet 5.6\n{bypass}\n", pg.CLAUDE, 100), "one status line, not a list of models")
+        for head in ("↑ 3 more", "⏺ main", "⏺ main menu"):
+            for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
+                self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
+
+    # Notes and hints Claude Code 2.1.353 has in its own text for the rows below its box.
+    NOTES = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()
+
+    def test_the_mode_and_status_rows_are_known_with_any_note_on_them_but_a_question(self):
+        for row in ("⏵⏵ bypass permissions on", "⏵⏵ bypass permissions on (shift+tab to cycle)", "? for shortcuts", "Opus 5.6 · 7d 3%"):
+            for gap in (" · ", " " * 12):
+                for note in self.NOTES:
+                    self.assertIsNone(pg.unknown_below(self.BOX + f"  {row}{gap}{note}\n", pg.CLAUDE, 100), (row, note))
+                for asks in ("Delete it? (yes/no)", "Delete it? [Y/n]", "Really?", "❯ Yes", "◉ Opus", "[x] Opus", "1. Yes", "1: Yes", "a) once  2) always",
+                             "Press any key to continue", "Password for keychain:"):
+                    self.assertIsNotNone(pg.unknown_below(self.BOX + f"  {row}{gap}{asks}\n", pg.CLAUDE, 100), (row, asks))
+        for note in self.NOTES[5:13]:
+            self.assertIsNone(pg.unknown_below(self.BOX + f"{' ' * 40}{note}\n  ⏵⏵ bypass permissions on\n", pg.CLAUDE, 100), note)
 
     def test_the_reason_never_shows_an_account_or_a_usage_figure(self):
         for row in ("Sam Sample <sam@example.com> 41% of the week", "[me@example.com] main", "week 41 % · Example Org"):
-            self.assertEqual(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), "a status line this does not know stands below it")
-        self.assertEqual(pg.unknown_below(self.BOX + "  my-branch · Example Org\n", pg.CLAUDE, 100), "a line this does not know stands below it: 'my-branch'")
+            self.assertEqual(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), "an unknown status line stands below its input box")
+        self.assertEqual(pg.unknown_below(self.BOX + "  my-branch · Example Org\n", pg.CLAUDE, 100), "an unknown line stands below its input box: 'my-branch'")
 
     def test_the_rows_a_long_line_of_ours_wraps_onto_are_its_own(self):
         line = "Read " + "x" * 115
@@ -1991,6 +2008,12 @@ class DialogBelow(unittest.TestCase):
         self.assertEqual(pg.prompt_line(pane, pg.CLAUDE, 60).text, line)
         self.assertIsNone(pg.unknown_below(pane, pg.CLAUDE, 60, line))
         self.assertIsNotNone(pg.unknown_below(pane + "  Delete it? (yes/no)\n", pg.CLAUDE, 60, line))
+
+    def test_a_window_too_low_for_the_mode_row_still_shows_the_box_by_its_coloured_rule(self):
+        rule = "\x1b[38;5;244m" + "─" * 60 + "\x1b[39m\n"
+        for below in ("", "  \x1b[38;5;246mOpus 5.6 · 7d 3%\x1b[39m\n"):
+            self.assertIsNone(pg.unknown_below(rule + "❯ continue\n" + rule + below, pg.CLAUDE, 60))
+        self.assertIsNotNone(pg.unknown_below(rule + "❯ continue\n", pg.CLAUDE, 60), "its lower rule is cut off")
 
     def test_a_box_cut_off_by_the_screen_is_not_read(self):
         for capture in ("❯ continue\n", "no prompt at all\n"):
@@ -2003,7 +2026,7 @@ class DialogBelow(unittest.TestCase):
             self.assertEqual(out.getvalue(), said)
         with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + "  Password:\n"), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pg.main(["unknown-below", "--runtime", "claude", "--staged", "continue"]), pg.EXIT_UNSAFE)
-        self.assertEqual(out.getvalue(), "a line this does not know stands below it: 'Password:'\n")
+        self.assertEqual(out.getvalue(), "an unknown line stands below its input box: 'Password:'\n")
         self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "unknown"))
 
 

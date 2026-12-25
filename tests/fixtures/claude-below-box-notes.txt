@@ -1,0 +1,15 @@
+← for agents
+/tasks to see subagents
+/tasks lists running workflows
+subagents wrong model?
+2 feedback drafts
+1 MCP server needs auth · /mcp
+Auto-update failed · Run claude doctor
+Update available · Run brew upgrade
+Update installed · Restart to update
+✔ Update installed · /restart to apply
+Context left until auto-compact: 5%
+12% until auto-compact
+Checking for updates
+ctrl+t to hide tasks
+a public artifact · view artifacts
