@@ -461,6 +461,20 @@ class QuickEmptyAnswerTest(unittest.TestCase):
         self.assertEqual(gaps[:6], [1, 2, 4, 8, 16, self.gw.POLL_WAIT])
         self.assertLessEqual(len(at), 17, "300 seconds; without the pause it is thousands")
 
+    def test_the_pause_stays_at_five_seconds_until_no_task_came_for_ten_minutes(self):
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(0.0, []), (0.0, []), (0.0, task), (0.0, [])], until=800.0)
+        gaps = [(a, round(b - a)) for a, b in zip(at, at[1:])]
+        self.assertEqual([g for _, g in gaps[:7]], [1, 2, 0, 1, 2, 4, 5])
+        came = gaps[2][0]
+        self.assertEqual({g for t, g in gaps[6:] if t - came < 599}, {5}, "a task came in the last ten minutes")
+        self.assertEqual([g for t, g in gaps if t - came > 601][:4], [10, 20, 25, 25], "then it grows on to one normal poll")
+
+    def test_a_task_after_a_long_quiet_time_brings_the_short_limit_back(self):
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(0.0, [])] * 6 + [(0.0, task), (0.0, [])], until=200.0)
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:12], [1, 2, 4, 8, 16, 25, 0, 1, 2, 4, 5, 5])
+
     def test_a_relay_that_may_answer_at_once_is_asked_every_two_seconds(self):
         at = self.polls_at([(0.0, [])], url="https://relay.example.org")
         self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 2, 2])
