@@ -203,6 +203,10 @@ class StillOpen(unittest.TestCase):
                     ("a prefix", f"[AG2Space {ASKER}] {said}"),
                     ("an escaped mention link", f"[Muse Agent]({MEMBER.replace('@', '%40').replace(':example', '%3Aexample')}) {line}"),
                     ("a link to the plain address", f"[@muse agent: ]({AGENT}), {line}"), ("tags", f"<p><strong>{said}</strong></p>"),
+                    ("tagged twice", f"{AGENT} \u2014 {said}"), ("tagged twice, with a colon", f"{AGENT}: {AGENT}: {line}"),
+                    ("tagged twice, with a comma", f"{AGENT}, {said}"), ("tagged three times", f"{AGENT} - {AGENT} \u2013 {said}"),
+                    ("tagged, then linked", f"{AGENT} \u2014 [Muse Agent]({MEMBER}) {line}"),
+                    ("linked, then tagged", f"[Muse Agent]({MEMBER}): {said}"), ("tagged with a dash", f"{AGENT} \u2014 {line}"),
                     ("a link labelled with the address", f"[{AGENT}]({MEMBER}) {line}"),
                     ("the server's own HTML mention", f'<a href="{MEMBER}">{AGENT}</a> {line}'),
                     ("a link labelled with the local part", f"[@{AGENT[1:].split(':')[0].upper()}]({MEMBER}), {line}"))
@@ -225,7 +229,11 @@ class StillOpen(unittest.TestCase):
                     ("the name and more, in HTML", f'<a href="{MEMBER}">Muse Agent {q}</a> {line}'),
                     ("another one's name", f"[Dot]({MEMBER}) {line}"), ("another one's name, in HTML", f'<a href="{MEMBER}">Dot</a> {line}'),
                     ("a part of the name", f"[Muse]({MEMBER}) {line}"), ("another one's address", f"[{ASKER}]({MEMBER}) {line}"),
-                    ("two mentions", f"{AGENT} {ASKER} {line}"), ("the line is a link", f"[{line}](https://example.org/x)"))
+                    ("two mentions", f"{AGENT} {ASKER} {line}"), ("two mentions with a dash", f"{AGENT} \u2014 {ASKER} {line}"),
+                    ("one, another, and the first again", f"{AGENT} {ASKER} {AGENT} {line}"),
+                    ("words between two tags", f"{AGENT} and {AGENT} {line}"), ("words after two tags", f"{AGENT} \u2014 {AGENT} {q} {line}"),
+                    ("a link that asks, then a tag", f"[{q}]({MEMBER}) \u2014 {AGENT} {line}"),
+                    ("a tag, then a link that asks", f"{AGENT} \u2014 [{q}]({MEMBER}) {line}"), ("the line is a link", f"[{line}](https://example.org/x)"))
 
     def test_an_agents_own_words_beside_a_line_are_never_closed(self):
         n = 0
@@ -286,6 +294,33 @@ class StillOpen(unittest.TestCase):
                     self.assertEqual(self.wait(tid)[0], code)
                     self.assertFalse((self.results / f"{tid}.txt").exists(), "not closed")
                 self.assertEqual(len(self.lines()), 1)
+
+    def test_two_agents_stop_at_a_line_that_was_passed_on_with_a_second_tag(self):
+        """Whatever hands the line on puts the tag in front once more, as a mention tool may."""
+        for pair in ((AGENT, ASKER), self.OLD_AGENTS):
+            for how in ("wait", "sweep"):
+                with self.subTest(pair=pair, how=how):
+                    sides, said = {}, dict.fromkeys(pair, 0)
+                    for a in pair:
+                        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                        sides[a] = [root / n for n in ("tasks", "results", "state")]
+                        for d in sides[a]:
+                            d.mkdir()
+                    heard, turn = f"{pair[0]} {still_open.WAIT_LINE}", 0
+                    for turn in range(40):
+                        me, other = pair[turn % 2], pair[(turn + 1) % 2]
+                        self.tasks, self.results, self.state = sides[me]
+                        self.cfg.update(AGENT_MXID=me, TASK_DIR=str(self.tasks), RESULT_DIR=str(self.results), STATE_DIR=str(self.state))
+                        tid = f"task-17849400{turn:05}"
+                        self.task(tid, sender=other, text=f"{me} \u2014 {heard}", age=still_open.OVERDUE_S + 60)
+                        self.wait(tid) if how == "wait" else self.sweep()
+                        posts: list = []
+                        self.drain(posts)
+                        if not posts:
+                            break
+                        said[me] += 1
+                        heard = posts[0]
+                    self.assertLessEqual(max(said.values()), 0 if pair[0] == AGENT else 2, (turn, said))
 
     def test_agents_whose_names_nobody_knows_stop_by_themselves(self):
         """A client turns each mention into a link with a display name neither listener has."""

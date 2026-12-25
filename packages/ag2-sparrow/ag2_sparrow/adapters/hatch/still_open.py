@@ -40,17 +40,33 @@ def _called(name: str) -> str:
     return _plain(_SHAPING.sub("", name)).strip(" :,").removeprefix("@").strip()
 
 
-def _lead_mention(text: str, names: dict) -> "tuple[str, bool]":
-    """(`text` after the member link or address it starts with, whether that is only a mention). A link is only a
-    mention when its label is that member's address, its local part, or the display name `names` has for that very
-    address; any other label may hold the sender's own words. (`text`, True) when it starts with neither."""
+# What a mention may be followed by; none of it is a word.
+_AFTER_MENTION = " \t\u00a0:,\u2013\u2014-"
+
+
+def _one_mention(text: str, names: dict) -> "tuple[str, str, bool]":
+    """(the member's address `text` starts with, the text after it, whether that is only a mention); ("", `text`,
+    True) when it starts with none. A link is only a mention when its label is that member's address, its local part,
+    or the display name `names` has for that very address; any other label may hold the sender's own words."""
     link = _LEAD_LINK.match(text)
     who = _member(link["to"] or link["href"]) if link else ""
     if who:
         known = {who, who[1:].split(":", 1)[0], names.get(_called(who)) or who}
-        return text[link.end():].lstrip(" \t\u00a0:,"), _called(link["text"] or link["label"]) in map(_called, known)
+        return who, text[link.end():].lstrip(_AFTER_MENTION), _called(link["text"] or link["label"]) in map(_called, known)
     first, _, rest = text.partition(" ")
-    return (rest if valid_mxid(first.strip("\u00a0").rstrip(":,")) else text), True
+    who = first.strip(_AFTER_MENTION)
+    return (who, rest.lstrip(_AFTER_MENTION), True) if valid_mxid(who) else ("", text, True)
+
+
+def _lead_mention(text: str, names: dict) -> "tuple[str, bool]":
+    """(`text` after the one member it starts by naming, once or several times in a row; whether each was only a
+    mention). A second member, and any word in between, stays the sender's own."""
+    named, only = "", True
+    while True:
+        who, rest, mention = _one_mention(text, names)
+        if not who or named and _called(who) != named:
+            return text, only
+        named, text, only = _called(who), rest, only and mention
 
 
 def _plain(text: str) -> str:
