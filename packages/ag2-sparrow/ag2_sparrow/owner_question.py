@@ -574,6 +574,8 @@ def use(host: Host, tid: str) -> dict:
     with task_hold.ask_lock(host.result_dir, tid):
         if host.settled(tid):
             return {"state": "answered already"}
+        if (task_hold.read_ask(host.result_dir, tid) or {}).get("act"):
+            return {"state": "for the listener itself to do"}     # owner_act spends that yes
         record = _read_again(host, tid)
         if record["state"] != "approved" or run_out(record):
             return {**record, "state": "run out"} if run_out(record) else record

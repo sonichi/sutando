@@ -131,6 +131,11 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
                 continue
         elif done:
             continue
+        if asks.get(held, {}).get("act"):
+            state = ""          # the listener does what was approved: no worker is told of a yes
+            if held != tid:
+                _cli.answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
+                continue
         if state == "approved" and run_out(asks[held]):
             continue        # closed by the next keepawake run
         if state == "approved":

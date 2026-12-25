@@ -14,7 +14,8 @@ from . import agent_actions
 from .agent_identity import valid_mxid
 
 SHOWN_MAX = 80
-READ_LEAST, ROOM_PAGES_MAX, DIRECT_MAX = 1024, 20, 40
+# The server takes 1 to 50 for a page of the room list.
+READ_LEAST, ROOMS_A_PAGE, ROOM_PAGES_MAX, DIRECT_MAX = 1024, 50, 40, 40
 PAGES_LIST, PAGES_READ = "room.commons.pages.list", "room.commons.pages.read"
 MEMBERS, ACCESS = "room.members.list", "room.member_access.read"
 _ROOM_ID = r"![A-Za-z0-9._=/+-]{1,200}(?::[A-Za-z0-9.:-]{1,200})?"
@@ -35,6 +36,10 @@ class Unreadable(Exception):
 
 class Unfit(Exception):
     """It was read, and no card can name it: nobody could tell it from another one."""
+
+
+class NoChat(Unfit):
+    """No direct chat of only the two was found."""
 
 
 class Refused(Exception):
@@ -100,7 +105,7 @@ def _rooms(call: agent_actions.Client) -> dict:
     rows, cursor = {}, ""
     for _ in range(ROOM_PAGES_MAX):
         try:
-            got = call.tool("room.list", {"limit": 100, **({"cursor": cursor} if cursor else {})})
+            got = call.tool("room.list", {"limit": ROOMS_A_PAGE, **({"cursor": cursor} if cursor else {})})
         except agent_actions.ActionError as e:
             if e.transient:
                 raise
@@ -133,10 +138,14 @@ def _same(a: str, b: str) -> bool:
 
 
 def read_page(call: agent_actions.Client, room: str, kind: str, new_name: str = "") -> Seen:
-    """A listed page as the server has it now. Gone only when this agent, in the room, read the list without it."""
+    """A listed page as the server has it now. Gone only when this agent, in the room, read the list without it: from
+    outside nobody can tell."""
     if not _LISTED.fullmatch(kind):
         raise Refused("a room's main page or whiteboard can't be removed or renamed this way")
-    room_name = _named(_mine(call, room)[room].get("name"))
+    try:
+        room_name = _named(_mine(call, room)[room].get("name"))
+    except Gone as e:
+        raise Unreadable(str(e)) from None
     rows = _read(call, PAGES_LIST, room).get("pages")
     if not isinstance(rows, list):
         raise Unreadable("the page list says nothing")
@@ -255,7 +264,7 @@ def read_person(call: agent_actions.Client, person: str, agent: str, room: str =
         direct = [r for r, row in _rooms(call).items() if row.get("kind") == "dm"][:DIRECT_MAX]
         found = [(r, m) for r in direct if set(m := _members(call, r)) == {agent, person}]
         if not found:
-            raise Unfit("there is no direct chat of only the two")
+            raise NoChat(f"none of only the two among {len(direct)} direct chats")
         room, members = found[0]
     if set(members) != {agent, person}:
         raise Unfit("somebody else is in the direct chat")

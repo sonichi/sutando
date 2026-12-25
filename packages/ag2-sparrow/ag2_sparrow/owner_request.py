@@ -29,6 +29,7 @@ NO_CARD = "I can't get this kind of request approved by card yet. Please ask my 
 ALREADY = "I'm already asking my owner exactly this. The answer to your first message will say how it went."
 NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them directly."
 NOT_FOUND = "I couldn't look up what this is about"
+NO_CHAT = "I couldn't find a chat with them"
 NOT_SHOWN = "I can't show them clearly enough what this is about"
 LIMITS = {"day": "I can't put another question from you to my owner today.",
           "sender": "I'm still waiting for my owner's answer to your last request, so I haven't asked about this one.",
@@ -72,11 +73,12 @@ def may_ask(headers: dict, askers: str = OWNER_AND_COLLABORATORS) -> str:
 
 
 def fields(words: str) -> dict:
-    """The block's fields; `text` and `why` may have several lines. NoCard when one is repeated or a line is in none."""
+    """The block's fields; `why` may have several lines, and all that follows `text:` is text, whatever it looks like.
+    NoCard when a field is repeated or a line is in none."""
     got: dict = {}
     name = ""
     for line in words.replace("\r\n", "\n").split("\n"):
-        if m := _FIELD.fullmatch(line):
+        if name != "text" and (m := _FIELD.fullmatch(line)):
             name = m[1]
             if name in got:
                 raise NoCard(f"{name} stands twice")
@@ -117,7 +119,8 @@ def wanted(words: str) -> dict:
 
 def _plain(text: str) -> None:
     if any(hidden(c) for c in text):
-        raise owner_question.NotAsked("the text holds hidden characters (an emoji joined from several has them too)")
+        raise owner_question.NotAsked("the text holds hidden characters, which I can't show them. Joined emojis have such "
+                                      "characters, and so do some words in Persian and several Indian languages")
     if _MAY_NOTIFY.search(text):
         raise owner_question.NotAsked("the text holds a link hidden behind words, or a mention")
 
@@ -214,7 +217,7 @@ def renewed(call: agent_actions.Client, host: owner_question.Host, tid: str, rec
     except (owner_target.Gone, owner_target.Unreadable) as e:
         raise owner_question.NotAsked(NOT_FOUND, str(e)) from None
     except owner_target.Unfit as e:
-        raise owner_question.NotAsked(NOT_SHOWN, str(e)) from None
+        raise owner_question.NotAsked(NO_CHAT if isinstance(e, owner_target.NoChat) else NOT_SHOWN, str(e)) from None
     except owner_target.Refused as e:
         raise owner_question.NotAsked(str(e)) from None
     if record["act"].get("new_name", "") == seen.bound.get("title"):

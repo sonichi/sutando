@@ -25,7 +25,7 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_hatch_owner_ask import AGENT, DM, OWNER, ROOM, TID, AnotherAdapter, Base  # noqa: E402
+from test_hatch_owner_ask import AGENT, ANSWER, DM, OWNER, ROOM, TID, AnotherAdapter, Base, cli  # noqa: E402
 
 from ag2_sparrow import (agent_actions, owner_act as act, owner_question, owner_request as req, owner_target,  # noqa: E402
                          task_hold, watched_tasks)
@@ -49,12 +49,46 @@ def block(do="remove", why=WHY, **more):
     known = {"remove": {"target": f"page {PAGE} in {ROOM}"}, "rename": {"target": f"page {PAGE} in {ROOM}", "new_name": "Notes 2026"},
              "send": {"to": f"room {TEAM}", "text": TEXT}}
     fields = {"do": do, **known.get(do, {}), **more, **({"why": why} if why else {})}
+    if fields.get("text") is not None:
+        fields["text"] = fields.pop("text")         # the last one: everything after it is text
     return "[ask-owner]\n" + "\n".join(f"{k}: {v}" for k, v in fields.items() if v is not None) + "\n[/ask-owner]"
 
 
 def headers(**over):
     return {"user_id": LIN, "sender_name": "Lin", "access_tier": "guest", "collaborator": "false", "channel_kind": "room",
             "room_name": "Design", "source_room_id": ROOM, **over}
+
+
+def refused_by_the_real_server(name, a):
+    """Which field the real server would refuse, by its own rules (its tools' and Actions' argument models)."""
+    kind, listed = r"(markdown|html)(-[a-z0-9]{8})?|readme", r"(markdown|html)-[a-z0-9]{8}"
+
+    def text(low, high, pattern=".*"):
+        return lambda v: isinstance(v, str) and low <= len(v) <= high and re.fullmatch(pattern, v, re.DOTALL)
+
+    def number(low, high):
+        return lambda v: type(v) is int and low <= v <= high
+    some = text(1, 10 ** 6)
+    call = {"action": some, "arguments": lambda v: isinstance(v, dict), "room_id": some}
+    tools = {"ag2.whoami": {}, "agent.setup.steps": {}, "room.list": {"limit": number(1, 50), "cursor": some}, "room.inspect": {"room_id": some},
+             "operation.inspect": {"operation_id": some}, "room.action.read": call,
+             **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {**call, "operation_id": text(1, 256, r"[!-~]+")})}
+    options = [{"id": text(1, 64, r"[A-Za-z0-9][A-Za-z0-9_.-]*"), "label": text(1, 120)}]
+    actions = {"room.members.list": {}, "room.member_access.read": {}, "room.commons.pages.list": {},
+               "room.commons.pages.read": {"kind": text(1, 20, kind), "max_bytes": number(1024, 262144)},
+               "room.context.read": {"limit": number(1, 1000), "before": some}, "room.question.inspect": {"question_id": text(1, 128)},
+               "room.commons.pages.remove": {"kind": text(1, 20, listed)}, "room.message.send": {"body": some},
+               "room.commons.pages.rename": {"kind": text(1, 20, listed), "title": text(1, 80)},
+               "room.question.ask": {"prompt": text(1, 2000), "options": lambda v: len(v) <= 10 and all(not wrong(o, options[0]) for o in v),
+                                     "target_members": lambda v: 1 <= len(v) <= 20, "allow_free_text": lambda v: isinstance(v, bool),
+                                     "response_mode": text(5, 5, "first"), "answerable_by": text(7, 7, "targets"),
+                                     "expires_in_seconds": number(60, 604800)}}
+
+    def wrong(given, rules):
+        return next((k for k, v in given.items() if k not in rules or not rules[k](v)), "")
+    if name not in tools:
+        return name
+    return wrong(a, tools[name]) or ("action" in a and (a["action"] not in actions and a["action"] or wrong(a["arguments"], actions[a["action"]])))
 
 
 class World(Base):
@@ -79,7 +113,8 @@ class World(Base):
         self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
         self.old, self.space.tool = self.space.tool, self.tool
-        self.waiting = []
+        self.waiting, self.wrong_calls = [], wrong = [], []
+        self.addCleanup(lambda: self.assertEqual(wrong, []))
         self.own = self.listener()
 
     def listener(self):
@@ -119,6 +154,9 @@ class World(Base):
         self.server_ahead += seconds
 
     def tool(self, name, a):
+        if field := refused_by_the_real_server(name, a):
+            self.wrong_calls.append((name, field))
+            return False, {"code": "INVALID_INPUT", "message": f"Invalid fields: {field}"}
         if self.dead and name != "ag2.whoami":
             return False, {"code": "UPSTREAM_UNAVAILABLE"}
         if self.blind and name in ("room.list", "room.inspect", "room.action.read") and a.get("action") != "room.question.inspect":
@@ -366,6 +404,21 @@ class AfterAStop(World):
         self.later(2 * 3600)
         self.to_lin(act.UNSURE)
         self.assertEqual(self.done, [])
+
+    def test_being_out_of_the_room_is_no_sign_that_the_page_is_gone(self):
+        for where in ("", "before", "after"):
+            with self.subTest(where=where):
+                self.approved()
+                if where:
+                    self.stopped(where)
+                calls = len(self.sent_calls)
+                del self.rooms[ROOM]["members"][AGENT]
+                self.later(130)
+                self.assertEqual((self.own.lines, len(self.sent_calls)), ([], calls))
+                self.later(act.REPEAT_S)
+                self.to_lin(*([act.UNSURE] if where else []))
+            self.doCleanups()
+            self.setUp()
 
     def test_21_what_changed_during_the_stop_stops_it(self):
         changes = {"remove": lambda: self.pages[ROOM][0].update(text="z"), "rename": lambda: self.pages[ROOM][0].update(text="z"),
@@ -654,6 +707,34 @@ class AfterTheYes(World):
                 self.assertEqual((self.sent_calls, len(self.cards())), ([], 1))
             self.doCleanups()
             self.setUp()
+
+    def test_the_list_of_rooms_is_asked_for_as_the_server_allows(self):
+        for words in (block(), block("send"), block("send", to=f"person {PAT}")):
+            self.ask(words)
+            limits = [a["limit"] for name, a in self.space.calls if name == "room.list"]
+            self.assertTrue(limits)
+            self.assertLessEqual(max(limits), 50, "the server refuses more")
+            self.doCleanups()
+            self.setUp()
+
+    def test_no_worker_can_spend_the_yes_of_an_act(self):
+        self.ask()
+        self.yes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_question.sweep(self.own)
+        self.assertFalse(owner_question.use(self.own, TID).get("spent"))
+        self.assertEqual(self.record()["state"], "approved")
+        self.passes()
+        self.one()
+
+    def test_a_line_of_the_message_that_looks_like_a_field_is_not_cut_off(self):
+        text = "Agenda:\nwhy: we are late"
+        got = self.ask(block("send", why="", text=text))
+        if got.asked:
+            self.assertIn("> why: we are late", self.card()[0])
+            self.yes()
+            self.passes()
+            self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
 
     def test_16_the_direct_chat(self):
         words = block("send", to=f"person {PAT}")
@@ -1009,6 +1090,40 @@ class TheCard(World):
         self.ask(block("rename"))
         self.assertEqual(self.card()[0], [*CARDS["rename"][:2], "“Design” already has a page called “notes 2026”.", *CARDS["rename"][2:]])
 
+    def test_a_chat_that_is_not_found_is_said_as_that(self):
+        for count in (0, owner_target.DIRECT_MAX):
+            with self.subTest(count):
+                rooms = {f"!d{i}:example.org": {"name": "x", "kind": "dm", "members": {AGENT: "Blue", f"@p{i}:example.org": "x"}} for i in range(count)}
+                self.rooms = {**rooms, **self.rooms}
+                got = self.ask(block("send", to=f"person {PAT if count else SAM}"))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(f"I couldn't ask them: {req.NO_CHAT}. Please ask them directly.", got.line)
+            self.doCleanups()
+            self.setUp()
+
+    def test_the_text_is_the_last_field_and_all_after_it_is_text(self):
+        text = "Agenda:\nto: all of you\nwhy: we are late\n\ndo: come"
+        self.ask(block("send", text=text))
+        self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", ">"])
+        self.yes()
+        self.passes()
+        self.assertEqual(self.done[0][2], {"body": text})
+
+    def test_hatch_offers_the_yes_of_an_act_to_no_worker(self):
+        self.ask()
+        self.yes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_question.sweep(self.own)
+        self.answer_task()
+        self.sender[ANSWER] = OWNER
+        self.assertNotIn("owner_approved", json.dumps(self.items()))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+            self.assertEqual(cli.main(["approved", str(self.results / f"{TID}.txt")]), cli.REPLY_NOT_POSTED)
+        self.assertNotRegex(err.getvalue(), "do exactly this|is approved")
+        self.passes()
+        self.one()
+
     def test_who_can_read_a_room(self):
         for room, says in (({"rule": "public"}, "“Team” is open to anybody who has the link. People who join later can read older messages. Guests are in it."),
                            ({"rule": "public", "listed": True}, "“Team” is open to anybody, and anybody can find it in the list."),
@@ -1026,7 +1141,7 @@ class TheCard(World):
     def test_what_can_not_be_looked_up_gets_no_card(self):
         for name, words, line in (("no page", block(target="page markdown-zzzzzzzz in " + ROOM), req.NOT_FOUND), ("no room", block(target=f"page {PAGE} in {OTHER}"), req.NOT_FOUND),
                                   ("main page", block(target=f"page markdown in {ROOM}"), "main page"), ("whiteboard", block(target=f"page board in {ROOM}"), "main page"),
-                                  ("words", block(target="Weekly notes"), req.NOT_FOUND), ("no direct chat", block("send", to=f"person {SAM}"), req.NOT_SHOWN),
+                                  ("words", block(target="Weekly notes"), req.NOT_FOUND), ("no direct chat", block("send", to=f"person {SAM}"), req.NO_CHAT),
                                   ("nowhere", block("send", to="everybody"), req.NOT_FOUND), ("long why", block(why="w" * 601), "too long")):
             with self.subTest(name):
                 got = self.ask(words)
