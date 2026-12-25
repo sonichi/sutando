@@ -18,7 +18,7 @@ Drives the real drain, orphan sweep and reclaim in process; outages, refusals, r
 downgrades run the real poll loop (`main()`) in fresh processes over one workspace, against
 a relay on a real socket. The older bridge is replayed by `_helpers/older_bridge.py`.
 
-Run: python3 tests/gateway-relay-result-no-ceiling.test.py
+Run: python3 tests/gateway-relay-result-no-ceiling.test.py (a third of it; -2 and -3 hold the rest)
 """
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ sys.path.insert(0, str(_TESTS))
 from _helpers.hermetic_env import hermetic_env  # noqa: E402
 
 from _helpers import gateway_relay, older_bridge  # noqa: E402
+from _helpers.parts import part_of  # noqa: E402
 from ag2_sparrow import gateway_instance, outbox, remote_gateway_bridge as gw  # noqa: E402
 
 Bridges, Relay = gateway_relay.Bridges, gateway_relay.Relay
@@ -1476,6 +1477,9 @@ class BridgeImportIsHermetic(unittest.TestCase):
     def test_the_bridge_import_reads_no_host_config_token_or_vault(self):
         assert_hermetic(self, _IMPORT_READS)
 
+
+# This file runs the first part; -2 and -3 beside it run the others.
+load_tests = globals().get("load_tests") or part_of(1, 3)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

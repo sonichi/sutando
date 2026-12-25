@@ -21,9 +21,20 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+import ssl  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow import agent_actions, task_hold  # noqa: E402
 from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, still_open, task_fields  # noqa: E402
+
+# Every request here goes over plain http to this machine, yet each builds a TLS context and reads the system's
+# certificates into it. One context serves them all; and a stopped server is not waited for by the half second.
+_CONTEXT, STOP_S = ssl.create_default_context(), 0.01
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(ssl, "_create_default_https_context", lambda *a, **k: _CONTEXT))
+
 
 AGENT, OWNER, ASKER = "@muse.agent:example.org", "@owner:example.org", "@dot.agent:example.org"
 ROOM, DM = "!room:example.org", "!dm:example.org"
@@ -82,7 +93,7 @@ class Space:
                 return self._send(200, answer)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(STOP_S,), daemon=True).start()
 
     def tool(self, name, a):
         if name == "ag2.whoami":
@@ -1312,7 +1323,7 @@ class Answers(Base):
                 self.end_headers()
                 self.wfile.write(body)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Cut)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(STOP_S,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         n = len(whole)
