@@ -283,7 +283,10 @@ def clear_pending(workspace, recipient: str, task_id: str) -> Path:
             # Attribution first: a crash here reads as nobody's. A flag that landed since the check
             # above is a finish, and its reply stays the worker's.
             if not is_done_flag(done_flag(workspace, recipient, task_id)):
-                pool_attribution.revoke(_root(workspace), task_id, recipient)
+                try:
+                    pool_attribution.revoke(_root(workspace), task_id, recipient)
+                except OSError as e:
+                    print(f"pool_delivery: {task_id}: attribution not revoked ({e})", file=sys.stderr)
             _withdraw_locked(workspace, recipient, task_id, dfd)
     return pend
 

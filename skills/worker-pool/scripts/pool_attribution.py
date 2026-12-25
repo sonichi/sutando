@@ -61,8 +61,8 @@ def record(workspace, task_id: str, worker_id: str) -> bool:
     O_EXCL, so two routers racing the same task cannot both claim it. The core's
     own hold goes first (`core_hold`): a crash in between reads as nobody's.
     A new assignment also gets a nonce, in a file of its own because the bridge
-    reads this one as a bare worker id. Written before the record is visible;
-    a failed one never stops the assignment.
+    reads this one as a bare worker id. Written before the record is visible,
+    by one writer at a time; without it the assignment stands, unproven.
     """
     if not task_id or not is_worker_id(worker_id):
         return False
@@ -70,17 +70,18 @@ def record(workspace, task_id: str, worker_id: str) -> bool:
     d = attribution_dir(workspace)
     d.mkdir(parents=True, exist_ok=True)
     p = d / task_id
-    if not os.path.lexists(p):
-        core_hold.new_worker_nonce(workspace, task_id)
     # Content first, then the NAME, via link(): O_EXCL+write is not atomic, and a
     # crash between them leaves an empty record that is refused forever.
     tmp = d / f".{task_id}.{os.getpid()}.tmp"
     try:
         tmp.write_text(worker_id, encoding="utf-8")
-        try:
-            os.link(tmp, p)
-        except FileExistsError:
-            return False
+        with core_hold.worker_writer(workspace) as alone:
+            if alone and not os.path.lexists(p):
+                core_hold.new_worker_nonce(workspace, task_id, tmp)
+            try:
+                os.link(tmp, p)
+            except FileExistsError:
+                return False
         return True
     finally:
         try:
@@ -94,15 +95,22 @@ def revoke(workspace, task_id: str, worker_id: str) -> bool:
     (`pool_delivery.hand_off_to_core`) or the worker gives it back
     (`clear_pending`); left in place, the bridge would stamp the core's reply as
     that worker's. Only a record naming exactly `worker_id` is removed.
+
+    A core record made beside the worker's goes first, or it would become proof
+    the moment the worker's ends. A record that cannot be removed loses its nonce.
     """
     p = attribution_path(workspace, task_id)
-    try:
-        if p.is_symlink() or p.read_text(encoding="utf-8").strip() != worker_id:
+    with core_hold.worker_writer(workspace):
+        try:
+            if p.is_symlink() or p.read_text(encoding="utf-8").strip() != worker_id:
+                return False
+            core_hold.withdraw(workspace, task_id)
+            try:
+                p.unlink()
+            finally:
+                core_hold.drop_worker_nonce(workspace, task_id)
+        except FileNotFoundError:
             return False
-        p.unlink()
-    except FileNotFoundError:
-        return False
-    core_hold.drop_worker_nonce(workspace, task_id)
     return True
 
 

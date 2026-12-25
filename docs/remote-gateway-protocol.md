@@ -733,9 +733,11 @@ With `REMOTE_TASK_TURN_CONTEXT=1` too, the ack writes the attempt's read-only tu
 `state/turns/<task_id>_g<gen>_<ulid>.json` (`src/agent_turn.py`), which the MCP proxy binds room
 actions to and journals in `state/room-actions.jsonl`. Its `run` is the local run id the turn executes
 (null when none is known). Which session holds that run is not in the turn file, because it can change
-while the turn is open: `state/attribution/<run>` names a worker (its grant's nonce is in
-`state/attribution-nonces/<run>`), `state/core-holds/<run>` the live core and its nonce. Neither, both, an
-unreadable one or a missing nonce means unknown (`src/core_hold.py` owns that rule). The file is written to a temp file, fsynced and
+while the turn is open: `state/attribution/<run>` names a worker (its nonce is in
+`state/attribution-nonces/<run>`, bound to that exact grant file), `state/core-holds/<run>` the live core
+and its nonce. Neither, both, an unreadable one or a nonce that is missing or made for another grant means
+unknown. So does `state/attribution/.<run>.void/`: a core record that could not be removed, which leaves
+that run without proof for good (`src/core_hold.py` owns these rules). The file is written to a temp file, fsynced and
 `link()`ed into place, so it is never seen half-written or replaced. When the result settles the turn
 gets a `.closed` fence, written while holding the proxy's `room-actions.jsonl.lock` (an `O_EXCL` file
 of `<pid> <token> <start_ms>`; a dead pid's lock is broken, a live one is waited on up to 2 s), so a

@@ -259,6 +259,189 @@ class Transfers(Base):
         self.assertEqual(self.who(tid), A)
 
 
+@unittest.skipIf(os.geteuid() == 0, "root ignores folder permissions")
+class OldProofNeverReturns(Base):
+    """Real folders that refuse the write, not mocks of it, wherever the failure can be made that way."""
+
+    def deny(self, *paths):
+        for p in paths:
+            p.chmod(0o555 if p.is_dir() else 0o444)
+
+    def allow(self, *paths):
+        for p in paths:
+            p.chmod(0o755 if p.is_dir() else 0o644)
+
+    def ways(self):
+        """(name, give the task to a worker, take it back from it) for both paths that attribute one."""
+        def own_folders(tid, w):
+            self.assertEqual(prh.attribute_only(self.ws, tid, w), 0)
+        yield "shared", self.route, lambda tid, w: pd.clear_pending(self.ws, w, tid)
+        yield "own-folders", own_folders, lambda tid, w: pa.revoke(self.ws, tid, w)
+
+    def test_a_core_record_that_could_not_be_removed_is_no_proof_after_the_give_back(self):
+        for way, give, take_back in self.ways():
+            for lasting in (True, False):
+                with self.subTest(way=way, the_folder_stays_read_only=lasting):
+                    self.allow(*(self.ws / "state").iterdir())
+                    tid = self.task(f"task-{way}-{lasting}")
+                    ch.grant(self.ws, tid)
+                    self.assertEqual(self.who(tid), "core")
+                    holds = ch.hold_path(self.ws, tid).parent
+                    self.addCleanup(self.allow, holds)
+                    self.deny(holds)
+                    give(tid, A)
+                    self.assertEqual(pa.worker_for_task(self.ws, tid), A, "assigned all the same")
+                    self.assertIsNone(ch.holder(self.ws, tid))
+                    if not lasting:
+                        self.allow(holds)
+                    take_back(tid, A)
+                    self.assertIsNone(ch.holder(self.ws, tid), "given back")
+                    self.allow(holds)
+                    ch.grant(self.ws, tid)
+                    self.assertIsNone(ch.holder(self.ws, tid), "announced to the core again")
+                    give(tid, A)
+                    self.assertEqual(pa.worker_for_task(self.ws, tid), A)
+                    self.assertIsNone(ch.holder(self.ws, tid), "and given to a worker again")
+
+    def test_a_void_mark_that_cannot_be_made_empties_the_old_record_instead(self):
+        tid = self.task()
+        ch.grant(self.ws, tid)
+        holds = ch.hold_path(self.ws, tid).parent
+        self.addCleanup(self.allow, holds)
+        self.deny(holds)
+        with mock.patch.object(ch, "void_path", return_value=holds / "no-room"):
+            self.route(tid, A)
+        pd.clear_pending(self.ws, A, tid)
+        self.assertIsNone(ch.holder(self.ws, tid))
+        self.allow(holds)
+        ch.grant(self.ws, tid)
+        self.assertIsNone(ch.holder(self.ws, tid))
+
+    def test_when_nothing_can_void_it_the_task_is_still_assigned_and_the_log_says_so(self):
+        tid, err = self.task(), io.StringIO()
+        ch.grant(self.ws, tid)
+        path = ch.hold_path(self.ws, tid)
+        self.addCleanup(self.allow, path.parent)
+        self.deny(path, path.parent)
+        with mock.patch.object(ch, "void_path", return_value=path.parent / "no-room"), \
+                contextlib.redirect_stderr(err):
+            self.route(tid, A)
+        self.assertEqual(pa.worker_for_task(self.ws, tid), A)
+        self.assertIn("neither removed", err.getvalue())
+        self.assertIsNone(ch.holder(self.ws, tid))
+
+    def test_a_void_mark_goes_with_the_old_record_once_the_task_has_left(self):
+        tid = self.task()
+        ch.grant(self.ws, tid)
+        holds = ch.hold_path(self.ws, tid).parent
+        self.addCleanup(self.allow, holds)
+        self.deny(holds)
+        self.route(tid, A)
+        self.allow(holds)
+        ch.grant(self.ws, self.task("task-2"))
+        self.assertTrue(ch.void_path(self.ws, tid).is_dir(), "the task is still here")
+        self.assertEqual([p.name for p in pa.attribution_dir(self.ws).iterdir()
+                          if p.is_file() and not p.name.startswith(".")], [tid], "no listing takes it for a task")
+        (self.ws / "tasks" / f"{tid}.txt").unlink()
+        ch.grant(self.ws, self.task("task-3"))
+        self.assertFalse(ch.hold_path(self.ws, tid).exists() or ch.void_path(self.ws, tid).exists())
+        self.assertEqual(self.who(tid), A, "the old proof is gone for good, so the worker's own reads again")
+
+    def test_a_worker_nonce_that_could_not_be_removed_never_fits_a_later_grant(self):
+        for way, give, take_back in self.ways():
+            for nonce_is_writable in (True, False):
+                with self.subTest(way=way, the_nonce_is_writable=nonce_is_writable):
+                    self.allow(*(self.ws / "state").iterdir())
+                    tid = self.task(f"task-{way}-{nonce_is_writable}")
+                    give(tid, A)
+                    self.assertEqual(self.who(tid), A)
+                    nonce = ch.worker_nonce_path(self.ws, tid)
+                    self.addCleanup(self.allow, nonce.parent)
+                    self.deny(nonce.parent, *([] if nonce_is_writable else [nonce]))
+                    take_back(tid, A)
+                    self.assertTrue(nonce.exists(), "positive control: it could not be removed")
+                    give(tid, A)
+                    self.assertEqual(pa.worker_for_task(self.ws, tid), A, "assigned all the same")
+                    self.assertIsNone(ch.holder(self.ws, tid))
+                    self.allow(nonce.parent)
+                    self.assertFalse(pa.record(self.ws, tid, A))
+                    self.assertIsNone(ch.holder(self.ws, tid), "a standing grant is never proven later")
+                    take_back(tid, A)
+                    give(tid, A)
+                    self.assertEqual(self.who(tid), A, "a new grant, with the folder repaired")
+
+    def test_a_worker_record_that_cannot_be_removed_is_no_proof_and_never_stops_the_give_back(self):
+        tid = self.task()
+        self.route(tid, A)
+        d = pa.attribution_dir(self.ws)
+        self.addCleanup(self.allow, d)
+        self.deny(d)
+        pd.clear_pending(self.ws, A, tid)
+        self.assertIsNone(pd.find(self.ws, A, tid), "given back")
+        self.assertEqual(pa.worker_for_task(self.ws, tid), A, "positive control: the record is still there")
+        self.assertIsNone(ch.holder(self.ws, tid))
+
+
+class Races(Base):
+    def test_a_core_record_made_while_the_worker_takes_over_is_no_proof_after_it(self):
+        tid = self.task()
+        real, seen = os.link, []
+
+        def announced_just_before(src, dst):
+            if not seen:
+                seen.append(None)
+                ch.grant(self.ws, tid)
+                seen[0] = ch.holder(self.ws, tid)
+            real(src, dst)
+        with mock.patch.object(pa.os, "link", announced_just_before):
+            pa.record(self.ws, tid, A)
+        self.assertEqual(seen[0].session, "core", "positive control: it was proof for a moment")
+        pa.revoke(self.ws, tid, A)
+        self.assertIsNone(ch.holder(self.ws, tid))
+
+    def test_a_losing_router_never_changes_the_winners_proof(self):
+        for name, give in (("shared", lambda t: pa.record(self.ws, t, A)),
+                           ("own-folders", lambda t: prh.attribute_only(self.ws, t, A))):
+            with self.subTest(way=name):
+                tid = self.task(f"task-{name}")
+                real, seen = ch.secrets.token_hex, []
+
+                def the_other_wins_first(n):
+                    if not seen:
+                        seen.append(None)
+                        with mock.patch.object(os, "getpid", return_value=1):
+                            give(tid)
+                        seen[0] = ch.holder(self.ws, tid)
+                    return real(n)
+                with mock.patch.object(ch.secrets, "token_hex", the_other_wins_first):
+                    self.assertFalse(pa.record(self.ws, tid, B))
+                self.assertEqual(pa.worker_for_task(self.ws, tid), A)
+                self.assertEqual(ch.holder(self.ws, tid), seen[0])
+
+    def test_routers_in_two_processes_leave_one_proven_grant_or_unknown(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import pool_attribution as pa\n"
+                "for i in range(40): pa.record(sys.argv[2], f'task-{i}', sys.argv[3])\n")
+        scripts = str(REPO / "skills" / "worker-pool" / "scripts")
+        ps = [popen_bound([sys.executable, "-c", code, scripts, str(self.ws), w], env=clean_env()) for w in (A, B)]
+        self.assertEqual([p.wait(timeout=DEADLINE_S) for p in ps], [0, 0])
+        proven = 0
+        for i in range(40):
+            hold, worker = ch.holder(self.ws, f"task-{i}"), pa.worker_for_task(self.ws, f"task-{i}")
+            self.assertIn(worker, (A, B))
+            self.assertIn(hold and hold.session, (None, worker))
+            proven += hold is not None
+        self.assertGreater(proven, 0)
+
+    def test_a_writer_that_cannot_get_the_lock_assigns_without_proof(self):
+        tid = self.task()
+        with ch.worker_writer(self.ws) as alone, mock.patch.object(ch, "_LOCK_WAIT_S", 0.05):
+            self.assertTrue(alone)
+            self.route(tid, A)
+        self.assertEqual(pa.worker_for_task(self.ws, tid), A)
+        self.assertIsNotNone(pd.find(self.ws, A, tid))
+        self.assertIsNone(ch.holder(self.ws, tid))
+
+
 class Watcher(Base):
     def setUp(self):
         super().setUp()
