@@ -78,6 +78,8 @@ def _who(call: agent_actions.Client, cfg: dict) -> dict:
     who = call.tool("ag2.whoami", {})
     actor, runtime, via = (who.get(k) if isinstance(who.get(k), dict) else {}
                            for k in ("actor", "runtime", "delegation"))
+    if not actor.get("id"):
+        raise agent_actions.ActionError("ag2.whoami answered without saying who I am", transient=True)
     want = (cfg.get("AGENT_MXID") or "").strip().lower()
     if want and str(actor.get("id") or "").lower() != want:
         raise NotAsked("I'm signed in here as another agent", "the relay token is another agent's")
@@ -85,6 +87,15 @@ def _who(call: agent_actions.Client, cfg: dict) -> dict:
     if not valid_mxid(owner):
         raise NotAsked("I can't tell who my owner is", "ag2.whoami names no owner")
     return {"agent": str(actor.get("id") or ""), "owner": owner}
+
+
+def _who_first(call: agent_actions.Client, cfg: dict, sleep) -> dict:
+    """`_who` before anything is sent, asked twice: one failed answer must not turn the asker away."""
+    try:
+        return _who(call, cfg)
+    except agent_actions.ActionError:
+        sleep(RETRY_S)
+        return _who(call, cfg)
 
 
 def _arguments(record: dict) -> dict:
@@ -248,7 +259,7 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     call = client(cfg)
     try:
         if record is None:
-            two = _who(call, cfg)
+            two = _who_first(call, cfg, sleep)
             dm = dm or _find_dm(cfg, call, two["agent"], sleep, tries or TRIES)
             record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
                       "prompt": prompt_for(fields, proposal), "at": time.time()}

@@ -407,6 +407,24 @@ class Asking(Base):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
         self.assertEqual((self.record()["state"], len(self.space.questions)), ("approved", 1))
 
+    def test_one_failed_answer_to_who_am_i_turns_nobody_away(self):
+        real = Space.tool
+        failures = [(code, (False, {"code": code})) for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "INVALID_INPUT", "INTERNAL")]
+        for name, answer in (*failures, ("an answer without a result", (True, {}))):
+            for times in (1, 99):
+                with self.subTest(name, times=times):
+                    self.setUp()
+                    left = iter(range(times))
+                    self.space.tool = lambda n, a, answer=answer, left=left: answer if n == "ag2.whoami" and next(left, None) is not None \
+                        else real(self.space, n, a)
+                    code, said = self.hold()
+                    if times == 1:
+                        self.assertEqual((code, self.record()["state"], self.said()), (cli.REPLY_POSTED, "open", None), said)
+                    self.assertNotIn("another agent", (self.said() or "") + said)
+                    if times > 1 and answer[0]:
+                        self.assertEqual((code, self.said()), (cli.REPLY_UNCONFIRMED, None))
+                        self.assertIn("not asked yet", said)
+
     def test_with_no_token_it_says_so(self):
         with mock.patch.object(cli, "device_env_path", lambda: self.state / "absent"), mock.patch.dict(os.environ):
             os.environ.pop("REMOTE_TASK_TOKEN", None)
