@@ -33,6 +33,7 @@ PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
 . "$REPO/src/stop-child.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
 PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
@@ -1019,8 +1020,8 @@ process_announced_queue() {
 # `read || rc=$?`, NOT `if read; then ...; fi; rc=$?` -- the latter's own
 # exit status is 0 whenever the then-branch never ran, erasing read's real one.
 while :; do
-  event="" rc=0
-  IFS= read -r -t "$RETRY_POLL_SEC" event || rc=$?
+  rc=0
+  read_event "$RETRY_POLL_SEC" || rc=$?
   if [ "$rc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)

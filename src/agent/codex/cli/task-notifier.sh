@@ -27,6 +27,7 @@ CLAIMS_DIR="$WORKSPACE_DIR/state/task-event-handler-claims"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
 . "$REPO/src/stop-child.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve pane state")" || exit 1
 # shellcheck source=../../../delivery/worker-stage.sh
 source "$REPO/src/delivery/worker-stage.sh"
@@ -799,10 +800,10 @@ if [ "$RESPONSIVE" = 1 ]; then
   reconcile_finished_pickups
 fi
 while :; do
-  event="" rrc=0
+  rrc=0
   retry_interval="$(queue_retry_interval)"
   wait_started=$SECONDS
-  IFS= read -r -t "$retry_interval" event || rrc=$?
+  read_event "$retry_interval" || rrc=$?
   if [ "$rrc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)
