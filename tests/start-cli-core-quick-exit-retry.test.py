@@ -94,8 +94,8 @@ class QuickExit(unittest.TestCase):
         self.assertEqual(self.h.tm("list-panes", "-s", "-t", "=sutando-core", "-F", "#{pane_dead}").stdout.count("1"), 0)
 
     def assert_refused(self, run, why):
-        """Exit 11 and exactly one refusal line: what the desktop shows as the reason the core did not start."""
-        self.assertEqual(run.returncode, 11, run.stdout + run.stderr)
+        """Exit 1, which a supervisor retries, and exactly one line that gives the reason."""
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         lines = [line for line in run.stderr.splitlines() if line.startswith("start-cli: refusing to launch:")]
         self.assertEqual(lines, [f"start-cli: refusing to launch: {why}"])
         self.assertNotIn("start FAILED", run.stderr)
@@ -176,7 +176,7 @@ class QuickExit(unittest.TestCase):
                 h = self.h = _h.Harness(claude_body=f'[ "$1" = --version ] && exit 0\n{says}\nsleep {LINGER}\nexit 1\n')
                 self.addCleanup(h.close)
                 run = h.launch(extra_env=ROUTE)
-                self.assertEqual(run.returncode, 11, run.stdout + run.stderr)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn(f"start-cli: refusing to launch: core quit at start: {want}", run.stderr)
                 self.assertIn("(exit 1)", run.stderr)
                 for text in ("PRIVATE", "Not starting"):

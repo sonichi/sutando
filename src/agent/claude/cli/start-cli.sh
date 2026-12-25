@@ -630,15 +630,13 @@ confirm_core() {
   return "$rc"
 }
 
-# Ends a failed start with the line $1 and exit 1. A core that quit at start ends as a refusal:
-# one "start-cli: refusing to launch:" line and exit 11, the socket guard's code, which the desktop shows that line for.
+# Ends a failed start with exit 1, which a supervisor retries. A core that quit at start says why
+# in one "start-cli: refusing to launch:" line; any other failure prints the line $1.
 fail_core_start() {
   case "$CLAUDE_LAUNCH_FAILURE" in
-    "core quit at start: "*)
-      echo "start-cli: refusing to launch: $CLAUDE_LAUNCH_FAILURE" >&2
-      exit 11 ;;
+    "core quit at start: "*) echo "start-cli: refusing to launch: $CLAUDE_LAUNCH_FAILURE" >&2 ;;
+    *) echo "$1" >&2 ;;
   esac
-  echo "$1" >&2
   exit 1
 }
 
