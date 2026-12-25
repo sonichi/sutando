@@ -4881,7 +4881,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         what = next((fate for fate, words in unsent_message.SAID.items() if words == line), None)
         here = getattr(send.place, "id", None) == getattr(channel, "id", None)
         whose = _whose_answer(send.place, task_id) if tier != "owner" else "" if here else _where(send.place)
-        if unsent_message.too_big(send.error):
+        if send.a_file and unsent_message.too_big(send.error):
             line, to_owner = (unsent_message.about_a_big_file("discord", w) for w in ("", whose))
         elif tier == "owner" and (here or what is None):
             to_owner = line
@@ -4910,7 +4910,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         save_pending_replies()
     send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
                                about=task_id)
-    send.error, send.place, send.noted = None, channel, False
+    send.error, send.place, send.noted, send.a_file = None, channel, False, False
     return send
 
 
@@ -5172,6 +5172,7 @@ async def poll_results():
 
                 async def _say(to, *args, **kw):
                     nonlocal _shown
+                    send.a_file = "file" in kw          # what is being sent, for the line if it fails
                     await discord_one_try.post(to, *args, **kw)
                     _shown += 1
 

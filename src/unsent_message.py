@@ -84,7 +84,7 @@ def about_an_answer(what: Optional[Fate], whose: str) -> str:
 
 
 def too_big(error: Optional[BaseException]) -> bool:
-    """Whether the server refused a file for its size: its status says so, no text is read. Words never get it."""
+    """Whether the server refused a post for its size: its status says so, no text is read."""
     return getattr(error, "status", None) == 413
 
 

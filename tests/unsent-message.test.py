@@ -1390,6 +1390,15 @@ class Discord(Base):
                 self.assertEqual((self.said().count("The answer"), len([k for k in self.kept() if "The answer" in k])), (1, 1))
                 self.assertIn("Part of my last message" if way != "answer" else "was too big for Discord", self.told()[0])
 
+    def test_a_text_that_is_refused_for_its_size_is_not_called_a_file(self):
+        whole = " ".join(f"word{n}" for n in range(400))
+        self.broken = lambda kind, what: http(413) if kind == "text" and "word399" in what else None
+        self.way("answer", f"{whole}\n[file: {self.ws / 'plan.pdf'}]")
+        with mock.patch.object(db, "_is_path_sendable", lambda p: True):
+            self.life("answer", 8)
+        self.assertIn("word0 ", self.said()[0])
+        self.assertIn("Part of my last message", self.told()[0])
+
     def test_an_answer_that_is_there_is_delivered_even_if_the_note_about_it_breaks(self):
         self.way("answer")
         with mock.patch.object(db, "_emit_channel", side_effect=RuntimeError("log")):
