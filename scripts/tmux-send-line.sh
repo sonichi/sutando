@@ -77,11 +77,12 @@ if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then echo "tmux-
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
 fi
-TYPED=""; SEEN=""; WHY=""; AT=""
+TYPED=""; MAYBE=""; SEEN=""; WHY=""; AT=""
 source "$REPO/src/bounded-wait.sh"
 # The lock's descriptor is closed for it: a check that hangs must not keep the line from everybody.
 still() { [ -z "$ONLY_WHILE" ] || run_bounded 5 -- bash -c "$ONLY_WHILE" > /dev/null 2>&1 8>&- 9>&-; }
 no_longer() { ONLY_WHILE=""; echo "tmux-send-line: no key sent: the caller's condition no longer holds, or could not be checked" >&2
+  [ -z "$MAYBE" ] || { unstage part; echo "tmux-send-line: something of '$LINE' may still be in the composer" >&2; exit 125; }
   [ -n "$TYPED" ] || exit 12
   clear_own && exit 12; echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
 PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
@@ -169,7 +170,7 @@ if [ -n "$CLEAROWN" ]; then
   echo "tmux-send-line: the composer is left as it is: $WHY" >&2; exit 5
 fi
 # A write that failed: what it may have left in a composer that was empty is taken out again.
-write_failed() { echo "tmux-send-line: send-keys failed" >&2
+write_failed() { echo "tmux-send-line: send-keys failed" >&2; MAYBE=1
   case "$1" in 75|124) exit "$1" ;; esac
   unstage part || echo "tmux-send-line: nothing removed from the composer: $WHY" >&2
   [ "$1" = 125 ] && exit 125; exit 1; }

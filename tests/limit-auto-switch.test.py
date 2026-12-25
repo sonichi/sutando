@@ -1498,6 +1498,16 @@ class AccountChange(Base):
         with mock.patch.object(self.clh, "launch_folder", side_effect=OSError("unread")):
             self.assertEqual(self.clh.signed_in(self.ws, self.SEAT), "none")
 
+    def test_the_command_that_names_the_account_a_session_is_signed_in_to(self):
+        import contextlib
+        import io
+        for seat, broken, want in ((self.SEAT, None, self.clh.account_fingerprint(str(self.folder))), ("sutando-worker-unknown", None, "none"),
+                                   (self.SEAT, OSError("unread"), "none")):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    mock.patch.object(self.clh, "account_fingerprint", side_effect=broken, wraps=None if broken else self.clh.account_fingerprint):
+                self.assertEqual(self.clh.main(["signed-in", "--workspace", str(self.ws), "--seat", seat]), 0)
+            self.assertEqual(out.getvalue().strip(), want)
+
     def test_the_limit_first_then_the_account_at_every_step(self):
         def asked():
             self.assertEqual(self.tick(self.t), las.ASKED)

@@ -93,6 +93,11 @@ for after in "cont and mine" "my own words" ""; do
   rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $after\\n}" -- --refuse-if-pending --require-stopped)
   [ "$rc" = 125 ] && [ "$(bspaces)" = 0 ] && ok "U2 the composer holds '$after', not a prefix of the line → left as it is" || fail "U2 '$after'" "rc=$rc bs=$(bspaces)"
 done
+# The write may have gone in part and the caller's condition ends right after: never exit 12, which says that nothing stands there.
+for left in cont ""; do
+  rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ $left\\n}" -- --refuse-if-pending --require-stopped --only-while '! grep -q -- " -l " "$TMUX_LOG"')
+  [ "$rc" = 125 ] && [ "$(bspaces)" = "${#left}" ] && ok "U9 a write that left '$left', then the condition ends → 125, what is ours taken out" || fail "U9 '$left'" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
+done
 # Exit 1 of a write behind a fence: nothing went, so a beginning of the line that stands there is a person's.
 rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ co\\n}" -- --refuse-if-pending --require-stopped)
 [ "$rc" = 5 ] && [ "$(bspaces)" = 0 ] && ok "U8 the fence let nothing through and somebody types 'co' → left as it is, 5" || fail "U8" "rc=$rc bs=$(bspaces) $(cat "$T/err")"

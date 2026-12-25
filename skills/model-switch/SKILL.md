@@ -20,7 +20,8 @@ acceptance from an earlier switch cannot pass as this one; (3) `/model <model>` 
 shared sender; (4) **wait for the CLI to accept**: a NEW `Set model to` line is the switch. A `[1m]` switch the CLI answers without naming the context size (Claude Code 2.1.322: "Set model to Sonnet 5.5 and saved as your default for new sessions") counts only when that line is new and the runtime's `settings.json` was saved after the send and names exactly that model (`pane-observe.sh --settings`); a line stating another size never counts. A warm
 core (cached conversation) first shows *"Yes, switch / No, go back"*; with `--confirm` — pass it on
 an owner instruction, the flag is the authorization — the helper answers Enter once and waits again;
-without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. No
+without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. Either key goes only while that
+question, about that model, stands on a screen read right before it (`scripts/switch_question.py`); once it is gone nothing is pressed. No
 acceptance within `--accept-timeout` (default 20 s) is exit 8, nothing recorded. (5) Only then record
 `<workspace>/state/model-switch.json` `{model, previous, previous_source, accepted, confirmed, ts, by,
 settings_read}` — `previous` from the runtime's `settings.json`, else the last record (the CLI does not

@@ -1927,6 +1927,66 @@ class HourWindowLimitWording(unittest.TestCase):
                 self.assertFalse(pg.limit_line(line))
 
 
+class MayKey(unittest.TestCase):
+    """The one question a sender asks of one screen right before every key: each answer, and which comes first."""
+
+    RULE = "─" * 60 + "\n"
+    STOPPED = ("● done.\n✻ Worked for 27s · done 6:54 PM\n  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n")
+    LIMIT = "❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+    MODE = "  ⏵⏵ bypass permissions on\n"
+
+    def screen(self, box="", above=None, below=None):
+        """(the screen, the row of its input box)."""
+        above = self.STOPPED if above is None else above
+        return above + self.RULE + f"❯ {box}\n" + self.RULE + (self.MODE if below is None else below), above.count("\n") + 1
+
+    def ask(self, holds="", at=None, limit=True, stop=True, below="known", **screen):
+        text, row = self.screen(**screen)
+        state, why, got, held = pg.may_key(text, pg.CLAUDE, holds, 60, limit, stop, below, (2, row) if at is None else at)
+        self.assertEqual(bool(why), state != pg.MAY, "a no always says why")
+        return state, held
+
+    def test_yes_for_the_empty_box_and_for_exactly_the_line(self):
+        self.assertEqual(self.ask(), ("may", ""))
+        self.assertEqual(self.ask("continue", box="continue"), ("may", "continue"))
+        self.assertEqual(self.ask(above=self.LIMIT, stop=False), ("may", ""))
+        self.assertEqual(self.ask("continue", box="continue", above=self.LIMIT, stop=False), ("may", "continue"))
+
+    def test_the_box_must_hold_exactly_that(self):
+        for holds, box, want in (("", "and stop", "other"), ("continue", "", "empty"), ("continue", "co", "part"), ("continue", "continue with the", "more"),
+                                 ("continue", "and stopcontinue", "other"), ("continue", "Continue", "other")):
+            self.assertEqual(self.ask(holds, box=box), (want, box))
+        self.assertEqual(pg.may_key("no box at all\n", pg.CLAUDE)[0], "unread")
+
+    def test_the_session_must_still_wait_and_only_where_that_is_asked(self):
+        works = "● Working.\n✳ Thinking… (2s · esc to interrupt)\n"
+        for holds in ("", "continue"):
+            self.assertEqual(self.ask(holds, box=holds, above=works), ("ended", holds))
+            self.assertEqual(self.ask(holds, box=holds, stop=False), ("ended", holds), "stopped by a sign-in is no limit unless it is said to do")
+            self.assertEqual(self.ask(holds, box=holds, above="● done.\n", limit=False), ("may", holds))
+
+    def test_below_it_only_what_is_asked_for(self):
+        row, dialog = self.MODE + "  Password for keychain:\n", self.MODE + "  Pick one\n  1. Opus\n  Enter to confirm\n"
+        for text, known, no_dialog in ((row, "below", "may"), (dialog, "below", "below")):
+            screen, at = self.screen(box="continue", below=text)
+            for below, want in (("known", known), ("dialog", no_dialog)):
+                self.assertEqual(pg.may_key(screen, pg.CLAUDE, "continue", 60, False, False, below, (10, at))[0], want, (text, below))
+
+    def test_the_cursor_must_be_in_the_box(self):
+        self.assertEqual(self.ask("continue", box="continue", at=(10, 0)), ("away", "continue"))
+        text, _ = self.screen()
+        self.assertEqual(pg.may_key(text, pg.CLAUDE, cursor=None)[0], "may", "not asked for")
+
+    def test_the_command_reads_the_cursor_off_its_first_line(self):
+        text, row = self.screen(box="continue")
+        flags = ["may-key", "--runtime", "claude", "--width", "60", "--holds", "continue", "--limit", "--or-sign-in-stop"]
+        for first, code, said in ((f"%1 42 10 {row} 0", 0, "may 8"), ("%1 42 10 0 0", pg.EXIT_UNSAFE, "away 8 the cursor is not in the input box"),
+                                  ("%1 42 x y 0", pg.EXIT_UNSAFE, "unread 0 the pane did not answer"), ("%1", pg.EXIT_UNSAFE, "unread 0 the pane did not answer")):
+            with mock.patch.object(pg, "_read_stdin", return_value=first + "\n" + text), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(flags), code)
+            self.assertEqual(out.getvalue().strip(), said)
+
+
 class DialogBelow(unittest.TestCase):
     """What stands under the input box: its own chrome may change as it likes, a dialog may not be there."""
 

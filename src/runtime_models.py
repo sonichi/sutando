@@ -201,8 +201,14 @@ def menu_fence(pane: Optional[str]) -> Optional[str]:
     foot = next((shown[-n:] for n in (1, 2) if _FOOT_END.search(" ".join(lines[i].strip() for i in shown[-n:]))), None)
     if title is None or not foot or foot[0] <= title:
         return None
+    return rows_fence(lines, (title, *foot))
+
+
+def rows_fence(lines: List[str], rows) -> Optional[str]:
+    """The tmux condition that each of `rows` (indexes into the screen's `lines`) still stands where it does; None when the
+    same line also stands further up, where tmux could not tell the two apart."""
     out = "1"
-    for at in (title, *foot):
+    for at in rows:
         # Only letters, digits and spaces are taken literally: neither tmux nor its regex gives them a meaning.
         shape = "^" + re.sub(r"[^A-Za-z0-9 ]+", ".+", lines[at]) + "$"
         if next(i for i, ln in enumerate(lines) if re.search(shape, ln)) != at:

@@ -180,6 +180,50 @@ class AccountRace(unittest.TestCase):
         self.assertEqual((proc.returncode, self.record()), (18, False), said)
         self.assertEqual(self.keys().split()[-2:], ["\\r", "\\x1b"], "one Enter, for /model itself, then Escape")
 
+    def observe(self, *flags, condition=""):
+        r = subprocess.run(["bash", str(REPO / "skills/model-switch/scripts/pane-observe.sh"), "sutando-core", "--socket", self.sock, *flags,
+                            *(("--only-while", condition) if condition else ())], env=self.env, capture_output=True, text=True, timeout=60)
+        return r.returncode
+
+    def asked(self):
+        """Claude Code's question about Haiku stands on the screen."""
+        self.pane()
+        (self.d / "dialog").write_text(self.account("a"))
+        subprocess.run([TMUX, "-S", self.sock, "send-keys", "-t", "sutando-core", "/model haiku", "Enter"], check=True)
+        self.until(lambda: "Yes, switch" in self.screen())
+        (self.d / "keys").unlink()
+
+    def screen(self):
+        return subprocess.run([TMUX, "-S", self.sock, "capture-pane", "-p", "-t", "sutando-core"], capture_output=True, text=True).stdout
+
+    def goes_as_the_condition_runs(self):
+        """A condition that holds, and in whose time somebody closes the question and types."""
+        tmux = f"'{TMUX}' -S {self.sock}"
+        return (f"[ -e {self.d}/once ] || {{ : > {self.d}/once; {tmux} send-keys -t sutando-core Escape; {tmux} send-keys -t sutando-core -l 'half typed'; "
+                f"until {tmux} capture-pane -p -t sutando-core | grep -q 'half typed'; do sleep 0.05; done; }}")
+
+    def test_the_question_that_went_as_the_condition_was_asked_gets_no_enter_and_no_escape(self):
+        for flags in (("--model", "haiku", "--wait", "--answer-enter"), ("--cancel",)):
+            with self.subTest(flags):
+                self.setUp()
+                self.asked()
+                self.assertEqual(self.observe(*flags, condition=self.goes_as_the_condition_runs()), 17)
+                self.assertEqual(self.keys().split(), ["\\x1b", *"half", *"typed"], "the person's own keys and none of ours")
+                self.assertIn("❯ half typed", self.screen())
+
+    def test_the_question_is_answered_or_closed_while_it_stands_there(self):
+        for flags, key in ((("--model", "haiku", "--wait", "--answer-enter"), "\\r"), (("--cancel",), "\\x1b")):
+            with self.subTest(flags):
+                self.setUp()
+                self.asked()
+                self.assertEqual(self.observe(*flags, condition="true"), 0)
+                self.assertEqual(self.keys().split(), [key])
+        self.setUp()
+        self.asked()
+        self.assertEqual(self.observe("--model", "opus", "--wait", "--answer-enter"), 17, "a question about another model")
+        self.assertEqual(self.observe("--model", "haiku", "--wait", "--answer-enter", condition="false"), 14)
+        self.assertEqual(self.keys(), "")
+
     def test_the_same_account_and_a_switch_by_hand_go_on_as_ever(self):
         for account in (True, False):
             with self.subTest(account=account):

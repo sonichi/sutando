@@ -338,13 +338,15 @@ case "$VERDICT" in
       "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"
     else
       bash "$OBS" "$SESSION" --socket "$SOCK" --cancel ${PANE[@]+"${PANE[@]}"} > /dev/null; CANCEL_RC=$?
+      GONE=""; [ "$CANCEL_RC" != 17 ] || { CANCEL_RC=0; GONE=1; }
       if [ "$CANCEL_RC" != 0 ]; then
         "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"
         echo "switch-model: dialog cancel failed (rc=$CANCEL_RC); picker attribution retained, nothing recorded" >&2
         exit 8
       fi
       "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"
-      [ -z "$MOVED" ] || account_changed "while Claude Code asked to confirm; its question was closed"
+      [ -z "$MOVED" ] || account_changed "while Claude Code asked to confirm; $([ -n "$GONE" ] && echo "its question had gone, nothing was pressed" || echo "its question was closed")"
+      [ -z "$GONE" ] || { echo "switch-model: Claude Code's question was gone before it could be closed; nothing pressed, nothing recorded" >&2; exit 6; }
       echo "switch-model: the core asked to confirm the switch (warm conversation cache); not confirmed — pass --confirm on an owner instruction. Dialog cancelled, nothing recorded" >&2; exit 6
     fi;;
   *) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"

@@ -29,7 +29,7 @@ case " $* " in *" capture-pane "*)
   # newest send shows the confirm dialog until a SECOND Enter lands.
   M=$(grep -c -- "-l /model" "$TMUX_LOG"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
   k=$M; dlg=""
-  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -le "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to X\n     2. No, go back\n"; fi
+  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -le "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to $(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')\n     2. No, go back\n"; fi
   [ -n "${TMUX_NO_ACCEPT:-}" ] && { k=0; dlg=""; }
   # Render what the real CLI prints for each ACCEPTED send (display name, not id);
   # TMUX_ACCEPT_AS forces a different model's line; TMUX_PERSIST_SETTINGS mimics the CLI saving the pick.
@@ -41,7 +41,8 @@ case " $* " in *" capture-pane "*)
     acc="$acc  ⎿  Set model to $name and saved as your default\n"
     [ -n "${TMUX_PERSIST_SETTINGS:-}" ] && printf '{"model":"%s"}\n' "${TMUX_ACCEPT_AS:-$sent}" > "$TMUX_PERSIST_SETTINGS"
   done
-  text="$acc$dlg${TMUX_PANE_TEXT:-────\n❯ \n────\n}"
+  # The question takes the place of the input box, as Claude Code draws it.
+  text="$acc${dlg:-${TMUX_PANE_TEXT:-────\n❯ \n────\n}}"
   # A look of the sender's: the line stands in the box until its Enter, and the pane, its process and its cursor lead the screen.
   case " $* " in *" display-message "*)
     [ "$M" -le "$E" ] || { sent="$(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')"; text="${text/❯ \\n/❯ /model $sent\\n}"; }
@@ -165,7 +166,7 @@ rc=$(SUTANDO_TMUX_SOCKET="$T/escape.sock" TMUX_DIALOG=1 TMUX_HANG_ESCAPE=1 run o
 [ "$rc" = 8 ] && [ -e "$GREC" ] && closed 5 && [ ! -e "$T/state/model-switch.json" ] && grep -q 'cancel failed (rc=125)' "$T/err" && ! grep -q 'Dialog cancelled' "$T/err" \
   && ok "41 Escape timeout: failed cancellation keeps attribution with a closed claim window" || fail "41" "rc=$rc $(cat "$T/err")"
 : > "$TMUX_LOG"
-TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --cancel > "$T/out" 2> "$T/err"; rc=$?
+TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --cancel > "$T/out" 2> "$T/err"; rc=$?
 [ "$rc" = 125 ] && ! grep -q CANCELLED "$T/out" && ! grep -q "send-keys" "$TMUX_LOG" && ok "42 pane observer refuses cancellation on the retained uncertainty lock" || fail "42" "rc=$rc $(cat "$T/out")"
 rm -f "$GREC"; rc=$(SUTANDO_TMUX_SOCKET="$T/enter.sock" TMUX_HANG_ENTER=1 run haiku)
 [ "$rc" = 7 ] && [ -e "$GREC" ] && closed 5 && grep -q 'may have applied (rc=125)' "$T/err" && [ ! -e "$T/state/model-switch.json" ] \
@@ -187,12 +188,12 @@ rm -f "$GREC"; rc=$(SUTANDO_TMUX_SOCKET="$T/confirm124.sock" TMUX_DIALOG=1 TMUX_
 [ "$rc" = 8 ] && [ -e "$GREC" ] && closed 5 && grep -q 'confirming Enter was not sent (rc=124)' "$T/err" && ! grep -q 'confirmed the dialog' "$T/err" && [ ! -e "$T/state/model-switch.json" ] \
   && ok "48 a revoked confirming Enter is not reported as a confirmation" || fail "48" "rc=$rc $(cat "$T/err")"
 OBSV="$HERE/skills/model-switch/scripts/pane-observe.sh"
-: > "$TMUX_LOG"; bash "$OBSV" sutando-core --socket "$T/confirm125.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
+: > "$TMUX_LOG"; TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' bash "$OBSV" sutando-core --socket "$T/confirm125.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
 [ "$rc" = 125 ] && [ ! -s "$T/out" ] && ! grep -q send-keys "$TMUX_LOG" && ok "49 the observer's Enter on a fenced socket returns 125, not TIMEOUT" || fail "49" "rc=$rc $(cat "$T/out")"
 python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import tmux_pane_keys; tmux_pane_keys.prepare_guard(sys.argv[2])" "$HERE/src" "$T/busy.sock"
 python3 -c "import sys,time; sys.path.insert(0, sys.argv[1]); from file_lock import lock_fd; f=open(sys.argv[2],'ab'); lock_fd(f.fileno()); print('held', flush=True); time.sleep(30)" "$HERE/src" "$T/busy.sock.pane-keys-lock/mutex" > "$T/held" & HOLDER=$!
 for _ in $(seq 50); do grep -q held "$T/held" && break; sleep 0.1; done
-: > "$TMUX_LOG"; bash "$OBSV" sutando-core --socket "$T/busy.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
+: > "$TMUX_LOG"; TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' bash "$OBSV" sutando-core --socket "$T/busy.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
 kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
 [ "$rc" = 75 ] && [ ! -s "$T/out" ] && ! grep -q send-keys "$TMUX_LOG" && ok "50 the observer's Enter while another sender holds the lock returns 75, not TIMEOUT" || fail "50" "rc=$rc $(cat "$T/out")"
 
