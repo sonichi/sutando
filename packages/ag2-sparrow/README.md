@@ -430,7 +430,11 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that needs the owner's go is parked with
+main session. Before such a block the worker runs `ag2-sparrow-hatch wait <result_file>`: one line in the
+item's room says that it needs another step; the item stays open and the owner gets no card. A message
+that is still open after 20 minutes, neither held nor answered nor announced this way, gets one line from
+the next keepawake run (every 15 minutes) instead; one older than two hours gets none. An item gets at
+most one such line. An item that needs the owner's go is parked with
 `ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
