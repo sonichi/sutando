@@ -170,7 +170,7 @@ check("receipt_out=_rcpt" in watcher,
       "the reply send passes receipt_out so the outcome is provider-derived")
 parked_branch = watcher[watcher.find("_srd.is_parked(RESULTS_DIR, task_id)"):]
 parked_branch = parked_branch[:parked_branch.find("continue")]
-end_reply = src[src.find("def _answer_send("):src.find("def _record_skip_audit(")]
+end_reply = src[src.find("def _answer_send("):src.find("def _put_delivered_away(")]
 check("_answer_send(" in parked_branch and ".end(" in parked_branch and end_reply.count("archive_file(") == 2,
       "bridge puts the pair away inside the is_parked branch")
 check("outbox_adapter" not in src and "classify_response" not in src,
