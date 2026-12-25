@@ -273,10 +273,14 @@ MAIN_LIMIT = "codex"        # the limitId of ordinary Codex usage; a snapshot th
 def limit_windows(limits: dict) -> list:
     """The report's windows from the kept snapshots (limit id -> snapshot), ordinary usage first; another limit's
     windows are led by its own name. A window with no length says which of the two it is."""
-    out = []
+    out, unnamed = [], 0
     for lid in sorted(limits, key=lambda i: (i != MAIN_LIMIT, i)):
         snap = limits[lid]
-        lead = "" if lid == MAIN_LIMIT else "%s \u00b7 " % (claude_signin_rules.plan_label(snap.get("limitName")) or "Another limit")
+        name = claude_signin_rules.plan_label(snap.get("limitName")) if lid != MAIN_LIMIT else None
+        if lid != MAIN_LIMIT and not name:
+            unnamed += 1        # a limit's own id is never a label: unnamed ones are numbered in id order
+            name = "Another limit" if unnamed == 1 else "Another limit %d" % unnamed
+        lead = "" if lid == MAIN_LIMIT else "%s \u00b7 " % name
         for key in ("primary", "secondary"):
             w = snap.get(key)
             row = runtime_report.window(lead + (runtime_report.span(w.get("windowDurationMins")) or key + " limit"),

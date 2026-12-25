@@ -757,6 +757,14 @@ class CodexReports(Base):
                 self.assertFalse("1f2e3d4c5b6a7988" in labels or "@" in labels, labels)
                 self.assertIn("Another limit", labels)
 
+    def test_two_unnamed_limits_both_appear_under_numbered_labels(self):
+        c = self.connector(self.ACCOUNT, {"rateLimitsByLimitId": {
+            "acct-1f2e3d4c5b6a7988": {"primary": {"usedPercent": 5, "windowDurationMins": 300}},
+            "acct-0a0b0c0d0e0f0102": {"primary": {"usedPercent": 7, "windowDurationMins": 300}}}})
+        c.report_server()
+        labels = [w["label"] for w in self.blocks()[1]["windows"]]
+        self.assertEqual(sorted(labels), ["Another limit 2 \u00b7 5-hour", "Another limit \u00b7 5-hour"], labels)
+
     def test_an_error_about_the_account_is_not_copied_into_the_log(self):
         c, err = self.connector(self.ACCOUNT), io.StringIO()
         real = self.rpc.request
