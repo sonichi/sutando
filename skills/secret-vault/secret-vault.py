@@ -8,6 +8,11 @@ Subcommands:
                           keeps the secret out of `ps`/shell history)
   delete KEY              Remove KEY (Keychain item + manifest entry). Idempotent:
                           deleting an absent key is success (exit 0)
+  current [KEY]           The version of the request contract, and with KEY the id
+                          of what is stored there now, or none
+  set | remove | check KEY --save-id ID --expect ID|none
+                          Save (value on stdin) or remove only while KEY still is
+                          what --expect says; say how that request came out
   env KEY [KEY...] -- CMD Run CMD with vault keys injected as environment variables
 
 Examples:
@@ -27,6 +32,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from quiet_args import unsaid, why
+import vault_saves
 from vault_intercept import OVERTOOK_NOTE, delete_vault_key, get_vault_key, list_vault_keys, set_vault_key
 
 
@@ -74,6 +80,44 @@ def cmd_delete(key: str) -> None:
         print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
     print(f"deleted '{key}'")
+
+
+def _options(args: list[str]) -> "tuple[str, str] | None":
+    """(save id, expect) of `--save-id ID --expect EXPECT` in either order; None for anything else."""
+    given = dict(zip(args[::2], args[1::2]))
+    return (given["--save-id"], given["--expect"]) if len(args) == 4 and set(given) == {"--save-id", "--expect"} else None
+
+
+def _say(answer, *before: str) -> None:
+    """The contract's words on stdout and nothing else there; the reason, which names no secret, on stderr."""
+    if answer.word:
+        print(*before, answer.word)
+    if answer.reason:
+        print(f"vault: {answer.reason}", file=sys.stderr)
+    sys.exit(answer.code)
+
+
+def cmd_current(args: list[str]) -> None:
+    if not args:
+        print(vault_saves.CONTRACT)
+        return
+    if len(args) > 1:
+        _say(vault_saves.Answer(vault_saves.MISUSE, "", "current takes one KEY"))
+    _say(vault_saves.current(args[0]), vault_saves.CONTRACT)
+
+
+def cmd_request(verb: str, args: list[str]) -> None:
+    """`set`, `remove` or `check` of one request, by its id."""
+    options = _options(args[1:])
+    if options is None:
+        _say(vault_saves.Answer(vault_saves.MISUSE, "", f"{verb} takes KEY --save-id ID --expect ID|none"))
+    if verb != "set":
+        _say(getattr(vault_saves, verb)(args[0], *options))
+    try:
+        value = sys.stdin.read()
+    except UnicodeDecodeError:
+        _say(vault_saves.Answer(vault_saves.MISUSE, "", "the value is not valid text"))
+    _say(vault_saves.save(args[0], *options, value[:-1] if value.endswith("\n") else value))
 
 
 def cmd_env(keys: list[str], cmd: list[str]) -> None:
@@ -132,6 +176,8 @@ def main() -> None:
         if len(args) < 2:
             print("vault set: missing KEY (value is read from stdin)", file=sys.stderr)
             sys.exit(1)
+        if "--save-id" in args[2:] or "--expect" in args[2:]:
+            cmd_request("set", args[1:])
         if len(args) > 2:
             # A value on argv is exactly the leak this verb avoids — refuse
             # loudly rather than store something visible in ps/history.
@@ -143,7 +189,16 @@ def main() -> None:
         if len(args) < 2:
             print("vault delete: missing KEY", file=sys.stderr)
             sys.exit(1)
+        if len(args) > 2:
+            print("vault delete: takes one KEY and nothing else; nothing was deleted", file=sys.stderr)
+            sys.exit(1)
         cmd_delete(args[1])
+
+    elif sub == "current":
+        cmd_current(args[1:])
+
+    elif sub in ("remove", "check"):
+        cmd_request(sub, args[1:])
 
     elif sub == "env":
         rest = args[1:]
@@ -156,7 +211,7 @@ def main() -> None:
 
     else:
         print("vault: unknown subcommand", file=sys.stderr)      # not the word: it may be the secret
-        print("Usage: vault.py list | get KEY | set KEY | delete KEY | env KEY... -- CMD", file=sys.stderr)
+        print("Usage: vault.py list | get KEY | set KEY | delete KEY | current [KEY] | remove KEY | check KEY | env KEY... -- CMD", file=sys.stderr)
         sys.exit(1)
 
 

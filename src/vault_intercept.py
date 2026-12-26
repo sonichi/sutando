@@ -199,6 +199,46 @@ def user_writer_lock_path() -> str:
     return os.path.join(os.path.dirname(_LEGACY_MANIFEST_PATH), "writer.lock")
 
 
+def helper_lock_path() -> str:
+    """Held, shared, by each `security` write for as long as it runs."""
+    return os.path.join(os.path.dirname(_LEGACY_MANIFEST_PATH), "helper.lock")
+
+
+@contextlib.contextmanager
+def _helper_lock():
+    """The descriptors for `security` to hold; none when the lock cannot be had. A write never waits for it."""
+    fds: tuple = ()
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(helper_lock_path()), exist_ok=True)
+        fds = (os.open(helper_lock_path(), os.O_CREAT | os.O_RDWR, 0o600),)
+        fcntl.flock(fds[0], fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except (ImportError, OSError):
+        pass
+    try:
+        yield fds
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def helper_writing() -> bool:
+    """Whether a `security` write may still be running; True as well when that cannot be told. Asked under writer_lock."""
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(helper_lock_path()), exist_ok=True)
+        fd = os.open(helper_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+    except (ImportError, OSError):
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def _take_writer_locks(wait_s) -> "list[int]":
     """Every writer lock, taken in one fixed order (workspace, then user) within one deadline."""
     import time
@@ -279,7 +319,9 @@ def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", ac
     read-back gives no answer."""
     code = NOT_WRITTEN_CODE
     try:
-        done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        with _helper_lock() as fds:
+            done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True,
+                                  timeout=_KEYCHAIN_WRITE_TIMEOUT_S, pass_fds=fds)
         answer = f"security exited {done.returncode}"
     except subprocess.TimeoutExpired:
         code, answer = KEYCHAIN_TIMEOUT_CODE, f"security gave no answer within {_KEYCHAIN_WRITE_TIMEOUT_S}s"
@@ -361,9 +403,9 @@ def _store_in_keychain(key: str, value: str) -> Saved:
         return Saved(_store_in_keychain_locked(key, value, line), overtook)
 
 
-def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
+def _store_in_keychain_locked(key: str, value: str, line: str, save_id: "str | None" = None) -> str:
     _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line)
-    save_id = secrets.token_hex(16)
+    save_id = save_id or secrets.token_hex(16)
     try:
         fp_key = _fingerprint_key(make=True)
     except RuntimeError:
