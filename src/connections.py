@@ -911,6 +911,9 @@ class _VaultIntercept:
     def writer_lock(self, wait_s=None):
         return self._m.writer_lock(wait_s)
 
+    def require_fits(self, key: str, value: str) -> None:
+        self._m.require_fits(key, value)
+
 
 def _vault(vault):
     return _VaultIntercept() if vault is None else vault
@@ -971,6 +974,20 @@ def _vault_snapshot(vault, key: str) -> Optional[str]:
         raise VaultUnreadable(f"{VaultUnreadable.CODE}: could not read {key} from the secret vault "
                               f"({type(e).__name__}); nothing changed") from None
     return str(value) if value else None
+
+
+def _vault_restorable(vault, key: str) -> Optional[str]:
+    """`_vault_snapshot`, refused when the vault could not write that secret back."""
+    value = _vault_snapshot(vault, key)
+    fits = getattr(vault, "require_fits", None)
+    if value is not None and fits is not None:
+        try:
+            fits(key, value)
+        except Exception as e:  # noqa: BLE001 - the vault's own error types vary; the cause is named
+            raise VaultUnavailable(f"the current secret under {key} is too long to be put back if the update failed "
+                                   f"({_vault_cause(e)}); nothing was changed. Remove this connection and add it again "
+                                   "with the new code") from None
+    return value
 
 
 def _vault_delete(vault, key: str) -> None:
@@ -4802,7 +4819,7 @@ def _update_token_held(instance: str, token: str, *, repo: Path, logs_dir: Path,
     (`TokenServerMismatch`); a row naming an agent whose preview did not confirm that same agent:
     unconfirmed (`TokenUnverified`) or another agent (`TokenAgentMismatch`); a bridge that will
     not stop (`BridgeStillRunning`); a vault that cannot say whether it holds the current secret
-    (`VaultUnreadable`). The row, its token_ref and the previous secret are read inside the record
+    (`VaultUnreadable`), or could not write it back (`VaultUnavailable`). The row, its token_ref and the previous secret are read inside the record
     transaction, right before the stop and the vault write, so a concurrent update or a remove and
     re-add is never undone by a stale snapshot. Once the vault write has begun, a failure is
     reconciled under that same hold of the record lock by reading the key back (`_reconcile_vault`): the previous
@@ -4834,14 +4851,14 @@ def _update_token_held(instance: str, token: str, *, repo: Path, logs_dir: Path,
             if (environ.get(ref) or "").strip():
                 raise TokenSourceShadowed(instance, ref)
             candidate = _updated_row(rec, row, seen, instance)
-            _vault_snapshot(vault, ref)  # an unreadable vault refuses before the stop
+            _vault_restorable(vault, ref)  # an unreadable vault refuses before the stop, so does a secret too long
             with _vault_writer(vault, wait_s=VAULT_PROBE_WAIT_S):  # a busy one too; not held across the stop,
                 pass                               # which may wait on a bridge's own vault write
             stopped = _stop_row(row, workspace, kill)
             # No other vault writer interleaves from the snapshot through the restore.
             with _vault_writer(vault):
                 try:
-                    previous = _vault_snapshot(vault, ref)
+                    previous = _vault_restorable(vault, ref)
                     mutating = True
                     _vault_store(vault, ref, new)
                     row.clear()

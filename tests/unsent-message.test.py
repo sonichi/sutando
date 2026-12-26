@@ -7,6 +7,7 @@ that only the loops' own sleep moves. Nothing here reaches a network.
 Run: python3 tests/unsent-message.test.py
 """
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.race import Race
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -2146,28 +2147,57 @@ class Rule(unittest.TestCase):
             os.utime(mark, (time.time() - 601,) * 2)
             self.assertEqual((pr.begin(message, "slack"), pr.begun_by_another(message)), (pr.CUT_OFF, pr.CUT_OFF))
 
-    def test_two_processes_race_for_one_mark_without_links(self):
-        rounds = 150
-        racer = ("import os, sys\nsys.path[:0] = sys.argv[3:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
+    def race(self, rounds, wait, limit, step="", which=(), what=""):
+        """Two processes begin the same send, `rounds` times; what each of them was told. At `step` those in
+        `which` stand still or have ended: each waits for a word before it goes on, so that is certain."""
+        racer = ("import os, sys, time\nsys.path[:0] = sys.argv[4:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
-                 "root, rounds = Path(sys.argv[1]), int(sys.argv[2])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
+                 "def word():\n    if sys.stdin.readline() == 'stand still\\n': time.sleep(600)\n"
+                 "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\n"
+                 "print('started', flush=True)\nword()\nprint('ready', flush=True)\nword()\n"
                  "for n in range(rounds):\n"
                  "    (root / f'here-{n}-{os.getpid()}').touch()\n"
-                 "    while len(list(root.glob(f'here-{n}-*'))) < 2: pass\n"
-                 "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nsys.stdin.readline()\n")
+                 "    end = time.monotonic() + wait\n"
+                 "    while len(list(root.glob(f'here-{n}-*'))) < 2:\n"
+                 "        if time.monotonic() > end: sys.exit(print(f'round {n}: the other process did not come within {wait:g} s', flush=True))\n"
+                 "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nword()\n")    # one that is gone is "cut off"
         with tempfile.TemporaryDirectory() as d:
             for n in range(rounds):
                 (Path(d) / f"task-{n}.txt").write_text("The answer")
-            racers = [subprocess.Popen([sys.executable, "-c", racer, d, str(rounds), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")],
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
-            for r in racers:
-                self.assertEqual(r.stdout.readline(), "ready\n")
-            for r in racers:
-                r.stdin.write("go\n")
-                r.stdin.flush()
-            said = [[r.stdout.readline().strip() for _ in range(rounds)] for r in racers]
-            for r in racers:
-                r.communicate("end\n", timeout=30)
+            race = Race(self, [[sys.executable, "-c", racer, d, str(rounds), str(wait), str(REPO / "src"),
+                                str(REPO / "packages" / "ag2-sparrow")]] * 2, 60)
+            race.expect({"started"})
+            race.limit = limit
+            for now in ("ready", "the race"):
+                hurt = which if step == now else ()
+                if what == "has ended":
+                    for n in hurt:
+                        race.children[n].kill()
+                        race.children[n].wait(timeout=60)
+                race.send("stand still", to=hurt)
+                race.send("go on", to=[n for n in (0, 1) if n not in hurt])
+                if now == "ready":
+                    race.expect({"ready"})
+            told = [race.expect({pr.BUSY, pr.SENDING}) for _ in range(rounds)]
+            race.send("go on")
+            race.finish()
+        return list(zip(*told))
+
+    def test_a_race_ends_whatever_becomes_of_one_of_the_two(self):
+        """In time, with a message that says what happened, and with no process left."""
+        still, ended, alone = "stands still", "has ended", "round 0: the other process did not come within 1 s"
+        for step, which, what, why in (("ready", (0,), still, "nothing from process 1 within 5 s"),
+                                       ("ready", (1,), still, "nothing from process 2 within 5 s"),
+                                       ("ready", (0,), ended, "process 1 ended early"), ("ready", (1,), ended, "process 2 ended early"),
+                                       ("the race", (0,), still, f"process 2 said: {alone}"), ("the race", (1,), still, f"process 1 said: {alone}"),
+                                       ("the race", (0,), ended, "process 1 ended early"), ("the race", (1,), ended, "process 2 ended early")):
+            with self.subTest(step=step, which=which, what=what):
+                with self.assertRaises(AssertionError) as failed:
+                    self.race(1, 1 if what == still else 30, 5 if step == "ready" and what == still else 60, step, which, what)
+                self.assertEqual(str(failed.exception).split("\n")[0], why)
+
+    def test_two_processes_race_for_one_mark_without_links(self):
+        said = self.race(150, 30, 60)
         self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
 
     def test_a_mark_is_taken_away_by_who_placed_it_only(self):
@@ -2326,4 +2356,5 @@ class Rule(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

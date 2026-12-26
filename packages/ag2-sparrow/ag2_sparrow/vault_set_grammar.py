@@ -45,12 +45,14 @@ NO_SCANNER = ("[vault: REFUSED — detect-secrets not installed, can't validate 
               "command was removed. AGENT: tell the owner that too. ")
 UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
 NO_FILTER = "[VAULT-SET-REDACTED: filter unavailable]"
+NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGENT: say so, and that a secret is stored at "
+            f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, UNCERTAIN, EXISTS, RESERVED, NOT_A_NAME, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
-                                   UNAVAILABLE, NO_FILTER, RESENT)), *(re.escape(text) + r"[^\]\n]*\]" for text in (NO_SCANNER, NOT_TAKEN))])
+                                   UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT)), *(re.escape(text) + r"[^\]\n]*\]" for text in (NO_SCANNER, NOT_TAKEN))])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 

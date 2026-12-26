@@ -4596,6 +4596,27 @@ class VaultPartialWrite(Base):
         self.assertEqual({r["instance"]: r for r in self.rows()}["beta-fixture-net"]["gateway_url"],
                          "https://relay.beta-fixture.net:8443")
 
+    def test_a_current_code_too_long_to_put_back_is_refused_before_anything_is_touched(self):
+        """One an older version saved: longer than what is written to the Keychain now."""
+        old = f"{TOKEN_B}{'x' * 4500}"
+        self.keychain.items[self.REF] = old
+        with unittest.mock.patch.object(C, "_write", side_effect=OSError("disk full")):
+            with self.assertRaises(C.VaultUnavailable) as cm:
+                self.update()
+        self.assertEqual((self.keychain.items[self.REF], self.bridge.poll(), self.spawned), (old, None, []))
+        self.assertIn("too long to be put back", str(cm.exception))
+        self.assertNotIn("xxxx", str(cm.exception))
+
+    def test_a_current_code_that_became_too_long_meanwhile_is_never_overwritten(self):
+        old, stop = f"{TOKEN_B}{'x' * 4500}", C._stop_row
+
+        def stopped(*args):
+            self.keychain.items[self.REF] = old
+            return stop(*args)
+        with unittest.mock.patch.object(C, "_stop_row", stopped), self.assertRaises(C.VaultUnavailable):
+            self.update()
+        self.assertEqual(self.keychain.items[self.REF], old)
+
     def test_a_restore_that_fails_says_the_read_back_found_the_new_code(self):
         self.keychain.fail_add_after = 1
         with unittest.mock.patch.object(C, "_write", side_effect=OSError("disk full")):

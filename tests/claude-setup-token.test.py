@@ -178,6 +178,11 @@ held.kill()
 held.wait()
 check(code == 1 and there and listed and "another secret is being saved" in said,
       "5 remove changes nothing while another writer holds the vault's lock", repr((code, said, there, listed)))
+lock = Path(vi.user_writer_lock_path())
+lock.chmod(0)
+code, said, took, there, listed = removing()
+lock.chmod(0o600)
+check(code == 1 and there and listed and "lock file could not be opened" in said, "5 remove names a lock file it cannot open", repr(said))
 code, said, took, there, listed = removing()
 check(code == 0 and not there and not listed and "Removed." in said, "5 remove deletes the item and the index entry", repr((code, said)))
 vi._KEYCHAIN_WRITE_TIMEOUT_S, vi._KEYCHAIN_READ_TIMEOUT_S, vi._WRITER_LOCK_WAIT_S = waits
