@@ -154,12 +154,28 @@ class Policy(Base):
         for wid, which in (("1" * 32, "A"), ("2" * 32, "B")):
             (beside / wid).mkdir(parents=True)
             (beside / wid / ".claude.json").write_text(json.dumps({"oauthAccount": account(which)}))
-        named = lambda accounts, folder: signins.current_key(folder)  # noqa: E731 - no Keychain here
-        with mock.patch.object(signins, "_key_in", named):
+        named = lambda accounts, folder: (signins.current_key(folder), True)  # noqa: E731 - no Keychain here
+        with mock.patch.object(signins, "_key_known", named):
             self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
         self.assertTrue(self.lines()[0].endswith(
             f"so I switched to {label('B')}. Worker 11111111 is still on {label('A')}, so I can't go back to it until "
             "that worker leaves it.\n"), self.lines())
+
+    def test_the_line_says_when_the_way_back_is_not_known(self):
+        self.save("A", "B")
+        beside = self.cfg.with_name(self.cfg.name + "-workers") / ("1" * 32)
+        beside.mkdir(parents=True)
+        with mock.patch.object(signins, "_key_known", lambda accounts, folder: ("", False)):
+            self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
+        self.assertTrue(self.lines()[0].endswith(
+            f"so I switched to {label('B')}. {signins.STAYS_UNREAD.format(label=label('A'))}\n"), self.lines())
+
+    def test_the_line_says_when_the_sign_in_left_was_not_saved(self):
+        said = signins.LEFT_UNSAVED.format(label=label("A"))
+        words = f"Switched to {label('B')}. {said} Sessions follow on their next request."
+        self.assertEqual(signins.said_left_unsaved(words), said)
+        self.assertEqual(signins.said_left_unsaved("Switched. Sessions follow on their next request."), "")
+        self.assertTrue(ls.owner_line("A", "", "B", [], said).endswith(f"so I switched to B. {said}"))
 
     def test_a_saved_sign_in_the_token_service_refuses_is_skipped_and_named(self):
         self.save("A", "B", "C")           # B used most recently, so it is tried first

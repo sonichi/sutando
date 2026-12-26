@@ -149,7 +149,7 @@ class FirstAccount(Folders):
         def then_a_login(where, *args, **kw):
             real(where, *args, **kw)
             if where == service:
-                self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != service]))
+                self.drop_item(service)
                 self.live(self.w1, B, "b-login")
                 raise cs.KeychainError("it did not read back")
 
@@ -517,7 +517,7 @@ class FreshReader(Folders):
                                  (self.w1, lambda: cs.switch(self.ws, self.w1, KA))):
                 with self.subTest(folder=folder.name, renewable=there is not short):
                     service = cs.keychain_service(str(folder))
-                    self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != service]))
+                    self.drop_item(service)
                     (folder / ".claude.json").write_text("{}")
 
                     def login_first(where, account, *args, **kw):
@@ -558,21 +558,123 @@ class NoWayBack(Folders):
         self.save(A, "a")
         self.live(self.core, A, "a")
         on = lambda: cs.workers_on(self.ws, self.core, KA)  # noqa: E731
-        self.assertEqual((on(), cs.no_way_back("A", on())), ([], ""), "the core itself is no worker")
+        self.assertEqual((on(), cs.no_way_back("A", on())), (([], True), ""), "the core itself is no worker")
         self.live(self.w1, A, "a")
         self.live(self.w2, B, "b")
-        self.assertEqual(on(), [W1])
+        self.assertEqual(on(), ([W1], True))
         self.live(self.w2, A, "a")
-        self.assertEqual(on(), [W1, W2])
+        self.assertEqual(on(), ([W1, W2], True))
         self.assertEqual(cs.no_way_back("A", on()),
                          "2 workers are on A too. If I leave it, I can't go back while any of them is on it.")
         self.assertEqual(cs.no_way_back("A", on(), left=True),
                          "2 workers are still on A, so I can't go back to it until they all leave it.")
 
-    def test_folders_that_cannot_be_read_say_nothing(self):
+    def test_folders_that_cannot_be_read_are_not_no_workers(self):
+        self.live(self.core, A, "a")
         with mock.patch.object(cs, "_folders", side_effect=PermissionError("no")):
-            self.assertEqual(cs.workers_on(self.ws, self.core, KA), [])
-        self.assertEqual(cs.workers_on(self.ws, None, KA), [])
+            found = cs.workers_on(self.ws, self.core, KA)
+        self.assertEqual(found, ([], False))
+        self.assertEqual(cs.no_way_back("A", found), cs.LEAVES_UNREAD.format(label="A"))
+        self.assertEqual(cs.no_way_back("A", found, left=True), cs.STAYS_UNREAD.format(label="A"))
+
+    def test_one_worker_that_cannot_be_read_is_said_beside_the_ones_that_can(self):
+        self.save(A, "a")
+        self.live(self.core, A, "a")
+        self.live(self.w1, A, "a")
+        real, w2 = cs._read, cs.keychain_service(str(self.w2))
+
+        def locked(service, *args):
+            if service == w2:
+                raise cs.KeychainError("security exited 36")
+            return real(service, *args)
+
+        with mock.patch.object(cs, "_read", side_effect=locked):
+            found = cs.workers_on(self.ws, self.core, KA)
+        self.assertEqual(found, ([W1], False))
+        self.assertEqual(cs.no_way_back("A", found),
+                         "Worker 11111111 is on A too. If I leave it, I can't go back while that worker is on it. "
+                         "I couldn't check every worker's account, so I can't confirm that I can go back to A after I leave it.")
+
+    def test_a_workers_sign_in_that_names_no_account_is_not_known_and_a_signed_out_worker_is(self):
+        self.live(self.core, A, "a")
+        self.assertEqual(cs.workers_on(self.ws, self.core, KA), ([], True))
+        self.live(self.w1, B, "b")
+        (self.w1 / ".claude.json").write_text("{}")
+        self.assertEqual(cs.workers_on(self.ws, self.core, KA), ([], False))
+
+
+class Unkept(Folders):
+    """The worker's account is saved, but this sign-in of it is a later one that nothing proves (the profile gives no
+    answer) or that could not be written: letting go of it is the owner's choice, never told only afterwards."""
+    def setUp(self):
+        super().setUp()
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.w1, B, "b-later")
+        self.calls = {"switch": lambda **kw: cs.switch(self.ws, self.w1, KA, **kw),
+                      "sign-out": lambda **kw: cs.sign_out(self.ws, self.w1, **kw)}
+
+    def test_without_an_answer_both_stop_and_the_sign_in_stays(self):
+        for name, call in self.calls.items():
+            with self.subTest(name):
+                words = self.refused(call)
+                self.assertTrue(cs.said_unsaved(words) and cs.left_unchanged(False, words), words)
+                self.assertIn("bob@work.io", words)
+                self.assertEqual(self.token(self.w1), signin("b-later")["accessToken"])
+        rc, out = self.cli(self.w1, "sign-out")
+        self.assertEqual((rc, out["ok"], out["unsaved"]), (1, False, True))
+
+    def test_leave_lets_go_of_it_and_says_so(self):
+        for name, call in self.calls.items():
+            with self.subTest(name):
+                self.live(self.w1, B, "b-later")
+                ok, words = call(unsaved="leave")
+                self.assertIs(ok, True, words)
+                self.assertIn("wasn't saved", words)
+                self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin("b")["accessToken"])
+
+    def test_save_keeps_it_by_its_name(self):
+        for n, (name, call) in enumerate(self.calls.items()):
+            with self.subTest(name):
+                self.live(self.w1, B, f"b-later{n}")
+                ok, words = call(unsaved="save")
+                self.assertIs(ok, True, words)
+                self.assertNotIn("wasn't saved", words)
+                self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin(f"b-later{n}")["accessToken"])
+
+    def test_save_never_files_it_under_a_name_the_profile_says_is_wrong(self):
+        self.answers[signin("b-later")["accessToken"]] = A2
+        for name, call in self.calls.items():
+            with self.subTest(name):
+                self.assertIn("left it in use", self.refused(lambda: call(unsaved="save")))
+
+    def test_a_save_that_fails_stops_both_and_only_leave_goes_on(self):
+        self.answers[signin("b-later")["accessToken"]] = B           # proven to be B's, so it would be saved
+        real = cs._write
+
+        def full(service, *args, **kw):
+            if service == cs.SAVED_SERVICE:
+                raise cs.KeychainError("security exited 51")
+            return real(service, *args, **kw)
+
+        for name, call in self.calls.items():
+            with self.subTest(name), mock.patch.object(cs, "_write", side_effect=full):
+                self.live(self.w1, B, "b-later")
+                self.assertTrue(cs.said_unsaved(self.refused(call)))
+                self.assertIn("left it in use", self.refused(lambda: call(unsaved="save")))
+                self.assertIs(call(unsaved="leave")[0], True)
+
+
+class NamesNoAccount(Folders):
+    def test_the_words_say_it_was_not_saved_and_guess_no_account(self):
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.core, B, "of-nobody-known")
+        (self.core / ".claude.json").write_text("{}")
+        ok, words = cs.switch(self.ws, self.core, KA, unsaved="ask")
+        self.assertIs(ok, True, words)
+        self.assertIn(cs.LEFT_UNSAVED.format(label="it"), words)
+        self.assertNotIn("bob@work.io", words)
 
 
 class SignOut(Folders):

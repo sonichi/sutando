@@ -933,7 +933,7 @@ def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core
         posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
                        execute=execute)
         if posted.get("event_id") and not posted.get("why"):
-            remember_keys(ws, posted["event_id"], [key], t)
+            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event))
             if bind_confirm(ws, who, nonce, posted["event_id"]):
                 return {"event_id": posted["event_id"], "say": card["text"]}
         why = posted.get("why", "")
@@ -1053,9 +1053,9 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "") -> None:
-    """Keep which saved keys the card posted as `event_id` offered, and the fingerprint of the sign-in its
-    Replace was shown for; fixed once kept."""
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False) -> None:
+    """Keep which saved keys the card posted as `event_id` offered, the fingerprint of the sign-in its
+    Replace was shown for, and whether it `asked` before leaving an unsaved one; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -1063,7 +1063,8 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         cards = _read_json(path).get("cards")
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
-            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {})}
+            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {}),
+                               **({"asked": True} if asked else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, dict(_read_json(path), cards=dict(newest)))
 
@@ -1073,6 +1074,12 @@ def offered_seen(ws: Path, event_id: str) -> str:
     entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
     seen = entry.get("seen") if isinstance(entry, dict) else None
     return seen if isinstance(seen, str) else ""
+
+
+def asked_unsaved(ws: Path, event_id: str) -> bool:
+    """Whether the card posted as `event_id` asked before a switch that leaves an unsaved sign-in."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    return isinstance(entry, dict) and entry.get("asked") is True
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -1167,7 +1174,8 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
             remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
-                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "")
+                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "",
+                          bool(cur.get("replace")))
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
     return out, 0 if out["status"] == "posted" else 1
@@ -1520,7 +1528,15 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
         # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
         left = "" if read else signins.current_key(cdir)
         was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
-        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or ())
+        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or (),
+                                   unsaved="" if asked_unsaved(ws, event) else "ask")
+        if ok is False and words.startswith(signins.ASK_FIRST.split("{")[0]):
+            release_tap(ws, tap)
+            audit(ws, headers, audit_key, "asked:unsaved", t)
+            posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                reply_to=event, core=core or None, execute=execute, now=now, run=run)
+            return _emit({"status": "asked" if posted.get("event_id") else "refused", "say": words,
+                          **({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})})
         if read and ok is False and signins.said_reworded(words):
             lead = signins.REWORDED.format(label=names[key])
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute, lead=lead)

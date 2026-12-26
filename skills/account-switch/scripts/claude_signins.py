@@ -108,10 +108,19 @@ LEAVES_ONE = "Worker {who} is on {label} too. If I leave it, I can't go back whi
 LEAVES_MORE = "{n} workers are on {label} too. If I leave it, I can't go back while any of them is on it."
 STAYS_ONE = "Worker {who} is still on {label}, so I can't go back to it until that worker leaves it."
 STAYS_MORE = "{n} workers are still on {label}, so I can't go back to it until they all leave it."
+LEFT_UNSAVED = "The sign-in you left wasn't saved, so going back to {label} may need a new sign-in."
+ASK_FIRST = ("I didn't switch: the sign-in in use for {label} isn't saved, so going back to it may need a new sign-in. Tap "
+             "\"Replace saved sign-in\" to keep it, or pick the account again to switch without it. Nothing changed.")
+LEAVES_UNREAD = "I couldn't check every worker's account, so I can't confirm that I can go back to {label} after I leave it."
+STAYS_UNREAD = "I couldn't check every worker's account, so I can't confirm that I can go back to {label}."
 UNSAVED = ("The account in use here, {label}, isn't saved. Save it before switching, or switch without saving it "
            "and sign in again to go back to it. Nothing changed.")
 OUT_UNSAVED = ("The account in use here, {label}, isn't saved, and this is its only copy on this computer. Save it, or "
                "sign this worker out without saving it and sign in again to use it later. Nothing changed.")
+UNKEPT = ("I couldn't save the sign-in in use here as {label}'s, and the copy saved earlier may no longer work. Save it as "
+          "{label}'s, or go on without saving it; then {label} may need a new sign-in later. Nothing changed.")
+STILL_UNKEPT = ("I couldn't save the sign-in in use here as {label}'s, so I left it in use. Try again, or go on without saving it; "
+                "then {label} may need a new sign-in later. Nothing changed.")
 UNNAMED = ("I can't save the sign-in in use here: it names no account, or it is one that can't be renewed. "
            "Nothing changed.")
 UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It is still saved."
@@ -292,16 +301,25 @@ def _key_in(accounts: dict, folder: Path) -> str:
     """The key of the sign-in in `folder`, "" when it holds none: the account its token is saved under, else
     the one its settings name (all there is to go by for an unreadable Keychain, or for a plain-file sign-in,
     which sessions read instead of the Keychain's)."""
-    if blocked(folder):
-        return current_key(folder)
-    try:
-        blob = _live_blob(folder)
-    except KeychainError:
-        return current_key(folder)
+    return _key_known(accounts, folder)[0]
+
+
+def _key_known(accounts: dict, folder: Path) -> tuple:
+    """(_key_in's key, whether it is known): not with a Keychain or settings that can't be read, or a sign-in that names no account."""
+    plain, read, blob = blocked(folder), True, None
+    if not plain:
+        try:
+            blob = _live_blob(folder)
+        except KeychainError:
+            read = False
     oauth = _oauth_of(blob)
-    if oauth is None:
-        return current_key(folder) if _signed_in(blob) else ""
-    return _owner(accounts, _fp(oauth)) or current_key(folder)
+    owner = _owner(accounts, _fp(oauth)) if oauth else None
+    if owner is not None:
+        return owner, True
+    if read and not plain and not _signed_in(blob):
+        return "", True
+    key = current_key(folder)
+    return key, read and bool(key)
 
 
 def users(ws: Path, cdir: Path) -> dict:
@@ -321,19 +339,26 @@ def held_by(ws: Path, cdir: Path, key: str) -> str:
                  if folder != cdir and _key_in(accounts, folder) == key), "")
 
 
-def workers_on(ws: Path, cdir: Optional[Path], key: str) -> list:
-    """The workers signed in to account `key` in folders of their own; [] also when that cannot be read."""
+def workers_on(ws: Path, cdir: Optional[Path], key: str) -> tuple:
+    """(the workers signed in to account `key` in folders of their own, whether every worker's account is known)."""
     try:
         accounts, folders = _index(ws), _folders(cdir) if cdir and key else {}
-        return [who for who, d in folders.items() if who != CORE and _key_in(accounts, d) == key]
-    except (OSError, KeychainError):
-        return []
+        known = {who: _key_known(accounts, d) for who, d in folders.items() if who != CORE}
+    except OSError:
+        return [], False
+    return [who for who, (on, _) in known.items() if on == key], all(sure for _, sure in known.values())
 
 
-def no_way_back(label: str, workers: list, left: bool = False) -> str:
-    """What the core's leaving `label` means while `workers` are on it, said before the switch or (`left`) after."""
-    one, more = (STAYS_ONE, STAYS_MORE) if left else (LEAVES_ONE, LEAVES_MORE)
-    return (one if len(workers) == 1 else more).format(who=workers[0][:8], n=len(workers), label=label) if workers else ""
+def no_way_back(label: str, found: tuple, left: bool = False) -> str:
+    """What the core's leaving `label` means with `found` (workers_on), said before the switch or (`left`) after: "" only
+    when every worker is known to be on no account or another one."""
+    (workers, whole), said = found, []
+    if workers:
+        one, more = (STAYS_ONE, STAYS_MORE) if left else (LEAVES_ONE, LEAVES_MORE)
+        said.append((one if len(workers) == 1 else more).format(who=workers[0][:8], n=len(workers), label=label))
+    if not whole:
+        said.append((STAYS_UNREAD if left else LEAVES_UNREAD).format(label=label))
+    return " ".join(said)
 
 
 def _named(who: str) -> str:
@@ -557,7 +582,8 @@ def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_mo
     about and confirmed (signin_moves.approve_move); never for an automatic one. A switch that would draw other
     pairs than those is not made (REWORDED). An account in use in another folder is refused (HELD). Leaving an
     account that is not saved, a worker's own folder is switched only with `unsaved` "save" (it joins the saved
-    list, also when it was removed from it) or "leave" (it is lost here); without either, UNSAVED."""
+    list, also when it was removed from it) or "leave" (it is lost here); without either, UNSAVED, or UNKEPT where the
+    account is saved and this sign-in of it is not. The core's folder asks only on "ask" (ASK_FIRST)."""
     try:
         with _locked(ws):
             if expect and current_key(cdir) != expect:
@@ -605,7 +631,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         ask = _unsaved(ws, cdir, before, unsaved, UNSAVED) if own else ""
         if ask:
             return False, ask
-        was = _settle(ws, cdir, before, add=not own or unsaved == "save")
+        was = _let_go(ws, cdir, before, unsaved) if own else _settle(ws, cdir, before, add=True)
         account = _account_attr(service)
     except KeychainError as e:
         return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
@@ -616,6 +642,14 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if (was["fp"] and not was["kept"] and was["current"] == key and current_key(cdir) == key
             and not (own and unsaved == "leave")):
         return None, IN_USE_UNSAVED.format(label=label)
+    if own:
+        ask = _unkept(before, was, unsaved)
+    else:
+        # Only what a card can offer to keep: its fresh copy asks before each pick, so the next one goes through.
+        lost = unsaved == "ask" and not was["kept"] and _signed_in(before) and was["current"] in _index(ws)
+        ask = ASK_FIRST.format(label=was["label"]) if lost else ""
+    if ask:
+        return False, ask
     in_use = _signed_in(before) or (not own and bool(current_key(cdir)))
     try:
         fresh = _healthy(want, int(time.time() * 1000))
@@ -630,8 +664,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         except (KeychainError, OSError):
             pass  # the switch still carries it; the next card offers to save it
         want = fresh
-    left = "" if was["kept"] or not _signed_in(before) else (f" The sign-in you left wasn't saved, so going back to "
-                                   f"{_left_label(ws, was, key)} may need a new sign-in.")
+    left = "" if was["kept"] or not _signed_in(before) else " " + LEFT_UNSAVED.format(label=_left_label(ws, was, key))
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
         still = _live_blob(cdir) == before
@@ -688,6 +721,36 @@ def _unsaved(ws: Path, cdir: Path, before: Optional[str], answer: str, ask: str)
     return UNNAMED if answer == "save" and not (named and leaving) else ""
 
 
+def _let_go(ws: Path, cdir: Path, before: Optional[str], answer: str) -> dict:
+    """_settle for a worker's own folder that is to let go of the sign-in in `before`; one that fails is a sign-in not kept. On the
+    `answer` "save", one that nothing proves is saved by its name, unless the profile says it is another account's."""
+    acct = _identity(oauth_account(str(cdir)))
+    key, oauth = account_digest(acct) or "", _oauth_of(before)
+    try:
+        was = _settle(ws, cdir, before, add=answer == "save")
+    except (KeychainError, OSError):
+        was = {"current": key, "kept": False, "label": label_for(ws, key, acct) if acct else "", "fp": _fp(oauth) if oauth else ""}
+    if was["kept"] or answer != "save" or not (oauth and key) or _proven(oauth) not in ("", key):
+        return was
+    try:
+        if _live_blob(cdir) == before:
+            _keep(ws, _index(ws), key, acct, oauth)
+            return dict(was, kept=True)
+    except (KeychainError, OSError):
+        pass
+    return was
+
+
+def _unkept(before: Optional[str], was: dict, answer: str) -> str:
+    """Why a worker's folder may not let go of the sign-in in `before`: it was not kept (`was`), and the owner's `answer` is
+    not to leave it. "" when it may."""
+    if was["kept"] or answer == "leave" or not _signed_in(before):
+        return ""
+    if answer == "save":
+        return STILL_UNKEPT.format(label=was["label"]) if _oauth_of(before) and was["label"] else UNNAMED
+    return UNKEPT.format(label=was["label"])
+
+
 def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
     """(ok, words): a worker's own folder left without a sign-in, so its account is free for the others. Its
     account's saved copy is renewed first when it can be; one that is not saved is asked about as in `switch`."""
@@ -708,9 +771,12 @@ def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
             ask = _unsaved(ws, cdir, before, unsaved, OUT_UNSAVED)
             if ask:
                 return False, ask
-            was = _settle(ws, cdir, before, add=unsaved == "save")
+            was = _let_go(ws, cdir, before, unsaved)
             if _live_blob(cdir) != before:
                 return False, "The sign-in changed while I was saving it, so this worker is still signed in. Try again."
+            ask = _unkept(before, was, unsaved)
+            if ask:
+                return False, ask
             # The name goes first: a file that can't be written then stops this with the sign-in still there.
             was_acct = oauth_account(str(cdir))
             if named:
@@ -756,9 +822,15 @@ def said_reworded(words: str) -> bool:
     return any(words.startswith(w.split("{")[0]) for w in (REWORDED, MOVED))
 
 
+def said_left_unsaved(words: str) -> str:
+    """The sentence of a switch made saying that the sign-in it left was not saved, "" when it was."""
+    got = re.search(re.escape(LEFT_UNSAVED).replace(re.escape("{label}"), ".*?"), words)
+    return got.group(0) if got else ""
+
+
 def said_unsaved(words: str) -> bool:
     """Whether a `switch` or `sign_out` answer asks what to do with the unsaved account being left."""
-    return any(str(words).startswith(w.split("{")[0]) for w in (UNSAVED, OUT_UNSAVED))
+    return any(str(words).startswith(w.split("{")[0]) for w in (UNSAVED, OUT_UNSAVED, UNKEPT))
 
 
 def said_moved(words: str) -> bool:
@@ -851,7 +923,10 @@ def _healthy(oauth: dict, now_ms: int) -> Optional[dict]:
 
 
 def _left_label(ws: Path, was: dict, key: str) -> str:
-    """The account being left: the folder's own when it is not the target, else the one last switched to."""
+    """The account being left: the folder's own when it is not the target, else the one last switched to; "it" where the
+    folder names none, as then nothing says whose it is."""
+    if not was["current"]:
+        return "it"
     if was["current"] and was["current"] != key and was["label"]:
         return (_index(ws).get(was["current"]) or was)["label"]
     others = [v for k, v in _index(ws).items() if k != key]

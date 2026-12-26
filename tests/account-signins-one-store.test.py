@@ -70,6 +70,14 @@ class Keychain(unittest.TestCase):
         items = [i for i in self.items() if i["s"] != service] + [{"s": service, "a": account, "p": secret}]
         self.keychain.write_text(json.dumps(items))
 
+    def drop_item(self, service, account=None):
+        self.keychain.write_text(json.dumps([i for i in self.items()
+                                             if i["s"] != service or account not in (None, i["a"])]))
+
+    def freeze(self, service):
+        """From here on the stand-in says that it wrote `service`'s item and keeps the old one."""
+        (self.keychain.parent / "keychain.json.frozen").write_text(service)
+
     def no_secret_in_files(self, *secrets):
         for path in self.ws.rglob("*"):
             if path.is_file():
@@ -100,7 +108,7 @@ class CodexStore(Keychain):
         self.assertTrue(xs.save_current(self.ws, newer))
         self.assertEqual(xs.auth_of(self.ws, key), newer)
         self.assertFalse([i for i in self.items() if i["a"].startswith(f"{key}.{first}.")], "old parts removed")
-        (self.keychain.parent / "keychain.json.frozen").write_text("\n".join([xs.SAVED_SERVICE]))
+        self.freeze(xs.SAVED_SERVICE)
         with self.assertRaises(xs.NotSaved):
             xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-third"))
         self.assertEqual(xs.auth_of(self.ws, key), newer, "the copy it was replacing is kept")
@@ -770,8 +778,7 @@ class ClaudeRetire(ClaudeBase):
     """A desktop entry is retired only once the copy here that covers it reads back usable now."""
 
     def drop_saved_item(self, key):
-        self.keychain.write_text(json.dumps([i for i in self.items()
-                                             if not (i["s"] == cs.SAVED_SERVICE and i["a"] == key)]))
+        self.drop_item(cs.SAVED_SERVICE, key)
 
     def test_an_index_entry_with_no_readable_item_keeps_the_desktop_entry(self):
         accounts = cs._index(self.ws)

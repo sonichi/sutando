@@ -173,6 +173,8 @@ Keychain item by that text. What differs from the core's folder:
 - `switch` away from an account that is not saved changes nothing and answers `"unsaved": true`. Ask the owner, then
   repeat it with `--unsaved save` (the account joins the saved list, also when it was removed from it) or
   `--unsaved leave` (its sign-in is gone from this computer). `save-current` adds no account for such a folder.
+  It answers the same when the account is saved but the sign-in in use could not be saved over that copy: the account may
+  then need a new sign-in later. There, `save` keeps it by the name in the folder's settings.
 - An account that was signed in again since the worker took it: the later saved copy is never written over with the
   worker's older one, and `switch` to the same account gives the worker the later one. When the worker's own copy is
   one no saved copy knows, that takes `--unsaved leave`.
@@ -183,7 +185,8 @@ Keychain item by that text. What differs from the core's folder:
 When the core leaves an account that a worker is signed in to in a folder of its own, the core can't take it again
 until that worker leaves it. The core's card says so in its question before the switch, also when the switch is already
 approved (that question then approves nothing); an outcome says it when the question could not be shown, and so does the
-line after an automatic switch at a limit. `claude_signins.py switch` does not: read `list --used-by` first.
+line after an automatic switch at a limit. When a worker's account can't be read, each of them says that the way back
+can't be confirmed. `claude_signins.py switch` does not: read `list --used-by` first.
 
 For every folder, the core's included: `switch` also works when the folder has no sign-in (one that fails leaves it
 without one). A core with none whose settings still name an account is refused: its sessions may read theirs elsewhere. It refuses an account in use in another of these folders, and `forget` refuses one in use in any.
@@ -239,7 +242,9 @@ A **Claude core** (any; "self-run" below means the same) keeps its saved sign-in
   sign-in again clears the note.
 - **Leaving an unsaved sign-in asks first.** While the card says the sign-in in use isn't saved, each
   "Use" asks: "The sign-in in use isn't saved, so going back to it may need a new sign-in. To keep it,
-  cancel and tap "Replace saved sign-in" first. Switch anyway?" The switch is never refused.
+  cancel and tap "Replace saved sign-in" first. Switch anyway?" Then the switch is not refused. On a card that did not ask,
+  because the sign-in was saved when it was posted, a "Use" changes nothing and a fresh card that asks takes its place.
+  An automatic switch at a limit goes on, and its line says that the sign-in it left wasn't saved.
 - **Held while the pool would restart workers.** The worker pool's sweep runs its account move after any
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists

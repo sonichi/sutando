@@ -2532,7 +2532,10 @@ class SelfRunClaudeRotation(SelfRunBase):
         self.assertEqual((self.live_oauth()["accessToken"], self.identity()), (SECRET_B + "-3", ACCT_B))
 
     def test_without_the_proof_the_stale_copy_is_what_a_switch_back_finds(self):
-        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # the profile is unreachable
+        rc, out = self.use("Use alice@example.com · Acme", "$t0")          # the profile is unreachable
+        self.assertEqual((rc, out["status"], self.live_oauth()), (0, "asked", self.rotated))
+        self.profile_asks.clear()
+        rc, out = self.use("Use alice@example.com · Acme", "$t1")          # picked again on the card that asks
         self.assertEqual(rc, 0)
         self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
                       out["say"])
@@ -2645,6 +2648,7 @@ class SelfRunClaudeRotation(SelfRunBase):
         got = self.sg.save_current(self.ws, self.cdir)
         self.assertEqual((got["current"], got["replace"], got["seen"]), (self.kb, self.kb, self.sg._fp(self.rotated)))
         self.assertIn("This sign-in isn't saved yet", got["note"])
+        self.assertEqual(self.use("Use alice@example.com · Acme", "$t0")[1]["status"], "asked")
         rc, out = self.use("Use alice@example.com · Acme", "$t1")
         self.assertIn("The sign-in you left wasn't saved", out["say"])
         self.assertEqual((self.saved_oauth(self.kb), self.saved_oauth(self.ka)), (OAUTH_B, OAUTH_A))
@@ -2969,6 +2973,22 @@ class SelfRunClaudeRows(SelfRunBase):
         self.assertEqual((rc, out["status"]), (0, "done"))
         self.assertIn("The sign-in you left wasn't saved, so going back to bob@work.io may need a new sign-in.",
                       out["say"])
+
+    def test_a_sign_in_that_stopped_being_saved_after_the_card_was_posted_is_asked_about_on_a_fresh_one(self):
+        self.card()
+        asked_nothing = f"$card{len(self.fake.calls)}"
+        later = dict(OAUTH_B, refreshToken=SECRET_B + "-new-r")
+        self.put_raw(json.dumps({"claudeAiOauth": later, **MCP}))
+        rc, out = self.tap("Use alice@example.com · Acme", event=asked_nothing, source_message_id="$t1")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertIn("I didn't switch", out["say"])
+        self.assertEqual((self.live_oauth(), self.identity()), (later, ACCT_B))
+        fresh = self.fake.cards()[-1]
+        self.assertIn(acc.REPLACE_WORDS, [b["label"] for b in fresh["buttons"]])
+        self.assertIn(acc.UNSAVED_CONFIRM, [i.get("confirm") for i in account_menu(fresh)])
+        rc, out = self.use("Use alice@example.com · Acme", "$t2")          # asked there, so this one goes through
+        self.assertEqual((rc, out["status"]), (0, "done"), out)
+        self.assertEqual(self.live_oauth(), OAUTH_A)
 
 
 WID, WDM = "w1", "!worker-dm:s.space"
