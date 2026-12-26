@@ -99,7 +99,11 @@ STEP=0.25
 send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
 # on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
 # Nothing for a text with other characters than these. look keeps its answer in ROW.
-on_row() { case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.:~-]*) ;; *) printf "$2" "#{C/r:^[^A-Za-z0-9/]*${1//./[.]}\$}" ;; esac; }
+on_row() {
+  case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.:~\[\]-]*) return ;; esac
+  local s="${1//\[/[[]}"
+  printf "$2" "#{C/r:^[^A-Za-z0-9/]*${s//./[.]}\$}"
+}
 # look <text the composer must hold> <known|dialog> [limit]: whether a key may go now, off ONE fresh screen and its cursor
 # (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held) and AT (pane, pid, cursor, mode) go with it.
 look() {
