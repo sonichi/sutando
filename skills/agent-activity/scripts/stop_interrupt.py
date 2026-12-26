@@ -148,19 +148,21 @@ def replaced(control_text: str | None) -> str:
 
 
 def newer_run(tasks_dir: Path, target: str) -> str | None:
-    """A later run of the target's task in this inbox, waiting or taken; None without one."""
+    """The latest run of the target's task in this inbox, waiting or taken; None without one after the target."""
     try:
         base, mine = split_run_id(target)
         names = [p.name.split(".", 1)[0] for p in tasks_dir.iterdir() if p.name.startswith(base + RUN_SEPARATOR)]
     except (OSError, ValueError):
         return None
+    latest = None
     for name in names:
         try:
-            if split_run_id(name)[0] == base and split_run_id(name)[1] > mine:
-                return name
+            of, seq = split_run_id(name)
         except ValueError:
             continue
-    return None
+        if of == base and seq > mine:
+            latest, mine = name, seq
+    return latest
 
 
 def _holder(tasks_dir: Path, task_id: str) -> str:
@@ -376,8 +378,8 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
         if where:
             _mark(workspace, where, on, False)
         fence = "#{==:#{%s},%s}" % (turns.PANE_OPTION, pid)
-        # A person's Escape leaves the pane's turn id: only the screen shows that the turn is over.
-        still = decide(target, turn=turn, pane_text=look())[0]
+        # A person's Escape leaves the pane's turn id: only the screen shows that the turn is over. One missed look is no sign of it.
+        still = decide(target, turn=turn, pane_text=look() or look())[0]
         sent = still and run(fence_keys_argv(sock, pane, fence, "Escape")) is not None
         if where and sent:
             _mark(workspace, where, on, True)

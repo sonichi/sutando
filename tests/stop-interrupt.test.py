@@ -965,6 +965,36 @@ class OwnStop(BridgeStop):
         self.assertEqual(self.cancel(TARGET, Stopped()), (0, []))
         self.assertIsNone(self.mark())
 
+    def test_the_latest_run_decides_whoever_holds_the_ones_between(self):
+        worker = self.ws / "deliveries" / "w1"
+        worker.mkdir(parents=True)
+        runs = [self.tasks / f"{TARGET}~~{n}.txt" for n in (2, 3, 10)]
+        for f in runs:
+            f.write_text("id: x\n")
+        (worker / f"{TARGET}~~2.txt").write_text("")
+        (worker / f"{TARGET}~~3.txt").write_text("")
+        real = Path.iterdir
+        for order in (runs, runs[::-1]):
+            with mock.patch.object(Path, "iterdir", lambda p: iter(order) if p == self.tasks else real(p)):
+                self.assertEqual(si.wait_for_newer_run(self.tasks, TARGET, sleep=lambda s: None), f"{TARGET}~~10")
+
+    def test_one_look_that_gets_no_answer_right_before_the_key_is_made_again(self):
+        self.turn()
+        for missed, keys in (((2,), 1), ((2, 3), 0)):
+            for nothing in (None, ""):
+                with self.subTest(missed=missed, nothing=nothing):
+                    class Missed(self.Tmux):
+                        looks = 0
+
+                        def __call__(self, argv):
+                            out = super().__call__(argv)
+                            if "capture-pane" in argv:
+                                self.looks += 1
+                                return nothing if self.looks in missed else out
+                            return out
+                    (self.ws / "state" / "stop-interrupts" / TARGET).unlink(missing_ok=True)
+                    self.assertEqual(self.cancel(TARGET, Missed())[0], keys)
+
     def test_a_newer_run_in_another_agents_hands_does_not_keep_the_turn(self):
         self.turn()
         (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
