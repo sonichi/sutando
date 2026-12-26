@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -29,6 +30,7 @@ import vault_set_grammar as grammar
 REPO = Path(__file__).resolve().parent.parent
 OWNER_ONLY = {"telegram"}  # everyone Telegram lets in is the owner
 
+QUOTES = ['"', "'", "`", "\u201c", "\u201d", "\u2018", "\u2019", "", "", ""]
 # One quoted text, so stored as typed.
 STORED = {
     "straight": ('"zqmy pass phrase"', "zqmy pass phrase"),
@@ -137,6 +139,21 @@ class EveryBridge(unittest.TestCase):
                                      ["Everything after the command was removed too: say so"])
             self.assertNotIn("Bob", task)
 
+    def test_an_empty_value_takes_what_follows_and_says_so(self):
+        for name in chat.BRIDGES:
+            self.nothing_left(name, Message('vault set KEY ""\nzqhunter2 again'), [grammar.EMPTY])
+        self.assertIn("everything after the command was removed", grammar.EMPTY)
+
+    def test_the_log_line_of_a_missing_scanner_says_no_name_that_may_be_the_value(self):
+        import types
+        import vault_intercept
+        out, scanner = io.StringIO(), types.ModuleType("secret_scanner")
+        scanner.DETECT_SECRETS_ACTIVE, scanner.install_hint, scanner.scan_secrets = False, lambda python: "a hint", None
+        with patch.dict(sys.modules, {"secret_scanner": scanner}), contextlib.redirect_stdout(out):
+            result = vault_intercept.intercept_vault_commands("vault set zqname1 zqword")
+        self.assertIn("vault set [name]", out.getvalue())
+        self.assertNotIn(MARK, out.getvalue() + result.text + str(result.failed))
+
     def test_a_names_list_that_cannot_be_written_says_stored_but_not_listed(self):
         blocked = chat.INDEX.with_name(chat.INDEX.name + ".tmp")
         blocked.mkdir(parents=True)
@@ -174,12 +191,34 @@ class Grammar(unittest.TestCase):
     def test_only_a_sentence_of_plain_words_that_names_no_secret_is_a_mention(self):
         for text in (MENTION, f"{MENTION}\nmy number is 5550100", "can the vault set command replace one?", "how do I use vault set KEY",
                      "how does vault set work?\nThanks", "I ran vault_set_grammar.py", "Is that a vault set?\nMy number is 5550100",
-                     "I opened the vault\nset the table and sat down", 'use "vault set" to store it', "how do I use vault set API_KEY_2", "is that a vault set", "read \U0001f468\u200d\U0001f4bb the vault set docs"):
+                     "I opened the vault\nset the table and sat down", "can you do a vault set?\nThanks", 'use "vault set" to store it', "how do I use vault set API_KEY_2", "is that a vault set", "read \U0001f468\u200d\U0001f4bb the vault set docs"):
             self.assertEqual(grammar.redact_vault_commands(text), text)
         for text in ("vault set thing zqworks", "@bot vault set thing zqworks", "- vault set thing zqworks", "user: vault set my zqwords",
                      "try vault set thing zqhunter2", "try vault set thing zqHuNtEr", "try vault set KEY zqword", "try vault set thing\nzqhunter2",
                      *(f"try vault set {name} zqplain zqwords" for name in ("password", "passphrase", "passcode", "pass", "pin", "secret", "token", "key", "code"))):
             self.assertNotIn(MARK, grammar.redact_vault_commands(text), text)
+
+    def test_of_random_lines_a_copy_keeps_the_whole_or_nothing_after_the_command(self):
+        """A command either stays, as a mention with no digit, bracket or equals sign on its line, or all after it goes."""
+        import random
+        pick = random.Random(11).choice
+        words = ["zqword1", "zqplain", "zqPlain", "zq-9_x", "zqend.", "{", "[zq"]
+        for _ in range(20000):
+            text = "".join([
+                pick(["", "please ", "can you do a ", "> ", "**", "`", 'use "', "the ", "1. ", "user: "]), "vault",
+                pick([" ", "  ", "\u00a0", "\n", "** "]), "set", pick([" ", " ", ": ", ":", ", ", "=", "** ", "` ", '" ', "\n", "-", "/"]),
+                pick(["KEY", "API_KEY", "MY KEY", '"KEY"', "ZQNAME7", "password", "thing", "zqname1", "", "`KEY`"]), pick([" ", "=", " = ", "\n", ""]),
+                pick(QUOTES), pick([" ", "\n"]).join(pick(words) for _ in range(pick([1, 2, 3]))), pick(QUOTES),
+                pick(["", "\nzqlast line", "\nAPI_KEY zqvalue9", " vault set B_KEY zqb2", "\nset KEY zqset3", " and zqmore"])])
+            out = grammar.redact_vault_commands(text)
+            line = text[text.index("vault"):].split("set", 1)[1].split("\n")[0]
+            kept = text[:text.index("vault")] + "vault" + text[text.index("vault") + 5:].split("set", 1)[0] + "set" + line
+            if out.startswith(kept):
+                self.assertNotRegex(line, r"[0-9{\[=]", text)
+            answer = out.find(grammar.NOT_OWNER)
+            self.assertNotRegex(out[answer:] if answer >= 0 else "", "zq|ZQ", text)
+            self.assertTrue(answer >= 0 or out == text, text)
+            self.assertEqual(grammar.redact_vault_commands(out), out, text)
 
     def test_formatting_closed_after_the_value_is_no_part_of_it(self):
         for text, value in (("`vault set KEY zqword`", "zqword"), ("**vault set KEY zqword**", "zqword"), ('_vault set KEY "zqa b"_', "zqa b"),
