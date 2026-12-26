@@ -64,10 +64,10 @@ except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
 import local_task_protocol  # noqa: E402
-from result_markers import parse_markers
+from result_markers import for_asker, parse_markers
 from message_chunking import chunk_plain_text  # plain transport: byte-identical chunking  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 
@@ -445,7 +445,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
     text_chunks = len(chunks)
     delivered_ok = True
     files_sent = 0
-    shown, error = 0, None
+    shown, error, big = 0, None, False
 
     def sent(resp) -> bool:
         """Count what the person can see now; keep why the first part that failed did."""
@@ -491,6 +491,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
                 files_sent += 1
                 print(f"  Sent file: {fpath}", flush=True)
             else:
+                big = unsent_message.too_big(error)
                 print(f"  Send file failed: {fpath}", flush=True)
         elif os.path.isfile(fpath):
             say(file_left_out_line(fpath, NOT_ALLOWED, _owner_reads_alone(chat_id)))
@@ -498,7 +499,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
         elif not fpath:
             # An EMPTY target is malformed, not a prose quotation — surface it,
             # or a file-only result is retired with zero user-visible output.
-            say(NO_FILE_NAMED)
+            say(for_asker(NO_FILE_NAMED, task_text(TASKS_DIR, task_id) if task_id else None))
             print("  file marker with EMPTY path — malformed, surfaced", flush=True)
         else:
             # Prose-quoted `[file:/path]` substrings extract as markers
@@ -507,7 +508,7 @@ def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None =
             # rationale as discord-bridge:poll_results.
             print(f"  file marker, file not found — likely a prose quotation: {fpath}", flush=True)
 
-    summary = {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok}
+    summary = {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok, "big": big}
     return summary if delivered_ok else {**summary, "fate": unsent_message.fate(shown, error)}
 
 
@@ -523,8 +524,9 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
         if line in unsent_message.SAID.values():
             return there(line)
         # Never two lines in one chat: whoever asked in another one than the owner's messages go to hears it there.
-        return (_own_messages_go_to(chat_id) or send.once("asker", lambda: there(
-                    unsent_message.for_asker(unsent_message.NOT_HERE, TASKS_DIR, task_id)))) \
+        return (_own_messages_go_to(chat_id) or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "telegram", task_id, chat_id,
+                    RESULTS_DIR / f"{unsent_message.note_id(task_id, chat_id)}.txt", big=send.big))) \
             and unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
 
     def stop(what) -> None:
@@ -536,6 +538,7 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
     def wait() -> None:
         routes[task_id] = chat_id
     send = unsent_message.Send(result_file, RESULTS_DIR, "telegram", _TRIES, again=wait, busy=wait, stop=stop, say=say, about=task_id)
+    send.big = False            # whether its last try was refused for a file over the limit
     return send
 
 
@@ -1300,7 +1303,10 @@ def main():  # pragma: no cover
                 try:
                     # send_reply takes every marker out itself and sends the files: the one way a message goes out.
                     _tier = pending_task_tiers.get(task_id, "unknown")
-                    _s = send_reply(chat_id, reply_text, task_id=task_id)
+                    # In a group several people read: a line about an answer is a reply to its question.
+                    about = unsent_message.asked_by_note(task_id) if int(chat_id) < 0 else None
+                    _s = send_reply(chat_id, reply_text, task_id=task_id, reply_to=_asked_in(about) if about else None)
+                    send.big = _s.get("big", False)
                     delivered_ok = _s["ok"]
                     sent_files = _s["files_sent"]
                     what = _s.get("fate")

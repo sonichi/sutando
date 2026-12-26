@@ -14000,6 +14000,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
+                # Who is in the chat was read some minutes ago: once more, right before a name is shown.
+                owner_alone = owner_alone and _owner_dm_send_hold(room) is None
                 out_body += f"\n{_attachment_note(fp, reason, owner_alone, task_text)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:

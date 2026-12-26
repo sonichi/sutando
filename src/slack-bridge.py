@@ -1792,18 +1792,19 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
 def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
-    def there(line: str) -> bool:
-        # Its route first: a line without one would never go out, and one that is out must not be written again.
-        note = unsent_message.note_id(task_id)
-        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True}) \
-            and unsent_message.note_as_answer(RESULTS_DIR, note, line)
+    note = unsent_message.note_id(task_id)
+
+    def route() -> bool:
+        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
 
     def tell(line: str) -> bool:
         if line in unsent_message.SAID.values():
-            return there(line)
-        # The owner hears it in his own DM; somebody else, only where they asked.
-        return (target.get("access_tier", "owner") == "owner" or send.once("asker", lambda: there(
-                    unsent_message.for_asker(unsent_message.NOT_HERE, TASKS_DIR, task_id)))) \
+            # Its route first: a line without one would never go out, and one that is out must not be written again.
+            return route() and unsent_message.note_as_answer(RESULTS_DIR, note, line)
+        # The owner hears it in his own DM; somebody else, only where they asked. A route that names nobody is somebody's.
+        return (target.get("access_tier") == "owner" or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "slack", task_id, (target["channel"], target.get("thread_ts")),
+                    RESULTS_DIR / f"{note}.txt", route=route))) \
             and unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
 
     def stop(what) -> None:

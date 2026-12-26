@@ -68,6 +68,8 @@ __all__ = [
     "shown_holder",
     "report_record",
     "asked_by_agent",
+    "may_ask_again",
+    "task_text",
     "NO_ANSWER_FOUND",
     "SOMEBODY_ELSES",
     "ANOTHER_CHATS",
@@ -121,16 +123,24 @@ def _may_ask_again(results_dir: Path, task_id: str, task_text) -> bool:
     return True
 
 
+def task_text(tasks_dir: Path, task_id: str) -> str | None:
+    """The task, live or archived; the core archives most before a line about them goes out."""
+    return _read(_find_task(Path(tasks_dir), task_id))
+
+
 def asked_by_agent(tasks_dir: Path, task_id: str) -> bool:
-    """`asker_is_agent` for a task by its id; the core archives most before their line goes out."""
-    return asker_is_agent(_read(_find_task(Path(tasks_dir), task_id)))
+    """`asker_is_agent` for a task by its id."""
+    return asker_is_agent(task_text(tasks_dir, task_id))
+
+
+def may_ask_again(results_dir, task_id: str, text) -> bool:
+    """Whether a line to whoever asked `text` may ask for it once more: never an agent, which would do so at once, and
+    nobody twice in an hour."""
+    return not asker_is_agent(text) and _may_ask_again(Path(results_dir), task_id, text)
 
 
 def _line_for(line: str, results_dir, task_id: str, task_text) -> str:
-    """An agent would send its message again at once: it is not asked to, and nobody is asked twice in an hour."""
-    if asker_is_agent(task_text) or not _may_ask_again(Path(results_dir), task_id, task_text):
-        return without_request(line)
-    return line
+    return line if may_ask_again(results_dir, task_id, task_text) else without_request(line)
 
 
 def shown_holder(holder_id) -> str:

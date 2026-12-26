@@ -85,6 +85,7 @@ def load(name):
     return module
 
 
+import dedup_recovery  # noqa: E402
 import proactive_recovery as pr  # noqa: E402
 import unsent_message as um  # noqa: E402
 
@@ -310,6 +311,13 @@ class Slack:
         sb.pending_replies[tid] = {"channel": self.where[0], "thread_ts": self.where[1], "submitted_at": self.now,
                                    "access_tier": "owner"}
 
+    def test_a_route_without_a_level_is_somebody_elses(self):
+        self.answer("task-1", "The answer")
+        del sb.pending_replies["task-1"]["access_tier"]
+        self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertIn((*self.where, um.not_here()), self.chat)
+
     def somebody_else_asks(self, tid, text):
         self.answer(tid, text)
         sb.pending_replies[tid]["access_tier"] = "team"
@@ -358,6 +366,27 @@ class Telegram:
     def answer(self, tid, text, chat=4242):
         (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\naccess_tier: owner\ntask: hi\n")
         (self.results / f"{tid}.txt").write_text(text)
+
+    def test_a_file_that_is_too_big_is_said_as_that(self):
+        for body, words in (("[file: PLAN]", um.about_a_big_file("telegram")), ("The answer", um.not_here())):
+            self.setUp()
+            doc = self.results / "big.pdf"
+            doc.write_text("x")
+            there = self.ask("task-1", text=body.replace("PLAN", str(doc)))
+            self.broken = lambda kind, what: http(413) if kind == "file" or what == "The answer" else None
+            self.run_for(um.REFUSED_FOR_S + 300)
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [words])
+
+    def test_in_a_group_the_line_is_a_reply_to_the_question(self):
+        for chat, quoted in ((-1001, 55), (77, None)):
+            self.setUp()
+            self.answer("task-1", "The answer", chat)
+            self.headers("task-1", "user_id: 7\nsource_message_id: 55")
+            self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+            real, replies = tb.send_reply, []
+            with mock.patch.object(tb, "send_reply", lambda c, t, **k: replies.append((c, t.strip(), k.get("reply_to"))) or real(c, t, **k)):
+                self.run_for(um.REFUSED_FOR_S + 300)
+            self.assertIn((chat, um.not_here(), quoted), replies)
 
     def somebody_else_asks(self, tid, text):
         self.answer(tid, text, 77)
@@ -498,18 +527,87 @@ class Chat:
                     with self.subTest(error=repr(error), the_place_too=the_place_too, owner_line_waits=owner_line_waits):
                         self.setUp()
                         there = self.somebody_else_asks("task-1", "The answer")
-                        never = ("The answer", um.NOT_HERE) if the_place_too else ("The answer",)
+                        never = ("The answer", um.not_here()) if the_place_too else ("The answer",)
                         self.broken = lambda kind, what, error=error, never=never: error if what in never else None
                         real, asked = um._write_once, []
 
                         def write(target, words, real=real, asked=asked, waits=owner_line_waits):
                             asked.append(words)
-                            return real(target, words) if not waits or words == um.NOT_HERE or len(asked) > 4 else False
+                            return real(target, words) if not waits or words == um.not_here() or len(asked) > 4 else False
                         with mock.patch.object(um, "_write_once", write):
                             self.run_for(2 * waits + 3600)
                         self.assertEqual(sorted(self.chat, key=str), sorted(
-                            ([] if the_place_too else [(*there, um.NOT_HERE)]) + [(*self.owner, um.given_up(self.name))], key=str))
-                        self.assertEqual((asked.count(um.NOT_HERE), self.left()), (1, []))
+                            ([] if the_place_too else [(*there, um.not_here())]) + [(*self.owner, um.given_up(self.name))], key=str))
+                        self.assertEqual((asked.count(um.not_here()), self.left()), (1, []))
+
+    def headers(self, tid, extra):
+        """The task as its bridge writes it: who asked, and where."""
+        task = self.tasks / f"{tid}.txt"
+        task.write_text(task.read_text().replace("task: hi", f"{extra}\ntask: hi"))
+
+    def ask(self, tid, who="U1", text=None):
+        # The files' own times are the real clock's, which this test's clock is far ahead of.
+        p = mock.patch.object(dedup_recovery, "ASK_AGAIN_EVERY_S", 1e10)
+        p.start()
+        self.addCleanup(p.stop)
+        there = self.somebody_else_asks(tid, text or f"The answer {tid}")
+        self.headers(tid, f"user_id: {who}\nchannel_id: {there[0]}")
+        return there
+
+    def test_the_lost_answers_of_one_person_in_one_outage_are_one_line_with_their_number(self):
+        for n in range(4):
+            there = self.ask(f"task-{n}")
+        self.ask("task-9", "U2")
+        end = self.now + um.RETRY_FOR_S + 3 * 3600
+        self.broken = lambda kind, what: OFFLINE if self.now < end else None
+        self.run_for(um.RETRY_FOR_S + 4 * 3600)
+        self.assertEqual(sorted(m[2] for m in self.chat if m[:2] == there),
+                         ["I couldn't send 4 of my answers here. Please ask me again.", um.not_here()])
+        self.assertEqual([m[2] for m in self.chat if m[:2] == self.owner], [um.given_up(self.name)] * 5)
+        self.assertEqual(self.left(), [])
+
+    def test_somebody_is_asked_to_ask_again_once_an_hour(self):
+        self.broken = lambda kind, what: self.refusal() if what.startswith("The answer") else None
+        there = self.ask("task-1")
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.ask("task-2")
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here(), "I couldn't send my answer here."])
+
+    def test_a_line_that_could_not_be_counted_or_noted_loses_nobody(self):
+        there = self.ask("task-1")
+        self.ask("task-2")
+        end = self.now + um.RETRY_FOR_S + 3 * 3600
+        self.broken = lambda kind, what: OFFLINE if self.now < end else None
+        real, failed = pr.write_flushed, []
+
+        def write(target, text, place):
+            if place is os.replace and len(failed) < 3:         # each step fails, some more than once
+                failed.append(target.name)
+                raise OSError(errno.ENOSPC, "no space left")
+            return real(target, text, place)
+        with mock.patch.object(pr, "write_flushed", write):
+            self.run_for(um.RETRY_FOR_S + 4 * 3600)
+        self.assertEqual(len(failed), 3)
+        said = [m[2] for m in self.chat if m[:2] == there]
+        self.assertTrue(said in ([um.not_here(2)], [um.not_here(), "I couldn't send my answer here."],
+                                 ["I couldn't send my answer here.", um.not_here()]), said)
+
+    def test_an_answer_that_is_counted_is_not_counted_twice_after_a_crash(self):
+        for tid in ("task-1", "task-2"):
+            self.ask(tid)
+        new = lambda tid: self.results / f"note-{tid}.txt"
+        tell = lambda tid: um.tell_asker(self.results, self.tasks, self.name, tid, "here", new(tid))
+        self.assertEqual([tell("task-1"), tell("task-2"), tell("task-2"), tell("task-1")], [True] * 4)
+        self.assertEqual((new("task-1").read_text(), new("task-2").exists()), (um.not_here(2) + "\n", False))
+        new("task-1").unlink()                                  # it went out
+        self.assertTrue(tell("task-2") and not new("task-2").exists(), "counted in the one that is out")
+        self.ask("task-3")
+        self.assertTrue(tell("task-3") and new("task-3").exists(), "the next one has a line of its own")
+        record, = (self.results / um._ASKERS).iterdir()
+        os.utime(record, (0, 0))
+        self.ask("task-4", "U2")
+        self.assertTrue(tell("task-4") and not record.exists(), "old records go")
 
     def test_an_agent_whose_answer_did_not_go_out_is_not_asked_to_ask_again(self):
         there = self.somebody_else_asks("task-1", "The answer")
