@@ -99,7 +99,7 @@ jobs:
           echo "sparrow=$sparrow" >> "$GITHUB_OUTPUT"
           echo "sparrow=$sparrow"
 
-      # For scripts/slow_test_files.py: only a file this pull request adds or changes may fail for its time.
+      # For scripts/slow_test_files.py: only a file this pull request adds or changes is run again and may fail.
       - name: Which Python test files does the diff touch?
         id: tests
         env:
@@ -620,8 +620,7 @@ jobs:
               failed=1
             fi
           done < "$RECDIR/files"
-          python3 scripts/slow_test_files.py "$RECDIR" tests/python-suite-costs.txt || {
-            failed_files+=("a slow test file of this pull request, named above"); failed=1; }
+          python3 scripts/slow_test_files.py "$RECDIR" tests/python-suite-costs.txt
           python3 scripts/real_home_guard.py after "$RECDIR/home-names" || {
             failed_files+=("scripts/real_home_guard.py"); failed=1; }
           if [ "$failed" -ne 0 ]; then
@@ -642,6 +641,8 @@ jobs:
           while IFS= read -r f; do
             _idx=$((_idx + 1)); [ ! -f "$RECDIR/$_idx.rc" ] || echo "$f"
           done < "$RECDIR/files" > "suites-run.shard${SHARD:-1}.txt"
+          # Last, so that only a leg that is green otherwise spends time on it: a slow file of this pull request once more.
+          python3 scripts/slow_test_files.py --again "$RECDIR" tests/python-suite-costs.txt "$WORKERS" "$SECONDS"
 
       # `.coverage` is a dotfile, which upload-artifact v4 skips by default.
       - name: Upload coverage data
