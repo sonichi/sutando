@@ -167,7 +167,7 @@ def main() -> int:
 
     messages, media, logs = drain(f"[channel: {ROOM}]\nsee /Users/someone/private/notes.txt\n[file: {CSV}]\n",
                                   name="proactive-i.txt")
-    check(len(messages) == 1 and messages[0].get("body") == gb.team_result_guard.TEAM_LEAK_RESULT,
+    check(len(messages) == 1 and messages[0].get("body") == gb.team_result_guard.HELD_BACK_MESSAGE,
           f"i) the withheld notice is posted, got {messages}")
     check(media == [], f"i) no attachment reaches a room whose body was withheld, got {media}")
     withheld = [line for line in logs if "attachment(s) withheld" in line]

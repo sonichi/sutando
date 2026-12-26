@@ -12,6 +12,10 @@ Prose in `detail` cannot gate an action. The veto is carried structurally as
 the fix loop, which every remedy branch passes through -- rather than in each
 branch, which is the same patch N times and misses the N+1th.
 """
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import importlib.util
 import json
 import pathlib
