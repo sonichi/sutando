@@ -8193,7 +8193,7 @@ def check_daily_cron_punctuality() -> dict:
     jobs, malformed = [], []
     for e in entries:
         # codex-task entries complete in another runtime that writes no sentinel.
-        if not isinstance(e, dict) or e.get("execution") == "codex-task":
+        if not isinstance(e, dict) or e.get("execution") == "codex-task" or entry_is_paused(e):
             continue
         f = str(e.get("cron") or "").split()
         if len(f) != 5 or not f[0].isdigit() or not f[1].isdigit():

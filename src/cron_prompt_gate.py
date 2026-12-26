@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cron_loop_policy import entry_is_paused  # noqa: E402
+from cron_loop_policy import entry_is_paused, is_main_loop, loop_ignores_pause  # noqa: E402
 from cron_ownership import CORE, entries_for_owner  # noqa: E402
 
 GATE_SCRIPT = "scripts/cron-gate.sh"
@@ -47,10 +47,6 @@ GATE_PATH = Path(__file__).resolve().parents[1] / GATE_SCRIPT
 # An invocation of the gate (relative, absolute or quoted), not a mention of it in prose.
 _GATE_CALL = re.compile(r"(^|[\s`])bash (?:'[^']*/|\"[^\"]*/|\S*/)?"
                         + re.escape(GATE_SCRIPT) + r"['\"]?\s")
-LOOP_NAME = "main-loop"
-LOOP_SKILL = "proactive-loop"
-# The slash command itself, not a path such as skills/proactive-loop/scripts/x.py.
-_LOOP_CALL = re.compile(r"(^|[\s`])/" + re.escape(LOOP_SKILL) + r"(?![\w/-])")
 
 
 def base_prompt(entry: dict) -> Optional[str]:
@@ -63,16 +59,6 @@ def base_prompt(entry: dict) -> Optional[str]:
     if isinstance(prompt, str) and prompt.strip():
         return prompt
     return None
-
-
-def is_main_loop(entry: dict) -> bool:
-    skill = entry.get("prompt_skill")
-    if isinstance(skill, str) and skill.strip().lstrip("/") == LOOP_SKILL:
-        return True
-    if entry.get("name") == LOOP_NAME:
-        return True
-    prompt = entry.get("prompt")
-    return isinstance(prompt, str) and _LOOP_CALL.search(prompt) is not None
 
 
 def _field_values(field: str, lo: int, hi: int) -> Optional[set]:
@@ -208,6 +194,10 @@ def main(argv=None) -> int:
     for e in paused:
         print(f"paused, not registered: {e.get('name')} (cron {e['cron']}); its old job, if any, starts: "
               f"{(registered_prompt(e, args.workspace) or '')[:200]!r}", file=sys.stderr)
+    for e in entries_for_owner(cfg, args.owner):
+        if loop_ignores_pause(e) and _is_session_job(e):
+            print(f"NOT paused, still registered: {e.get('name')} drives the core loop, so the mark alone "
+                  f"does not pause it", file=sys.stderr)
     print(json.dumps(registration_view(cfg, args.owner, args.workspace)))
     return 0
 

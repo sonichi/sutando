@@ -278,6 +278,14 @@ def main() -> int:
     check("a worker's paused entry is left out too", names(entries, "w1") == [])
     check("the core loop is paused by the marker with an impossible date",
           names([{**entries[4], "cron": never}]) == [])
+    for shape in ({"name": "loop", "prompt": "/proactive-loop"}, {"name": "loop", "prompt": "Run /proactive-loop now"},
+                  {"name": "loop", "prompt_skill": "/proactive-loop"}):
+        marked = {**shape, "cron": "*/10 * * * *", "disabled": True}
+        check(f"a marker alone does not pause the core loop: {shape}", names([marked]) == ["loop"])
+        check(f"with an impossible date it is paused: {shape}", names([{**marked, "cron": never}]) == [])
+        check(f"a worker's own loop is paused by the marker: {shape}", names([{**marked, "owner": "w1"}], "w1") == [])
+    check("naming a loop script is not driving the loop", names([{
+        "name": "q", "cron": "0 4 * * *", "disabled": True, "prompt": "Run skills/proactive-loop/scripts/x.py"}]) == [])
     with tempfile.TemporaryDirectory() as td:
         f = Path(td) / "crons.json"
         f.write_text(json.dumps(entries))
@@ -285,6 +293,7 @@ def main() -> int:
         check("main names the paused entries on stderr, and stdout stays JSON",
               rc == 0 and [e["name"] for e in json.loads(out)] == ["live", "said-false", "main-loop"]
               and err.count("paused, not registered:") == 2
+              and err.count("NOT paused, still registered: main-loop") == err.count("NOT paused") == 1
               and "by-field (cron 0 4 * * *)" in err and "by-name-DISABLED-2026 (cron 0 4 * * *)" in err,
               (rc, out, err))
         elsewhere = [{"name": n, "cron": "0 4 * * *", "prompt": "x", "disabled": True, **extra} for n, extra in (
