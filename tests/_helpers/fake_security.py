@@ -3,7 +3,8 @@
 In process, `run(items)` replaces `subprocess.run` over a dict. As a program, `install(bindir, store)`
 writes a `security` for PATH. Both read the `security -i` line as the real one does and refuse one longer
 than its 4096-byte buffer. As a program, a file in the store switches a fault on: `hang-add`, `hang-find`,
-`hang-find-key` (the fingerprint key only), `fail-add`, `exit-0` (a failed add still exits 0), `hang-find-after-add`;
+`hang-find-key` (the fingerprint key only), `fail-add`, `exit-0` (a failed add still exits 0), `hang-find-after-add`,
+`hang-delete`, `fail-delete`;
 with `commits` a hanging or failing add lands first. Every argv is appended to `argv.log`.
 """
 from __future__ import annotations
@@ -112,11 +113,16 @@ def main(argv: list, store: str) -> int:
         if "hang-add" in fault:
             time.sleep(60)
         return 0
-    if "hang-find" in fault or ("hang-find-key" in fault and "fingerprint" in path.name):
+    finds = words[0] == "find-generic-password"
+    if finds and "hang-find" in fault or ("hang-find-key" in fault and "fingerprint" in path.name):
         time.sleep(60)
     if not path.exists():
         return NOT_FOUND
     if words[0] == "delete-generic-password":
+        if "hang-delete" in fault:
+            time.sleep(60)
+        if "fail-delete" in fault:
+            return 1
         path.unlink()
     elif "-w" in words:
         sys.stdout.buffer.write(printed(path.read_bytes()))

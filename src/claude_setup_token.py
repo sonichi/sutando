@@ -223,16 +223,19 @@ def enroll(config_dir: str, index: Path, run: Callable = subprocess.run,
     return 0
 
 
-def remove(config_dir: str, index: Path, run: Callable = subprocess.run) -> int:
+def remove(config_dir: str, index: Path, delete: Callable = vault_intercept.delete_unlisted_item) -> int:
     key, label = _account(config_dir)
     service = service_for(key)
     if service:
         try:
-            with vault_intercept.writer_lock():
-                run(["security", "delete-generic-password", "-a", "sutando", "-s", service],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except RuntimeError:
-            print("Not removed: another secret is being saved. Try again in a moment.", file=sys.stderr)
+            delete(service)
+        except vault_intercept.StateUnknown:
+            print("Not removed for certain: the Keychain gave no answer. The entry stays; run this again.", file=sys.stderr)
+            return 1
+        except RuntimeError as e:
+            busy = isinstance(e, vault_intercept.VaultBusy)
+            print("Not removed: " + ("another secret is being saved" if busy else "the Keychain still holds the token")
+                  + ". The entry stays; run this again.", file=sys.stderr)
             return 1
     data = read_index(index)
     data.pop(key or "", None)

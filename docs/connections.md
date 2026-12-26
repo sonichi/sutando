@@ -426,7 +426,7 @@ inside it, Keychain and manifest alike: `set_vault_key`, `delete_vault_key`, cha
 (`vault set` in a message) and the secret-vault CLI all reach the same locked writer. **The one
 exception** is `src/claude_setup_token.py enroll`: `security` itself asks for that token on the
 terminal, and a lock held while a person pastes would block every other writer. (Its `remove` takes
-the lock.) Before it stops the bridge, `update_token` probes the lock, waiting at
+the lock, gives up after 15 s and reads back like every other delete.) Before it stops the bridge, `update_token` probes the lock, waiting at
 most 2 s so a chat interception's brief write is absorbed: a lock still held after that refuses the
 update with `vault_busy` and the bridge is never stopped. The probe is released before the stop, because a stopping bridge may be finishing its own
 vault write. After the stop it takes the lock again (bounded, below) and holds it from the

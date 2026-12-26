@@ -124,6 +124,7 @@ class InterceptResult(NamedTuple):
     text: str          # sanitized message text, safe to write to disk
     stored: list[str]  # keys successfully stored to Keychain
     failed: list[str]  # keys that could NOT be stored (secret still redacted)
+    unsure: "list[str]" = []  # keys whose value may or may not be in the Keychain
 
 
 _WRITER = threading.local()
@@ -156,7 +157,7 @@ class StateUnknown(RuntimeError):
 
 
 class IndexNotWritten(RuntimeError):
-    """The Keychain holds the value, but the names index could not record it."""
+    """The Keychain took the change, but the names index could not record it."""
 
     CODE = "vault_index_not_written"
 
@@ -551,11 +552,26 @@ def _delete_from_keychain(key: str) -> None:
         _delete_from_keychain_locked(key)
 
 
+def delete_unlisted_item(service: str) -> None:
+    """Delete an item the names index does not list (a setup token), under the writer lock and read back. An
+    absent one is success; NotWritten or StateUnknown when it may still be there."""
+    with writer_lock():
+        _delete_item(service)
+
+
+def _delete_item(service: str) -> None:
+    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", service],
+                    service, "delete", lambda read: read is None)
+
+
 def _delete_from_keychain_locked(key: str) -> None:
     # The entry goes only once the item reads back as absent; dropping it earlier strands a live secret.
-    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", key],
-                    key, "delete", lambda read: read is None)
-    _deregister_key(key)
+    _delete_item(key)
+    try:
+        _deregister_key(key)
+    except (OSError, ValueError, TypeError) as e:
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: '{key}' is gone from the Keychain, but the names index could not "
+                              f"be written ({type(e).__name__}); deleting it again repairs that") from None
 
 
 def delete_vault_key(key: str) -> None:
@@ -585,6 +601,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
 
     stored: list[str] = []
     failed: list[str] = []
+    unsure: list[str] = []
 
     def _replacer(command: Command) -> str:
         key, value, is_quoted, shown = command.key, command.value, command.quoted, command.shown
@@ -660,6 +677,10 @@ def intercept_vault_commands(text: str) -> InterceptResult:
         except IndexNotWritten:
             stored.append(key)
             return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
+        except StateUnknown:
+            unsure.append(shown)
+            print(f"  [vault] not certain whether stored: {shown}", flush=True)
+            return f"vault set {shown} {grammar.UNCERTAIN}"
         except ValueRefused as e:
             return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
         except (NotWritten, VaultBusy):
@@ -674,7 +695,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             failed.append(command.shown)
             return ToTheEnd(f"vault set {command.shown} {grammar.UNREADABLE}")
 
-    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
+    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed, unsure=unsure)
 
 
 def redact_vault_commands(text: str) -> str:

@@ -9,6 +9,8 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 isolate_os_environ()
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -347,6 +349,29 @@ class NoAnswer(Box):
             self.assertEqual(done.returncode, code, (faults, done.stderr))
             self.assertIn(says, done.stdout + done.stderr)
             self.assertNotIn("s3cret", done.stdout + done.stderr)
+
+    def test_the_chat_says_a_store_without_an_answer_is_uncertain_not_failed(self):
+        import vault_set_grammar as grammar
+        self.fault("hang-find-after-add")
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            result = vault.intercept_vault_commands('vault set FROM_CHAT "s3cret-chat"\nAlso call Bob at 3')
+        self.assertEqual(result.text, f"vault set FROM_CHAT {grammar.UNCERTAIN}\nAlso call Bob at 3")
+        self.assertEqual((result.stored, result.failed, result.unsure), ([], [], ["FROM_CHAT"]))
+        self.assertEqual(self.held("FROM_CHAT"), "s3cret-chat")
+        self.assertNotIn("s3cret", printed.getvalue())
+        self.assertEqual(grammar.redact_vault_commands(result.text), result.text, "cleaned once is clean")
+
+    def test_a_delete_whose_index_cannot_be_written_says_so_and_can_be_repeated(self):
+        cli = [sys.executable, str(REPO / "skills" / "secret-vault" / "secret-vault.py"), "delete", KEY]
+        blocked = self.index.with_name(self.index.name + ".tmp")
+        blocked.mkdir()
+        done = subprocess.run(cli, capture_output=True, text=True, env=isolated_child_env(**self.env))
+        self.assertEqual((done.returncode, "Traceback" in done.stderr), (1, False), done.stderr)
+        self.assertIn("vault_index_not_written", done.stderr)
+        self.assertIsNone(self.held())
+        blocked.rmdir()
+        self.assertEqual(subprocess.run(cli, capture_output=True, env=isolated_child_env(**self.env)).returncode, 0)
+        self.assertNotIn(KEY, vault.list_vault_keys())
 
     def test_a_delete_that_did_not_happen_keeps_the_entry(self):
         with patch.object(vault, "_lookup", return_value="one"), self.assertRaises(vault.NotWritten):
