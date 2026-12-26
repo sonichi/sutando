@@ -142,15 +142,24 @@ exec {shutil.which("tmux")} "$@"
     def test_letters_that_end_where_our_word_ended_are_neither_removed_nor_sent(self):
         """As many letters as our word has: pane, process and cursor are then as they were at the sender's look."""
         def types(pane, case):
-            nth, flags, draft = case
-            pane.pane(draft=draft, helpers=True)
+            nth, flags, draft, screen = case
+            pane.pane(draft=draft, **{screen: True})
             sender = pane.held_at_key(nth, *flags)
             pane.person("could yo")
             (pane.dir / "go").touch()
             pane.said = sender.communicate(timeout=90)[1]
             time.sleep(0.5)
             pane.assertEqual((pane.box(), pane.got()), ("could yo", "continue\n"), pane.said)
-        self.each(types, ((1, ("--clear-own",), "continue"), (2, ("--refuse-if-pending", "--require-stopped"), "")))
+        clear, send = (1, ("--clear-own",), "continue"), (2, ("--refuse-if-pending", "--require-stopped"), "")
+        self.each(types, [(*key, screen) for key in (clear, send) for screen in ("helpers", "continued")])
+
+    def test_our_word_is_sent_and_removed_where_an_earlier_one_is_in_view(self):
+        def alone(pane, case):
+            flags, draft, taken = case
+            pane.pane(draft=draft, continued=True)
+            pane.assertEqual(sum(ln.strip() == "❯ continue" for ln in pane.screen().splitlines()), 2 if draft else 1)
+            pane.assertEqual((pane.send(*flags), pane.box(), pane.got()), (0, "", taken), pane.said)
+        self.each(alone, (((), "", "continue\n"), (("--clear-own",), "continue", "")))
 
 
 if __name__ == "__main__":

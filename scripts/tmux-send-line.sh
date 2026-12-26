@@ -118,8 +118,8 @@ key_when() {
   read -r id pid x y mode <<< "$AT"
   [ -z "${EXPECT[1]:-}" ] || [ "$pid" = "${EXPECT[1]}" ] || { SEEN=away; WHY="another process runs in the pane"; return 1; }
   pred="#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}"
-  # The server names only the first such row. Where that is an earlier one, a backspace asks at least that it has not moved.
-  { [ "$ROW" != $((y + 1)) ] && { [ "$1" != BSpace ] || [ "${ROW:-0}" = 0 ]; }; } || pred="#{&&:$pred,#{==:$(on_row "$holds" %s),$ROW}}"
+  # The server names only the first such row. An earlier copy of the line scrolls up when the session takes ours.
+  [ "${ROW:-0}" = 0 ] || pred="#{&&:$pred,#{==:$(on_row "$holds" %s),$ROW}}"
   # Typing leaves a pane's mode, as it always did; Enter and Backspace are never sent into one.
   if [ "$1" != -l ]; then
     [ "$mode" = 0 ] || { SEEN=away; WHY="the pane is being scrolled"; return 1; }
