@@ -23,11 +23,11 @@ _PAGE = re.compile(rf"page (?P<page>\S{{1,80}}) in (?P<room>{_ROOM_ID})")
 _LISTED = re.compile(r"(markdown|html)-[a-z0-9]{8}")
 _KINDS = {"markdown": "Doc page", "html": "HTML page"}
 # What a person sees: letters, digits, punctuation, symbols, and marks on a letter. Within these kinds Unicode still has
-# characters that draw nothing (its Default_Ignorable ones, and four that are blank).
+# characters that draw nothing (its Default_Ignorable ones, and six that are blank).
 _SEEN = frozenset(("Lu", "Ll", "Lt", "Lm", "Lo", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So"))
 _NOTHING = ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800), (0x3164, 0x3164),
             (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xFFFC, 0xFFFC), (0x16FE4, 0x16FE4), (0x1D159, 0x1D159),
-            (0xE0000, 0xE0FFF))
+            (0x13441, 0x13442), (0xE0000, 0xE0FFF))
 MARKS_MAX = 4
 # U+FE0F asks for a character's coloured look. Unicode 16.0 lists it after these (emoji-variation-sequences.txt); its digits,
 # # and * are left out, since they look the same with it: there it could carry what nobody sees.
@@ -79,9 +79,9 @@ class Seen(NamedTuple):
 
 
 def seen(line: str) -> str:
-    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter only, and no more
-    than MARKS_MAX of them: more run over the lines around them. The emoji sign counts right after a character of its list."""
-    out, marks = [], MARKS_MAX
+    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter of its own
+    writing only, since it may draw nothing on another, and no more than MARKS_MAX of them: more run over the lines around them. The emoji sign counts right after a character of its list."""
+    out, marks, letter = [], MARKS_MAX, ""
     for char in line:
         kind = unicodedata.category(char)
         if char.isspace():
@@ -93,12 +93,13 @@ def seen(line: str) -> str:
         elif any(low <= ord(char) <= high for low, high in _NOTHING):
             continue
         elif kind in ("Mn", "Mc"):
-            if marks < MARKS_MAX:
+            writing = unicodedata.name(char, "").partition(" ")[0]
+            if marks < MARKS_MAX and writing and writing in ("COMBINING", letter):
                 out.append(char)
             marks += 1
         elif kind in _SEEN:
             out.append(char)
-            marks = 0
+            marks, letter = (0, unicodedata.name(char, "").partition(" ")[0]) if kind[0] == "L" else (MARKS_MAX, "")
     return "".join(out)
 
 
@@ -111,7 +112,7 @@ def shown(text: str, limit: int = SHOWN_MAX) -> str:
 
 def broken_up(text: str) -> str:
     """`text` without a link, an address or a mention for a client to find."""
-    return re.sub(r"@(?=\S)", "@ ", text.replace("](", "] (").replace("://", ": //"))
+    return re.sub(r"@(?=\S)", "@ ", re.sub(r"\](?=[(\[:])", "] ", text).replace("://", ": //"))
 
 
 def account(mxid: str, mine: str) -> str:

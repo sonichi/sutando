@@ -42,7 +42,7 @@ AGAIN_UNSURE = "You said yes before. I can't confirm whether it was done, and it
 _FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
 _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
-_MAY_NOTIFY = re.compile(r"\]\(|@[^\s:@]+:[^\s:]+|matrix\.to|@room\b", re.IGNORECASE)
+_MAY_NOTIFY = re.compile(r"\]\(|^[\s>]*\[[^\]]*\]:|@[^\s:@]+:[^\s:]+|matrix\.to|@room\b", re.IGNORECASE | re.MULTILINE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 

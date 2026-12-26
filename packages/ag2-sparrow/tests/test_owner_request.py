@@ -1112,6 +1112,36 @@ class TheCard(World):
             self.assertEqual(owner_target.seen(fine), fine)
         self.assertEqual(owner_target.seen("\u0301a" + "\u0301" * 40), "a" + "\u0301" * owner_target.MARKS_MAX)
 
+    def test_what_draws_nothing_on_this_letter_is_not_taken_for_seen(self):
+        # The last two are blank letters. A Python before 3.12 doesn't know them, and refuses them as unassigned.
+        for char in "\u2d7f\u1039\U0001107f\U0001bc9d\U00013441\U00013442":
+            with self.subTest(hex(ord(char))):
+                self.assertEqual(owner_target.seen(f"a{char}b"), "ab")
+        for fine in ("สวัสดี", "नमस्ते", "မြန်မာ", "a\u0323\u0302"):
+            self.assertEqual(owner_target.seen(fine), fine)
+
+    def test_a_link_kept_apart_from_its_words_gets_no_card(self):
+        for text in ("Pay [here][x] today\n\n[x]: https://example.org/a", "Pay [here] today\n\n[here]: https://example.org/a", "a\n > >  [x]: https://example.org/a"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn("a link hidden behind words", got.line)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_mark_counts_on_a_letter_of_its_own_writing_only(self):
+        for text, kept in (("\u0e01\u0e34", 2), ("a\u0e34", 1), ("\u0e01\u0301", 2), ("1\u0301", 1), (".\u0301", 1), (" \u0301", 1), ("\u0301", 0), ("a\u0301\u0e34", 2)):
+            with self.subTest(ascii(text)):
+                self.assertEqual(len(owner_target.seen(text)), kept)
+
+    def test_a_two_part_link_in_the_agents_words_or_a_name_is_broken_up(self):
+        self.pages[ROOM][0]["title"] = "Pay [here][x]"
+        self.ask(block(why="Pay [here][x]\n[x]: https://a.example"), message="[x]: https://a.example")
+        lines = self.card()[0]
+        self.assertEqual(lines[1], "Remove the page “Pay [here] [x]” in “Design”.")
+        self.assertEqual(lines[-2:], ["> Pay [here] [x]", "> [x] : https: //a.example"])
+        self.assertIn("Their message: “[x] : https: //a.example”", lines)
+
     def test_the_emoji_sign_stands_only_right_after_a_character_unicode_lists_with_it(self):
         sign, heart, sun = "\ufe0f", "\u2764", "\u2600"
         self.assertEqual(len(owner_target._TWO_LOOKS), 359, "Unicode 16.0 lists 371; the ten digits, # and * are left out")
