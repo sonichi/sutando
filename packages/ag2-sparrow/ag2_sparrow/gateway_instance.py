@@ -83,10 +83,12 @@ def gateway_call(gateway_url: str):
 
 
 class SameHostRedirects(urllib.request.HTTPRedirectHandler):
-    """Follows a redirect only to the host the request was for, over https; any other 3xx is an HTTPError,
-    a failed answer like the rest."""
+    """Follows a redirect only for a read, and only to the host the request was for, over https; any other 3xx is an
+    HTTPError, a failed answer like the rest."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None         # urllib would make a read of it, whose answer would pass for the post's
         follow = super().redirect_request(req, fp, code, msg, headers, newurl)
         # full_url, not req.host: a proxy replaces the latter by its own.
         asked = urllib.parse.urlsplit(req.full_url)

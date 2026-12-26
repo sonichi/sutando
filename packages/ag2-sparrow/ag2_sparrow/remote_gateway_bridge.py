@@ -369,7 +369,7 @@ from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
-                                              RESULT_THREAD_FIELD)
+                                              RESULT_THREAD_FIELD, redirected)
 from .result_ready import (identity_of, read_ready_result, read_ready_result_with_identity,
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
@@ -10230,7 +10230,7 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
-        if e.code >= 500:
+        if e.code >= 500 or redirected(e.code):
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:

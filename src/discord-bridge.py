@@ -222,8 +222,11 @@ async def _note_empty_result(task_id: str, result_file) -> None:
         return                                    # still inside the write window
     print(f"  {notice}", flush=True)
     _empty_result_polls.pop(task_id, None)
-    if not unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, _delivery_failure_line(
-            pending_replies.get(task_id), task_id, pending_task_tiers.get(task_id) or "unknown", EmptyResultError(notice))):
+    place, tier = pending_replies.get(task_id), resolve_route_tier(pending_task_tiers.get(task_id) or "unknown", TASKS_DIR, task_id)
+    _note_failed_answer(place, task_id, tier, EmptyResultError(notice))
+    line = "My answer came out empty, so there was nothing to send. Please ask me again." if tier == "owner" else (
+        f"My answer {_whose_answer(place, task_id)} came out empty, so nothing was sent. They would have to ask me again.")
+    if not unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, line):
         return      # nobody would hear of it: it stays, and is counted anew
     # Pop every task-scoped map the normal-delivery cleanup pops, or the task
     # reports resolved while still visible to queue-health.
@@ -4832,14 +4835,13 @@ def _clear_delivered(task_id: str) -> None:
         pass
 
 
-def _delivery_failure_line(channel, task_id: str, task_tier: str, error: BaseException) -> str:
-    """Record a failed Discord answer (audit row and event), and the line its owner gets.
-
-    Result Router §9.3 requires every delivery failure to produce both a
-    ``failed`` audit row and an owner DM. The line is queued as a message of the
-    bridge's own, so it outlasts a lost connection."""
+def _note_failed_answer(channel, task_id: str, task_tier: str, error: BaseException) -> None:
+    """Result Router §9.3, the part for a developer: an audit row, an event and a log line. What a person reads is said
+    in plain words elsewhere."""
     error_text = str(error) or type(error).__name__
     result_audit.record(task_id, "failed", "discord")
+    print("  " + result_router.delivery_failure_record(result_router.DeliveryFailure(
+        task_id=task_id, tier=task_tier, surface="discord", error=error_text)), flush=True)
     try:
         _emit_channel(
             "discord",
@@ -4851,24 +4853,52 @@ def _delivery_failure_line(channel, task_id: str, task_tier: str, error: BaseExc
         )
     except Exception:
         pass
-    return result_router.delivery_failure_notice(result_router.DeliveryFailure(
-        task_id=task_id, tier=task_tier, surface="discord", error=error_text))
+
+
+def _where(place) -> str:
+    """The place of an answer in words: a direct message has an id too, but Discord shows no name for it."""
+    if isinstance(place, discord.DMChannel):
+        return "in a direct message"
+    where = str(getattr(place, "id", ""))
+    return f"in <#{where}>" if re.fullmatch("[0-9]{1,20}", where) else ""
+
+
+def _whose_answer(place, task_id: str) -> str:
+    """To whom an answer was, and where, as Discord shows a person and a channel by name."""
+    found = find_task_file(TASKS_DIR, task_id) or local_task_protocol.find_archived_task(TASKS_DIR, task_id)
+    try:
+        asker = local_task_protocol.parse_task_headers(found.read_text(errors="replace")).headers.get("user_id", "") if found else ""
+    except OSError:
+        asker = ""
+    who = f"to <@{asker}>" if re.fullmatch("[0-9]{1,20}", str(asker)) else "to somebody"
+    return f"{who} {_where(place)}".rstrip()
 
 
 def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str = "unknown") -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: who is told what, and how the pair leaves the queue. `place` is where
-    it is sent; the owner always gets the failure, and one who waits elsewhere for it gets the line there."""
+    it is sent. Who waits there gets the line there; the owner gets one of his own when it was somebody else's answer, or
+    when his own was sent to another channel than he asked in."""
     def say(line: str) -> bool:
-        if send.why is None:
-            send.why = _delivery_failure_line(send.place, task_id, tier, send.error) if send.error is not None else ""
-        why = send.why
-        if not why:
+        if send.error is not None and not send.noted:
+            send.noted = True
+            _note_failed_answer(send.place, task_id, tier, send.error)
+        elif send.error is None:
             send.once("audit", lambda: result_audit.record(task_id, "failed", "discord"))
-        if tier == "owner" and isinstance(send.place, discord.DMChannel) or line not in unsent_message.SAID.values():
-            return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, f"{line}\n{why}".strip())
+        what = next((fate for fate, words in unsent_message.SAID.items() if words == line), None)
+        here = getattr(send.place, "id", None) == getattr(channel, "id", None)
+        whose = _whose_answer(send.place, task_id) if tier != "owner" else "" if here else _where(send.place)
+        if send.a_file and unsent_message.too_big(send.error):
+            line, to_owner = (unsent_message.about_a_big_file("discord", w) for w in ("", whose))
+        elif tier == "owner" and (here or what is None):
+            to_owner = line
+        else:
+            to_owner = unsent_message.about_an_answer(what, whose)
+        if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
+            return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(
             RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)) and (
-                not why or send.once("why", lambda: unsent_message.note_as_message(RESULTS_DIR, "discord", f"{task_id}-why", why)))
+                tier == "owner" and here or send.error is None or send.once("owner", lambda: unsent_message.note_as_message(
+                    RESULTS_DIR, "discord", f"{task_id}-owner", to_owner)))
 
     def stop(what) -> None:
         print(f"  Reply {task_id}: {what.value}, not sent again", flush=True)
@@ -4886,7 +4916,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         save_pending_replies()
     send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
                                about=task_id)
-    send.error, send.place, send.why = None, channel, None
+    send.error, send.place, send.noted, send.a_file = None, channel, False, False
     return send
 
 
@@ -5148,6 +5178,7 @@ async def poll_results():
 
                 async def _say(to, *args, **kw):
                     nonlocal _shown
+                    send.a_file = "file" in kw          # what is being sent, for the line if it fails
                     await discord_one_try.post(to, *args, **kw)
                     _shown += 1
 
