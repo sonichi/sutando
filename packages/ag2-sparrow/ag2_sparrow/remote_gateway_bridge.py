@@ -3584,6 +3584,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")

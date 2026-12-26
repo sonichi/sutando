@@ -219,6 +219,29 @@ class RedirectsTest(unittest.TestCase):
                     status, _raw = connect_common._request_json(self.url + "/connect/poll", body, None, bearer=bearer)
                     self.assertEqual((status, len(self.gate.asked), self.other.asked), (302, 1, []))
 
+    def test_a_redirected_claim_to_sign_in_again_is_no_refusal(self):
+        lane = {"_provision_base": lambda: self.url, "_reenroll_identity": lambda: "@agent:example.org",
+                "REENROLL_ENABLED": True, "_log": lambda _text: None}
+        for name, code, to in (*self.everywhere(), ("a real refusal", 403, "")):
+            with self.subTest(to=name, code=code):
+                state = {"code": None, "last_attempt_at": None}
+                self.gate.answer = (code, to)
+                with mock.patch.multiple(gw, _reenroll_state=state, **lane):
+                    gw._reenroll_claim()
+                self.assertEqual((state.get("refused") or {}).get("status"), code if code == 403 else None)
+                self.assertIsNotNone(state["last_attempt_at"], "the claim waits before it is made again")
+
+    def test_a_redirected_first_sign_in_says_that_it_is_not_certain(self):
+        for name, code, to in (*self.everywhere(), ("a real refusal", 403, "")):
+            self.gate.answer = (code, to)
+            for call in (lambda: connect_common.redeem_code(self.url, "invented-code"),
+                         lambda: connect_common.device_start(self.url, "@agent:example.org")):
+                with self.subTest(to=name, code=code):
+                    got, why = call()
+                    self.assertIsNone(got)
+                    (self.assertNotRegex if code == 403 else self.assertRegex)(why, "not certain whether")
+                    (self.assertRegex if code == 403 else self.assertNotRegex)(why, "refused|did not start")
+
     def test_the_clients_other_calls_keep_to_the_same_rule(self):
         base, sign_in, log = self.url, {"Authorization": f"Bearer {TOKEN}"}, []
         inbox, store = mock.Mock(), mock.Mock()
