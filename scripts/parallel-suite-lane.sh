@@ -239,10 +239,12 @@ _lane_home_copies() (
 )
 
 # A CI runner's home has neither, so there such an import would find nothing and pass.
-if [ "${GITHUB_ACTIONS:-}" = true ] && [ ! -e "$HOME/.claude" ] && [ ! -e "$HOME/.sutando" ]; then
-    mkdir -p "$HOME/.claude" "$HOME/.sutando"
-    echo '{}' > "$HOME/.claude/settings.json"
-    echo 'GEMINI_API_KEY=not-a-key-only-a-marker' > "$HOME/.sutando/.env"
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    for marker in .claude/settings.json .sutando/.env; do
+        [ ! -e "$HOME/${marker%/*}" ] || continue
+        mkdir -p "$HOME/${marker%/*}"
+        case "$marker" in *.json) echo '{}' ;; *) echo 'GEMINI_API_KEY=not-a-key-only-a-marker' ;; esac > "$HOME/$marker"
+    done
 fi
 
 _lane_worker_cleanup() {
