@@ -49,6 +49,7 @@ for _p in (str(_REPO / "src"), str(_HERE)):
         sys.path.insert(0, _p)
 
 import claude_signins as signins  # noqa: E402
+from quota_status import HOLD_CAP_S as UNNAMED_HOLD_S, HOLD_CEILING_PCT as REPORT_CLEARS_WEEK_PCT  # noqa: E402
 
 MANIFEST = _HERE.parent / "manifest.json"
 SETTING = "ACCOUNT_SWITCH_AUTO_ON_LIMIT"
@@ -94,14 +95,19 @@ def _ledger(ws: Path) -> dict:
     data = data if isinstance(data, dict) else {}
     limited = data.get("limited") if isinstance(data.get("limited"), dict) else {}
     last = data.get("last") if isinstance(data.get("last"), dict) else {}
+    held = data.get("held") if isinstance(data.get("held"), dict) else {}
     return {"limited": {k: float(v) for k, v in limited.items() if isinstance(v, (int, float))},
-            "last": last if isinstance(last.get("at"), (int, float)) else {}}
+            "last": last if isinstance(last.get("at"), (int, float)) else {},
+            "held": {k: v for k, v in held.items() if isinstance(v, dict) and isinstance(v.get("L"), (int, float))}}
 
 
 def _keep(ws: Path, led: dict, now: float) -> None:
+    """The ledger written whole, only the entries still standing. `limited` is the plain end beside each limit, for
+    an older reader: this code never reads it for an entry that has its limit time and figures in `held`."""
     from local_record import write_whole
-    write_whole(ws.joinpath(*LEDGER), {"v": 1, "limited": {k: v for k, v in led["limited"].items() if v > now},
-                                       "last": led["last"]})
+    live = set(_standing(ws, led, now)[0]) if now else set()
+    write_whole(ws.joinpath(*LEDGER), {"v": 2, "limited": {k: v for k, v in led["limited"].items() if k in live},
+                                       "last": led["last"], "held": {k: v for k, v in led.get("held", {}).items() if k in live}})
 
 
 def _locked(ws: Path):
@@ -112,7 +118,49 @@ def _locked(ws: Path):
 def limited(ws: Path, now: Optional[float] = None) -> dict:
     """{key: until} of the accounts whose usage limit is remembered as still standing."""
     now = time.time() if now is None else now
-    return {k: v for k, v in _ledger(ws)["limited"].items() if v > now}
+    return _standing(ws, _ledger(ws), now)[0]
+
+
+def _seat_record(ws: Path, key: str):
+    """The quota record's entry for login `key`; None when it cannot be read."""
+    try:
+        import quota_record
+        import quota_status
+        from workspace_default import status_read_path
+        return quota_status.record_for_seat(quota_record.read(status_read_path(quota_record.QUOTA_FILE, ws)), key)
+    except Exception:  # noqa: BLE001 - unread: no figures, the floor from the limit time
+        return None
+
+
+def _standing(ws: Path, led: dict, now: float) -> tuple:
+    """({key: until}, {keys whose end is a guess}) as the ledger reads now: each entry's end is worked out from its
+    limit time, the figures kept with it and the record as it is now (quota_status.hold_end); a named reset is its
+    own end; an entry from an older writer, with no limit time, keeps its plain end."""
+    out, guessed = {}, set()
+    for k, plain in led["limited"].items():
+        meta = led.get("held", {}).get(k)
+        if meta is None:
+            end, guess = plain, False
+        elif isinstance(meta.get("named"), (int, float)):
+            end, guess = float(meta["named"]), False
+        else:
+            import quota_status
+            end, guess = quota_status.hold_end(float(meta["L"]), meta, _seat_record(ws, k), now,
+                                               REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)
+        if end > now:
+            out[k] = end
+            if guess:
+                guessed.add(k)
+    return out, guessed
+
+
+def release(ws: Path, key: str) -> None:
+    """The owner switched to `key` by hand and it worked: its hold is dropped; a later limit starts a new one."""
+    with _locked(ws):
+        led = _ledger(ws)
+        led["limited"].pop(key, None)
+        led["held"].pop(key, None)
+        _keep(ws, led, time.time())
 
 
 # The window whose reset orders the accounts, first known wins: the weekly one stays put while an
@@ -120,29 +168,81 @@ def limited(ws: Path, now: Optional[float] = None) -> dict:
 RESET_WINDOWS = ("seven_day", "five_hour")
 
 
-def quota_resets(ws: Path, keys: list, now: float) -> tuple:
+
+
+def _project_or_none(rec, now: float):
+    """quota_status.project of one account's record; None for a record it cannot read, so that one damaged record
+    leaves every other account's answer as it is."""
+    import quota_status
+    try:
+        return quota_status.project(rec, now)
+    except Exception:  # noqa: BLE001 - one damaged record
+        return None
+
+
+def quota_resets(ws: Path, keys: list, now: float, guessed=None) -> tuple:
     """({key: its next reset}, {key: refused or used up until}) for the saved sign-ins `keys`, from the
-    entry the quota record keeps for each login (the key is that login's digest). Unread is ({}, {})."""
+    entry the quota record keeps for each login (the key is that login's digest). A refusal the record holds,
+    with its time, ends where quota_status.hold_end says. Unread is ({}, {})."""
     try:
         import quota_record
         import quota_status
         from workspace_default import status_read_path
         payload = quota_record.read(status_read_path(quota_record.QUOTA_FILE, ws))
-        blocks = {k: quota_status.project(quota_status.record_for_seat(payload, k), now) for k in keys}
+        seats = {k: quota_status.record_for_seat(payload, k) for k in keys}
+        blocks = {k: _project_or_none(r, now) for k, r in seats.items()}
     except Exception:  # noqa: BLE001 - no reading: the order without it
         return {}, {}
     soonest, full = {}, {}
     for key, block in blocks.items():
-        wins = [block[w] for w in RESET_WINDOWS if isinstance((block or {}).get(w), dict)]
-        ahead = [w for w in wins if isinstance(w.get("resets_at"), int) and w["resets_at"] > now]
-        if ahead:
-            soonest[key] = float(ahead[0]["resets_at"])
-        until = [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100]
+        try:
+            reset, end, guess_end = _one_account(quota_status, block, seats.get(key), now)
+        except Exception:  # noqa: BLE001 - one damaged record leaves that account at its floor, or out, and every other as it is
+            reset, end, guess_end = None, _floor_of(quota_status, seats.get(key), now), None
+            guess_end = end
+        if reset is not None:
+            soonest[key] = reset
+        if end is not None and end > now:
+            full[key] = end
+            if guessed is not None and guess_end is not None and end == guess_end:
+                guessed.add(key)
+    return soonest, full
+
+
+def _floor_of(quota_status, rec, now: float):
+    """The floor from a damaged record's own refusal time, when that is readable; else None."""
+    try:
+        at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
+        return at + UNNAMED_HOLD_S if at is not None else None
+    except Exception:  # noqa: BLE001 - not even that: the account is left out
+        return None
+
+
+def _one_account(quota_status, block, rec, now: float) -> tuple:
+    """(its next reset, until when it is refused or used up, the end when that end is a guess) for one record."""
+    wins = [block[w] for w in RESET_WINDOWS if isinstance((block or {}).get(w), dict)]
+    ahead = [w for w in wins if isinstance(w.get("resets_at"), int) and w["resets_at"] > now]
+    reset = float(ahead[0]["resets_at"]) if ahead else None
+    report_only = isinstance(rec, dict) and not quota_status._window(rec, "5h")   # a window only a report names: below
+    at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
+    # A refusal with its time is decided by hold_end alone; a stored window at 100% counts for an account never refused.
+    until = [] if at is not None else [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100
+                                       and not (report_only and w is (block or {}).get("five_hour"))]
+    guess_end = None
+    if at is not None:
+        end, guess = quota_status.hold_end(at, quota_status.figures_at(rec, at), rec, now,
+                                           REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)
+        until.append(end)
+        guess_end = end if guess else None
+    else:
         resumes = block.get("resumes_at") if block and block.get("limit_state") == "rejected" else None
         until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
-        if until:
-            full[key] = max(until)
-    return soonest, full
+    used_up = quota_status.report_window(rec, "session", now) if isinstance(rec, dict) else None
+    if used_up and used_up["used_pct"] >= 100 and isinstance(used_up.get("resets_at"), int):
+        read = quota_status._own_report(rec, now)[1]       # a fresh report's used-up 5-hour row holds it,
+        until.append(min(float(used_up["resets_at"]), read + UNNAMED_HOLD_S))  # five hours from its reading at most
+    until = [u for u in until if u > now]
+    return reset, (max(until) if until else None), guess_end
 
 
 def ordered(rows: list, used: dict, order: list, resets: Optional[dict] = None) -> list:
@@ -175,12 +275,16 @@ def owner_line(left: str, reset: str, to: str, refused: list) -> str:
     return said
 
 
-def all_limited_note(rows: list, held: dict, now: float) -> str:
-    """The card's extra words once every other saved account is at its own limit: the earliest reset."""
-    waiting = [(held[r["key"]], r["label"]) for r in rows if not r["current"] and not r["dead"] and r["key"] in held]
+def all_limited_note(rows: list, held: dict, now: float, guessed=()) -> str:
+    """The card's extra words once every other saved account is at its own limit: the earliest reset, or
+    when it will be tried again if that time is a guess."""
+    waiting = [(held[r["key"]], r["label"], r["key"]) for r in rows
+               if not r["current"] and not r["dead"] and r["key"] in held]
     if not waiting:
         return ""
-    until, label = min(waiting)
+    until, label, k = min(waiting)
+    if k in guessed:
+        return f"The other saved accounts are at their usage limit too; I'll try {label} again at about {_when(until, now)}."
     return f"The other saved accounts are at their usage limit too; the earliest, {label}, resets {_when(until, now)}."
 
 
@@ -233,20 +337,35 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             # Its folder's sign-in changed under it: until it is launched again, whose limit this is, is not known.
             return {"status": UNATTRIBUTED}
         led = _ledger(ws)
-        led["limited"][current] = float(reset_at) if reset_at and float(reset_at) > now else now + UNKNOWN_RESET_S
-        held = {k: v for k, v in led["limited"].items() if v > now}
+        standing = _standing(ws, led, now)[0].get(current)
+        if reset_at and float(reset_at) > now:     # named, and ahead: it is the end, even when earlier
+            led["limited"][current], led["held"][current] = float(reset_at), {"L": now, "named": float(reset_at)}
+        elif standing is None:                      # no hold stands: this limit starts one; a repeat of it moves nothing
+            import quota_status
+            try:
+                figs = quota_status.figures_at(_seat_record(ws, current), now)
+            except Exception:  # noqa: BLE001 - a damaged record of the account in use: the floor from the limit time
+                figs = {"five": None, "week": None, "fresh": None}
+            entry = {"L": now, **figs}
+            led["limited"][current] = quota_status.hold_end(now, entry, _seat_record(ws, current), now,
+                                                            REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)[0]
+            led["held"][current] = entry
+        held, guessed = _standing(ws, led, now)
         last = led["last"]
         if last and 0 <= now - float(last["at"]) < cfg["gap_s"]:
             _keep(ws, led, now)
             return {"status": RECENT, "at": last["at"]}
         rows = signins.saved(ws, cdir, current)
-        resets, full = quota_resets(ws, [r["key"] for r in rows if not r["current"]], now)
+        record_guessed = set()
+        resets, full = quota_resets(ws, [r["key"] for r in rows if not r["current"]], now, record_guessed)
         # Not kept on the ledger: the quota record is its own memory of those.
-        held = {**full, **held}
+        held = {k: max(held.get(k, 0.0), full.get(k, 0.0)) for k in {*held, *full}}
+        listed = _standing(ws, led, now)[0]
+        guessed = {k for k in guessed if held.get(k) == listed.get(k)} | {k for k in record_guessed if held.get(k) == full.get(k)}
         tries = candidates(rows, held, signins.used_at(ws), cfg["order"], resets)
         if not tries:
             _keep(ws, led, now)
-            note = all_limited_note(rows, held, now)
+            note = all_limited_note(rows, held, now, guessed)
             return {"status": ALL_LIMITED, "note": note} if note else {"status": NONE}
         left = signins.label_for(ws, current, signins.oauth_account(str(cdir)) or {})
         # Kept before the switch: one cut off part-way is not made again inside the gap.

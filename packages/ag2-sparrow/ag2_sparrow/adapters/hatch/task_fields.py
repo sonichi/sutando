@@ -193,6 +193,8 @@ def main(argv=None) -> int:
         if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
             from . import hook_fetch
             hook_fetch.maybe_fetch()
+        with contextlib.suppress(OSError, ValueError):      # before a hold is read: one from a clock that was ahead is none
+            task_hold.settle_clock(args.result_dir)
         items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
         if items and task_hold.asks(args.result_dir):
             from . import cli, owner_ask

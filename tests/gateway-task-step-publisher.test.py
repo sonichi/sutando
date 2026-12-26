@@ -432,7 +432,7 @@ class AgentAccess(unittest.TestCase):
         return urllib.error.HTTPError("u", code, "x", {}, io.BytesIO(b""))
 
     def run_step(self, mint, endpoint, url="https://mcp.test/mcp"):
-        with patch.object(gw, "_req", mint), patch.object(gw.urllib.request, "urlopen", endpoint), \
+        with patch.object(gw, "_req", mint), patch.object(gw.gateway_instance, "urlopen", endpoint), \
                 patch.object(gw, "_lane_mcp_url", lambda: url):
             return gw._send_task_step({"action": "room.task.progress", "operation_id": "step-1"})
 

@@ -548,12 +548,13 @@ class AgeOfAFreshlyWrittenRecord(Base):
                 self.assertEqual(got["reason"], "quota-unavailable" if stale else "below-threshold")
 
     def test_the_health_check_note(self):
+        """Read half a minute later: at a full minute, rounding decides which minute the note names."""
         hc = load("src/health-check.py")
         for name, (last, week, written, age) in self.CASES.items():
             with self.subTest(name):
                 self.record(last, week, written)
                 with mock.patch.object(hc, "WORKSPACE_DIR", self.ws), \
-                        mock.patch.object(hc.time, "time", return_value=self.now):
+                        mock.patch.object(hc.time, "time", return_value=self.now + 30):
                     detail = hc.check_core_quota_exhausted()["detail"]
                 self.assertEqual(f"but the reading is {age}m old" in detail, age > 30, detail)
 

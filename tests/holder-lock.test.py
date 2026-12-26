@@ -409,16 +409,18 @@ class HolderLockTest(unittest.TestCase):
         self.assertEqual([n for n in os.listdir(self.ldir()) if n.startswith("waiting.")], [])
 
     def test_wait_calls_on_tick_and_honours_an_absolute_deadline(self):
-        ticks = []
-        with self.flock_elsewhere():
-            began = time.monotonic()
-            r = self.hl.wait(str(self.root), install_id="x", deadline=began + 0.5, poll=0.1,
+        ticks, now, naps = [], [100.0], []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += seconds
+        with self.flock_elsewhere(), mock.patch.object(self.hl, "time", mock.Mock(
+                wraps=time, monotonic=lambda: now[0], sleep=sleep)):
+            r = self.hl.wait(str(self.root), install_id="x", deadline=100.5, poll=0.125,
                              on_tick=lambda e, h: ticks.append((e, h)))
-            took = time.monotonic() - began
         self.assertIsInstance(r, self.hl.TimedOut)
-        self.assertGreaterEqual(len(ticks), 3)
-        self.assertEqual([e for e, _ in ticks], sorted(e for e, _ in ticks))
-        self.assertTrue(0.5 <= took < 2.0, took)
+        self.assertEqual([e for e, _ in ticks], [0.0, 0.125, 0.25, 0.375])
+        self.assertEqual((naps, now[0]), ([0.125] * 4, 100.5), "it polls until the deadline, and not past it")
         self.assertEqual(ticks[0][1], self.hl.Missing())
 
     # ── §1.3 publish ──
