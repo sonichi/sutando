@@ -1,0 +1,42 @@
+name: Real Keychain
+
+on:
+  pull_request:
+    paths:
+      - 'skills/account-switch/scripts/**'
+      - 'tests/account-signins-*.test.py'
+      - 'tests/real-keychain/**'
+      - '.github/workflows/real-keychain.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-keychain-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# IMPORTANT: tests must never emit product telemetry; removing or weakening this makes CI test runs
+# count as real users on the admin DAU. Enforced by tests/telemetry-test-optout-guard.test.py.
+env:
+  SUTANDO_TELEMETRY: "0"
+
+jobs:
+  real-keychain:
+    name: Saved sign-ins on a real Keychain
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Made-up sign-ins on a temporary keychain: no account, no secret, no network.
+      - name: Run the saved sign-in tests against macOS's own security command
+        run: python3 tests/real-keychain/run.py
