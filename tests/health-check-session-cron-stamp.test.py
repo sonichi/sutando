@@ -350,7 +350,7 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
                 (after, before, "warn", "paused since they were registered: nightly"),
                 ([live, {**job, "name": "nightly"}, ], before, "ok", "2 session cron(s)"),
                 (after, {**before, "config_digests": stamp_map(after)}, "ok", "2 session cron(s)"),
-                (after, {**before, "config_digests": stamp_map(after, ["nightly"])}, "warn", "ends when a new session starts"),
+                (after, {**before, "config_digests": stamp_map(after, ["nightly"])}, "warn", "ends with a fresh session, not a resumed one"),
                 ([live, {**job, "name": "nightly-DISABLED"}, new],
                  {**before, "config_digests": stamp_map([live, {**job, "name": "nightly-DISABLED"}, new], ["nightly-DISABLED"])},
                  "warn", "registered: nightly-DISABLED"),
