@@ -272,6 +272,9 @@ def main() -> int:
     names = lambda es, owner=cpg.CORE: [e["name"] for e in cpg.registration_view(es, owner)]
     check("paused entries are left out, and a marker alone never pauses the core loop",
           names(entries) == ["live", "said-false", "main-loop"], names(entries))
+    resumed = [{**e, "disabled": False} if e["name"] == "by-field" else e for e in entries]
+    check("resuming one entry brings back that one only",
+          names(resumed) == ["live", "by-field", "said-false", "main-loop"], names(resumed))
     check("a worker's paused entry is left out too", names(entries, "w1") == [])
     check("the core loop is paused by the marker with an impossible date",
           names([{**entries[4], "cron": never}]) == [])

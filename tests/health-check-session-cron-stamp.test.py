@@ -325,6 +325,20 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
         self.assertEqual(res["status"], "warn", res["detail"])
         self.assertIn("1/2", res["detail"])
 
+    def test_pausing_a_registered_job_and_resuming_it_both_warn_until_reregistered(self):
+        live = {"name": "main-loop", "cron": "*/3 * * * *", "prompt": "x"}
+        job = {"name": "nightly", "cron": "0 4 * * *", "prompt": "y"}
+        paused = {**job, "disabled": True}
+        for entry, registered, status, says in (
+                (job, 2, "ok", "2 session cron(s)"),
+                (paused, 2, "warn", "parked"),
+                (paused, 1, "ok", "1 session cron(s)"),
+                (job, 1, "warn", "1/2"),
+                (job, 2, "ok", "2 session cron(s)")):
+            with tempfile.TemporaryDirectory() as td:
+                res = self._check(self._workspace(Path(td), [live, entry], registered=registered))
+            self.assertEqual((res["status"], says in res["detail"]), (status, True), res["detail"])
+
     def test_parked_signal_matrix(self):
         """A parked marker excludes an entry; an unregistrable date alone does not.
 
