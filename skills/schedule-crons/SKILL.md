@@ -122,7 +122,7 @@ When `core.runtime` is `codex`, the canonical unmarked `main-loop` entry (`promp
    (`src/cron_prompt_gate.py` is the one rule; a worker's startup pass uses the same command with
    `--owner <its id>`). Iterate the filtered list below, not the raw file.
    - Skip entries carrying a `monitor` object — they are Monitors, not crons (no `cron`, no prompt to register); step 5.4 owns their arming, and a `CronCreate` attempt on one is invalid.
-   - **An entry the command names on stderr as paused:** if `CronList` still shows its job (match its `cron` and the start of its prompt), `CronDelete` that job and confirm it is gone. Delete no other job. Once `disabled` is removed, the next `/schedule-crons` registers it again. A pool worker registers only when it starts, so its running job ends when that worker restarts.
+   - **An entry the command names on stderr as paused:** if `CronList` still shows its job (match its `cron` and the start of its prompt), `CronDelete` that job, then list again. Delete no other job. Report one line per paused entry in step 6: `paused <name>: deleted job <id>, no longer listed`, `paused <name>: no job was running`, or `paused <name>: job <id> STILL LISTED`. Once `disabled` is removed, the next `/schedule-crons` registers it again. A pool worker registers only when it starts, so its running job ends when that worker restarts.
    - Skip entries with `execution: "codex-task"`; the OS-backed runner owns them.
    - **Skip any entry with `"launchd": true`** — it is owned by the OS-level cron-runner (see "Reliable OS-level crons" below), which emits its task independently. Registering it here too would double-fire (duplicate deliveries — the exact noise class the launchd path was built to avoid).
    - **For a `CronCreate`-registered entry (one visible as a job in `CronList`): if a job for this
@@ -218,7 +218,7 @@ When `core.runtime` is `codex`, the canonical unmarked `main-loop` entry (`promp
    `python3 skills/schedule-crons/scripts/crons_table.py touch <name> "<one-line result>"` to stamp
    its row's Last ran (UTC) and Last result.
 
-6. Confirm what was scheduled — note whether the proactive-loop fallback was triggered (informs operator that crons.json may need a persistent entry).
+6. Report the line from step 3 for each paused entry. Confirm what was scheduled — note whether the proactive-loop fallback was triggered (informs operator that crons.json may need a persistent entry).
 
 ## Adding New Crons
 
