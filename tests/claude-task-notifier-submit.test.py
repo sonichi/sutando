@@ -11,6 +11,7 @@ Run: python3 tests/claude-task-notifier-submit.test.py
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import signal
 import subprocess
@@ -27,6 +28,8 @@ _spec = importlib.util.spec_from_file_location(
 _h = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_h)
 sys.path.insert(0, str(_h.REPO / "src"))
+import outbox  # noqa: E402
+import proactive_routing  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 # Only the harness and its constants: the TestCase classes with tests stay
 # collected from their own file.
@@ -71,6 +74,46 @@ class EventDispatchTests(FakeTmuxHarness):
         self.run_event("task-e.txt",
                        env_extra={**env, "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
         self.assertFalse(counter.exists(), "an empty composer must reset the block count")
+
+    def _owner_dm(self):
+        """This workspace's connection has a verified owner and owner DM; what is queued for it."""
+        ws = self.root / "workspace"
+        (ws / "state" / "owner-routing.json").write_text(json.dumps(
+            {"identity": "@agent:x", "owner": "@owner:x", "owner_dm": "!dm:x", "private": True}))
+        return lambda: sorted((ws / "results").glob("proactive-owner-notice-*.txt"))
+
+    def test_the_owner_hears_of_a_persistent_draft_in_the_dm_once(self):
+        queued, ledger = self._owner_dm(), self.root / "workspace/state/owner-notices.json"
+        self.pane_file.write_text(DRAFT_FOOTER + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "3", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        for attempt in range(1, 6):
+            super().run_event("task-e.txt", env_extra=env)          # macOS notifications stay off, as by default
+            self.assertEqual(len(queued()), int(attempt >= 3), attempt)
+        said = queued()[0].read_text()
+        self.assertTrue(said.startswith("[dm-only]\nThere's unsent text in my input box"), said)
+        # It arrived: the bridge has taken the file and left its receipt. The entry is acknowledged, and nothing more goes.
+        (entry,) = json.loads(ledger.read_text()).values()
+        items = self.root / "workspace/results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME / outbox.ITEMS_DIR
+        items.mkdir(parents=True)
+        (items / "1.json").write_text(json.dumps({"item_id": entry["name"], "status": "DELIVERED", "destination": "!dm:x", "provider_ref": "$1"}))
+        queued()[0].unlink()
+        for _ in range(2):
+            super().run_event("task-e.txt", env_extra=env)
+            self.assertEqual((queued(), self._block_path().read_text().split()[3]), ([], "told"))
+        self.assertEqual([e["state"] for e in json.loads(ledger.read_text()).values()], ["acked"])
+
+    def test_a_notice_that_no_longer_holds_is_taken_back(self):
+        queued = self._owner_dm()
+        self.pane_file.write_text(DRAFT_FOOTER + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        super().run_event("task-e.txt", env_extra={**env, "SUTANDO_INSTANCE_ID": "0123456789abcdef"})
+        self.assertIn("the input box of worker 01234567", queued()[0].read_text())
+        self.pane_file.write_text(IDLE_FOOTER + "\n")
+        super().run_event("task-e.txt", env_extra={**env, "SUTANDO_INSTANCE_ID": "0123456789abcdef"})
+        self.assertEqual(queued(), [])
+        self.assertEqual(json.loads((self.root / "workspace/state/owner-notices.json").read_text()), {})
 
     def _block_path(self, env_extra=None):
         out = subprocess.run(

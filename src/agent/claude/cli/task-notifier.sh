@@ -33,6 +33,7 @@ PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
 . "$REPO/src/stop-child.sh"
+. "$REPO/src/bounded-wait.sh"
 . "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
@@ -140,9 +141,22 @@ write_composer_block() {
 }
 
 clear_composer_block() {
+  local n incarnation filename state
   [ -n "$COMPOSER_BLOCK_FILE" ] || return 0
+  if read -r n incarnation filename state 2>/dev/null <"$COMPOSER_BLOCK_FILE" && [ "$state" = alerted ]; then
+    owner_block_notice "$incarnation" "$filename" --forget || true     # no longer true
+  fi
   rm -f "$COMPOSER_BLOCK_FILE" 2>/dev/null \
     || log_notifier "could not clear composer-block record $COMPOSER_BLOCK_FILE; continuing"
+}
+
+# One line in the owner's DM (src/owner_notice.py), once per incarnation and task; 0 once it is known to have arrived.
+owner_block_notice() {
+  local episode="$1 $2" whose="my input box"; shift 2
+  [ -z "${SUTANDO_INSTANCE_ID:-}" ] || whose="the input box of worker ${SUTANDO_INSTANCE_ID:0:8}"
+  [ $# -gt 0 ] || set -- --message "There's unsent text in $whose, so a task is waiting. Send or clear the text there and I go on with it."
+  run_bounded 10 -- "$NOTIFIER_PY" "$REPO/src/owner_notice.py" --workspace "$WORKSPACE_DIR" --key "composer-block-${SUTANDO_INSTANCE_ID:-core}" \
+    --episode "$episode" "$@" >/dev/null 2>&1
 }
 
 alert_composer_block() {
@@ -167,7 +181,7 @@ alert_composer_block() {
   ) >/dev/null 2>&1 &
 }
 
-# Record "n incarnation filename [alerted]", keyed so the count spans --event runs and retries.
+# Record "n incarnation filename [alerted|told]", keyed so the count spans --event runs and retries.
 # Persist before alerting; at-least-once: a lost "alerted" write may repeat the alert.
 note_composer_block() {
   local filename="$1" incarnation="$2" n=0 alerted="" rec_n rec_inc rec_file rec_alerted
@@ -175,12 +189,18 @@ note_composer_block() {
      && read -r rec_n rec_inc rec_file rec_alerted 2>/dev/null <"$COMPOSER_BLOCK_FILE" \
      && [ "$rec_inc" = "$incarnation" ] && [ "$rec_file" = "$filename" ]; then
     case "$rec_n" in ''|*[!0-9]*) ;; *) n="$rec_n" ;; esac
-    [ "$rec_alerted" = alerted ] && alerted=alerted
+    case "$rec_alerted" in alerted|told) alerted="$rec_alerted" ;; esac
+  elif [ "${rec_alerted:-}" = alerted ]; then
+    owner_block_notice "$rec_inc" "$rec_file" --forget || true
   fi
   n=$((n + 1))
+  if [ "$alerted" = alerted ] && owner_block_notice "$incarnation" "$filename"; then
+    owner_block_notice "$incarnation" "$filename" --ack && alerted=told
+  fi
   if write_composer_block "$n $incarnation $filename${alerted:+ $alerted}"; then
     [ -z "$alerted" ] && [ "$n" -ge "$COMPOSER_BLOCK_ESCALATE_AFTER" ] || return 0
     alert_composer_block "$filename" "$n"
+    owner_block_notice "$incarnation" "$filename" || true
     write_composer_block "$n $incarnation $filename alerted" \
       || log_notifier "could not record the composer-block alert for $filename; it may repeat"
     return 0
@@ -189,6 +209,7 @@ note_composer_block() {
   [ "$COMPOSER_BLOCK_ALERTED" = "$incarnation $filename" ] && return 0
   COMPOSER_BLOCK_ALERTED="$incarnation $filename"
   alert_composer_block "$filename" "$n"
+  owner_block_notice "$incarnation" "$filename" || true
 }
 
 # A lost line waits for a draft outside the queue; the owner hears of it as of a queued one. The queue counts its own.

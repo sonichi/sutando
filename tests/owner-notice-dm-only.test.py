@@ -611,6 +611,11 @@ def main() -> int:
     check(rc == 0 and out.startswith("acked g5") and entry("g5", "e1")["state"] == "acked"
           and owner_notice.notify(ws, "g5", FYI, "e1") == ("sent", "already sent and acknowledged") and queued(ws) == [],
           f"g) acknowledged, the same episode still answers sent and queues nothing ({out})")
+    owner_notice.notify(ws, "g7", FYI, "e1")
+    rc, out = run(owner_notice.main, ["--key", "g7", "--episode", "e1", "--forget", "--workspace", str(ws)])
+    check(rc == 0 and queued(ws) == [] and "g7" not in (ws / "state" / owner_notice.LEDGER).read_text()
+          and run(owner_notice.main, ["--key", "g7", "--episode", "e1", "--forget", "--workspace", str(ws)])[0] == 0,
+          f"g) a notice taken back leaves neither its file nor its entry, and twice is once ({out})")
     rc, out = run(owner_notice.main, ["--key", "g5", "--episode", "e9", "--ack", "--workspace", str(ws)])
     check(rc == 3, f"g) an episode that was never delivered cannot be acknowledged ({out})")
     check(owner_notice.notify(ws, "g5", FYI, "e2")[0] == "pending" and len(queued(ws)) == 1,

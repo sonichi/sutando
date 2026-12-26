@@ -72,6 +72,7 @@ _sys.path.insert(0, _osp.dirname(_osp.abspath(__file__)))
 from gateway_serving import read_verdict as read_gateway_verdict, status_path as gateway_status_path  # noqa: E402
 from worker_auth_state import authenticated_turn, idle_since_sign_in, login_expired, refusal_answered  # noqa: E402
 import cli_wedge  # noqa: E402
+import pane_composer  # noqa: E402
 import core_block_signal  # noqa: E402
 import core_gate_notice  # noqa: E402
 import core_limit_hold  # noqa: E402
@@ -164,10 +165,6 @@ _PROMPT_LINE = re.compile(r"^\s*❯")
 # The CLI's hint in an EMPTY composer (`❯ Try "refactor <filepath>"`); it vanishes
 # on the first typed character, so it is never a draft. Plain capture loses its dimming.
 _COMPOSER_PLACEHOLDER = COMPOSER_PLACEHOLDER
-# With `capture-pane -e` the CLI's ghost text (that hint, a suggested reply) is dimmed:
-# SGR 2 on some builds, a 256-colour grey (232-255) on others. Typed text never is.
-# `_ANSI_SGR` is `pane_gate.SGR_STRIP`, imported above -- one pattern, not a copy.
-_DIM_SPAN = re.compile(r"\x1b\[(?:2|38;5;2(?:3[2-9]|4\d|5[0-5]))m.*?(?=\x1b\[(?:0|22|39)m|$)")
 #: Non-empty pane lines searched for the nearest completed turn (a result line may wrap).
 _TURN_WINDOW = 40
 
@@ -759,22 +756,11 @@ def _is_idle_ready(pane: str, runtime: "str | None" = None, hook=None) -> bool:
 
 
 def _composer_is_empty(pane: str) -> bool:
-    """True iff the bottommost ❯ prompt line carries no unsent draft text.
-
-    Distinct from `_is_idle_ready`, which classifies gates/turn state and says
-    nothing about a partial owner draft sitting in the composer — an idle-ready
-    footer and an unsent "❯ owner draft" line are not mutually exclusive. Mirrors
-    `refused_turn`'s own prompt-line predicate (a `_PROMPT_LINE` match with
-    non-empty content after stripping the marker means a draft is staged). No
-    ❯ line at all is NOT verifiably empty — fails closed (False), never assumed.
-    """
-    for raw in reversed([ln for ln in pane.splitlines() if ln.strip()]):
-        ln = _ANSI_SGR.sub("", raw)
-        if _PROMPT_LINE.match(ln):
-            undimmed = _ANSI_SGR.sub("", _DIM_SPAN.sub("", raw))
-            return (bool(_COMPOSER_PLACEHOLDER.match(ln))
-                    or not undimmed.strip().lstrip("❯").strip())
-    return False
+    """True iff the composer carries no unsent draft, on any of its rows; no ❯ line at all is
+    not verifiably empty. An idle-ready footer and a draft are not mutually exclusive, so
+    `_is_idle_ready` does not say this. In a plain capture a grey suggestion reads as a draft:
+    give this one with its colours."""
+    return _pg_composer_text(pane_composer.frame_plain(pane)) == ""
 
 
 # Aliases src/delivery/pane_gate.py's composer_text(), the one parser also

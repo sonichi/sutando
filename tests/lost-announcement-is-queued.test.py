@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 from _helpers.process_group import popen_bound
+from _helpers.tmux_screen import shown
 
 isolate_os_environ()
 
@@ -72,6 +73,9 @@ CASES = {
     "lost, and the draft gives way to a suggestion": (f"{LOSE}; looks 3; show 'a grey suggestion'", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
     "lost, and the screen can't be read for a while": (f"{LOSE}; looks 3; show 'nothing typed'", "show nothing", ["task-1.txt"], [BLIND, QUEUED]),
     "lost, and a background agent has it": (LOSE, DELEGATE.format("mark"), [], [AGENT]),
+    "lost, and nobody can say whether a background agent has it": (
+        LOSE, "printf '#!/bin/bash\\ncase \"$*\" in *task_delegation.py*) exit 3 ;; esac\\nexec \"%s\" \"$@\"\\n' \"$NOTIFIER_PY\" > \"$WORKSPACE_DIR/py\"; "
+              "chmod +x \"$WORKSPACE_DIR/py\"; NOTIFIER_PY=\"$WORKSPACE_DIR/py\"", [], [AGENT]),
     "lost, and the background agent's time is over": (f"{LOSE}; looks 3; {DELEGATE.format('clear')}", DELEGATE.format("mark"), ["task-1.txt"], [AGENT, QUEUED]),
     "lost, and the core is on it between two turns": (LOSE, ENGAGED, [], [WORKING]),
     "lost, and the core was on it an hour ago": (LOSE, ENGAGED + "; " + ROW.format("$(( $(date +%s) - 3600 ))"), ["task-1.txt"], [QUEUED]),
@@ -85,6 +89,7 @@ CASES = {
 
 # What each core shows. A suggestion is grey, and nobody typed it.
 FOOT = "\n  ⏵⏵ bypass permissions on (shift+tab to cycle){} · ← for agents\n"
+DIM = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[2mrun the tests\x1b[22m"
 GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m"
 CODEX = "\n\n\x1b[1m›\x1b[0m {}\n\n  gpt-5 · 90% left\n"
 LIMIT = "  Usage limit reached · resets 5pm\n\n"
@@ -92,7 +97,9 @@ DIALOG = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel ·
 BELOW = "────────\n❯ {}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Usage limit reached · Continuing automatically at 5pm\n"
 MENU = "  You've hit your session limit · resets 5pm\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n  Enter to confirm · Esc to cancel\n"
 SCREENS = {
-    "claude": {"nothing typed": "❯ " + FOOT.format(""), "a grey suggestion": GREY + FOOT.format(""), "a draft": "❯ a draft of the owner" + FOOT.format(""),
+    "claude": {"nothing typed": "❯ " + FOOT.format(""), "a grey suggestion": GREY + FOOT.format(""),
+               "a dim suggestion": DIM + FOOT.format(""), "a hint": DIM.replace("run the tests", "Press up to edit queued messages") + FOOT.format(""),
+               "a draft behind a grey mark": DIM.replace("\x1b[2m", "") + FOOT.format(""), "a draft": "❯ a draft of the owner" + FOOT.format(""),
                "a limit": LIMIT + "❯ " + FOOT.format(""), "a draft under a limit": LIMIT + "❯ a draft of the owner" + FOOT.format(""), "nothing": "",
                "a limit below": BELOW.format(""), "a draft over a limit": BELOW.format("a draft of the owner"), "a limit's menu": MENU, "a dialog": DIALOG,
                "a page nobody knows": "Loading\n",
@@ -101,7 +108,9 @@ SCREENS = {
               "a draft": CODEX.format("a draft of the owner"), "left by automation": CODEX.format("/startup"), "a page nobody knows": "Loading\n", "nothing": "",
               "a turn": "• Working (3s • esc to interrupt)" + CODEX.format("")},
 }
-HOLDS = {"a turn": "a turn is running", "a draft": "a draft is on the screen", "a draft under a limit": "a draft is on the screen", "a draft over a limit": "a draft is on the screen",
+# As a real tmux gives them back, which is not as they are written here.
+SCREENS = {name: shown(screens) for name, screens in SCREENS.items()}
+HOLDS = {"a draft behind a grey mark": "a draft is on the screen", "a turn": "a turn is running", "a draft": "a draft is on the screen", "a draft under a limit": "a draft is on the screen", "a draft over a limit": "a draft is on the screen",
          "nothing": "the core's screen can't be read"}
 
 
@@ -180,6 +189,17 @@ watcher_pid=$!
             self.assertEqual((said, out.count("log: screen")), ([DRAFT], looks), out)
         self.assertEqual(done[2][:2], (["task-1.txt"], [DRAFT, QUEUED]), "it is looked at again after the interval")
 
+    def test_only_a_line_that_waits_alone_counts_for_the_owners_notice(self):
+        """The count is kept for one task: behind another one in the queue it would start again at every look."""
+        for queued, counted in (("", ["task-1.txt 77"]), ("task-2.txt", [])):
+            with self.subTest(queued=queued), tempfile.TemporaryDirectory() as td:
+                if queued:
+                    (Path(td) / queued).touch()
+                done = subprocess.run(["/bin/bash", "-c", f'queue_dir="{td}"; core_incarnation() {{ echo 77; }}; note_composer_block() {{ echo "$*"; }}\n'
+                                       + _function(NOTIFIERS["claude"].read_text(), "lost_line_meets_draft") + "\nlost_line_meets_draft task-1.txt"],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout.split("\n")[:-1]), (0, counted), done.stderr)
+
     def test_what_on_the_screen_holds_a_lost_line_back(self):
         for name, screens in SCREENS.items():
             for screen, pane in screens.items():
@@ -203,7 +223,8 @@ watcher_pid=$!
                 except AssertionError as exc:
                     raise AssertionError(f"{case}: {exc}") from exc
         with ThreadPoolExecutor(3) as pool:
-            list(pool.map(one, [(name, screen) for name in NOTIFIERS for screen in ("nothing typed", "a grey suggestion", "a draft")]))
+            list(pool.map(one, [(name, screen) for name in NOTIFIERS for screen in ("nothing typed", "a grey suggestion", "a draft")]
+                          + [("claude", "a dim suggestion")]))
 
     def until(self, notifier, there, ws: Path) -> None:
         end = time.monotonic() + 60
