@@ -46,15 +46,15 @@ from ...task_io import (ALLOW_COLLABORATOR_FLAG, AUDIENCE_RULE,
                         make_dirs, non_owner_note, parse_task, pid_alive, exit_code, record_done, refusal_body,
                         release_lock, COLLABORATOR,
                         root_path, start_time, stop_requested, turn_policy, write_atomic)
-from . import device_login
+from . import codex_models, device_login
 
 CLIENT = {"name": "ag2-sparrow-codex", "version": "0.1.0"}
 APPROVAL_REQUESTS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                      "item/permissions/requestApproval", "execCommandApproval", "applyPatchApproval")
 NON_OWNER_SANDBOX = "read-only"
-# The only models the card offers or accepts, and only while `model/list` names them; anything else is refused.
-MODEL_ALLOWLIST = ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-                   "gpt-5.5", "gpt-5.2")
+LIST_AT_START_S = 15      # a slow model list never holds up the tasks waiting
+LIST_AGAIN_S = 10
+LIST_AGAIN_EVERY_S = 300  # after one that failed, the next turns do not wait for another
 # A turn without integrations (turn_policy's restricted kind): Codex's own web search and the owner's
 # connectors, plugins, hooks and memories off; each configured MCP server is disabled by name in start_thread.
 # One list for every non-owner codex turn, this adapter's threads and the one-shot runner alike.
@@ -530,6 +530,10 @@ class Connector:
         self.turn_worked = False
         self.turn_login = None    # the stat of the login file the current attempt was sent on
         self.auth_note = ""       # what was done about the login for the current task, for its metrics row
+        self.thread_models = {}   # thread id -> the model Codex reports for it, or the last one a turn named on it
+        self.named_models = {}
+        self.list_again_at = 0.0  # no list is asked for again before an owner's turn until then (monotonic)
+        self.config_again_at = 0.0
         self.turn_ran_on = None   # the model the current turn was asked to run on (None: the thread's own)
 
     @property
@@ -540,9 +544,9 @@ class Connector:
     def models(self):
         """The model card's state and rules; made on first use, once main has named the state dir."""
         if self._models is None:
-            self._models = model_switch.ModelSwitch(self.args.state, self.root, getattr(self.args, "bridge_state", None),
+            self._models = codex_models.CodexModels(self.args.state, self.root, getattr(self.args, "bridge_state", None),
                                                     "Codex", write_atomic, quoted, log, refresh=self.list_models,
-                                                    allowed=MODEL_ALLOWLIST)
+                                                    account=lambda: self.signin_account)
         return self._models
 
     @property
@@ -827,27 +831,87 @@ class Connector:
         elif m.get("method") == "account/rateLimits/updated":
             self.saw_rate_limits(m.get("params") or {})
 
-    def list_models(self) -> bool:
+    def list_models(self, timeout=120) -> bool:
         """Ask the server which models it offers (`model/list`), for the card; False when it would not say."""
         try:
-            offered = [m for m in self.rpc.request("model/list", {"limit": 100}).get("data") or []
+            offered = [m for m in self.rpc.request("model/list", {"limit": 100}, timeout=timeout).get("data") or []
                        if isinstance(m, dict) and not m.get("hidden")]
         except (RuntimeError, TimeoutError) as e:
             log("model/list failed:", str(e)[:200])
             return False
         default = next((m.get("id") for m in offered if m.get("isDefault")), "")
-        # The model in use is the one a turn last ran on; a pending pick is not it yet.
-        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered],
-                         self.models.state().get("current") or self.args.model or default)
+        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered], default)
+        self.models.expect("" if self.models.observed() else self.expected_model(default))
         return True
+
+    def thread_on(self) -> str:
+        """The model a turn that names none would run on: the last one named on the thread, else the one it reports."""
+        return self.named_models.get(self.thread_id) or self.thread_models.get(self.thread_id, "")
+
+    def expected_model(self, default) -> str:
+        """The model a turn with no pick should run on, before one was seen to; '' when that cannot be told."""
+        if self.args.model:
+            return self.args.model
+        own, on = self.configured_model(), self.thread_on()
+        named = self.models.stand_in(lambda: own, on)
+        if named or (on and not self.models.failed(on) and on != self.models.missing()):
+            return named or on
+        likely = "" if own is None else own or default or ""
+        return "" if self.models.failed(likely) else likely
+
+    def list_at_start(self) -> None:
+        """Save the list before any card is asked for: the settings page reads only what is saved."""
+        for step in (self.models.drop_other_list, lambda: self.list_models(timeout=LIST_AT_START_S)):
+            try:
+                step()
+            except Exception as e:  # noqa: BLE001 - the agent serves without it; a card asks again
+                log("model list not saved:", "%s: %s" % (type(e).__name__, e))
+
+    def list_for_account(self) -> None:
+        """After a new server: ask it for its models, unless the saved list is already this account's."""
+        if getattr(self.args, "state", None) and not self.models.current_list():
+            self.list_again_at = 0.0
+            self.list_at_start()
+
+    def list_again(self, caps) -> None:
+        """Before an owner's turn: a saved pick no list has confirmed for this account gets one more try. Before
+        anyone's: so does a pick just made on the settings page."""
+        if not getattr(self.args, "state", None) or time.monotonic() < self.list_again_at or not (
+                self.models.unverified() or (caps.framing == "owner" and self.models.unchecked())):
+            return
+        try:
+            self.list_models(timeout=LIST_AGAIN_S)
+        except Exception as e:  # noqa: BLE001 - the turn runs without it
+            log("model list not saved:", "%s: %s" % (type(e).__name__, e))
+        if self.models.unchecked() or self.models.unverified():
+            self.list_again_at = time.monotonic() + LIST_AGAIN_EVERY_S
+
+    def model_used(self) -> str:
+        """The model of the turn just run: where Codex moved it, else the thread's."""
+        return self.rerouted or self.thread_models.get(self.thread_id, "")
+
+    def configured_model(self) -> "str | None":
+        """The model set in this Codex home's own config ('' for none); None when it cannot be read."""
+        if time.monotonic() < self.config_again_at:
+            return None
+        try:
+            config = (self.rpc.request("config/read", {}, timeout=LIST_AGAIN_S) or {}).get("config")
+        except (RuntimeError, TimeoutError) as e:
+            log("config/read failed:", str(e)[:200])
+            self.config_again_at = time.monotonic() + LIST_AGAIN_EVERY_S
+            return None
+        return str(config.get("model") or "") if isinstance(config, dict) else None
 
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
-        took; else --model (None: Codex's own)."""
+        took; else --model, the one a notice said is kept, or Codex's default by name while the pick cannot be
+        used or has failed (None: the thread's own)."""
         if not getattr(self.args, "state", None):
             return self.args.model
-        kept = str(self.models.state().get("confirmed") or "")
-        return self.models.wanted() or (kept if self.models.ok(kept) else None) or self.args.model
+        named, stay = self.models.wanted() or self.models.confirmed() or self.args.model, self.models.staying()
+        if named or stay:
+            return named or (stay if stay != self.thread_on() else None)
+        return self.models.stand_in(self.configured_model, self.thread_on())
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""
@@ -857,17 +921,30 @@ class Connector:
         log("card ->", task_id, outcome)
         return {"task": task_id, "status": "completed", "tier": headers["access_tier"], "card": outcome}
 
-    def tell_model(self, status, caps, room=None, owner=True) -> str:
+    def tell_model(self, status, caps, room=None, owner=True, dm=False) -> str:
         """After any turn: tell the owner once, in their DM, whether their pick took. Codex names no model
         per turn, so a completed turn ran on the pick unless Codex said it moved the turn; a failed one did not.
-        A moved turn's model is Codex's choice, not the owner's: the model in use stays the one before."""
+        The model in use is the one the turn ran on, moved or not; the notice names the one later turns ask for."""
         if status not in ("completed", "failed"):
             return ""
-        wanted = self.models.wanted()
-        before = str(self.models.state().get("current") or "")
-        took = status == "completed" and not (self.rerouted and self.rerouted != wanted)
-        ran = wanted if took else (before if before != wanted else "")
-        return self.models.tell(True, ran, room, may_fail=owner)
+        models, wanted, moved = self.models, self.models.wanted(), self.rerouted if status == "completed" else ""
+        # Read before this turn is recorded.
+        kept = models.keeping(self.configured_model, self.args.model, wanted) if wanted else ""
+        if status == "completed":
+            used = self.model_used()
+            if used or models.missing():
+                models.ran_on(used, bool(moved))
+            models.ran_without(used, room if owner and dm else None)
+        coming = models.pending(models.state())
+        if not coming:
+            return models.tell(True, models.observed(), room, may_fail=owner)
+        if wanted and status == "completed" and moved in ("", wanted):
+            return models.tell(True, wanted, room, may_fail=owner)
+        kept = kept or models.keeping(self.configured_model, self.args.model, coming)
+        now, names = models.observed(), {m["id"]: m["name"] for m in models.offered(models.state())}
+        why = "" if now in ("", kept) else ("Codex ran your message on %s" if moved else "my last answer ran on %s") % (
+            models.display(names, now))
+        return models.tell(not models.unverified(), kept, room, may_fail=owner, why=why)
 
     def handle_server_request(self, m):
         """No human is attached, so approvals are declined (the turn continues)."""
@@ -1050,6 +1127,8 @@ class Connector:
         if confined and active != CONFINED_PROFILE:
             raise Unconfined("thread/start answered with permission profile %r" % (active,))
         self.thread_id = res["thread"]["id"]
+        self.thread_models[self.thread_id] = str(res.get("model") or "")
+        self.named_models.pop(self.thread_id, None)
         self.bind_launch(tools)
         log("started thread", self.thread_id, caps.workspace, "ephemeral" if ephemeral else "durable")
 
@@ -1095,6 +1174,8 @@ class Connector:
         try:
             res, tools = self.resume_thread(caps, wanted, tools or {})
             self.thread_id = res["thread"]["id"]
+            self.thread_models[self.thread_id] = str(res.get("model") or "")
+            self.named_models.pop(self.thread_id, None)
             self.bind_launch(tools)
             log("resumed the %s" % what, self.thread_id, *(("with the ag2-space MCP tools",) if tools else ()))
         except (RuntimeError, TimeoutError) as e:
@@ -1182,6 +1263,8 @@ class Connector:
                 print(json.dumps({"threadId": tid, "status": th.get("status"), "name": th.get("name"),
                                   "cwd": th.get("cwd"), "canAcceptDirectInput": th.get("canAcceptDirectInput")}))
             return False
+        if getattr(self.args, "state", None):
+            self.list_at_start()
         return True
 
     def restart_server(self):
@@ -1195,6 +1278,7 @@ class Connector:
         self.thread_id = None
         self.signin_started, self.signin_account = started
         self.handshake()
+        self.list_for_account()
 
     def replace_server(self):
         """Start a new app-server and move to it only once it has answered: until then, and when it
@@ -1223,6 +1307,7 @@ class Connector:
             old.close()
         except Exception as e:  # noqa: BLE001 - the new server serves; the old one is only left to exit
             log("the old app-server did not close cleanly:", type(e).__name__)
+        self.list_for_account()
 
     def signin_mark(self):
         """(the fingerprint of the sign-in now in auth.json, the fingerprint of its account alone: the
@@ -1386,9 +1471,13 @@ class Connector:
             params["cwd"] = cwd
         self.turn_id, self.turn_declined, self.turn_items = None, [], {}
         self.turn_limit, self.turn_unauth, self.turn_worked = None, None, False
+        if model:
+            self.named_models[self.thread_id] = model
         res = self.rpc.request("turn/start", params)
         turn_id = self.turn_id = res["turn"]["id"]
         done = self.wait_turn(turn_id, self.args.turn_timeout)
+        if not (done and done[0] == "failed" and model_refused(done[2])):
+            self.thread_models[self.thread_id] = self.thread_on()       # one refused was never seen to run
         if done is not None:
             return done
         log("turn timeout; turn/interrupt", turn_id)
@@ -1505,6 +1594,7 @@ class Connector:
                 # The turn reads its own folder only: this task's own attachments are copied into it.
                 staged = stage_own_attachments(headers, self.scratch_cwd, getattr(self.args, "media_root", None))
                 turn_prompt = with_staged_paths(prompt, staged)
+            self.list_again(caps)
             turn = turn_prompt, self.turn_model(caps), self.turn_cwd(caps)
             # Read before the last check: a login written after it is never taken for the one sent on.
             login = self._login_stamp()
@@ -1573,9 +1663,9 @@ class Connector:
         try:
             if not self.list_models():
                 return False
-            refused = str(self.turn_ran_on or self.models.state().get("current") or "")
-            # The refused pick is dropped: it is not passed again, nor shown as the model in use.
-            self.models.save(wanted="", confirmed="", told="", refused=refused or model_switch.REFUSED_UNNAMED,
+            refused = str(self.turn_ran_on or self.rerouted or self.thread_on() or self.models.observed())
+            # The refused pick is dropped: it is not passed again. One that took before it is used again.
+            self.models.save(**self.models.turn_down(refused), refused=refused or model_switch.REFUSED_UNNAMED,
                              held=task_id, held_room=room, held_at=time.time())
             state = self.models.state()
             shown = bool(self.models.offered(state)) and self.models.post(room, self.models.menu(state))
@@ -1776,7 +1866,8 @@ class Connector:
             if limit is not None or signed_out:
                 status = "usage-limit" if limit is not None else "unauthorized"
             # The outcome of an earlier pick goes first: a menu asked for in this turn then stays the card in force.
-            told = self.tell_model(status, policy.capabilities, headers.get("channel_id"), policy.kind == OWNER)
+            told = self.tell_model(status, policy.capabilities, headers.get("channel_id"), policy.kind == OWNER,
+                                   headers.get("channel_kind") == "dm")
             if self.hold_for_pick(task_id, task_text, status, err):
                 rec = {"task": task_id, "status": "held", "tier": headers["access_tier"], "card": "model-refused"}
                 with open(metrics_path, "a") as f:
