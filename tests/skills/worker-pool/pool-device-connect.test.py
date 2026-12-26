@@ -1227,5 +1227,297 @@ class Resend(CardsBase):
                          (1, "other_card", "skills/agent-cards/scripts/cards.py reply", []))
 
 
+class Link(Resend):
+    """A worker with no agent of its own: the owner is asked once, by a card whose button starts the flow."""
+
+    def invite(self, **kw):
+        kw.setdefault("cards", self.sink)
+        return dc.invite(W, label="reviewer", display_name="Reviewer", worker_label="Reviewer", workspace=self.ws,
+                         vault=self.vault, clock=self.backend.clock, **kw)
+
+    def test_the_link_card_asks_without_starting_a_device_flow(self):
+        self.assertEqual(self.invite(), {"status": "invited", "label": "reviewer", "card": True})
+        (card,) = self.actions.cards()
+        self.assertEqual((card["state"], card["header"]["title"], card["header"]["status"]),
+                         ("pending", "Reviewer", {"label": "No agent of its own"}))
+        (button,) = card["buttons"]
+        self.assertEqual((button["kind"], button["reply"], button["disabled"]),
+                         ("reply", "Give Reviewer its own agent", False))
+        self.assertEqual(button["command"], dc.ac.reply(dc.CARD_KIND, W, dc.RESEND))
+        self.assertNotIn("url", button)
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["state"], rec["label"], rec["own_dirs"], rec["event_id"]),
+                         ("invited", "reviewer", True, "$card1"))
+        self.assertNotIn("expires_at", rec)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(C.worker_identities(W, self.ws), [], "nothing is saved by asking")
+
+    def test_a_worker_is_asked_once_and_an_open_or_finished_approval_is_left_alone(self):
+        self.invite()
+        again = self.invite()
+        self.assertEqual(again["status"], "skipped")
+        self.assertIn("already has a card", again["why"])
+        self.assertEqual(len(self.actions.calls), 1)
+        for state, said in (("done", "already has its own agent"), ("pending", "still works")):
+            dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "state": state,
+                                         "expires_at": self.backend.clock() + 600})
+            self.assertIn(said, self.invite()["why"])
+        self.assertEqual(len(self.actions.calls), 1)
+
+    def test_the_card_s_button_starts_the_flow_creation_runs_on_the_worker_s_own_folders(self):
+        self.invite()
+        rc, out, spawned = self.reply(dc.link_text("Reviewer"))
+        self.assertEqual((rc, out), (0, {"status": "started"}))
+        argv = spawned[0]
+        self.assertEqual(argv[argv.index("add") + 1:argv.index("add") + 5], [W, "--device-flow", "--label", "reviewer"])
+        self.assertIn("Reviewer", argv)
+        self.assertNotIn("--shared-dirs", argv)
+        self.assertEqual(dc.read_record(self.ws, W)["state"], "resending")
+
+    def test_only_the_owner_s_click_on_the_link_card_starts_anything(self):
+        self.invite()
+        for kw in ({"tier": "team"}, {"user": "@someone:alpha-fixture.net"}, {"kind": "room"},
+                   {"reply_to": "$forged-by-a-member"}):
+            rc, out, spawned = self.reply(dc.link_text("Reviewer"), **kw)
+            self.assertEqual((rc, out["status"], spawned), (1, "forged_or_stale_click", []), kw)
+        self.assertEqual(dc.read_record(self.ws, W)["state"], "invited")
+
+    def test_with_no_card_the_owner_is_asked_in_text(self):
+        refused = dc.CardSink(FakeActions(refuse=True).execute, DM, self.ws)
+        out = self.invite(cards=refused, deliver=self.sent.append)
+        self.assertEqual(out, {"status": "invited", "label": "reviewer", "card": False})
+        (note,) = self.sent
+        self.assertIn("has no agent of its own", note)
+        self.assertIn("Ask me to link Reviewer", note)
+        self.assertNotIn("event_id", dc.read_record(self.ws, W))
+
+    def test_the_core_s_own_card_surface_is_the_default_and_a_card_that_cannot_be_built_is_said_in_text(self):
+        with unittest.mock.patch.object(dc, "default_cards", lambda workspace, core, vault=None: self.sink):
+            out = dc.invite(W, label="reviewer", worker_label="Reviewer", workspace=self.ws, vault=self.vault)
+        self.assertEqual((out["card"], len(self.actions.calls)), (True, 1))
+        dc.record_path(self.ws, W).unlink()
+
+        class Broken:
+            room = DM
+
+            def show(self, *a, **k):
+                raise dc.ac.CardError("no card")
+        out = self.invite(cards=Broken(), deliver=self.sent.append)
+        self.assertEqual((out["card"], len(self.sent)), (False, 1))
+
+    def test_a_worker_that_cannot_be_asked_is_reported_and_the_others_still_are(self):
+        import pool_identity_request as pir
+
+        def invite(worker, **kw):
+            raise dc.pp.ProvisionError("no core lane")
+        (row,) = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual((row["status"], row["why"]), ("skipped", "ProvisionError: no core lane"))
+        self.assertEqual(dc.read_record(self.ws, W), {})
+
+    def test_with_every_worker_linked_there_is_nothing_to_ask(self):
+        import pool_identity_request as pir
+        self.connect(ConnectFake(self.backend))
+        self.assertEqual((pir.unlinked(self.ws), pir.link_prompt(self.ws)), ([], ""))
+        out = []
+        with unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 0)
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link"]), 0)
+        self.assertEqual(out, ["every live pool worker has an agent of its own"] * 2)
+
+    def test_unlinked_lists_live_workers_with_no_identity_row_and_the_prompt_is_one_line(self):
+        import pool_identity_request as pir
+        other, gone = "ab" * 16, "cd" * 16
+        roster = json.loads((self.ws / "state" / "roster.json").read_text())
+        roster["workers"].update({other: {"state": "live", "label": "Builder"}, gone: {"state": "retired"}})
+        (self.ws / "state" / "roster.json").write_text(json.dumps(roster))
+        self.assertEqual(pir.unlinked(self.ws), [{"worker": W, "label": "Reviewer", "link": ""},
+                                                 {"worker": other, "label": "Builder", "link": ""}])
+        line = pir.link_prompt(self.ws)
+        self.assertNotIn("\n", line)
+        self.assertIn("2 pool worker(s) have no agent of their own (Reviewer, Builder)", line)
+        self.assertIn("pool_identity.py link --missing", line)
+        seen = []
+
+        def invite(worker, **kw):
+            seen.append((worker, kw["label"], kw["worker_label"]))
+            return dc.invite(worker, cards=self.sink, **kw)
+        rows = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual([(r["label"], r["status"], r.get("card")) for r in rows],
+                         [("Reviewer", "invited", True), ("Builder", "invited", True)])
+        self.assertEqual(seen, [(W, "reviewer", "Reviewer"), (other, "builder", "Builder")])
+        self.assertEqual([r["link"] for r in pir.unlinked(self.ws)], ["invited", "invited"])
+        again = pir.invite_unlinked(self.ws, invite=invite)
+        self.assertEqual([r["status"] for r in again], ["skipped", "skipped"])
+        self.assertEqual(len(self.actions.calls), 2, "a worker already asked gets no second card")
+        self.connect(ConnectFake(self.backend))
+        self.assertEqual([r["worker"] for r in pir.unlinked(self.ws)], [other])
+
+    def test_an_expired_approval_reads_as_expired_and_is_not_asked_again(self):
+        import pool_identity_request as pir
+        self.expire()
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "expired")
+        rows = pir.invite_unlinked(self.ws, invite=lambda *a, **k: self.fail("asked again"))
+        self.assertEqual((rows[0]["status"], rows[0]["why"]), ("skipped", "already asked (expired)"))
+        # A flow that died while its link was open left "pending": past its expiry it reads as expired too.
+        dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "state": "pending", "expires_at": time.time() - 5})
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "expired")
+        dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "expires_at": time.time() + 600})
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "pending")
+
+    def test_two_workers_of_one_name_are_asked_for_two_different_agents(self):
+        import pool_identity_request as pir
+        twin = "ef" * 16
+        roster = json.loads((self.ws / "state" / "roster.json").read_text())
+        roster["workers"][twin] = {"state": "live", "label": "Reviewer"}
+        (self.ws / "state" / "roster.json").write_text(json.dumps(roster))
+        rows = pir.invite_unlinked(self.ws, invite=lambda worker, **kw: dc.invite(worker, cards=self.sink, **kw))
+        self.assertEqual([r["agent"] for r in rows], ["reviewer", "reviewer-2"])
+
+    def test_the_link_verb_lists_asks_by_card_and_starts_one_worker_s_flow(self):
+        import pool_identity_request as pir
+        out = []
+
+        def run(*argv):
+            out.clear()
+            with unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+                return pool_identity.main(["--workspace", str(self.ws), "link", *argv])
+        self.assertEqual(run(), 0)
+        self.assertEqual(out[0], "Reviewer: no agent of its own")
+        self.assertIn("link --missing", out[-1])
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: {"status": "invited", "label": kw["label"],
+                                                                         "card": True}):
+            self.assertEqual(run("--missing"), 0)
+        self.assertEqual(out, ["Reviewer: card sent"])
+        asked = []
+        with unittest.mock.patch.object(pir, "request", lambda ws, wid, label, **kw: asked.append((wid, label)) or
+                                        {"status": "requested", "label": "reviewer", "until": "10:15"}):
+            self.assertEqual(run("Reviewer"), 0)
+        self.assertEqual(asked, [(W, "Reviewer")])
+        self.assertIn('requested (link expires 10:15; agent "reviewer")', out[0])
+        with unittest.mock.patch.object(pir, "request", lambda *a, **kw: {"status": "skipped", "why": "no owner DM"}):
+            self.assertEqual(run("Reviewer"), 1)
+        with self.assertRaises(SystemExit):
+            run("Reviewer", "--missing")
+
+
+def dead_pid() -> int:
+    """The pid of a process that has exited: an interrupted run's."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+class LinkDelivery(CardsBase):
+    """An invite counts as sent only once the owner can see it: a registered card or a queued note."""
+
+    invite = Link.invite
+
+    refused = property(lambda self: dc.CardSink(FakeActions(refuse=True).execute, DM, self.ws))
+
+    def no_note(self, text):
+        raise OSError("results folder is read-only")
+
+    def test_a_failed_text_note_leaves_the_invite_pending_and_the_next_pass_delivers_it(self):
+        import pool_identity_request as pir
+        out = self.invite(cards=self.refused, deliver=self.no_note)
+        self.assertEqual(out, {"status": "undelivered", "label": "reviewer",
+                               "why": "the note was not queued (OSError)"})
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["state"], rec["delivery"]), ("invited", "pending"))
+        self.assertTrue(dc.undelivered(rec))
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "undelivered")
+        # The next pass delivers the same invite: the same agent label, now a registered card.
+        (row,) = pir.invite_unlinked(self.ws, invite=lambda worker, **kw: dc.invite(
+            worker, cards=self.sink, **{**kw, "label": "other"}))
+        self.assertEqual((row["status"], row["agent"], row["card"]), ("invited", "reviewer", True))
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["event_id"], rec["label"]), ("card", "$card1", "reviewer"))
+        self.assertNotIn("delivery_pid", rec)
+        self.assertEqual(pir.unlinked(self.ws)[0]["link"], "invited")
+        self.assertEqual(self.invite()["status"], "skipped", "a delivered invite is not sent again")
+        self.assertEqual(len(self.actions.calls), 1)
+
+    def test_an_interrupted_run_between_record_and_delivery_is_delivered_by_the_next_pass(self):
+        class Interrupted(BaseException):
+            pass
+
+        class Dies:
+            room = DM
+
+            def show(self, *a, **k):
+                raise Interrupted()
+        with self.assertRaises(Interrupted):
+            self.invite(cards=Dies())
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["delivery_pid"]), ("pending", os.getpid()))
+        # While that attempt may still be running, a second pass leaves it alone.
+        again = self.invite()
+        self.assertEqual(again["status"], "skipped")
+        self.assertIn("already on its way", again["why"])
+        self.assertEqual(self.actions.calls, [])
+        # Its process gone, the next pass delivers the same invite, with the same card operation id.
+        dc.write_record(self.ws, W, {**rec, "delivery_pid": dead_pid()})
+        self.assertEqual(self.invite(), {"status": "invited", "label": "reviewer", "card": True})
+        (call,) = self.actions.calls
+        self.assertEqual(call["operation_id"], f"{dc.CARD_KIND}:{W}:{rec['invite_id']}:invited")
+        self.assertEqual(dc.read_record(self.ws, W)["delivery"], "card")
+
+    def test_an_attempt_older_than_the_stale_window_is_retried_even_with_its_process_unknown(self):
+        self.invite(cards=self.refused, deliver=self.no_note)
+        rec = dc.read_record(self.ws, W)
+        dc.write_record(self.ws, W, {**rec, "delivery_at": self.backend.clock(), "delivery_pid": None})
+        self.assertEqual(self.invite()["status"], "skipped", "a fresh attempt of unknown process is live")
+        dc.write_record(self.ws, W, {**rec, "delivery_at": self.backend.clock() - dc.RESEND_STALE_S - 1,
+                                     "delivery_pid": None})
+        self.assertEqual(self.invite()["card"], True)
+
+    def test_a_card_whose_button_cannot_be_registered_falls_back_to_the_text_note(self):
+        for broken in (lambda *a, **k: False, unittest.mock.Mock(side_effect=OSError("disk full"))):
+            dc.record_path(self.ws, W).unlink(missing_ok=True)
+            self.sent.clear()
+            with unittest.mock.patch.object(dc.issued_cards, "record", broken):
+                out = self.invite(deliver=self.sent.append)
+            self.assertEqual(out, {"status": "invited", "label": "reviewer", "card": False})
+            (note,) = self.sent
+            self.assertIn("Ask me to link Reviewer", note)
+            rec = dc.read_record(self.ws, W)
+            self.assertEqual(rec["delivery"], "note")
+            self.assertNotIn("event_id", rec)
+
+    def test_the_ordinary_card_sender_still_counts_a_posted_card_whose_button_was_not_recorded(self):
+        with unittest.mock.patch.object(dc.issued_cards, "record", lambda *a, **k: False):
+            self.assertEqual(self.sink.show(*dc.link_card(W, "Reviewer", "reviewer", server="", subtitle=""), "op"),
+                             "$card1")
+            self.assertEqual(self.sink.show(*dc.link_card(W, "Reviewer", "reviewer", server="", subtitle=""), "op2",
+                                            registered=True), "")
+
+    def test_the_queued_note_s_name_is_kept_and_a_late_finish_does_not_overwrite_a_newer_attempt(self):
+        self.invite(cards=self.refused, deliver=lambda text: "worker-connect-1.txt")
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["note"]), ("note", "worker-connect-1.txt"))
+        dc.record_path(self.ws, W).unlink()
+
+        def overtaken(text):  # another pass took the invite over while this note was being queued
+            dc.write_record(self.ws, W, {**dc.read_record(self.ws, W), "delivery_at": 1.0})
+            return "worker-connect-2.txt"
+        self.invite(cards=self.refused, deliver=overtaken)
+        rec = dc.read_record(self.ws, W)
+        self.assertEqual((rec["delivery"], rec["delivery_at"]), ("pending", 1.0))
+
+    def test_the_link_verb_says_an_undelivered_invite_and_exits_non_zero(self):
+        out = []
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: {
+                "status": "undelivered", "label": kw["label"], "why": "the note was not queued (OSError)"}), \
+                unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 1)
+        self.assertEqual(out, ["Reviewer: not delivered (the note was not queued (OSError)); run this again to retry"])
+        out.clear()
+        skipped = {"status": "skipped", "why": "no core lane"}
+        with unittest.mock.patch.object(dc, "invite", lambda worker, **kw: skipped), \
+                unittest.mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertEqual(pool_identity.main(["--workspace", str(self.ws), "link", "--missing"]), 0)
+        self.assertEqual(out, ["Reviewer: skipped (no core lane)"])
+
+
 if __name__ == "__main__":
     unittest.main()

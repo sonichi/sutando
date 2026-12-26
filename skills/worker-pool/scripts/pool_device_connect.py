@@ -294,6 +294,35 @@ def expired_card(worker: str, worker_label: str, label: str, expires_at: float, 
                                       f"at {until}; nothing was set up. Ask me for a new link."))
 
 
+def link_text(worker_label: str) -> str:
+    """What the owner's click on a link card says."""
+    return f"Give {worker_label} its own agent"
+
+
+def link_note(worker_label: str, label: str) -> str:
+    """The owner's DM when no link card can be posted: what is missing and what to ask for."""
+    worker_label, label = _md(worker_label), _md(label)
+    return (f"[dm-only]\n**Your worker {worker_label} has no agent of its own**\n\nIt answers through your main "
+            f"agent, or not at all in rooms. Ask me to link {worker_label} and I send you an approval link for "
+            f"its own agent, \"{label}\".")
+
+
+def link_card(worker: str, worker_label: str, label: str, *, server: str, subtitle: str) -> tuple:
+    """(body, card) for a worker with no agent of its own: one tap starts the approval flow creation runs."""
+    return ac.build(card_id(worker, server), "pending", title=worker_label, subtitle=subtitle,
+                    avatar_=ac.avatar(seed=label), status="No agent of its own",
+                    text=f"{worker_label} has no agent of its own, so it answers through your main agent, or "
+                         "not at all in rooms. With its own agent it works in rooms as itself.",
+                    fields=[{"label": "Agent", "value": label}] + ([{"label": "Server", "value": server}]
+                                                                    if server else []),
+                    buttons=[ac.button(link_text(worker_label), "reply", style="primary",
+                                       reply=link_text(worker_label), command=ac.reply(CARD_KIND, worker, RESEND),
+                                       disabled=False)],
+                    note="You get an approval link that works for 15 minutes.", note_tone="dim",
+                    body=ac.body_line(f"Pool worker {worker_label} has no agent of its own. Ask me to link "
+                                      f"{worker_label} for an approval link."))
+
+
 @dataclass
 class CardSink:
     """Approval cards in the owner's checked DM, posted as the core's own agent on connection `lane`;
@@ -304,8 +333,10 @@ class CardSink:
     workspace: Optional[Path] = None
     lane: str = ""
 
-    def show(self, body: str, card: dict, operation_id: str, previous: str = "") -> str:
-        """The event now showing `card`; "" when it could not be posted (the caller sends the text)."""
+    def show(self, body: str, card: dict, operation_id: str, previous: str = "", *, registered: bool = False) -> str:
+        """The event now showing `card`; "" when it could not be posted (the caller sends the text). With
+        `registered`, also "" when the posted card's buttons could not be recorded: a card whose only use is
+        its button is not shown until a click on it can act."""
         try:
             if previous:
                 eid = ac.update_card(self.execute, self.room, previous, body, card, operation_id=operation_id,
@@ -314,12 +345,14 @@ class CardSink:
                 eid = ac.send_card(self.execute, self.room, body, card, operation_id=operation_id, owner_dm=self.room)
         except (ac.CardError, pp.ProvisionError, pp.TransportError):
             return ""
+        kept = False
         if self.workspace is not None:
             try:
-                issued_cards.record(self.workspace, eid, card, room=self.room, lane=self.lane, handler=CARD_HANDLER)
+                kept = issued_cards.record(self.workspace, eid, card, room=self.room, lane=self.lane,
+                                           handler=CARD_HANDLER)
             except OSError:
                 pass  # unrecorded, the card's own buttons do nothing; the flow itself still completes
-        return eid
+        return "" if registered and not kept else eid
 
 
 def default_cards(workspace: Optional[Path], core: dict, vault=None, request=None) -> Optional[CardSink]:
@@ -364,6 +397,11 @@ def _record_lock(workspace: Optional[Path], worker: str):
 
 RESEND_STALE_S = 15 * 60
 WITHDRAWN, RETIRED_AFTER_APPROVAL = "withdrawn", "retired_after_approval"
+# A link card was posted and no device flow has started: its button starts one (`resend`).
+INVITED = "invited"
+# An invite's `delivery`: PENDING until its card is posted and registered ("card") or its note queued ("note");
+# the next `invite` delivers a PENDING one whose attempt stopped, with the same card operation id.
+PENDING, CARD, NOTE = "pending", "card", "note"
 
 
 def withdrawn_note(worker_label: str, label: str) -> str:
@@ -542,6 +580,86 @@ def resend_failed(workspace: Optional[Path], worker: str, resend_id: str, why: s
     send(f"[dm-only]\nI couldn't make a new approval link for {who}: {why}. Tap \"{resend_text(who)}\" on the "
          "card to try again.")
     return True
+
+
+def _delivery_live(rec: dict, now: float) -> bool:
+    """Whether a pending invite's delivery attempt may still be running: younger than RESEND_STALE_S and,
+    when its process is known, that process still alive. An interrupted attempt is free to be retried."""
+    if now - float(rec.get("delivery_at") or 0) > RESEND_STALE_S:
+        return False
+    pid = rec.get("delivery_pid")
+    return not isinstance(pid, int) or _alive(pid)
+
+
+def undelivered(rec: dict) -> bool:
+    """An invite recorded but not yet shown to the owner (no registered card, no queued note)."""
+    return rec.get("state") == INVITED and rec.get("delivery") == PENDING
+
+
+def invite(worker: str, *, label: str, display_name: str = "", worker_label: str = "",
+           workspace: Optional[Path] = None, vault=None, lane: Optional[str] = None,
+           deliver: Optional[Callable[[str], object]] = None, cards: Optional[CardSink] = None,
+           clock=time.time) -> dict:
+    """Ask the owner to give `worker` its own agent, without starting a device flow: a link card in their
+    DM whose one button starts the flow `resend` runs (the text note when no card can be posted).
+    The invite is recorded as PENDING first and marked delivered only once the card is posted and its button
+    registered, or the note is queued; an invite left PENDING (a failed note, an interrupted run) is
+    delivered again by a later call, with the same label and card operation id.
+    {status: invited, label, card} once delivered, {status: undelivered, label, why} when neither the card nor
+    the note got through (a later call retries), and {status: skipped, why} for a worker already asked or
+    with an approval record, so an open or finished approval is left alone."""
+    core = pp.core_lane(workspace, lane)
+    server, who = str(core.get("server") or ""), worker_label or worker
+    with _record_lock(workspace, worker):
+        rec, now = read_record(workspace, worker), clock()
+        if rec.get("label") and not (undelivered(rec) and not _delivery_live(rec, now)):
+            if undelivered(rec):
+                return {"status": "skipped", "why": f"an invite for {rec.get('worker_label') or who} "
+                                                    "is already on its way to your DM"}
+            return {"status": "skipped", "why": _why_not(worker, rec, now)
+                    or f"{rec.get('worker_label') or who} already has a card to get a link from"}
+        if rec.get("label"):  # a pending invite whose attempt stopped: the same invite, delivered again
+            record = {**rec, "delivery_at": now, "delivery_pid": os.getpid()}
+        else:
+            record = {"label": label, "display_name": display_name, "worker_label": who, "rotate": False,
+                      "lane": core.get("instance"), "server": server, "own_dirs": True, "state": INVITED,
+                      "invited_at": now, "invite_id": secrets.token_hex(6), "delivery": PENDING,
+                      "delivery_at": now, "delivery_pid": os.getpid()}
+        write_record(workspace, worker, record)
+    label, who = str(record["label"]), str(record.get("worker_label") or who)
+    attempt = record["delivery_at"]
+
+    def delivered(how: dict) -> None:
+        with _record_lock(workspace, worker):
+            now_rec = read_record(workspace, worker)
+            if undelivered(now_rec) and now_rec.get("delivery_at") == attempt:
+                done = {**now_rec, **how}
+                done.pop("delivery_pid", None)
+                write_record(workspace, worker, done)
+
+    if cards is None and deliver is None:
+        cards = default_cards(workspace, core, vault)
+    shown = ""
+    if cards is not None:
+        try:
+            shown = cards.show(*link_card(worker, who, label, server=server or str(record.get("server") or ""),
+                                          subtitle=worker_subtitle(workspace, worker)),
+                               f"{CARD_KIND}:{worker}:{record.get('invite_id') or 'invite'}:{INVITED}",
+                               registered=True)
+        except (ac.CardError, OSError):
+            shown = ""
+    if shown:
+        delivered({"delivery": CARD, "room": cards.room, "event_id": shown})
+        return {"status": INVITED, "label": label, "card": True}
+    try:
+        queued = (deliver or (lambda text: send_to_owner(workspace or connections._workspace(None), text)))(
+            link_note(who, label))
+    except OSError as e:
+        # Still PENDING with no live attempt: the next `link --missing` delivers it again.
+        delivered({"delivery_at": 0})
+        return {"status": "undelivered", "label": label, "why": f"the note was not queued ({type(e).__name__})"}
+    delivered({"delivery": NOTE, **({"note": queued} if isinstance(queued, str) and queued else {})})
+    return {"status": INVITED, "label": label, "card": False}
 
 
 def connect(worker: str, *, label: str, display_name: str = "", worker_label: str = "", rotate: bool = False,
