@@ -285,6 +285,17 @@ class TestBeeActions(unittest.TestCase):
         self.assertEqual(self._run_room("post-room", "hi", env=env)[0], 0)
         self.assertEqual(_Server.calls[-1]["body"]["room_id"], "!found:stub")
 
+    def test_a_creation_that_did_not_end_well_keeps_the_room_that_was_stored(self):
+        stored = Path(self.tmpdir.name) / "bee-room.json"
+        for who, unsure in (("@refused:stub", False), ("@noroom:stub", True)):
+            self._run_room("register-room", "--room", "!mine:stub")
+            with self.subTest(who):
+                self.assertNotEqual(self._run_room("register-room", "--invite", who)[0], 0)
+                got = json.loads(stored.read_text())
+                self.assertEqual((got["room_id"], got.get("unsure", False)), ("!mine:stub", unsure))
+                self.assertEqual(self._run_room("post-room", "hi")[0], 0)
+                self.assertEqual(_Server.calls[-1]["body"]["room_id"], "!mine:stub")
+
     def test_a_room_that_was_refused_may_be_asked_for_again(self):
         rcs = [self._run_room("post-room", "hi", env={"BEE_ROOM_OWNER": who})[0] for who in ("@refused:stub", "@owner:stub")]
         self.assertEqual(rcs, [1, 0])
