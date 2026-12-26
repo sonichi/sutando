@@ -5,12 +5,12 @@
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # 5 and 7 always mean that nothing was typed.
-# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed, or no input box seen (refused)
+# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed, no input box seen, its cursor elsewhere, or the pane changed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld, and it may still stand there: after the write the composer does not hold exactly it, or
 #   the pane no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
 # · 10 line typed, Enter withheld or not seen taken, the line removed again
-# · 11 nothing typed: a question or a menu stands in the composer's place or below it, or the cursor is not in it (claude), or with the same flags or
+# · 11 nothing typed: a question or a menu stands in the composer's place or below it, or with the same flags or
 #   --only-while a line that Claude Code is not known to draw there · 12 --only-while failed, and nothing of the line stands there
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0, also when it is empty), else leaves
 #   all and says why (5).
@@ -62,7 +62,7 @@ CAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed — prompt unkn
 PENDING="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")"; PRC=$?
 # A question or a menu takes the input box's place, and its caret row reads like typed text: never told as such.
 stands() { printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" what-stands --runtime "$RUNTIME" --width "${WIDTH:-0}"; }
-a_question() { echo "tmux-send-line: a question or a menu is open on the screen — not sent" >&2; exit 11; }
+a_question() { echo "tmux-send-line: not sent: a question or a menu is open on the screen" >&2; exit 11; }
 # Exit 3 = no prompt line for this runtime: UNKNOWN, not "empty composer". Only a caller
 # that asked for the composer guard is refused; a plain delivery to a pane that never had
 # a CLI prompt (a shell, a pager) is unaffected and still sends.
@@ -169,7 +169,7 @@ STRICT=""; BELOW=dialog; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
 [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1 BELOW=known
 refused() {  # nothing was typed: the exit says what stood in the way
   echo "tmux-send-line: not sent: $WHY" >&2
-  case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread) exit 7 ;; *) exit 11 ;; esac
+  case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread|away|moved) exit 7 ;; *) exit 11 ;; esac
 }
 if [ -n "$DRY" ]; then
   if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" "$BELOW" "$LIMIT" || refused; fi

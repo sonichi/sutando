@@ -114,7 +114,7 @@ done
 for f in "TMUX_PANE_TEXT_AFTER=${STOPPED_PANE/❯ \\n/❯ cont\\n}  ╭ Select a model ╮\n  › 1. Opus\n|dialog below the prompt" \
          "TMUX_CURSOR_Y=6|cursor off the prompt row" "TMUX_IN_MODE=1|the operator is in copy mode" "TMUX_PANE_ID_AFTER=%9|another pane in front" "TMUX_PANE_ID=|pane unknown before the write"; do
   rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ cont\\n}" "${f%%|*}" -- --refuse-if-pending --require-stopped)
-  case "$rc" in 11|125) true ;; *) false ;; esac && [ "$(bspaces)" = 0 ] && ok "U7 ${f##*|} → the partial draft is left, nothing sent ($rc)" || fail "U7 ${f##*|}" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
+  case "$rc" in 7|11|125) true ;; *) false ;; esac && [ "$(bspaces)" = 0 ] && ok "U7 ${f##*|} → the partial draft is left, nothing sent ($rc)" || fail "U7 ${f##*|}" "rc=$rc bs=$(bspaces) $(cat "$T/err")"
 done
 start=$SECONDS; rc=$(fk PANEKEYS_LITERAL_RC=125 TMUX_HANG_LATER_CAPTURE=1 TMUX_PANE_TEXT="$STOPPED_PANE" -- --refuse-if-pending --require-stopped)
 [ "$rc" = 125 ] && [ "$(bspaces)" = 0 ] && [ $((SECONDS - start)) -lt 20 ] && ok "U6 a server that does not answer the re-read → bounded, nothing touched, 125" || fail "U6" "rc=$rc bs=$(bspaces) took $((SECONDS - start))s"
