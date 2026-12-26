@@ -262,7 +262,7 @@ class VaultPushLag(unittest.TestCase):
         self.declare()
         self.assertTrue(declared())
 
-    def test_the_shipped_crons_entry_changes_no_state_once_the_sync_stops_running(self):
+    def test_the_shipped_crons_entry_changes_no_state_once_downloads_stop(self):
         def states():
             self.launchd = (113, "")
             none = [self.run_check(OFF), self.run_check(SHIPPED)]
@@ -283,9 +283,16 @@ class VaultPushLag(unittest.TestCase):
         self.assertEqual([s["status"] for s in without],
                          ["ok", "ok", "warn", "ok", "warn", "ok", "ok", "warn", "warn", "warn"])
 
-    def test_a_crons_entry_counts_while_the_sync_is_seen_to_run(self):
-        self.declare()
+    def test_a_recent_download_never_silences_a_job_that_is_not_loaded(self):
         self.install_job(loaded=False)
+        self.fetched(hours=0)
+        without = [self.run_check(v) for v in (ON, SHIPPED)]
+        self.declare()
+        self.assertEqual([self.run_check(v) for v in (ON, SHIPPED)], without)
+        self.assertEqual([s["status"] for s in without], ["warn", "warn"])
+
+    def test_a_crons_entry_counts_while_downloads_are_seen_and_no_job_is_installed(self):
+        self.declare()
         self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
         self.commit(hours=72)
         self.assertIn("1 commit(s) unpushed", self.run_check(SHIPPED)["detail"])
@@ -300,11 +307,23 @@ class VaultPushLag(unittest.TestCase):
     def test_refused_backups_warn_though_nothing_was_committed_and_the_fetch_is_fresh(self):
         self.install_job()
         count = self.ws / ".git" / "sutando-push-failures"
-        for text, status in (("2\n", "ok"), ("3\n", "warn"), ("5700\n", "warn"), ("", "ok"), ("x", "ok")):
+        for text, status in (("2\n", "ok"), ("3\n", "warn"), ("5700\n", "warn")):
             count.write_text(text)
             self.assertEqual(self.run_check(SHIPPED)["status"], status, text)
         count.write_text("5700\n")
         self.assertIn("the last 5700 workspace backups were refused or failed", self.run_check(SHIPPED)["detail"])
+
+    def test_a_count_that_cannot_be_read_is_not_zero(self):
+        self.install_job()
+        count = self.ws / ".git" / "sutando-push-failures"
+        for corrupt in (b"", b"x\n", b"\xff\xfe"):
+            count.write_bytes(corrupt)
+            got = self.run_check(SHIPPED)
+            self.assertEqual((got["status"], "could not read how many" in got["detail"]), ("warn", True), corrupt)
+        count.unlink()
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+        count.mkdir()
+        self.assertIn("could not read how many", self.run_check(SHIPPED)["detail"])
 
     def test_the_count_is_read_from_the_file_the_sync_writes(self):
         self.assertIn("/sutando-push-failures", (REPO / "scripts" / "sync-workspace.sh").read_text())

@@ -2947,6 +2947,7 @@ def _vault_sync_declared() -> bool:
 
 
 def _vault_fetched_lately() -> bool:
+    """A download into the workspace was seen; any git fetch moves it, so it is no proof the sync ran."""
     try:
         age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
     except OSError:
@@ -3012,9 +3013,14 @@ def _vault_push_problem() -> "str | None":
         return "could not read whether the workspace backup reached the vault (git failed)"
     try:
         refused = int((git_dir / "sutando-push-failures").read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         refused = 0
-    if refused >= VAULT_REFUSED_WARN_COUNT:
+    except (OSError, ValueError):
+        refused = None
+    if refused is None:
+        problems.append("could not read how many workspace backups were refused or failed; that count is kept only "
+                        "after a failure, so run bash scripts/sync-workspace.sh --push-only to see")
+    elif refused >= VAULT_REFUSED_WARN_COUNT:
         problems.append(f"the last {refused} workspace backups were refused or failed, so nothing new reaches the "
                         f"vault; run bash scripts/sync-workspace.sh --push-only to see why")
     if unpushed:
@@ -3051,13 +3057,14 @@ def check_memory_sync() -> dict:
     name = "memory-sync"
     vault = _resolved_vault()
     job = _vault_sync_job()
-    # An entry in crons.json counts only while the sync is seen to run, and never against the
-    # owner's own "off"; a loaded job counts even then, because backups do leave this host.
-    scheduled = job == "on" or (not vault.get("_opted_out", True) and _vault_sync_declared()
-                                and _vault_fetched_lately())
-    stopped = None if scheduled else _vault_job_stopped(vault, job)
+    # First, so that no entry in crons.json and no recent download can hide an inactive job.
+    stopped = _vault_job_stopped(vault, job)
     if stopped:
         return {"name": name, "status": stopped[0], "detail": stopped[1]}
+    # An entry in crons.json never outranks the owner's own "off"; a loaded job does, because
+    # backups do leave this host.
+    scheduled = job == "on" or (not vault.get("_opted_out", True) and _vault_sync_declared()
+                                and _vault_fetched_lately())
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
