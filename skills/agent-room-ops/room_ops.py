@@ -69,12 +69,18 @@ KEY_HELP = "send an earlier one again, under the key its `again` named: the serv
 NO_LEDGER = "ROOM_OPS_NO_LEDGER"
 
 
-def _record(command, res):
+def _is_message(action, arguments):
+    """Whether an Action puts something into the room that a person reads there, as a message is read."""
+    return action == "room.question.ask" or action == "room.media.upload" and (arguments or {}).get("post") is True
+
+
+def _record(command, res, message=True):
     """Note what `command` sent in the turn ledger, so the Stop hook can see it.
 
     A send writes nothing to disk, so a turn that replies this way left no record anywhere and read as silence to
     `src/check-pending-tasks.sh`. Done goes by `ok`, not by an event id: the server's word is enough. An unknown end
-    is noted as one, with the flag that sends the same message again. Refused, held and not sent never are.
+    is noted as one, with the flag that sends the same one again. Refused, held and not sent never are. What is no
+    `message`, a page edit say, is noted as a change: it never counts as the turn's answer.
 
     Never raises: this is bookkeeping after a message that already went out, and the whole skill must keep working on
     an install where `src/` is not reachable.
@@ -86,12 +92,11 @@ def _record(command, res):
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         sys.path.insert(0, os.path.join(repo, "src"))
         import turn_ledger  # noqa: PLC0415 — optional, and only on the send path
-        if res.get("action") in turn_ledger.NOT_A_REPLY:
-            return
         key = str(res.get("again") or "").partition("same key: ")[2]
         if not key and res.get("verb") == "execute" and res.get("operation_id"):
             key = f"--operation-id {res['operation_id']}"
-        turn_ledger.record_send("room", res.get("room_id") or "", command=command, unknown=unknown,
+        turn_ledger.record_send("room" if message else turn_ledger.CHANGE, res.get("room_id") or "", command=command,
+                                unknown=unknown,
                                 again=key if key.startswith("--") or not key else f"--key {key}")
     except Exception:
         pass
@@ -452,7 +457,8 @@ def _run(argv):
                           no_task=a.no_task,
                           agent_mxid=a.agent_mxid, operation_id=a.operation_id)
         if a.verb == "execute":
-            _record("action execute", res)
+            message = _is_message(a.action, arguments)
+            _record("action execute" if message else a.action, res, message)
         # Unlike the older verbs, an Action that did not complete never exits 0.
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1

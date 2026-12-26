@@ -286,7 +286,9 @@ A `send` can also be `held`: it waits for an approval in s.space and runs once i
 With `--strict` (before the subcommand), `unknown` exits 3 and the other two 1; without it every one exits 0.
 
 A turn that ends while a message of its own is `unknown` is reminded once to look for it, never told to reply. When it
-is in the room, say so with `python3 src/turn_ledger.py no-send "it arrived"`, or make the task's result `[REPLIED]`.
+is in the room, record that with `python3 src/turn_ledger.py arrived '<room>'`; if it answered a task, that task's
+result is `[REPLIED]`. An `action execute` that changes something and posts nothing is reminded of by its operation id:
+ask with `action operation`, then `arrived <operation id>`, or run it again with the same `--operation-id`.
 
 `grant` makes a room **authoritative** (design-response-policy-v0.2 / #429): it writes
 the room's `space.ag2.policy` state event so its `authoritative`/`tiers`/`default_tier`
