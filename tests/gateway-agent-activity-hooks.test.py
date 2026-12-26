@@ -2069,7 +2069,7 @@ class Hooks(unittest.TestCase):
 
     ASK = {"channel_id": "!r:x", "source_message_id": "$ask", "channel_kind": "dm"}
 
-    def dropped(self, tid, messages=None, answer=None, **task):
+    def dropped(self, tid, messages=None, answer=None, worker="", **task):
         """The core takes `tid` up and goes quiet for good; the line its asker is left, or None. Each
         task has its own ask, written "$ask" by the tests: one message is only ever one task."""
         own = json.dumps("$ask-" + tid)
@@ -2078,7 +2078,7 @@ class Hooks(unittest.TestCase):
         served = json.loads(json.dumps(served).replace('"$ask"', own))
         fake, clock = self.held_in_queue(tid, **served)
         page = answer if answer is not None else {"messages": messages if messages is not None else [self.msg("$ask", 100, "@o:x")]}
-        if not isinstance(page, Exception):
+        if isinstance(page, dict):
             page = json.loads(json.dumps(page).replace('"$ask"', own))
         fake.answers["/v1/rooms/%21r%3Ax/messages"] = page
         self.row(tid, clock[0] + 12, "processing")
@@ -2087,7 +2087,7 @@ class Hooks(unittest.TestCase):
         self.beat(tid)
         self.assertEqual((gw.RESULTS_DIR / f"{tid}.txt").read_text(), gw.STALLED_RESULT, "failed either way")
         self.reads, self.gateway = [c for c in fake.calls if "/messages" in c[1]], fake
-        line = gw.RESULTS_DIR / f"proactive-dropped-{tid}.txt"
+        line = gw.RESULTS_DIR / gw.stamp_worker(f"proactive-dropped-{tid}.txt", worker)
         self.addCleanup(lambda: line.unlink(missing_ok=True))
         return line.read_text().replace(json.loads(own), "$ask") if line.exists() else None
 
@@ -2109,11 +2109,15 @@ class Hooks(unittest.TestCase):
 
     def test_a_dropped_ask_in_a_room_is_told_only_when_it_named_the_agent(self):
         elsewhere = [self.msg("$ask", 100, "@o:x"), self.msg("$b", 200, thread_root="$other"),
+                     self.msg("$other", 90, "@p:x"), self.msg("$d", 202, thread_root="$long-ago"),
                      self.msg("$c", 201, in_reply_to="$other")]
         room = {"channel_kind": "room"}
         self.assertIsNone(self.dropped("task-drop-room", elsewhere, **room))
         self.assertEqual(self.reads, [], "nobody waits on it, so nothing is read")
         self.assertIn("[thread: $ask]", self.dropped("task-drop-named", elsewhere, mentions_you=True, **room))
+        older = [*elsewhere, self.msg("$old", 80, "@o:x"), self.msg("$e", 203, in_reply_to="$old")]
+        self.assertIsNotNone(self.dropped("task-drop-older", older, mentions_you=True, **room),
+                             "an answer to what they wrote before it is not its answer")
         threaded = [self.msg("$ask", 100, "@o:x", thread_root="$top"), *elsewhere[1:]]
         self.assertIn("[thread: $top]", self.dropped("task-drop-thread", threaded, mentions_you=True,
                                                     thread_root="$top", **room))
@@ -2125,7 +2129,15 @@ class Hooks(unittest.TestCase):
                 ([ask, self.msg("$a", 200)], {}), ([ask, self.msg("$a", 200, thread_root="$other")], {}),
                 ([ask, self.msg("$a", 200)], room), ([ask, self.msg("$a", 200, in_reply_to="$ask")], room),
                 ([ask, self.msg("$a", 200, thread_root="$ask")], room),
-                ([ask, self.msg("$p", 150, "@o:x", thread_root="$ask"), self.msg("$a", 200, in_reply_to="$p")], room))):
+                ([ask, self.msg("$p", 150, "@o:x", thread_root="$ask"), self.msg("$a", 200, in_reply_to="$p")], room),
+                # Down a chain of replies, up one, and to a message this page does not hold.
+                ([self.msg("$a", 200, in_reply_to="$q"), self.msg("$q", 160, "@p:x", in_reply_to="$p"),
+                  self.msg("$p", 150, "@o:x", in_reply_to="$ask"), ask], room),
+                ([self.msg("$ask", 100, "@o:x", in_reply_to="$up"), self.msg("$a", 200, in_reply_to="$up"),
+                  self.msg("$up", 90, "@p:x")], room),
+                ([ask, self.msg("$a", 200, in_reply_to="$gone")], room),
+                # The asker's newer message, answered in place of this one.
+                ([ask, self.msg("$new", 150, "@o:x"), self.msg("$a", 200, in_reply_to="$new")], room))):
             with self.subTest(n=n):
                 self.assertIsNone(self.dropped(f"task-drop-said-{n}", messages, **task))
 
@@ -2140,6 +2152,36 @@ class Hooks(unittest.TestCase):
                 self.assertEqual(len(self.reads), 1)
         self.assertIsNone(self.dropped("task-drop-event", event_type="room.joined"), "nobody asked anything")
         self.assertIsNone(self.dropped("task-drop-unlinked", source_message_id=None), "no message to say it on")
+
+    def test_a_dropped_ask_far_back_in_a_busy_room_is_looked_for_page_by_page(self):
+        ask, room = self.msg("$ask", 100, "@o:x"), {"channel_kind": "room", "mentions_you": True}
+
+        def pages(*pages):
+            left = list(pages)
+            return lambda _payload: left.pop(0)
+        said, noise = self.msg("$a", 300, in_reply_to="$ask"), self.msg("$n", 400, "@p:x")
+        for n, (newest, want) in enumerate(((noise, True), (said, False))):
+            tid = f"task-drop-far-{n}"
+            own = json.loads(json.dumps([ask, newest]).replace('"$ask"', f'"$ask-{tid}"'))
+            line = self.dropped(tid, answer=pages({"messages": [own[1]], "cursor": "c 1"}, {"messages": [own[0]]}), **room)
+            self.assertEqual(line is not None, want)
+            self.assertEqual([c[1].partition("&before=")[2] for c in self.reads], ["", "c%201"])
+        endless = lambda _payload: {"messages": [noise], "cursor": "c"}
+        self.assertIsNone(self.dropped("task-drop-beyond", answer=endless, **room))
+        self.assertEqual(len(self.reads), gw.stalled_ask.PAGES, "it stops looking")
+
+    def test_a_workers_dropped_ask_is_told_by_that_workers_bridge_alone(self):
+        import worker_lane
+        worker = "0123456789abcdef0123456789abcdef"
+        with mock.patch.object(gw, "TASK_ADDRESSEE", lambda: worker):
+            self.assertIn(gw.stalled_ask.LINE, self.dropped("task-drop-worker", worker=worker))
+        name = Path(gw.stamp_worker("proactive-dropped-task-drop-worker.txt", worker))
+        self.assertFalse((gw.RESULTS_DIR / "proactive-dropped-task-drop-worker.txt").exists())
+        theirs = worker_lane.claim_gate(worker, workspace=gw.RESULTS_DIR.parent, route=gw._proactive_route)
+        self.assertTrue(theirs(gw.RESULTS_DIR / name))
+        from ag2_sparrow.proactive_routing import lane_claims_proactive
+        self.assertFalse(lane_claims_proactive(name), "the core's bridge leaves it")
+        self.assertTrue(lane_claims_proactive("proactive-dropped-task-drop-dm.txt"), "and sends its own")
 
     def test_a_dropped_ask_gets_no_line_while_the_agent_does_not_know_its_own_name(self):
         with mock.patch.object(gw.stalled_ask, "said_nothing_since",

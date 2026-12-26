@@ -5,7 +5,7 @@ Every doubt answers no: a line nobody needed is worse than the silence it replac
 from __future__ import annotations
 
 LINE = "I took this up but have no final answer on record. If you're still missing something, please ask again."
-PAGE = 100
+PAGE, PAGES = 200, 5        # how far back the ask is looked for: a stall is noticed up to two hours late
 
 
 def owes_line(headers: dict) -> bool:
@@ -15,21 +15,45 @@ def owes_line(headers: dict) -> bool:
     return headers.get("channel_kind") == "dm" and not headers.get("event_type")
 
 
+def _links(m: dict) -> list:
+    return [e for e in (m.get("in_reply_to"), m.get("thread_root")) if e]
+
+
+def _conversation(messages: list, ask: str, root: "str | None") -> set:
+    """Every message joined to the ask by replies and threads, followed both ways until none is added."""
+    near: dict = {}
+    for m in messages:
+        for e in _links(m):
+            near.setdefault(e, set()).add(m.get("event_id"))
+            near.setdefault(m.get("event_id"), set()).add(e)
+    seen, todo = set(), [e for e in (ask, root) if e]
+    while todo:
+        e = todo.pop()
+        if e not in seen:
+            seen.add(e)
+            todo.extend(near.get(e, ()))
+    return seen
+
+
 def said_nothing_since(messages, me: str, ask: str, root: "str | None", dm: bool) -> bool:
-    """True only when the page holds the ask and nothing of the agent's after it that could be its answer:
-    in a DM any post, in a room any post that is not plainly in another conversation."""
+    """True only when the messages hold the ask and nothing of the agent's after it that could be its answer.
+    In a DM any post could be. In a room, any but one plainly elsewhere: joined to another conversation, to
+    messages that are all here, and not to something the asker wrote since."""
     if not (me and ask and isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
         return False
-    asked = next((m.get("ts") for m in messages if m.get("event_id") == ask), None)
-    if type(asked) not in (int, float) or any(type(m.get("ts")) not in (int, float) for m in messages):
+    if any(type(m.get("ts")) not in (int, float) for m in messages):
         return False
-    here = {ask, root} - {None}
-    here |= {m.get("event_id") for m in messages if m.get("thread_root") in here}
+    by_id = {m.get("event_id"): m for m in messages}
+    if ask not in by_id:
+        return False
+    asker, asked = by_id[ask].get("sender"), by_id[ask]["ts"]
+    here = _conversation(messages, ask, root)
     for m in messages:
-        if m.get("sender") != me or m["ts"] < asked:
+        if m.get("sender") != me or m["ts"] < asked or m.get("event_id") == ask:
             continue
-        reply, thread = m.get("in_reply_to"), m.get("thread_root")
-        elsewhere = thread not in here if thread else bool(reply) and reply not in here
-        if dm or not elsewhere:
+        reply, links = m.get("in_reply_to"), _links(m)
+        if dm or not links or m.get("event_id") in here or (reply and reply not in by_id):
+            return False
+        if any(by_id[e].get("sender") == asker and by_id[e]["ts"] >= asked for e in links if e in by_id):
             return False
     return True

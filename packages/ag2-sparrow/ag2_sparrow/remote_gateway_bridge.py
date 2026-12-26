@@ -346,7 +346,7 @@ from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
                                 proactive_item_id,
-                                read_attachment, resolve_attachment_path)
+                                read_attachment, resolve_attachment_path, stamp_worker)
 from .proactive_routing import OWNER_NOTICE_PREFIX
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from .ag2space_links import room_link
@@ -7026,6 +7026,24 @@ def _queued_headers(tid: str) -> dict:
     return _headers_of(text)
 
 
+def _messages_back_to(room: str, ask: str) -> "list | None":
+    """The room's messages from now back to `ask`, or None when it is not within reach or a page is unusable."""
+    found, before = [], ""
+    for _ in range(stalled_ask.PAGES):
+        page = _req("GET", f"/v1/rooms/{urllib.parse.quote(room, safe='')}/messages?limit={stalled_ask.PAGE}"
+                    + (f"&before={urllib.parse.quote(before, safe='')}" if before else ""), timeout=10)
+        messages = page.get("messages") if isinstance(page, dict) else None
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            return None
+        found += messages
+        before = page.get("cursor")
+        if any(m.get("event_id") == ask for m in messages):
+            return found
+        if not (isinstance(before, str) and before):
+            return None
+    return None
+
+
 def _tell_dropped(tid: str, headers: dict) -> None:
     """Say on the ask that it has no final answer, once and best effort: a room that cannot be read, or
     one where the agent may have answered already, gets no line. The gateway posts no failed result's
@@ -7035,17 +7053,17 @@ def _tell_dropped(tid: str, headers: dict) -> None:
     if not (stalled_ask.owes_line(headers) and root and (_MATRIX_ROOM_RE.match(room) or is_bare_room(room))):
         return
     try:
-        page = _req("GET", f"/v1/rooms/{urllib.parse.quote(room, safe='')}/messages?limit={stalled_ask.PAGE}", timeout=10)
+        messages = _messages_back_to(room, ask)
     except (OSError, ValueError, http.client.HTTPException) as e:
         _log(f"task {tid}: its room could not be read ({diagnostics.describe(e)}) — the asker is not told")
         return
-    messages = page.get("messages") if isinstance(page, dict) else None
     if not stalled_ask.said_nothing_since(messages, _reenroll_identity(), ask, headers.get("thread_root"),
                                           headers.get("channel_kind") == "dm"):
         _log(f"task {tid}: the asker is not told — the room does not show the ask left without a word")
         return
-    name = RESULTS_DIR / f"proactive-dropped-{tid}.txt"
-    if _write_if_absent(name, f"[channel: {room}]\n[thread: {root}]\n{stalled_ask.LINE}\n"):
+    # Stamped as its own session's files are: an unstamped one is the core's bridge's to send, under its name.
+    name = stamp_worker(f"proactive-dropped-{tid}.txt", (TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else "") or "")
+    if _write_if_absent(RESULTS_DIR / name, f"[channel: {room}]\n[thread: {root}]\n{stalled_ask.LINE}\n"):
         _log(f"task {tid}: telling the asker there is no final answer")
         wake_outbound()
 
