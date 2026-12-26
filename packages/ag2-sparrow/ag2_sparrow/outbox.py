@@ -934,7 +934,7 @@ def park_unclaimed(root: Path, item_id: str, reason: str, reclaim_ttl_s: float =
                 _release_locked(Path(root), item_id, rec.drainer_id, force=True)
             if on_release is not None:
                 on_release(rec)
-        d.update(status="PARKED", reason=reason)
+        _park(d, reason)
         _write_item(Path(root), item_id, d)
         return True
 
@@ -1009,8 +1009,8 @@ class RetrySchedule:
             raise ValueError("minimum attempts must be a positive integer")
 
 
-# A reply sent under an id its server recognises: a resend cannot post it twice, so it outlasts a
-# long outage. Any other send keeps the short default.
+# A reply sent under an id its server keeps for days, or a message of the agent's own that provably never
+# left: a resend cannot post it twice, so it outlasts a long outage. Any other send keeps the short default.
 REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0, tried_time=True)
 # A reply that goes out this long after it was written says when that was.
 LATE_REPLY_AFTER_S = 3600.0
@@ -1103,7 +1103,7 @@ def retry_failed_locked(root: Path, item_id: str, now: float) -> None:
     d["attempts"] = int(d.get("attempts", 0)) + 1
     d.pop("dispatching", None)  # a definite refusal: nothing is in doubt, in this same write
     if _retry_exhausted(retry, now):
-        d.update(status="PARKED", reason="retry-window-exhausted")
+        _park(d, "retry-window-exhausted")
     _write_item(root, item_id, d)
 
 
@@ -1115,11 +1115,18 @@ def note_attempt(root: Path, item_id: str) -> int:
     return d["attempts"]
 
 
+def _park(d: dict, reason: str) -> None:
+    """The one way an item ends without a delivery. One that may have been posted never ends as not delivered,
+    whatever ended it; `ended_by` keeps that."""
+    if "maybe_posted" in d and reason != "outcome-unknown":
+        d["ended_by"], reason = reason, "outcome-unknown"
+    d.update(status="PARKED", reason=reason)
+
+
 def park_item(root: Path, item_id: str, reason: str = "") -> None:
     """One write: a parked item carries no dispatch mark, so no crash can leave it unmarked and live."""
     d = _read_item(Path(root), item_id)
-    d["status"] = "PARKED"
-    d["reason"] = reason
+    _park(d, reason)
     d.pop("dispatching", None)
     _write_item(Path(root), item_id, d)
 
@@ -1137,7 +1144,7 @@ def withdraw_unsent(root: Path, item_id: str, matches: Callable[[str], bool]) ->
             return not d.get("unreadable")
         if d.get("status") in ("PARKED", "DELIVERED"):
             return True                             # refused, or already out: nothing left to take back
-        if (d.get("status") not in ("READY", "QUEUED") or dispatch_unsettled(d)
+        if (d.get("status") not in ("READY", "QUEUED") or dispatch_unsettled(d) or "maybe_posted" in d
                 or read_delivery_claim(root, item_id) is not None):
             return False
         _item_path(root, item_id).unlink()
@@ -1331,6 +1338,59 @@ def note_block(root: Path, item_id: str, now: float) -> "tuple[int, float]":
     return count + 1, first
 
 
+# A repeat is safe only while the server still knows its key, which a restart of it ends: so soon, or not at all.
+REPEAT_WITHIN_S = 300.0
+
+
+def _running_clock() -> float:
+    """Seconds no clock change moves; they go on while the computer sleeps, and start again when it does.
+    On Linux only CLOCK_BOOTTIME counts the sleep, on a Mac CLOCK_MONOTONIC does."""
+    clock = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+    return time.monotonic() if clock is None else time.clock_gettime(clock)
+
+
+def repeat_mark(now: float) -> dict:
+    """The date `too_late_to_repeat` reads, on both clocks."""
+    return {"at": now, "running": _running_clock()}
+
+
+def date_older_tries(d: dict) -> bool:
+    """For an item written before unclear answers were dated, which `refusals` tells: what its failed tries met is not
+    known, so it may have been posted at the first. Whether `d` was changed."""
+    if "refusals" in d:
+        return False
+    d["refusals"], retry = 0, d.get("retry")
+    if isinstance(retry, dict) and retry.get("failures") and "maybe_posted" not in d:
+        d["maybe_posted"] = repeat_mark(retry.get("started_at"))
+    return True
+
+
+def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool, counted: bool = True) -> int:
+    """How often this item was refused by now, tries that never connected apart; `maybe_posted`: this answer leaves
+    open whether it was posted. The first such one is dated, and its date stays. Not `counted`: no refusal."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        count = d["refusals"] = int(d.get("refusals", 0)) + counted
+        if counted and count == 1 and isinstance(d.get("retry"), dict):
+            d["retry"]["failures"] = 0      # somebody answers now: the pauses are short again
+        if maybe_posted:
+            d.setdefault("maybe_posted", repeat_mark(now))
+        _write_item(Path(root), item_id, d)
+        return count
+
+
+def too_late_to_repeat(d: dict, now: float) -> bool:
+    """Whether an item that may have been posted must not go out again. Either clock says so, also one that was
+    set back or started again, and a date that cannot be read."""
+    if "maybe_posted" not in d:
+        return False
+    try:
+        gaps = now - d["maybe_posted"]["at"], _running_clock() - d["maybe_posted"]["running"]
+        return not all(0 <= gap <= REPEAT_WITHIN_S for gap in gaps)
+    except (TypeError, KeyError):
+        return True
+
+
 def list_items(root: Path, status: Optional[str] = None) -> list[dict]:
     """Every item record, newest id order, optionally filtered by status. A record that
     cannot be read or parsed is listed as PARKED `unreadable-item` by its file name; its
@@ -1417,7 +1477,11 @@ def requeue_item_with_epoch(root: Path, item_id: str, *, reset_attempts: bool = 
         if reset_attempts:
             d["attempts"] = 0
             d.pop("retry", None)
+            d["refusals"] = 0
+        d.setdefault("refusals", 0)     # a person asked: not an older item whose tries are dated
         d.pop("dispatching", None)  # the operator's resend is deliberate
+        d.pop("maybe_posted", None)     # and goes under a key of its own
+        d.pop("ended_by", None)
         d["requeued_at"] = time.time()
         d["requeued_by"] = operator or "unknown"
         d["requeue_reason"] = reason or ""

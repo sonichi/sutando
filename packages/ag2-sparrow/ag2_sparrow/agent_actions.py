@@ -28,11 +28,13 @@ REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
 
 class ActionError(Exception):
     """A call that gave no result. `transient`: unless the server refused it, it may have been carried out, or work
-    later. `code`: the server's word."""
+    later. `code`: the server's word; `details`: what it gave with it.
+    `sent`: False when the sign-in failed, so the call itself was never made."""
 
-    def __init__(self, message: str, *, code: str = "", transient: bool = False):
+    def __init__(self, message: str, *, code: str = "", transient: bool = False, details: "Optional[dict]" = None,
+                 sent: bool = True):
         super().__init__(message)
-        self.code, self.transient = code, transient
+        self.code, self.transient, self.details, self.sent = code, transient, details or {}, sent
 
 
 def _answer(result: dict) -> dict:
@@ -59,6 +61,14 @@ def _code(env: dict) -> str:
     return ""
 
 
+def _details(env: dict) -> dict:
+    """What an error answer says beside its code, wherever that server puts it."""
+    for source in (env, env.get("error")):
+        if isinstance(source, dict) and isinstance(source.get("details"), dict):
+            return source["details"]
+    return {}
+
+
 def _refused(env: dict) -> bool:
     return any(isinstance(source, dict) and source.get("code") in REFUSALS for source in (env, env.get("error")))
 
@@ -74,7 +84,7 @@ class Client:
             self._access = mcp_auth.mint(mint_url, self._secret, self._timeout)
         except mcp_auth.McpAuthError as e:
             raise ActionError(str(e), code=f"http_{e.status}" if e.status in (401, 403) else "sign_in",
-                              transient=True) from None
+                              transient=True, sent=False) from None
 
     def _post(self, name: str, arguments: dict) -> dict:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -103,7 +113,7 @@ class Client:
         if result.get("isError"):
             code = _code(env)
             raise ActionError(f"{name} was refused ({code or 'no reason given'})", code=code,
-                              transient=not _refused(env))
+                              transient=not _refused(env), details=_details(env))
         return env
 
     def tool(self, name: str, arguments: dict) -> dict:
