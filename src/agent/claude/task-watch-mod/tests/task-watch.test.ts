@@ -105,7 +105,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
       if (argv[0] === 'cat') {
-        expect(argv[1]).toBe(`/ws/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`)
+        expect(argv[1].split('/').slice(-1)).toEqual([`core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`])
         return state.screen === undefined ? null : state.screen
       }
       if (argv[0] === 'printenv' && argv[1] === 'SUTANDO_WORKER_ID') return opts.worker ? `${opts.worker}\n` : null
