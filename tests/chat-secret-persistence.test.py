@@ -159,8 +159,8 @@ class TestPersistenceWiring(unittest.TestCase):
         # The composition moved into src/chat_redaction.py so the reader and this
         # writer cannot drift; the log line calls the chain rather than half of it.
         self.assertIn("safe_log_text = redact_chat_body(text)", source)
-        self.assertIn("from chat_redaction import redact_chat_body", source)
-        self.assertIn("filtered_reply_context = filter_chat_secrets(reply_context)", source)
+        self.assertIn("from chat_redaction import clean_chat_copy, redact_chat_body", source)
+        self.assertIn("filtered_reply_context = clean_chat_copy(reply_context)", source)
         self.assertIn("filtered_enriched = filter_chat_secrets(enriched)", source)
         self.assertIn('secret_handling_instruction("Discord"', source)
         self.assertIn('f"{secret_notice}"', source)
@@ -168,7 +168,7 @@ class TestPersistenceWiring(unittest.TestCase):
     def test_telegram_filters_logs_task_and_reply_context(self):
         source = (REPO / "src" / "telegram-bridge.py").read_text()
         self.assertIn("safe_detail_log = filter_chat_secrets(", source)
-        self.assertIn("filtered_reply = filter_chat_secrets(reply_note)", source)
+        self.assertIn("filtered_reply = clean_chat_copy(reply_note)", source)
         self.assertIn('secret_handling_instruction(\n                    "Telegram"', source)
         self.assertIn('f"{secret_notice}"', source)
 

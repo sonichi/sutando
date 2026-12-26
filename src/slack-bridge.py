@@ -123,6 +123,7 @@ from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
 from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
+from chat_redaction import clean_chat_copy  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
 from slack_proactive_receipts import mark_delivered as mark_proactive_delivered  # noqa: E402
@@ -986,11 +987,11 @@ def _format_slack_context(messages: list[dict], label: str) -> tuple[str, set[st
     lines = []
     secret_types = set()
     for message in messages:
-        text = " ".join(str(message.get("text") or "").split())
+        # Cleaned before its lines are joined: a vault command covers its own line only.
+        filtered = clean_chat_copy(str(message.get("text") or ""))
+        text = " ".join(filtered.text.split())
         if not text:
             continue
-        filtered = filter_chat_secrets(text)
-        text = filtered.text
         secret_types.update(filtered.secret_types)
         text = _resolve_slack_mentions(text)[:_THREAD_CONTEXT_MESSAGE_MAX_CHARS]
         lines.append(f"  {_slack_actor_label(message)}: {text}")

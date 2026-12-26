@@ -36,7 +36,7 @@ python3 skills/secret-vault/secret-vault.py get KEY                        # pri
 python3 skills/secret-vault/secret-vault.py env KEY1 KEY2 -- python3 x.py  # inject as env vars
 ```
 
-If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk.
+If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk. A value of more than one word goes in quotes, straight or curly. When a value is neither one word nor one quoted text, nothing is stored, the whole rest of the line is removed, and the reply asks for it again in quotes.
 
 ## Vault python usage
 

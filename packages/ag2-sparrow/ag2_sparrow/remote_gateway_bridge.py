@@ -6866,7 +6866,24 @@ _QUESTION_IDENTITY = ("question_id", "expected_revision")
 
 def _vault_handled(text: str, sender_tier: str) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
-    redacted for anyone else or when interception fails; never neither."""
+    redacted for anyone else or when interception fails; never neither. Quoted text is redacted."""
+    quoted, own = _quoted_block_cleaned(text)
+    return quoted + _own_words_vault_handled(own, sender_tier)
+
+
+def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
+    """(the broker's quoted blocks, vault commands removed from the message they quote; the rest)."""
+    start, reply = local_task_protocol.quoted_block_spans(text)
+    redact = _vault_intercept_fns()[1] or _local_redact_vault_set
+    if not start or reply is None:
+        return redact(text[:start or 0]), text[start or 0:]
+    begin, end, record, _label = reply
+    cleaned = {k: redact(v) if isinstance(v, str) else v for k, v in record.items()}
+    block = text[begin:end] if cleaned == record else json.dumps(cleaned, ensure_ascii=False)
+    return redact(text[:begin]) + block + text[end:start], text[start:]
+
+
+def _own_words_vault_handled(text: str, sender_tier: str) -> str:
     intercept_fn, redact_fn = _vault_intercept_fns()
     fallback = redact_fn or _local_redact_vault_set
     if sender_tier != "owner" or intercept_fn is None:
@@ -8771,8 +8788,9 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
-        handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
-                   if _sender_tier(out) == "owner" else _vault_handled(out["task"], "other"))
+        quoted, own = _quoted_block_cleaned(out["task"])
+        handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
+                            if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
         if handled != out["task"]:
             found.add("vault-set command")
         r = filter_chat_secrets(handled)

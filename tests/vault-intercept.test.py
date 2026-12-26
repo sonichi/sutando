@@ -272,7 +272,7 @@ class TestSingleVaultSet(unittest.TestCase):
         with _mock_store():
             value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
             result = intercept_vault_commands(
-                f"hey set this: vault set APOLLO_KEY {value} and use it for the integration"
+                f'hey set this: vault set APOLLO_KEY "{value}" and use it for the integration'
             )
         self.assertIn("[STORED-IN-KEYCHAIN]", result.text)
         self.assertNotIn(value, result.text)
@@ -464,11 +464,11 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         self.assertEqual(result.stored, [])
         self.assertEqual(result.failed, [])
 
-    def test_lowercase_key_bare_word_value_unchanged(self):
-        msg = "vault set thing works"
-        result = intercept_vault_commands(msg)
-        self.assertEqual(result.text, msg)
-        self.assertEqual(result.failed, [])
+    def test_a_line_that_opens_with_the_command_is_never_prose(self):
+        # Only a sentence that mentions the command inside a line is left alone (vault_set_grammar).
+        result = intercept_vault_commands("vault set thing works")
+        self.assertNotIn("works", result.text)
+        self.assertEqual(result.failed, ["thing"])
 
 
 class TestMultipleVaultSets(unittest.TestCase):

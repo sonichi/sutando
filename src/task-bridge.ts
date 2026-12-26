@@ -50,7 +50,8 @@ function writeOwnerActivity(channel: string, summary: string, docked?: VoiceSess
 		const payload: Record<string, unknown> = {
 			ts: Math.floor(Date.now() / 1000),
 			channel,
-			summary: summary.slice(0, 80),
+			// A vault command holds a secret: this copy of the message is dropped whole, not parsed here.
+			summary: /\bvault\s+set\b/i.test(summary) ? '' : summary.slice(0, 80),
 		};
 		// Where the session is docked: proactive routing follows `bridge`, never the address.
 		if (docked) { payload.bridge = docked.channel; payload.channel_id = docked.target; }

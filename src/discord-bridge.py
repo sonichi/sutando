@@ -250,7 +250,7 @@ from task_body_guard import header_safe_value  # noqa: E402
 from task_envelope import stamp_text  # noqa: E402
 import progress_stream  # noqa: E402  — pure helpers for the progress-streamer (poll_progress)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
-from chat_redaction import redact_chat_body  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from core_restart_intent import chat_request as restart_chat_request  # noqa: E402
 from core_restart_intent import reply_recorded as restart_reply_recorded  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
@@ -1600,7 +1600,7 @@ async def _fetch_discord_channel_messages(channel_id, n=_PREFETCH_MAX_MESSAGES_P
         author = getattr(getattr(m, "author", None), "name", "?")
         ts = getattr(m, "created_at", None)
         ts_str = ts.strftime("%Y-%m-%dT%H:%MZ") if ts is not None else "?"
-        content = (getattr(m, "content", "") or "")[:_PREFETCH_EXCERPT_MAX]
+        content = redact_chat_body(getattr(m, "content", "") or "")[:_PREFETCH_EXCERPT_MAX]
         lines.append(f"  [{ts_str}] {author}: {content}")
     formatted = "\n".join(lines)
     _PREFETCH_CACHE[cache_key] = formatted
@@ -2331,9 +2331,9 @@ async def _observe_for_mod(message):
             "channel_id": getattr(message.channel, "id", None),
             "author_name": str(getattr(message.author, "display_name", message.author)),
             "author_id": getattr(message.author, "id", None),
-            "content": getattr(message, "content", "") or "",
+            "content": redact_chat_body(getattr(message, "content", "") or ""),
             "is_reply": bool(getattr(message, "reference", None)),
-            "parent_content": _resolve_reply_parent_content(message),
+            "parent_content": redact_chat_body(_resolve_reply_parent_content(message) or ""),
             "_msg": message,  # discord.Message ref, used at dispatch time
         }
         lock = _ensure_mod_lock()
@@ -3286,7 +3286,7 @@ async def _handle_discord_message(message, force=False):
     print(f"  [msg] #{channel_name} @{username}: {safe_log_text[:80]} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
     # Debug: log message snapshots for forwarded messages
     if hasattr(message, 'message_snapshots') and message.message_snapshots:
-        safe_snapshots = filter_chat_secrets(str(message.message_snapshots)).text  # pragma: no cover
+        safe_snapshots = redact_chat_body(str(message.message_snapshots))  # pragma: no cover
         print(f"  [debug] message_snapshots: {safe_snapshots}", flush=True)  # pragma: no cover
 
     # DMs: bot messages always require explicit @-mention (no channel config path).
@@ -3690,7 +3690,7 @@ async def _handle_discord_message(message, force=False):
             if parts:
                 fwd_text = "\n".join(parts)
                 text = (text + "\n" + fwd_text).strip() if text else fwd_text.strip()
-                print(f"  [forward] extracted: {filter_chat_secrets(text).text[:100]}", flush=True)  # pragma: no cover
+                print(f"  [forward] extracted: {redact_chat_body(text)[:100]}", flush=True)  # pragma: no cover
 
     # Handle embeds (link previews, rich content, pasted images)
     embed_text = ""
@@ -3862,7 +3862,7 @@ async def _handle_discord_message(message, force=False):
                     if not prev_content and not prev.attachments:
                         continue
                     # Truncate each message and collapse newlines
-                    snippet = prev_content[:200].replace("\n", " ")
+                    snippet = redact_chat_body(prev_content)[:200].replace("\n", " ")
                     if prev.attachments:
                         snippet += f" [+{len(prev.attachments)} attachment(s)]"
                     context_lines.append(f"  {prev_author}: {snippet}")
@@ -4033,7 +4033,7 @@ async def _handle_discord_message(message, force=False):
     # transcripts: both are user-derived and both are persisted in the task.
     filtered_text = filter_chat_secrets(text)
     filtered_attachment = filter_chat_secrets(attachment_note)
-    filtered_reply_context = filter_chat_secrets(reply_context)
+    filtered_reply_context = clean_chat_copy(reply_context)
     text = filtered_text.text
     attachment_note = filtered_attachment.text
     reply_context = filtered_reply_context.text
