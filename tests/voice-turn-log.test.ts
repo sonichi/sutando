@@ -167,6 +167,25 @@ describe('a long value while the cleaner cannot run', () => {
 		}
 	});
 
+	const hiddenAfter = (piece: string) => {
+		const h = live();
+		h.say('user', 'vault set KEY');
+		for (let i = 0; i < 14; i++) h.say('user', piece);
+		return !h.lines.join().includes(piece);
+	};
+
+	it('is hidden when it is spelled the way people spell a key', () => {
+		writeFileSync(BROKEN, '');
+		for (const piece of ['boy as in the boat', 'and then it is t again', 'and then a Capital tree', 'and then the uppercase one', 'and then a dash please', 'the next is what follows', 'and then it is Seven',
+			'and then bravo please', 'and then it is x47', 'please note that it is 47', 'and it is the letter there', '然后是大写的那个字，好吗', '下一个是我的那个，好吧', '然后是七，你记好了吗', '然后是一，你记好了吗', '然后是下划线，你记好了', '然后是T，你记好了吗', '然后是4，你记好了吗',
+			'つぎはエーです、おねがいします', '次は大文字です、お願いします', 'それからななです、お願いします', '河马桌子月亮石头', '好的，谢谢。']) assert.ok(hiddenAfter(piece), piece);
+	});
+
+	it('ends with ordinary talk, in Chinese and Japanese too', () => {
+		writeFileSync(BROKEN, '');
+		for (const talk of [DENTIST, "I don't have it, sorry", 'It was a good idea to call', '明天天气怎么样？', '帮我订一下牙医，谢谢。', '我们下周再说吧，好不好？', '明日の天気はどうですか？', '歯医者を予約してください、お願いします。']) assert.ok(!hiddenAfter(talk), talk);
+	});
+
 	it('ends with four turns of talk in a row, not with fewer, and what is said then comes through', () => {
 		writeFileSync(BROKEN, '');
 		const h = live();

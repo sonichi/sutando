@@ -50,10 +50,19 @@ export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
 const LONGEST_WAIT = 12;
 const TALK_TURNS = 4;
 const EVERYDAY = /\b(?:the|a|an|is|are|was|it|this|that|to|of|in|on|at|for|with|and|or|but|please|can|could|will|would|do|does|did|you|i|we|my|your|what|when|how|why|not|have|has)\b/i;
-/** Three words or more, all of letters, one of them an everyday word; not letters or words read out one by one. */
+/** Words a key is spelled with. In ordinary talk they only make the wait longer. */
+const SPELLING = new Set(('zero one two three four five six seven eight nine ten capital uppercase lowercase letter digit dash underscore dot slash next '
+	+ 'alpha alfa bravo charlie delta echo foxtrot golf hotel india juliet juliett kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu').split(' '));
+/** Chinese or Japanese talk: letters of it and marks of a sentence only, one everyday part, and nothing a key is
+ *  read out with: digits, the words for letters and signs, and katakana, which spells Latin letters. */
+const EAST_ASIAN_TALK = /^(?=(?:.*[\u3040-\u309f\u3400-\u9fff]){6})(?=.*(?:[的了吗嗎吧呢我你您们們请請谢謝不没沒]|什么|什麼|怎么|怎麼|可以|です|ます|ました|ください|ありがとう))[\u3005\u3040-\u309f\u3400-\u9fff\s，。、！？…；：「」,.!?]+$/u;
+const EAST_ASIAN_SPELLING = /[零〇二两兩三四五六七八九十]|一(?![下个個些起样樣定直点點会會])|下一|大写|大寫|小写|小寫|大文字|小文字|字母|数字|數字|下划线|下劃線|横|橫|斜|次[はの]|いち|ろく|なな|はち|きゅう|ぜろ/u;
+/** Three words or more, all of letters, one of them an everyday word; not a key spelled or read out in words. */
 const isTalk = (text: string) => {
+	if (EAST_ASIAN_TALK.test(text)) return !EAST_ASIAN_SPELLING.test(text);
 	const words = text.split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')).filter(Boolean);
-	return words.every((w) => /^[\p{L}'’]+$/u.test(w)) && words.filter((w) => w.length > 1).length >= 3 && EVERYDAY.test(text);
+	return words.every((w) => /^[\p{L}'’]+$/u.test(w)) && words.filter((w) => w.length > 1).length >= 3 && EVERYDAY.test(text)
+		&& !words.some((w, n) => (w.length === 1 && !/[ai]/i.test(w)) || SPELLING.has(w.toLowerCase()) || (/^as$/i.test(w) && /^in$/i.test(words[n + 1] ?? '')));
 };
 /** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
 const withheldTurns = new WeakMap<object, string>();
