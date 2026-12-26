@@ -67,7 +67,7 @@ import local_task_protocol  # noqa: E402
 from result_markers import parse_markers
 from message_chunking import chunk_plain_text  # plain transport: byte-identical chunking  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 
@@ -79,6 +79,7 @@ from task_archive import archive_file as _shared_archive_file  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
 import progress_stream  # noqa: E402  (opt-in owner progress streaming, SUTANDO_PROGRESS_STREAM=1)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 REPO = resolve_workspace()
 TASKS_DIR = REPO / "tasks"
@@ -390,7 +391,7 @@ def send_file(chat_id, file_path, caption=""):
         print(f"  Send file failed: {e}")
         return {"ok": False, "error": e}
 
-def send_reply(chat_id, text, task_id: str | None = None) -> dict:
+def send_reply(chat_id, text, task_id: str | None = None, reply_to: int | None = None) -> dict:
     """Send a reply's text + any [file:]-marked attachments.
 
     Returns a delivery summary ``{"text_chunks", "files_sent", "ok"}`` so the
@@ -433,7 +434,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
 
     def say(words: str) -> bool:
         try:
-            return sent(api("sendMessage", chat_id=chat_id, text=words))
+            quoted = {"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}} if reply_to else {}
+            return sent(api("sendMessage", chat_id=chat_id, text=words, **quoted))
         except Exception as e:  # noqa: BLE001 - no answer came; the error says whether anything can have arrived
             print(f"[Telegram] sendMessage failed: {e}", flush=True)
             return sent({"ok": False, "error": e})
@@ -531,6 +533,16 @@ def _render_progress_text(elapsed: float, task_id: str) -> str:
     return progress_stream.format_progress(step, elapsed)
 
 
+def _asked_in(task_id: str) -> int | None:
+    """The message a task came from, so that a line about it can be a reply to it."""
+    found = _find_task_file_anywhere(TASKS_DIR, task_id)
+    try:
+        source = local_task_protocol.parse_task_headers(found.read_text(errors="replace")).headers.get("source_message_id", "") if found else ""
+    except OSError:
+        return None
+    return int(source) if re.fullmatch("[0-9]{1,18}", source) else None
+
+
 def _dedup_recover(task_id: str, holder_id, chat_id) -> tuple[str | None, str]:
     """Route the shared dedup-recovery plan.
 
@@ -550,11 +562,11 @@ def _dedup_recover(task_id: str, holder_id, chat_id) -> tuple[str | None, str]:
         elif action == "report" and send.start():
             # send_reply already reports its own outcome; ignoring it archived
             # a failed report as though the asker had been told.
-            _s = send_reply(chat_id, payload, task_id=task_id) or {}
+            _s = send_reply(chat_id, payload, task_id=task_id, reply_to=_asked_in(task_id)) or {}
             delivered = bool(_s.get("ok"))
             if not delivered:
                 send.failed(_s.get("fate"))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         if send.begun:
@@ -900,7 +912,7 @@ def main():  # pragma: no cover
                     continue
 
                 # Record owner activity for status-aware-pivot
-                write_owner_activity("telegram", text, channel_id=chat_id)
+                write_owner_activity("telegram", redact_chat_body(text), channel_id=chat_id)
 
                 # Handle attachments (photos, documents, voice)
                 attachment_note = ""
@@ -978,9 +990,8 @@ def main():  # pragma: no cover
                         _rep.get("from", {}).get("username")
                         or _rep.get("from", {}).get("first_name", "?")
                     )
-                    _rep_text = (
-                        _rep.get("text") or _rep.get("caption") or "[non-text message]"
-                    ).replace("\n", " ")[:300]
+                    _rep_clean = clean_chat_copy(_rep.get("text") or _rep.get("caption") or "[non-text message]")
+                    _rep_text = _rep_clean.text.replace("\n", " ")[:300]
                     reply_note = f"\n\n[Replying to @{_rep_user}: {_rep_text}]"
                     _rep_mid = _rep.get("message_id")
                     if _rep_mid is not None:
@@ -1002,13 +1013,15 @@ def main():  # pragma: no cover
 
                 filtered_text = filter_chat_secrets(text)
                 filtered_attachment = filter_chat_secrets(attachment_note)
-                filtered_reply = filter_chat_secrets(reply_note)
+                filtered_reply = clean_chat_copy(reply_note)
                 text = filtered_text.text
                 attachment_note = filtered_attachment.text
                 reply_note = filtered_reply.text
                 detected_secret_types = set(filtered_text.secret_types)
                 detected_secret_types.update(filtered_attachment.secret_types)
                 detected_secret_types.update(filtered_reply.secret_types)
+                if _rep:
+                    detected_secret_types.update(_rep_clean.secret_types)
                 secret_notice = secret_handling_instruction(
                     "Telegram", detected_secret_types
                 )
@@ -1081,6 +1094,8 @@ def main():  # pragma: no cover
                     f"chat_id: {chat_id}\n"
                     f"{src_line}"
                     f"{parent_line}"
+                    f"user_id: {sender_id}\n"
+                    f"{'sender_kind: agent' + chr(10) if msg['from'].get('is_bot') else ''}"
                     f"priority: {priority}\n"
                     f"task: {confine_user_content(f'[Telegram @{username}{forward_note}] {text}{attachment_note}{reply_note}')}\n"
                     f"{tg_skill_hints}"

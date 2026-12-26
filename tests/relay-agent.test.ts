@@ -612,7 +612,7 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 
 	it('the voice agent hands every real user turn to the relay agent', () => {
 		const agentSrc = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8');
-		assert.match(agentSrc, /relayAgent\.onUserTurn\(item\.content\)/);
+		assert.match(agentSrc, /relayAgent\.onUserTurn\(said\)/);
 		assert.match(agentSrc, /if \(answeringTools\.has\(e\.toolName\)\) relayAgent\.noteAnsweringTool\(e\.toolName\)/);
 		// "cancel that task" is answered by cancel_task alone; a status call is not an answering tool, so the turn check still sees the request.
 		assert.match(agentSrc, /const answeringTools = new Set\(\[\.\.\.personalVoiceSurface\.answeringTools, 'cancel_task'\]\)/);

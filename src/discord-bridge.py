@@ -185,7 +185,7 @@ from policy.egress.result import (attachment_notice_name, collaborator_attachmen
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -250,7 +250,7 @@ from task_body_guard import header_safe_value  # noqa: E402
 from task_envelope import stamp_text  # noqa: E402
 import progress_stream  # noqa: E402  — pure helpers for the progress-streamer (poll_progress)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
-from chat_redaction import redact_chat_body  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from core_restart_intent import chat_request as restart_chat_request  # noqa: E402
 from core_restart_intent import reply_recorded as restart_reply_recorded  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
@@ -583,6 +583,23 @@ def write_owner_activity(channel: str, summary: str, channel_id=None) -> None:
     )
 
 
+async def _as_a_reply(post, channel, words: str, message_id) -> None:
+    """Post `words` as a reply to `message_id`, when there is one. Discord refuses a reply to a system message even
+    with fail_if_not_exists=False: after that plain no, and only then, they go out without the reference."""
+    if not message_id:
+        await post(channel, words)
+        return
+    ref = discord.MessageReference(message_id=message_id, channel_id=channel.id, fail_if_not_exists=False)
+    try:
+        await post(channel, words, reference=ref)
+    except Exception as e:
+        refused = getattr(discord, "HTTPException", None)
+        if refused is None or not isinstance(e, refused) or not unsent_message.goes_on(e):
+            raise
+        print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
+        await post(channel, words)
+
+
 def _dedup_recover(task_id: str, holder_id, channel_id):
     """Shared dedup recovery bound to Discord's dirs. Returns (action, payload);
     the caller routes or sends, because those are async here."""
@@ -652,7 +669,7 @@ def _anchor_from_task_file(task_id: str):
         live = find_task_file(TASKS_DIR, task_id)
         if live is not None:
             candidates.append(live)
-        for pattern in (f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
+        for pattern in (f"{task_id}.txt", f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
             candidates.extend(sorted(ARCHIVE_TASKS_DIR.glob(pattern)))
     except Exception:
         pass
@@ -1600,7 +1617,7 @@ async def _fetch_discord_channel_messages(channel_id, n=_PREFETCH_MAX_MESSAGES_P
         author = getattr(getattr(m, "author", None), "name", "?")
         ts = getattr(m, "created_at", None)
         ts_str = ts.strftime("%Y-%m-%dT%H:%MZ") if ts is not None else "?"
-        content = (getattr(m, "content", "") or "")[:_PREFETCH_EXCERPT_MAX]
+        content = redact_chat_body(getattr(m, "content", "") or "")[:_PREFETCH_EXCERPT_MAX]
         lines.append(f"  [{ts_str}] {author}: {content}")
     formatted = "\n".join(lines)
     _PREFETCH_CACHE[cache_key] = formatted
@@ -2331,9 +2348,9 @@ async def _observe_for_mod(message):
             "channel_id": getattr(message.channel, "id", None),
             "author_name": str(getattr(message.author, "display_name", message.author)),
             "author_id": getattr(message.author, "id", None),
-            "content": getattr(message, "content", "") or "",
+            "content": redact_chat_body(getattr(message, "content", "") or ""),
             "is_reply": bool(getattr(message, "reference", None)),
-            "parent_content": _resolve_reply_parent_content(message),
+            "parent_content": redact_chat_body(_resolve_reply_parent_content(message) or ""),
             "_msg": message,  # discord.Message ref, used at dispatch time
         }
         lock = _ensure_mod_lock()
@@ -3286,7 +3303,7 @@ async def _handle_discord_message(message, force=False):
     print(f"  [msg] #{channel_name} @{username}: {safe_log_text[:80]} (mentions: {[str(m) for m in message.mentions]}, is_dm: {is_dm}, embeds: {len(message.embeds)}, type: {message.type}, ref: {message.reference is not None})", flush=True)
     # Debug: log message snapshots for forwarded messages
     if hasattr(message, 'message_snapshots') and message.message_snapshots:
-        safe_snapshots = filter_chat_secrets(str(message.message_snapshots)).text  # pragma: no cover
+        safe_snapshots = redact_chat_body(str(message.message_snapshots))  # pragma: no cover
         print(f"  [debug] message_snapshots: {safe_snapshots}", flush=True)  # pragma: no cover
 
     # DMs: bot messages always require explicit @-mention (no channel config path).
@@ -3690,7 +3707,7 @@ async def _handle_discord_message(message, force=False):
             if parts:
                 fwd_text = "\n".join(parts)
                 text = (text + "\n" + fwd_text).strip() if text else fwd_text.strip()
-                print(f"  [forward] extracted: {filter_chat_secrets(text).text[:100]}", flush=True)  # pragma: no cover
+                print(f"  [forward] extracted: {redact_chat_body(text)[:100]}", flush=True)  # pragma: no cover
 
     # Handle embeds (link previews, rich content, pasted images)
     embed_text = ""
@@ -3862,7 +3879,7 @@ async def _handle_discord_message(message, force=False):
                     if not prev_content and not prev.attachments:
                         continue
                     # Truncate each message and collapse newlines
-                    snippet = prev_content[:200].replace("\n", " ")
+                    snippet = redact_chat_body(prev_content)[:200].replace("\n", " ")
                     if prev.attachments:
                         snippet += f" [+{len(prev.attachments)} attachment(s)]"
                     context_lines.append(f"  {prev_author}: {snippet}")
@@ -3920,7 +3937,7 @@ async def _handle_discord_message(message, force=False):
                 print(f"  [tier-map] WARNING: grandfather seed unavailable; @{username} resolved read-only (team), not owner", flush=True)
         if access_tier == "owner":
             # Record owner activity for status-aware-pivot in proactive loop
-            write_owner_activity("discord", filter_chat_secrets(text).text,
+            write_owner_activity("discord", redact_chat_body(text),
                                  channel_id=getattr(message.channel, "id", None))
     else:
         # Check if team member (from channel allowlists)
@@ -4033,7 +4050,7 @@ async def _handle_discord_message(message, force=False):
     # transcripts: both are user-derived and both are persisted in the task.
     filtered_text = filter_chat_secrets(text)
     filtered_attachment = filter_chat_secrets(attachment_note)
-    filtered_reply_context = filter_chat_secrets(reply_context)
+    filtered_reply_context = clean_chat_copy(reply_context)
     text = filtered_text.text
     attachment_note = filtered_attachment.text
     reply_context = filtered_reply_context.text
@@ -4376,6 +4393,7 @@ async def _handle_discord_message(message, force=False):
             f"receiving_instance: {getattr(getattr(client, 'user', None), 'id', '')}\n"
             f"{parent_msg_line}"
             f"user_id: {message.author.id}\n"
+            f"{'sender_kind: agent' + chr(10) if getattr(message.author, 'bot', False) is True else ''}"
             f"{collaborator_line}"
             f"priority: {priority}\n"
             f"task: {user_task_text}\n"
@@ -5119,13 +5137,16 @@ async def poll_results():
                         send = _answer_send(task_id, channel, result_file, tier=_guard_tier)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
+                            # A bridge takes a reply to its own message as addressed to it, also from a bot.
+                            _line_anchor = None if asked_by_agent(TASKS_DIR, task_id) else source_message_anchor
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
                                 save_pending_replies()
                             elif _act == "report" and send.start():
-                                await discord_one_try.post(channel, _pl)
+                                await _as_a_reply(discord_one_try.post, channel, _pl, _line_anchor)
                                 _delivered = True
+                                print(f"  [dedup] {report_record(task_id, _skip.extra, _pl)}", flush=True)
                         except Exception as e:
                             print(f"  [dedup] recovery routing failed: {e}", flush=True)
                             if send.begun:
@@ -5285,25 +5306,7 @@ async def poll_results():
                     if clean_text:
                         first = True
                         for chunk in _chunk_for_discord(clean_text):
-                            ref = discord.MessageReference(message_id=reply_to_id, channel_id=channel.id, fail_if_not_exists=False) if (first and reply_to_id) else None
-                            try:
-                                await _say(channel, chunk, reference=ref)
-                            except Exception as e:
-                                # Replying to a *system* message (e.g. the
-                                # thread_created stub a new thread leaves in
-                                # the parent channel) is rejected with 50035
-                                # "Cannot reply to a system message" even with
-                                # fail_if_not_exists=False (observed 2026-06-10:
-                                # an owner reply was dropped entirely). The
-                                # content matters more than the quote anchor —
-                                # retry once as a fresh message.
-                                # Only after a plain no: after anything else the first may be there.
-                                _http_exc = getattr(discord, "HTTPException", None)
-                                if ref is None or _http_exc is None or not isinstance(e, _http_exc) \
-                                        or not unsent_message.goes_on(e):
-                                    raise
-                                print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
-                                await _say(channel, chunk)
+                            await _as_a_reply(_say, channel, chunk, reply_to_id if first else None)
                             first = False
                         try:
                             import outbox_log
