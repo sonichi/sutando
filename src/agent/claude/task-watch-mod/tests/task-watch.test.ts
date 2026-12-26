@@ -65,6 +65,7 @@ function fakeChild() {
 
 // submitDelays: how long each submit call takes to settle, in order; Infinity is a call that never settles.
 // The fake engine starts a main turn with each prompt that enters and ends it at once, as an idle session does.
+// deadTurns: those turns end without a tool call, as one refused for its sign-in does.
 // silent: it resolves the submit and starts no turn (what Claude Code does after an interrupt).
 // dropSubmits: that many submits resolve as refused (`{ drop }`), the engine's own "did not enter", for dropReason.
 // dispositions: what task_disposition.py prints for a task name (default `pending`); null is a run that fails.
@@ -73,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; deadTurns?: boolean; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -104,6 +105,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
+      if (argv[0] === 'pgrep') return state.screen === undefined || opts.monitorDead ? null : '4242\n'
       if (argv[0] === 'cat') {
         expect(argv[1].split('/').slice(-1)).toEqual([`core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`])
         return state.screen === undefined ? null : state.screen
@@ -156,6 +158,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       submitted.push(text)
       if (engine.silent) return
       w.turnStart(undefined, text)
+      if (!opts.deadTurns) { w.toolBegan(); w.toolEnded() }
       w.turnIdle()
       void w.flush()
     },
@@ -780,49 +783,57 @@ const bodies = (h: ReturnType<typeof setup>) => h.publishes.map((p) => p[1])
 const HOURS = 3_600_000
 const forEver = (n: number) => Array.from({ length: n }, () => Infinity)
 
+// A main turn, with or without a tool call; `text` is what the engine started it with.
+async function turn(h: ReturnType<typeof setup>, text: string, tool: boolean, origin?: string) {
+  if (origin) h.w.promptSubmitted(origin)
+  h.w.turnStart(undefined, text)
+  if (tool) { h.w.toolBegan(); h.w.toolEnded() }
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(0)
+}
+const MINUTE = 60_000
+const more = (h: ReturnType<typeof setup>, n: number) => h.children[0].out(`TASK_FILE: task-${n}.txt\nQUEUE: 0 pending after this\n`)
+const RUNNING = 'My core session is running again and takes messages.'
+
 test('the night it happened: the first submit says ok and starts no turn, every later one stays open; told after ten minutes, after three hours, and when it works again', async () => {
   // A submit's answer without a turn (silent), then calls that never settle; the monitor has seen the account question.
   const h = setup({ silent: true, submitDelays: [0, ...forEver(20)], screen: JSON.stringify({ state: 'blocked-human', kind: 'session-account' }) })
   await holdOne(h)
-  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
-  await h.clock.advance(FAILED_STARTS_MS - 60_000)
+  more(h, 2)
+  await h.clock.advance(FAILED_STARTS_MS - MINUTE)
   expect(h.publishes).toEqual([])
-  await h.clock.advance(6 * 60_000)
+  await h.clock.advance(3 * MINUTE)
   expect(h.publishes.length).toBe(1)
   expect(bodies(h)[0]).toMatch(/^2 new messages have been waiting for me since \d+:\d\d [AP]M: my core session doesn't take them\./)
   expect(bodies(h)[0]).toMatch(/belongs to another account than the one signed in now, .*told once which account to use/)
   expect(bodies(h)[0]).toMatch(/type anything .* into my core terminal and choose the account there; the waiting messages then go out in order\.$/)
   expect(bodies(h)[0]).not.toContain('task-')
+  h.dispositions['task-1.txt'] = 'missing'
   await h.clock.advance(FAILED_STARTS_AGAIN_MS)
   expect(h.publishes.length).toBe(2)
-  expect(bodies(h)[1]).toMatch(/^Still stuck: 2 new messages have been waiting .* closed without an answer\.$/)
+  expect(bodies(h)[1]).toMatch(/^Still stuck: 1 new message has been waiting .* closed without an answer\.$/)
   await h.clock.advance(4 * HOURS)
   expect(h.publishes.length).toBe(2)
   // The engine holds every open submit and lets them all in later, so few copies are made: ok, 10 minutes, then one in two hours.
   expect(h.attempts.length).toBeLessThan(8)
-  h.w.promptSubmitted('composer')
-  h.w.turnStart(undefined, 'go on')
-  h.w.toolBegan()
-  h.w.toolEnded()
-  h.w.turnIdle()
-  await h.clock.advance(60_000)
-  expect(bodies(h).slice(2)).toEqual(['My core session is running again and takes messages.'])
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(MINUTE)
+  expect(bodies(h).slice(2)).toEqual([RUNNING])
   expect(new Set(h.publishes.map((p) => p[0])).size).toBe(3)
 })
 
 test('after a submit is given up with no turn since, no second copy goes for two hours; once a turn has run, the next goes at once', async () => {
   const h = setup({ submitDelays: [Infinity, Infinity] })
   await holdOne(h)
-  await h.clock.advance(FAILED_STARTS_MS + 60_000)
+  await h.clock.advance(FAILED_STARTS_MS + MINUTE)
   expect(h.attempts.length).toBe(2)
   await h.clock.advance(HOURS)
   expect(h.attempts.length).toBe(2)
   h.dispositions['task-1.txt'] = 'missing'
-  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
-  h.w.promptSubmitted('composer')
-  h.w.turnStart(undefined, 'go on')
-  h.w.turnIdle()
-  await h.clock.advance(60_000)
+  more(h, 2)
+  await turn(h, 'go on', false, 'composer')
+  await h.clock.advance(MINUTE)
   expect(h.attempts.length).toBe(3)
   expect(h.attempts[2]).toBe('TASK_FILE: task-2.txt')
 })
@@ -843,78 +854,163 @@ test('a submit thrown back or dropped is told without its text; the account text
   expect(bodies(dropped)[0]).not.toContain(OTHER_ACCOUNT)
 })
 
+test('turns that start with our message and die without a tool call are failed starts, not deliveries', async () => {
+  // As with an expired sign-in: every submit starts its turn, which ends at once.
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(4 * MINUTE)
+  more(h, 2)
+  await h.clock.advance(4 * MINUTE)
+  more(h, 3)
+  await h.clock.advance(5 * MINUTE)
+  expect(h.submitted.length).toBe(3)
+  expect(bodies(h).length).toBe(1)
+  expect(bodies(h)[0]).toMatch(/^3 new messages have been waiting/)
+  await h.clock.advance(HOURS)
+  expect(bodies(h).length).toBe(1)
+  // Once it works, what those turns took and left is announced again, once.
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(MINUTE)
+  expect(bodies(h).slice(1)).toEqual([RUNNING])
+  expect(h.submitted.length).toBe(4)
+  expect(taskNames(h.submitted[3])).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
+  // One whose task is answered all the same is no failed start.
+  const fine = setup({ deadTurns: true })
+  await holdOne(fine)
+  fine.dispositions['task-1.txt'] = 'answered'
+  await fine.clock.advance(HOURS)
+  expect(fine.publishes).toEqual([])
+})
+
+test('two turns with other text and no tool call, each right after a submit, are no sign that it works', async () => {
+  const h = setup({ silent: true })
+  await holdOne(h)
+  await h.clock.advance(FAILED_STARTS_MS + 2 * MINUTE)
+  expect(bodies(h).length).toBe(1)
+  for (let i = 0; i < 6; i++) {
+    more(h, 10 + i)
+    await h.clock.advance(1_600)
+    await turn(h, 'scheduled', false, 'scheduled-trigger')
+    await h.clock.advance(MINUTE)
+  }
+  expect(bodies(h).length).toBe(1)
+  const fresh = setup({ silent: true })
+  await holdOne(fresh)
+  for (let i = 0; i < 30; i++) {
+    await turn(fresh, 'scheduled', false, 'scheduled-trigger')
+    await fresh.clock.advance(MINUTE)
+  }
+  expect(bodies(fresh).filter((b) => b !== RUNNING).length).toBe(1)
+  expect(bodies(fresh)).not.toContain(RUNNING)
+})
+
+test('an episode whose messages are all gone is over without a word; a later one is told with its own time', async () => {
+  for (const notices of [2, 1]) {
+    const h = setup({ rejectSubmits: 1_000_000 })
+    await holdOne(h)
+    await h.clock.advance(notices === 2 ? 4 * HOURS : HOURS)
+    expect(bodies(h).length).toBe(notices)
+    h.dispositions['task-1.txt'] = 'missing'
+    await h.clock.advance(10 * HOURS)
+    await turn(h, 'hello', false, 'composer')
+    expect(bodies(h).length).toBe(notices)
+    more(h, 2)
+    await h.clock.advance(HOURS)
+    expect(bodies(h).length).toBe(notices + 1)
+    const [first, last] = [bodies(h)[0], bodies(h)[notices]]
+    expect(last).toMatch(/^1 new message has been waiting/)
+    expect(last.match(/since (\S+ \S+):/)![1]).not.toBe(first.match(/since (\S+ \S+):/)![1])
+    await h.clock.advance(4 * HOURS)
+    expect(bodies(h).length).toBe(notices + 2)
+    // It hears that it works again once, not once for each episode.
+    h.refuse(0)
+    await h.clock.advance(MINUTE)
+    await turn(h, 'x', true)
+    await h.clock.advance(HOURS)
+    expect(bodies(h).slice(notices + 2)).toEqual([RUNNING])
+  }
+})
+
+test('a computer that sleeps for hours between two failures is not a session stuck for hours', async () => {
+  const h = setup({ submitDelays: forEver(50) })
+  let slept = 0
+  h.host.now = async () => h.clock.now() + slept
+  await holdOne(h)
+  await h.clock.advance(2 * MINUTE)
+  slept = 8 * HOURS
+  await h.clock.advance(6 * MINUTE)
+  expect(h.publishes).toEqual([])
+  await h.clock.advance(5 * MINUTE)
+  expect(h.publishes.length).toBe(1)
+})
+
 test('a long turn is no failure: a submit that waits behind it for hours, and tool calls of a turn this module never saw begin', async () => {
   const h = setup({ submitDelays: [5 * HOURS] })
   await holdOne(h)
   h.w.turnStart(undefined, 'something else')
   await h.clock.advance(4 * HOURS)
   h.w.turnIdle()
+  h.dispositions['task-1.txt'] = 'answered'
   await h.clock.advance(2 * HOURS)
   expect(h.publishes).toEqual([])
+  // Failures first, then an hour of thinking without a tool call: nothing is told while it runs.
+  const thinks = setup({ submitDelays: forEver(50) })
+  await holdOne(thinks)
+  await thinks.clock.advance(5 * MINUTE)
+  thinks.w.turnStart(undefined, 'something else')
+  await thinks.clock.advance(HOURS)
+  expect(thinks.publishes).toEqual([])
   const reloaded = setup({ submitDelays: forEver(50) })
   await holdOne(reloaded)
   for (let i = 0; i < 12; i++) {
     reloaded.w.toolBegan()
-    await reloaded.clock.advance(25 * 60_000)
+    await reloaded.clock.advance(25 * MINUTE)
     reloaded.w.toolEnded()
-    await reloaded.clock.advance(60_000)
+    await reloaded.clock.advance(MINUTE)
   }
   expect(reloaded.publishes).toEqual([])
   // A subagent's tool call says nothing about the main loop.
   for (let i = 0; i < 20; i++) {
     reloaded.w.toolBegan('a1')
-    await reloaded.clock.advance(60_000)
+    await reloaded.clock.advance(MINUTE)
   }
   expect(reloaded.publishes.length).toBe(1)
+})
+
+test('reloaded in the middle of one long command: the screen says that a turn runs, so nothing is told; once it stands still it is', async () => {
+  const h = setup({ submitDelays: forEver(50), screen: JSON.stringify({ state: 'running', kind: null }) })
+  await holdOne(h)
+  await h.clock.advance(2 * HOURS)
+  expect(h.publishes).toEqual([])
+  h.state.screen = JSON.stringify({ state: 'idle-ready', kind: null })
+  await h.clock.advance(12 * MINUTE)
+  expect(h.publishes.length).toBe(1)
 })
 
 test('a cron\'s turn that ends at once without a tool call, as a refused one does, neither counts nor hides the failures', async () => {
   const h = setup({ submitDelays: forEver(50) })
   await holdOne(h)
   for (let i = 0; i < 4; i++) {
-    await h.clock.advance(3 * 60_000)
+    await h.clock.advance(3 * MINUTE)
     await cronTurn(h, 'scheduled-trigger')
   }
-  await h.clock.advance(10 * 60_000)
+  await h.clock.advance(10 * MINUTE)
   expect(h.publishes.length).toBe(1)
 })
 
 test('a short run of failures is not told, however many; nor a long one of few', async () => {
   const many = setup({ rejectSubmits: 60 })
   await holdOne(many)
-  await many.clock.advance(HOURS)
+  await many.clock.advance(6 * MINUTE)
   expect(many.submitted.length).toBe(1)
+  many.dispositions['task-1.txt'] = 'answered'
+  await many.clock.advance(HOURS)
   expect(many.publishes).toEqual([])
-  const few = setup({ dropSubmits: FAILED_STARTS - 1, dropReason: OTHER_ACCOUNT, dispositions: { 'task-1.txt': 'pending' } })
-  few.host.sleep = (ms) => few.clock.sleep(ms === 5_000 || ms === 10_000 || ms === 20_000 || ms === 40_000 ? 300_000 : ms)
+  const few = setup({ dropSubmits: FAILED_STARTS - 1, dropReason: OTHER_ACCOUNT })
+  few.host.sleep = (ms) => few.clock.sleep([5_000, 10_000, 20_000, 40_000].includes(ms) ? 300_000 : ms)
   await holdOne(few)
-  await few.clock.advance(2 * HOURS)
-  expect(few.submitted.length).toBe(1)
+  await few.clock.advance(19 * MINUTE)
   expect(few.publishes).toEqual([])
-})
-
-test('a new run of failures after it worked again is told anew', async () => {
-  const h = setup({ rejectSubmits: 1_000_000, rejectReason: OTHER_ACCOUNT })
-  await holdOne(h)
-  await h.clock.advance(HOURS)
-  h.refuse(0)
-  await h.clock.advance(60_000)
-  h.refuse(1_000_000)
-  h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
-  await h.clock.advance(HOURS)
-  expect(bodies(h).map((b) => b.includes('running again'))).toEqual([false, true, false])
-  expect(new Set(h.publishes.map((p) => p[0])).size).toBe(3)
-})
-
-test('waiting tasks the server closed meanwhile are no sign that the session works', async () => {
-  const h = setup({ rejectSubmits: 1_000_000 })
-  await holdOne(h)
-  await h.clock.advance(HOURS)
-  h.dispositions['task-1.txt'] = 'missing'
-  await h.clock.advance(60_000)
-  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
-  await h.clock.advance(HOURS)
-  expect(h.publishes.length).toBe(1)
 })
 
 test('a Stop and a usage limit have notices of their own and bring no second one', async () => {
@@ -933,8 +1029,19 @@ test('a Stop and a usage limit have notices of their own and bring no second one
   }
 })
 
+test('what is no usage limit, or was one when the monitor stopped, keeps nobody silent', async () => {
+  for (const opts of [{ rejectSubmits: 1_000_000, rejectReason: 'prompt is over the context limit' },
+    { rejectSubmits: 1_000_000, rejectReason: 'the attachment exceeds the size limit' },
+    { submitDelays: forEver(50), monitorDead: true, screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) }]) {
+    const h = setup(opts)
+    await holdOne(h)
+    await h.clock.advance(HOURS)
+    expect(h.publishes.length).toBe(1)
+  }
+})
+
 test('a monitor record that cannot be read, or names another question, leaves the plain words', async () => {
-  for (const screen of [undefined, 'not json', JSON.stringify({ kind: 'permission' })]) {
+  for (const screen of [undefined, 'not json', 'null', JSON.stringify({ kind: 'permission' })]) {
     const h = setup({ submitDelays: forEver(50), screen })
     await holdOne(h)
     await h.clock.advance(HOURS)
@@ -957,20 +1064,22 @@ test('the notice about failures: an unknown outcome is not repeated, a definite 
   await holdOne(again)
   await again.clock.advance(HOURS)
   again.refuse(0)
+  await turn(again, 'x', true)
+  again.dispositions['task-1.txt'] = 'answered'
   await again.clock.advance(HOURS)
-  expect(bodies(again).map((b) => b.includes('running again'))).toEqual([false, true, true])
+  expect(bodies(again).map((b) => b === RUNNING)).toEqual([false, true, true])
   expect(again.publishes[1][0]).toBe(again.publishes[2][0])
 })
 
-test('a main turn that starts while the notice is being named: nothing is said, and the next start decides', async () => {
+test('a main turn that starts while the notice is being named: nothing is said, and the next look decides', async () => {
   const h = setup({ rejectSubmits: 1_000_000, nameDelay: 10_000 })
   await holdOne(h)
   await h.clock.advance(FAILED_STARTS_MS + 2_000)
   expect(h.names.length).toBe(1)
   h.refuse(0)
-  personResumes(h)
+  await turn(h, 'go on', true, 'composer')
+  h.dispositions['task-1.txt'] = 'answered'
   await h.clock.advance(HOURS)
-  expect(h.submitted.length).toBe(1)
   expect(h.publishes).toEqual([])
 })
 
@@ -1489,6 +1598,7 @@ test('through the real entry point: a session refused for another account tells 
   on('ui.toast', () => ({ value: undefined }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: String(e.answer ?? '') }))
+  on('tool.call', () => ({ result: 'ok' } as never))
   mock.env(on, { SUTANDO_TASK_WATCH_MOD: '1' })
   on('process.run', (_, e) => {
     const argv = [...e.argv]
@@ -1520,6 +1630,9 @@ test('through the real entry point: a session refused for another account tells 
   expect(published.length).toBe(1)
   expect(published[0][1]).toContain('belongs to another account than the one signed in now')
   mended = true
+  await clock.advance(120_000)
+  expect(published.length).toBe(1)      // its turn started, which a refused one does too
+  await $.tool.call({ tool: 'Read', file_path: '/ws/tasks/task-1.txt' } as never)
   await clock.advance(120_000)
   expect(published.map((p) => p[1]).slice(1)).toEqual(['My core session is running again and takes messages.'])
 })
