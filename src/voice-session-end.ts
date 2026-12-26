@@ -146,7 +146,7 @@ export function createCallEndReporter(opts: {
 	const report = async (reason: string, all: readonly ConversationItem[]): Promise<void> => {
 		if (callStart === null) return;
 		collect(all);
-		cleanVaultTurns(all); // marks what belongs to a command of an earlier call, which this call's turns don't show
+		cleanVaultTurns(all, undefined, opts.items()); // marks what belongs to a command of an earlier call, which this call's turns don't show
 		const start = callStart;
 		const items = kept.sort((a, b) => a.timestamp - b.timestamp);
 		const where = origin;
