@@ -20,8 +20,8 @@ from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E
 
 TOKEN = "invented-for-this-test"
 CODES = (301, 302, 303, 307, 308)
-# What urllib follows at all: 307 and 308 would repeat a post, and it repeats none.
-FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": CODES[:3]}
+# A redirected post is never followed: urllib would make a read of it.
+FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": ()}
 
 
 @needs_openssl

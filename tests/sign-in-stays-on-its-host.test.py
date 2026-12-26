@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Every client that signs in at the gateway or at our API keeps its requests on the host they were made for.
+"""Every client that signs in at the gateway or at our API keeps its requests on the host they were made for, and a
+post that was redirected is a failure, never the answer of the read that Python would make of it.
 CALLERS are asked with real servers on this computer; DIRECT makes a new client that opens its own connection fail."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
@@ -104,12 +107,16 @@ def cron_notify(url):
 
 
 def cron_room(url):
-    return load("skills/schedule-crons/ensure-cron-room.py").call(url, TOKEN, {})[0] == 200
+    status, answer = load("skills/schedule-crons/ensure-cron-room.py").call(url, TOKEN, {})
+    print(status, answer)
+    return status == 200
 
 
 def bee(url):
     client = load("skills/bee-actions/scripts/bee_actions.py")
-    return client._call(url, {"Authorization": f"Bearer {TOKEN}"}, "POST", "/v1/room", body={})
+    with mock.patch.object(client, "_gateway_creds", lambda *_a: (url, {"Authorization": f"Bearer {TOKEN}"})), \
+            mock.patch.object(sys, "argv", ["bee_actions.py", "post-room", "--room", ROOM, "hello"]):
+        return client.main() == 0
 
 
 def health_alert(url):
@@ -132,7 +139,8 @@ def feedback(url):
         return client.post_feedback(url + "/v1/feedback", {}, TOKEN)
 
 
-CALLERS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api, feedback)
+POSTS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api)
+CALLERS = (*POSTS, feedback)
 
 
 @needs_openssl
@@ -143,14 +151,19 @@ class CallersTest(unittest.TestCase):
         cls.url = f"https://localhost:{cls.gate.server_port}"
 
     def ask(self, caller, code, to):
-        """(whether it counts as done, how many requests the gateway got, what the other servers were asked)."""
+        """(whether it counts as done, how many requests the gateway got, what the other servers were asked); what it
+        said is in `self.said`."""
         for server in (self.gate, self.other, self.plain):
             server.asked.clear()
         self.gate.answer = (code, to)
+        out = io.StringIO()
         try:
-            done = bool(caller(self.url))
-        except (urllib.error.URLError, RuntimeError):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                done = bool(caller(self.url))
+        except (urllib.error.URLError, RuntimeError) as e:
             done = False
+            out.write(str(e))
+        self.said = out.getvalue()
         return done, len(self.gate.asked), self.other.asked + self.plain.asked
 
     def test_a_redirect_to_another_host_or_to_http_is_a_failure_and_nobody_is_asked(self):
@@ -160,10 +173,35 @@ class CallersTest(unittest.TestCase):
                     with self.subTest(caller=caller.__name__, to=to, code=code):
                         self.assertEqual(self.ask(caller, code, to), (False, 1, []))
 
-    def test_a_redirect_on_the_same_host_still_works(self):
-        for caller in CALLERS:
+    def test_a_post_redirected_on_its_own_host_is_a_failure_and_said_to_be_one(self):
+        for caller in POSTS:
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(caller=caller.__name__, code=code):
+                    self.assertEqual(self.ask(caller, code, "/there"), (False, 1, []))
+                    self.assertIn("the server redirected this request, and it was not repeated", self.said)
+                    self.assertNotIn("https://", self.said)
+
+    def test_an_address_with_http_is_told_to_use_https(self):
+        self.addCleanup(setattr, self, "url", self.url)
+        self.gate, self.plain = self.plain, self.gate
+        self.addCleanup(lambda: setattr(self, "gate", type(self).gate) or setattr(self, "plain", type(self).plain))
+        self.url = f"http://localhost:{self.gate.server_port}"
+        for caller in POSTS:
             with self.subTest(caller=caller.__name__):
-                self.assertEqual(self.ask(caller, 302, "/there"), (True, 2, []))
+                self.assertEqual(self.ask(caller, 301, "https://localhost/v1/room"), (False, 1, []))
+                self.assertIn("starts with http://, set it to https://", self.said)
+
+    def test_a_health_alert_that_was_redirected_is_tried_again(self):
+        client = load("src/health-check.py")
+        checks = [{"name": "core", "status": "down", "detail": "not running"}]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(client, "_gateway_owner_room", lambda: ROOM), \
+                mock.patch.object(client, "_gateway_creds", lambda room=None: (self.url, TOKEN)):
+            def run(_url):
+                return client.notify_gateway_for_failures(checks, state_file=Path(folder, "last.json"))
+            self.assertEqual(self.ask(run, 302, "/there"), (False, 1, []))
+            self.assertIn("was not sent, the next run tries again", self.said)
+            self.assertEqual(self.ask(run, 200, "")[:2], (True, 1))
+            self.assertEqual(self.ask(run, 200, "")[:2], (True, 0), "it arrived: not sent again")
 
     def test_a_redirected_report_is_posted_again_never_read(self):
         for code, asked in ((301, 2), (302, 2), (303, 1), (307, 2), (308, 2)):

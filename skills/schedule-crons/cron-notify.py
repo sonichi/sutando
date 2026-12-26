@@ -236,7 +236,8 @@ def _post_to_room(room_id, body, repo=None):
     try:
         r = same_host_open.urlopen(req, timeout=30)
         body_json = json.loads(r.read().decode() or "{}")
-    except (urllib.error.URLError, urllib.error.HTTPError):
+    except (urllib.error.URLError, urllib.error.HTTPError) as e:
+        print(f"cron-notify: {e}", file=sys.stderr)
         return None
     # A 2xx IS delivery: the gateway may answer {"ok": true} with no event_id,
     # so keying the return on that field reports every success as a failure.
