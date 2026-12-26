@@ -204,6 +204,7 @@ def _named(text) -> str:
 
 
 def _same(a: str, b: str) -> bool:
+    """Whether two texts, both as the server gave them, look the same on a card."""
     return shown(a.replace(EMOJI_SIGN, "")).casefold() == shown(b.replace(EMOJI_SIGN, "")).casefold()
 
 
@@ -258,11 +259,17 @@ def _which(mine: dict, alike: list) -> dict:
 
 
 def _minute(when) -> str:
+    """The minute in UTC, so that two reads agree when this computer changed its time zone in between."""
     try:
         at = datetime.fromisoformat(str(when).replace("Z", "+00:00"))
     except ValueError:
         return ""
-    at = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone()
+    return f"{(at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc):%Y-%m-%dT%H:%M}Z"
+
+
+def local(minute: str) -> str:
+    """A `_minute` as a card shows it: in this computer's time zone."""
+    at = datetime.fromisoformat(minute.replace("Z", "+00:00")).astimezone()
     return f"{at.day} {at:%b %Y, %H:%M}"
 
 
@@ -300,11 +307,11 @@ def _namesakes(rows: dict, room: str) -> list:
 
 def _told_by_topic(call: agent_actions.Client, rows: dict, room: str, meta: dict) -> str:
     """The topic that tells `room` from its namesakes. Unfit when none does."""
-    topic = shown(str(meta.get("topic") or ""))
+    topic = str(meta.get("topic") or "")
     for other in _namesakes(rows, room):
-        if not topic or _same(str(_about(call, other).get("topic") or ""), topic):
+        if not shown(topic) or _same(str(_about(call, other).get("topic") or ""), topic):
             raise Unfit("another room has the same name")
-    return topic
+    return shown(topic)
 
 
 def _members(call: agent_actions.Client, room: str) -> dict:

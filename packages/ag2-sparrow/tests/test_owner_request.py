@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -749,11 +750,73 @@ class AfterTheYes(World):
         """When this fails, a card says something else than before: give WORDING the next number, and this test the new sum."""
         said = []
         for do in act.ACTIONS:
-            for facts in ({}, {"topic": "Launch", "builds": True, "taken": "Old", "kind": "Doc page", "edited": "1 Dec 2026, 10:00"}, {"place": 2, "alike": 3}):
+            for facts in ({}, {"topic": "Launch", "builds": True, "taken": "Old", "kind": "Doc page", "edited": "2026-12-01T10:00Z"}, {"place": 2, "alike": 3}):
                 said += req.sentence({"do": do, "new_name": "New"}, {"title": "Plan", "room": "Design", "rule": "invite", "listed": False,
-                                                                     "history": "shared", "guests": "no", **facts})
-        said += [*req.sentence({"do": "send"}, {"person": "Pat", "account": "pat.r"}), req._until(0).partition(").")[2], req.AGAIN, req.AGAIN_UNSURE]
-        self.assertEqual((req.WORDING, hashlib.sha256("\n".join(said).encode()).hexdigest()[:16]), (1, "e0e20c759279540a"))
+                                                                     "history": "shared", "guests": "no", **facts}, "1 Dec 2026, 10:00")
+        said += [*req.sentence({"do": "send"}, {"person": "Pat", "account": "pat.r"}), req._until(0).partition(").")[2], req.AGAIN, req.AGAIN_UNSURE, req.AGAIN_ACT]
+        self.assertEqual((req.WORDING, hashlib.sha256("\n".join(said).encode()).hexdigest()[:16]), (1, "2d961344084de895"))
+
+    def test_the_other_number_goes_up_with_the_acts(self):
+        """When this fails, a yes makes another call than before: give ACTS the next number, and this test the new calls. It
+        sees the calls alone, not what the server makes of them: when that changes, somebody has to notice."""
+        calls = {}
+        for do in act.ACTIONS:
+            self.ask(block(do))
+            self.yes()
+            self.passes()
+            calls[do] = self.sent_calls
+            self.doCleanups()
+            self.setUp()
+        self.assertEqual((req.ACTS, calls), (1, {
+            "remove": [("room.commons.pages.remove", ROOM, {"kind": PAGE}, "hold-" + TID + "-act")],
+            "rename": [("room.commons.pages.rename", ROOM, {"kind": PAGE, "title": "Notes 2026"}, "hold-" + TID + "-act")],
+            "send": [("room.message.send", TEAM, {"body": TEXT, "plain": True}, "hold-" + TID + "-act")]}))
+
+    def test_an_update_that_does_something_else_on_a_yes_asks_again(self):
+        for do in act.ACTIONS:
+            with self.subTest(do):
+                self.ask(block(do))
+                self.yes()
+                with mock.patch.object(req, "ACTS", req.ACTS + 1):
+                    self.passes()
+                    self.later()
+                    self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
+                    self.assertEqual(self.card()[0], [ASKS, req.AGAIN_ACT, *CARDS[do][1:]])
+                    self.to_lin(act.OTHER_ACT)
+                    self.yes()
+                    self.passes()
+                    self.one(do)
+            self.doCleanups()
+            self.setUp()
+
+    def test_after_a_stop_such_an_update_asks_again_too(self):
+        self.ask()
+        self.yes()
+        self.stopped("before")
+        with mock.patch.object(req, "ACTS", req.ACTS + 1):
+            self.later(130)
+            self.later()
+            self.assertEqual((self.done, len(self.cards())), ([], 2))
+        self.to_lin(act.CHANGED_UNSURE)
+
+    def test_a_new_time_zone_after_the_yes_is_no_change(self):
+        def zone(name):
+            os.environ["TZ"] = name
+            time.tzset()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(time.tzset)             # after the next one, which gives the old zone back
+        self.addCleanup(env.stop)
+        zone("UTC")
+        self.pages[ROOM] = [{"kind": PAGE2, "title": "Weekly notes", "text": "c", "edited_at": "2026-12-01T10:00:00Z"},
+                            {"kind": PAGE, "title": "Weekly notes", "text": "a", "edited_at": "2026-12-03T10:00:00+00:00"}]
+        self.ask()
+        self.assertIn("last edited 3 Dec 2026, 10:00.", self.card()[0][1])
+        self.yes()
+        zone("Asia/Tokyo")
+        self.passes(2)
+        self.one()
+        self.assertEqual(len(self.cards()), 1)
 
     def test_a_record_that_no_longer_says_what_the_card_showed_does_nothing(self):
         other = {"remove": {"act": {"do": "remove", "room": ROOM, "page": PAGE, "why": "Another reason."}},
@@ -1367,7 +1430,7 @@ class TheCard(World):
         self.rooms[OTHER] = {"name": "team", "topic": "Sales", "members": {AGENT: "Blue"}}
         self.rooms[TEAM]["topic"] = "Launch"
         self.ask(block("send"))
-        self.assertEqual(self.card()[0][1], "Send this message to the room “Team”. Its topic is “Launch”.")
+        self.assertEqual(self.card()[0][1], "Send this message to the room “Team”. Another room has the same name. This one's topic is “Launch”.")
         self.doCleanups()
         self.setUp()
         self.rooms[OTHER] = {"name": "team", "members": {AGENT: "Blue"}}
@@ -1376,8 +1439,8 @@ class TheCard(World):
         self.assertIn(req.NOT_SHOWN, got.line)
 
     def test_a_page_in_one_of_two_rooms_of_one_name(self):
-        for do, line in (("remove", "Remove the page “Weekly notes” in “Design”. The room's topic is “Launch”."),
-                         ("rename", "Rename the page “Weekly notes” in “Design” to “Notes 2026”. The room's topic is “Launch”.")):
+        for do, line in (("remove", "Remove the page “Weekly notes” in “Design”. Another room has the same name. This one's topic is “Launch”."),
+                         ("rename", "Rename the page “Weekly notes” in “Design” to “Notes 2026”. Another room has the same name. This one's topic is “Launch”.")):
             for mine, theirs, asked in (("Launch", "Sales", True), ("Launch", None, True), (None, "Sales", False), ("Launch", "launch", False), (None, None, False)):
                 with self.subTest(do, mine=mine, theirs=theirs):
                     self.rooms[ROOM]["topic"] = mine
@@ -1388,6 +1451,20 @@ class TheCard(World):
                         self.assertEqual(self.card()[0][1], line)
                     else:
                         self.assertIn(req.NOT_SHOWN, got.line)
+                self.doCleanups()
+                self.setUp()
+
+    def test_topics_are_compared_as_the_server_gave_them(self):
+        letters = "abcdefghij" * 6
+        link, mail = f"Notes and plans at https://example.org/design {letters}", f"Notes and plans, ask pat@example.org about it {letters}"
+        for mine, theirs, asked in ((link, link, False), (mail, mail, False), (link, link + " more", False),
+                                    ("Launch " + letters * 2, "Sales " + letters * 2, True)):
+            for do, room, name in (("remove", ROOM, "Design"), ("rename", ROOM, "Design"), ("send", TEAM, "Team")):
+                with self.subTest(do, mine=mine, theirs=theirs):
+                    self.rooms[room]["topic"] = mine
+                    self.rooms[OTHER] = {"name": name, "topic": theirs, "members": {AGENT: "Blue"}}
+                    got = self.ask(block(do))
+                    self.assertEqual((got.asked, len(self.cards())), (asked, int(asked)))
                 self.doCleanups()
                 self.setUp()
 
@@ -1412,7 +1489,7 @@ class TheCard(World):
         self.passes()
         self.later()
         self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
-        self.assertIn("The room's topic is “Launch”.", self.cards()[1]["prompt"])
+        self.assertIn("This one's topic is “Launch”.", self.cards()[1]["prompt"])
 
     def test_the_pdfs_that_go_with_a_page_are_named(self):
         for title, kind, named in (("Paper.tex", PAGE, True), ("paper.TYP ", PAGE, True), ("a" * 78 + ".tex", PAGE, True), ("Paper.tex", HTML, False), ("tex", PAGE, False)):

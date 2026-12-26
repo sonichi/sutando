@@ -35,6 +35,7 @@ CHANGED = "It changed after my owner said yes, so I haven't done it. I'm asking 
 CHANGED_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. I'm asking them again."
 CHANGED_END = "It changed after I asked my owner, so I haven't done it. Please ask them directly."
 CHANGED_END_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. Please ask them directly."
+OTHER_ACT = "What I would do has changed since my owner said yes, so I haven't done it. I'm asking them again."
 OTHER_WORDS = f"{YES}, but I can't match that to what the card showed, so I haven't done it. Ask again if you still need it."
 HELD = f"{YES}. It now waits for the platform's approval."
 REFUSED = f"{YES}, but the server didn't allow it, so it isn't done."
@@ -146,13 +147,19 @@ class _Pass:
             return self._changed(None)
         if self._already_named(seen):
             return self._end("not_done", NAMED)
-        return self._do() if self._same(seen) else self._changed(seen)
+        if not self._same(seen):
+            return self._changed(seen)
+        return self._do() if self._same_act() else self._changed(seen, owner_request.AGAIN_ACT, OTHER_ACT)
 
     def _look(self) -> Seen:
         return owner_target.read(self.call, self.act, self.record["agent"], self.record["owner"], self.record["bound"])
 
     def _same(self, seen: Seen) -> bool:
         return (seen.facts, seen.bound) == (self.record["facts"], self.record["bound"])
+
+    def _same_act(self) -> bool:
+        """Whether this version does on a yes what the one that wrote the card did."""
+        return self.record.get("acts") == owner_request.ACTS
 
     def _already_named(self, seen: Seen) -> bool:
         return self.act["do"] == "rename" and seen.bound["title"] == self.act["new_name"]
@@ -174,7 +181,7 @@ class _Pass:
             return self._done()
         if too_late or seen is Gone or not self._stands(who) or not owner_request.as_shown(self.record):
             return self._end("unconfirmed", UNSURE)
-        if seen is None or not self._same(seen):
+        if seen is None or not self._same(seen) or not self._same_act():
             return self._changed(seen)
         return self._do()
 
@@ -258,8 +265,8 @@ class _Pass:
         # The server may repeat its first answer although somebody undid it since.
         return self._done() if self._carried_out() is True else self._end("unconfirmed", UNSURE)
 
-    def _changed(self, seen: "Seen | None") -> dict:
-        """What the card showed is no longer so. The next card is ready before the asker is told of one."""
+    def _changed(self, seen: "Seen | None", again: str = owner_request.AGAIN, line: str = CHANGED) -> dict:
+        """What the card showed, or what a yes does, is no longer so. The next card is ready before the asker is told of one."""
         record, now = self.record, time.time()
         if seen is not None and record.get("cards", 1) < owner_request.CARDS_MAX:
             if owner_request.equal_open(self.host, self.tid, record, seen):
@@ -267,8 +274,8 @@ class _Pass:
             fresh = {k: record[k] for k in ("act", "asker", "message", "by", "asked_in", "sender_key", "room", "agent", "owner") if k in record}
             fresh.update(state="sending", card=owner_question.NEVER_SENT, operation_id=f"{record['operation_id']}-2", at=now,
                          cards=record.get("cards", 1) + 1, facts=seen.facts, bound=seen.bound,
-                         again=owner_request.AGAIN_UNSURE if self.stopped else owner_request.AGAIN,
-                         say=["changed", CHANGED_UNSURE if self.stopped else CHANGED])
+                         again=owner_request.AGAIN_UNSURE if self.stopped else again,
+                         say=["changed", CHANGED_UNSURE if self.stopped else line])
             try:
                 self.record = {**fresh, **owner_request.words(fresh, seen.facts, now)}
             except owner_question.NotAsked:

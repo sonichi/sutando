@@ -21,8 +21,9 @@ from .result_markers import split_owner_ask
 SWITCH = "OWNER_REQUEST_CARDS"
 # Who may cause a card: OWNER_AND_COLLABORATORS unless the owner of the agent widened it.
 OWNER_AND_COLLABORATORS, EVERYBODY = "owner_and_collaborators", "everybody"
-# Goes up with any change of the listener's own words on a card: a yes to a card of another wording is not held to these.
-WORDING = 1
+# WORDING: the listener's own words on a card. It goes up with any change of them, and a yes to a card of another wording
+# still counts. ACTS: what the listener does on a yes. It goes up with any change of that, and the owner is asked again.
+WORDING, ACTS = 1, 1
 YES_DAYS = owner_question.EXPIRES_S // (24 * 3600)
 WHY_MAX, MESSAGE_MAX, NAME_MAX, PROMPT_MAX = 600, 200, 80, 2000
 PER_DAY, OPEN_EACH, OPEN_ALL, CARDS_MAX = 3, 1, 5, 2
@@ -42,6 +43,7 @@ LIMITS = {"day": "I can't put another question from you to my owner today.",
           "all": "I can't put this to my owner right now. Please ask again later."}
 AGAIN = "You said yes before, but it has changed since. This is how it is now:"
 AGAIN_UNSURE = "You said yes before. I can't confirm whether it was done, and it has changed since. This is how it is now:"
+AGAIN_ACT = "You said yes before, but what I do on a yes has changed since. This is how it is now:"
 
 _FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
@@ -157,17 +159,17 @@ def _reach(facts: dict) -> str:
     return f"{first} {older} {guests}"
 
 
-def sentence(act: dict, facts: dict) -> list:
-    """The listener's own lines, from the act and the facts alone, and the yes button."""
+def sentence(act: dict, facts: dict, edited: str = "") -> list:
+    """The listener's own lines, from the act and the facts alone. `edited`: the time of the last edit in the words of a
+    card that went out."""
+    about = f" Another room has the same name. This one's topic is “{facts['topic']}”." if facts.get("topic") else ""
     if act["do"] == "send":
         if "person" in facts:
             return [f"Send this message to “{facts['person']}” (account {facts['account']}).", f"Only “{facts['person']}” and I are in that chat."]
-        about = f" Its topic is “{facts['topic']}”." if facts.get("topic") else ""
         return [f"Send this message to the room “{facts['room']}”.{about}", _reach(facts)]
     thing = f"the {facts.get('kind', 'page')} “{facts['title']}” in “{facts['room']}”" + (
-        f", last edited {facts['edited']}" if "edited" in facts
+        f", last edited {edited or owner_target.local(facts['edited'])}" if "edited" in facts
         else f", the {_nth(facts['place'])} of {facts['alike']} with this name" if "place" in facts else "")
-    about = f" The room's topic is “{facts['topic']}”." if facts.get("topic") else ""
     if act["do"] == "remove":
         built = " PDFs built from it are deleted." if facts.get("builds") else ""
         return [f"Remove {thing}.{about}", f"I can't undo this. Its text stays stored in the room, and pages under it move to the top level.{built}"]
@@ -200,8 +202,8 @@ def message_on(card: str) -> str:
 
 def words(record: dict, facts: dict, now: float) -> dict:
     """The card as it goes out now: `prompt` and `options`, and what `as_shown` makes them from again. NotAsked when it doesn't fit whole."""
-    until = _until(now)
-    return {**_card(record, facts, until), "until": until, "wording": WORDING}
+    said = {"until": _until(now), "edited": owner_target.local(facts["edited"]) if "edited" in facts else ""}
+    return {**_card(record, facts, **said), **said, "wording": WORDING, "acts": ACTS}
 
 
 def as_shown(record: dict) -> bool:
@@ -210,15 +212,15 @@ def as_shown(record: dict) -> bool:
     if record.get("wording") != WORDING:
         return True         # an update came between; `verdict` still holds the card on the server to the record's words
     try:
-        card = _card(record, record["facts"], record.get("until") or "")
+        card = _card(record, record["facts"], record.get("until") or "", record.get("edited") or "")
     except (KeyError, owner_question.NotAsked):
         return False
     return card == {k: record.get(k) for k in card}
 
 
-def _card(record: dict, facts: dict, until: str) -> dict:
+def _card(record: dict, facts: dict, until: str, edited: str) -> dict:
     act = record["act"]
-    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts), until]
+    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts, edited), until]
     if act["do"] == "send":
         lines += ["", "The message:", *_quoted(act["text"].split("\n"))]
     if record.get("message"):
