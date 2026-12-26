@@ -1420,6 +1420,32 @@ runs in a throwaway, read-only Session with its own agy home instead), and posts
 `install` and `verify` otherwise work as `ag2-sparrow-codex-local`'s do. See
 [`ag2_sparrow/adapters/antigravity/README.md`](ag2_sparrow/adapters/antigravity/README.md).
 
+## What a Codex or Antigravity agent reports
+
+On by default. An agent installed with `ag2-sparrow-codex-local` or `ag2-sparrow-antigravity-local` sends s.space, on
+its bridge's heartbeat:
+
+- the model its last turn ran on, and for Codex the plan's name;
+- the address its runtime is signed in with, in full;
+- each usage window: its label, the percent used and when it resets.
+
+s.space shows these on the agent's Account tab, to the agent's owner alone. On this computer they are kept in one file
+that only you can read (`runtime-report.json`, in the bridge's state dir). No token or key is in either.
+
+To turn it off, with `ag2-sparrow-antigravity-local` for an Antigravity agent:
+
+```sh
+ag2-sparrow-codex-local runtime-report --set off     # --agent <its Matrix ID> when several are installed
+```
+
+It works at once, with no restart. It removes what was written on this computer, and the next heartbeat replaces what
+s.space holds with a report that names only the runtime (Codex or Antigravity). A repair, a reinstall and an update keep
+the choice. `--set on` turns it on again, no `--set` prints the choice, and `install --no-runtime-report` starts an agent
+with it off.
+
+An agent that stops before that heartbeat (uninstalled, or its computer is off) cannot take back what it sent: s.space
+keeps the last report stored until the server's own time limit for it is live.
+
 ## Optional: room-event subscription (0.3.0)
 
 Off by default. With `SPARROW_EVENTS=1` the client also maintains a persistent
@@ -1435,6 +1461,7 @@ task delivery — a channel failure never affects the task loop.
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
+| `SPARROW_RUNTIME_REPORT` | `off` (or `0`, `false`, `no`) or `on` (or `1`, `true`, `yes`), over the agent's own setting, for a Codex or Antigravity connector or a bridge you start by hand. An installed agent does not get this variable: use its setting, see "What a Codex or Antigravity agent reports" |
 | `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
 | `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |

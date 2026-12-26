@@ -61,8 +61,8 @@ import time
 import uuid
 from pathlib import Path
 
-from ... import (account_switch, acp_host, card_desk, connector_cards, held_start, live_view, local_task_protocol,
-                 mcp_auth, model_switch, quota_notice, result_labels, result_publish)
+from ... import (account_switch, acp_host, card_desk, connector_cards, desktop_accounts, held_start, live_view, local_task_protocol,
+                 mcp_auth, model_switch, quota_notice, result_labels, result_publish, runtime_report)
 from ...bounded_file_read import read_regular_bytes
 from ...acp_host import MESSAGE_EVENT, SESSIONS_NAME, TASK_NAME_RE, SessionStore, quoted, trigger_of  # noqa: F401
 from ...acp_client import AcpClient as _SharedClient
@@ -71,7 +71,7 @@ from ...mcp_stdio import (DESCRIPTOR_NAME, MINT_ENV_KEEP, MINT_TIMEOUT_S, PROXY_
                           SHIM_NAME, STATUS_NAME, _descriptor_file, _exchange, mint_argv, mint_env, shim_args,
                           stdio_entry, write_launcher)
 from ...relay_loop import count_arg
-from .gemini_key import API_KEY_AUTH, UNREAD, authenticate_with_app_key
+from .gemini_key import API_KEY_AUTH, UNREAD, USED, authenticate_with_app_key
 from . import agy_account, agy_usage
 from ...agent_triggers import read_only_message
 from ...team_guardrail import is_codex_delegation
@@ -89,6 +89,7 @@ RETRY_S = 60.0
 STDERR_NAME = "agy-acp.stderr"
 # Said in the owner's model card when the pick is not among the models the shared Session lists.
 MODEL_NOT_OFFERED = "this Antigravity session does not offer it"
+SWITCH_LOOK_S = 5.0     # the app's list of accounts is looked at this often, for a switch made there
 NOT_SIGNED_IN = ("Antigravity is not signed in on this computer (%s): run `agy` once in a terminal and sign in, "
                  "or run `agy acp --login`")
 
@@ -514,6 +515,11 @@ class Connector:
         self.agy_pid = None   # the owner turn's agy process, whose own log names the account it used
         # agy's own usage, as the desktop app reads it for this agent (agy_usage.read); None: not now.
         self.usage_reader = lambda agent_id: agy_usage.read(self.args.state, agent_id)
+        # What this agent's heartbeat says of its runtime (runtime_report), and the usage read that feeds it.
+        self.report = runtime_report.Report(getattr(args, "bridge_state", None), agy_account.RUNTIME, log)
+        self.usage_later = agy_usage.Later(args.state, getattr(args, "agent_id", None))
+        # The app's last switch of the computer's sign-in when a turn last showed the account (None: no turn yet).
+        self.app_switch, self.app_switch_due = None, 0.0
         # Out of quota: the account card, unasked, in the owner's DM, on each of their messages (quota_notice).
         self.quota = quota_notice.QuotaNotice(args.state, getattr(args, "bridge_state", None), NAME,
                                               self.accounts.quota_card, self.accounts.using, log,
@@ -720,6 +726,55 @@ class Connector:
             log("account not read:", type(e).__name__)
             return ""
 
+    def report_model(self, ran="") -> None:
+        """The model agy runs, by its own name: `ran` when a turn just ran on it, else the one it last ran on."""
+        state = self.models.state()
+        mid = ran or str(state.get("current") or "")
+        self.report.tell_model(mid, {m["id"]: m["name"] for m in self.models.offered(state)}.get(mid))
+
+    def report_turn(self, status, detail, turn) -> None:
+        """What a turn on the shared Session showed of the sign-in: it works (the turn completed) or nobody is
+        signed in. Any other end says nothing. On the Gemini API key no account and no usage are named."""
+        if turn.live and turn.model:
+            self.report_model(turn.model)
+        if agy_account.signed_out_error(status, detail):
+            self.usage_later.drop()
+            self.report.tell_signin(runtime_report.NOT_LOGGED_IN)
+        if status != "completed":
+            return
+        keyed = self.key_outcome == USED
+        # As the host read it when this agy authenticated; on the key a switch of the sign-in changes nothing.
+        probed = getattr(self.host, "probed", None)
+        self.app_switch = None if keyed or probed is None else probed.rpartition("|")[2] if "|" in probed else ""
+        who, named = ("", None) if keyed or not self.agy_pid else agy_account.signed_in_account(
+            agy_account.agy_log_dir(getattr(self.args, "child_env", None)), self.agy_pid)
+        scope = runtime_report.scope_of(*named) if named else None
+        if not self.report.in_scope(scope):
+            self.usage_later.drop()     # an answer still to come would be about another sign-in
+        self.report.tell_signin(runtime_report.OK, email=who, windows=() if keyed else None, scope=scope)
+        if not keyed:
+            self.usage_later.want()
+
+    def report_switch(self) -> None:
+        """Between turns: the app switched the computer's sign-in since the account reported was seen. Which account it
+        is now is known at the next turn; the old one's address and usage go at once."""
+        if self.app_switch is None or time.monotonic() < self.app_switch_due:
+            return
+        self.app_switch_due = time.monotonic() + SWITCH_LOOK_S
+        moved = desktop_accounts.agy_switch_marker(self.accounts.app_dirs)
+        if moved and moved != self.app_switch:
+            self.app_switch = moved
+            self.usage_later.drop()
+            self.report.switched(runtime_report.OK)
+
+    def report_usage(self) -> None:
+        """Between turns: a usage answer the app has left, kept for the report. An unread one changes nothing, nor
+        does one read after the app switched the computer's sign-in: the report still names the one before."""
+        windows = agy_usage.report_windows(self.usage_later.tick())
+        if windows and self.host is not None and self.host.probed is not None \
+                and self.accounts.auth_marker() == self.host.probed:
+            self.report.tell_usage(windows)
+
     def quota_hit(self, text, detail, task="", task_text="") -> str:
         """agy is out of quota: tell the owner on each of their messages (quota_notice), with the reset time
         when agy said one."""
@@ -816,6 +871,8 @@ class Connector:
                 prompt += "\n\n" + self.accounts.HINT
             status, text, detail, turn = self.run_turn(task_id, headers, prompt, True, kind=kind)
             switched = self.account_seen() if kind == OWNER and self.in_owner_dm(path) else ""
+            with contextlib.suppress(Exception):   # the heartbeat's report never fails a turn
+                self.report_turn(status, detail, turn)
         else:
             with guest_turn(self.args, headers, message) as pair:
                 prompt = wake_prompt(task_id, headers, message, operator_lines, None, self.note, readable=pair[1],
@@ -905,7 +962,12 @@ class Connector:
         seen = set(load_done(done_path))
         done = 0
         idle_since = time.time()
+        with contextlib.suppress(Exception):   # the model last run is known before the first turn
+            self.report_model()
         while not stop_requested():
+            with contextlib.suppress(Exception):   # the heartbeat's report never stops task service
+                self.report_switch()
+                self.report_usage()
             with contextlib.suppress(Exception):   # a card's ledger entry never stops task service
                 connector_cards.absorb(self.args.bridge_state, self.root)
             with contextlib.suppress(Exception):   # a quota card the bridge dropped is queued again

@@ -41,7 +41,7 @@ import re
 import time
 import uuid
 
-from ... import bounded_file_read, quota_notice
+from ... import bounded_file_read, quota_notice, runtime_report
 
 ASK_MAX = 80
 UNAVAILABLE = "Antigravity's usage isn't available right now, so I can't say how much is left."
@@ -100,6 +100,7 @@ REQUEST, RESULT = ".ag2-usage-request.json", ".ag2-usage-result.json"
 WAIT_S, POLL_S = 35.0, 0.25
 RESULT_MAX = 64 * 1024
 _WINDOWS = {"weekly_7d": "weekly", "session_5h": "five-hour"}
+_LENGTHS = {"weekly_7d": "7-day", "session_5h": "5-hour"}
 
 
 def read(state_dir, agent_id: str, wait_s: "float | None" = None, clock=time.monotonic, sleep=time.sleep):
@@ -161,12 +162,85 @@ def rows_from_app(usage):
     return rows_of(rows) or None
 
 
-def _when(stamp) -> str:
-    """An RFC 3339 UTC moment ("2026-12-04T00:26:13Z") in local words, '' when there is none or it is not one."""
+def _epoch(stamp):
+    """An RFC 3339 UTC moment ("2026-12-04T00:26:13Z") as epoch seconds, None when there is none or it is not one."""
     found = re.match(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?Z$", str(stamp or ""))
-    if not found:
-        return ""
-    return quota_notice.reset_from_epoch(calendar.timegm(tuple(int(g) for g in found.groups()) + (0, 0, 0)))
+    return calendar.timegm(tuple(int(g) for g in found.groups()) + (0, 0, 0)) if found else None
+
+
+def _when(stamp) -> str:
+    """The same moment in local words, '' when there is none or it is not one."""
+    at = _epoch(stamp)
+    return "" if at is None else quota_notice.reset_from_epoch(at)
+
+
+def report_windows(usage) -> list:
+    """agent_usage's provider entry -> the windows a report carries (runtime_report); [] unless it is "ok"."""
+    if not isinstance(usage, dict) or usage.get("status") != "ok" or not isinstance(usage.get("windows"), list):
+        return []
+    out = []
+    for w in usage["windows"]:
+        kind = w.get("kind") if isinstance(w, dict) else None
+        if not isinstance(kind, str) or not kind.startswith("model:"):
+            continue
+        name, _, base = kind[len("model:"):].rpartition(":")
+        length = _LENGTHS.get(base)
+        row = runtime_report.window("%s \u00b7 %s" % (name.strip(), length), w.get("used_pct"),
+                                    _epoch(w.get("resets_at"))) if name.strip() and length else None
+        if row:
+            out.append(row)
+    return out
+
+
+class Later:
+    """A usage read for the report, asked of the app with `read`'s own request and picked up on a later `tick`, so
+    no turn waits on it. It asks only after `want`, no more often than EVERY_S, one request at a time, and takes back
+    one nobody answered. It never starts agy. `read` writing its own request simply ends the wait for this one."""
+
+    EVERY_S = 300.0
+
+    def __init__(self, state_dir, agent_id, clock=time.monotonic):
+        self._request, self._result = (os.path.join(str(state_dir), n) for n in (REQUEST, RESULT))
+        self._agent, self._clock = str(agent_id or ""), clock
+        self._wanted, self._nonce, self._deadline, self._next = False, "", 0.0, None
+
+    def want(self) -> None:
+        self._wanted = bool(self._agent)
+
+    def drop(self) -> None:
+        """Forget an answer still to come, which would be about another sign-in; the next `want` asks at once."""
+        self._take_back()
+        self._next = None
+
+    def _take_back(self) -> None:
+        if self._nonce:
+            with _quiet():
+                if _nonce_of(self._request) == self._nonce:
+                    os.unlink(self._request)
+        self._nonce = ""
+
+    def tick(self):
+        """agent_usage's provider entry once it is there, else None."""
+        now = self._clock()
+        if self._nonce:
+            answer = _answer(self._result, self._nonce)
+            if answer is not None:
+                with _quiet():
+                    os.unlink(self._result)
+                self._nonce = ""
+                return answer.get("usage")
+            if now >= self._deadline:
+                self._take_back()
+            return None
+        if self._wanted and (self._next is None or now >= self._next):
+            self._wanted, self._nonce = False, uuid.uuid4().hex
+            self._deadline, self._next = now + WAIT_S, now + self.EVERY_S
+            try:
+                _write_private(self._request, {"v": 1, "nonce": self._nonce, "at": int(time.time()),
+                                               "agent": self._agent, "runtime": "antigravity"})
+            except OSError:
+                self._nonce = ""
+        return None
 
 
 class _quiet:

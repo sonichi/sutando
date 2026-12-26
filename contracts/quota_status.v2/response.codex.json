@@ -1,0 +1,22 @@
+{
+  "quota_status": {
+    "v": 2,
+    "provider": "codex",
+    "status": "ok",
+    "checked_at": 1789999990,
+    "windows": [
+      {
+        "label": "5-hour",
+        "used_pct": 100.0,
+        "resets_at": 1790010000
+      },
+      {
+        "label": "7-day",
+        "used_pct": 63.0,
+        "resets_at": 1790400000
+      }
+    ],
+    "received_at": 1790000000,
+    "stale": false
+  }
+}

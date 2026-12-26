@@ -302,7 +302,15 @@ Anywhere else the client shows "Open this on the computer that runs <agent> to s
 - **The turn after a switch says so.** Each owner turn reads the account agy authenticated as from agy's own
   log (`~/.gemini/antigravity-cli/log/acp-server-*-<pid>.log`, `applyAuthResult: email=...`); when it differs
   from the last one seen the answer starts with (Switched to the <a…@domain> account.). Only the shortened address is kept
-  (`state/agy-account.json`).
+  in the agent's state (`state/agy-account.json`).
+- **What the heartbeat reports.** After an owner's or a collaborator's turn the connector writes the model, the
+  signed-in address in full and the usage to `runtime-report.json` (0600) in the bridge's state dir, for the agent's
+  Account tab, which the owner alone can read. The usage is the desktop app's reading, asked for after a turn, at most
+  every 5 minutes, and picked up between turns: no turn waits on it and agy is never started for it. See
+  `docs/remote-gateway-protocol.md`.
+  This is on by default. `ag2-sparrow-antigravity-local runtime-report --set off` turns it off at once, removes what was
+  written here and has the next heartbeat replace what s.space holds; `install --no-runtime-report` starts an agent with
+  it off. See "What a Codex or Antigravity agent reports" in the package README.
 - **Use API key** says the same for the key field (the Keychain item `gemini_key` reads).
 - **Stop using API key** deletes this agent's own Keychain item; the next turn opens a fresh Session on the sign-in.
 - **A code or key sent in chat** (a Google sign-in code `4/...`, an address with `code=`, a Gemini key, or the

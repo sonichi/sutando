@@ -1,0 +1,11 @@
+{
+  "quota_status": {
+    "v": 2,
+    "provider": "antigravity",
+    "status": "not_logged_in",
+    "checked_at": 1789999990,
+    "windows": [],
+    "received_at": 1790000000,
+    "stale": false
+  }
+}

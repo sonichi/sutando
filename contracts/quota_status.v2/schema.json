@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://s.space/contracts/quota_status.v2/schema.json",
+  "title": "quota_status.v2 heartbeat block",
+  "description": "The top-level `quota_status` object a heartbeat carries when its capabilities list `quota_status.v2`: how much of its provider's usage windows the agent's account has used, and whether its sign-in works. Only what the agent's runtime said is reported. It names no account and carries no credential. `health.quota` (`quota_status.v1`) is unchanged beside it.",
+  "type": "object",
+  "required": ["v", "provider", "status", "checked_at", "windows"],
+  "additionalProperties": false,
+  "if": {"properties": {"status": {"const": "ok"}}},
+  "else": {"properties": {"windows": {"maxItems": 0}}},
+  "properties": {
+    "v": {"const": 2},
+    "provider": {
+      "description": "Whose usage this is, by the runtime's own name (`claude`, `codex`, `antigravity`). A receiver keeps a name it does not know.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "status": {
+      "description": "`ok`: the sign-in works. `not_logged_in`: the runtime said nobody is signed in. `token_expired`: the provider refused the sign-in, and only a new one ends that.",
+      "enum": ["ok", "not_logged_in", "token_expired"]
+    },
+    "checked_at": {"$ref": "#/$defs/epoch", "description": "When the agent last learned this, not when it was sent."},
+    "windows": {
+      "description": "Empty when the usage is not known, which is never the same as 0 used; always empty unless `status` is `ok`.",
+      "type": "array",
+      "maxItems": 12,
+      "items": {
+        "type": "object",
+        "required": ["label", "used_pct", "resets_at"],
+        "additionalProperties": false,
+        "properties": {
+          "label": {"description": "One per window, unique in the block.", "type": "string", "minLength": 1, "maxLength": 64},
+          "used_pct": {"type": "number", "minimum": 0, "maximum": 100},
+          "resets_at": {"oneOf": [{"$ref": "#/$defs/epoch"}, {"type": "null"}]}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "epoch": {"description": "Epoch seconds.", "type": "integer", "minimum": 1500000000, "maximum": 4102444800}
+  }
+}

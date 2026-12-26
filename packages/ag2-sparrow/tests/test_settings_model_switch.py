@@ -33,6 +33,11 @@ from ag2_sparrow.adapters.codex import codex_connector, connect_cli as codex_cli
 OPUS = "claude-opus-4-6-thinking"
 
 
+def queued_cards(root):
+    """What the connector left its bridge to post; its runtime report is not a card."""
+    return [p for p in (Path(str(root) + ".bridge") / "state").rglob("*.json") if p.name != "runtime-report.json"]
+
+
 def page(main, root, *args):
     """What the app runs: the adapter's `model` verb for the agent, its one JSON line and exit code."""
     out, cli = io.StringIO(), sys.modules[main.__module__]
@@ -72,7 +77,7 @@ class AntigravityTest(unittest.TestCase):
         _, shown = page(agy_cli.main, self.w.root)
         self.assertEqual((shown["current"], shown["pending"], shown["refused"]), (OPUS, None, None))
         # A page pick names no DM: nothing is queued for any room, and nothing stays owed.
-        self.assertEqual(list((Path(str(self.w.root) + ".bridge") / "state").rglob("*.json")), [])
+        self.assertEqual(queued_cards(self.w.root), [])
         self.assertEqual(json.loads((self.w.root / "state" / "model.json").read_text())["untold"], [])
 
     def test_the_model_in_use_is_still_the_pick_once_a_later_session_opens(self):
@@ -143,7 +148,7 @@ class CodexTest(unittest.TestCase):
         self.assertEqual((shown["current"], shown["pending"]), ("gpt-6-sol", None))
         self.assertIn("model=gpt-6-sol", self.turn("task-t2", codex_t.gateway_mid_task("task-t2", "hi", collaborator=True)),
                       "a collaborator's turn runs on the owner's pick too")
-        self.assertEqual(list((Path(str(self.work) + ".bridge") / "state").rglob("*.json")), [], "no DM card")
+        self.assertEqual(queued_cards(self.work), [], "no DM card")
 
 
 class ClaudeLocalTest(unittest.TestCase):

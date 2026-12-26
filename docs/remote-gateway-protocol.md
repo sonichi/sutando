@@ -532,7 +532,8 @@ limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of
 CLI's signed-in account; the core's start script injects that reader. A standalone Sparrow bridge serving a
 claude-local agent reads the agent's own instead (`packages/ag2-sparrow/ag2_sparrow/claude_local_profile.py`): its
 session's model, and the plan and `identity` of its Claude folder, or the model alone when the session runs through
-the credential proxy or on an API key; a bridge serving any other adapter sends none. A
+the credential proxy or on an API key. A bridge serving a local Codex or Antigravity agent sends what that
+connector reported (below); any other adapter's sends none. A
 pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
@@ -562,7 +563,7 @@ hex digits of the signed-in account's digest, never a name or address. Between b
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
 a beat gets the same beat again at once with one optional part fewer, in this order, and beats
-without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+without that part for the next hour: `quota_status` (below), then `health.quota`'s `weekly_scoped` lanes (the rest of the quota
 block stays), then the profile, and only if that beat is refused too `health.recovery` and
 `health.quota`. After the hour the part is sent again.
 
@@ -597,9 +598,54 @@ beats without the field for the next hour. The broker takes exact keys, `scope` 
 one window, `used_pct` a number, and at most 768 bytes; one malformed reading is dropped alone.
 New states or reasons are added as new values; a client ignores one it does not
 know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
-part is dropped, and beats without it for the next hour. Examples:
+part but `quota_status` is dropped, and beats without it for the next hour. Examples:
 `contracts/quota_state.v1/heartbeat-unconfirmed.json`,
 `contracts/quota_state.v1/heartbeat-unconfirmed-with-reading.json`.
+
+`quota_status` (`quota_status.v2`, top level, `contracts/quota_status.v2/`) is any provider's usage and
+sign-in state, beside `health.quota` and never in its place: `provider`, `status` (`ok`, `not_logged_in`,
+`token_expired`), `checked_at`, and `windows`, each a `label`, `used_pct` and `resets_at`. An empty `windows` means the
+usage is not known. A broker that does not know it ignores it. A Sutando core sends none.
+
+A local Codex or Antigravity connector writes what it learns of its own runtime to `runtime-report.json` (0600)
+in its bridge's state dir (`packages/ag2-sparrow/ag2_sparrow/runtime_report.py`), and the bridge only reads that
+file. Nothing here starts a sign-in or a turn, and no token or key is in it.
+
+| | Codex | Antigravity |
+| --- | --- | --- |
+| Model | the one the last completed turn ran on; before any, the one the agent is set to | the one the last turn ran on, when agy names its models |
+| Plan | the server's `planType`, when it is a known name | never: agy does not say |
+| `identity` | `account/read`'s email, once the provider has answered on that sign-in | the email in agy's own log for the process that answered the turn |
+| `windows` | `account/rateLimits/read` at start and after a sign-in change, and the updates turns bring | the desktop app's reading, asked for after an owner's or collaborator's turn, at most every 5 minutes |
+| `not_logged_in` | the server names no account | a turn ended on agy's own "not signed in" |
+| `token_expired` | the login was refused even by a restarted server | never: agy renews its sign-in when it next runs |
+
+On an API key neither names an account or a window. After a change of account the old one's usage is dropped: the
+connector writes the account and its usage in one write, and the bridge builds both blocks of a beat from one read,
+so no beat pairs one account with another's usage. An Antigravity reading that arrives after the desktop app switched
+the computer's sign-in is not used; a sign-in changed by hand, outside the app, is seen at the next turn.
+
+Saved or kept usage counts as the same account's only when everything the runtime names of the account matches, not
+the address alone, since one address can belong to two workspaces: for Codex the login file's account id and the
+server's address, workspace and plan; for Antigravity the address, sign-in method and project in agy's own log. The
+report keeps one hash of these (`scope`), which never leaves the computer. When either side is not known, the usage is
+cleared.
+
+When a connector learns that the account changed and has no usage for the new one yet, it reports an empty `windows`
+with a later `checked_at`, which replaces the old account's numbers at the broker: `ok` while a sign-in is there,
+`not_logged_in` when none is. No account is named until the new one has answered. Codex learns of it from its login
+file or its server, Antigravity from the desktop app's switch or its next turn. No block goes out, and the broker keeps
+the last one, only while Codex's login can be neither read nor asked about. When its server restarts with the same account on file, the report stays
+as it was; what the new server says is held until it has named its account, before the next task is taken.
+Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
+computer; without it the windows stay empty.
+
+The report is on by default and the owner can turn it off per agent (`runtime-report --set off` of the adapter's CLI, or
+`install --no-runtime-report`). The choice is `runtime-report-setting.json` in the same state dir, read by the connector
+and by the bridge at every use; `SPARROW_RUNTIME_REPORT` (`on` or `off`) overrides it in a process that has it. While it
+is off the report holds only the runtime's name, and each beat carries both blocks with nothing in them, because a broker
+keeps the last block it was sent: `runtime_profile` with the model `unknown` ("Not reported"), no plan and no `identity`,
+and `quota_status` with empty `windows`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

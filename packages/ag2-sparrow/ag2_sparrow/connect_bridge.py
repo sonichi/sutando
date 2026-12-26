@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import _dirs, agent_identity, connect_common as cm, gateway_credential_sources as _sources
+from . import _dirs, agent_identity, connect_common as cm, gateway_credential_sources as _sources, runtime_report
 from .bounded_file_read import read_regular
 
 # Who runs the agent's bridge: this install's own unit, a host supervisor from a declaration, or
@@ -473,6 +473,54 @@ def orphan_bridge(cfg: dict, command: str, bridge: cm.Shape, local: cm.Shape) ->
             if problem else f"stopped: {cm.job_name(bridge)}, since its session is not running")
 
 
+def report_choice(args, cfg: dict, command: str):
+    """install's precheck: the owner's --[no-]runtime-report recorded where the connector and the bridge read it, before
+    either starts; without the option the recorded choice stays. '' or why it was not recorded."""
+    def recorded(_root) -> str:
+        wanted = getattr(args, "runtime_report", None)
+        if wanted not in ("on", "off"):
+            return ""
+        try:
+            runtime_report.set_on(bridge_state(cfg), runtime_report.runtime_of(command), wanted == "on")
+        except OSError as e:
+            return f"--runtime-report {wanted} could not be recorded under {bridge_state(cfg)} ({e.strerror or e})"
+        return ""
+    return recorded
+
+
+def report_options(p) -> None:
+    """The pair install and connect take, and the wording both adapters share."""
+    r = p.add_mutually_exclusive_group()
+    r.add_argument("--runtime-report", dest="runtime_report", action="store_const", const="on",
+                   help="let the agent's Account tab, which its owner alone can read, show its model, signed-in address "
+                        "and usage (the default; turns a recorded --no-runtime-report back on)")
+    r.add_argument("--no-runtime-report", dest="runtime_report", action="store_const", const="off",
+                   help="send none of these; a repair, a reinstall and an update keep it")
+
+
+def report_verb(sub) -> argparse.ArgumentParser:
+    p = cm.job_options(sub.add_parser("runtime-report", help="print whether the agent's model, signed-in address and "
+                                      "usage are sent for its Account tab, or turn that on or off (--set); no restart"))
+    p.add_argument("--set", choices=("on", "off"), help="off also removes what was written on this computer")
+    return p
+
+
+def report_line(cfg: dict) -> str:
+    """verify's line for it."""
+    return "INFO runtime report: " + (
+        "on: the model, signed-in address and usage go to the agent's Account tab (the default; runtime-report --set off)"
+        if runtime_report.setting(bridge_state(cfg)) else "off: no model, address or usage is sent")
+
+
+def report_command(local, problem: str, args, command: str) -> int:
+    """The `runtime-report` verb for the job `local` (select_job's answer)."""
+    cfg, problem = ({}, problem) if problem else cm.load_config(local)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return cm.EXIT_UNUSABLE
+    return runtime_report.command(bridge_state(cfg), runtime_report.runtime_of(command), args.set)
+
+
 def wire_bridge_bound(cfg: dict, command: str, bridge: cm.Shape, local: cm.Shape, root_id) -> str:
     """wire_bridge under the agent lock, held to connect's root (`root_id`, None outside connect): refused
     unless the root path names that directory before wiring and after. On a mismatch, or a wiring that
@@ -555,6 +603,7 @@ def wire_bridge(cfg: dict, command: str, bridge: cm.Shape) -> str:
     if problem:
         return problem
     bridge_state(cfg).mkdir(parents=True, exist_ok=True)
+    runtime_report.drop_other_runtimes(bridge_state(cfg), command)
     # Inside an install, the bridge starts only once its session holds the root (cm.await_started).
     pending = cm.pending_start(bridge_owner(bridge, command))
     if mode != UNIT:
