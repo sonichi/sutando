@@ -36,6 +36,23 @@ class ProcessChecks(unittest.TestCase):
                 self.assertIs(connections._no_longer_our_child(41), expected is False)
                 self.assertIs(services_status._real_pid_alive(41), expected)
 
+    @unittest.skipIf(os.name == "nt", "these modules load only on a Unix host")
+    def test_the_lifecycle_and_the_package_decide_the_same_way(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages" / "ag2-sparrow"))
+        import task_lifecycle
+        from ag2_sparrow import outbox as packaged, task_io
+        from ag2_sparrow.adapters.hatch import cli
+        for name, value in (("ALIVE", True), ("DEAD", False), ("UNKNOWN", None)):
+            with self.subTest(state=name), patch.object(os, "name", "nt"), \
+                    patch.object(os, "kill", side_effect=AssertionError), \
+                    patch.object(outbox, "process_identity",
+                                 return_value=outbox.ProcessIdentity(41, outbox.OwnerState[name])), \
+                    patch.object(packaged, "process_identity",
+                                 return_value=packaged.ProcessIdentity(41, packaged.OwnerState[name])):
+                self.assertIs(task_lifecycle._dead_or_unobserved(41), False if value is False else None)
+                self.assertIs(task_io.pid_alive(41), value is not False)
+                self.assertIs(cli._pid_answers(41), value)
+
     def test_connection_and_promotion_need_a_recent_poll_when_the_writer_is_unknown(self):
         row = {"instance": "demo"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +125,15 @@ class ProcessChecks(unittest.TestCase):
                     else:
                         self.assertIsNone(held)
                         self.assertEqual(lock.read_text(), "41 old 1")
+
+    def test_a_journal_lock_without_a_pid_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / (agent_turn.ROOM_ACTIONS_NAME + ".lock")
+            for body in ("", "41", "x old 1"):
+                lock.write_text(body, encoding="utf-8")
+                with self.subTest(body=body), patch.object(agent_turn, "_pid_alive", side_effect=AssertionError):
+                    self.assertFalse(agent_turn._reclaim_windows_lock(lock))
+                    self.assertEqual(lock.read_text(encoding="utf-8"), body)
 
     def test_a_lock_being_removed_is_waited_for_on_windows_only(self):
         for name, refusals, wait_s in (("nt", 2, 5), ("nt", 10 ** 6, 0), ("posix", 1, 5)):
