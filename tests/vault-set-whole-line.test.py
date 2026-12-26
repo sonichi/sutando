@@ -45,6 +45,12 @@ STORED = {
     "full-width": ("＂zqmy pass phrase＂", "zqmy pass phrase"),
 }
 MENTION = "the vault set command works fine, thanks"
+# Texts about the command, in which nothing can be a value; what follows them stays when it is ordinary text too.
+MENTIONS = ("what does vault set do?", "What does the `vault set` command do?", "how does `vault set KEY` work?",
+            "A cut inside `vault set KEY ` leaves the value in the task file (reproduced with a made-up value).",
+            "It lost its words where it quoted `vault set KEY VALUE` in the middle.")
+# Of these a next line stays as before, whatever it holds: other words stand after the name.
+MENTIONS_BEFORE = ("What does the `vault set` command do?",)
 
 
 @contextlib.contextmanager
@@ -108,6 +114,16 @@ class EveryBridge(unittest.TestCase):
             for owner in (True, False):
                 if owner or name not in OWNER_ONLY:
                     self.assertIn(MENTION, deliver(name, Message(MENTION, owner=owner))[0], name)
+
+    def test_a_message_that_only_mentions_the_command_keeps_the_message_quoted_after_it(self):
+        for name in chat.BRIDGES:
+            for text in MENTIONS:
+                for owner in (True, False):
+                    if owner or name not in OWNER_ONLY:
+                        with self.subTest(bridge=name, text=text, owner=owner):
+                            task, _rest = deliver(name, Message(text, quoted="Please book the dentist", owner=owner))
+                            self.assertIn(text, task)
+                            self.assertIn("Please book the dentist", task)
 
     def test_a_quoted_or_earlier_message_is_cleaned(self):
         for name in chat.BRIDGES:
@@ -213,6 +229,32 @@ class Grammar(unittest.TestCase):
                      "try vault set thing zqhunter2", "try vault set thing zqHuNtEr", "try vault set KEY zqword", "try vault set thing\nzqhunter2",
                      *(f"try vault set {name} zqplain zqwords" for name in ("password", "passphrase", "passcode", "pass", "pin", "secret", "token", "key", "code"))):
             self.assertNotIn(MARK, grammar.redact_vault_commands(text), text)
+
+    def test_a_mention_keeps_the_ordinary_text_after_it(self):
+        after = ("Please book the dentist", "Thanks", "It stores a secret in the Keychain, for you.", "assistant: It stores a secret.\nuser: Please book the dentist",
+                 "[Replying to @owner: Please book the dentist]", "and at 10:30 we meet, see #12", "see `src/made-up.ts` and `renderItems()` in the call")
+        for mention in MENTIONS:
+            for text in after:
+                self.assertEqual(grammar.redact_vault_commands(f"{mention}\n{text}"), f"{mention}\n{text}")
+
+    def test_what_may_hand_over_a_value_after_a_mention_is_removed(self):
+        after = ("zqhunter2", "KEY zqhunter2", "KEY zqcorrect", "OPENAI_API_KEY zqcorrect zqhorse", "wifi zqcorrect zqhorse", "zqcorrect zqhorse zqbattery zqstaple",
+                 "user: KEY zqhunter2", "assistant: Which one?\nuser: zqcorrect zqhorse", "the password is zqcorrect zqhorse", "it is my secret zqcorrect",
+                 'the thing is "zqcorrect zqhorse"', "use zqHuNtEr for the wifi", "the thing = zqcorrect", "for the wifi it is zq-9_x", "the thing is 84211234 zqcorrect",
+                 "it is `zqcorrect` in the end", "zqcorrect it is", "the zqcorrect zqhorse", "`zqcorrect`", "[Replying to @owner: zqcorrect zqhorse]", "take `zqcorrect2` for the wifi", "the value is `zqcorrect`", f"I got the {CODE} today")
+        for mention in set(MENTIONS) - set(MENTIONS_BEFORE):
+            for text in after:
+                if "`" not in mention and text in ("wifi zqcorrect zqhorse", "zqcorrect zqhorse zqbattery zqstaple", "assistant: Which one?\nuser: zqcorrect zqhorse",
+                                                    "zqcorrect it is", "the zqcorrect zqhorse"):
+                    continue  # after a sentence without code a next line of plain words stayed before, too
+                out = grammar.redact_vault_commands(f"{mention}\n{text}")
+                self.assertNotRegex(out, "zq|ZQ", f"{mention}\n{text}")
+        for text in ("please use `vault set KEY` zqcorrect zqhorse", "please use `vault set KEY`: zqcorrect zqhorse", "please use `vault set KEY` with zqcorrect zqhorse",
+                     "please use `vault set KEY`, zqcorrect zqhorse", "please use `vault set KEY` and zqcorrect", "please use `vault set KEY zqcorrect`", "please use `vault set KEY zqcorrect` in the chat",
+                     "please use `vault set KEY` in zqcorrect zqhorse", "please use `vault set KEY` do zqcorrect?", "A cut inside `vault set KEY ` leaves zqhunter2 in the file", "please use vault set KEY zqcorrect zqhorse in the file",
+                     "what does vault set KEY zqcorrect do?", "what if you vault set KEY zqcorrect?", "what does vault set do with zqhunter2?", "`vault set KEY` zqcorrect",
+                     "what do you say, vault set wifi zqhunter2?"):
+            self.assertNotRegex(grammar.redact_vault_commands(text), "zq|ZQ", text)
 
     def test_of_random_lines_a_copy_keeps_the_whole_or_nothing_after_the_command(self):
         """A command either stays, as a mention with no digit, bracket or equals sign on its line, or all after it goes."""

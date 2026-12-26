@@ -133,6 +133,66 @@ def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> boo
     return all(_WORD.fullmatch(w) and (w[1:] == w[1:].lower() or w == w.upper()) for w in words)
 
 
+# A question about the command, up to it: "what does", "how will the".
+_ASKED = re.compile(r"\b(?:what|how|why|when|where|which)\b[^.?!\n]*\b(?:does|do|is|did|was|would|will|should|can|could) (?:the |a |this |that )?[*_~`|\"“]*$", re.IGNORECASE)
+# The command written as code, closed after it, after a name in capitals, or after a name and the word VALUE.
+_AS_CODE = re.compile(r" *(?:[A-Z]{2,12}(?:_[A-Z]{1,12})*(?: +(?:VALUE|<value>|\.\.\.|…))?)? *`")
+# How a sentence goes on after such code: with what it does, or with where or when; never with a word, such as
+# "with" or "is", that may hand a value over.
+_DOES = frozenset("""command commands works work worked leaves left stays stay stores store removes remove needs goes fails failed breaks
+    broke means shows returns""".split())
+_GOES_ON = re.compile(r" (?:(?:in|on|at|inside|when|before|after) (?:the|a|this|that|it|you|your|our)\b|([a-z]+)\b)")
+_ORDINARY = frozenset("""the a an is are was were be been it its this that these those i you we they he she my your our their to of in on at
+    for with from by and or but not no if so as than then there here please can could will would should do does did has have had what how why
+    when where who which one thanks thank ok okay yes hello hi""".split())
+# What a bridge or the task writer puts before a quoted message or a turn.
+_LABEL = re.compile(r"^ *(?:\[Replying to @\S+?: |\[Replying to [^\n]*?\([^()\n]*\) \([\d: -]+\): |\[Slack identities — [^\]\n]*\]|\[Slack \w+ context — [^\n]*"
+                    r"|@\S+ \(\w+\): |(?:user|assistant): )", re.MULTILINE)
+# Something that can only be code: a path, a file or a call. One plain word written as code may be a value.
+_CODE = re.compile(r"`(?:[A-Za-z_\-]+\(\)|[A-Za-z_./\-]*[A-Za-z_\-](?:/[A-Za-z_\-]+|\.(?:py|ts|js|sh|md|json|txt|swift|yml|log)))`")
+
+
+def _only_talk(text: str, goes_on: bool = False) -> bool:
+    """`text`, after a mention, is ordinary sentences in which nothing can be a value: no word with digits or
+    signs in it, no secret named, nothing in quotes, and no words that make no sentence. `goes_on`: it starts inside the mention's own."""
+    following = _COMMAND.search(text)
+    text = re.sub(rf"vault set [^ \n]+ (?:{_OURS})|(?:{_OURS})", "", text[:following.start()] if following else text)
+    text = _LABEL.sub("", _ATTACHED.sub("", text))
+    for number, sentence in enumerate(re.split(r"(?<=[.!?。])[)\]]*(?:\s|$)|\n|(?<=:)\s*\n", text)):
+        plain = _CODE.sub(" ", sentence)
+        words = [w.strip(".,!?;:()[]…*_~|") for w in plain.split()]
+        words = [w for w in words if w and not re.fullmatch(r"[-–—•>]+|#?\d{1,3}(?:[.:,]\d{1,3})*%?|#\d{4,5}", w)]
+        lower = [w.lower() for w in words]
+        if re.search(r"[\"“”„«»「」『』=]|(?<!\w)['‘`]", plain) or _SECRET_EAST_ASIAN.search(sentence):
+            return False
+        for n, word in enumerate(words):
+            if not _WORD.fullmatch(word) or word[1:] != word[1:].lower() and not (word.isupper() and len(word) <= 3):
+                return False
+            if lower[n] in _SECRET_WORDS and not (n and lower[n - 1] in ("a", "an", "any", "every", "no") and (n + 1 == len(words) or lower[n + 1] in _ORDINARY)):
+                return False
+        if words and not (_ORDINARY & set(lower) if len(words) > 3 or goes_on and not number else set(lower) <= _ORDINARY):
+            return False
+    return True
+
+
+def _is_about(before: str, view: str, at: int, line_end: int) -> bool:
+    """A question about the command, or the command written as code inside a sentence, and only ordinary text
+    after it (_only_talk)."""
+    if _opens(before):
+        return False
+    line, after = view[at:line_end], view[line_end:]
+    code = _AS_CODE.match(line) if before.rstrip(" *_~|").endswith("`") and before.count("`") % 2 else None
+    rest = line[code.end():] if code else line
+    if _ASKED.search(before) and (asked := re.match(r"[ *_~|\"”]*([a-z]+(?: [a-z]+)*)[\"”)]*\?", rest)):
+        words = set(asked[1].split())
+        return words <= _DOES | _ORDINARY | {"do", "mean"} and _only_talk(rest[asked.end():] + after)
+    if code:
+        ended = re.match(r"[)*_~]*[.?!](?=\s|$)", rest)
+        goes_on = _GOES_ON.match(rest)
+        return bool(ended or goes_on and (goes_on[1] is None or goes_on[1] in _DOES)) and _only_talk(rest + after, goes_on=not ended)
+    return False
+
+
 def _value(view: str, at: int, line_end: int) -> "tuple[int, int, bool, int] | None":
     """(start, end, quoted, where the command ends) of the value at `at`; None in neither accepted form."""
     quote = view[at]
@@ -166,7 +226,7 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     second = _COMMAND.search(view, m.end(), line_end)
     if second and _CLEANED_COMMAND.match(text, second.start()):
         line_end = second.start()  # what stands there is an answer already, no part of this line
-    before = view[line_start:m.start()]
+    before, whole = view[line_start:m.start()], view
     marks = before[len(before.rstrip(_MARK)):]
     start = m.start() - len(marks)
     if marks:
@@ -183,7 +243,7 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     rest, after = _ATTACHED.sub(" ", view[at:line_end]).strip(), view[line_end:]
     said = view[m.end("set"):m.end()] + (view[named.end(1):at] if named else "")
     nothing = not (key or rest or after.strip() or _HANDS_OVER.search(said))
-    if not cleaned and (nothing or _is_mention(before, said, key, rest, after)):
+    if not cleaned and (nothing or _is_mention(before, said, key, rest, after) or _is_about(before, whole, m.end("set"), line_end)):
         return None, start, m.end("set"), m.end("set")
     key = "" if any(c in _ALIKE for c in key) else key
     found = _value(view, at, line_end) if key and rest and not cleaned else None
