@@ -30,6 +30,7 @@ import tempfile
 import textwrap
 import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -290,6 +291,30 @@ class TestCronRoom(Base):
         self.assertEqual([s for s, _ in said], ["CREATE_UNSURE", "CHECK"])
         self.assertEqual((asked, entry["room"]), (["create"], "auto"))
         self.assertIn("a room may have been made", said[1][1])
+
+    def test_what_became_of_a_cron_room_is_said_and_written_down(self):
+        refusal = lambda: urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "no room for you"}'))  # noqa: E731
+        for name, answers, says, room in (
+                ("made", [b'{"room_id": "!new:s.space"}', b'{"event_id": "$e"}'], "!new:s.space", "!new:s.space"),
+                ("made, its first message refused", [b'{"room_id": "!new:s.space"}', refusal()], "no room for you", "!new:s.space"),
+                ("refused", [refusal()], "no room for you", "auto")):
+            crons, out = self.three.root / "crons.json", io.StringIO()
+            crons.write_text(json.dumps([{"name": "digest", "room": "auto", "cron": "0 9 * * *"}]))
+            asked = []
+
+            def urlopen(req, timeout=None):
+                asked.append(json.loads(req.data))
+                got = answers[len(asked) - 1]
+                if isinstance(got, Exception):
+                    raise got
+                return io.BytesIO(got)
+            with self.subTest(name), mock.patch("same_host_open.urlopen", urlopen), mock.patch.object(self.ensure.time, "sleep"), \
+                    mock.patch.object(sys, "argv", ["x", "--crons-file", str(crons), "--repo", str(ROOT), "--owner", "@o:s.space"]), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(self.ensure.main(), 0)
+                self.assertIn(says, out.getvalue())
+                self.assertEqual(json.loads(crons.read_text())[0]["room"], room)
+                self.assertEqual((asked[0]["op"], asked[0]["invite"], len(asked)), ("create", ["@o:s.space"], len(answers)))
 
     def test_ensure_cron_room_main_skips_when_the_primary_has_no_token(self):
         crons = self.three.root / "crons.json"

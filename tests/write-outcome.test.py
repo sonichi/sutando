@@ -29,6 +29,14 @@ class Cut(io.BytesIO):
         raise http.client.IncompleteRead(b"{")
 
 
+class CutError(urllib.error.HTTPError):
+    def __init__(self):
+        super().__init__(GATE, 403, "x", {}, io.BytesIO())
+
+    def read(self, *_a):
+        raise http.client.IncompleteRead(b"{")
+
+
 class Clock:
     now = 0.0
 
@@ -67,12 +75,15 @@ class OutcomeTest(unittest.TestCase):
         "no such host": (urllib.error.URLError(socket.gaierror(8, "x")), "not_sent"),
         "a timeout": (TimeoutError("x"), "unknown"), "a reset": (ConnectionResetError(54, "x"), "unknown"),
         "anything else": (RuntimeError("x"), "unknown"),
+        "an error page cut on its way": (CutError(), "unknown"),
+        "not now, without a time": (http(429, {"error": "too many"}), "not_sent"),
+        "too deep to read": (b"[" * 200000, "unknown"), "a list": (b"[]", "unknown"),
     }
 
     @staticmethod
     def fresh(answer):
         """An error's body is read once, so each use gets its own."""
-        if isinstance(answer, urllib.error.HTTPError):
+        if type(answer) is urllib.error.HTTPError:
             answer.fp.seek(0)
             return urllib.error.HTTPError(GATE, answer.code, "x", answer.headers, io.BytesIO(answer.fp.getvalue()))
         return answer
@@ -98,7 +109,8 @@ class OutcomeTest(unittest.TestCase):
                 out, sent, _ = self.post(answer, known=False)
                 self.assertEqual((out.state, out.done, len(sent)), (state, state == "done", 1))
                 self.assertEqual(wo.NOT_CERTAIN in out.words("Look."), state == "unknown", out.words("Look."))
-        self.assertEqual(self.post(self.ANSWERS["not now"][0], known=False)[0].wait_s, 7.0)
+        for name, wait in (("not now", 7.0), ("not now, without a time", wo.WAIT_S)):
+            self.assertEqual(self.post(self.ANSWERS[name][0], known=False)[0].wait_s, wait)
 
     def test_only_an_unknown_one_is_sent_again_and_only_where_the_key_is_known(self):
         for name, (answer, state) in self.ANSWERS.items():
@@ -139,6 +151,8 @@ class OutcomeTest(unittest.TestCase):
     def test_which_servers_know_keys(self):
         self.assertTrue(wo.knows_keys("https://chat.s.space/relay"))
         self.assertFalse(wo.knows_keys(GATE))
+        with mock.patch.dict(sys.modules, dotspace=None):
+            self.assertFalse(wo.knows_keys("https://chat.s.space/relay"), "nobody here can place it")
 
 
 if __name__ == "__main__":

@@ -1284,6 +1284,14 @@ class FailurePaths(unittest.TestCase):
         self.assertEqual(task_attempts.http_error_code(
             urllib.error.HTTPError("u", 409, "x", {}, Unreadable())), ("", {}))
 
+    def test_a_body_that_was_read_and_closed_still_gives_its_code(self):
+        raw = b'{"error_code": "no_cancel_pending"}'
+        e = urllib.error.HTTPError("u", 409, "x", {}, io.BytesIO(raw))
+        e.close()
+        self.assertEqual(task_attempts.http_error_code(e), ("", {}), "a closed body is no crash")
+        e.sparrow_body = io.BytesIO(raw)
+        self.assertEqual(task_attempts.http_error_code(e)[0], "no_cancel_pending")
+
     def test_an_ack_without_a_generation_ends_the_wait(self):
         a = self.mk()
         call(a, "tsk_W", "remember_task", {})
