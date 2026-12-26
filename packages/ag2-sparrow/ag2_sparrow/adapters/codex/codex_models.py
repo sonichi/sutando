@@ -98,12 +98,14 @@ class CodexModels(model_switch.ModelSwitch):
         state = self.state()
         return bool(self._pick(state) or self.pending(state)) and not self._listed()
 
-    def stand_in(self, configured) -> "str | None":
-        """The model to name while the pick cannot be used (a thread keeps the last one named, so naming none
-        could still run on the pick): `configured()`, the owner's own in Codex's config, else the list's default.
+    def stand_in(self, configured, on="") -> "str | None":
+        """The model to name while the pick cannot be used, or when the thread is still `on` one that failed (it
+        keeps the last one named, so naming none could run on that again): `configured()`, the owner's own in Codex's config, else the list's default.
         None when nothing listed fits or the config cannot be read: the owner's choice is not overridden unseen."""
         listed = self._listed()
-        if not self.missing() or not listed:
+        state = self.state()
+        failed = bool(on) and on == state.get("told") and not state.get("wanted") and not state.get("confirmed")
+        if not (self.missing() or failed) or not listed:
             return None
         own = configured()
         if own is None:

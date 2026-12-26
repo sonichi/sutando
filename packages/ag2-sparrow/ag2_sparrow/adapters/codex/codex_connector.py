@@ -887,11 +887,11 @@ class Connector:
 
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
-        took; else --model, or Codex's default by name while the pick cannot be used (None: the thread's own)."""
+        took; else --model, or Codex's default by name while the pick cannot be used or has failed (None: the thread's own)."""
         if not getattr(self.args, "state", None):
             return self.args.model
         return self.models.wanted() or self.models.confirmed() or self.args.model or self.models.stand_in(
-            self.configured_model)
+            self.configured_model, self.thread_models.get(self.thread_id, ""))
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""

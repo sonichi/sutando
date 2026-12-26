@@ -1186,6 +1186,16 @@ class PickGoneTest(CardWorld, unittest.TestCase):
                 self.assertTrue(self.posted("$b%d" % n)[-1][1]["text"].startswith("Now using %s." % expected))
                 self.assertNotIn("expected", self.page())
 
+    def test_after_a_switch_that_failed_the_next_turn_is_not_left_on_the_model_that_failed(self):
+        self.serve("task-0", "hi")
+        self.serve("task-pick", "/model gpt-6-astra")
+        self.posted("$c1")
+        self.serve("task-1", "hi")
+        self.assertIn("I'm still using Stub Model.", self.posted("$c2")[0][1]["text"])
+        self.assertIn("ran=gpt-5.6-sol", self.serve("task-2", "[[ran]] hi"))
+        self.assertNotIn(" model=", self.serve("task-3", "hi"), "named once: the thread keeps it")
+        self.assertEqual((self.page()["current"], self.posted("$none")), ("gpt-5.6-sol", []))
+
     def test_a_notice_already_owed_is_kept_when_the_pick_goes(self):
         c, _ = self.served([[{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]], {})
         c.models.save(untold=[{"picked": "x", "key": "k", "at": 1}], asked_in=self.DM)
