@@ -80,7 +80,7 @@ class Platform:
         a = call["arguments"]
         self.questions[qid] = {"room_id": call["room_id"], "event_id": "$question", "can_answer": False, "question": {
             "scope": "room", "version": 1, "question_id": qid, "prompt": a["prompt"], "options": a["options"],
-            "target_members": a["target_members"], "allow_free_text": True, "status": "pending",
+            "target_members": a["target_members"], "allow_free_text": a.get("allow_free_text", True), "status": "pending",
             "response_mode": "first", "answerable_by": "targets", "revision": 1, "created_by": AGENT,
             "created_at": created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "expires_at": "2026-12-14T00:00:00Z", "accepted_answer": None}}
         op = op or call["operation_id"]
@@ -290,6 +290,34 @@ class TheCall(_Ws):
                         options=[("Yes", "go"), ("No", "stop")])["room_question"]
         self.assertEqual([(o["id"], o["label"]) for o in call["arguments"]["options"]],
                          [(f"option-0.{self.mark()}", "Yes: go"), (f"option-1.{self.mark()}", "No: stop")])
+
+    def test_the_card_takes_its_choices_only(self):
+        """Left out, the server takes it as true and the owner sees a field for an answer nobody asked for."""
+        for given in ({}, {"default_action": None, "reason": None, "options": [("Yes", "go"), ("No", "stop")]}):
+            with self.subTest(given=given):
+                self.assertIs(self.ask(self.task(), **given)["room_question"]["arguments"]["allow_free_text"], False)
+
+    def test_the_report_says_what_to_do_with_an_answer_in_words(self):
+        out = self.ask(self.task())
+        text = "\n".join(room_db.report_lines(out))
+        self.assertIn(f"pending_questions_reader.py resolve {out['ask_id']} --answered --how chat", text)
+        self.assertIn("`room.question.close`", text)
+        self.assertIn("`answered_in_chat`", text)
+
+    def test_an_answer_in_words_closes_the_row_for_good(self):
+        """Whatever the card shows afterwards, open or closed by its asker, the row stays closed and nothing is
+        asked again."""
+        out = self.posted("rq_words")
+        ok, msg = room_db.resolve(self.ws, out["ask_id"], "Answered", how="chat")
+        self.assertTrue(ok, msg)
+        before = dict(self.row()["cells"])
+        self.assertIn("answered in chat, no button pressed", before["answer"])
+        for status in ("pending", "cancelled"):
+            with self.subTest(card=status):
+                self.platform.answer("rq_words", by=None, status=status)
+                self.assertFalse(any(r["closed"] for r in room_db.room_question_answered(self.ws, WAKE)))
+                room_db.reconcile_room_asks(self.ws, min_age=0)
+                self.assertEqual((self.row()["cells"], self.proactive()), (before, []))
 
     def test_the_report_gives_the_call_and_both_follow_ups(self):
         out = self.ask(self.task())

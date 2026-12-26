@@ -584,6 +584,12 @@ class Attempts(unittest.TestCase):
         self.assertIn("result file starting `[no-send]`", rule, "the DM route says what this task's result is")
         self.assertNotIn("~", rule)
 
+    def test_the_ask_in_room_rule_says_when_a_typed_answer_is_offered(self):
+        rule = task_attempts.ask_in_room_rule("tsk_A")
+        self.assertIn("`options` when the answer is a choice", rule)
+        self.assertIn("`allow_free_text` `false`", rule)
+        self.assertIn("unless words of their own help", rule)
+
     def test_the_ask_in_room_rule_sends_visible_text_before_asking(self):
         rule = task_attempts.ask_in_room_rule("tsk_A")
         self.assertLess(rule.index("`room.message.send`"), rule.index("Then write this task's result file"))

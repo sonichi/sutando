@@ -69,10 +69,10 @@ ASK_IN_ROOM_RULE = (
     "from a shared room; then end this task with a result file starting `[no-send]` and a one-line "
     "note that you asked the owner directly. To ask in the room: call `room.action.execute` "
     "with action `room.question.ask`, top-level `task_id` `{task_id}`, and `arguments` `prompt` "
-    "(plus `options` when the answer is a choice). Anything the room should read besides the "
-    "question, send first with `room.message.send`. Then write this task's result file with a "
-    "one-line note of what you asked; it is never posted while the question is open, and the task "
-    "waits for the answer. Use "
+    "(plus `options` when the answer is a choice, and then `allow_free_text` `false` unless words of "
+    "their own help). Anything the room should read besides the question, send first with "
+    "`room.message.send`. Then write this task's result file with a one-line note of what you asked; "
+    "it is never posted while the question is open, and the task waits for the answer. Use "
     "`ask-owner.py` for every other question (no task, another channel, or the MCP is unreachable).")
 # A wake reuses the task's id and filename, so its file says it is a new turn.
 WAKE_TURN_RULE = (

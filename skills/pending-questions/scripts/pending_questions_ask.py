@@ -456,7 +456,9 @@ def room_question_call(ask_id: str, question: str, context: Optional[str], defau
                for aid, (label, what) in zip(marked_ids(default_action, options, mark), choices)]
     # No row link: a question never sends the owner to edit a row.
     prompt = _clip(card_message(question, context, default_action, reason, options), QUESTION_PROMPT_MAX)
-    args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets"}
+    # Left out, the server takes free text as wanted and the card offers a field for it.
+    args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets",
+            "allow_free_text": False}
     for key in ("reply_to", "thread_root"):
         if facts.get(key):
             args[key] = facts[key]
@@ -923,6 +925,10 @@ def report_lines(out: dict) -> list:
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
                      "src/pending_questions_reader.py answered --task-file <that task>`, which reads the "
                      "answer from the platform's record, never from the task's text")
+        lines.append("if the owner answers in words instead of tapping: that is an ordinary message, a task of its own. "
+                     "Act on it, close the row with `python3 src/pending_questions_reader.py resolve "
+                     f"{out['ask_id']} --answered --how chat`, and close the card with the Action "
+                     "`room.question.close` (its question_id, reason `answered_in_chat`)")
     elif out.get("card"):
         lines.append(f"stored, not yet shown: decision card {out['card']} for {out['where']} — the gateway "
                      "posts it; nothing here sees the DM. His click arrives as a `hitl_click` task: run "
