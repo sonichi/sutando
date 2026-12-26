@@ -1,28 +1,40 @@
-"""Waits until a started src/watch-tasks-stream.sh is ready: it has seen an event of its own come back.
+"""For tests that start a real src/watch-tasks-stream.sh and are about what an event makes it do.
 
-A running fswatch isn't enough. A file written before it watches the folder raises no event, and on a busy
-machine the watcher itself may need up to its ready timeout before it handles the first task.
+A file written before fswatch watches the folder raises no event, and a single later one can get lost too. The
+watcher finds such a file by itself after a while, so a test that waits long enough passes without any event.
 """
 from __future__ import annotations
 
+import subprocess
 import time
-from pathlib import Path
 
-# For the watcher's environment: a busy machine gets this long, not the 10 s of a live core.
-READY_ENV = {"SUTANDO_WATCHER_READY_TIMEOUT": "60"}
+# For the watcher's environment: what it does without an event lies far beyond any wait here.
+EVENTS_ONLY = {"SUTANDO_WATCHER_CATCHUP_SECONDS": "86400", "SUTANDO_HELD_RETRY_INTERVAL": "86400"}
 
 
-def wait_until_ready(proc, state_dir: "Path | str", timeout: float = 90.0) -> None:
-    """Returns once the watcher `proc` has put its pid into its sentinel; raises when it ends or never does."""
+def past_the_startup_sweep(proc, timeout: float = 60.0) -> None:
+    """Returns once the watcher runs fswatch. It lists its inbox before that, so what is written now is not in the list.
+    For any role but `session`, whose watcher sweeps later."""
     end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        for sentinel in Path(state_dir).glob("watch*.pid"):
-            try:
-                if sentinel.read_text().strip() == str(proc.pid):
-                    return
-            except OSError:
-                continue
-        if proc.poll() is not None:
-            raise SystemExit(f"the watcher ended (exit {proc.returncode}) before it was ready")
+    while subprocess.run(["pgrep", "-P", str(proc.pid), "-x", "fswatch"], stdout=subprocess.DEVNULL).returncode:
+        if time.monotonic() > end or proc.poll() is not None:
+            raise SystemExit("the watcher never started fswatch")
         time.sleep(0.1)
-    raise SystemExit(f"the watcher was not ready within {timeout:.0f} s")
+
+
+def until_an_event_does(proc, act, seen, timeout: float = 60.0) -> bool:
+    """Calls `act(1)`, `act(2)`, ... two seconds apart until `seen()` holds: one of their events was enough.
+
+    With EVENTS_ONLY nothing else can bring that about. False when it never does; raises when the watcher ends."""
+    end, n = time.monotonic() + timeout, 0
+    while time.monotonic() < end:
+        n += 1
+        act(n)
+        pause = time.monotonic() + 2
+        while time.monotonic() < pause:
+            if seen():
+                return True
+            if proc.poll() is not None:
+                raise SystemExit(f"the watcher ended (exit {proc.returncode})")
+            time.sleep(0.1)
+    return False

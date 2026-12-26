@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
-from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
+from _helpers.watcher_ready import EVENTS_ONLY, past_the_startup_sweep, until_an_event_does  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -40,22 +40,13 @@ def check(name, cond, detail=""):
         FAILURES.append(name)
 
 
-def wait_for(pred, timeout=60):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if pred():
-            return True
-        time.sleep(0.2)
-    return False
-
-
 def read_available(p, out):
+    # The descriptor itself: a text stream that finds no data half-way through a read can drop what it had.
+    os.set_blocking(p.stdout.fileno(), False)
     try:
-        os.set_blocking(p.stdout.fileno(), False)
-        c = p.stdout.read()
-        if c:
-            out.append(c)
-    except Exception:
+        while c := os.read(p.stdout.fileno(), 65536):
+            out.append(c.decode(errors="replace"))
+    except BlockingIOError:
         pass
 
 
@@ -72,7 +63,7 @@ def stop(p):
     unbind(p.pid)
 
 
-def start_watcher(ws_spelling):
+def start_watcher(ws_spelling, errf):
     env = dict(os.environ)
     for k in list(env):
         if k.startswith("SUTANDO_"):
@@ -80,13 +71,12 @@ def start_watcher(ws_spelling):
     # The symlinked spelling, verbatim: this is what the launcher hands a core.
     env["SUTANDO_WORKSPACE_DIR"] = str(ws_spelling)
     env["SUTANDO_RESULTS_DIR"] = str(ws_spelling / "results")
-    # The held-set retry spacing must not be what makes (2) pass: far beyond the wait.
-    env["SUTANDO_HELD_RETRY_INTERVAL"] = "600"
-    env.update(READY_ENV)
+    # Neither the held-set retry nor the inbox re-check may be what makes (2) pass.
+    env.update(EVENTS_ONLY)
     return popen_bound(
         ["bash", "src/watch-tasks-stream.sh", str(ws_spelling / "tasks"),
          "--role", "standby", "--inbox", str(ws_spelling / "tasks")],
-        cwd=str(REPO), env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        cwd=str(REPO), env=env, stdout=subprocess.PIPE, stderr=errf,
         text=True)
 
 
@@ -123,22 +113,26 @@ cfg = ws / "state" / "task-event-handler.json"
 publish(cfg, handler)
 os.chmod(cfg, 0)  # present but unreadable: the watcher holds tasks on it
 
-p = start_watcher(ws)
+errf_path = tmp / "watcher.err"
+errf = open(errf_path, "w")
+p = start_watcher(ws, errf)
 out: list[str] = []
 try:
-    wait_until_ready(p, ws / "state")
+    # A held task is named on stderr alone.
+    past_the_startup_sweep(p)
+    held = until_an_event_does(p, lambda n: write_task(ws, f"task-one-{n}.txt"),
+                               lambda: "holding task-one-" in errf_path.read_text(errors="replace"))
     time.sleep(1.0)
-    write_task(ws, "task-one.txt")
-    time.sleep(3.0)
     read_available(p, out)
     check("(1) unreadable config: the task is held (no handler call, no TASK_FILE line)",
-          not log.exists() and not any("TASK_FILE" in s for s in out),
+          held and not log.exists() and not any("TASK_FILE" in s for s in out),
           f"out={out} log={log.read_text() if log.exists() else None}")
 
     os.chmod(cfg, 0o644)
-    publish(cfg, handler)  # the config's own event, and nothing else
     out2: list[str] = []
-    ok2 = wait_for(lambda: (read_available(p, out2), log.exists() and "handle" in log.read_text())[1])
+    # The config's own event, and nothing else: no task is written any more.
+    ok2 = until_an_event_does(p, lambda n: publish(cfg, handler),
+                              lambda: (read_available(p, out2), log.exists() and "handle" in log.read_text())[1])
     check("(2) readable config published: the held task is dispatched through it on that event alone",
           ok2 and log.exists() and "handle" in log.read_text() and not any("TASK_FILE" in s for s in out2),
           f"out2={out2} log={log.read_text() if log.exists() else None}")
@@ -148,6 +142,7 @@ finally:
     except OSError:
         pass
     stop(p)
+    errf.close()
 
 if FAILURES:
     print(f"\n{len(FAILURES)} FAILED: {FAILURES}")

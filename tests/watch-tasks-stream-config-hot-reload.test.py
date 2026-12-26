@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
-from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
+from _helpers.watcher_ready import EVENTS_ONLY, past_the_startup_sweep, until_an_event_does  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -51,7 +51,7 @@ def start_watcher(ws, errf, instance=None, inbox=None):
     env = dict(os.environ)
     env["SUTANDO_WORKSPACE_DIR"] = str(ws)
     env["SUTANDO_RESULTS_DIR"] = str(ws / "results")
-    env.update(READY_ENV)
+    env.update(EVENTS_ONLY)
     if instance:
         env["SUTANDO_INSTANCE_ID"] = instance
     else:
@@ -72,22 +72,13 @@ def write_task(inbox, name, body="probe"):
     tmp.replace(final)
 
 
-def wait_for(pred, timeout=60):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if pred():
-            return True
-        time.sleep(0.2)
-    return False
-
-
 def read_available(p, out):
+    # The descriptor itself: a text stream that finds no data half-way through a read can drop what it had.
+    os.set_blocking(p.stdout.fileno(), False)
     try:
-        os.set_blocking(p.stdout.fileno(), False)
-        c = p.stdout.read()
-        if c:
-            out.append(c)
-    except Exception:
+        while c := os.read(p.stdout.fileno(), 65536):
+            out.append(c.decode(errors="replace"))
+    except BlockingIOError:
         pass
 
 
@@ -95,6 +86,12 @@ def snapshot_stderr(errf_path):
     # A fresh open+read: errf's own fd is the child's stderr, so seeking on
     # it (rather than reading through the path) races the watcher's writes.
     return errf_path.read_text(errors="replace") if errf_path.exists() else ""
+
+
+def announced(p, out, name):
+    """Whether the watcher has announced a task to the live core whose name begins like this."""
+    read_available(p, out)
+    return f"TASK_FILE: {name}" in "".join(out)
 
 
 def stop(p):
@@ -119,8 +116,13 @@ log = tmp / "handler.log"
 handler = tmp / "handler.sh"
 handler.write_text(
     '#!/bin/sh\n'
-    'for a in "$@"; do [ "$a" = "--probe" ] && { echo probe >> %s; exit 0; }; done\n'
-    'echo handle >> %s\nexit 0\n' % (log, log))
+    'task=""; prev=""\n'
+    'for a in "$@"; do\n'
+    '  [ "$a" = "--probe" ] && { echo probe >> %s; exit 0; }\n'
+    '  [ "$prev" = "--task-file" ] && task="$a"\n'
+    '  prev="$a"\n'
+    'done\n'
+    'echo "handle $(basename "$task")" >> %s\nexit 0\n' % (log, log))
 handler.chmod(0o755)
 
 cfg = ws / "state" / "task-event-handler.json"
@@ -132,9 +134,9 @@ errf = open(errf_path, "w")
 p = start_watcher(ws, errf)
 out: list[str] = []
 try:
-    wait_until_ready(p, ws / "state")
-    write_task(ws / "tasks", "task-one.txt")
-    ok = wait_for(lambda: (read_available(p, out), any("TASK_FILE" in s for s in out))[1])
+    past_the_startup_sweep(p)
+    ok = until_an_event_does(p, lambda n: write_task(ws / "tasks", f"task-one-{n}.txt"),
+                             lambda: announced(p, out, "task-one-"))
     LAST_STDERR[0] = snapshot_stderr(errf_path)
     check("(1) no config file: the task is emitted straight to the live core",
           ok and not log.exists(), f"out={out} log_exists={log.exists()}")
@@ -145,14 +147,12 @@ try:
     tmp_cfg.write_text(json.dumps({"handler": str(handler)}))
     tmp_cfg.replace(cfg)
 
-    # Room for fswatch's -l 0.5 batching window plus FSEvents latency.
-    time.sleep(1.5)
     out2: list[str] = []
-    write_task(ws / "tasks", "task-two.txt")
-    ok2 = wait_for(lambda: (read_available(p, out2), log.exists() and "handle" in log.read_text())[1])
+    ok2 = until_an_event_does(p, lambda n: write_task(ws / "tasks", f"task-two-{n}.txt"),
+                              lambda: announced(p, out2, "task-two-") or (log.exists() and "handle task-two-" in log.read_text()))
     LAST_STDERR[0] = snapshot_stderr(errf_path)
     check("(2) config written mid-run: the VERY NEXT task is routed through it, no restart",
-          ok2 and log.exists() and "handle" in log.read_text(),
+          ok2 and not announced(p, out2, "task-two-"),
           f"out2={out2} log={log.read_text() if log.exists() else None}")
 finally:
     stop(p)
@@ -168,9 +168,9 @@ errf2 = open(errf2_path, "w")
 p2 = start_watcher(ws, errf2, instance="worker-1", inbox=worker_inbox)
 out3: list[str] = []
 try:
-    wait_until_ready(p2, ws / "state")
-    write_task(worker_inbox, "task-three.txt")
-    ok3 = wait_for(lambda: (read_available(p2, out3), any("TASK_FILE" in s for s in out3))[1])
+    past_the_startup_sweep(p2)
+    ok3 = until_an_event_does(p2, lambda n: write_task(worker_inbox, f"task-three-{n}.txt"),
+                              lambda: announced(p2, out3, "task-three-"))
     log_after = log.read_text() if log.exists() else ""
     LAST_STDERR[0] = snapshot_stderr(errf2_path)
     check("(3) a worker never reads an already-present config file -- bypasses unconditionally",

@@ -36,7 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
-from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
+from _helpers.watcher_ready import EVENTS_ONLY, past_the_startup_sweep, until_an_event_does  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -69,7 +69,7 @@ def start_watcher(inbox, errf, instance=None, role="standby", extra_env=None, wo
     for k in ("SUTANDO_INBOX_KIND", "SUTANDO_INBOX_RESOLVER", "SUTANDO_INBOX_RESOLVER_TIMEOUT",
               "SUTANDO_POOL_DELIVERY_SCRIPT"):
         env.pop(k, None)
-    env.update(READY_ENV)
+    env.update(EVENTS_ONLY)
     if extra_env:
         env.update(extra_env)
     return popen_bound(
@@ -85,27 +85,24 @@ def write_task(inbox, name, body="probe"):
     tmp.replace(final)
 
 
-def wait_for(pred, timeout=60):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if pred():
-            return True
-        time.sleep(0.2)
-    return False
-
-
 def read_available(p, out):
+    # The descriptor itself: a text stream that finds no data half-way through a read can drop what it had.
+    os.set_blocking(p.stdout.fileno(), False)
     try:
-        os.set_blocking(p.stdout.fileno(), False)
-        c = p.stdout.read()
-        if c:
-            out.append(c)
-    except Exception:
+        while c := os.read(p.stdout.fileno(), 65536):
+            out.append(c.decode(errors="replace"))
+    except BlockingIOError:
         pass
 
 
 def snapshot_stderr(errf_path):
     return errf_path.read_text(errors="replace") if errf_path.exists() else ""
+
+
+def seen(p, out, log, name):
+    """Whether the watcher has handled or announced a task whose name begins like this: which one, a check decides."""
+    read_available(p, out)
+    return f"TASK_FILE: {name}" in "".join(out) or (log.exists() and f"handle {name}" in log.read_text())
 
 
 def stop(p):
@@ -151,13 +148,12 @@ errf = open(errf_path, "w")
 p = start_watcher(ws / "tasks", errf, instance="d2571c90f75e4907af9f145b01b71c1f")
 out: list[str] = []
 try:
-    wait_until_ready(p, ws / "state")
-    write_task(ws / "tasks", "task-one.txt")
-    ok = wait_for(lambda: (read_available(p, out), log.exists() and "handle task-one.txt" in log.read_text())[1])
+    past_the_startup_sweep(p)
+    ok = until_an_event_does(p, lambda n: write_task(ws / "tasks", f"task-one-{n}.txt"), lambda: seen(p, out, log, "task-one-"))
     LAST_STDERR[0] = snapshot_stderr(errf_path)
     check("(1) a foreign inherited SUTANDO_INSTANCE_ID on the core's own inbox is "
           "corrected: the already-present handler still runs",
-          ok and log.exists() and "handle task-one.txt" in log.read_text(),
+          ok and log.exists() and "handle task-one-" in log.read_text(),
           f"out={out} log={log.read_text() if log.exists() else None}")
     check("(2) the correction is logged to stderr",
           "set while serving the core's own canonical inbox" in LAST_STDERR[0],
@@ -181,15 +177,15 @@ p3 = start_watcher(
     })
 out3: list[str] = []
 try:
-    wait_until_ready(p3, ws / "state")
-    write_task(ws / "tasks", "task-full-env.txt")
-    ok3 = wait_for(lambda: (read_available(p3, out3), log.exists() and "handle task-full-env.txt" in log.read_text())[1])
+    past_the_startup_sweep(p3)
+    ok3 = until_an_event_does(p3, lambda n: write_task(ws / "tasks", f"task-full-env-{n}.txt"),
+                              lambda: seen(p3, out3, log, "task-full-env-"))
     LAST_STDERR[0] = snapshot_stderr(errf3_path)
     check("(3) a FULL inherited worker env (instance id + inbox kind/resolver/delivery "
           "script) on the core's own inbox is cleared, not just the instance id: "
           "the handler still runs, naming THIS property's own task "
           "(not property (1)'s stale log line)",
-          ok3 and log.exists() and "handle task-full-env.txt" in log.read_text(),
+          ok3 and log.exists() and "handle task-full-env-" in log.read_text(),
           f"out={out3} log={log.read_text() if log.exists() else None} stderr={LAST_STDERR[0]!r}")
 finally:
     stop(p3)
@@ -215,9 +211,9 @@ p4 = start_watcher(worker_inbox_named_tasks, errf4,
                     instance="d2571c90f75e4907af9f145b01b71c1f", workspace=ws2)
 out4: list[str] = []
 try:
-    wait_until_ready(p4, ws2 / "state")
-    write_task(worker_inbox_named_tasks, "task-worker.txt")
-    ok4 = wait_for(lambda: (read_available(p4, out4), any("TASK_FILE" in s for s in out4))[1])
+    past_the_startup_sweep(p4)
+    ok4 = until_an_event_does(p4, lambda n: write_task(worker_inbox_named_tasks, f"task-worker-{n}.txt"),
+                              lambda: seen(p4, out4, log2, "task-worker-"))
     LAST_STDERR[0] = snapshot_stderr(errf4_path)
     check("(4) control: a worker inbox whose basename is 'tasks' (not <ws>/tasks by "
           "realpath) keeps its identity -- the present handler config is NOT read "
