@@ -14,8 +14,10 @@ import re
 import shutil
 import tempfile
 
-# Short: a Unix socket's path may have 104 characters, and macOS's own temp folder takes half of them.
+# A Unix socket's path may have 104 characters. macOS's own temp folder takes half of them, so a test
+# process there gets its folder in /tmp: one more level would leave too few for the names tests add.
 PREFIX = "st-"
+LONG = 32
 _NAME = re.compile(re.escape(PREFIX) + r"[A-Za-z0-9_]{8}")
 _made: "list[tuple[str, int, int]]" = []       # path, device, inode
 _owner = os.getpid()
@@ -58,13 +60,22 @@ def _keep_track(path: str) -> str:
     return path
 
 
+def _new_root(mkdtemp) -> str:
+    if len(os.path.realpath(tempfile.gettempdir())) > LONG and os.path.isdir("/tmp"):
+        try:
+            return mkdtemp(prefix=PREFIX, dir="/tmp")
+        except OSError:     # a sandbox that allows only its own temp folder
+            pass
+    return mkdtemp(prefix=PREFIX)
+
+
 def install() -> None:
     real = tempfile.mkdtemp
     if getattr(real, "_removed_at_exit", False):
         return
     # A child of a test process is in that one's folder already.
     if not _NAME.fullmatch(os.path.basename(os.path.normpath(tempfile.gettempdir()))):
-        root = _keep_track(real(prefix=PREFIX))
+        root = _keep_track(_new_root(real))
         tempfile.tempdir = root
         for name in ("TMPDIR", "TEMP", "TMP"):
             if name == "TMPDIR" or name in os.environ:
