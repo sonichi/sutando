@@ -138,6 +138,13 @@ def feedback(url):
         return client.post_feedback(url + "/v1/feedback", {}, TOKEN)
 
 
+def a_read(url):
+    import same_host_open
+    request = urllib.request.Request(url + "/v1/room", headers={"Authorization": f"Bearer {TOKEN}"})
+    with same_host_open.urlopen(request, timeout=5) as answer:
+        return answer.status == 200
+
+
 def load_room_ops(name):
     """The skill's own files, which open with its own copy: it also runs without `src/`."""
     folder = REPO / "skills" / "agent-room-ops"
@@ -209,7 +216,7 @@ def room_display(url):
 
 POSTS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api,
          room_ops, room_join, room_react, room_grant, room_grant_write, room_display_change)
-READS = (room_events, room_stream, room_display)
+READS = (a_read, room_events, room_stream, room_display)
 CALLERS = (*POSTS, *READS, feedback)
 
 
