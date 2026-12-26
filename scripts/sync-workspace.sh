@@ -1040,6 +1040,7 @@ _push_host_branch() {
 }
 
 # Failed pushes went unnoticed for weeks when only stderr knew; count them and tell the owner.
+# $2 = what the alert says instead, for a refusal that a retry does not clear.
 _record_push_result() {
     local _f _n=0 _limit="${SUTANDO_SYNC_PUSH_FAIL_ALERT:-3}" _msg
     case "$_limit" in ''|*[!0-9]*|0)
@@ -1053,6 +1054,7 @@ _record_push_result() {
     echo "$_n" > "$_f"
     [ "$_n" -eq "$_limit" ] || return 0
     _msg="Workspace backup has failed to push $_n times in a row, so nothing new reaches your vault. Details: $LOG. Retry: bash $REPO_DIR/scripts/sync-workspace.sh --push-only"
+    [ -z "${2:-}" ] || _msg="$2"
     log "_record_push_result: alerting owner after $_n consecutive push failures"
     _alert_owner "$_msg" || true
     return 0
@@ -2233,6 +2235,7 @@ _push_only_impl() {
         return 1
     fi
     if ! _refuse_foreign_host_deletions; then
+        _record_push_result fail
         return 1
     fi
     if git diff --cached --quiet; then
@@ -2317,6 +2320,7 @@ _push_only_impl() {
         log "_push_only_impl: ABORT — would delete $deleted files (>$max_delete tripwire)"
         echo "sync-workspace: refusing push — would delete $deleted files (>SUTANDO_SYNC_MAX_DELETE=$max_delete). Set SUTANDO_FORCE_SYNC=1 to override." >&2
         git reset -q
+        _record_push_result fail "Workspace backup has stopped: $deleted backed-up files are gone from this workspace, more than the limit of $max_delete, so nothing new reaches your vault. The vault still has them. If they are meant to be gone, run this once: SUTANDO_FORCE_SYNC=1 bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --push-only"
         return 1
     fi
 

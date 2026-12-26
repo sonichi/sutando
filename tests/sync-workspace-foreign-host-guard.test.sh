@@ -181,6 +181,8 @@ rc=$?
 set -e
 check "push is refused when custom rules stage a foreign-host deletion" \
     test "$rc" -ne 0
+check "the refusal is counted as a failed push" \
+    test "$(cat "$FIXTURE_WS/.git/sutando-push-failures" 2>/dev/null)" = 1
 check "refusal names the foreign-host deletion guard" \
     grep -qF 'foreign host' <<<"$out"
 check "guard restores peer file to the local index" \
