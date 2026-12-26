@@ -165,7 +165,11 @@ class Lines(unittest.TestCase):
 
     def test_only_a_name_that_says_so_has_an_end(self):
         self.assertFalse(proactive_routing.is_expired("proactive-1.txt", 9e9))
-        self.assertFalse(proactive_routing.is_expired("proactive-about-task-until-1-x--1.txt", 9e9))
+        for name in ("proactive-until-2026-review.txt", "proactive-until-17-00-reminder.txt", "proactive-until-1700000000-x.txt",
+                     "proactive-expires-at-2026-x.txt", "proactive-expires-at-17000000000-x.txt", "proactive-about-task-expires-at-1700000000-x--1.txt"):
+            self.assertFalse(proactive_routing.is_expired(name, 9e12), name)
+        mine = proactive_routing.expiring_filename("x", 1_700_000_000, "ag2space")
+        self.assertEqual([proactive_routing.is_expired(mine, t) for t in (1_699_999_999, 1_700_000_000)], [False, True])
 
     def test_over_before_a_bridge_took_the_first_line_says_neither(self):
         self.stands(80)
@@ -251,7 +255,7 @@ class MonitorTick(dialog.MonitorTick):
     IDLE = "● done.\n" + "─" * 60 + "\n❯ \n" + "─" * 60 + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
 
     def lines(self):
-        return [p.read_text() for p in sorted((self.ws / "results").glob("proactive-until-*.txt"))]
+        return [p.read_text() for p in sorted((self.ws / "results").glob("proactive-expires-at-*.txt"))]
 
     def setUp(self):
         super().setUp()

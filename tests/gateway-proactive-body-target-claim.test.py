@@ -125,9 +125,14 @@ def main() -> int:
     check(posts == [] and queued, f"e) a discord target is not claimed: posts={posts} queued={queued}")
 
     for left, sent in ((-60, 0), (600, 1)):
-        name = f"proactive-until-{int(time.time()) + left}-x.to-ag2space.txt"
+        name = f"proactive-expires-at-{int(time.time()) + left}-x.to-ag2space.txt"
         posts, queued, _ = run(f"[channel: {ROOM}]\nasks\n", "ag2space", name=name)
         check(len(posts) == sent and queued is not bool(sent), f"g) {left}s left: posts={posts} queued={queued}")
+
+    # Names people and agents choose themselves: a date or a time in one is no end.
+    for name in ("proactive-until-2026-review.txt", "proactive-until-17-00-reminder.txt", "proactive-expires-at-2026-x.txt"):
+        posts, queued, _ = run(f"[channel: {ROOM}]\nhello\n", "ag2space", name=name)
+        check(len(posts) == 1 and not queued, f"g) {name}: posts={posts} queued={queued}")
 
     sys.path.insert(0, str(REPO / "src"))
     from proactive_routing import body_claimable_by, redirect_target_is_foreign  # noqa: E402

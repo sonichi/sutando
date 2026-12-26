@@ -287,12 +287,13 @@ def proactive_destination(name) -> "str | None":
     return m.group(1) if m else None
 
 
-_EXPIRES_RE = re.compile(r"\Aproactive-until-(\d{1,12})-")
+# Ten digits after words nobody writes by chance: any other name, dates and times in it included, has no end.
+_EXPIRES_RE = re.compile(r"\Aproactive-expires-at-(\d{10})-")
 
 
 def expiring_filename(ts, until: float, channel: "str | None" = None, worker: "str | None" = None) -> str:
     """A proactive name no bridge posts once `until` (epoch seconds) has passed: its words are true only for a while."""
-    return proactive_filename(f"until-{int(until)}-{ts}", channel, worker)
+    return proactive_filename(f"expires-at-{int(until):010d}-{ts}", channel, worker)
 
 
 def is_expired(name, now: "float | None" = None) -> bool:
