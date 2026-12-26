@@ -8,9 +8,11 @@ Run: python3 tests/composer-rows-carry-their-colour.test.py
 """
 from __future__ import annotations
 
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO / "src"), str(REPO / "tests")]
@@ -47,6 +49,21 @@ class Rows(unittest.TestCase):
                 self.assertEqual(pane_composer.box_text(screen), typed.strip(), repr(screen))
                 # The prompt row alone, read out of the whole screen.
                 self.assertTrue(typed.startswith(pane_composer.pending_text(screen, pane_composer.CLAUDE_COMPOSER)), repr(screen))
+
+
+class InTheBox(unittest.TestCase):
+    def test_only_what_stands_in_the_box_is_a_draft(self):
+        """The command the notifier asks, which also answers for Codex: it draws no box, so nothing is ruled out."""
+        from delivery import pane_gate
+        rule, trust = "─" * 60, (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()
+        for what, runtime, screen, code in (
+                ("one row", "claude", f"{rule}\n❯ half a line\n{rule}\n", 0),
+                ("three rows, a session's name in the rule", "claude", f"{rule} a-name ─\n❯ one\n  two\n  three\n{rule}\n", 0),
+                ("the trust question", "claude", trust, pane_gate.EXIT_UNSAFE), ("no rule above", "claude", f"❯ half a line\n{rule}\n", pane_gate.EXIT_UNSAFE),
+                ("no rule below", "claude", f"{rule}\n❯ half a line\n", pane_gate.EXIT_UNSAFE), ("nothing", "claude", "", pane_gate.EXIT_UNSAFE),
+                ("Codex", "codex", "› half a line\n", 0)):
+            with self.subTest(what), mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(screen.encode()), encoding="utf-8")):
+                self.assertEqual(pane_gate.main(["in-box", "--runtime", runtime]), code)
 
 
 if __name__ == "__main__":

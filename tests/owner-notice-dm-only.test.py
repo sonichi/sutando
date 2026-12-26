@@ -674,7 +674,9 @@ def main() -> int:
         (ws / "state" / "owner-notices.json").write_text(text)
         rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
         ack = owner_notice.acknowledge(ws, "c1")
+        back = run(owner_notice.main, ["--key", "c1", "--forget", "--workspace", str(ws)])
         check(rc == 3 and out.startswith("held: ") and "c1" not in out and queued(ws) == [] and not ack[0]
+              and back[0] == 3 and back[1].startswith("held: ") and "c1" not in back[1]
               and (ws / "state" / "owner-notices.json").read_text() == text,
               f"g) a ledger {label} queues nothing, says so and is left as found")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
