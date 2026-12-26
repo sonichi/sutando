@@ -30,7 +30,9 @@ const run = (args: string[], input: string) => execFileSync(requirePython(), [jo
 });
 const runCleaner: Cleaner = (text) => run(['task_body_guard.py', 'clean-vault'], text);
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
-const namesIt = (text: string) => !!text && NAMES_IT.test(plain(text));
+const ASCII = /^[\x00-\x7f]*$/;
+/** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
+const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : /vault/i.test(text.normalize('NFKD')) && NAMES_IT.test(plain(text));
 
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
 	if (!namesIt(text)) return text;
@@ -43,6 +45,8 @@ export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string
 
 /** User items that are the runtime's own markers, not the owner's words. */
 export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
+/** A wait lasts at most this many of the user's turns: eight for a name or a value, four for more of it. */
+const LONGEST_WAIT = 12;
 /** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
 const withheldTurns = new WeakMap<object, string>();
 
@@ -51,8 +55,8 @@ const withheldTurns = new WeakMap<object, string>();
 export function cleanVaultTurns(
 	items: ReadonlyArray<{ role: string; content?: string | null }>, clean: TurnsCleaner = runTurns,
 ): { texts: string[]; open: boolean; waiting: boolean } {
-	const said = items.map((i) => i.content ?? '');
-	const theirs = items.map((i, n) => i.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
+	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
+	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
 	const first = said.findIndex(namesIt);
 	let texts = said;
 	let open = false;
@@ -66,7 +70,10 @@ export function cleanVaultTurns(
 		} catch {
 			// Which turn holds a value cannot be told: every user's turn from the first command on.
 			texts = said.map((text, n) => (n >= first && (theirs[n] || namesIt(text)) ? WITHHELD : text));
-			open = waiting = true;
+			const last = said.length - 1 - [...said].reverse().findIndex(namesIt);
+			open = waiting = theirs.filter((user, n) => user && n > last).length < LONGEST_WAIT;
+			// Nothing waits for a value any more, so the command may be forgotten: what it hid stays hidden.
+			if (!open) texts.forEach((text, n) => { if (text === WITHHELD && items[n]) withheldTurns.set(items[n], WITHHELD); });
 		}
 	}
 	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open, waiting };
@@ -80,7 +87,9 @@ const MOST_KEPT = 200;
 export function turnCleaner(clean?: TurnsCleaner): (items: ReadonlyArray<{ role: string; content?: string | null }>) => string[] {
 	let before: Array<{ role: string; content?: string | null }> = [];
 	return (items) => {
-		if (!items.length) return [];
+		// The usual turn: nothing is waited for and nothing names the command.
+		if (!before.length && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content)))
+			return items.map((i) => (typeof i?.content === 'string' ? withheldTurns.get(i) ?? i.content : ''));
 		const said = [...before, ...items];
 		const { texts, waiting } = cleanVaultTurns(said, clean);
 		before = waiting ? said.slice(-MOST_KEPT) : [];

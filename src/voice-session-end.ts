@@ -121,6 +121,8 @@ export function createCallEndReporter(opts: {
 	sessionId: string;
 	items: () => readonly ConversationItem[];
 	onEnded: (s: EndedSession) => Promise<void> | void;
+	/** The call is over, worth a task or not; a client that comes back within the grace period is the same call. */
+	onCallOver?: () => void;
 	/** The docked origin now; read while the client is attached, since a disconnect releases it. */
 	origin?: () => VoiceSessionOrigin | null;
 	graceMs?: number;
@@ -157,6 +159,7 @@ export function createCallEndReporter(opts: {
 			items,
 			origin: where,
 		};
+		opts.onCallOver?.();
 		if (!worthATask(ended)) return;
 		log(`[SessionEnd] call ended (${reason}); telling the core`);
 		await opts.onEnded(ended);

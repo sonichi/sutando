@@ -314,7 +314,7 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ['createVoiceTurnLog({', "recorder.transcript.push({ role: role === 'user' ? 'user' : 'sutando', text: said })", '${label}: ${said}\\n', '[${role}] ${said}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
 		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",

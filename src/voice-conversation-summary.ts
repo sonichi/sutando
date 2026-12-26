@@ -57,11 +57,11 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 			const snapshot = ctx.items.slice();
 			const k = snapshot.length - keep;
 			if (k <= 0) return;
-			// The turn a value is still waited for must stay in the conversation until the value has come.
-			if (cleanVaultTurns(snapshot).open) return;
 			running = true;
 			const gen = generation;
 			try {
+				// The turn a value is still waited for must stay in the conversation until the value has come.
+				if (cleanVaultTurns(snapshot).open) return;
 				const text = (await opts.summarize(ctx.summary, snapshot.slice(0, k))).trim();
 				// A clear while the model was summarizing: the summary belongs to a conversation that is gone.
 				if (!text || gen !== generation || ctx.items[0] !== snapshot[0]) return;

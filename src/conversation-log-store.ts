@@ -24,7 +24,7 @@ export const BOUNDARY_WAIT_MS = 1000;
 export class ConversationLogStore implements ConversationHistoryStore {
 	private tail: Promise<void> = Promise.resolve();
 	/** Given every spoken line in order, also one that is not logged: it may hold a part of a vault command. */
-	private readonly cleaned = turnCleaner();
+	private cleaned = turnCleaner();
 	private pending: { reason: string; at: number; timer: ReturnType<typeof setTimeout> } | null = null;
 
 	constructor(private readonly deps: ConversationLogStoreDeps, private readonly boundaryWaitMs = BOUNDARY_WAIT_MS) {}
@@ -44,6 +44,11 @@ export class ConversationLogStore implements ConversationHistoryStore {
 				await this.deps.log(item.role, text, sessionId, new Date(item.timestamp));
 			}
 		});
+	}
+
+	/** The user hung up and did not come back: what the next call says is no part of a command given in this one. */
+	callOver(): void {
+		void this.chain(() => { this.cleaned = turnCleaner(); });
 	}
 
 	/** The session ended at this moment: the marker goes after every item said before it. */
