@@ -111,7 +111,10 @@ is a room question, for the core and every pool worker alike:
   - open: close the card with the Action `room.question.close` (reason `answered_in_chat`), then
     run it again. The server lets the close or a tap win, never both. The task is noted on disk
     first (`room-closers/`), so the same task started again knows the close as its own; the server
-    keeps no record that tells who closed it.
+    keeps no record that tells who closed it. If the close is refused or not available, the task does
+    not act on the words and tells the owner to tap the card.
+  - open, and another task is closing it: the words are an ordinary new message. Its note stands for
+    180 seconds; a card still open after that is the next task's to close.
   - closed by this task: the words count; act, then `pq.py resolve <ask id> --answered --how chat`
     (refused while the card can still be tapped, or once a tap answered it).
   - closed for another task, or for another reason: the words are an ordinary new message ("yes",

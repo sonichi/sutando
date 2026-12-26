@@ -30,6 +30,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -543,6 +544,8 @@ class Answered(_Ws):
         self.assertTrue(said.startswith("words: close the card first:"), said)
         self.assertIn(f"room_id {DM}, arguments question_id rq_words and reason `answered_in_chat`", said)
         self.assertNotIn("resolve", said, "nothing to do yet but the close")
+        self.assertIn("If the close is refused or not available, do not act on the words: tell the owner to tap the "
+                      "card", said)
         self.platform.close("rq_words")
         for run in ("first", "the same task started again"):
             with self.subTest(run):
@@ -565,9 +568,38 @@ class Answered(_Ws):
     def test_a_task_that_never_closed_the_card_leaves_it_to_the_next(self):
         self.posted("rq_words")
         self.words("ended-early")
-        self.assertIn("close the card first", self.words("next")[1])
+        said = self.words("next")[1]
+        self.assertIn("another task (ended-early) is closing this card", said)
+        self.assertIn("treat these words as an ordinary new message", said)
+        self.assertIn("run this again after 180 seconds", said)
+        self.assertIn("close the card first", self.words("ended-early")[1], "started again, its note is its own")
+        late = time.time() + room_db.RoomClosers.HOLD_SEC + 1
+        self.assertEqual(room_db.RoomClosers(self.ws).claim("rq_words", "next", late), "next", "it never blocks for good")
         self.platform.close("rq_words")
         self.assertIn("this task closed the card", self.words("next")[1])
+
+    def test_of_two_tasks_at_once_one_closes_and_the_other_has_a_new_message(self):
+        for i in range(20):
+            qid, said, start = f"rq_two{i}", {}, threading.Barrier(2)
+            call = self.ask(self.task())["room_question"]
+            self.platform.post(call, qid, op=f"op-two{i}")
+
+            def run(name):
+                start.wait()
+                said[name] = room_db.room_question_words(self.ws, qid, {"name": name, "room": DM})["message"]
+            both = [threading.Thread(target=run, args=(n,)) for n in ("a", "b")]
+            for t in both:
+                t.start()
+            for t in both:
+                t.join()
+            closers = [n for n, m in said.items() if m.startswith("close the card first")]
+            self.assertEqual(len(closers), 1, said)
+            [other] = {"a", "b"} - set(closers)
+            self.assertIn(f"another task ({closers[0]}) is closing this card", said[other])
+            self.platform.close(qid)
+            for name, says in ((closers[0], "this task closed the card"), (other, "closed by somebody else")):
+                again = room_db.room_question_words(self.ws, qid, {"name": name, "room": DM})["message"]
+                self.assertIn(says, again)
 
     def test_words_after_a_tap_or_another_end_of_the_card(self):
         self.posted("rq_words", answered=OWNER)

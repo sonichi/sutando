@@ -1048,10 +1048,16 @@ def room_question_words(workspace: Path, question_id: str, task: dict) -> dict:
                 if not _closed_already(ws, ask_id) else
                 ". Its row is closed already, so look first whether the work was done")
     if status == "pending":
-        RoomClosers(ws).save(question_id, me)
+        closer = RoomClosers(ws).claim(question_id, me)
+        if closer != me:
+            return {"ok": True, "message": f"another task ({closer}) is closing this card for another message of the "
+                    "owner: treat these words as an ordinary new message and act on them as one. If they only make "
+                    f"sense as the answer to this question, run this again after {RoomClosers.HOLD_SEC} seconds "
+                    "instead: a card that is still open then is yours to close"}
         return {"ok": True, "message": "close the card first: call room.action.execute with `room.question.close`, "
                 f"room_id {room}, arguments question_id {question_id} and reason `answered_in_chat`. Then run this "
-                "same command again: until the card is closed a tap can still win"}
+                "same command again: until the card is closed a tap can still win. If the close is refused or not "
+                "available, do not act on the words: tell the owner to tap the card"}
     if status == "answered":
         said = json.dumps(rcpt.get("option_label") or rcpt.get("text") or "", ensure_ascii=False)
         return {"ok": True, "message": f"a tap came first ({said}), and the task that asked acts on it: do not do that "
