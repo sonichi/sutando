@@ -27,7 +27,6 @@ ASKED = "I've asked my owner."
 LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 UNCONFIRMED = "I tried to ask my owner, but I can't confirm yet that the question arrived."
 NO_CARD = "I can't get this kind of request approved by card yet. Please ask my owner directly."
-ALREADY = "I'm already asking my owner exactly this for another message of yours. The answer to that one will say how it went."
 OTHER = "I'm already asking my owner about something else you asked for here. Please send me this one as a new message."
 NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them directly."
 NOT_FOUND = "I couldn't look up what this is about"
@@ -233,7 +232,7 @@ def renewed(call: agent_actions.Client, host: owner_question.Host, tid: str, rec
     if record["act"].get("new_name", "") == seen.bound.get("title"):
         raise owner_question.NotAsked("the page already has that name")
     if equal_open(host, tid, record, seen):
-        raise owner_question.NotAsked("the same question is already with them", line=ALREADY)
+        raise owner_question.AlreadyAsked()
     record = {**record, "facts": seen.facts, "bound": seen.bound, **words(record, seen.facts, time.time())}
     record.pop("arguments", None)
     return {**record, "arguments": owner_question._arguments(record)}

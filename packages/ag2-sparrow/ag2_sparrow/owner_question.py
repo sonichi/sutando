@@ -139,8 +139,8 @@ class OtherInstall(NotAsked):
 class AlreadyAsked(NotAsked):
     """The very same question waits for the owner as another task's, which tells its outcome."""
 
-    def __init__(self, tid: str):
-        super().__init__("the same question is already with them", f"{tid} asks the same")
+    def __init__(self, tid: str = "another task"):
+        super().__init__("the same question is already with them", f"{tid} asks the same", ALREADY_ASKED)
 
 
 class NoSignIn(NotAsked):
@@ -677,8 +677,6 @@ def may_stand(record: dict) -> bool:
 
 
 def not_asked_line(sender: str, e: NotAsked) -> str:
-    if isinstance(e, AlreadyAsked):
-        return (f"{sender} " if valid_mxid(sender) else "") + ALREADY_ASKED + "\n"
     return ((f"{sender} " if valid_mxid(sender) else "")
             + (f"{e.line}\n" if e.line else f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n"))
 

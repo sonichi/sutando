@@ -260,7 +260,7 @@ class _Pass:
         record, now = self.record, time.time()
         if seen is not None and record.get("cards", 1) < owner_request.CARDS_MAX:
             if owner_request.equal_open(self.host, self.tid, record, seen):
-                return self._end("changed_since", owner_request.ALREADY)
+                return self._end("changed_since", owner_question.ALREADY_ASKED)
             fresh = {k: record[k] for k in ("act", "asker", "message", "by", "asked_in", "sender_key", "room", "agent", "owner") if k in record}
             fresh.update(state="sending", card=owner_question.NEVER_SENT, operation_id=f"{record['operation_id']}-2", at=now,
                          cards=record.get("cards", 1) + 1, facts=seen.facts, bound=seen.bound,
