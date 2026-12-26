@@ -89,13 +89,15 @@ class SameHostRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         follow = super().redirect_request(req, fp, code, msg, headers, newurl)
         # full_url, not req.host: a proxy replaces the latter by its own.
-        asked = urllib.parse.urlsplit(req.full_url).netloc
-        same = follow is not None and follow.type == "https" and _host_port(follow.host) == _host_port(asked)
+        asked = urllib.parse.urlsplit(req.full_url)
+        same = (follow is not None and follow.type == "https"
+                and _host_port(follow.host, "https") == _host_port(asked.netloc, asked.scheme))
         return follow if same else None
 
 
-def _host_port(netloc: "str | None") -> str:
-    return (netloc or "").lower().removesuffix(":443")
+def _host_port(netloc: "str | None", scheme: str) -> str:
+    """The host and port asked, without the scheme's own port."""
+    return (netloc or "").lower().removesuffix(":443" if scheme == "https" else ":80")
 
 
 def urlopen(req: Any, timeout: float):

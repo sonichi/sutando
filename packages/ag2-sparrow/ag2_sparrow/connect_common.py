@@ -2589,7 +2589,7 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode("utf-8"),
                                      method="GET" if body is None else "POST", headers=headers)
         try:
-            open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else urllib.request.urlopen)
+            open_ = opener or (urllib.request.build_opener(_NoRedirect).open if bearer else gateway_instance.urlopen)
             with open_(req, timeout=timeout) as resp:
                 try:
                     return resp.status, resp.read(64 * 1024)
