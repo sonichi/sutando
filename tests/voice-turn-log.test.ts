@@ -29,6 +29,7 @@ const { ConversationLogStore } = await import('../src/conversation-log-store.js'
 const { createConversationSummarizer, renderItems } = await import('../src/voice-conversation-summary.js');
 const { createCallEndReporter, sessionEndTask } = await import('../src/voice-session-end.js');
 const { cleanVaultTurns } = await import('../src/vault-set-clean.js');
+const { _spokenTurns } = await import('../src/task-bridge.js');
 
 after(() => rmSync(TMP, { recursive: true, force: true }));
 beforeEach(() => rmSync(BROKEN, { force: true }));
@@ -89,9 +90,9 @@ describe('the live turn.end handler', () => {
 
 	it('is what voice-agent runs, and the log starts anew when a call is over', () => {
 		const src = readFileSync(join(import.meta.dirname, '..', 'src', 'voice-agent.ts'), 'utf8');
-		assert.match(src, /const logTurns = createVoiceTurnLog\(\{\s*items: \(\) => session\.conversationContext\.items,\s*cursor: itemsClear\.cursor,/);
-		assert.match(src, /subscribe\('turn\.end', \(\) => \{[^}]*itemsClear\.clear\('session-ending-turn-end'\);\s*return;\s*\}\s*logTurns\(\);\s*\}\);/);
-		assert.match(src, /onCallOver: \(\) => conversationLogStore\.callOver\(\),/);
+		assert.match(src, /\tlogTurns = createVoiceTurnLog\(\{\s*items: \(\) => session\.conversationContext\.items,\s*cursor: itemsClear\.cursor,/);
+		assert.match(src, /subscribe\('turn\.end', \(\) => \{[^}]*itemsClear\.clear\('session-ending-turn-end'\);\s*return;\s*\}\s*logTurns\?\.\(\);\s*\}\);/);
+		assert.match(src, /onCallOver: \(\) => \{\s*const goesOn = sessionRef\?\.conversationContext \?\? \{ items: \[\] \};\s*conversationLogStore\.callOver\(goesOn\);\s*logTurns\?\.callOver\(goesOn\);/);
 	});
 });
 
@@ -138,15 +139,15 @@ describe('while the cleaner cannot run', () => {
 		await h.turnEnd();
 		assert.equal(h.made.length, 1, 'twelve');
 		assert.ok(!(h.made.join() + renderItems(h.ctx.items)).includes('zq'), 'the command is gone from the conversation, the turns it hid are still hidden');
-		h.ctx.items.push(user('and the car wash'));
-		assert.ok(renderItems(h.ctx.items).endsWith('user: and the car wash'));
+		h.ctx.items.push(user('zqmore'));
+		assert.ok(!renderItems(h.ctx.items).includes('zq'), 'and so is what follows');
 	});
 });
 
 describe('a long value while the cleaner cannot run', () => {
 	const PIECES = ['zqa 4 f', 'zqb1', 'zq next is zq4', 'the next is zq 7', 'zq bravo charlie', 'zq zq zq'];
 
-	it('is hidden to its last piece, everywhere, and the summary waits', async () => {
+	it('is hidden to its last piece, everywhere', async () => {
 		writeFileSync(BROKEN, '');
 		const h = live();
 		const logged: string[] = [];
@@ -154,49 +155,24 @@ describe('a long value while the cleaner cannot run', () => {
 		const all = [user('vault set KEY'), ...Array.from({ length: 40 }, (_, i) => user(PIECES[i % PIECES.length]))];
 		for (const i of all) { h.say('user', i.content); h.say('assistant', 'Go on.'); await store.addItems('s', [i, agent('Go on.')] as never); }
 		for (const text of [h.lines.join(), h.asked.join(), logged.join(), renderItems(all), ended(all)]) assert.ok(!text.includes('zq'), text.slice(0, 300));
-		assert.equal(cleanVaultTurns(all).open, true);
+		const { open, waiting } = cleanVaultTurns(all);
+		assert.deepEqual([open, waiting], [false, true], 'the summary may go on, the turns stay hidden');
 	});
 
-	it('is hidden also when every piece is said in the same way', () => {
+	it('is hidden however it is spelled, talk with it, until the cleaner runs again', () => {
 		writeFileSync(BROKEN, '');
-		for (const piece of PIECES) {
+		for (const piece of [...PIECES, 'and then a hyphen zq', 'then it is bee zq', 'and won to for zq', 'and it is all caps zq', 'an sieben vier eins zq', '然后是井号，zq你记好了吗', 'それからよんです、zqお願いします', DENTIST]) {
 			const h = live();
 			h.say('user', 'vault set KEY');
 			for (let i = 0; i < 16; i++) h.say('user', piece);
-			assert.ok(!h.lines.join().includes('zq'), piece);
+			assert.ok(!(h.lines.join() + h.asked.join()).includes(piece), piece);
 		}
-	});
-
-	const hiddenAfter = (piece: string) => {
 		const h = live();
 		h.say('user', 'vault set KEY');
-		for (let i = 0; i < 14; i++) h.say('user', piece);
-		return !h.lines.join().includes(piece);
-	};
-
-	it('is hidden when it is spelled the way people spell a key', () => {
-		writeFileSync(BROKEN, '');
-		for (const piece of ['boy as in the boat', 'and then it is t again', 'and then a Capital tree', 'and then the uppercase one', 'and then a dash please', 'and then the hyphen please', 'and then the upper please', 'and then the lower please', 'and then it is seventeen', 'and then it is ninety', 'the next is what follows', 'and then it is Seven',
-			'and then bravo please', 'and then it is x47', 'please note that it is 47', 'and it is the letter there', '然后是大写的那个字，好吗', '下一个是我的那个，好吧', '然后是七，你记好了吗', '然后是一，你记好了吗', '然后是幺，你记好了吗', '然后是下划线，你记好了', '然后是T，你记好了吗', '然后是4，你记好了吗',
-			'つぎはエーです、おねがいします', '次は大文字です、お願いします', 'それからななです、お願いします', '河马桌子月亮石头', '好的，谢谢。']) assert.ok(hiddenAfter(piece), piece);
-	});
-
-	it('ends with ordinary talk, in Chinese and Japanese too', () => {
-		writeFileSync(BROKEN, '');
-		for (const talk of [DENTIST, "I don't have it, sorry", 'It was a good idea to call', '明天天气怎么样？', '帮我订一下牙医，谢谢。', '我们下周再说吧，好不好？', '明日の天気はどうですか？', '歯医者を予約してください、お願いします。']) assert.ok(!hiddenAfter(talk), talk);
-	});
-
-	it('ends with four turns of talk in a row, not with fewer, and what is said then comes through', () => {
-		writeFileSync(BROKEN, '');
-		const h = live();
-		h.say('user', 'vault set KEY');
-		for (let i = 0; i < 14; i++) h.say('user', PIECES[i % PIECES.length]);
-		for (let i = 0; i < 3; i++) h.say('user', DENTIST);
-		h.say('user', 'zq9');
-		for (let i = 0; i < 4; i++) h.say('user', DENTIST);
+		for (let i = 0; i < 14; i++) h.say('user', DENTIST);
+		rmSync(BROKEN);
 		h.say('user', 'and the car wash');
-		assert.ok(!h.lines.join().includes('zq'));
-		assert.deepEqual([h.lines.at(-1), h.lines.slice(0, -1).some((l) => l.includes('dentist'))], ['user|and the car wash', false]);
+		assert.equal(h.lines.at(-1), 'user|and the car wash');
 	});
 
 	it('is hidden however long the call goes on', () => {
@@ -235,6 +211,142 @@ describe('the longest wait', () => {
 	});
 });
 
+/** voice-agent's parts over bodhi's own conversation: the handler, the log, the summary and the call's end. */
+function voice(keepRecent = 2) {
+	const ctx = new ConversationContext();
+	const lines: string[] = [], logged: string[] = [], made: string[] = [], tasks: string[] = [], asked: string[] = [];
+	const cursor = { index: 0 };
+	const turn = createVoiceTurnLog({ items: () => ctx.items, cursor, line: (_role, said) => lines.push(said), onUserTurn: (said) => asked.push(said) });
+	const log = new ConversationLogStore({ log: async (_role, text) => { logged.push(text); }, boundary: async () => {}, suppress: () => false });
+	const summary = createConversationSummarizer({
+		context: () => ctx, keepRecent, thresholdTokens: 0, onEvicted: (n) => { cursor.index = Math.max(0, cursor.index - n); },
+		summarize: async (_previous, older) => { made.push(renderItems(older)); return 'made up'; },
+	});
+	const calls = createCallEndReporter({
+		sessionId: 's', items: () => ctx.items, onEnded: (e) => { tasks.push(sessionEndTask(e).transcript); }, graceMs: 0,
+		onCallOver: () => { log.callOver(ctx); turn.callOver(ctx); },
+	});
+	calls.clientConnected();
+	/** One turn; `midTurn` is what a work task written before the turn has ended would carry. */
+	const say = async (role: 'user' | 'assistant', text: string) => {
+		const midTurn = [_spokenTurns(2, () => ({ items: ctx.items, pendingInput: role === 'user' ? text : '' }) as never).join()];
+		if (role === 'user') ctx.addUserMessage(text); else ctx.addAssistantMessage(text);
+		midTurn.push(renderItems(ctx.items, 10), _spokenTurns(2, () => ({ items: ctx.items }) as never).join());
+		tasks.push(...midTurn);
+		calls.collect();
+		turn();
+		await log.addItems('s', ctx.getItemsSinceCheckpoint());
+		ctx.markCheckpoint();
+		return midTurn;
+	};
+	const reconnect = async () => { calls.clientDisconnected(); await new Promise((r) => setTimeout(r, 5)); calls.clientConnected(); };
+	const clear = () => { calls.collect(); ctx.clear(); cursor.index = 0; summary.clear(); };
+	const everything = () => [lines, logged, made, tasks, asked].flat().join('\n');
+	return { ctx, lines, logged, made, tasks, say, reconnect, clear, summarize: () => summary.onTurnEnd(), everything };
+}
+
+describe('a value said after the user hung up and came back', () => {
+	for (const broken of [true, false]) {
+		it(`is hidden when the conversation goes on, cleaner ${broken ? 'down' : 'running'}`, async () => {
+			if (broken) writeFileSync(BROKEN, '');
+			const h = voice();
+			await h.say('user', 'vault set KEY');
+			await h.say('assistant', 'What is the value?');
+			await h.reconnect();
+			await h.say('user', 'zqcorrect zqhorse');
+			await h.say('assistant', 'Done.');
+			await h.reconnect();
+			assert.ok(!h.everything().includes('zq'), h.everything());
+			assert.equal(h.logged.length, 4);
+		});
+	}
+
+	it('and nothing of the next call is withheld when the conversation was cleared', async () => {
+		writeFileSync(BROKEN, '');
+		const h = voice();
+		await h.say('user', 'vault set KEY');
+		h.clear();
+		await h.reconnect();
+		await h.say('user', DENTIST);
+		assert.deepEqual([h.lines.at(-1), h.logged.at(-1)], [DENTIST, DENTIST]);
+	});
+});
+
+describe('a part of the conversation without its command', () => {
+	const command = () => user('vault set KEY');
+
+	it('shows what was hidden only once the whole was judged', () => {
+		writeFileSync(BROKEN, '');
+		const all = [command(), ...Array.from({ length: 12 }, () => user('and it is all caps zq'))];
+		renderItems(all);
+		rmSync(BROKEN);
+		assert.ok(!renderItems(all.slice(-8)).includes('zq'));
+		const done = [user('vault set KEY zqhunter2'), user(DENTIST)];
+		writeFileSync(BROKEN, '');
+		renderItems(done);
+		assert.ok(!renderItems(done.slice(1)).includes(DENTIST));
+		rmSync(BROKEN);
+		renderItems(done);
+		assert.equal(renderItems(done.slice(1)), `user: ${DENTIST}`);
+	});
+
+	it('keeps a turn hidden that nobody judged, after the command is done', () => {
+		writeFileSync(BROKEN, '');
+		const all = [user('vault set KEY zqhunter2'), ...Array.from({ length: 5 }, () => user(DENTIST)), user('zq-9x')];
+		renderItems(all);
+		rmSync(BROKEN);
+		renderItems(all.slice(0, -1));
+		assert.ok(!renderItems(all.slice(-1)).includes('zq'));
+	});
+
+	it('is the end-of-call task of the next call, also when the user hangs up in the middle of a turn', async () => {
+		for (const broken of [true, false]) {
+			if (broken) writeFileSync(BROKEN, ''); else rmSync(BROKEN);
+			const h = voice();
+			await h.say('user', 'vault set KEY');
+			await h.reconnect();
+			h.ctx.addUserMessage('zqcorrect zqhorse');
+			await h.reconnect();
+			assert.equal(h.tasks.at(-1)!.split('\n').length, 1);
+			assert.ok(!h.tasks.at(-1)!.includes('zq'), h.tasks.at(-1));
+		}
+	});
+});
+
+describe('once the summary has dropped the command', () => {
+	it('all that the user says stays hidden while the cleaner is down, in the next summary and the next call too', async () => {
+		writeFileSync(BROKEN, '');
+		for (const keep of [1, 4]) {
+			const h = voice(keep);
+			await h.say('user', 'vault set KEY');
+			for (let i = 0; i < 12; i++) await h.say('user', 'and it is all caps zq');
+			await h.summarize();
+			assert.deepEqual([h.made.length, h.ctx.items.length], [1, 0], 'bodhi drops every turn that was logged');
+			for (let i = 0; i < 6; i++) await h.say('user', 'and then a hyphen zq');
+			await h.summarize();
+			assert.equal(h.made.length, 2, 'the summary goes on');
+			await h.reconnect();
+			for (let i = 0; i < 3; i++) await h.say('user', 'then it is bee zq');
+			await h.reconnect();
+			assert.ok(!h.everything().includes('zq'), h.everything());
+		}
+	});
+
+	it('the user is heard again as soon as the cleaner runs, and a value is still withheld', async () => {
+		writeFileSync(BROKEN, '');
+		const h = voice(1);
+		await h.say('user', 'vault set KEY');
+		for (let i = 0; i < 12; i++) await h.say('user', DENTIST);
+		await h.summarize();
+		await h.say('user', 'zqhunter2');
+		rmSync(BROKEN);
+		await h.say('user', 'zq-9x');
+		await h.say('user', DENTIST);
+		assert.deepEqual([h.lines.at(-1), h.logged.at(-1), (await h.say('user', 'and the car wash')).at(-1)], [DENTIST, DENTIST, `${DENTIST},and the car wash`]);
+		assert.ok(!h.everything().includes('zq'), h.everything());
+	});
+});
+
 describe('one call and the next', () => {
 	const store = () => {
 		const lines: string[] = [];
@@ -244,8 +356,8 @@ describe('one call and the next', () => {
 	it('a new call does not inherit the wait of the last, a client that comes back does', async () => {
 		for (const back of [false, true]) {
 			const { lines, store: log } = store();
-			let conversation = [{ ...user('vault set KEY'), timestamp: Date.now() + 5 }];
-			const calls = createCallEndReporter({ sessionId: 's', items: () => conversation as never, onEnded: () => {}, onCallOver: () => log.callOver(), graceMs: 20 });
+			const conversation = [{ ...user('vault set KEY'), timestamp: Date.now() + 5 }];
+			const calls = createCallEndReporter({ sessionId: 's', items: () => [], onEnded: () => {}, onCallOver: () => log.callOver({ items: [] }), graceMs: 20 });
 			calls.clientConnected();
 			await log.addItems('s', conversation as never);
 			calls.clientDisconnected();
@@ -253,7 +365,6 @@ describe('one call and the next', () => {
 			await new Promise((r) => setTimeout(r, 60));
 			if (!back) calls.clientConnected();
 			await log.addItems('s', [user('river seven')] as never);
-			conversation = [];
 			assert.equal(lines[1] === 'river seven', !back, `back=${back}: ${lines[1]}`);
 		}
 	});

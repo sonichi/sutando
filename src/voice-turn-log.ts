@@ -3,7 +3,7 @@
  * console, the session record, the live transcript and, for the user's own words, to the relay agent.
  */
 import type { ConversationItem } from 'bodhi-realtime-agent';
-import { turnCleaner } from './vault-set-clean.js';
+import { turnCleaner, type Conversation, type TurnCleaner } from './vault-set-clean.js';
 
 export interface VoiceTurnLogOptions {
 	/** The live conversation. */
@@ -14,13 +14,13 @@ export interface VoiceTurnLogOptions {
 	line: (role: 'user' | 'assistant', said: string) => void;
 	/** The user's own words, cleaned; not the runtime's `[System:` prompts. */
 	onUserTurn: (said: string) => void;
-	clean?: ReturnType<typeof turnCleaner>;
+	clean?: TurnCleaner;
 }
 
-/** The turn.end handler: every item after the cursor once, in order. */
-export function createVoiceTurnLog(opts: VoiceTurnLogOptions): () => void {
+/** The turn.end handler: every item after the cursor once, in order. `callOver`: the user hung up for good. */
+export function createVoiceTurnLog(opts: VoiceTurnLogOptions): { (): void; callOver(conversation: Conversation): void } {
 	const clean = opts.clean ?? turnCleaner();
-	return () => {
+	return Object.assign(() => {
 		const items = opts.items();
 		const fresh = items.slice(opts.cursor.index);
 		const cleaned = clean(fresh);
@@ -31,5 +31,5 @@ export function createVoiceTurnLog(opts: VoiceTurnLogOptions): () => void {
 			if (item.role === 'user' && cleaned[n] && !cleaned[n].startsWith('[System:')) opts.onUserTurn(cleaned[n]);
 		}
 		opts.cursor.index = items.length;
-	};
+	}, { callOver: clean.callOver });
 }

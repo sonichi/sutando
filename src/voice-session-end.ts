@@ -7,6 +7,7 @@
  */
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
 import type { VoiceSessionOrigin } from './task-bridge.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
 import { renderItems } from './voice-conversation-summary.js';
 
 type Pipeline = NonNullable<VoiceSessionConfig['postSessionPipeline']>;
@@ -145,6 +146,7 @@ export function createCallEndReporter(opts: {
 	const report = async (reason: string, all: readonly ConversationItem[]): Promise<void> => {
 		if (callStart === null) return;
 		collect(all);
+		cleanVaultTurns(all); // marks what belongs to a command of an earlier call, which this call's turns don't show
 		const start = callStart;
 		const items = kept.sort((a, b) => a.timestamp - b.timestamp);
 		const where = origin;

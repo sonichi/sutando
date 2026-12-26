@@ -1053,12 +1053,17 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 	setVoiceTaskEndedListener((taskId, why) => { relayAgent.endCall(taskId, why); });
 
+	let logTurns: ReturnType<typeof createVoiceTurnLog> | null = null;
 	// When the user hangs up, the core gets a task about that call.
 	const callEnd = createCallEndReporter({
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
-		onCallOver: () => conversationLogStore.callOver(),
+		onCallOver: () => {
+			const goesOn = sessionRef?.conversationContext ?? { items: [] };
+			conversationLogStore.callOver(goesOn);
+			logTurns?.callOver(goesOn);
+		},
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
@@ -1543,7 +1548,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));
-	const logTurns = createVoiceTurnLog({
+	logTurns = createVoiceTurnLog({
 		items: () => session.conversationContext.items,
 		cursor: itemsClear.cursor,
 		line: (role, said) => {
@@ -1573,7 +1578,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			itemsClear.clear('session-ending-turn-end');
 			return;
 		}
-		logTurns();
+		logTurns?.();
 	});
 	// After the logger: a summary moves items, and the cursor moves with them (onEvicted).
 	session.eventBus.subscribe('turn.end', () => { if (!sessionEnding) void conversationSummary.onTurnEnd(); });
