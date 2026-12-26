@@ -35,14 +35,14 @@ class TempCleanup(unittest.TestCase):
         self.assertEqual(self.left("pass", before="tempfile.mkdtemp(prefix='theirs-', suffix='-x')")[0][:7], "theirs-")
 
     def test_what_a_link_points_to_stays(self):
-        body = ("d = tempfile.mkdtemp()\nos.symlink(os.path.join(tempfile.gettempdir(), 'outside'), "
-                "os.path.join(d, 'link'))")
-        self.assertEqual(self.left(body, before="os.mkdir(os.path.join(tempfile.gettempdir(), 'outside'))"),
+        before = "p = os.path.join(tempfile.gettempdir(), 'outside')\nos.mkdir(p)\nopen(os.path.join(p, 'kept'), 'w').close()"
+        self.assertEqual(self.left("os.symlink(p, os.path.join(tempfile.mkdtemp(), 'link'))\n"
+                                   "import atexit\natexit._run_exitfuncs()\nassert os.listdir(p) == ['kept']", before=before),
                          ["outside"])
 
     @unittest.skipIf(os.name == "nt", "Windows does not rename over a folder")
     def test_a_folder_that_took_the_place_of_one_stays(self):
-        body = ("d = tempfile.mkdtemp()\nos.rename(os.path.join(tempfile.gettempdir(), 'older'), d)\n"
+        body = ("d = tempfile.mkdtemp(dir=os.path.dirname(p))\nos.rename(p, d)\n"
                 "assert os.listdir(d) == ['kept']")
         before = "p = os.path.join(tempfile.gettempdir(), 'older')\nos.mkdir(p)\nopen(os.path.join(p, 'kept'), 'w').close()"
         self.assertEqual(len(self.left(body, before=before)), 1)
@@ -52,6 +52,20 @@ class TempCleanup(unittest.TestCase):
         self.assertEqual(self.left(
             "d = tempfile.mkdtemp()\npid = os.fork()\nif pid == 0:\n    sys.exit(0)\n"
             "os.waitpid(pid, 0)\nassert os.path.isdir(d)"), [])
+
+    @unittest.skipIf(os.name == "nt", "a shell, and rights Windows does not have")
+    def test_what_a_child_leaves_goes_too(self):
+        for name, child in (("one that ends", "['bash', '-c', 'mkdir \"$TMPDIR/theirs\"; exit 3']"),
+                            ("one that is killed", "['bash', '-c', 'mkdir \"$TMPDIR/theirs\"; kill -9 $$']"),
+                            ("a folder nobody may enter", "['bash', '-c', 'mkdir -p \"$TMPDIR/a/b/c\"; chmod 0 \"$TMPDIR/a/b\" \"$TMPDIR/a\"']")):
+            with self.subTest(name):
+                self.assertEqual(self.left(f"import subprocess\nsubprocess.run({child})\nassert os.listdir(tempfile.gettempdir())"), [])
+
+    def test_a_child_that_is_a_test_process_too_uses_its_parents_folder_and_leaves_it(self):
+        child = f"import os, sys, tempfile; sys.path.insert(0, {str(TESTS)!r}); import _helpers; tempfile.mkdtemp(); print(tempfile.gettempdir())"
+        self.assertEqual(self.left("import subprocess\nmine = tempfile.mkdtemp()\n"
+                                   f"said = subprocess.run([sys.executable, '-c', {child!r}], capture_output=True, text=True).stdout.strip()\n"
+                                   "assert said == tempfile.gettempdir() and os.listdir(said) == [os.path.basename(mine)], said"), [])
 
     def test_they_can_be_kept_for_a_look(self):
         self.assertEqual(len(self.left("tempfile.mkdtemp()", SUTANDO_TEST_KEEP_TEMP="1")), 1)
