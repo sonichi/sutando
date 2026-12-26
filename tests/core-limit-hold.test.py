@@ -1891,5 +1891,32 @@ class QuotaAllowed(unittest.TestCase):
     def test_a_fable_cap_after_a_sonnet_turn_holds_fable_not_sonnet(self):
         self._fable_cap_holds_fable_only("claude-sonnet-5")
 
+
+class HeldUntil(unittest.TestCase):
+    """When a limit last held the core, for clocks that must not run while it does."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        (self.ws / "state").mkdir()
+
+    def test_now_while_it_holds_then_when_it_ended(self):
+        self.assertIsNone(clh.held_until(self.ws, 500))
+        clh._write_hold(self.ws, {"status": "held", "until": 1000})
+        self.assertEqual([clh.held_until(self.ws, at) for at in (500, 999, 1000, 5000)], [500, 999, 1000, 1000])
+        for released in (700, 1300):
+            clh._write_hold(self.ws, {"status": "cleared", "until": 1000, "released_at": released})
+            self.assertEqual(clh.held_until(self.ws, 5000), released, "lifted before or after its reset")
+        self.assertIsNone(clh.held_until(self.ws, 600), "an end still ahead is no end")
+
+    def test_a_seat_reads_its_own_record_and_damage_reads_as_none(self):
+        clh._write_hold(self.ws, {"status": "held", "until": 1000}, "w1")
+        self.assertEqual((clh.held_until(self.ws, 500), clh.held_until(self.ws, 500, "w1")), (None, 500))
+        for bad in ({"status": "held", "until": "x"}, {"status": "cleared", "released_at": True}, {}):
+            clh._write_hold(self.ws, bad)
+            self.assertIsNone(clh.held_until(self.ws, 500), bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

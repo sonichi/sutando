@@ -1011,10 +1011,11 @@ class Transition:
         rec = self.rec
         return isinstance(rec, dict) and _beat_token(rec) == token
 
-    def dispatch_lost_due(self, live: bool, last_activity: "float | None") -> bool:
+    def dispatch_lost_due(self, live: bool, last_activity: "float | None",
+                          held_until: "float | None" = None) -> bool:
         """True once this attempt has had no live dispatch (`live`: its task file queued or its result
         written) and no turn activity for DISPATCH_LOST_S: the core will never answer it, so beats must
-        not hold it."""
+        not hold it. The time up to `held_until`, when a usage limit last held the core, is not counted."""
         rec = self.rec
         if not isinstance(rec, dict) or not _beats(rec):
             return False
@@ -1026,20 +1027,21 @@ class Transition:
         if since is None:
             self.put(missing_since=self.now())
             return False
-        return self.now() - max(float(since), last_activity or 0.0) >= DISPATCH_LOST_S
+        return self.now() - max(float(since), last_activity or 0.0, held_until or 0.0) >= DISPATCH_LOST_S
 
     def stalled_due(self, queued_at: "float | None", last_activity: "float | None",
-                    core_motion: "str | None" = None) -> bool:
+                    core_motion: "str | None" = None, held_until: "float | None" = None) -> bool:
         """True once the core engaged this attempt's queued task file (a turn row newer than the file)
         and then wrote no turn row or result while it is not mid-turn: STALLED_S when the core reads
-        idle, STALLED_UNOBSERVED_S when its motion is unknown, never while it reads moving."""
+        idle, STALLED_UNOBSERVED_S when its motion is unknown, never while it reads moving. The time up
+        to `held_until`, when a usage limit last held the core, is not counted."""
         rec = self.rec
         if not isinstance(rec, dict) or not _beats(rec) or queued_at is None or last_activity is None:
             return False
         if core_motion == "moving":
             return False
         window = STALLED_S if core_motion == "idle" else STALLED_UNOBSERVED_S
-        return last_activity >= queued_at and self.now() - last_activity >= window
+        return last_activity >= queued_at and self.now() - max(last_activity, held_until or 0.0) >= window
 
     def mark_dispatch_lost(self, body: str, **extra) -> bool:
         """Stop the attempt's beats; `body` is the failure result it owes until one is written, with

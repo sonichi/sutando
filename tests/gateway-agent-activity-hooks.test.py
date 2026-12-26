@@ -2067,6 +2067,46 @@ class Hooks(unittest.TestCase):
         post = fake.posted("/v1/results")[0]
         self.assertEqual((post["status"], post["no_send"]), ("failed", True))
 
+    def test_a_half_done_task_outlives_a_five_hour_limit_and_then_gets_its_whole_window(self):
+        tid = "task-half-done-at-the-limit"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] + 5, "working")
+        start, limit = clock[0], clock[0] + 5 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit) if clock[0] > start else None).start()
+        for minutes in range(10, 301, 10):
+            clock[0] = start + minutes * 60
+            self.assertTrue(self.beat(tid), f"{minutes} min into the limit")
+        clock[0] = limit + gw.task_attempts.STALLED_S - 1
+        self.assertTrue(self.beat(tid), "the core has only just been let back")
+        self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "nothing closed it")
+        clock[0] += 1
+        self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def test_a_task_out_of_the_queue_is_not_lost_while_a_limit_holds(self):
+        tid = "task-archived-at-the-limit"
+        _, clock = self.held_then_archived(tid)
+        self.beat(tid)
+        limit = clock[0] + 5 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit)).start()
+        clock[0] = limit + gw.task_attempts.DISPATCH_LOST_S - 1
+        self.assertTrue(self.beat(tid))
+        clock[0] += 1
+        self.assertFalse(self.beat(tid))
+
+    def test_a_limit_never_makes_an_untouched_task_look_taken_up(self):
+        tid = "task-waiting-at-the-limit"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] - 60, "done")
+        limit = clock[0] + 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: min(clock[0], limit)).start()
+        clock[0] = limit + 4 * gw.task_attempts.STALLED_S
+        self.assertTrue(self.beat(tid))
+
+    def test_an_unreadable_hold_leaves_the_clocks_as_they_were(self):
+        for reader in (mock.Mock(side_effect=OSError("no")), lambda: "soon", lambda: True, None):
+            with mock.patch.object(gw, "_LIMIT_HELD_READER", reader):
+                self.assertIsNone(gw._limit_held_until())
+
     def test_a_core_mid_turn_on_a_long_tool_call_is_never_stalled(self):
         tid = "task-long-tool"
         _, clock = self.held_in_queue(tid, motion="moving")

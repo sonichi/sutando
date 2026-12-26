@@ -463,6 +463,18 @@ def _when(epoch: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(epoch))
 
 
+def held_until(workspace: Path, now: Optional[float] = None, seat: Optional[str] = None) -> Optional[float]:
+    """When a limit last held the core (or `seat`): now while it does, else when the latest hold ended.
+    None when none is on record. Read-only."""
+    at = time.time() if now is None else now
+    if active_hold(workspace, at, seat):
+        return at
+    hold = read_hold(workspace, seat) or {}
+    # A lifted hold ended when it was lifted, which can be before or after the reset it waited for.
+    end = hold.get("until" if hold.get("status") == "held" else "released_at")
+    return float(end) if isinstance(end, (int, float)) and not isinstance(end, bool) and end <= at else None
+
+
 def status_line(hold: dict) -> str:
     """The reason in the words a user reads instead of "Connecting"."""
     what = "usage limit" if hold.get("kind") == "usage-limit" else "rate limit"

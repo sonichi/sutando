@@ -5615,6 +5615,8 @@ def _diagnostic_health(health: "dict | None") -> "dict | None":
 # standalone sparrow and a pool worker's lane have none, and their beats carry no such block.
 _CORE_RECOVERY_READER = globals().get("_SUTANDO_CORE_RECOVERY_READER")
 CORE_RECOVERY_CAPABILITY = "core_recovery.v1"
+# When a usage limit last held the core, from the adapter; a standalone sparrow has no such record.
+_LIMIT_HELD_READER = globals().get("_SUTANDO_LIMIT_HELD_READER")
 CORE_RECOVERY_MAX_BYTES = 4096
 # A broker that refuses the beat with the block gets beats without it for this long.
 CORE_RECOVERY_REFUSED_BACKOFF_S = 3600.0
@@ -7000,15 +7002,28 @@ def _watch_dispatch(t) -> None:
     pending = _task_pending(tid)
     answered = _on_disk(RESULTS_DIR / f"{tid}.txt") is not False or _own_copy_exists(tid)
     activity = task_attempts.last_activity(_STATE, tid)
-    if t.dispatch_lost_due(pending or answered, activity):
+    held = _limit_held_until()
+    if t.dispatch_lost_due(pending or answered, activity, held):
         _fail_unanswered(t, tid, DISPATCH_LOST_RESULT, "its task file left the queue unanswered, "
                          f"with no turn activity for {task_attempts.DISPATCH_LOST_S // 60} min")
-    elif pending and not answered and t.stalled_due(_queued_at(tid), activity, (motion := _core_motion())):
+    elif pending and not answered and t.stalled_due(
+            _queued_at(tid), activity, (motion := _core_motion()), held):
         window = task_attempts.STALLED_S if motion == "idle" else task_attempts.STALLED_UNOBSERVED_S
         # With the Stop interrupt on, the core is told to stop the turn it walked away from.
         stop = {"owed_ctl": {"id": _new_ctl_id(), "reason": "stalled"}} if STOP_INTERRUPT else {}
         _fail_unanswered(t, tid, STALLED_RESULT, "the core took it up, then wrote no turn "
                          f"activity or result for {window // 60} min and is not mid-turn", **stop)
+
+
+def _limit_held_until() -> "float | None":
+    """When a usage limit last held the core (now, while it does), or None. A core at its limit is
+    paused, not gone: its tasks wait for it."""
+    try:
+        at = _LIMIT_HELD_READER() if _LIMIT_HELD_READER else None
+    except Exception as e:  # noqa: BLE001 -- an unreadable hold leaves the clocks as they were
+        _log_backoff(("limit-held", "unreadable"), f"usage-limit hold unreadable: {diagnostics.describe(e)}")
+        return None
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
 
 
 def _core_motion() -> "str | None":

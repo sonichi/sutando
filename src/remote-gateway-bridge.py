@@ -249,6 +249,26 @@ def _sutando_runtime_profile_reader():
 
 _SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 
+def _sutando_limit_held_reader():
+    """When a usage limit last held the agent this lane serves: the core, or the lane's own pool worker."""
+    if not _OWN_DIRS:
+        def core():
+            import core_limit_hold
+            return core_limit_hold.held_until(WS)
+        return core
+
+    def seat():
+        import connections
+        import core_limit_hold
+        import quota_status
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        run = quota_status.worker_run(WS, worker) if worker else None
+        return core_limit_hold.held_until(WS, seat=run["seat"]) if run else None
+    return seat
+
+
+_SUTANDO_LIMIT_HELD_READER = _sutando_limit_held_reader()
+
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
 
