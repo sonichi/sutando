@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO / "src"), str(REPO / "tests")]
 from _helpers.tmux_screen import HAS_TMUX, shown  # noqa: E402
 import pane_composer  # noqa: E402
+
 from delivery import pane_gate  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("core_input_watch", REPO / "src/core-input-watch.py")
