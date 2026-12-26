@@ -74,8 +74,8 @@ def install() -> None:
     real = tempfile.mkdtemp
     if getattr(real, "_removed_at_exit", False):
         return
-    # A child of a test process is in that one's folder already.
-    if not _NAME.fullmatch(os.path.basename(os.path.normpath(tempfile.gettempdir()))):
+    # A child of a test process is in that one's folder already, or in one that its parent chose there.
+    if not any(map(_NAME.fullmatch, os.path.normpath(tempfile.gettempdir()).split(os.sep))):
         root = _keep_track(_new_root(real))
         tempfile.tempdir = root
         for name in ("TMPDIR", "TEMP", "TMP"):

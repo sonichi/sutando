@@ -68,6 +68,12 @@ class TempCleanup(unittest.TestCase):
                                    f"said = subprocess.run([sys.executable, '-c', {child!r}], capture_output=True, text=True).stdout.strip()\n"
                                    "assert said == tempfile.gettempdir() and os.listdir(said) == [os.path.basename(mine)], said"), [])
 
+    def test_a_child_stays_in_the_folder_its_parent_gives_it(self):
+        child = f"import sys, tempfile; sys.path.insert(0, {str(TESTS)!r}); import _helpers; print(tempfile.gettempdir())"
+        self.assertEqual(self.left("import subprocess\nd = os.path.join(tempfile.mkdtemp(), 'x' * 40)\nos.mkdir(d)\n"
+                                   f"said = subprocess.run([sys.executable, '-c', {child!r}], capture_output=True, text=True, "
+                                   "env={**os.environ, 'TMPDIR': d}).stdout.strip()\nassert said == d, said"), [])
+
     @unittest.skipUnless(SHORT, "needs /tmp")
     def test_a_long_temp_path_is_not_made_longer(self):
         body = "d = tempfile.gettempdir()\nassert os.path.dirname(d) == '/tmp' and os.environ['TMPDIR'] == d, d\nprint(d)"
