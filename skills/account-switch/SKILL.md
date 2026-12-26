@@ -114,7 +114,7 @@ working or marked expired, such a copy changes nothing: it is not counted as alr
 expired sign-in, nothing is remembered about it, and `--retire` leaves its desktop entry. It is reported in
 `left`. After no answer, with `retry: true` ("… has not been confirmed yet, so it was left for the next
 start"): the next run asks the profile again and files it under its own organisation. After a refusal (401
-or 403), with `retry: false` ("its sign-in is no longer accepted, …"): asking again will not change it, the
+or 403), with `retry: false` ("Anthropic didn't accept it, so whose it is can't be confirmed …"): asking again will not change it, the
 usual case being an older, expired copy of an account that is saved and working, so the import can settle.
 With no account of that name saved here, a copy the profile has not confirmed is still added under the kept
 identity, as before.

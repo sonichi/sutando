@@ -956,7 +956,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 # Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
 
 IMPORT_UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it was left for the next start"
-IMPORT_REFUSED = "its sign-in is no longer accepted, so whose it is cannot be confirmed and it was left as it is"
+IMPORT_REFUSED = "Anthropic didn't accept it, so whose it is can't be confirmed and it was left as it is"
 UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
 
 
