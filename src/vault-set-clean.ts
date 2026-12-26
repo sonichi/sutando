@@ -21,8 +21,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(findRepoRoot(HERE) ?? join(HERE, '..'), 'src');
 
 export type Cleaner = (text: string) => string;
-/** src/vault_turns.py's answer; `open`: a name or value may still follow. */
-export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean };
+/** src/vault_turns.py's answer; `open`: a name or value may still follow; `waiting`: a later turn may still be withheld. */
+export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean; waiting: boolean };
 export type TurnsCleaner = (turns: Array<[role: string, text: string]>) => CleanedTurns;
 
 const run = (args: string[], input: string) => execFileSync(requirePython(), [join(SRC, args[0]), ...args.slice(1)], {
@@ -50,23 +50,40 @@ const withheldTurns = new WeakMap<object, string>();
  *  after a command without a value are withheld, so give every turn there is and cut or select afterwards. */
 export function cleanVaultTurns(
 	items: ReadonlyArray<{ role: string; content?: string | null }>, clean: TurnsCleaner = runTurns,
-): { texts: string[]; open: boolean } {
+): { texts: string[]; open: boolean; waiting: boolean } {
 	const said = items.map((i) => i.content ?? '');
 	const theirs = items.map((i, n) => i.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
 	const first = said.findIndex(namesIt);
 	let texts = said;
 	let open = false;
+	let waiting = false;
 	if (first >= 0) {
 		try {
 			const done = clean(said.map((text, n) => [theirs[n] ? 'user' : 'other', text]));
 			if (done.texts.length !== said.length || !done.texts.every((t) => typeof t === 'string')) throw new Error('unusable');
-			({ texts, open } = done);
+			({ texts, open, waiting } = done);
 			done.withheld.forEach((hidden, n) => { if (hidden) withheldTurns.set(items[n], texts[n]); });
 		} catch {
 			// Which turn holds a value cannot be told: every user's turn from the first command on.
 			texts = said.map((text, n) => (n >= first && (theirs[n] || namesIt(text)) ? WITHHELD : text));
-			open = true;
+			open = waiting = true;
 		}
 	}
-	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open };
+	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open, waiting };
+}
+
+/** Turns kept at most while a value is waited for, should the wait not end (the cleaning cannot be run). */
+const MOST_KEPT = 200;
+
+/** Cleans a call's turns as they come: give each new turn once, in order, and get its text. The turns before it
+ *  are remembered while a value may still come, also when the live conversation is cleared or reset. */
+export function turnCleaner(clean?: TurnsCleaner): (items: ReadonlyArray<{ role: string; content?: string | null }>) => string[] {
+	let before: Array<{ role: string; content?: string | null }> = [];
+	return (items) => {
+		if (!items.length) return [];
+		const said = [...before, ...items];
+		const { texts, waiting } = cleanVaultTurns(said, clean);
+		before = waiting ? said.slice(-MOST_KEPT) : [];
+		return texts.slice(said.length - items.length);
+	};
 }

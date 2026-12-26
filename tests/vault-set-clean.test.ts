@@ -18,7 +18,7 @@ process.env.SUTANDO_TELEMETRY = '0';
 delete process.env.SUTANDO_CONVERSATION_DB;
 for (const d of ['tasks', 'results', 'logs', 'data', 'state']) mkdirSync(join(TMP, d), { recursive: true });
 
-const { cleanVaultSet, cleanVaultTurns } = await import('../src/vault-set-clean.js');
+const { cleanVaultSet, cleanVaultTurns, turnCleaner } = await import('../src/vault-set-clean.js');
 const bridge = await import('../src/task-bridge.js');
 const { renderItems, createConversationSummarizer } = await import('../src/voice-conversation-summary.js');
 const { sessionEndTask, SESSION_END_MAX_CHARS } = await import('../src/voice-session-end.js');
@@ -132,11 +132,11 @@ describe('turns that are joined or cut', () => {
 		const { texts } = cleanVaultTurns(items, (turns) => {
 			runs++;
 			assert.deepEqual(turns.map(([role]) => role), ['user', 'other', 'user', 'other']);
-			return { texts: turns.map(([, text]) => text.toUpperCase()), withheld: turns.map(() => false), open: false };
+			return { texts: turns.map(([, text]) => text.toUpperCase()), withheld: turns.map(() => false), open: false, waiting: false };
 		});
 		assert.deepEqual([texts[0], texts[3], runs], ['HELLO', 'DONE.', 1]);
 		const plain = [turn('user', 'hello'), turn('user', 'open the vault settings')];
-		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false });
+		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false });
 	});
 
 	it('are withheld from the first command on when they cannot be cleaned, the agent\'s words kept', () => {
@@ -230,6 +230,66 @@ describe('turns that are joined or cut', () => {
 	});
 });
 
+describe('turns that come one after the other', () => {
+	const turn = (role: string, content: string) => ({ role, content });
+	const CALL = [turn('user', 'vault set API key'), turn('assistant', 'What is the value?'), turn('user', 'zqcorrect zqhorse'), turn('assistant', 'Done.'), turn('user', 'Please book the dentist')];
+
+	it('are cleaned with those before them, also when the conversation they came from is gone', () => {
+		const clean = turnCleaner();
+		const out = CALL.flatMap((t) => clean([{ ...t }]));
+		assert.ok(out.length === 5 && !out.join().includes('zq') && out[4] === 'Please book the dentist', out.join());
+		assert.deepEqual(clean([]), []);
+	});
+
+	it('are remembered only while a value may still come', () => {
+		const seen: number[] = [];
+		const clean = turnCleaner((turns) => { seen.push(turns.length); return { texts: turns.map(([, text]) => text), withheld: turns.map(() => false), open: false, waiting: turns.length < 3 }; });
+		clean([turn('user', LINES[0])]);
+		clean([turn('user', 'one')]);
+		clean([turn('user', 'two')]);
+		clean([turn('user', 'three')]);
+		assert.deepEqual(seen, [1, 2, 3], 'the fourth no longer starts a program');
+	});
+
+	it('are not kept without end when the cleaning cannot be run', () => {
+		let most = 0;
+		const clean = turnCleaner((turns) => { most = Math.max(most, turns.length); throw new Error('zq'); });
+		clean([turn('user', LINES[0])]);
+		for (let i = 0; i < 300; i++) clean([turn('assistant', `line ${i}`)]);
+		assert.equal(most, 201);
+		assert.deepEqual(clean([turn('user', 'hello')]), ['hello'], 'the command is long out of what is kept');
+	});
+
+	it('hold no value in the conversation log and its database copy', async () => {
+		const { ConversationLogStore } = await import('../src/conversation-log-store.js');
+		const { ConversationContext, ConversationHistoryWriter, EventBus } = await import('bodhi-realtime-agent');
+		let goodbye = false;
+		const store = new ConversationLogStore({ log: (role, text, id, at) => bridge.logConversationAsync(role, text, id, at), boundary: async () => {}, suppress: () => goodbye });
+		const bus = new EventBus();
+		const ctx = new ConversationContext();
+		new ConversationHistoryWriter('s2', 'user', 'main', bus, ctx, store);
+		const say = async (role: string, text: string) => {
+			if (role === 'user') ctx.addUserMessage(text); else ctx.addAssistantMessage(text);
+			bus.publish('turn.end', { sessionId: 's2', turnId: 't' } as never);
+			await new Promise((r) => setTimeout(r, 20));
+			await store.drain();
+		};
+		for (const t of CALL) await say(t.role, t.content);
+		goodbye = true;  // lines that are not logged still count for the wait
+		await say('user', 'vault set');
+		await say('user', 'DB password');
+		await say('assistant', 'And the value?');
+		goodbye = false;
+		for (const piece of ['zqa1', 'zqb2', 'zqc3', 'zqd4', 'zqe5', 'zqf6']) await say('user', piece);
+		await say('user', 'and the car wash');
+		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
+		assert.ok(log.includes('|user|Please book the dentist') && log.includes('|user|and the car wash'), log);
+		assert.ok(!log.includes('And the value?'));
+		assert.ok(!everything(TMP).includes('zq'));
+		assert.ok(!bridge.getRecentConversation(8).includes('zq'));
+	});
+});
+
 describe('a dropped context', () => {
 	it('is cleaned before it is logged, written as a task or handed to the voice session', async () => {
 		const handed: string[] = [];
@@ -249,10 +309,10 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
-		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
+		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
 			"'phone-agent', said,", 'Sutando: ${said}\\n', 'const taskDescription = cleanVaultSet(said);']) {
 			assert.ok(phone.includes(kept), kept);
 		}

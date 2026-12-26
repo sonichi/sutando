@@ -141,6 +141,25 @@ class Parts(unittest.TestCase):
         self.assertEqual(vault_turns.clean_turns([]), ([], [], False))
         self.assertEqual(vault_turns.clean_turns([("other", "vault set KEY"), ("user", DENTIST)])[0][1], DENTIST)
 
+    def test_a_long_value_read_out_in_many_turns_is_withheld_to_its_end(self):
+        pieces = [f"zq{c}{n}" for n, c in enumerate("abcdefghij", 1)]
+        for between in ([], ["> Go on."]):
+            said = turns(["vault set KEY", "> What is the value?", *[line for piece in pieces for line in (piece, *between)], DENTIST])
+            self.assertNotIn(MARK, "".join(vault_turns.clean_turns(said)[0]))
+            self.assertEqual(vault_turns.clean_turns(said)[0][-1], DENTIST)
+
+    def test_a_value_spelled_letter_by_letter_is_withheld_to_its_end(self):
+        for spelled in ("h u n t e r 2 b l u e", "h", "7", "x dash 9"):
+            for between in ([], ["> Go on."]):
+                lines = ["vault set KEY", "> What is the value?", *[line for _ in range(9) for line in (spelled, *between)], DENTIST]
+                texts, withheld, still = vault_turns.clean_turns(turns(lines))
+                self.assertEqual((withheld.count(True), texts[-1], still), (9, DENTIST, True), (spelled, between))
+
+    def test_ordinary_talk_ends_the_watch_for_more_of_a_value(self):
+        said = turns(["vault set KEY zqa1", "zqb2", "zqc3", *[DENTIST] * vault_turns.LATER_TURNS, "release-v2", "4"])
+        self.assertEqual(vault_turns.clean_turns(said)[0][-2:], ["release-v2", "4"])
+        self.assertEqual(vault_turns._clean(said)[2:], (False, False))
+
     def test_an_ordinary_turn_after_the_value_is_not_taken_for_the_rest_of_it(self):
         for text in ("4", "3pm", "at 10:30 am", "Tuesday", "yes", "the PR is 5308", "ask Bob about release v2 again"):
             texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY zq-9_x", "> Done. When?", text]))
@@ -159,7 +178,7 @@ class Parts(unittest.TestCase):
         for lines in GONE.values():
             done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py")], input=json.dumps(turns(lines)).encode(), capture_output=True)
             texts, withheld, still = vault_turns.clean_turns(turns(lines))
-            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still})
+            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still, "waiting": True})
 
 
 if __name__ == "__main__":

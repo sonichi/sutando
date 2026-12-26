@@ -72,7 +72,7 @@ import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
-import { cleanVaultSet, cleanVaultTurns } from '../../../src/vault-set-clean.js';
+import { cleanVaultSet, turnCleaner } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
@@ -868,14 +868,16 @@ async function createCallSession(params: {
 	// Track transcripts via event bus + run goodbye detection
 	// Use a processed count per-session that resets on reconnect to avoid duplicates.
 	let lastProcessedIdx = 0;
+	const cleanTurns = turnCleaner();
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
 		// Guard: if items shrunk (reconnect reset context), re-scan from start but skip already-seen text
 		if (items.length < lastProcessedIdx) lastProcessedIdx = 0;
 		const lastTranscriptText = callSession.transcript.length > 0
 			? callSession.transcript[callSession.transcript.length - 1].text : null;
-		const cleaned = cleanVaultTurns(items).texts;
-		for (const [n, item] of [...items.entries()].slice(lastProcessedIdx)) {
+		const fresh = items.slice(lastProcessedIdx);
+		const cleaned = cleanTurns(fresh);
+		for (const [n, item] of fresh.entries()) {
 			// Skip if this exact text was the last thing we recorded (dedup across reconnects)
 			const said = cleaned[n];
 			if (said === lastTranscriptText) continue;
