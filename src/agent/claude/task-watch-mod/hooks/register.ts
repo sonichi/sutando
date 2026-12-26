@@ -64,8 +64,9 @@ const QUEUED_LINE_MS = 2_000
 const GO_ON_AGAIN_MS = 10_000
 // Only into an empty box, and Enter only while it holds exactly this line. $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
 const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while true >/dev/null 2>&1; echo "rc=$?"'
-// The sender's exits after which the line may stand in the box or have been sent: never typed a second time.
-const GO_ON_UNSURE = new Set(['9', '10', '125'])
+// The sender's exits after which the line may stand in the box or have been sent: never typed a second time. After 10 it
+// was taken out again and no Enter went, so that is tried again like text in the box (5) or a question there (11).
+const GO_ON_UNSURE = new Set(['9', '125'])
 /** How near to the end of a stopped turn our own Escape must have gone out to be the one that stopped it. */
 const OWN_STOP_MS = 10_000
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
@@ -224,10 +225,11 @@ export function stuckNotice(n: number, since: number, worker: string, account: b
   ].join(' ')
 }
 
-/** The owner's message about one message that turn after turn ended without an answer for; it is not announced again. */
-export function unansweredNotice(times: number, worker: string): string {
-  return `One message got no answer from me: ${sessionName(worker)} took it up ${times} times and wrote down no answer. I'm not trying it again by myself. `
-    + `If you miss an answer from me, please ask me again.`
+/** The owner's message about one message that turn after turn ended without an answer for; it is not announced again.
+ *  `which` is task_watch_owner.py's: "your message from 9:05 AM in ..." for one the owner sent, else "a message ...". */
+export function unansweredNotice(times: number, worker: string, which: string): string {
+  return `I gave no answer to ${which || 'a message'}: ${sessionName(worker)} took it up ${times} times and wrote none. I'm not trying it again by myself.`
+    + (which.startsWith('your ') ? ' If you still need the answer, please ask me again.' : '')
 }
 
 /** The one line after a stuckNotice, once the session works again. */
@@ -456,7 +458,7 @@ export class TaskWatch {
         if (times <= WORDS_ONLY_AGAIN) this.takenInVain.add(n)
         else {
           this.note(`${n} was answered in words only ${times} times and still waits; not announced again`)
-          detach(this.tellUnanswered(times))
+          detach(this.tellUnanswered(n, times))
         }
       }
       if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
@@ -823,11 +825,14 @@ export class TaskWatch {
   }
 
   /** Once for each message given up; a definite failure is tried again, an unknown outcome is not. */
-  private async tellUnanswered(times: number): Promise<void> {
+  private async tellUnanswered(name: string, times: number): Promise<void> {
     const worker = await this.workerId()
+    const path = name.startsWith('/') ? name : `${this.inbox}/${name}`
+    const which = this.py && this.ws
+      ? (await this.host.run([this.py, `${this.repo}/src/task_watch_owner.py`, '--workspace', this.ws, '--which', '--', path]))?.trim() ?? '' : ''
     const notice: Notice = { name: null }
     while (!this.stopped) {
-      const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker)))
+      const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker, which)))
       this.note(`the owner notice about a message without an answer: ${end}`)
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)

@@ -1120,7 +1120,11 @@ class OwnStop(BridgeStop):
         self.assertEqual(self.cleared, [f"TASK_FILE: {TARGET}.txt"], "asked once, for exactly that line")
         asked, ok, took = self.resume([5])
         self.assertEqual((ok, took >= si.RESUME_MAX_S, took <= si.RESUME_MAX_S + si.RESUME_EVERY_S), (False, True, True))
-        for code in (9, 10, 125):
+        asked, ok, _ = self.resume([10, 0])
+        self.assertEqual((len(asked), ok), (2, True), "typed and taken out again: nothing went, so once more")
+        asked, ok, _ = self.resume([10], turn_after=1)
+        self.assertEqual((len(asked), ok), (1, True), "a person went on meanwhile")
+        for code in (9, 125):
             asked, ok, _ = self.resume([code, 0])
             self.assertEqual((len(asked), ok), (1, False), "it may stand there or be sent: never a second one")
         for stop in ({"turn_after": 2}, {"answered_after": 2}):
