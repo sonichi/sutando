@@ -235,6 +235,8 @@ class Name:
         if landed:
             self.set_mark(save_id, new)
             self.saves.close(self.key, save_id, USED)
+        elif self.entry != record["entry"]:     # another save or a removal came since, whether this one landed or not
+            self.saves.close(self.key, save_id, ANSWERED)
         del self.saves.unsettled[self.key]
         self.saves.write()
 

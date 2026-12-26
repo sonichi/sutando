@@ -705,6 +705,20 @@ class UsedIds(Requests):
         self.assertEqual(self.ask("set", A, "none", value=NEW), (13, "closed"))
         self.assertIsNone(self.held())
 
+    def test_a_save_that_a_plain_one_wrote_over_does_not_come_back(self):
+        """It landed, or it did not: nobody can tell once another save stands in the index."""
+        for between in ("current", "check"):
+            with self.subTest(between):
+                request = "request-over-" + between
+                self.request("set", request, "none", value=OLD, how="before-index").wait(40)
+                vault.set_vault_key(KEY, NEW)
+                seen = self.now()
+                if between == "check":
+                    self.assertEqual(self.ask("check", request, "none"), (0, "newer"))
+                self.assertEqual(self.ask("remove", "request-gone-" + between, seen), (0, "absent"))
+                self.assertEqual(self.ask("set", request, "none", value=OLD), (13, "closed"))
+                self.assertEqual((self.held(), self.names()), (None, []))
+
     def test_a_used_id_after_another_save(self):
         self.ask("set", A, "none", value=OLD)
         self.ask("set", B, A, value=NEW)
