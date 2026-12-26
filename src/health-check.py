@@ -14958,7 +14958,8 @@ def _default_gateway_sender(text: str) -> bool:
                 "User-Agent": "sutando-health-check/1.0",
             },
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        import same_host_open
+        with same_host_open.urlopen(req, timeout=10) as resp:
             code = getattr(resp, "status", None) or resp.getcode()
             return 200 <= code < 300
     except Exception:

@@ -69,6 +69,7 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO / "src"))
 sys.path.insert(0, str(_REPO / "shared"))
+import same_host_open  # noqa: E402
 
 _MANIFEST = Path(__file__).resolve().parents[1] / "manifest.json"
 
@@ -191,7 +192,7 @@ def _call(base: str, headers: dict, method: str, path: str,
     req = urllib.request.Request(url, data=data, method=method, headers={
         **headers, "Content-Type": "application/json; charset=utf-8",
         "User-Agent": "sutando-bee-actions/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with same_host_open.urlopen(req, timeout=20) as r:
         raw = r.read().decode() or "{}"
     try:
         return json.loads(raw)

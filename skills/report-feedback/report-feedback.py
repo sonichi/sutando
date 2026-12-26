@@ -670,13 +670,18 @@ def reference_note(receipt: dict) -> str:
     return f" Reference: {receipt['id']}." if receipt.get("id") else ""
 
 
+def _open(req, timeout: float):
+    """Follows no redirect: post_feedback decides about each."""
+    return urllib.request.build_opener(cloud_auth._NoRedirect).open(req, timeout=timeout)
+
+
 def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
                   receipt: dict | None = None) -> int:
-    """POST the report, following one 307/308 hop itself; `receipt` gets the report's `id`.
+    """POST the report, following up to two redirects itself; `receipt` gets the report's `id`.
 
-    urllib only auto-follows 307/308 for GET/HEAD — for POST it raises instead,
-    so a cloud host that redirects (sutando.ag2.ai -> .space) makes every report
-    fail with `feedback API 307` and file nothing.
+    urllib raises on a POST's 307/308 and repeats its 301/302/303 as a GET without the report, so a cloud
+    host that redirects would file nothing. Here the report is posted again, to a trusted host over https
+    only. A 303 says the answer is elsewhere, not the API: it is a failure.
     """
     req = urllib.request.Request(
         url,
@@ -689,12 +694,12 @@ def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with _open(req, timeout=20) as r:
             if receipt is not None:
                 receipt["id"] = reference_id(r)
             return r.status
     except urllib.error.HTTPError as e:
-        if e.code not in (307, 308) or _hops >= 2:
+        if e.code not in (301, 302, 307, 308) or _hops >= 2:
             raise
         loc = e.headers.get("Location")
         if not loc:

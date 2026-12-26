@@ -31,6 +31,7 @@ from typing import Callable, Mapping, Optional
 _HERE = Path(__file__).resolve().parent
 import sys  # noqa: E402
 sys.path.insert(0, str(_HERE))
+sys.path.append(str(_HERE.parent))
 
 from protocol import ELICITATION_TYPES, ProtocolError  # noqa: E402
 from request_store import RequestStore, TERMINAL  # noqa: E402
@@ -49,6 +50,7 @@ def _exec_message_send(params: dict) -> dict:
     Credentials are daemon-resolved from the environment (REMOTE_TASK_URL /
     REMOTE_TASK_TOKEN, same names the gateway bridge documents); the CLI can
     never supply them."""
+    import same_host_open
     import urllib.request
     url = (os.environ.get("REMOTE_TASK_URL") or "").rstrip("/")
     token = os.environ.get("REMOTE_TASK_TOKEN") or ""
@@ -68,7 +70,7 @@ def _exec_message_send(params: dict) -> dict:
                  "Accept": "application/json",
                  "User-Agent": "sutando-gateway-client/1.0"},
         method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with same_host_open.urlopen(req, timeout=20) as resp:
         reply = json.loads(resp.read().decode("utf-8") or "{}")
     event_id = reply.get("event_id") or (reply.get("result") or {}).get("event_id")
     if not event_id:

@@ -3,17 +3,11 @@
 Real servers on this computer, with an invented token and a certificate made for the run."""
 from __future__ import annotations
 
-import os
-import shutil
-import subprocess
 import sys
-import tempfile
-import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -21,9 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
-import ssl  # noqa: E402
-
 from ag2_sparrow import event_channel, gateway_instance, human_action  # noqa: E402
+from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
 
 TOKEN = "invented-for-this-test"
 CODES = (301, 302, 303, 307, 308)
@@ -31,58 +24,11 @@ CODES = (301, 302, 303, 307, 308)
 FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": CODES[:3]}
 
 
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, cert=None):
-        super().__init__(("127.0.0.1", 0), Handler)
-        self.asked, self.answer = [], None
-        if cert:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(cert)
-            self.socket = tls.wrap_socket(self.socket, server_side=True)
-        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        self.server.asked.append((self.command, self.path))
-        away = self.server.answer if self.path != "/there" else None
-        body = b'{"ok": true}'
-        self.send_response(away[0] if away else 200)
-        if away:
-            self.send_header("Location", away[1])
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_POST = do_GET
-
-    def log_message(self, *_a):
-        pass
-
-
-@unittest.skipUnless(shutil.which("openssl"), "needs openssl for a certificate")
+@needs_openssl
 class RedirectsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        folder = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(folder.cleanup)
-        pem, conf = Path(folder.name, "cert.pem"), Path(folder.name, "conf")
-        conf.write_text("[req]\ndistinguished_name=n\nx509_extensions=v\nprompt=no\n[n]\nCN=localhost\n"
-                        "[v]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", str(conf),
-                        "-keyout", str(pem), "-out", str(pem) + ".crt"], check=True, capture_output=True)
-        pem.write_text(pem.read_text() + Path(str(pem) + ".crt").read_text())
-        # No proxy: each request must reach the server it names.
-        env = mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(pem), "no_proxy": "*"})
-        env.start()
-        cls.addClassCleanup(env.stop)
-        cls.gate, cls.other, cls.plain = Server(pem), Server(pem), Server()
-        for server in (cls.gate, cls.other, cls.plain):
-            cls.addClassCleanup(server.server_close)
-            cls.addClassCleanup(server.shutdown)
+        start_servers(cls)
         cls.port = cls.gate.server_port
         cls.url = f"https://localhost:{cls.port}"
 

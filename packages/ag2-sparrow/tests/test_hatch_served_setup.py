@@ -886,7 +886,8 @@ raise RuntimeError("fatal enrollment=SECRET%0aBAD")
         self.assertNotIn("Traceback", r.stderr)
 
     def unwrapped_url_calls(self, rel, source):
-        allowed = {"adapters/claude_routine/routine_adapter.py"}  # the routine endpoint, not the gateway
+        # The routine endpoint is not the gateway; the opener itself is, and its callers are looked at.
+        allowed = {"adapters/claude_routine/routine_adapter.py", "same_host_open.py"}
         exempt = anonymous_github_fetch_lines(source) if rel == "public_digest.py" else set()
         return [f"{rel}:{line} {what}" for line, what, wrapped in url_primitive_uses(source)
                 if not wrapped and rel not in allowed and line not in exempt]

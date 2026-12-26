@@ -32,6 +32,7 @@ from pathlib import Path
 _SRC = str(Path(__file__).resolve().parents[2] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
+import same_host_open  # noqa: E402
 from ag2space_links import room_link  # noqa: E402
 
 # Update kinds a cron can emit. Only a subset is worth pulling the owner's attention
@@ -233,7 +234,7 @@ def _post_to_room(room_id, body, repo=None):
         headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json",
                  "User-Agent": "sutando-core/1.0"})
     try:
-        r = urllib.request.urlopen(req, timeout=30)
+        r = same_host_open.urlopen(req, timeout=30)
         body_json = json.loads(r.read().decode() or "{}")
     except (urllib.error.URLError, urllib.error.HTTPError):
         return None

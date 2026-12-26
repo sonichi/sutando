@@ -142,7 +142,7 @@ def main() -> int:
         resp = um.MagicMock()
         resp.read.return_value = json.dumps({"event_id": "$evt"}).encode()
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
-             um.patch("urllib.request.urlopen", return_value=resp) as uo:
+             um.patch("same_host_open.urlopen", return_value=resp) as uo:
             eid = cn._post_to_room("!r:x", "hello", str(env))
             check("_post_to_room returns event_id on 200", eid == "$evt", eid)
             req = uo.call_args[0][0]
@@ -153,18 +153,18 @@ def main() -> int:
         resp_ok = um.MagicMock()
         resp_ok.read.return_value = json.dumps({"ok": True}).encode()
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
-             um.patch("urllib.request.urlopen", return_value=resp_ok):
+             um.patch("same_host_open.urlopen", return_value=resp_ok):
             r_ok = cn._post_to_room("!r:x", "hello", str(env))
             check("_post_to_room {\"ok\":true} → truthy (live gateway shape)", bool(r_ok), r_ok)
         resp_bare = um.MagicMock()
         resp_bare.read.return_value = b""
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
-             um.patch("urllib.request.urlopen", return_value=resp_bare):
+             um.patch("same_host_open.urlopen", return_value=resp_bare):
             r_bare = cn._post_to_room("!r:x", "hello", str(env))
             check("_post_to_room empty 2xx body → truthy (a 2xx IS delivery)", bool(r_bare), r_bare)
         import urllib.error as ue
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "s")), \
-             um.patch("urllib.request.urlopen", side_effect=ue.URLError("down")):
+             um.patch("same_host_open.urlopen", side_effect=ue.URLError("down")):
             check("_post_to_room URLError → None", cn._post_to_room("!r:x", "hi", str(env)) is None)
         with um.patch.object(cn, "_load_gateway", return_value=(None, None)):
             check("_post_to_room no gateway → None", cn._post_to_room("!r:x", "hi") is None)

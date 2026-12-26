@@ -120,7 +120,7 @@ class Base(unittest.TestCase):
         self.cap = _load("fake_room_collab", self.scripts / "room_collab.py")
 
     def no_network(self):
-        return mock.patch("urllib.request.urlopen", side_effect=AssertionError("no request may be sent"))
+        return mock.patch("same_host_open.urlopen", side_effect=AssertionError("no request may be sent"))
 
 
 class TestRoomEnv(Base):
@@ -307,7 +307,7 @@ class TestCronRoom(Base):
         def urlopen(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization")))
             return io.BytesIO(b'{"event_id": "$e"}')
-        with mock.patch("urllib.request.urlopen", urlopen):
+        with mock.patch("same_host_open.urlopen", urlopen):
             self.assertEqual(self.notify._post_to_room(ROOMS["dev.s.space"], "hi", str(ROOT)), "$e")
         self.assertEqual(sent, [(gateway("dev.s.space") + "/v1/room", "Bearer " + secret("dev.s.space"))])
 
@@ -365,7 +365,7 @@ class TestHealthCheck(Base):
         def urlopen(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization"), json.loads(req.data)["room_id"]))
             return Resp(b"{}")
-        with mock.patch("urllib.request.urlopen", urlopen):
+        with mock.patch("same_host_open.urlopen", urlopen):
             self.assertTrue(self.hc._default_gateway_sender("alert"))
         self.assertEqual(sent, [(gateway(PRIMARY) + "/v1/room", "Bearer " + secret(PRIMARY), ROOMS[PRIMARY])])
 

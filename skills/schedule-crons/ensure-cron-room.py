@@ -39,6 +39,9 @@ import time
 import urllib.request
 import urllib.error
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
+import same_host_open  # noqa: E402
+
 
 class NoConnection(RuntimeError):
     """The room's server has no usable connection; never answered with another server's token."""
@@ -108,7 +111,7 @@ def call(url, secret, payload, timeout=10):
                  "User-Agent": "sutando-core/1.0",
                  "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with same_host_open.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         return e.code, {"error": e.read(200).decode(errors="replace")}

@@ -125,7 +125,8 @@ def _post(url: str, payload: dict, headers: dict, timeout: float = 10) -> bool:
             "Content-Type": "application/json",
             **headers,
         })
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        import same_host_open
+        with same_host_open.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read())
             # Slack returns {"ok": true/false}; Discord/Telegram return the message object.
             if isinstance(body, dict) and "ok" in body:

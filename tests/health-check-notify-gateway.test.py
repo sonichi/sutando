@@ -155,7 +155,7 @@ class TestGatewayNotify(unittest.TestCase):
             def __exit__(self_, *a):
                 return False
 
-        import urllib.request as u
+        import same_host_open as u
         orig = u.urlopen
         u.urlopen = lambda req, timeout=10: (captured.update(
             url=req.full_url, body=req.data), FakeResp())[1]
@@ -175,7 +175,7 @@ class TestGatewayNotify(unittest.TestCase):
 
     def test_default_sender_false_on_network_error(self):
         self._write_env("REMOTE_ALERT_ROOM=!room:ag2.space\nREMOTE_TASK_URL=https://gw\nREMOTE_TASK_TOKEN=secret\n")
-        import urllib.request as u
+        import same_host_open as u
         orig = u.urlopen
 
         def boom(*a, **k):
