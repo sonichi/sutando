@@ -63,7 +63,10 @@ REFUSED = {
     "operation_binding_mismatch": (False, False, TURNED_DOWN),
     "RATE_LIMITED": (False, True, "the server takes no more questions from me right now"),
 }
-MODE_REFUSED = ("ask_guide_mode_refused", "INVALID_INPUT")
+# The refusal of a question sent as NOT_SHOWN; a server that doesn't know that word says INVALID_INPUT.
+NOT_SHOWN_REFUSED = "ask_guide_mode_refused"
+ONE_OPEN = "another question about this is already waiting for them"
+NOT_FOR_OTHERS = "they have written how they want to be asked, and I can't read that for somebody else's request"
 _GUIDE_HASH = re.compile(r"sha256:[0-9a-f]{64}")
 SWEEP_BUDGET_S = 45.0
 # This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
@@ -441,26 +444,47 @@ def _send(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
     guide (GuideUnread), anybody else's is sent again as one written without it."""
     try:
         return _post(host, call, record, sleep, tries, first, before)
-    except GuideUnread as guide:
-        if record["own"]:
-            raise
+    except _WithoutGuide as e:
         record.update(guide=NOT_SHOWN, guide_hash="")
         record["arguments"] = _arguments({**record, "arguments": None})
-        try:
-            return _post(host, call, record, sleep, tries, first, before)
-        except agent_actions.ActionError as e:
-            if e.code not in MODE_REFUSED:
-                raise
-            if e.details.get("why") == "owners_own_ask":  # the server knows who asked, and it was the owner
-                raise guide from None
-            if e.details.get("why") == "one_open_per_task":
-                raise NotAsked("another question about this is already waiting for them", str(e)) from None
-            raise NotAsked("they have written how they want to be asked, and I can't read that for somebody else's request",
-                           str(e)) from None
+        return _post(host, call, record, sleep, tries, first, before, e.guide)
+
+
+class _WithoutGuide(Exception):
+    """The question is somebody else's: it goes out as one written without the owner's guide."""
+
+    def __init__(self, guide: "GuideUnread | None"):
+        super().__init__("the owner has a guide")
+        self.guide = guide
+
+
+def _guide_says(record: dict, e: agent_actions.ActionError, met: "GuideUnread | None") -> None:
+    """What the two refusals about the owner's guide come to, at whichever try. The server looks an earlier card of this id
+    up first, so both prove that none stands. `met`: the guide, when this run has just been given it."""
+    if e.code not in (GUIDE_UNREAD, NOT_SHOWN_REFUSED):
+        return
+    _none_stands(record)
+    if e.code == GUIDE_UNREAD and not record["own"]:
+        if record.get("guide") != NOT_SHOWN:
+            raise _WithoutGuide(_guide(e)) from None
+        raise NotAsked(NOT_FOR_OTHERS, str(e)) from None        # never the guide itself: it is the owner's own
+    if e.code == GUIDE_UNREAD:
+        if guide := _guide(e):
+            raise guide from None
+        return
+    why = e.details.get("why")
+    if why == "owners_own_ask":     # the server knows who asked. Without the guide at hand, the next hold fetches it
+        raise (met or GuideUnread("", "", False)) from None
+    raise NotAsked(ONE_OPEN if why == "one_open_per_task" else NOT_FOR_OTHERS, str(e)) from None
+
+
+def _none_stands(record: dict) -> None:
+    record["card"] = NEVER_SENT
+    record.pop("unclear_from", None), record.pop("unclear_at", None)
 
 
 def _post(host: Host, call: agent_actions.Client, record: dict, sleep, tries: int, first: bool = False,
-          before=lambda: None) -> "str | None":
+          before=lambda: None, met: "GuideUnread | None" = None) -> "str | None":
     """The card's question id; None when a card may stand under this id that is not known to be this one.
     After any failure the same call is made again: under its operation id the server answers with the card that
     stands and posts no second one. It looks that card up before it counts places, so the limit says that none stands
@@ -473,15 +497,12 @@ def _post(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
                 return _found(record, got["question_id"])
             raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
-            if guide := _guide(e):
-                record["card"] = NEVER_SENT  # said before anything is stored, and after a card of this id was looked up
-                record.pop("unclear_from", None), record.pop("unclear_at", None)
-                raise guide from None
-            if record.get("guide") and e.code in MODE_REFUSED:
-                raise
+            _guide_says(record, e, met)
+            if record.get("guide") and e.code == "INVALID_INPUT" and record["card"] != MAY_STAND:
+                raise NotAsked(NOT_FOR_OTHERS, str(e)) from None
             if e.code == NO_PLACE:
+                _none_stands(record)
                 record.update(card=NO_ROOM, not_before=_next_place(e))
-                record.pop("unclear_from", None), record.pop("unclear_at", None)
                 raise
             if e.code == SAME_OPEN:
                 record["card"] = NEVER_SENT
@@ -513,8 +534,7 @@ def _post(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
 def _refuse(record: dict, none_stands: bool, again: bool, why: str, e: agent_actions.ActionError) -> None:
     """Keep what a refusal says of the card. NotAsked when the question is over with it."""
     if none_stands:
-        record["card"] = NEVER_SENT
-        record.pop("unclear_from", None), record.pop("unclear_at", None)
+        _none_stands(record)
     if again:
         record["why"] = why
     elif record["card"] != MAY_STAND:
@@ -529,9 +549,10 @@ def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", slee
 
 def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0) -> dict:
     record, guide_hash = task_hold.read_ask(host.result_dir, tid), ""
+    # "Not shown" would no longer be true of an agent that saw the guide, nor of one the server knows the owner asked.
+    shown = bool(record) and (record["state"] == "guide" or bool(record.get("guide_hash")))
     if record is not None and record["state"] == "guide":
         record, guide_hash = None, record["guide_hash"]
-    shown = bool(guide_hash or (record or {}).get("guide_hash"))  # "not shown" would no longer be true
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
     known = read_only(host, tid)
@@ -656,7 +677,7 @@ def _next_place(e: agent_actions.ActionError) -> float:
 
 def _tell_owner(host: Host, call: agent_actions.Client, tid: str, record: dict) -> dict:
     """Say in the owner's DM, once, that a card there is not one this can act on. A failure is left to `sweep`."""
-    body = (f"There is already a question card from me for this request, and I can't confirm that it asks exactly "
+    body = (f"There may be a question card from me for this request, and I can't confirm that it asks exactly "
             f"this. I won't act on it. If you want me to do this, tell me here:\n\n{record['prompt']}")
     try:
         _to_owner(host, call, record, "room.message.send", {"body": body}, "-unmatched")

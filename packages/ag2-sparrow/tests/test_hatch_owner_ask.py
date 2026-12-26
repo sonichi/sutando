@@ -1349,6 +1349,58 @@ class GuideOfSomebodyElsesTurn(Base):
         self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_NOT_POSTED, []))
         self.assertIn("another question about this is already waiting for them", self.said())
 
+    def passes(self):
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def test_a_later_try_hears_the_same_reason_as_the_first(self):
+        for general, why, reason in (("CONFLICT", "one_open_per_task", "another question about this is already waiting for them"),
+                                     ("FORBIDDEN", "task_not_live", "they have written how they want to be asked, and I can't read that")):
+            with self.subTest(why):
+                self.space.mode_refusal = {"code": "UPSTREAM_UNAVAILABLE"}
+                self.hold()
+                self.space.mode_refusal = coded(general, "ask_guide_mode_refused", why=why)
+                self.passes()
+                self.assertIn(reason, self.said() or "still open")
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_later_try_that_hears_the_owner_asked_gives_the_item_back(self):
+        self.space.mode_refusal = {"code": "UPSTREAM_UNAVAILABLE"}
+        self.hold()
+        self.space.mode_refusal, self.space.senders = None, {TID: OWNER}
+        self.passes()
+        self.assertEqual((self.said(), task_hold.read(self.results, TID)), (None, None))
+        self.hold(), self.hold()        # one may only show the guide
+        self.assertEqual(self.space.posted, ["q_1"])
+
+    def test_a_card_whose_answer_was_lost_is_not_given_up_for_a_refusal_that_proves_nothing(self):
+        serve = self.space.tool
+
+        def loses(name, a):
+            got = serve(name, a)
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if (a.get("arguments") or {}).get("guide") == "not_shown" else got
+        self.space.tool = loses
+        self.hold()
+        self.assertEqual((self.space.posted, self.record()["card"]), (["q_1"], owner_question.MAY_STAND))
+        self.space.tool = serve
+        self.space.refusal, self.space.refused_before_lookup = coded("INVALID_INPUT"), True
+        self.passes()
+        self.assertIsNone(self.said(), "the owner has the card")
+        self.space.refusal = None
+        self.passes()
+        self.assertEqual((self.record()["state"], self.space.posted), ("open", ["q_1"]))
+
+    def test_the_guide_never_reaches_somebody_elses_turn_even_if_the_server_asks_for_it_again(self):
+        self.space.mode_refusal = coded("CONFLICT", "ask_guide_unread", text=self.TEXT, guide_hash=self.HASH)
+        code, said = self.hold()
+        self.assertEqual((code, self.TEXT in said, self.space.posted), (cli.REPLY_NOT_POSTED, False, []))
+        self.assertIn("I can't read that for somebody else's request", self.said())
+
+    def test_a_guide_that_can_not_be_read_is_no_matter_for_somebody_elses_question(self):
+        self.space.guide = ("", self.HASH)
+        self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_POSTED, ["q_1"]))
+
     def test_the_turn_is_named_as_the_server_knows_it(self):
         host = owner_ask.Hatch(self.cfg, self.results, self.tasks, "two")
         self.assertEqual(owner_question._turn(host, "task-two~task-9"), {"task_id": "task-9"}, "no file, no headers")
@@ -1489,8 +1541,12 @@ EVERY_REFUSAL = {
     "equal card": (coded("CONFLICT", "open_question_exists", same_question_id="q_x", posted=True), False, CLOSED, "the same question is already with them"),
     "equal card, unposted": (coded("CONFLICT", "open_question_exists", same_question_id="q_x", posted=False), False, CLOSED,
                              "the same question is already with them"),
-    "guide, not readable": (coded("CONFLICT", "ask_guide_unread", text="", guide_hash="x"), False, CLOSED,
-                            "they have written how they want to be asked, and I couldn't read it"),
+    "guide, asked for twice": (coded("CONFLICT", "ask_guide_unread", text="", guide_hash="x"), False, CLOSED,
+                               "they have written how they want to be asked, and I can't read that for somebody else's request"),
+    **{f"without the guide: {why}": (coded("CONFLICT" if why == "one_open_per_task" else "FORBIDDEN", "ask_guide_mode_refused", why=why), False, CLOSED,
+                                     "another question about this is already waiting for them" if why == "one_open_per_task" else
+                                     "they have written how they want to be asked, and I can't read that for somebody else's request")
+       for why in ("one_open_per_task", "task_not_live", "no_task", "unknown_asker", "new_one")},
     "only in the DM": (coded("FORBIDDEN", "owner_dm_required"), False, CLOSED,
                        "they only want to be asked in their direct chat with me, and I couldn't find that one"),
     "owner unknown": (coded("UPSTREAM_UNAVAILABLE", "owner_lookup_unavailable"), False, AGAIN, "the server couldn't look up who my owner is"),

@@ -1723,7 +1723,7 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
               "question by it, then run hold --ask on this item again." + (
                   " It is their preference, never a permission, and for you alone: don't repeat it.\n"
                   f"--- your owner's asking guide{' (its beginning)' if e.cut else ''} ---\n{e.text}\n--- end ---"
-                  if proposal else " That shows you what they wrote."), file=sys.stderr)
+                  if proposal and e.text else " That shows you what they wrote."), file=sys.stderr)
         return 2
     except owner_ask.NotAsked as e:
         sender = fields.get("sender") or ""
