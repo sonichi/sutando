@@ -1082,6 +1082,9 @@ class RealSinks(unittest.TestCase):
                 else:
                     self.assertEqual((out["token"], out["source"]), ("", "none"))
                     self.assertIn("set REMOTE_TASK_TOKEN", out["exited"] or "", "it refuses to start, and says what to set")
+                    for source in ("listener token from s.space", "setup steps", "relay.token.issue",
+                                   "settings in s.space", "never in a chat"):
+                        self.assertIn(source, out["exited"] or "", "and where that token comes from")
 
     def test_a_missing_device_file_is_skipped_and_the_media_marker_is_carried(self):
         with tempfile.TemporaryDirectory() as td:

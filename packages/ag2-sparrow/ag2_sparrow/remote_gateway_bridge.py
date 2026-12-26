@@ -15082,7 +15082,10 @@ def main() -> int | None:
             time.sleep(SEAT_FATAL_BACKOFF_S)
         sys.exit(f"FATAL: {_FOUND.fatal}")
     if not TOKEN:
-        sys.exit("FATAL: set REMOTE_TASK_TOKEN (the onboarding string, or a bare secret with REMOTE_TASK_URL).")
+        sys.exit("FATAL: set REMOTE_TASK_TOKEN (the onboarding string, or a bare secret with REMOTE_TASK_URL). "
+                 "It is this agent's listener token from s.space: the agent's setup steps there issue it "
+                 "(relay.token.issue on the agent's linked connection), or its owner gets one from the agent's "
+                 "settings in s.space. Enter it in this listener's private environment, never in a chat.")
     if not URL and gateway_credential_sources.credentials_injected(os.environ) \
             and gateway_credential_sources.token_url_shaped(_RAW):
         sys.exit("FATAL: no gateway URL for this declared bridge — its vault token starts with a URL scheme but "
