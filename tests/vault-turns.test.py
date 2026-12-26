@@ -155,6 +155,38 @@ class Parts(unittest.TestCase):
                 texts, withheld, still = vault_turns.clean_turns(turns(lines))
                 self.assertEqual((withheld.count(True), texts[-1], still), (9, DENTIST, True), (spelled, between))
 
+    TALK = ("好的，谢谢。", "明天天气怎么样？", "帮我订一下牙医，谢谢。", "另外，明天3点提醒我开会。", "行。", "你能不能把那个文件发给我，我等一下要用，不急的话明天也可以。", "2026年12月25日，可以吗？",
+            "帮我看一下GitHub的更新，然后告诉我。", "十点半，好吗？", "わかりました、ありがとう。", "歯医者を予約してください、お願いします。", "はい。", "それで大丈夫です", "네, 감사합니다.", "치과 예약해 주세요.")
+
+    def test_chinese_japanese_and_korean_talk_after_a_command_stays_and_ends_the_watch(self):
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["请vault set KEY zqhunter2", "是zq-9x"]):
+            for between in ([], ["> 好的。"]):
+                said = turns([*start, *[line for text in self.TALK for line in (*between, text)]])
+                texts, withheld, still, watch = vault_turns._clean(said)
+                self.assertEqual([t for (role, _), t in zip(said, texts) if role == "user"][len(start):], list(self.TALK), (start, between))
+                self.assertEqual((still, watch), (False, False))
+                self.assertNotIn(MARK, "".join(texts))
+                for text in self.TALK:  # each one while the watch still runs
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+        # Right after a command without a value one turn of talk is taken for it, as in English.
+        self.assertEqual(vault_turns.clean_turns(turns(["vault set KEY", *self.TALK]))[1].count(True), 1)
+
+    def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
+        for start in (["vault set KEY"], ["vault set KEY zqa1"]):
+            for between in ([], ["> 好的。"]):
+                for text in ("请保存zqabc123", "请保存ZQabc123，谢谢", "zqabc123です", "はい、zq-9xです", "是zq4821吧", "请保存zqab!cd，谢谢", "是 zqa1 b2", "请用 zqabc123 这个"):
+                    texts, withheld, _still = vault_turns.clean_turns(turns([*start, *between, text]))
+                    self.assertTrue(withheld[-1], (start, between, text))
+                for text in ("是4821吧", "是48213，谢谢", "是四八二一九七", "四八二九です"):
+                    self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_digits_in_groups_are_withheld_with_the_agent_in_between(self):
+        for start in (["vault set KEY"], ["vault set KEY 48213"]):
+            for groups in (["48213", "77145", "90"], ["48", "29", "17", "33", "90", "12"], ["482 917", "336", "128 904"]):
+                said = turns([*start, *[line for group in groups for line in ("> Go on.", group)], "> Done.", DENTIST])
+                texts, withheld, _still = vault_turns.clean_turns(said)
+                self.assertEqual((withheld.count(True), texts[-1]), (len(groups), DENTIST), (start, groups))
+
     def test_ordinary_talk_ends_the_watch_for_more_of_a_value(self):
         said = turns(["vault set KEY zqa1", "zqb2", "zqc3", *[DENTIST] * vault_turns.LATER_TURNS, "release-v2", "4"])
         self.assertEqual(vault_turns.clean_turns(said)[0][-2:], ["release-v2", "4"])

@@ -30,6 +30,8 @@ _ASKED_ABOUT = re.compile(r"\b(?:what|how|why|who|when)(?:['’]s| is| are| was)
 _QUESTION = re.compile(r"\s*(?:what|which|why|how|who|when|where)\b(?!.*[,;:]|.*\b(?:about|if|its|it['’]s|like|say)\b).*[?？]\s*", re.IGNORECASE)
 _SIGNS = ("underscore", "dash", "hyphen", "dot", "slash")
 _QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
+# Digits said in Chinese or Japanese, four or more in a row, as a number read out is; fewer stand in ordinary words.
+_DIGITS_READ_OUT = re.compile("[零〇一二两兩三四五六七八九]{4,}")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -48,16 +50,32 @@ def _only_talk(text: str, tokens: "list[str]") -> bool:
             or bool(_QUESTION.fullmatch(text)) and all(map(_plain, tokens)))
 
 
+def _odd(word: str) -> bool:
+    """A word no sentence has: letters with digits or signs in it, no time of day. Chinese and Japanese put no
+    spaces between words, so there it is what stands between their letters that counts, a longer number too."""
+    if not grammar._EAST_ASIAN.search(word):
+        return bool(re.search(r"[^\W\d_]", word) and not _LETTERS.fullmatch(word)
+                    and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", word, re.IGNORECASE))
+    between = [t for part in grammar._EAST_ASIAN.split(word) for t in _tokens(part)]
+    return bool(_DIGITS_READ_OUT.search(word) or re.search(r"\d{3}", re.sub(r"\d{4}年", "", word)) or any(map(_odd, between)))
+
+
+def _ordinary(word: str) -> bool:
+    """A word of a sentence: not one letter, not a number."""
+    if grammar._EAST_ASIAN.search(word):
+        return not _odd(word) and not re.fullmatch("[零〇一二两兩三四五六七八九十百千]+", word)
+    return bool(_LETTERS.fullmatch(word)) and _plain(word) and len(word) > 1
+
+
 def _on_its_own(tokens: "list[str]") -> bool:
-    """A turn that is little but one word no sentence has: letters with digits or signs in it, no time of day."""
-    said = [t for t in tokens if t.lower() not in _FILLERS]
-    return len(said) <= 2 and any(re.search(r"[^\W\d_]", t) and not _LETTERS.fullmatch(t)
-                                  and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", t, re.IGNORECASE) for t in said)
+    """A turn that is little but one odd word; Chinese or Japanese words beside it don't count."""
+    said = [t for t in tokens if t.lower() not in _FILLERS and not (grammar._EAST_ASIAN.search(t) and _ordinary(t))]
+    return len(said) <= 2 and any(map(_odd, said))
 
 
 def _spelled(tokens: "list[str]") -> bool:
-    """Letters and digits said one by one."""
-    return bool(tokens) and all(len(t) == 1 or t.lower() in _SIGNS for t in tokens)
+    """Letters said one by one, or digits, one by one or in groups."""
+    return bool(tokens) and all(t.isdigit() or t.lower() in _SIGNS or len(t) == 1 and not _ordinary(t) for t in tokens)
 
 
 def _a_name(token: str) -> bool:
@@ -133,7 +151,7 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
             waiting = LATER if waiting == REST else waiting  # a pause inside a value has no answer in it
         elif waiting in (REST, LATER):
             tokens = _tokens(grammar._seen(text))
-            broken_off = tokens and not any(_LETTERS.fullmatch(t) and _plain(t) and len(t) > 1 for t in tokens)
+            broken_off = tokens and not any(map(_ordinary, tokens))
             in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
             hide = bool(waiting == REST and broken_off or _on_its_own(tokens) or in_pieces)
             left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
@@ -148,7 +166,8 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
             ended = still in (NAME, VALUE) and (waited == WAIT_TURNS or waited + passed == 2 * WAIT_TURNS)
             waiting, left, ran_out = LATER if ended else still, LATER_TURNS, ended and not spelled
         if then and role == "user":
-            waiting, waited, passed, left, ran_out, spelled = then, 0, 0, LATER_TURNS, False, False
+            waiting, waited, passed, left, ran_out = then, 0, 0, LATER_TURNS, False
+            spelled = then == REST and _tokens(grammar._seen(text))[-1].isdigit()
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
     return cleaned, withheld, waiting is not None and not ran_out, waiting is not None
