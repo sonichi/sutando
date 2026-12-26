@@ -600,7 +600,16 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
         return {"worker_id": worker_id, "outcome": "rearm-queued", "task_id": task_id}
     # Short, so that it stays in one row: a line Claude Code breaks between words is typed and never sent. The session
     # has both folders in its environment; the shared one holds the task, a worker's inbox there only a mark.
-    shared = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent == Path(workspace) / "tasks"
+    folder = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent
+    shared = folder == Path(workspace) / "tasks"
+    if not shared:
+        # A worker switched to its own folders, but not restarted, still has the old inbox: the line would name no file.
+        from recovery_actions import session_env
+        inbox = session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=run)
+        if inbox is None or os.path.realpath(inbox) != os.path.realpath(folder):
+            return {"worker_id": worker_id, "outcome": "restart-needed", "task_id": task_id,
+                    "why": "the session's inbox could not be read" if inbox is None
+                    else "its session was started before the worker got its own folders"}
     prompt = f"TASK_FILE: {'$SUTANDO_WORKSPACE_DIR/tasks' if shared else '$SUTANDO_TASKS_DIR'}/{task_id}.txt"
     try:
         sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),

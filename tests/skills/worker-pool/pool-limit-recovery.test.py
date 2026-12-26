@@ -368,6 +368,45 @@ class LimitRecovery(unittest.TestCase):
 class RecoveryLine(OnTmux):
     """The line that wakes a worker at its limit, on a real tmux with the shared sender, in a narrow pane as well."""
 
+    def own_folders(self, ws, wid):
+        """The record of a worker that was switched to folders of its own."""
+        import connections as C
+        C.record_path(ws).parent.mkdir(parents=True, exist_ok=True)
+        rows = [{"server": "srv.example", "instance": i, "gateway_url": "https://chat.srv.example",
+                 "token_ref": f"AG2_REMOTE_TOKEN_{i.upper()}", "primary": not w, "added_by": "owner", "verified": True,
+                 "added_at": "2026-11-16T00:00:00Z", "server_source": "gateway", "agent_mxid": f"@{i}:srv.example",
+                 **({"worker": w, "dirs": "own"} if w else {})} for i, w in (("core", ""), ("w", wid))]
+        C.record_path(ws).write_text(json.dumps({"schema_version": 1, "connections": rows}))
+        self.assertIsNotNone(C.worker_dirs(wid, ws))
+
+    def started(self, env):
+        """The session's own environment, as its launcher sets it."""
+        for name, value in env.items():
+            subprocess.run(["tmux", "-S", self.sock, "set-environment", "-t", self.SEAT, name, value], check=True)
+
+    def test_a_worker_switched_to_its_own_folders_without_a_restart_gets_no_line(self):
+        import spawn_worker as spawn
+        import pool_remedy as remedy
+        import pool_ask
+        for started, why in ((True, "started before the worker got its own folders"), (False, "could not be read")):
+            with self.subTest(why):
+                self.pane(limit=True)
+                ws = self.dir / "ws"
+                wid = sup.wi.new_worker_id()
+                sup.wi.create_worker(ws, runtime="claude", cwd=str(ws), host="fixture",
+                                     session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
+                sup.pr.register_worker(ws, wid, "fixture-worker")
+                if started:
+                    self.started(spawn.inbox_env(ws, wid))
+                self.own_folders(ws, wid)
+                pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
+                with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                        patch.object(remedy.sup, "work_outstanding", return_value=True):
+                    result = remedy.retry_limit(ws, REPO, wid)
+                self.assertEqual(result["outcome"], "restart-needed", result)
+                self.assertIn(why, result["why"])
+                self.assertEqual((self.box(), self.got("enters")), ("", ""))
+
     def test_it_is_sent_in_a_narrow_pane_and_names_the_task_the_worker_opens(self):
         import os
         import spawn_worker as spawn
@@ -383,14 +422,8 @@ class RecoveryLine(OnTmux):
                                          session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
                     sup.pr.register_worker(ws, wid, "fixture-worker")
                     if own:
-                        import connections as C
-                        C.record_path(ws).parent.mkdir(parents=True, exist_ok=True)
-                        rows = [{"server": "srv.example", "instance": i, "gateway_url": "https://chat.srv.example",
-                                 "token_ref": f"AG2_REMOTE_TOKEN_{i.upper()}", "primary": not w, "added_by": "owner", "verified": True,
-                                 "added_at": "2026-11-16T00:00:00Z", "server_source": "gateway", "agent_mxid": f"@{i}:srv.example",
-                                 **({"worker": w, "dirs": "own"} if w else {})} for i, w in (("core", ""), ("w", wid))]
-                        C.record_path(ws).write_text(json.dumps({"schema_version": 1, "connections": rows}))
-                        self.assertIsNotNone(C.worker_dirs(wid, ws))
+                        self.own_folders(ws, wid)
+                    self.started(spawn.inbox_env(ws, wid))
                     pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
                     with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
                             patch.object(remedy.sup, "work_outstanding", return_value=True):
