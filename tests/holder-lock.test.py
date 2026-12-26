@@ -33,6 +33,13 @@ except ImportError:
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tests" / "_helpers"))
+from passwd_home import own_passwd_home  # noqa: E402
+
+# The user database's home, for this process and the children below: a folder of this test's own.
+_PASSWD_HOME = tempfile.TemporaryDirectory(prefix="passwd-home-")
+os.environ[own_passwd_home.ENV] = os.path.realpath(_PASSWD_HOME.name)
+os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (os.environ.get("PYTHONPATH"), str(Path(own_passwd_home.__file__).parent))))
+own_passwd_home.install()
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 import holder_lock as SRC  # noqa: E402
@@ -43,7 +50,7 @@ from holder_lock_contract import FirstActContract, snapshot  # noqa: E402
 
 POSIX = os.name == "posix"
 WAIT = 10.0
-BOOT = """
+BOOT = own_passwd_home.child_code("") + """
 import sys
 kind, home = sys.argv[1], sys.argv[2]
 if kind == "src":
@@ -103,7 +110,7 @@ class HolderLockTest(unittest.TestCase):
         self.addCleanup(self.drop_owner)
 
     def real_home(self):
-        """From here on the module resolves this uid's real home, as a child process would."""
+        """From here on the module asks the user database for this uid's home, as a child process would."""
         if self.home_patched:
             self.home_patch.stop()
             self.home_patched = False
@@ -192,7 +199,7 @@ class HolderLockTest(unittest.TestCase):
         return Path(self.hl.lock_dir(str(root)))
 
     def forget_lock_dir(self, root):
-        """At cleanup, remove the real-home lock dir of `root` if the root still exists."""
+        """At cleanup, remove the lock dir of `root` under the user database's home if the root still exists."""
         def drop():
             if os.path.isdir(root):
                 shutil.rmtree(self.hl.lock_dir(root), True)

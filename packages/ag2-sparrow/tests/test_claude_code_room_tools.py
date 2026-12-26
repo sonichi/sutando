@@ -26,6 +26,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.passwd_home import own_passwd_home  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -528,7 +529,9 @@ class OnlyTheOwnersSessionHasRoomTools(ConnectBase):
 
     def call(self):
         """(forwarded?, the error message) for one room-tool call through the shim, gated on this root."""
-        gate = mcp_name_shim.turn_gate({mcp_name_shim.GATE_ENV: json.dumps(hold_mod.gate_argv(self.root))})
+        argv = hold_mod.gate_argv(self.root)
+        argv[3] = own_passwd_home.child_code(argv[3])       # -I: it takes no environment from this test
+        gate = mcp_name_shim.turn_gate({mcp_name_shim.GATE_ENV: json.dumps(argv)})
         names = mcp_name_shim.Names({"room.action.execute"}, gate=gate)
         names.rename_tools([{"name": "room.action.execute"}])
         forward, reply = mcp_name_shim.to_server(json.dumps(self.CALL) + "\n", names, set())

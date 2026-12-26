@@ -26,6 +26,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.passwd_home import own_passwd_home  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -183,7 +184,8 @@ class Installed(unittest.TestCase):
 
     def run_(self, name, *args):
         env = {"HOME": str(self.home), "PATH": f"{self.venv}/bin:/usr/bin:/bin", "PIP_NO_INDEX": "1",
-               "PIP_FIND_LINKS": str(self.dist), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_CACHE_DIR": "1"}
+               "PIP_FIND_LINKS": str(self.dist), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_CACHE_DIR": "1",
+               **{k: os.environ[k] for k in (own_passwd_home.ENV, "PYTHONPATH")}}
         r = subprocess.run([str(self.venv / "bin" / name), *map(str, args)], env=env, capture_output=True, text=True, timeout=180)
         self.log = r.stdout + r.stderr
         return r

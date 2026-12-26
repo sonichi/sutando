@@ -17,6 +17,9 @@ child's startup, before any audit hook. Children get PYTHONNOUSERSITE=1 and no P
 Under the coverage runner, PYTHONPATH gets a private directory linking only the coverage package
 (and its unconditional dependencies), never the directory it is installed in: a sitecustomize.py
 there would run at startup too.
+
+Locks and keys kept under the user database's home, which no environment names, go to a folder of
+the test's own: PYTHONPATH carries tests/_helpers/passwd_home, whose sitecustomize sees to it.
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ from pathlib import Path
 
 from _helpers import ORIGINAL_ENVIRON
 from _helpers.credential_scope import CREDENTIAL_NAME
+from _helpers.passwd_home import own_passwd_home
 
 # The only outer variables carried; none of them names a credential source.
 HOST_ALLOWLIST = ("PATH", "LANG", "TMPDIR")
@@ -51,6 +55,8 @@ HERMETIC_USER = "hermetic-test"
 _HARNESS_SOCKET = os.environ.get("SUTANDO_RUNTIME_SOCKET")
 _process_home: "str | None" = None
 _coverage_dirs: "dict[str, str]" = {}
+_PASSWD_HOME_DIR = str(Path(own_passwd_home.__file__).resolve().parent)
+_passwd_home: "str | None" = None
 
 
 def _package_location(name: str) -> "str | None":
@@ -107,6 +113,21 @@ def _test_control(name: str) -> bool:
     return name in TEST_CONTROL_ALLOWLIST or name.startswith(TEST_CONTROL_PREFIX)
 
 
+def _own_passwd_home() -> str:
+    """One for the whole tree of test processes, so a test and its children meet at the same locks."""
+    global _passwd_home
+    if _passwd_home is None:
+        _passwd_home = os.environ.get(own_passwd_home.ENV) or tempfile.mkdtemp(prefix="passwd-home-")
+    return _passwd_home
+
+
+def _on_path(env: "dict[str, str]", *dirs: "str | None") -> "dict[str, str]":
+    """`env` with `dirs` on its PYTHONPATH, after what the caller put there."""
+    parts = [x for x in env.get("PYTHONPATH", "").split(os.pathsep) if x]
+    env["PYTHONPATH"] = os.pathsep.join(parts + [x for x in dirs if x is not None and x not in parts])
+    return env
+
+
 def hermetic_env(home: "Path | str | None" = None, **extra: str) -> "dict[str, str]":
     """The allowlisted host and test-control variables, a temp HOME, a fixed USER, telemetry off, then `extra`.
 
@@ -123,12 +144,9 @@ def hermetic_env(home: "Path | str | None" = None, **extra: str) -> "dict[str, s
     # runs count as real users on the admin DAU. Enforced by tests/telemetry-test-optout-guard.test.py.
     env["SUTANDO_TELEMETRY"] = "0"
     env["DO_NOT_TRACK"] = "1"
+    env[own_passwd_home.ENV] = _own_passwd_home()
     env.update({k: str(v) for k, v in extra.items()})
-    cov = _coverage_path()
-    if cov is not None:
-        parts = [x for x in env.get("PYTHONPATH", "").split(os.pathsep) if x]
-        env["PYTHONPATH"] = os.pathsep.join(parts + ([] if cov in parts else [cov]))
-    return env
+    return _on_path(env, _PASSWD_HOME_DIR, _coverage_path())
 
 
 def _environ_patch_active() -> bool:
@@ -161,6 +179,7 @@ def isolate_os_environ(home: "Path | str | None" = None, **extra: str) -> "os._E
     # In place, not a patcher: mock.patch.stopall() would restore the outer environment.
     os.environ.clear()
     os.environ.update(env)
+    own_passwd_home.install()
     _process_home = env["HOME"]
     return os.environ
 
@@ -185,4 +204,4 @@ def isolated_child_env(**extra: str) -> "dict[str, str]":
         raise RuntimeError("isolated_child_env() before isolate_os_environ(): the environment is the host's")
     env = dict(os.environ)
     env.update({k: str(v) for k, v in extra.items()})
-    return env
+    return _on_path(env, _PASSWD_HOME_DIR)
