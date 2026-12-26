@@ -286,6 +286,7 @@ class Base(unittest.TestCase):
 class Slack:
     """Reply in thread 1.1 of channel C0ASK1234; the owner's DM is D0OWNER."""
     where, owner = ("C0ASK1234", "1.1"), ("D0OWNER", None)
+    module = sb
 
     def setUp(self):
         super().setUp()
@@ -342,6 +343,7 @@ class Slack:
 
 class Telegram:
     where = owner = (4242, None)
+    module = tb
 
     def setUp(self):
         super().setUp()
@@ -366,6 +368,14 @@ class Telegram:
     def answer(self, tid, text, chat=4242):
         (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\naccess_tier: owner\ntask: hi\n")
         (self.results / f"{tid}.txt").write_text(text)
+
+    def test_the_owner_too_reads_that_his_file_was_too_big(self):
+        doc = self.results / "big.pdf"
+        doc.write_text("x")
+        self.answer("task-1", f"[file: {doc}]")
+        self.broken = lambda kind, what: http(413) if kind == "file" else None
+        self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual(self.said(), [um.about_a_big_file("telegram")])
 
     def test_a_file_that_is_too_big_is_said_as_that(self):
         for body, words in (("[file: PLAN]", um.about_a_big_file("telegram")), ("The answer", um.not_here())):
@@ -624,6 +634,31 @@ class Chat:
         os.utime(record, (0, 0))
         self.ask("task-4", "U2")
         self.assertTrue(tell("task-4") and not record.exists(), "old records go")
+
+    def test_an_agent_is_not_asked_to_ask_again_for_an_answer_that_may_have_arrived_either(self):
+        for kind, words in (("sender_kind: agent", "I couldn't confirm that my last message arrived."), ("priority: normal", UNSURE)):
+            self.setUp()
+            there = self.somebody_else_asks("task-1", "The answer")
+            self.headers("task-1", kind)
+            self.broken = lambda kind, what: TIMEOUT if what == "The answer" else None
+            self.run_for(900)
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [words])
+
+    def test_a_line_that_is_out_and_could_not_be_put_away_counts_nobody_any_more(self):
+        there = self.ask("task-1")
+        self.broken = lambda kind, what: self.refusal() if what.startswith("The answer") else None
+        real = self.module.archive_file
+
+        def stays(path, *a, **k):               # the line's own file cannot be moved
+            return None if Path(path).name.startswith("note-") else real(path, *a, **k)
+        with mock.patch.object(self.module, "archive_file", stays):
+            self.run_for(um.REFUSED_FOR_S + 300)
+            first, = self.results.glob("note-*.txt")
+            self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here()])
+            self.ask("task-2")
+            self.run_for(um.REFUSED_FOR_S + 300)
+        self.assertEqual([m[2] for m in self.chat if m[:2] == there], [um.not_here(), "I couldn't send my answer here."])
+        self.assertEqual(first.read_text().strip(), um.not_here())
 
     def test_an_agent_whose_answer_did_not_go_out_is_not_asked_to_ask_again(self):
         there = self.somebody_else_asks("task-1", "The answer")

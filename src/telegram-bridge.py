@@ -522,9 +522,12 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
         def there(words: str) -> bool:
             return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), words)
         if line in unsent_message.SAID.values():
-            return there(line)
+            return there(for_asker(line, task_text(TASKS_DIR, task_id)))
+        own = _own_messages_go_to(chat_id)
+        if own and send.big:
+            line = unsent_message.about_a_big_file("telegram")
         # Never two lines in one chat: whoever asked in another one than the owner's messages go to hears it there.
-        return (_own_messages_go_to(chat_id) or send.once("asker", lambda: unsent_message.tell_asker(
+        return (own or send.once("asker", lambda: unsent_message.tell_asker(
                     RESULTS_DIR, TASKS_DIR, "telegram", task_id, chat_id,
                     RESULTS_DIR / f"{unsent_message.note_id(task_id, chat_id)}.txt", big=send.big))) \
             and unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)

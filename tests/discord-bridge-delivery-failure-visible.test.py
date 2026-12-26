@@ -199,6 +199,7 @@ def _case_who_hears_what():
     for task_id, error, words in (("task-126", None, "I couldn't send my answer here."),
                                   ("task-127", big, "A file with my answer was too big for Discord.")):
         assert f"{lead}{words}" in _failed(task_id, desk, "team", fate.REFUSED, error=error, kind="sender_kind: agent\n")
+    assert f"{lead}I couldn't confirm that my last message arrived." in _failed("task-140", desk, "team", fate.UNCONFIRMED, kind="sender_kind: agent\n")
     assert _failed("task-124", desk, "owner", fate.REFUSED) == [bridge.unsent_message.given_up("discord")], "he hears it in his DM"
     assert _failed("task-104", desk, "owner", fate.PARTLY) == [f"{lead}{PART}"], "once, where he asked"
     assert _failed("task-109", desk, "owner", fate.PARTLY, asked_in=dm) == sorted([

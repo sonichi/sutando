@@ -362,7 +362,9 @@ def tell_asker(results_dir: Path, tasks_dir: Path, bridge: str, task_id: str, pl
 
     def words(n: int, ask: bool) -> str:
         return lead + (not_here(n) if ask else without_request(not_here(n)))
-    if counted and os.path.lexists(waiting):
+    # A line with a mark is being sent, or was: one that is out and could not be put away counts nobody any more.
+    if counted and os.path.lexists(waiting) and not proactive_recovery.is_held(waiting) \
+            and not proactive_recovery.begun_by_another(waiting):
         known = {**known, "counted": [*counted, task_id]}
         try:
             proactive_recovery.write_flushed(waiting, words(len(known["counted"]), known.get("ask") is True) + "\n", os.replace)

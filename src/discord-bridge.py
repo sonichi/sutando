@@ -4927,7 +4927,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
             return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(
-            RESULTS_DIR, "discord", task_id, name + line, place or None)) and (
+            RESULTS_DIR, "discord", task_id, name + for_asker(line, task_text(TASKS_DIR, task_id)), place or None)) and (
                 tier == "owner" and here or send.error is None or send.once("owner", lambda: unsent_message.note_as_message(
                     RESULTS_DIR, "discord", f"{task_id}-owner", to_owner)))
 
