@@ -179,7 +179,10 @@ describe('turns that are joined or cut', () => {
 		assert.deepEqual([seen.length, ctx.items.length], [0, 2], 'nothing is taken out while the value may still come');
 		ctx.items = items.slice(0, 3);
 		await summarizer.onTurnEnd();
-		assert.deepEqual([seen.length, ctx.items.length], [1, 2]);
+		assert.deepEqual([seen.length, ctx.items.length], [0, 3], 'nor while the value may still be corrected');
+		ctx.items = [...items.slice(0, 3), ...Array.from({ length: 4 }, () => turn('user', DENTIST))];
+		await summarizer.onTurnEnd();
+		assert.deepEqual([seen.length, ctx.items.length], [1, 6]);
 		assert.ok(!renderItems(ctx.items).includes('zq') && !(await workTask(ctx.items)).includes('zq'));
 	});
 
@@ -191,6 +194,18 @@ describe('turns that are joined or cut', () => {
 			}
 		}
 		assert.deepEqual(bridge._spokenTurns(2, () => [turn('user', 'vault set KEY zqhunter2'), turn('assistant', 'Done.'), turn('user', DENTIST)]), [DENTIST]);
+	});
+
+	it('are summarized again once the wait for a value has run out', async () => {
+		const asked = Array.from({ length: 4 }, (_, i) => turn('user', `could you say more about number ${i}?`));
+		let made = 0;
+		const ctx = { items: [turn('user', 'vault set KEY'), ...asked.slice(0, 3)], summary: null as string | null, tokenEstimate: 9_999, setSummary(text: string) { this.summary = text; } };
+		const summarizer = createConversationSummarizer({ context: () => ctx, keepRecent: 1, summarize: async () => { made++; return 'made up'; } });
+		await summarizer.onTurnEnd();
+		assert.equal(made, 0);
+		ctx.items.push(asked[3]);
+		await summarizer.onTurnEnd();
+		assert.equal(made, 1);
 	});
 
 	it('keep a command that is given while the summary is being made', async () => {
