@@ -5333,6 +5333,7 @@ class VaultWriterBusy(Base):
         stub = bindir / "security"
         stub.write_text(f"""#!/bin/sh
 [ "$1" = -i ] && {{ IFS= read -r line; eval "set -- $line"; }}
+case " $* " in *" fingerprint-key "*) exit 44;; esac  # one item file: the index's own key has none here
 D='{bindir}'; verb="$1"; shift; v=""
 while [ $# -gt 0 ]; do [ "$1" = "-w" ] && [ "$verb" = add-generic-password ] && v="$2"; shift; done
 case "$verb" in
