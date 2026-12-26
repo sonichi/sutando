@@ -173,7 +173,7 @@ def _is_discord_channel_id(value: str) -> bool:
     """A snowflake, so a Telegram chat id or a Matrix room id can never be
     mistaken for one. Shape only — resolution stays with fetch_channel."""
     return value.isdigit() and 17 <= len(value) <= 20
-from result_markers import for_asker, parse_markers, has_skip_action  # noqa: E402
+from result_markers import parse_markers, for_asker, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
     CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
