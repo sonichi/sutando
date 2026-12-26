@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -105,6 +107,18 @@ class OneStart(Base):
         self.assertEqual(got["action"], R.WAIT)
         self.assertIn(str(os.getpid()), got["reason"])
         self.assertEqual(self.rec()["keeper"], self.me, "the one it names stays on record")
+
+    def test_a_keeper_that_lives_but_reports_nothing_is_told_once(self):
+        other = R.keeper_of(os.getppid())
+        sid = self.start(T)
+        R.alive(self.dir, "a", sid, T + 300)
+        self.assertEqual(self.claim(T + 899, keeper=other)["tell"], [])
+        got = self.claim(T + 900, keeper=other)
+        self.assertEqual((got["action"], got["tell"]), (R.WAIT, ["keeper-silent"]))
+        R.told(self.dir, "a", "keeper-silent", T + 900)
+        self.assertEqual(self.claim(T + 990, keeper=other)["tell"], [])
+        R.alive(self.dir, "a", sid, T + 1000)
+        self.assertEqual(self.claim(T + 1600, keeper=other)["tell"], ["keeper-silent"], "silent once more")
 
     def test_a_dead_keeper_or_its_reused_pid_is_taken_over(self):
         gone = subprocess.Popen(["true"])
@@ -224,13 +238,69 @@ class EngineLimit(Base):
     """The usage limit is the engine's own decision, not only a hold someone else wrote."""
 
     def test_a_limit_only_the_provider_record_shows_holds_the_start(self):
-        with mock.patch.object(clh, "launch_identity", return_value=(None, "acct")), \
-                mock.patch.object(clh, "record_evidence", return_value=clh.Limit(
-                    kind="usage-limit", model=None, source="record", at=T - 5, reset_at=T + 500)):
-            got = self.claim(T, limit=R.usage_limit(self.ws))
-        self.assertEqual(got["action"], R.WAIT, got)
+        self.provider_says_no()
+        got = self.claim(T, limit=R.usage_limit(self.ws))
+        self.assertEqual((got["action"], got["start_id"]), (R.WAIT, None), got)
         self.assertGreaterEqual(got["until"], T + 500)
         self.assertEqual(clh.read_hold(self.ws)["status"], "held", "and the engine recorded it")
+
+    def provider_says_no(self):
+        when = datetime.fromtimestamp(T - 5, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        lane = "anthropic-ratelimit-unified"
+        (self.ws / "state").mkdir(exist_ok=True)
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps({
+            "available": False, "last_checked": when,
+            "headers": {f"{lane}-status": "rejected", f"{lane}-5h-status": "rejected",
+                        f"{lane}-5h-utilization": "1.0", f"{lane}-5h-reset": str(int(T + 500))},
+            "recent_rejections": [{"ts": when, "status": 429, "path": "/v1/messages", "model": "claude-opus-5-6",
+                                   "snippet": '{"error":{"type":"rate_limit_error","message":"usage limit"}}'}]}))
+
+    def unread(self, at, why):
+        """The answer when the limit cannot be read: wait 5 min, tell once, use no start."""
+        got = self.claim(at, limit=R.usage_limit(self.ws))
+        self.assertEqual((got["action"], got["until"], got["tell"]), (R.WAIT, at + 300, ["limit-unread"]), got)
+        self.assertIn(why, got["reason"])
+        self.assertEqual((self.rec()["starts"], self.rec()["start_id"]), ([], None))
+
+    def test_a_held_lock_on_the_engines_record_ends_in_a_wait_and_blocks_no_stop(self):
+        self.provider_says_no()
+        lock = clh._state_lock(self.ws, clh._hold_file(None))
+        with lock, mock.patch.object(R, "LIMIT_TIMEOUT_S", 2.0), ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(self.unread, T, "no answer")
+            time.sleep(1)
+            before = time.monotonic()
+            R.stopped(self.dir, "a", T)
+            self.assertLess(time.monotonic() - before, 0.5, "the owner's stop goes in while it is asked")
+            asked.result(timeout=20)
+        self.assertEqual(self.claim(T + 1)["action"], R.STOP)
+
+    def test_a_check_that_fails_is_told_once_and_again_after_it_worked(self):
+        (self.ws / "state").mkdir()
+        (self.ws / "state" / "core-limit-hold.json").write_text(json.dumps({"status": "held", "until": T + 9e4}))
+        self.unread(T, "failed")
+        R.told(self.dir, "a", "limit-unread", T)
+        self.assertEqual(self.claim(T + 300, limit=R.usage_limit(self.ws))["tell"], [])
+        (self.ws / "state" / "core-limit-hold.json").unlink()
+        self.start(T + 600, limit=R.usage_limit(self.ws))
+        self.assertEqual(self.rec()["told"], {})
+
+    def test_a_linked_state_or_results_folder_is_never_written_through(self):
+        self.provider_says_no()
+        for name in ("state", "results"):
+            ws, other = self.ws / f"ws-{name}", self.ws / f"other-{name}"
+            ws.mkdir()
+            other.mkdir()
+            (other / "quota-state.json").write_bytes((self.ws / "state" / "quota-state.json").read_bytes())
+            (ws / name).symlink_to(other)
+            with self.assertRaises(R.Unusable):
+                R.usage_limit(ws)(T)
+            self.assertEqual([p.name for p in other.iterdir()], ["quota-state.json"], name)
+
+    def test_a_stop_that_lands_during_the_check_wins(self):
+        def limit(now):
+            R.stopped(self.dir, "a", T)
+        self.assertEqual(self.claim(T, limit=limit)["action"], R.STOP)
+        self.assertEqual(self.rec()["starts"], [])
 
     def test_a_worker_seat_reads_its_own_hold(self):
         clh._write_hold(self.ws, {"status": "held", "until": T + 50, "reason": "r"}, "w1")
@@ -275,13 +345,30 @@ class Record(Base):
                      json.dumps(dict(good, stopped=0)), json.dumps(dict(good, start_id="x"))):
             self.dir.mkdir(parents=True, exist_ok=True)
             R.record_path(self.dir, "a").write_text(text)
-            for at in (T, T + 1):
+            sid = self.claim(T)["start_id"]
+            self.assertTrue(sid, "a session may run: look first")
+            self.assertEqual(self.claim(T + 1)["start_id"], sid)
+            R.ended(self.dir, "a", sid, T + 1)
+            for at in (T + 1, T + 2):
                 got = self.claim(at)
-                self.assertEqual((got["action"], got["until"], got["tell"]), (R.WAIT, None, ["damaged"]), text[:40])
+                self.assertEqual((got["action"], got["until"], got["tell"], got["start_id"]),
+                                 (R.WAIT, None, ["damaged"], None), text[:40])
         R.told(self.dir, "a", "damaged", T + 2)
-        self.assertEqual(self.claim(T + 3)["tell"], [])
+        self.assertEqual((self.claim(T + 3)["tell"], self.rec()["failures"]), ([], 0))
         R.wanted(self.dir, "a", T + 4)
         self.start(T + 4)
+
+    def test_a_record_damaged_while_the_session_runs_never_starts_a_second_one(self):
+        old = self.start(T)
+        R.record_path(self.dir, "a").write_text("{")
+        self.assertEqual(R.alive(self.dir, "a", old, T + 1), R.IGNORED)
+        got = self.claim(T + 2)
+        self.assertEqual((got["action"], got["tell"]), (R.WAIT, ["damaged"]))
+        self.assertEqual(R.alive(self.dir, "a", got["start_id"], T + 3), R.GO_ON)
+        R.wanted(self.dir, "a", T + 4)
+        self.assertEqual(self.claim(T + 5)["start_id"], got["start_id"], "the first one still runs")
+        R.ended(self.dir, "a", got["start_id"], T + 6)
+        self.start(T + 7)
 
     def test_a_held_lock_ends_in_a_wait(self):
         self.start(T)
@@ -342,6 +429,16 @@ class Cli(Base):
         self.assertTrue(json.loads(self.cli("show").stdout)["stopped"])
         for bad in (("claim",), ("claim", "--keeper", "0"), ("alive",), ("told", "x"), ("wanted", "x")):
             self.assertEqual(self.cli(*bad).returncode, 2, bad)
+
+    def test_a_linked_state_folder_is_refused_for_the_default_record_only(self):
+        (self.ws / "away").mkdir()
+        (self.ws / "state").symlink_to(self.ws / "away")
+        got = self.cli("claim", "--keeper", str(os.getpid()))
+        self.assertEqual((got.returncode, json.loads(got.stdout)["action"]), (75, R.WAIT))
+        self.assertEqual(self.cli("stopped").returncode, 1)
+        got = self.cli("claim", "--keeper", str(os.getpid()), "--record-dir", str(self.ws / "mine"))
+        self.assertEqual(json.loads(got.stdout)["tell"], ["limit-unread"])
+        self.assertEqual(list((self.ws / "away").iterdir()), [])
 
     def test_a_record_folder_elsewhere(self):
         self.cli("claim", "--keeper", str(os.getpid()), "--hold-seat", "w1", "--record-dir", str(self.ws / "mine"))

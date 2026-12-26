@@ -10,24 +10,28 @@ one and a keeper that dies before the launch still used one up. The answers:
     wait    not yet: `until` is the next try (null when no time can be given), `reason` says why
     stop    someone meant it to stop: launch nothing, and end what runs
 
-A `wait` or `stop` that carries a `start_id` means the record says that session runs. Look: report
-`alive` if it does and `ended` if it does not, which is how a launch that never came up is counted.
+A `wait` or `stop` that carries a `start_id` means a session may run. Look: report `alive` if one
+does and `ended` if none does, which is how a launch that never came up is counted. A keeper whose
+report is `ignored` calls `claim` for the current id. While it waits it calls `claim` every few
+minutes; one that lives but reports nothing for 10 min is not replaced, but the owner is told.
 
 Rules: the first restart after a crash is at once; each later one in a row waits 30 s, doubling to
 at most 15 min; 10 min of being seen alive ends the row. At most 6 starts in any 60 min. None
 without internet, while a usage limit holds, while a session runs, or while another keeper lives.
 A start someone asked for (`wanted`) clears the waits and is not counted; only it takes back a stop.
-A damaged record holds the session until someone asks for a start: it may have said stop.
+A damaged record holds the session until someone asks for a start: it may have said stop. The
+usage limit is judged in a process of its own, outside the lock; without an answer in 20 s the
+session waits 5 min and the owner is told.
 
-`tell` lists notices the owner has not had: `offline`, `hourly`, `damaged`, and `daily` for 10
-starts in 24 h. After sending one the keeper calls `told`. The usage limit sends its own notice.
+`tell` lists notices the owner has not had: `offline`, `hourly`, `damaged`, `limit-unread`,
+`keeper-silent`, and `daily` for 10 starts in 24 h. After sending one the keeper calls `told`. The usage limit sends its own notice.
 
 The record is `<record dir>/<seat>.json`; this module is its only writer. Keep that folder where the
 agent cannot write, or it can lift its own limits. Run the keeper with the agent's own Claude folder
 (CLAUDE_CONFIG_DIR), or the usage limit read is another account's.
 
     session_restart_rules.py SEAT claim --keeper PID [--offline] [--cwd DIR | --hold-seat SEAT]
-    session_restart_rules.py SEAT alive START_ID    at least once a minute; exit 75: it was told to stop
+    session_restart_rules.py SEAT alive START_ID    every minute or sooner; exit 75: it was told to stop
     session_restart_rules.py SEAT ended START_ID    the session is gone, however it ended
     session_restart_rules.py SEAT wanted            someone asks for a start or restart
     session_restart_rules.py SEAT stopped           someone means it to stop
@@ -45,6 +49,8 @@ import json
 import math
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,17 +64,20 @@ import holder_lock  # noqa: E402
 FIRST_WAIT_S = 30.0
 MAX_WAIT_S = 900.0
 HEALTHY_S = 600.0
-MAX_GAP_S = 60.0
+MAX_GAP_S = 150.0
+SILENT_S = 600.0
+UNREAD_WAIT_S = 300.0
+LIMIT_TIMEOUT_S = 20.0
 MAX_STARTS = 6
 WINDOW_S = 3600.0
 DAY_S = 86400.0
 DAILY_STARTS = 10
 LOCK_WAIT_S = 5.0
 START, WAIT, STOP, GO_ON, IGNORED = "start", "wait", "stop", "go on", "ignored"
-NOTICES = ("offline", "hourly", "damaged", "daily")
+NOTICES = ("offline", "hourly", "damaged", "daily", "limit-unread", "keeper-silent")
 EX_TEMPFAIL = 75
 _SEAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_TIMES = ("running_since", "seen_at", "ended_at", "asked_at")
+_TIMES = ("running_since", "seen_at", "ended_at", "asked_at", "keeper_seen")
 
 
 class Unusable(Exception):
@@ -88,7 +97,7 @@ def record_path(folder, seat: str) -> Path:
 def fresh() -> dict:
     return {"v": 1, "failures": 0, "starts": [], "start_id": None, "running_since": None, "seen_at": None,
             "healthy_s": 0.0, "ended_at": None, "asked_at": None, "stopped": False, "damaged": False,
-            "told": {}, "keeper": None}
+            "told": {}, "keeper": None, "keeper_seen": None}
 
 
 def _is_time(value) -> bool:
@@ -110,8 +119,8 @@ def _valid(r) -> bool:
                  and (keeper.get("started") is None or isinstance(keeper["started"], str))))
 
 
-def read(folder, seat: str) -> dict:
-    """The seat's record; one that cannot be read or trusted comes back fresh but `damaged`."""
+def _load(folder, seat: str) -> Optional[dict]:
+    """The seat's record, a fresh one when there is none, or None for one that cannot be trusted."""
     try:
         fd = os.open(record_path(folder, seat), os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, encoding="utf-8") as f:
@@ -120,7 +129,12 @@ def read(folder, seat: str) -> dict:
         return fresh()
     except (OSError, ValueError, RecursionError):
         record = None
-    return record if _valid(record) else dict(fresh(), damaged=True)
+    return record if _valid(record) else None
+
+
+def read(folder, seat: str) -> dict:
+    """The seat's record, unchanged; an untrusted one comes back fresh but `damaged`."""
+    return _load(folder, seat) or dict(fresh(), damaged=True)
 
 
 @contextlib.contextmanager
@@ -161,8 +175,11 @@ def _update(folder, seat: str, now: float):
     """The record under its lock, its times settled, written back atomically when it changed."""
     path = record_path(folder, seat)
     with _locked(path):
-        r = read(folder, seat)
+        r = _load(folder, seat)
         before = json.dumps(r)
+        if r is None:
+            # Whether a session runs is lost too, so one is presumed until a keeper has looked.
+            r = dict(fresh(), damaged=True, start_id=uuid.uuid4().hex, running_since=now, seen_at=now)
         _settle(r, now)
         yield r
         if json.dumps(r) == before and path.exists():
@@ -236,26 +253,56 @@ def _lives(keeper: dict) -> bool:
     return _same(keeper, keeper_of(keeper["pid"]))
 
 
+def _heard(r: dict, at: float) -> None:
+    """Its keeper reported. Kept to the minute, so a check every few seconds rarely writes."""
+    if r["keeper_seen"] is None or at - r["keeper_seen"] >= 60.0:
+        r["keeper_seen"] = at
+        r["told"].pop("keeper-silent", None)
+
+
 def claim(folder, seat: str, keeper: dict, now: Optional[float] = None, *, online: bool = True,
           limit: Optional[Callable[[float], Optional[dict]]] = None) -> dict:
-    """Decide, and record the start when the answer is one. `limit(now)` is asked last, only for a
-    start that is otherwise due: the usage-limit hold ({"until", "reason"}) in force, or None."""
+    """Decide, and record the start when the answer is one. `limit(now)` is asked outside the lock and
+    only for a start otherwise due: the usage-limit hold ({"until", "reason"}) in force, or None."""
     at = time.time() if now is None else now
+    if limit is None:
+        return _claim(folder, seat, keeper, at, online)
+    got = _claim(folder, seat, keeper, at, online, record=False)
+    if got["action"] != START:
+        return got
+    asked = time.monotonic()
+    try:
+        hold = limit(at)
+    except Exception as e:  # noqa: BLE001 -- unread is neither a limit nor its absence
+        tell = got["tell"] + ([] if "limit-unread" in read(folder, seat)["told"] else ["limit-unread"])
+        return _answer(WAIT, f"the usage limit could not be read ({e})", at + UNREAD_WAIT_S, tell)
+    if hold:
+        return _answer(WAIT, hold.get("reason") or "a usage limit holds", hold.get("until"), got["tell"])
+    return _claim(folder, seat, keeper, at + time.monotonic() - asked, online, limit_read=True)
+
+
+def _claim(folder, seat: str, keeper: dict, at: float, online: bool, *, record: bool = True,
+           limit_read: bool = False) -> dict:
+    """One locked step of `claim`; with `record` off a start is answered but not recorded."""
     try:
         with _update(folder, seat, at) as r:
             other = r["keeper"]
             if other and not _same(other, keeper) and _lives(other):
-                return _answer(WAIT, f"another keeper (pid {other['pid']}) looks after it")
+                silent = at - (r["keeper_seen"] or 0.0) >= SILENT_S and "keeper-silent" not in r["told"]
+                return _answer(WAIT, f"another keeper (pid {other['pid']}) looks after it",
+                               tell=["keeper-silent"] if silent else [])
             r["keeper"] = keeper
+            _heard(r, at)
+            if limit_read:
+                r["told"].pop("limit-unread", None)
             if r["start_id"]:
-                return _answer(STOP if r["stopped"] else WAIT, "a session is running", start_id=r["start_id"])
+                why = "its record was damaged: a session may run" if r["damaged"] else "a session is running"
+                tell = ["damaged"] if r["damaged"] and "damaged" not in r["told"] else []
+                return _answer(STOP if r["stopped"] else WAIT, why, tell=tell, start_id=r["start_id"])
             if online:
                 r["told"].pop("offline", None)
             got = decide(r, at, online=online)
-            hold = limit(at) if limit and got["action"] == START else None
-            if hold:
-                return _answer(WAIT, hold.get("reason") or "a usage limit holds", hold.get("until"), got["tell"])
-            if got["action"] == START:
+            if got["action"] == START and record:
                 if r["asked_at"] is None:
                     r["starts"].append(at)
                 r.update(start_id=uuid.uuid4().hex, running_since=at, seen_at=at, healthy_s=0.0,
@@ -275,6 +322,7 @@ def alive(folder, seat: str, start_id: str, now: Optional[float] = None) -> str:
     with _update(folder, seat, at) as r:
         if r["start_id"] != start_id:
             return IGNORED
+        _heard(r, at)
         if r["stopped"]:
             return STOP
         if r["healthy_s"] < HEALTHY_S:
@@ -293,7 +341,8 @@ def ended(folder, seat: str, start_id: str, now: Optional[float] = None) -> str:
     with _update(folder, seat, at) as r:
         if r["start_id"] != start_id:
             return IGNORED
-        meant = r["stopped"] or r["asked_at"] is not None
+        _heard(r, at)
+        meant = r["stopped"] or r["damaged"] or r["asked_at"] is not None
         r.update(start_id=None, running_since=None, seen_at=None, healthy_s=0.0, ended_at=at,
                  failures=r["failures"] + (0 if meant else 1))
         return GO_ON
@@ -320,16 +369,50 @@ def told(folder, seat: str, notice: str, now: Optional[float] = None) -> None:
         r["told"][notice] = at
 
 
-def usage_limit(workspace, *, cwd: Optional[str] = None, seat: Optional[str] = None) -> Callable:
-    """The engine's own decision about the usage limit, for `claim`. For the core it judges the
-    provider's record as its launcher does; for a worker `seat` it reads the hold its monitor keeps."""
-    import core_limit_hold as clh
+def plain_folders(workspace) -> None:
+    """Refuse a workspace whose state or results folder is a link: what is written there would land
+    in another install."""
+    for name in ("state", "results"):
+        if (Path(workspace) / name).is_symlink():
+            raise Unusable(f"the workspace's {name} folder is a link")
 
+
+def _limit_now(workspace, cwd: Optional[str], seat: Optional[str], now: float) -> Optional[dict]:
+    """The engine's own decision about the usage limit. For the core it judges the provider's record
+    as its launcher does; for a worker `seat` it reads the hold its monitor keeps."""
+    import core_limit_hold as clh
+    plain_folders(workspace)
+    if seat:
+        hold = clh.active_hold(Path(workspace), now, seat)
+        return hold and {"until": hold["until"], "reason": hold.get("reason")}
+    got = clh.launch_gate(Path(workspace), cwd=cwd, now=now)
+    return None if got.launch else {"until": (got.hold or {}).get("until"), "reason": got.line}
+
+
+def usage_limit(workspace, *, cwd: Optional[str] = None, seat: Optional[str] = None) -> Callable:
+    """`_limit_now` for `claim`, in a process of its own that is ended after LIMIT_TIMEOUT_S: it reads
+    files the agent can write, so it may hang or fail."""
     def limit(now: float) -> Optional[dict]:
-        if seat:
-            return clh.active_hold(Path(workspace), now, seat)
-        got = clh.launch_gate(Path(workspace), cwd=cwd, now=now)
-        return None if got.launch else dict(got.hold or {}, reason=got.line)
+        plain_folders(workspace)
+        ask = json.dumps({"workspace": str(workspace), "cwd": cwd, "seat": seat, "now": now})
+        code = "import json,sys; import session_restart_rules as r; print(json.dumps(r._limit_now(**json.loads(sys.argv[1]))))"
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryFile() as out:
+            p = subprocess.Popen([sys.executable, "-c", code, ask], stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+            try:
+                rc = p.wait(LIMIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                raise TimeoutError(f"no answer in {LIMIT_TIMEOUT_S:.0f} s") from None
+            finally:
+                if p.returncode is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+            if rc:
+                raise RuntimeError(f"the check failed, exit {rc}")
+            out.seek(0)
+            return json.loads(out.read().decode("utf-8").splitlines()[-1])
     return limit
 
 
@@ -358,6 +441,8 @@ def main(argv=None) -> int:
         ws = Path(resolve_workspace())
     folder = Path(a.record_dir) if a.record_dir else default_dir(ws)
     try:
+        if not a.record_dir:
+            plain_folders(ws)
         if a.event == "show":
             print(json.dumps(read(folder, a.seat)))
             return 0
@@ -376,6 +461,9 @@ def main(argv=None) -> int:
             {"wanted": wanted, "stopped": stopped}[a.event](folder, a.seat)
         return 0
     except Unusable as e:
+        if a.event == "claim":
+            print(json.dumps(_answer(WAIT, str(e))))
+            return EX_TEMPFAIL
         print(f"not recorded: {e}", file=sys.stderr)
         return 1
 
