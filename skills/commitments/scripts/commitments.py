@@ -68,7 +68,6 @@ LEASE_SEC = 900
 # not_sent: not now (no connection, or the server asked to wait). refused: not until something changes.
 SENT, NOT_SENT, REFUSED, UNCERTAIN = "sent", "not_sent", "refused", "uncertain"
 REFUSED_REST_SEC = 24 * 3600.0
-MENTION_TIMEOUT = 60.0
 SELF = "self"  # the holder is this agent: nothing is posted, the row is only surfaced here
 MANIFEST = HERE.parent / "manifest.json"
 DEFAULT_GRACE_MIN = 60
@@ -197,7 +196,7 @@ def _is_self(mxid: str, room: Optional[str]) -> bool:
 
 def _mention(mxid: str, room: str, text: str) -> str:
     _rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
-                             "mention", mxid, text, room], MENTION_TIMEOUT)
+                             "mention", mxid, text, room])
     try:
         res = json.loads(out)
     except ValueError:
@@ -450,7 +449,8 @@ def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bo
         for r in records:
             if r.get("id") != cid or r.get(done) or not still(r):
                 continue
-            if not asked and now - float(r.get(done + "_refused") or 0) < REFUSED_REST_SEC:
+            refused = r.get(done + "_refused")
+            if refused is not None and not asked and now - float(refused) < REFUSED_REST_SEC:
                 return None
             held = r.get(key)
             if held and now - float(held.get("at") or 0) < LEASE_SEC:

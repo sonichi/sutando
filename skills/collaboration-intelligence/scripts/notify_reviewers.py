@@ -1205,7 +1205,10 @@ def main() -> int:
     if a.allow_single and len(targets) < 2:
         print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
     if a.send and a.kind == "ask":
-        settle_maybe()      # before the repeat check, which counts what it finds
+        try:
+            settle_maybe()      # before the repeat check, which counts what it finds
+        except Exception as e:  # noqa: BLE001 - an old ask never holds up this one
+            print(f"note: earlier asks with no clear answer were not looked up ({type(e).__name__})", file=sys.stderr)
     stale, why = (_stale_repeat_ask(a.message, targets, bound.roster, subjects=subjects)
                   if a.kind == "ask" else (False, ""))
     if stale and not a.widen_override:
@@ -1251,8 +1254,11 @@ def main() -> int:
         unsure.append(t["name"])
         print(f"{t['name']}: not certain whether the ask arrived ({why}). Don't ask again: look in {t['room']}"
               + (f" for {ix}" if ix else "") + ".", file=sys.stderr)
-        if ix:
-            record_maybe(t, ix, subjects)
+        try:
+            if ix:
+                record_maybe(t, ix, subjects)
+        except (OSError, ImportError) as e:
+            print(f"  WARNING: that is not recorded ({type(e).__name__}): the PR will read as unasked", file=sys.stderr)
 
     for t in targets:
         log = _correlation()

@@ -117,7 +117,7 @@ class SilentRefusal(unittest.TestCase):
     Printing stderr alone renders every such refusal as a blank line."""
 
     def test_in_band_reason_is_surfaced_not_swallowed(self):
-        p = run_send('{"ok": false, "members": [], "reason": "no gateway configured"}')
+        p = run_send('{"ok": false, "members": [], "reason": "no gateway configured", "state": "not_sent"}')
         self.assertEqual(p.returncode, 1)
         self.assertIn("no gateway configured", p.stderr)
         self.assertNotIn("STDERR=\n", p.stderr)
@@ -125,12 +125,12 @@ class SilentRefusal(unittest.TestCase):
     def test_the_gateway_reason_is_surfaced_verbatim(self):
         # Surfaced, not interpreted: the producer emits this whenever the base
         # URL is empty and says nothing about why, so we must not name a cause.
-        p = run_send('{"ok": false, "reason": "no gateway configured"}')
+        p = run_send('{"ok": false, "reason": "no gateway configured", "state": "not_sent"}')
         self.assertIn("reason=no gateway configured", p.stderr)
         self.assertNotIn("env is not loaded", p.stderr)
 
     def test_a_reasonless_failure_still_says_something(self):
-        p = run_send('{"ok": false}')
+        p = run_send('{"ok": false, "state": "refused"}')
         self.assertEqual(p.returncode, 1)
         self.assertIn("no reason reported", p.stderr)
 
@@ -138,12 +138,12 @@ class SilentRefusal(unittest.TestCase):
         # The placeholder must not occupy `reason` — a caller debugging a crash
         # needs the traceback, not our generic word for "did not parse".
         p = run_send('boom', stub_stderr="ConnectionRefusedError: [Errno 61]")
-        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.returncode, 10)
         self.assertIn("ConnectionRefusedError", p.stderr)
 
     def test_unparseable_output_is_not_reported_as_success(self):
         p = run_send('not json at all')
-        self.assertEqual(p.returncode, 1)
+        self.assertEqual(p.returncode, 10)
         self.assertIn("unparseable", p.stderr)
 
     def test_non_object_payloads_do_not_crash_the_notifier(self):
@@ -152,8 +152,8 @@ class SilentRefusal(unittest.TestCase):
         for payload in ('[]', '"hello"', 'null', '{"reason": 1}'):
             with self.subTest(payload=payload):
                 p = run_send(payload)
-                self.assertEqual(p.returncode, 1, p.stderr)
-                self.assertIn("ok=False", p.stderr)
+                self.assertEqual(p.returncode, 10, p.stderr)
+                self.assertIn("not certain whether the ask arrived", p.stderr)
                 self.assertNotIn("Traceback", p.stderr)
 
     def test_a_non_string_event_id_does_not_crash_the_success_path(self):
@@ -165,7 +165,7 @@ class SilentRefusal(unittest.TestCase):
         self.assertNotIn("Traceback", p.stderr)
 
     def test_a_non_string_reason_is_still_reported(self):
-        p = run_send('{"ok": false, "reason": 1}')
+        p = run_send('{"ok": false, "reason": 1, "state": "refused"}')
         self.assertIn("reason=1", p.stderr)
         self.assertEqual(p.returncode, 1, p.stderr)
 

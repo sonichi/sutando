@@ -454,7 +454,7 @@ class TestProposalDelivery(unittest.TestCase):
 
     def stub_room_ops(self, state="done", explode=False):
         """A room-ops folder whose `say` writes down what it was given and ends in `state`."""
-        d = self.root / "stub room-ops"
+        d = self.root / f"stub room-ops {'broken' if explode else state}"     # one each: no stale bytecode
         d.mkdir(exist_ok=True)
         (d / "say.py").write_text(
             "import json\n"
