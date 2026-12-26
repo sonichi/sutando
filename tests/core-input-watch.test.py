@@ -1796,6 +1796,13 @@ class TestGreySuggestionIsNoDraft(unittest.TestCase):
                         self.sent(shown)
                     self.assertEqual(kinds, [kind])
 
+    def test_the_plain_screen_has_the_same_rows(self):
+        for shown in (*_KEPT.values(), "", "a", "\n", self.GREY):
+            plain, bare = _mod._plain(shown), _mod._ANSI_SGR.sub("", shown)
+            self.assertEqual(plain.count("\n"), bare.count("\n"), shown)
+            changed = [row for row, was in zip(plain.split("\n"), bare.split("\n")) if row != was]
+            self.assertIn(changed, ([], ["❯ "]), shown)
+
     def test_what_a_person_typed_is_a_draft_in_any_colour_and_on_any_row(self):
         rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m\n"
         foot = rule + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"

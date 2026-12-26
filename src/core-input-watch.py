@@ -779,7 +779,7 @@ def _plain(styled):
     if at is None or not _composer_is_empty(styled):
         return _ANSI_SGR.sub("", styled)
     rows[at] = "❯ "
-    return "\n".join(rows) + ("\n" if styled.endswith("\n") else "")
+    return "\n".join(rows)
 
 
 # The CLI's line when a turn is refused at the Fable weekly limit without its dialog.
