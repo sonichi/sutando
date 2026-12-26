@@ -676,7 +676,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             # Reject empty value — ambiguous and almost certainly a mistake.
             return _refused(grammar.EMPTY)
         if not _ENV_KEY_RE.fullmatch(key):
-            return _failed(grammar.NOT_A_NAME)
+            return _refused(grammar.NOT_A_NAME)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
         # same: the scanner may have missed it.
         if not is_quoted:

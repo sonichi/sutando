@@ -24,8 +24,8 @@ UNCERTAIN = ("[VAULT-STATE-UNKNOWN] [vault: the value may be in the Keychain: th
 _LEFT = f"AGENT: say so in one plain sentence, and that a secret is replaced at the computer with {COMPUTER}; never ask for the value here]"
 EXISTS = f"[VAULT-NOT-STORED] [vault: a secret of this name exists already and was left as it was. {_LEFT}"
 RESERVED = f"[VAULT-NOT-STORED] [vault: this name is reserved for a secret Sutando itself keeps. {_LEFT}"
-NOT_A_NAME = ("[VAULT-NOT-STORED] [vault: nothing was stored, because a name is made of the letters A to Z, digits and "
-              "underscores, and does not start with a digit. AGENT: tell the owner this rule]")
+NOT_A_NAME = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything after the command was removed, because a name is made of the letters A to Z, digits and "
+              "underscores, and does not start with a digit. AGENT: tell the owner both]")
 EMPTY = ("[VAULT-EMPTY-VALUE] [vault: no value was given, so nothing was stored, and everything after the command was "
          "removed. AGENT: tell the owner both]")
 FAILED = "[VAULT-STORE-FAILED]"

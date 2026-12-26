@@ -50,13 +50,13 @@ class EachBridge(unittest.TestCase):
         for path in chat.STORE.glob("item.*"):
             path.unlink()
 
-    def answers(self, text, answer):
-        """What each bridge's task says; nothing of a value stays, and a line after the command does."""
+    def answers(self, text, answer, rest_stays=True):
+        """What each bridge's task says; nothing of a value stays, and a line after an accepted form does."""
         for name in chat.BRIDGES:
             with self.subTest(bridge=name):
                 task, rest = deliver(name, Message(f"{text}\nAlso call Bob at 3"))
                 self.assertIn(answer, task)
-                self.assertIn("Also call Bob at 3", task)
+                self.assertEqual("Also call Bob at 3" in task, rest_stays)
                 self.assertNotIn("zq", task + rest)
                 yield name
 
@@ -85,7 +85,7 @@ class EachBridge(unittest.TestCase):
 
     def test_a_name_the_local_command_could_not_change_is_refused_with_the_rule(self):
         for key in ("my-key", "9KEY", "K\u00c9Y", "a.b", "a/b"):
-            for _ in self.answers(f'vault set {key} "zqvalue"', grammar.NOT_A_NAME):
+            for _ in self.answers(f'vault set {key} "zqvalue"', grammar.NOT_A_NAME, rest_stays=False):
                 self.assertEqual(list(chat.STORE.glob("item.sutando.*")), [])
             with self.assertRaises(ValueError):
                 vault.set_vault_key(key, "x")
