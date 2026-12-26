@@ -502,7 +502,7 @@ def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
                       (11, "A question is open"), (75, hc.NUDGE_BUSY), (124, hc.NUDGE_BUSY), (125, "may still stand there"),
                       (OSError("no bash"), "may still stand there")):
         said = hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(rc))
-        if words not in said:
+        if words not in str(said):
             fails.append(f"n) exit {rc!r} of the sender should say {words!r}, got {said!r}")
     # With nothing given, the socket comes from the live heartbeat and the session from the default.
     saved_ws, saved_session_env = hc.WORKSPACE_DIR, os.environ.pop("SUTANDO_TMUX_SESSION", None)

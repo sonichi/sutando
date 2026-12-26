@@ -3102,10 +3102,10 @@ class LauncherBranches(ConnectBase):
                 ("and /exit can't be taken out", {"enter": tmux_pane_keys.BUSY, "takes": False}, "busy:", ["copy-mode", "Enter"], "/exit", None)):
             with self.subTest(what):
                 out, done, left, slept = self.stopping(**kw)
-                self.assertTrue(out.startswith(outcome), out)
-                self.assertEqual((done, left, "/exit may still stand" in out), (actions, box, kw.get("takes") is False), out)
+                self.assertEqual((done, left), (actions, box), out)
                 if waits is not None:
                     self.assertEqual(slept > 5, waits, "the wait for a clean end hangs on the Enter")
+                self.assertEqual((out.startswith(outcome), "/exit may still stand" in out), (True, kw.get("takes") is False), out)
 
     def test_an_unconfirmed_send_fences_creation_and_is_never_stopped(self):
         lc = self.launcher()

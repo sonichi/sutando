@@ -444,13 +444,16 @@ class Free(Base):
         self.assertTrue(memo["note"].endswith(las.NOTHING_LEFT), memo["note"])
 
     def test_a_look_that_never_reached_the_box_is_tried_again_after_a_while(self):
-        for code in las._UNSENT:
+        for code, why in ((3, "its session was not found"), (4, "its session was not found"), (5, "its input box held unsent text"),
+                          (6, "its input box held unsent text"), (7, "its screen could not be read"), (10, "its input box did not take the line"),
+                          (11, "a question is open on its screen"), (75, "something else was being typed there"),
+                          (124, "something else was being typed there")):
             with self.subTest(code=code):
                 run, memo = Runner(ask=code), {}
                 self.assertEqual(self.step(memo, run), las.HELD)
-                self.assertIn(las._UNSENT[code], memo["note"])
                 self.step(memo, run, now=1001.0)
                 self.assertEqual(len(run.asked), 1, "not at once")
+                self.assertIn(why, memo["note"])
                 run.ask = 0
                 self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
                 las._write(self.ws, "sutando-core", None, 1000.0)
