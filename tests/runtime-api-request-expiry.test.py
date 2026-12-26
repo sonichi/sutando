@@ -109,6 +109,8 @@ class ExpiryJourneyTests(unittest.TestCase):
         started = time.monotonic()
         with log.open("w") as output:
             self.proc = subprocess.Popen(argv, cwd=ROOT, env=self.env,
+                                         # A background shell ignores SIGINT, and a child inherits that.
+                                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                                          stdout=output, stderr=subprocess.STDOUT)
         self.note("start", argv=argv, pid=self.proc.pid, log=str(log))
         while time.monotonic() - started < 5:
