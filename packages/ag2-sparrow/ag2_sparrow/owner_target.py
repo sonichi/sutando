@@ -157,7 +157,11 @@ def sends_as_written(call: agent_actions.Client, room: str) -> bool:
             raise
         raise Unreadable(str(e)) from None
     known = got.get("input_schema") if isinstance(got.get("input_schema"), dict) else {}
-    return isinstance(known.get("properties"), dict) and "plain" in known["properties"]
+    options = known.get("properties") if isinstance(known.get("properties"), dict) else {}
+    plain = options.get("plain") if isinstance(options.get("plain"), dict) else {}
+    # A server that ignores unknown options would format the text and still say that it was sent.
+    return (got.get("action") == "room.message.send" and plain.get("type") == "boolean"
+            and known.get("additionalProperties") is False)
 
 
 def _rooms(call: agent_actions.Client) -> dict:

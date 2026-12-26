@@ -179,7 +179,7 @@ class World(Base):
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
         if name == "room.actions.describe":
             known = {"body": {"type": "string"}, **({"plain": {"type": "boolean"}} if self.knows_plain else {})}
-            return True, {"action": action, "input_schema": {"type": "object", "properties": known}}
+            return True, {"action": action, "input_schema": {"type": "object", "properties": known, "additionalProperties": False}}
         if self.no_pages and action == "room.commons.pages.list":
             return False, {"code": "FORBIDDEN"}
         if name == "room.action.read" and action != "room.question.inspect":
@@ -1226,6 +1226,28 @@ class TheCard(World):
         got = self.ask(block("send"))
         self.assertEqual((got.asked, self.space.asks()), (False, []))
         self.assertIn(req.FORMATS, got.line)
+
+    def test_no_card_on_an_answer_that_only_mentions_the_option(self):
+        real = self.space.tool
+        right = {"action": "room.message.send", "input_schema": {
+            "type": "object", "properties": {"plain": {"type": "boolean"}}, "additionalProperties": False}}
+        schema = right["input_schema"]
+        odd = {f"plain is {p!r}": {**right, "input_schema": {**schema, "properties": {"plain": p}}}
+               for p in (False, True, None, "boolean", {}, [], {"type": "string"}, {"type": ["boolean", "null"]})}
+        odd["another action"] = {**right, "action": "room.message.edit"}
+        odd["no action"] = {"input_schema": schema}
+        odd["unknown options allowed"] = {**right, "input_schema": {**schema, "additionalProperties": True}}
+        odd["unknown options not mentioned"] = {**right, "input_schema": {k: v for k, v in schema.items() if k != "additionalProperties"}}
+        odd["unknown options given as 0"] = {**right, "input_schema": {**schema, "additionalProperties": 0}}
+        odd["properties as a list"] = {**right, "input_schema": {**schema, "properties": ["plain"]}}
+        for name, said in odd.items():
+            with self.subTest(name):
+                self.space.tool = lambda n, a, said=said: (True, said) if n == "room.actions.describe" else real(n, a)
+                got = self.ask(block("send"))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(req.FORMATS, got.line)
+        self.space.tool = lambda n, a: (True, right) if n == "room.actions.describe" else real(n, a)
+        self.assertTrue(self.ask(block("send")).asked)
 
     def test_no_card_while_the_server_cannot_be_asked_what_it_takes(self):
         def answering(code):
