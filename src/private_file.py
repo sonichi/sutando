@@ -31,6 +31,7 @@ PROBLEMS_NAME = "private-file-problems.jsonl"
 PROBLEMS_KEPT = 50
 APP_DATA_ENV = "SUTANDO_APP_SUPPORT"
 CREATE_TRIES = 8
+FACTS_UNREADABLE = "its owner and access list could not be read"
 # Every folder the app keeps a credential file in, under its data folder: where a second name
 # of one can be. Kept the same as the list of files the app repairs when it starts.
 SIGN_IN_FOLDERS = (
@@ -272,6 +273,20 @@ def replace_text(path: Any, text: str, mode: int = 0o600, *, fsync: bool = False
         raise
 
 
+def why_not_private(fd: int, *, win: Any = None) -> str:
+    """Why the open file `fd` is not this user's alone on Windows, '' when it is: asked of the
+    open file, so the answer is about the bytes then read. Off Windows it is '' and the caller's own mode check stands."""
+    if not _is_windows():
+        return ""
+    try:
+        layer = win or _windows()
+        facts = layer.facts(layer.handle_of(fd))
+        others = others_with_access(facts)
+    except Exception as e:  # noqa: BLE001 - facts that cannot be read are no proof
+        return f"{FACTS_UNREADABLE} ({type(e).__name__})"
+    return why_not_repaired(facts) or (f"open to {', '.join(others)}" if others else "")
+
+
 def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] = None,
            roots: Optional[Sequence] = None) -> Repair:
     """Give an existing file the protected list, when it is a regular file this user owns and
@@ -452,6 +467,11 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
                 return None
             raise self._failed("the file could not be opened")
         return _Handle(self.k32.CloseHandle, handle)
+
+    def handle_of(self, fd: int) -> int:
+        """The Windows handle behind a file descriptor Python opened."""
+        import msvcrt
+        return msvcrt.get_osfhandle(fd)
 
     def facts(self, handle: int) -> Facts:
         c, adv = self.c, self.adv

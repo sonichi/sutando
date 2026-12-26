@@ -109,6 +109,7 @@ from policy.egress.result import (attachment_notice_name, guard_proactive_for_de
                                   guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
+import private_file  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 from sutando_config import config_get  # noqa: E402
@@ -179,6 +180,7 @@ if channels_env.exists():
         # restore/sync, or an ACL-restricted file must NOT crash the bridge at
         # startup — the file may still be perfectly readable. Warn and continue.
         print(f"  [startup] warning: could not chmod 0600 {channels_env}: {e}", flush=True)
+    private_file.repair(channels_env)  # a mode is nothing on Windows; a no-op elsewhere
 if (not BOT_TOKEN or not APP_TOKEN) and channels_env.exists():
     for line in channels_env.read_text().splitlines():
         if line.startswith("SLACK_BOT_TOKEN=") and not BOT_TOKEN:

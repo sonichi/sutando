@@ -355,6 +355,27 @@ class TwilioSetupTests(unittest.TestCase):
         self.assertEqual(p.read_text(), "A=9\n# B=tpl\nB=live\nA=2\nC=new\n")
         self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
 
+    def test_set_env_var_that_cannot_replace_leaves_the_file_and_no_temp(self):
+        p = pathlib.Path(self.tmp, "x.env")
+        p.write_text("A=1\n")
+        real_unlink = os.unlink
+        leftover = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+
+        def busy(path):
+            # The older version's leftover is absent; only the new temp file cannot be removed.
+            raise FileNotFoundError(path) if pathlib.Path(path).name == leftover.name else OSError("busy")
+
+        for unlink in (real_unlink, mock.Mock(side_effect=busy)):
+            with mock.patch.object(self.mod.os, "replace", side_effect=OSError("denied")), \
+                    mock.patch.object(self.mod.os, "unlink", unlink):
+                with self.assertRaises(OSError):
+                    self.mod.set_env_var(p, "A", "9")
+            self.assertEqual(p.read_text(), "A=1\n")
+            for f in os.listdir(self.tmp):
+                if f.endswith(".tmp"):
+                    self.assertIsInstance(unlink, mock.Mock)
+                    real_unlink(os.path.join(self.tmp, f))
+
     def test_set_env_var_keeps_a_0600_secrets_file_private(self):
         p = pathlib.Path(self.tmp, "s.env")
         p.write_text("TWILIO_AUTH_TOKEN=secret\n")
@@ -449,6 +470,23 @@ class TwilioSetupTests(unittest.TestCase):
             os.umask(old_umask)
         self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o640)
         self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+2\n")
+
+    def test_on_windows_the_env_temp_file_is_born_private_whatever_mode_the_old_file_reports(self):
+        from _helpers.private_file_windows import as_windows
+        p = pathlib.Path(self.tmp, "win.env")
+        p.write_text("TWILIO_AUTH_TOKEN=secret\n")
+        os.chmod(p, 0o644)   # Windows reports an open mode for every file
+        record = pathlib.Path(self.tmp, "problems.jsonl")
+        with mock.patch.object(self.mod, "_WINDOWS", True, create=True):
+            with as_windows(record) as win:
+                self.mod.set_env_var(p, "TWILIO_PHONE_NUMBER", "+1")
+            self.assertEqual([os.path.dirname(n) for n in win.created], [os.path.realpath(self.tmp)])
+            self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+1\n")
+            with as_windows(record, fail={"create": OSError("denied")}):
+                with self.assertRaises(self.mod.private_file.NotPrivate):
+                    self.mod.set_env_var(p, "TWILIO_PHONE_NUMBER", "+2")
+        self.assertEqual(p.read_text(), "TWILIO_AUTH_TOKEN=secret\nTWILIO_PHONE_NUMBER=+1\n")
+        self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
 
     def test_set_env_var_replaces_a_leftover_temp_file_instead_of_failing(self):
         p = pathlib.Path(self.tmp, "l.env")

@@ -14,6 +14,7 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 import local_api_gate as G  # noqa: E402
+from _helpers.private_file_windows import as_windows  # noqa: E402
 
 
 class Token(unittest.TestCase):
@@ -41,6 +43,19 @@ class Token(unittest.TestCase):
         self.assertEqual(path.read_text(), first + "\n")
         self.assertEqual(G.local_api_token(self.ws), first)
         self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [G.LOCAL_API_TOKEN_NAME], "no temp file left")
+
+    def test_on_windows_the_token_file_is_born_private_or_not_written_at_all(self):
+        path = self.ws / "state" / G.LOCAL_API_TOKEN_NAME
+        with as_windows(self.ws / "problems.jsonl") as win:
+            first = G.local_api_token(self.ws)
+        self.assertEqual([os.path.dirname(name) for name in win.created], [str(path.parent)],
+                         "one temp file, created with the protected list, beside the token")
+        self.assertEqual(path.read_text(), first + "\n")
+        path.unlink()
+        with as_windows(self.ws / "problems.jsonl", fail={"create": OSError("denied")}):
+            with self.assertRaises(G.private_file.NotPrivate):
+                G.local_api_token(self.ws)
+        self.assertEqual(list(path.parent.iterdir()), [], "no token is left where another account may read it")
 
     def test_configured_token_wins_and_an_empty_file_is_reminted(self):
         self.assertEqual(G.local_api_token(self.ws, "operator"), "operator")
