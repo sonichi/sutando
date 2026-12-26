@@ -28,7 +28,8 @@ spec = importlib.util.spec_from_file_location("health_check", REPO / "src" / "he
 hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 
-OFF = {"enabled": False, "remote_url": "", "_explicit_disable": True}
+OFF = {"enabled": False, "remote_url": "", "_explicit_disable": True, "_opted_out": True}
+SHIPPED = {**OFF, "_opted_out": False}
 ON = {"enabled": True, "remote_url": "https://vault.example/v.git", "_explicit_disable": False}
 
 
@@ -164,10 +165,50 @@ class VaultPushLag(unittest.TestCase):
             self.assertEqual(got["status"], "ok")
             self.assertIn("did not say whether a backup job runs", got["detail"])
 
-    def test_a_job_switched_off_without_an_opt_out_still_warns(self):
-        self.fetched(hours=72)
+    def test_switched_on_with_a_stopped_job_warns_at_once(self):
         self.install_job(loaded=False)
-        self.assertEqual(self.run_check(ON)["status"], "warn")
+        got = self.run_check(ON)
+        self.assertEqual((got["status"], "switched on, but its job" in got["detail"]), ("warn", True))
+
+    def test_nobody_chose_off_and_a_past_backup_asks_whether_it_is_intended(self):
+        self.install_job(loaded=False)
+        got = self.run_check(SHIPPED)
+        self.assertEqual(got["status"], "warn")
+        self.assertEqual(got["detail"], "backup job is not active on a computer that backed up before. If that is "
+                                        "intended, switch it off with the supported uninstall command: "
+                                        "bash scripts/install-workspace-sync.sh --uninstall")
+
+    def test_nobody_chose_off_and_it_never_backed_up_is_ok(self):
+        self.install_job(loaded=False)
+        self.git("update-ref", "-d", "refs/remotes/origin/host/me/abc123")
+        self.push("other/ffffff")
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+
+    def test_the_supported_uninstall_after_a_past_backup_is_ok(self):
+        plist = self.install_job(loaded=False)
+        self.assertEqual(self.run_check(SHIPPED)["status"], "warn")
+        plist.unlink()  # what `install-workspace-sync.sh --uninstall` leaves: no job, no plist
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+
+    def test_only_a_local_config_layer_is_an_opt_out(self):
+        import sutando_config
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        write = lambda path, enabled: path.write_text(json.dumps({"vault": {"enabled": enabled}}))
+        opted_out = lambda: sutando_config.vault_opted_out(repo)
+        with patch.object(sutando_config, "_workspace_layer_path", lambda *a: self.ws / "local.json"):
+            write(repo / "sutando.config.json", False)
+            self.assertFalse(opted_out())
+            write(repo / "sutando.config.local.json", False)
+            self.assertTrue(opted_out())
+            write(self.ws / "local.json", True)
+            self.assertFalse(opted_out())
+            (repo / "sutando.config.local.json").unlink()
+            write(self.ws / "local.json", False)
+            self.assertTrue(opted_out())
+        for choice in (True, False):
+            with patch.object(sutando_config, "vault_opted_out", lambda **kw: choice):
+                self.assertIs(hc._resolved_vault()["_opted_out"], choice)
 
     def test_a_job_that_stopped_running_is_stale_though_the_config_says_off(self):
         self.install_job()

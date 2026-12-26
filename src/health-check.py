@@ -651,6 +651,9 @@ def _resolved_vault() -> dict:
     (`sutando_config.resolve_vault`) — the SINGLE source of truth for
     `vault.enabled` and `vault.remote_url`.
 
+    `_opted_out` is True only when this host's own config says off; `_explicit_disable`
+    is also True for the shipped default, which carries `enabled: false`.
+
     Augments the resolver's dict with `_explicit_disable`: True only when the
     config file actually carries `vault.enabled=false` (a deliberate opt-out),
     as opposed to the resolver's default-False for a host with no vault block
@@ -662,10 +665,11 @@ def _resolved_vault() -> dict:
     hiccup never masks a real check. Mirrors resolve_vault's own defaults.
     """
     try:
-        from sutando_config import resolve_vault, load_config  # noqa: PLC0415
+        from sutando_config import resolve_vault, load_config, vault_opted_out  # noqa: PLC0415
         vault = dict(resolve_vault(repo_root=REPO_DIR))
         raw_vault = load_config(repo_root=REPO_DIR).get("vault") or {}
         vault["_explicit_disable"] = raw_vault.get("enabled") is False
+        vault["_opted_out"] = vault_opted_out(repo_root=REPO_DIR)
         return vault
     except Exception:
         return {"enabled": False, "remote_url": "", "_explicit_disable": False}
@@ -2935,6 +2939,38 @@ def _vault_sync_job() -> str:
     return "on" if declared else state
 
 
+def _vault_git(*args) -> "list[str] | None":
+    try:
+        out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), *args], capture_output=True, text=True,
+                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.splitlines() if out.returncode == 0 else None
+
+
+def _own_vault_branch() -> str:
+    try:
+        ws_id = (WORKSPACE_DIR / ".sutando-vault" / "ws-id").read_text().strip()
+    except OSError:
+        ws_id = ""
+    return f"{_host_label()}/{ws_id}"
+
+
+def _vault_job_stopped(vault: dict, job: str) -> "str | None":
+    """An installed job launchd does not have, on a host that never opted out: None when that
+    is no sign of a stopped backup. The evidence of a past backup is this host's own branch on
+    the vault, never the job."""
+    if job != "not-loaded" or vault.get("_opted_out"):
+        return None
+    if vault.get("enabled"):
+        return ("backup is switched on, but its job is installed and not loaded, so nothing is backed up; "
+                "run bash scripts/install-workspace-sync.sh to start it")
+    if _vault_git("rev-parse", "--verify", "-q", f"refs/remotes/origin/host/{_own_vault_branch()}"):
+        return ("backup job is not active on a computer that backed up before. If that is intended, switch it off "
+                "with the supported uninstall command: bash scripts/install-workspace-sync.sh --uninstall")
+    return None
+
+
 def _vault_push_problem() -> "str | None":
     """What is wrong with backups LEAVING this workspace, or a peer's arriving; None when fine.
 
@@ -2943,16 +2979,8 @@ def _vault_push_problem() -> "str | None":
     if not (git_dir / "HEAD").exists() or not (git_dir / "FETCH_HEAD").exists():
         return None
 
-    def _git(*args) -> "list[str] | None":
-        try:
-            out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), *args], capture_output=True, text=True,
-                                 timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return out.stdout.splitlines() if out.returncode == 0 else None
-
     problems = []
-    unpushed = _git("log", "--format=%ct", "HEAD", "--not", "--remotes=origin")
+    unpushed = _vault_git("log", "--format=%ct", "HEAD", "--not", "--remotes=origin")
     if unpushed is None:
         return "could not read whether the workspace backup reached the vault (git failed)"
     if unpushed:
@@ -2960,14 +2988,10 @@ def _vault_push_problem() -> "str | None":
         if age_h > VAULT_UNPUSHED_WARN_H:
             problems.append(f"workspace backup is not reaching the vault: {len(unpushed)} commit(s) unpushed, "
                             f"oldest {age_h / 24:.0f}d ago; run bash scripts/sync-workspace.sh --push-only to see why")
-    try:
-        ws_id = (WORKSPACE_DIR / ".sutando-vault" / "ws-id").read_text().strip()
-    except OSError:
-        ws_id = ""
-    own = f"{_host_label()}/{ws_id}"
+    own = _own_vault_branch()
     low, high = VAULT_PEER_QUIET_DAYS
-    for line in _git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
-                     "refs/remotes/origin/host/") or []:
+    for line in _vault_git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
+                           "refs/remotes/origin/host/") or []:
         stamp, _, peer = line.partition(" ")
         days = (time.time() - int(stamp)) / 86400
         if peer != own and low < days < high:
@@ -2993,6 +3017,9 @@ def check_memory_sync() -> dict:
     vault = _resolved_vault()
     job = _vault_sync_job()
     scheduled = job == "on"
+    stopped = _vault_job_stopped(vault, job)
+    if stopped:
+        return {"name": name, "status": "warn", "detail": stopped}
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
