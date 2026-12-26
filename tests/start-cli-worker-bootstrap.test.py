@@ -28,14 +28,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _helpers.launcher_stubs import PGREP_STUB
+
 REPO = Path(__file__).resolve().parent.parent
 TMUX = shutil.which("tmux", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
 
 
-# The launcher polls `pgrep -ax claude`, then `ps -o args=` for `--name $SESSION`:
-# the stub reports the launched stub's own pid, and the real ps shows its argv.
-PGREP_STUB = ('[ "$*" = "-ax claude" ] || exit 0\n'
-              '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n')
 CLAUDE_STUB = '[ "$1" = --version ] && exit 0\necho $$ > "$HOME/claude.pid"\nenv > "$HOME/claude.env"\nsleep 120\n'
 
 

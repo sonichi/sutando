@@ -24,6 +24,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from _helpers.launcher_stubs import PGREP_STUB
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import popen_bound  # noqa: E402
 
@@ -41,10 +43,6 @@ def scratch():
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The launcher polls `pgrep -ax claude`, then `ps -o args=` for `--name $SESSION`:
-# the stub reports the launched stub's own pid, and the real ps shows its argv.
-PGREP_STUB = ('[ "$*" = "-ax claude" ] || exit 0\n'
-              '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n')
 
 
 def _launch_argv(extra_env: dict, pgrep_stub: str = PGREP_STUB,
