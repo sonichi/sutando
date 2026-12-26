@@ -168,6 +168,84 @@ class FirstAccount(Folders):
         self.assertNotIn(cs.ADOPT, words)
 
 
+class UndoMeetsAnotherSignIn(Folders):
+    """Another program writes the folder's item just after the switch did, before the check that reads it back."""
+
+    def setUp(self):
+        super().setUp()
+        for acct, tag in ((A, "a"), (B, "b")):
+            self.save(acct, tag)
+            self.answers[signin(tag)["accessToken"]] = acct
+
+    def switched(self, folder, meanwhile):
+        """A switch of `folder` from B to A, with `meanwhile` run right after its own write."""
+        self.live(folder, B, "b")
+        real, service, done = cs._write, cs.keychain_service(str(folder)), []
+
+        def write(where, *args, **kw):
+            real(where, *args, **kw)
+            if where == service and not done:
+                done.append(meanwhile())
+                raise cs.KeychainError("it did not read back")
+
+        with mock.patch.object(cs, "_write", side_effect=write):
+            ok, words = cs.switch(self.ws, folder, KA)
+        self.assertIs(ok, False, words)
+        return words
+
+    def item(self, folder, oauth):
+        self.drop_item(cs.keychain_service(str(folder)))
+        self.put_item(cs.keychain_service(str(folder)), json.dumps({"claudeAiOauth": oauth}))
+
+    def test_a_new_or_refreshed_sign_in_stays_and_is_said(self):
+        def login(folder):
+            self.drop_item(cs.keychain_service(str(folder)))
+            self.live(folder, A2, "new-login")
+        for folder in (self.core, self.w1):
+            for tag, meanwhile, named in (("new-login", lambda: login(folder), A2),
+                                          ("a-refreshed", lambda: self.item(folder, signin("a-refreshed")), B)):
+                with self.subTest(folder=folder.name, tag=tag):
+                    words = self.switched(folder, meanwhile)
+                    self.assertEqual(self.token(folder), signin(tag)["accessToken"])
+                    self.assertEqual(json.loads((folder / ".claude.json").read_text())["oauthAccount"], named)
+                    self.assertTrue(words.endswith(cs.LEFT_ANOTHER), words)
+                    self.assertFalse(cs.left_unchanged(False, words), words)
+                self.drop_item(cs.keychain_service(str(folder)))
+                (folder / ".claude.json").write_text("{}")
+
+    def test_the_one_it_wrote_or_a_broken_or_missing_one_is_put_back(self):
+        service = cs.keychain_service(str(self.w1))
+
+        def broken():
+            self.drop_item(service)
+            self.put_item(service, "{broken")
+        for meanwhile in (lambda: None, broken, lambda: self.drop_item(service)):
+            words = self.switched(self.w1, meanwhile)
+            self.assertEqual(self.token(self.w1), signin("b")["accessToken"])
+            self.assertTrue(cs.left_unchanged(False, words), words)
+            self.drop_item(service)
+
+    def test_the_previous_one_already_back_with_a_newer_access_token_is_left_as_it_is(self):
+        newer = dict(signin("b"), accessToken="tok-SECRET-b-newer")
+        words = self.switched(self.w1, lambda: self.item(self.w1, newer))
+        self.assertEqual(self.token(self.w1), "tok-SECRET-b-newer")
+        self.assertTrue(cs.left_unchanged(False, words), words)
+
+    def test_a_login_made_while_the_settings_could_not_be_written_keeps_its_own_name(self):
+        self.live(self.w1, B, "b")
+
+        def login(*_a):
+            self.drop_item(cs.keychain_service(str(self.w1)))
+            self.live(self.w1, A2, "new-login")
+            raise OSError("no")
+        with mock.patch.object(cs, "_put_identity", side_effect=login) as put:
+            ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertIs(ok, False)
+        self.assertTrue(words.endswith(cs.LEFT_ANOTHER), words)
+        self.assertEqual(put.call_count, 1, "the name is not put back over the new login's")
+        self.assertEqual(self.token(self.w1), signin("new-login")["accessToken"])
+
+
 class SignedInAgain(Folders):
     """The worker holds B's old sign-in; the owner has signed B in again since."""
 
@@ -633,14 +711,38 @@ class Unkept(Folders):
                 self.assertIn("wasn't saved", words)
                 self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin("b")["accessToken"])
 
-    def test_save_keeps_it_by_its_name(self):
+    def test_save_replaces_the_saved_copy_only_once_the_profile_confirms_whose_it_is(self):
         for n, (name, call) in enumerate(self.calls.items()):
-            with self.subTest(name):
-                self.live(self.w1, B, f"b-later{n}")
+            tag = f"b-later{n}"
+            self.live(self.w1, B, tag)
+            for said in ({"side_effect": OSError("no answer")}, {"return_value": (401, b"")}):
+                with self.subTest(name, said=said), mock.patch.object(cs, "_profile_get", **said):
+                    words = self.refused(lambda: call(unsaved="save"))
+                    self.assertIn("left it in use. Try again, or go on without saving it", words)
+            self.answers[signin(tag)["accessToken"]] = B
+            with self.subTest(name, said="B"):
                 ok, words = call(unsaved="save")
                 self.assertIs(ok, True, words)
                 self.assertNotIn("wasn't saved", words)
-                self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin(f"b-later{n}")["accessToken"])
+                self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin(tag)["accessToken"])
+
+    def test_another_accounts_sign_in_under_this_name_never_becomes_its_saved_copy(self):
+        self.live(self.w1, B, "a-refreshed")        # a session still on A wrote its own back after the switch to B
+        for name, call in self.calls.items():
+            with self.subTest(name):
+                self.refused(lambda: call(unsaved="save"))
+        self.assertIs(self.calls["sign-out"](unsaved="leave")[0], True)
+        self.assertIs(cs.switch(self.ws, self.w2, KB)[0], True)
+        self.assertEqual(self.token(self.w2), signin("b")["accessToken"], "a switch to B runs on B")
+
+    def test_a_first_save_is_not_made_when_the_profile_names_another_account(self):
+        index = cs._index(self.ws)
+        index.pop(KB)
+        cs._write_index(self.ws, index)
+        self.answers[signin("b-later")["accessToken"]] = A2
+        for name, call in self.calls.items():
+            with self.subTest(name):
+                self.assertIn("left it in use", self.refused(lambda: call(unsaved="save")))
 
     def test_save_never_files_it_under_a_name_the_profile_says_is_wrong(self):
         self.answers[signin("b-later")["accessToken"]] = A2

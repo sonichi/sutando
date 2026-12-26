@@ -124,6 +124,9 @@ STILL_UNKEPT = ("I couldn't save the sign-in in use here as {label}'s, so I left
 UNNAMED = ("I can't save the sign-in in use here: it names no account, or it is one that can't be renewed. "
            "Nothing changed.")
 UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It is still saved."
+LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask me for the account card to check."
+MAY_BE_LOCKED = ("The Mac's Keychain didn't answer and may be locked. Look for a password window on that Mac, "
+                 "then try again.")
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -131,6 +134,10 @@ UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}),
 
 class KeychainError(Exception):
     """`security` could not answer, or refused; the words name no secret."""
+
+
+class Unanswered(KeychainError):
+    """`security` was still waiting when its time ran out, as it does while the Keychain is locked."""
 
 
 class Unwritable(KeychainError):
@@ -142,8 +149,15 @@ class Unwritable(KeychainError):
 def _security(args: list, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(["security", *args], input=stdin, capture_output=True, text=True, timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise Unanswered("no answer in time") from None
     except (OSError, subprocess.SubprocessError) as e:
         raise KeychainError(type(e).__name__) from None
+
+
+def _locked_hint(e: Optional[BaseException]) -> str:
+    """What to add to a failure's words when the Keychain gave no answer in time."""
+    return f" {MAY_BE_LOCKED}" if isinstance(e, Unanswered) else ""
 
 
 def _read(service: str, account: str = "") -> Optional[str]:
@@ -519,8 +533,8 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
     try:
         with _locked(ws):
             got = _settle(ws, cdir, _live_blob(cdir))
-    except (KeychainError, OSError):
-        return out
+    except (KeychainError, OSError) as e:
+        return dict(out, note=(out["note"] + _locked_hint(e)).strip())
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
         out.update(note=" ".join(w for w in (out["note"], unsaved_note()) if w), replace=got["current"],
@@ -610,13 +624,15 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if other and _key_in(_index(ws), cdir) != key:
         return False, HELD.format(label=label, who=_named(other))
     service = keychain_service(str(cdir))
+    unread = f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
     try:
         want = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except Unanswered as e:
+        return False, unread + _locked_hint(e)       # another read would only wait as long again
     except KeychainError:
         want = None
     if want is None:
-        return _in_use(ws, cdir, key, entry) or (
-            False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed.")
+        return _in_use(ws, cdir, key, entry) or (False, unread)
     try:
         before = _live_blob(cdir)
         # A signed-out core names no account. One that does, with no item, may have its sign-in elsewhere.
@@ -634,7 +650,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         was = _let_go(ws, cdir, before, unsaved) if own else _settle(ws, cdir, before, add=True)
         account = _account_attr(service)
     except KeychainError as e:
-        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
+        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed.{_locked_hint(e)}"
     if was["kept"] and not was.get("newer") and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
     # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it, and only
@@ -668,6 +684,9 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
         still = _live_blob(cdir) == before
+    except Unanswered as e:
+        return False, (f"Couldn't switch to {label}: the sign-in in use could not be checked again. Nothing changed."
+                       f"{_locked_hint(e)}")
     except KeychainError:
         still = False
     # The checks above may have waited on the network: a sign-in Claude Code refreshed meanwhile is not replaced.
@@ -683,7 +702,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
     except KeychainError as e:
         return False, _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).",
-                            after)
+                            after) + _locked_hint(e)
     was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
@@ -723,22 +742,17 @@ def _unsaved(ws: Path, cdir: Path, before: Optional[str], answer: str, ask: str)
 
 def _let_go(ws: Path, cdir: Path, before: Optional[str], answer: str) -> dict:
     """_settle for a worker's own folder that is to let go of the sign-in in `before`; one that fails is a sign-in not kept. On the
-    `answer` "save", one that nothing proves is saved by its name, unless the profile says it is another account's."""
+    `answer` "save", an account not saved yet joins by its name unless the profile says the sign-in is another's. A copy saved
+    before is replaced only by a proven one, whatever the answer: a session may have put another account's back under this name."""
     acct = _identity(oauth_account(str(cdir)))
     key, oauth = account_digest(acct) or "", _oauth_of(before)
     try:
-        was = _settle(ws, cdir, before, add=answer == "save")
+        add, accounts = answer == "save", _index(ws)
+        if add and key and oauth and key not in accounts and _owner(accounts, _fp(oauth)) is None:
+            add = _proven(oauth) in ("", key)
+        return _settle(ws, cdir, before, add=add)
     except (KeychainError, OSError):
-        was = {"current": key, "kept": False, "label": label_for(ws, key, acct) if acct else "", "fp": _fp(oauth) if oauth else ""}
-    if was["kept"] or answer != "save" or not (oauth and key) or _proven(oauth) not in ("", key):
-        return was
-    try:
-        if _live_blob(cdir) == before:
-            _keep(ws, _index(ws), key, acct, oauth)
-            return dict(was, kept=True)
-    except (KeychainError, OSError):
-        pass
-    return was
+        return {"current": key, "kept": False, "label": label_for(ws, key, acct) if acct else "", "fp": _fp(oauth) if oauth else ""}
 
 
 def _unkept(before: Optional[str], was: dict, answer: str) -> str:
@@ -831,6 +845,11 @@ def said_left_unsaved(words: str) -> str:
 def said_unsaved(words: str) -> bool:
     """Whether a `switch` or `sign_out` answer asks what to do with the unsaved account being left."""
     return any(str(words).startswith(w.split("{")[0]) for w in (UNSAVED, OUT_UNSAVED, UNKEPT))
+
+
+def said_locked(words: str) -> bool:
+    """Whether a `switch` answer says the Keychain gave no answer in time."""
+    return MAY_BE_LOCKED in str(words)
 
 
 def said_moved(words: str) -> bool:
@@ -956,7 +975,8 @@ def _reconcile(cdir: Path, service: str, account: str, before: Optional[str], to
     if words.endswith(" Nothing changed.") and not _is_back(service, before):
         words = words.replace(" Nothing changed.", "") + (" I couldn't confirm the previous sign-in is back in the "
                                                           "Keychain; ask me for the account card to check.")
-    if now != was and (was is not None or before is None):
+    # A sign-in made meanwhile came with its own name in the settings.
+    if now != was and (was is not None or before is None) and not words.endswith(LEFT_ANOTHER):
         try:
             _put_identity(cdir, was)
         except (OSError, ValueError):
@@ -978,16 +998,17 @@ def _is_back(service: str, before: Optional[str]) -> bool:
 
 
 def _undo(service: str, account: str, before: Optional[str], words: str, wrote: object = None) -> str:
-    """The folder's item put back to `before`. Where there was none, only what is known to be the sign-in just
-    written (`wrote`) is taken out: anything else there is a login made meanwhile."""
+    """The folder's item put back to `before`, over nothing but the sign-in just written (`wrote`) or an item that holds
+    none: any other sign-in there was made or refreshed meanwhile, and stays."""
     try:
+        there = _read(service)
+        live, was, mine = _oauth_of(there), _oauth_of(before), wrote if isinstance(wrote, dict) else _oauth_of(wrote)
+        if there == before or (live and was and _fp(live) == _fp(was)):
+            return words + " Nothing changed."
+        ours = there == wrote or bool(live and mine and _fp(live) == _fp(mine))
+        if not ours and (live or before is None):
+            return words + LEFT_ANOTHER
         if before is None:
-            there = _read(service)
-            if there is None:
-                return words + " Nothing changed."
-            live, mine = _oauth_of(there), wrote if isinstance(wrote, dict) else _oauth_of(wrote)
-            if there != wrote and not (live and mine and _fp(live) == _fp(mine)):
-                return words + " Another sign-in is there now, so I left that one in place."
             _delete(service, account)
         else:
             _write(service, account, before)

@@ -266,6 +266,8 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             if not signins.left_unchanged(ok, str(words)):
                 # The folder may be part-way: the ledger keeps the try, and the card shows what is there.
                 return {"status": UNCONFIRMED, "refused": len(refused)}
+            if signins.said_locked(words):
+                break  # every other account's copy is in the same Keychain, and each read waits as long
             if any(r["key"] == row["key"] and r["dead"] for r in signins.saved(ws, cdir, current)):
                 refused.append(row["label"])
         if to is None:

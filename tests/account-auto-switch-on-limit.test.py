@@ -204,6 +204,18 @@ class Policy(Base):
                                 (False, "Couldn't switch: the sign-in could not be written.", False), (True, "", False)):
             self.assertEqual(signins.left_unchanged(ok, words), same)
 
+    def test_a_keychain_that_does_not_answer_is_not_asked_for_every_account(self):
+        self.save("A", "B", "C")
+        tried = []
+
+        def locked(ws, cdir, k, expect="", **_kw):
+            tried.append(k)
+            return False, f"Couldn't switch to it: its saved sign-in could not be read. Nothing changed. {signins.MAY_BE_LOCKED}"
+        with mock.patch.object(self, "switch", locked):
+            self.assertEqual(self.run_limit()["status"], ls.NONE)
+        self.assertEqual((len(tried), self.on(), self.lines()), (1, key("A"), []))
+        self.assertEqual(self.run_limit(now=T0 + 5)["status"], ls.SWITCHED, "unlocked: the next limit tries again")
+
     def test_a_sign_in_that_changes_under_the_switch_tries_no_other_account(self):
         self.save("A", "B", "C", "D")
         self.moving = {key("B"): "D"}             # the owner signs in to D while B is checked
