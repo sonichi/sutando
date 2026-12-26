@@ -746,7 +746,7 @@ const SEATED = { 'seat.X': { id: 'u1', name: 'Tester' }, 'seat.O': { id: 'u2', n
   check('poll/refused-comment-is-reported', () => {
     const text = dom.body.textContent;
     assert.match(text, /comment was not/i, 'the refusal is shown: ' + text.slice(0, 200));
-    assert.match(text, /not allowed by the viewer/, 'with the reason');
+    assert.match(text, /comment was not: you said no\. To be asked again, press Allow above the app/, 'with the reason');
   });
   check('poll/refused-comment-keeps-the-text', () =>
     assert.equal(dom.byId.get('comment').value, 'New comment'));
@@ -2235,11 +2235,15 @@ const fakeTimers = () => {
     setTimeout: (fn, ms) => { queue.push({ id: ++seq, at: now + (ms || 0), fn }); return seq; },
     clearTimeout: (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); },
     at: (ms, fn) => { queue.push({ id: ++seq, at: ms, fn }); },
+    now: () => now,
     // Fires every timer in order; `between` runs once the page has settled after each.
-    drain: async (between) => {
-      for (;;) {
+    // most: stop once the next timer is further away than this.
+    drain: async (between, most = Infinity) => {
+      const until = now + most;
+      for (let fired = 0; ; fired += 1) {
+        if (fired > 400) { failures.push(`timers never stop: ${passed} checks in`); return now; }
         await settle(8); between(); await settle(8);
-        if (!queue.length) return now;
+        if (!queue.length || Math.min(...queue.map((t) => t.at)) > until) return now;
         queue.sort((a, b) => a.at - b.at || a.id - b.id);
         const t = queue.shift();
         now = t.at;
@@ -2451,6 +2455,398 @@ for (const c of CREATE_CONTROLS) {
     assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
     assert.ok(!/Your decision is saved/.test(r.text()), r.text());
     assert.ok(button('Reject') && !button('Reject').disabled, 'the finding can be decided again');
+  });
+}
+
+/* ===== an Allow that comes late is noticed without a room change or a reload ===== */
+// waits: the host holds personId open until the person answers, instead of refusing it.
+const mountAsking = async (template, opts, waits, arm = () => {}) => {
+  const b = single(opts);
+  const timers = fakeTimers();
+  arm(b, timers);
+  const st = { answer: '', calls: 0, held: [] };
+  const fast = b.art.personId;
+  b.art.personId = async (cell) => {
+    st.calls += 1;
+    // A held call takes the answer it is released with, whatever is answered to the others.
+    const answer = !st.answer && waits ? await new Promise((ok) => st.held.push(ok)) : st.answer;
+    if (!answer) throw new Error('page permission required');
+    if (answer === 'no') throw new Error('not allowed by the viewer');
+    return fast(cell);
+  };
+  st.say = (a) => { st.answer = a; st.held.splice(0).forEach((ok) => ok(a)); };
+  const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  return { b, r, st, timers };
+};
+const tap = (r, box, label) => { const x = r.byId.get(box).buttons().find((y) => y.textContent === label); return !!x && x.click(); };
+const ASKING = [
+  { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
+    known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
+    more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/,
+    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee'), added: /you voted Coffee/, near: (r) => r.byId.get('failed') || r.byId.get('notes') },
+  { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
+    known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
+    more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/,
+    press1: (r) => tap(r, 'list', 'Done'),
+    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); }, added: /New item/, near: (r) => r.byId.get('list') },
+];
+for (const a of ASKING) {
+  const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
+  for (const waits of [false, true]) {
+    const how = waits ? 'held-call' : 'refused-call';
+    {
+      const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const mid = {};
+      timers.at(1000, () => { mid.text = r.text(); });
+      timers.at(2000, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+      timers.at(29000, () => { mid.grown = r.text(); });
+      timers.at(30000, () => { st.say('yes'); });
+      await timers.drain(() => {});
+      const after = st.calls;
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-data-shows-before-the-answer`, () => assert.match(mid.text || '', a.unknown));
+      check(`${a.t}/${how}-new-rows-show-before-the-answer`, () => assert.match(mid.grown || '', a.grown));
+      check(`${a.t}/${how}-late-allow-is-noticed`, () => {
+        assert.match(r.text(), a.known);
+        assert.ok(!/who is who/.test(r.text()), r.text());
+        assert.equal(st.calls, after, 'it stops asking once it knows');
+      });
+    }
+    {
+      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      timers.at(5000, () => { st.say('no'); });
+      const end = await timers.drain(() => {});
+      check(`${a.t}/${how}-a-no-stops-the-asking`, () => {
+        assert.match(r.text(), /You said no/);
+        assert.ok(r.text().includes(`press Allow above the app, then "${a.button}".`), r.text());
+        assert.ok(end < 10000, `still asking at ${end} ms`);
+      });
+      st.say('yes');
+      const pressed = press(r);
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-the-button-asks-again-after-a-no`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+    }
+  }
+  for (const waits of [false, true]) {
+    const how = waits ? 'held-call' : 'refused-call';
+    {
+      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const mid = {};
+      timers.at(119000, () => { mid.before = r.text(); });
+      timers.at(121000, () => { mid.after = r.text(); });
+      await timers.drain(() => {});
+      const calls = st.calls;
+      check(`${a.t}/${how}-no-answer-stops-at-two-minutes`, () => {
+        assert.ok(!/who is who, then press/.test(mid.before), mid.before);
+        assert.match(mid.after, /Allow the page to see who is who, then press/);
+        if (waits) assert.equal(calls, 1, 'one call is held, not one per redraw');
+      });
+      const pressed = press(r);
+      await settle();
+      st.say('yes');
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-the-button-asks-again-after-two-minutes`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+    }
+  }
+  {
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    await timers.drain(() => {});
+    st.say('yes');
+    await timers.drain(() => {});
+    check(`${a.t}/held-call-allowed-after-two-minutes-still-counts`, () => assert.match(r.text(), a.known));
+  }
+  {
+    // A room change while the call is held, and after a no, asks nothing new.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    timers.at(1000, () => { b.fire(); });
+    timers.at(2000, () => { b.fire(); });
+    timers.at(3000, () => { st.held.n = st.calls; st.say('no'); });
+    await timers.drain(() => {});
+    const calls = st.calls;
+    b.fire(); await settle(); b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/room-changes-do-not-ask-again`, () => {
+      assert.equal(st.held.n, 1, 'while held');
+      assert.equal(st.calls, calls, 'after a no');
+      assert.match(r.text(), /You said no/);
+    });
+  }
+  {
+    // A refused save shows its reason while the question is still open, once, and keeps it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    let writes = 0;
+    const refuse = async () => { writes += 1; return { ok: false, reason: 'the room is read-only' }; };
+    b.art.db.write = refuse;
+    b.art.db.createRow = refuse;
+    const mid = {};
+    timers.at(1000, () => { mid.pressed = a.press1(r); });
+    timers.at(2000, () => { mid.first = r.text(); mid.writes = writes; });
+    timers.at(3000, () => { b.fire(); });
+    timers.at(4000, () => { mid.redrawn = r.text(); mid.free = a.press2(r); });
+    timers.at(5000, () => { mid.second = r.text(); mid.total = writes; });
+    timers.at(6000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    const times = (t) => (t.match(/the room is read-only/g) || []).length;
+    check(`${a.t}/a-refused-save-shows-while-the-question-is-open`, () => {
+      assert.ok(mid.pressed, 'the control was usable');
+      assert.equal(mid.writes, 1);
+      assert.equal(times(mid.first), 1, mid.first);
+      assert.equal(times(mid.redrawn), 1, 'a room change keeps it');
+      assert.ok(mid.free, 'the next control is usable');
+      assert.equal(times(mid.second), 1, mid.second);
+      assert.equal(mid.total, 2);
+    });
+    check(`${a.t}/a-late-allow-writes-nothing-and-keeps-the-reason`, () => {
+      assert.equal(writes, 2);
+      assert.match(r.text(), a.known);
+      assert.equal(times(r.text()), 1, r.text());
+    });
+  }
+  {
+    // The button starts a second call; the first one's late yes must not undo the second's no.
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    await timers.drain(() => {});
+    const first = st.held.splice(0);
+    const pressed = press(r);
+    await timers.drain(() => {}, 1000);
+    const second = st.held.splice(0);
+    st.answer = 'no';
+    second.forEach((ok) => ok('no'));
+    await timers.drain(() => {});
+    const calls = st.calls;
+    first.forEach((ok) => ok('yes'));
+    await timers.drain(() => {});
+    check(`${a.t}/a-late-yes-to-an-older-call-does-not-undo-a-no`, () => {
+      assert.ok(pressed);
+      assert.equal(first.length, 1);
+      assert.equal(second.length, 1);
+      assert.match(r.text(), /You said no/);
+      assert.equal(st.calls, calls, 'the older answer starts nothing');
+    });
+  }
+  {
+    // Allowed, then the host holds the next call: rows and a refused save still show.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text();
+    st.answer = '';
+    b.art.db.write = async () => ({ ok: false, reason: 'the room is read-only' });
+    b.art.db.createRow = b.art.db.write;
+    b.snapshot().rows.push(a.more());
+    const t0 = timers.now(), mid = {};
+    b.fire();
+    timers.at(t0 + 2000, () => { mid.grown = r.text(); mid.pressed = a.press1(r); });
+    timers.at(t0 + 6000, () => { mid.refused = r.text(); });
+    timers.at(t0 + 130000, () => { mid.late = r.text(); });
+    timers.at(t0 + 131000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/a-call-held-after-an-earlier-yes-blocks-nothing`, () => {
+      assert.match(before, a.known);
+      assert.match(mid.grown, a.grown);
+      assert.ok(mid.pressed, 'the control was usable');
+      assert.match(mid.refused, /the room is read-only/);
+      assert.match(mid.late, /who is who, then press/);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // The host refuses more than 20 of these calls a second.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    const allow = b.art.personId;
+    let used = 0;
+    b.art.personId = async (cell) => {
+      if (!used) timers.setTimeout(() => { used = 0; }, 1000);
+      used += 1;
+      if (used > 20) throw new Error('too many member requests');
+      return allow(cell);
+    };
+    for (let i = 0; i < 70; i += 1) b.snapshot().rows.push({ ...a.more(), id: 'x' + i, cells: { ...a.more().cells, 'Created by': ['@p' + i + ':x'] } });
+    b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/more-people-than-the-host-answers-at-once`, () => {
+      assert.match(r.text(), a.known);
+      assert.ok(!/who is who/.test(r.text()), r.text().slice(0, 300));
+    });
+  }
+  for (const [waits, yes] of [3000, 15000, 20900, 21000, 21100, 25000].flatMap((t) => [[true, t], [false, t]])) {
+    // The save gets no clear answer, its row shows, and the yes comes later: nothing says it failed.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+    b.fail.bare = true;
+    let pressed = false;
+    timers.at(1000, () => { pressed = a.press2(r); });
+    timers.at(yes, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/unclear-save-then-a-yes-at-${yes}-${waits ? 'held' : 'refused'}-says-no-failure`, () => {
+      assert.ok(pressed);
+      assert.match(r.text(), a.added);
+      assert.deepEqual(r.byId.get('notes').children.filter((x) => /bad/.test(x.className)).map((x) => x.textContent), []);
+      assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1);
+    });
+  }
+  {
+    // One row the host cannot name says nothing about the others.
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true, (x) => {
+      const fast = x.art.personId;
+      x.art.personId = async (cell) => { if (String(cell) === '@other:x') throw new Error('room members unavailable'); return fast(cell); };
+      x.snapshot().rows.push(a.more());
+    });
+    st.say('yes');
+    await timers.drain(() => {});
+    check(`${a.t}/one-row-that-cannot-be-named-hides-no-other`, () => {
+      assert.match(r.text(), a.known);
+      assert.ok(!/who is who/.test(r.text()), r.text());
+    });
+  }
+  {
+    // A change that arrives while the first read is on its way is not drawn over by it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true, (x, t) => {
+      const read = x.art.db.read;
+      x.art.db.read = async (id) => {
+        const old = JSON.parse(JSON.stringify(await read(id)));
+        await new Promise((ok) => t.setTimeout(ok, 500));
+        return old;
+      };
+    });
+    timers.at(200, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+    timers.at(1000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/a-slow-first-read-does-not-hide-a-newer-change`, () => assert.match(r.text(), a.grown));
+  }
+  for (const how of ['no', 'permission required', 'left the room']) {
+    // The same rows as before, and the permission is gone, or the viewer left: no remembered name counts.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text(), named = b.art.personId;
+    if (how === 'left the room') b.art.personId = async () => null;
+    else st.answer = how === 'no' ? 'no' : '';
+    b.fire();
+    await timers.drain(() => {}, 5000);
+    const gone = r.text();
+    b.art.personId = named;
+    st.say('yes');
+    if (how === 'no') press(r); else b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/known-rows-then-${how.replaceAll(' ', '-')}-forgets-who-is-who`, () => {
+      assert.match(before, a.known);
+      assert.doesNotMatch(gone, a.known);
+      if (how !== 'left the room') assert.match(gone, how === 'no' ? /You said no/ : /Allow the page to see who is who/);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // Many redraws while a call is held share it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    st.say('yes');
+    await timers.drain(() => {});
+    st.answer = '';
+    const calls = st.calls, t0 = timers.now();
+    for (let i = 1; i <= 20; i += 1) timers.at(t0 + i * 300, () => { b.fire(); });
+    timers.at(t0 + 10000, () => { st.many = st.calls - calls; st.say('yes'); });
+    await timers.drain(() => {});
+    check(`${a.t}/redraws-share-a-held-call`, () => {
+      assert.ok(st.many <= 3, `${st.many} calls`);
+      assert.match(r.text(), a.known);
+    });
+  }
+  {
+    // Names and saving are allowed separately. "Don't allow" on the save: plain words by the
+    // control, and it stays not saved when only the names are allowed later.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { write, createRow } = b.art.db;
+    const refuse = async () => ({ ok: false, reason: 'not allowed by the viewer' });
+    Object.assign(b.art.db, { write: refuse, createRow: refuse });
+    const mid = {};
+    timers.at(1000, () => { st.say('no'); });
+    timers.at(4000, () => { mid.pressed = a.press1(r); });
+    await timers.drain(() => {});
+    mid.text = r.text();
+    mid.near = a.near(r).textContent;
+    mid.notes = r.byId.get('notes').textContent;
+    st.say('yes');
+    press(r);
+    await timers.drain(() => {});
+    mid.named = r.text();
+    a.press1(r);
+    await timers.drain(() => {});
+    mid.again = r.text();
+    Object.assign(b.art.db, { write, createRow });
+    a.press1(r);
+    await timers.drain(() => {});
+    check(`${a.t}/a-save-the-person-refused-says-so-in-plain-words`, () => {
+      assert.ok(mid.pressed);
+      assert.match(mid.near, /Not saved: you said no\. To be asked again, press Allow above the app, then try again\./);
+      assert.doesNotMatch(mid.text, /not allowed by the viewer/);
+      assert.doesNotMatch(mid.notes, /Not saved/);
+    });
+    check(`${a.t}/allowing-names-does-not-hide-a-refused-save`, () => {
+      assert.match(mid.named, a.known);
+      assert.match(mid.named, /Not saved: you said no\. You can try it again\./);
+      assert.doesNotMatch(mid.named, /press Allow above/);
+      assert.match(mid.again, /Not saved: you said no\. To be asked again/);
+    });
+    check(`${a.t}/a-save-that-works-clears-it`, () => assert.doesNotMatch(r.text(), /Not saved/));
+  }
+  {
+    // Saving allowed, names refused: the save works and nothing says otherwise.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('no');
+    await timers.drain(() => {});
+    const before = b.calls.length;
+    a.press1(r);
+    await timers.drain(() => {});
+    check(`${a.t}/names-refused-does-not-refuse-a-save`, () => {
+      assert.ok(b.calls.length > before);
+      assert.doesNotMatch(r.text(), /Not saved/);
+    });
+  }
+  for (const why of ['room members unavailable', 'too many member requests']) {
+    // Names known, then the room stops answering: they are not used until it answers again.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text(), named = b.art.personId;
+    b.art.personId = async () => { throw new Error(why); };
+    b.fire();
+    const mid = {}, t0 = timers.now();
+    timers.at(t0 + 5000, () => { mid.out = r.text(); });
+    timers.at(t0 + 45000, () => { mid.later = r.text(); b.art.personId = named; });
+    await timers.drain(() => {});
+    check(`${a.t}/names-are-not-trusted-while-${why.replaceAll(' ', '-')}`, () => {
+      assert.match(before, a.known);
+      assert.doesNotMatch(mid.out, a.known);
+      assert.doesNotMatch(mid.later, a.known);
+      assert.match(r.text(), a.known, 'and they come back');
+    });
+  }
+}
+{
+  // 60 voters, 20 names a second: a changed vote pressed while names come in edits the old one.
+  const { b, r, st, timers } = await mountAsking('poll', pollOpts({ rows: [own('r1', 'Tea')] }), true, (x, t) => {
+    const fast = x.art.personId;
+    let used = 0;
+    x.art.personId = async (cell) => {
+      if (!used) t.setTimeout(() => { used = 0; }, 1000);
+      used += 1;
+      if (used > 20) throw new Error('too many member requests');
+      return fast(cell);
+    };
+    const mine = x.snapshot().rows.pop();
+    for (let i = 0; i < 60; i += 1) x.snapshot().rows.push({ id: 'x' + i, cells: { Voter: 'P', Choice: 'Coffee', 'Created by': ['@p' + i + ':x'] } });
+    x.snapshot().rows.push(mine);
+  });
+  st.say('yes');
+  const mid = {};
+  timers.at(1600, () => { mid.early = r.text(); mid.pressed = tap(r, 'choices', 'Coffee'); });
+  await timers.drain(() => {});
+  check('poll/a-vote-changed-while-names-come-in-edits-the-old-one', () => {
+    assert.match(mid.early, /Finding out who is who/);
+    assert.ok(mid.pressed);
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 0);
+    assert.deepEqual(b.calls.filter((x) => x[0] === 'write').map((x) => x.slice(2, 5)), [['r1', 'Choice', 'Coffee']]);
   });
 }
 

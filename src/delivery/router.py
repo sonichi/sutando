@@ -17,8 +17,8 @@ Spec decisions encoded here (§9, owner 2026-07-07):
         session ended]`, followed by the original body. No per-surface cards;
         every surface renders the prefix as-is.
   §9.3  A delivery failure of ANY tier produces BOTH a structured audit line
-        AND an owner DM naming the task id, tier, surface, and error. (Owner
-        chose stronger visibility over audit-only.)
+        AND one line to the owner in plain words (`unsent_message`). Task id,
+        tier, surface and error go to the log, not into the chat.
 
 And §4 (fallback trigger conditions) + §7 (audit) as predicates/formatters.
 
@@ -84,11 +84,11 @@ def is_fallback_trigger(reason: str) -> bool:
     return reason in _FALLBACK_TRIGGERS
 
 
-# ── §9.3 delivery-failure owner notice + §7 audit ────────────────────────────
+# ── §9.3 delivery-failure record + §7 audit ────────────────────────────
 
 @dataclass(frozen=True)
 class DeliveryFailure:
-    """The facts of one failed (or fell-back) delivery, for owner-DM + audit."""
+    """The facts of one failed (or fell-back) delivery, for the log."""
 
     task_id: str
     tier: str            # "owner" | "team" | "guest" (or "" if unknown)
@@ -97,20 +97,10 @@ class DeliveryFailure:
     error: str  # short human-readable cause
 
 
-def delivery_failure_notice(f: DeliveryFailure) -> str:
-    """The owner-DM text for a §9.3 delivery failure (any tier).
-
-    Names task id, tier, surface, and error so the owner can act without
-    grepping bridge logs. One compact multi-line block; safe on every surface.
-    """
-    tier = f.tier or "unknown"
-    return (
-        f"⚠️ Result delivery failed — you did not see this.\n"
-        f"• task: {f.task_id}\n"
-        f"• tier: {tier}\n"
-        f"• surface: {f.surface}\n"
-        f"• error: {f.error}"
-    )
+def delivery_failure_record(f: DeliveryFailure) -> str:
+    """The log line for a §9.3 delivery failure (any tier): what a developer needs, and no reader of a chat."""
+    return (f"delivery failed: task={f.task_id} tier={f.tier or 'unknown'} surface={f.surface} "
+            f"error={' '.join(f.error.split())}")
 
 
 # Audited dispositions (§3/§6/§7): delivered=primary; redirected=[channel:];
