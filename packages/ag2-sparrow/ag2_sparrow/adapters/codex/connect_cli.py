@@ -26,11 +26,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ... import _dirs, connect_bridge as cb, connect_common as cm, live_view, model_settings, task_io
+from ... import _dirs, connect_bridge as cb, connect_common as cm, live_view, model_settings, signin_watch, task_io
 from ...connect_bridge import EXTERNAL, UNIT
 from ...connect_common import EXIT_CHILD_HELD, EXIT_HELD, EXIT_UNUSABLE, RUN_TIMEOUT_S, Shape, _v
 from ...mcp_stdio import mcp_proxy_command
-from . import codex_connector
+from . import codex_connector, codex_models
 
 SHAPE = "codex-local"
 COMMAND = "ag2-sparrow-codex-local"
@@ -444,14 +444,18 @@ def list_cmd(_args) -> int:
 
 def model(args) -> int:
     """The app's settings page: the agent's model, and the owner's pick (`--set`), in the state the
-    model card keeps, within the card's allowlist; every next turn runs on the pick (model_settings)."""
+    model card keeps, among the models Codex last listed; every next turn runs on the pick (model_settings)."""
     local, problem = selected(args)
     cfg, problem = (None, problem) if problem else load_config(local)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
+    # The connector's own Codex home (child_env), never one from the app's environment.
+    home = signin_watch.codex_home({"CODEX_HOME": cfg.get("CODEX_HOME"), "HOME": os.environ.get("HOME")})
+    identity = signin_watch.codex_identity(home)
+    account = signin_watch.fingerprint(identity[:2]) if identity else None
     return model_settings.command(Path(cm.work_root(cfg)) / "state", args.set,
-                                  allowed=codex_connector.MODEL_ALLOWLIST)
+                                  trusted=lambda state: codex_models.read_for(state, account))
 
 
 def session_options(p) -> None:
@@ -546,7 +550,7 @@ def main(argv=None) -> int:
                    "selector that names it").set_defaults(func=list_cmd)
     m = agent_option(sub.add_parser("model", help="print the agent's model as JSON (current, available, pending), "
                                                   "or pick the one every next turn runs on (--set)"))
-    m.add_argument("--set", metavar="ID", help="a model id on the card's allowlist")
+    m.add_argument("--set", metavar="ID", help="a model id Codex lists")
     m.set_defaults(func=model)
     args = ap.parse_args(argv)
     args.argv = list(sys.argv[1:] if argv is None else argv)

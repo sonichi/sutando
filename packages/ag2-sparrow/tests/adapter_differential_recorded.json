@@ -19,6 +19,16 @@
      "params": {}
     },
     {
+     "method": "model/list",
+     "params": {
+      "limit": 100
+     }
+    },
+    {
+     "method": "config/read",
+     "params": {}
+    },
+    {
      "method": "thread/start",
      "params": {
       "approvalPolicy": "never",
@@ -182,7 +192,52 @@
       "turn_s": "<n>"
      }
     ],
-    "thread": "<id>\n"
+    "thread": "<id>\n",
+    "model.json": {
+     "available": [
+      {
+       "id": "gpt-5.6-sol",
+       "name": "Stub Model"
+      },
+      {
+       "id": "gpt-6-sol",
+       "name": "Stub Large"
+      },
+      {
+       "id": "gpt-6-astra",
+       "name": "Stub Broken"
+      },
+      {
+       "id": "gpt-6-luna",
+       "name": "Stub Moved"
+      },
+      {
+       "id": "gpt-5.6-terra",
+       "name": "Stub 5"
+      },
+      {
+       "id": "gpt-5.6-luna",
+       "name": "Stub 6"
+      },
+      {
+       "id": "gpt-5.5",
+       "name": "Stub 7"
+      },
+      {
+       "id": "gpt-5.2",
+       "name": "Stub 8"
+      },
+      {
+       "id": "gpt-99.3-nova",
+       "name": "Stub New"
+      }
+     ],
+     "current": "gpt-5.6-sol",
+     "default": "gpt-5.6-sol",
+     "expected": "gpt-5.6-sol",
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
+    }
    }
   },
   "pre-existing result": {
@@ -201,6 +256,16 @@
     },
     {
      "method": "initialized",
+     "params": {}
+    },
+    {
+     "method": "model/list",
+     "params": {
+      "limit": 100
+     }
+    },
+    {
+     "method": "config/read",
      "params": {}
     },
     {
@@ -250,7 +315,52 @@
       "turn_s": "<n>"
      }
     ],
-    "thread": "<id>\n"
+    "thread": "<id>\n",
+    "model.json": {
+     "available": [
+      {
+       "id": "gpt-5.6-sol",
+       "name": "Stub Model"
+      },
+      {
+       "id": "gpt-6-sol",
+       "name": "Stub Large"
+      },
+      {
+       "id": "gpt-6-astra",
+       "name": "Stub Broken"
+      },
+      {
+       "id": "gpt-6-luna",
+       "name": "Stub Moved"
+      },
+      {
+       "id": "gpt-5.6-terra",
+       "name": "Stub 5"
+      },
+      {
+       "id": "gpt-5.6-luna",
+       "name": "Stub 6"
+      },
+      {
+       "id": "gpt-5.5",
+       "name": "Stub 7"
+      },
+      {
+       "id": "gpt-5.2",
+       "name": "Stub 8"
+      },
+      {
+       "id": "gpt-99.3-nova",
+       "name": "Stub New"
+      }
+     ],
+     "current": "gpt-5.6-sol",
+     "default": "gpt-5.6-sol",
+     "expected": "gpt-5.6-sol",
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
+    }
    }
   },
   "restart": {
@@ -269,6 +379,16 @@
     },
     {
      "method": "initialized",
+     "params": {}
+    },
+    {
+     "method": "model/list",
+     "params": {
+      "limit": 100
+     }
+    },
+    {
+     "method": "config/read",
      "params": {}
     },
     {
@@ -308,6 +428,12 @@
     {
      "method": "initialized",
      "params": {}
+    },
+    {
+     "method": "model/list",
+     "params": {
+      "limit": 100
+     }
     },
     {
      "method": "thread/resume",
@@ -368,7 +494,52 @@
       "turn_s": "<n>"
      }
     ],
-    "thread": "<id>\n"
+    "thread": "<id>\n",
+    "model.json": {
+     "available": [
+      {
+       "id": "gpt-5.6-sol",
+       "name": "Stub Model"
+      },
+      {
+       "id": "gpt-6-sol",
+       "name": "Stub Large"
+      },
+      {
+       "id": "gpt-6-astra",
+       "name": "Stub Broken"
+      },
+      {
+       "id": "gpt-6-luna",
+       "name": "Stub Moved"
+      },
+      {
+       "id": "gpt-5.6-terra",
+       "name": "Stub 5"
+      },
+      {
+       "id": "gpt-5.6-luna",
+       "name": "Stub 6"
+      },
+      {
+       "id": "gpt-5.5",
+       "name": "Stub 7"
+      },
+      {
+       "id": "gpt-5.2",
+       "name": "Stub 8"
+      },
+      {
+       "id": "gpt-99.3-nova",
+       "name": "Stub New"
+      }
+     ],
+     "current": "gpt-5.6-sol",
+     "default": "gpt-5.6-sol",
+     "expected": "",
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
+    }
    }
   },
   "turn timeout": {
@@ -387,6 +558,16 @@
     },
     {
      "method": "initialized",
+     "params": {}
+    },
+    {
+     "method": "model/list",
+     "params": {
+      "limit": 100
+     }
+    },
+    {
+     "method": "config/read",
      "params": {}
     },
     {
@@ -442,7 +623,51 @@
       "turn_s": "<n>"
      }
     ],
-    "thread": "<id>\n"
+    "thread": "<id>\n",
+    "model.json": {
+     "available": [
+      {
+       "id": "gpt-5.6-sol",
+       "name": "Stub Model"
+      },
+      {
+       "id": "gpt-6-sol",
+       "name": "Stub Large"
+      },
+      {
+       "id": "gpt-6-astra",
+       "name": "Stub Broken"
+      },
+      {
+       "id": "gpt-6-luna",
+       "name": "Stub Moved"
+      },
+      {
+       "id": "gpt-5.6-terra",
+       "name": "Stub 5"
+      },
+      {
+       "id": "gpt-5.6-luna",
+       "name": "Stub 6"
+      },
+      {
+       "id": "gpt-5.5",
+       "name": "Stub 7"
+      },
+      {
+       "id": "gpt-5.2",
+       "name": "Stub 8"
+      },
+      {
+       "id": "gpt-99.3-nova",
+       "name": "Stub New"
+      }
+     ],
+     "current": "",
+     "default": "gpt-5.6-sol",
+     "expected": "gpt-5.6-sol",
+     "listed_for": "6e340b9cffb37a98"
+    }
    }
   }
  },

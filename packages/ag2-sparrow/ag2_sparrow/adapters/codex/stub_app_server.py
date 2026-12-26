@@ -51,13 +51,13 @@ def thread_obj(tid):
 
 
 # What `model/list` answers when asked with a limit (the model card's call): more than a card's six
-# buttons, one hidden, one off the connector's allowlist, one whose turns fail and one Codex moves turns from.
+# buttons, one hidden, one whose turns fail, one Codex moves turns from and one newer than this connector.
 MODELS = ([{"id": "gpt-5.6-sol", "displayName": "Stub Model", "isDefault": True},
            {"id": "gpt-6-sol", "displayName": "Stub Large"}, {"id": "gpt-6-hidden", "displayName": "Hidden", "hidden": True},
-           {"id": "stub-unlisted", "displayName": "Stub Unlisted"},
            {"id": "gpt-6-astra", "displayName": "Stub Broken"}, {"id": "gpt-6-luna", "displayName": "Stub Moved"}]
           + [{"id": mid, "displayName": "Stub %d" % n} for n, mid in
-             ((5, "gpt-5.6-terra"), (6, "gpt-5.6-luna"), (7, "gpt-5.5"), (8, "gpt-5.2"))])
+             ((5, "gpt-5.6-terra"), (6, "gpt-5.6-luna"), (7, "gpt-5.5"), (8, "gpt-5.2"))]
+          + [{"id": "gpt-99.3-nova", "displayName": "Stub New"}])
 BROKEN, MOVED = "gpt-6-astra", "gpt-6-luna"
 
 
@@ -158,10 +158,16 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif meth == "config/read":
         # The owner's config as the real server reports it: one MCP server a restricted thread must disable.
+        own = home_file("stub-config-model")
         send({"jsonrpc": "2.0", "id": rid, "result": {"config": {"mcp_servers": {"owner-mcp": {"command": "x"}},
-                                                                 "web_search": None}, "origins": {}}})
+                                                                 "web_search": None, **({"model": own} if own else {})},
+                                                      "origins": {}}})
     elif meth == "model/list":
-        listed = MODELS if p.get("limit") else [{"id": "stub-model", "isDefault": True}]
+        if home_file("stub-models") == "refuse":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "no models now"}})
+            continue
+        gone = home_file("stub-models").split()      # ids this account no longer has
+        listed = [m for m in MODELS if m["id"] not in gone] if p.get("limit") else [{"id": "stub-model", "isDefault": True}]
         send({"jsonrpc": "2.0", "id": rid, "result": {"data": listed, "nextCursor": None}})
     elif meth in ("thread/start", "thread/resume"):
         tid = p.get("threadId") or str(uuid.uuid4())
@@ -179,8 +185,10 @@ for line in sys.stdin:
         seed = ["carried:" + tid] if meth == "thread/resume" else []
         THREADS[tid] = {"cwd": p.get("cwd", "/"), "params": p, "emptied": THREADS.get(tid, {}).get("emptied"),
                         "history": THREADS.get(tid, {}).get("history", seed),
-                        "items": THREADS.get(tid, {}).get("items", [])}
-        send({"jsonrpc": "2.0", "id": rid, "result": {"thread": thread_obj(tid), "model": p.get("model") or "stub-model",
+                        "items": THREADS.get(tid, {}).get("items", []),
+                        "model": p.get("model") or home_file("stub-model-" + tid).split("\n")[-1] or
+                        home_file("stub-config-model") or "gpt-5.6-sol"}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"thread": thread_obj(tid), "model": THREADS[tid]["model"],
                                                       "modelProvider": "stub", "cwd": THREADS[tid]["cwd"],
                                                       "approvalPolicy": "never", "sandbox": "read-only", "approvalsReviewer": None,
                                                       # As 0.167.0: the profile is active only with no `sandbox` param.
@@ -210,6 +218,11 @@ for line in sys.stdin:
             reply += " room=%s from=%s tier=%s" % lead.groups()
         if p.get("model"):
             reply += " model=%s" % p["model"]
+            THREADS[tid]["model"] = p["model"]       # "for this turn and subsequent turns", a resumed thread's too
+            if os.environ.get("CODEX_HOME"):
+                home_file("stub-model-" + tid, "\n" + p["model"])
+        if "[[ran]]" in text:
+            reply += " ran=" + THREADS[tid]["model"]
         if "[[askmodel]]" in text:
             reply = "[model-card]"
         if "[[askaccount]]" in text:
@@ -265,7 +278,8 @@ for line in sys.stdin:
             refuse_turn(tid, turn_id, item_id, {
                 "message": "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.",
                 "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None}, text)
-        elif "[[noaccess]]" in text and not p.get("model"):    # the account cannot run the thread's own model
+        elif THREADS[tid]["model"] in home_file("stub-noaccess").split() or (
+                "[[noaccess]]" in text and not p.get("model")):    # the account cannot run the thread's model
             refuse_turn(tid, turn_id, item_id, {
                 "message": "The 'stub-model' model is not supported when using Codex with a ChatGPT account.",
                 "codexErrorInfo": "other", "additionalDetails": None}, text)
