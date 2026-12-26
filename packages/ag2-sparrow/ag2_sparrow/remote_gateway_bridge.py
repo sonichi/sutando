@@ -6941,9 +6941,12 @@ def _holder_of(tid: str, text: str) -> str:
     held, _blind = _delivery_recipient(tid)
     if held:
         return held
+    if any((_STATE.parent / "deliveries" / _CORE_RECIPIENT / f"{tid}{state}").exists() for state in _DELIVERY_SUFFIXES):
+        return ""
     headers = local_task_protocol.parse_task_headers_by_layout(text).headers
     if headers.get("requested_worker"):
-        return _one_line(headers["requested_worker"]).strip()
+        named = _one_line(headers["requested_worker"]).strip()
+        return "" if named == _CORE_RECIPIENT else named
     try:
         bound = json.loads((_STATE / "bindings.json").read_text(encoding="utf-8"))["bindings"].get(headers.get("channel_id"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
