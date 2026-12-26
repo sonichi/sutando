@@ -346,7 +346,7 @@ from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
                                 proactive_item_id,
-                                read_attachment, resolve_attachment_path)
+                                read_attachment, resolve_attachment_path, stamp_worker)
 from .proactive_routing import OWNER_NOTICE_PREFIX
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from .ag2space_links import room_link
@@ -378,6 +378,7 @@ from .result_publish import (is_staged_for as _is_staged_for, publish_staged as 
 from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
 from . import pool_record
 from . import task_attempts
+from . import stalled_ask
 from . import task_step_publisher
 from . import task_hold
 from .send_allowlist import is_path_sendable
@@ -6948,15 +6949,18 @@ def _post_task_beats(inflight: "set[str]", force: bool = False) -> None:
     if _ATTEMPTS.unowned() and _ATTEMPTS.take_ownership():
         _log("attempt ledger: ownership taken — attempts are recorded and served again")
     _settle_ledger(inflight)
-    wire = {_broker_tid(t) for t in inflight}
+    wire, dropped = {_broker_tid(t) for t in inflight}, []
     for wire_tid in sorted(wire):
         with _ATTEMPTS.transition(wire_tid) as t:   # each reads the record, acts, then writes it
             _resolve_stop(t)
             _want_cancel_ack(t)
-            _watch_dispatch(t)
+            dropped.append(_watch_dispatch(t))
         _drive_cancel_acks(wire_tid)
     for err in _send_task_beats(wire):
         _fence_attempt(err["task_id"], err)
+    read_by = time.monotonic() + stalled_ask.READ_S     # after the beats, and one limit for all: polling waits for it
+    for run in filter(None, dropped):
+        _tell_dropped(*run, deadline=read_by)
 
 
 def _send_task_beats(wire_tids) -> list:
@@ -6992,10 +6996,11 @@ def _poll_wait(inflight: "set[str]") -> int:
     return max(1, min(POLL_WAIT, math.ceil(due)))
 
 
-def _watch_dispatch(t) -> None:
+def _watch_dispatch(t) -> "tuple[str, dict] | None":
     """Fail an attempt the core will never answer: its task file left the queue with no result,
     no claim and no turn activity for DISPATCH_LOST_S, or the core engaged its queued task file and
-    then went quiet for STALLED_S with no result. Its beats stop; the failure is posted."""
+    then went quiet for STALLED_S with no result. Its beats stop; the failure is posted. The run and
+    its task's headers are returned when the core dropped it, for the caller to tell the asker."""
     tid = _run_tid(t.wire, t.rec)
     pending = _task_pending(tid)
     answered = _on_disk(RESULTS_DIR / f"{tid}.txt") is not False or _own_copy_exists(tid)
@@ -7007,8 +7012,61 @@ def _watch_dispatch(t) -> None:
         window = task_attempts.STALLED_S if motion == "idle" else task_attempts.STALLED_UNOBSERVED_S
         # With the Stop interrupt on, the core is told to stop the turn it walked away from.
         stop = {"owed_ctl": {"id": _new_ctl_id(), "reason": "stalled"}} if STOP_INTERRUPT else {}
-        _fail_unanswered(t, tid, STALLED_RESULT, "the core took it up, then wrote no turn "
-                         f"activity or result for {window // 60} min and is not mid-turn", **stop)
+        headers = _queued_headers(tid)              # read before the failure lets the drain archive it
+        if _fail_unanswered(t, tid, STALLED_RESULT, "the core took it up, then wrote no turn "
+                            f"activity or result for {window // 60} min and is not mid-turn", **stop):
+            return tid, headers
+    return None
+
+
+def _queued_headers(tid: str) -> dict:
+    try:
+        text = (TASKS_DIR / f"{tid}.txt").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return _headers_of(text)
+
+
+def _messages_back_to(room: str, ask: str, deadline: float) -> "list | None":
+    """The room's messages from now back to `ask`, or None when it is not within reach or a page is unusable."""
+    found, before = [], ""
+    for _ in range(stalled_ask.PAGES):
+        page = _req("GET", f"/v1/rooms/{urllib.parse.quote(room, safe='')}/messages?limit={stalled_ask.PAGE}"
+                    + (f"&before={urllib.parse.quote(before, safe='')}" if before else ""), timeout=10, deadline=deadline)
+        messages = page.get("messages") if isinstance(page, dict) else None
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            return None
+        found += messages
+        before = page.get("cursor")
+        if any(m.get("event_id") == ask for m in messages):
+            return found
+        if not (isinstance(before, str) and before):
+            return None
+    return None
+
+
+def _tell_dropped(tid: str, headers: dict, deadline: float) -> None:
+    """Say on the ask that it has no final answer, once and best effort: a room that cannot be read, or
+    one where the agent may have answered already, gets no line. The gateway posts no failed result's
+    text, so the line is a message of its own."""
+    room = headers.get("source_room_id") or headers.get("channel_id") or ""
+    ask, root = headers.get("source_message_id") or "", _task_thread_root(headers, room)
+    if not (stalled_ask.owes_line(headers) and root and (_MATRIX_ROOM_RE.match(room) or is_bare_room(room))):
+        return
+    try:
+        messages = _messages_back_to(room, ask, deadline)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        _log(f"task {tid}: its room could not be read ({diagnostics.describe(e)}) — the asker is not told")
+        return
+    if not stalled_ask.said_nothing_since(messages, _reenroll_identity(), ask, headers.get("thread_root"),
+                                          headers.get("channel_kind") == "dm"):
+        _log(f"task {tid}: the asker is not told — the room does not show the ask left without a word")
+        return
+    # Stamped as its own session's files are: an unstamped one is the core's bridge's to send, under its name.
+    name = stamp_worker(f"proactive-dropped-{tid}.txt", (TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else "") or "")
+    if _write_if_absent(RESULTS_DIR / name, f"[channel: {room}]\n[thread: {root}]\n{stalled_ask.LINE}\n"):
+        _log(f"task {tid}: telling the asker there is no final answer")
+        wake_outbound()
 
 
 def _core_motion() -> "str | None":
@@ -10704,6 +10762,10 @@ def _about_task_headers(tid: str) -> dict:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
+    return _headers_of(text)
+
+
+def _headers_of(text: str) -> dict:
     strict = local_task_protocol.parse_task_headers(text).headers
     if strict.get("task_layout") == "mid":
         return local_task_protocol.parse_task_headers_trusted(text).headers

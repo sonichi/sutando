@@ -39,10 +39,11 @@ def _http(code, body):
 
 class FakeGateway:
     def __init__(self, **answers):
-        self.calls, self.answers, self.ops = [], answers, []
+        self.calls, self.answers, self.ops, self.deadlines = [], answers, [], []
 
     def __call__(self, method, path, payload=None, timeout=None, **k):
         gw.task_attempts.assert_unlocked(f"{method} {path}")      # no provider call inside a transition
+        self.deadlines.append(k.get("deadline"))
         self.calls.append((method, path, payload))
         self.ops.append(k.get("operation_id"))
         ans = self.answers.get(path.split("?")[0])
@@ -1985,10 +1986,10 @@ class Hooks(unittest.TestCase):
         clock[0] += 500
         self.assertFalse(self.beat(tid))
 
-    def held_in_queue(self, tid, motion="idle"):
+    def held_in_queue(self, tid, motion="idle", **served):
         """A served, acked attempt whose task file is still queued; the core reads `motion`."""
         self.motion = mock.patch.object(gw, "_core_motion", return_value=motion).start()
-        self.assertTrue(gw._take_served_task(_task(tid), set(), []))
+        self.assertTrue(gw._take_served_task(_task(tid, **served), set(), []))
         fake = self.use(FakeGateway(**{f"/v1/tasks/{tid}/ack": _ack(tid, 1), "/v1/results": {"ok": True}}))
         self.assertTrue(gw._post_task_ack(tid, durable=True))
         clock = [(gw.TASKS_DIR / f"{tid}.txt").stat().st_mtime]
@@ -2066,6 +2067,150 @@ class Hooks(unittest.TestCase):
         gw._post_ready_results({tid})                # the drain reads the file it posts
         post = fake.posted("/v1/results")[0]
         self.assertEqual((post["status"], post["no_send"]), ("failed", True))
+
+    ASK = {"channel_id": "!r:x", "source_message_id": "$ask", "channel_kind": "dm"}
+
+    def dropped(self, tid, messages=None, answer=None, worker="", **task):
+        """The core takes `tid` up and goes quiet for good; the line its asker is left, or None. Each
+        task has its own ask, written "$ask" by the tests: one message is only ever one task."""
+        own = json.dumps("$ask-" + tid)
+        mock.patch.object(gw, "_reenroll_identity", return_value="@me:x").start()
+        served = {k: v for k, v in {**self.ASK, **task}.items() if v is not None}
+        served = json.loads(json.dumps(served).replace('"$ask"', own))
+        fake, clock = self.held_in_queue(tid, **served)
+        page = answer if answer is not None else {"messages": messages if messages is not None else [self.msg("$ask", 100, "@o:x")]}
+        if isinstance(page, dict):
+            page = json.loads(json.dumps(page).replace('"$ask"', own))
+        fake.answers["/v1/rooms/%21r%3Ax/messages"] = page
+        self.row(tid, clock[0] + 12, "processing")
+        clock[0] += 12 + gw.task_attempts.STALLED_S
+        self.beat(tid)
+        self.beat(tid)
+        self.assertEqual((gw.RESULTS_DIR / f"{tid}.txt").read_text(), gw.STALLED_RESULT, "failed either way")
+        self.reads, self.gateway = [c for c in fake.calls if "/messages" in c[1]], fake
+        line = gw.RESULTS_DIR / gw.stamp_worker(f"proactive-dropped-{tid}.txt", worker)
+        self.addCleanup(lambda: line.unlink(missing_ok=True))
+        return line.read_text().replace(json.loads(own), "$ask") if line.exists() else None
+
+    @staticmethod
+    def msg(event, ts, sender="@me:x", **rel):
+        return {"event_id": event, "ts": ts, "sender": sender, "body": "b", **rel}
+
+    def test_a_person_whose_ask_was_dropped_is_told_on_the_ask_once(self):
+        old, ask = self.msg("$old", 50), self.msg("$ask", 100, "@o:x")
+        want = "[channel: !r:x]\n[thread: $ask]\n" + gw.stalled_ask.LINE + "\n"
+        self.assertEqual(self.dropped("task-drop-dm", [ask, old]), want)
+        self.assertEqual(len(self.reads), 1, "the room is read once")
+        self.assertEqual(gw._proactive_route(want)[:2], ("send", "!r:x"))
+        gw._post_proactive()
+        sent = [p for m, path, p in self.gateway.calls if m == "POST" and gw.stalled_ask.LINE in json.dumps(p)]
+        self.assertEqual(len(sent), 1, "the drain posts it once")
+        self.assertIn("$ask-task-drop-dm", json.dumps(sent[0]), "on the ask")
+        self.assertIn("!r:x", json.dumps(sent[0]) + str(self.gateway.calls))
+
+    def test_a_dropped_ask_in_a_room_is_told_only_when_it_named_the_agent(self):
+        elsewhere = [self.msg("$ask", 100, "@o:x"), self.msg("$b", 200, thread_root="$other"),
+                     self.msg("$other", 90, "@p:x"), self.msg("$d", 202, thread_root="$long-ago"),
+                     self.msg("$c", 201, in_reply_to="$other")]
+        room = {"channel_kind": "room"}
+        self.assertIsNone(self.dropped("task-drop-room", elsewhere, **room))
+        self.assertEqual(self.reads, [], "nobody waits on it, so nothing is read")
+        self.assertIn("[thread: $ask]", self.dropped("task-drop-named", elsewhere, mentions_you=True, **room))
+        older = [*elsewhere, self.msg("$old", 80, "@o:x"), self.msg("$e", 203, in_reply_to="$old")]
+        self.assertIsNotNone(self.dropped("task-drop-older", older, mentions_you=True, **room),
+                             "an answer to what they wrote before it is not its answer")
+        threaded = [self.msg("$ask", 100, "@o:x", thread_root="$top"), *elsewhere[1:]]
+        self.assertIn("[thread: $top]", self.dropped("task-drop-thread", threaded, mentions_you=True,
+                                                    thread_root="$top", **room))
+
+    def test_a_dropped_ask_the_agent_may_have_answered_gets_no_line(self):
+        ask = self.msg("$ask", 100, "@o:x")
+        room = {"channel_kind": "room", "mentions_you": True}
+        for n, (messages, task) in enumerate((
+                ([ask, self.msg("$a", 200)], {}), ([ask, self.msg("$a", 200, thread_root="$other")], {}),
+                ([ask, self.msg("$a", 200)], room), ([ask, self.msg("$a", 200, in_reply_to="$ask")], room),
+                ([ask, self.msg("$a", 200, thread_root="$ask")], room),
+                ([ask, self.msg("$p", 150, "@o:x", thread_root="$ask"), self.msg("$a", 200, in_reply_to="$p")], room),
+                # Down a chain of replies, up one, and to a message this page does not hold.
+                ([self.msg("$a", 200, in_reply_to="$q"), self.msg("$q", 160, "@p:x", in_reply_to="$p"),
+                  self.msg("$p", 150, "@o:x", in_reply_to="$ask"), ask], room),
+                ([self.msg("$ask", 100, "@o:x", in_reply_to="$up"), self.msg("$a", 200, in_reply_to="$up"),
+                  self.msg("$up", 90, "@p:x")], room),
+                ([ask, self.msg("$a", 200, in_reply_to="$gone")], room),
+                # The asker's newer message, answered in place of this one.
+                ([ask, self.msg("$new", 150, "@o:x"), self.msg("$a", 200, in_reply_to="$new")], room))):
+            with self.subTest(n=n):
+                self.assertIsNone(self.dropped(f"task-drop-said-{n}", messages, **task))
+
+    def test_a_dropped_ask_in_a_room_that_cannot_be_judged_gets_no_line(self):
+        ask = self.msg("$ask", 100, "@o:x")
+        for n, answer in enumerate((OSError("down"), {}, {"messages": "no"}, {"messages": []}, {"messages": ["x"]},
+                                    {"messages": [self.msg("$later", 200, "@o:x")]},
+                                    {"messages": [self.msg("$ask", None, "@o:x")]},
+                                    {"messages": [ask, self.msg("$a", "soon", "@o:x")]})):
+            with self.subTest(n=n):
+                self.assertIsNone(self.dropped(f"task-drop-blind-{n}", answer=answer))
+                self.assertEqual(len(self.reads), 1)
+        self.assertIsNone(self.dropped("task-drop-event", event_type="room.joined"), "nobody asked anything")
+        self.assertIsNone(self.dropped("task-drop-unlinked", source_message_id=None), "no message to say it on")
+
+    def test_a_dropped_ask_far_back_in_a_busy_room_is_looked_for_page_by_page(self):
+        ask, room = self.msg("$ask", 100, "@o:x"), {"channel_kind": "room", "mentions_you": True}
+
+        def pages(*pages):
+            left = list(pages)
+            return lambda _payload: left.pop(0)
+        said, noise = self.msg("$a", 300, in_reply_to="$ask"), self.msg("$n", 400, "@p:x")
+        for n, (newest, want) in enumerate(((noise, True), (said, False))):
+            tid = f"task-drop-far-{n}"
+            own = json.loads(json.dumps([ask, newest]).replace('"$ask"', f'"$ask-{tid}"'))
+            line = self.dropped(tid, answer=pages({"messages": [own[1]], "cursor": "c 1"}, {"messages": [own[0]]}), **room)
+            self.assertEqual(line is not None, want)
+            self.assertEqual([c[1].partition("&before=")[2] for c in self.reads], ["", "c%201"])
+        endless = lambda _payload: {"messages": [noise], "cursor": "c"}
+        self.assertIsNone(self.dropped("task-drop-beyond", answer=endless, **room))
+        self.assertEqual(len(self.reads), gw.stalled_ask.PAGES, "it stops looking")
+
+    def test_dropped_asks_are_read_after_the_beats_and_all_within_one_limit(self):
+        mock.patch.object(gw, "_reenroll_identity", return_value="@me:x").start()
+        tids, live = ["task-drop-one", "task-drop-two"], "task-drop-live"
+        for tid in (*tids, live):
+            fake, clock = self.held_in_queue(tid, **{**self.ASK, "source_message_id": f"$ask-{tid}"})
+        fake.answers["/v1/rooms/%21r%3Ax/messages"] = {
+            "messages": [self.msg(f"$ask-{tid}", 100, "@o:x") for tid in tids]}
+        clock[0] += 12
+        for tid in tids:
+            self.row(tid, clock[0], "processing")
+        clock[0] += gw.task_attempts.STALLED_S
+        self.row(live, clock[0], "processing")
+        fake.calls.clear(), fake.deadlines.clear()
+        gw._post_task_beats({*tids, live}, force=True)
+        self.addCleanup(lambda: [(gw.RESULTS_DIR / f"proactive-dropped-{t}.txt").unlink(missing_ok=True) for t in tids])
+        paths = [c[1].split("?")[0] for c in fake.calls]
+        reads = [i for i, p in enumerate(paths) if p.endswith("/messages")]
+        self.assertEqual(len(reads), 2)
+        self.assertLess(paths.index(gw.task_attempts.TASK_HEARTBEAT_PATH), reads[0], "the live task beats first")
+        limits = {fake.deadlines[i] for i in reads}
+        self.assertEqual(len(limits), 1, "one limit for every read")
+        self.assertLessEqual(limits.pop() - time.monotonic(), gw.stalled_ask.READ_S)
+
+    def test_a_workers_dropped_ask_is_told_by_that_workers_bridge_alone(self):
+        import worker_lane
+        worker = "0123456789abcdef0123456789abcdef"
+        with mock.patch.object(gw, "TASK_ADDRESSEE", lambda: worker):
+            self.assertIn(gw.stalled_ask.LINE, self.dropped("task-drop-worker", worker=worker))
+        name = Path(gw.stamp_worker("proactive-dropped-task-drop-worker.txt", worker))
+        self.assertFalse((gw.RESULTS_DIR / "proactive-dropped-task-drop-worker.txt").exists())
+        theirs = worker_lane.claim_gate(worker, workspace=gw.RESULTS_DIR.parent, route=gw._proactive_route)
+        self.assertTrue(theirs(gw.RESULTS_DIR / name))
+        from ag2_sparrow.proactive_routing import lane_claims_proactive
+        self.assertFalse(lane_claims_proactive(name), "the core's bridge leaves it")
+        self.assertTrue(lane_claims_proactive("proactive-dropped-task-drop-dm.txt"), "and sends its own")
+
+    def test_a_dropped_ask_gets_no_line_while_the_agent_does_not_know_its_own_name(self):
+        with mock.patch.object(gw.stalled_ask, "said_nothing_since",
+                               side_effect=lambda m, me, *a, _f=gw.stalled_ask.said_nothing_since: _f(m, "", *a)):
+            self.assertIsNone(self.dropped("task-drop-nameless"))
 
     def test_a_core_mid_turn_on_a_long_tool_call_is_never_stalled(self):
         tid = "task-long-tool"
