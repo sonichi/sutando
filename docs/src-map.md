@@ -40,6 +40,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`body_file.py`** — Bounded read of a CLI `--body-file` argument — the single owner of that policy.
 - **`bounded-wait.sh`** — Shared bounded child run.
 - **`bounded_file_read.py`** — Read a small regular file without ever blocking: the one reader for credential files and attachments.
+- **`bridge_args.py`** — What a bridge file does with its command line, asked before it connects, takes a lock or reads a login.
 - **`bridge_engine.py`** — Whether each running channel bridge runs from this core's engine checkout.
 - **`browser-tools.ts`** — Browser & screen tools — Chrome tab control, scrolling, screenshots, and vision descriptions.
 - **`browser.mjs`** — Sutando browser automation — lightweight Playwright wrapper.
@@ -132,6 +133,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`discord_context_policy.py`** — Alias of `policy.context.discord` (phase-1a restructure); one transition window.
 - **`discord_delivery_provider.py`** — Alias of `channels.discord.delivery_provider` (phase-1a restructure); one transition window.
 - **`discord_http.py`** — Alias of `channels.discord.http` (phase-1a restructure); one transition window.
+- **`discord_one_try.py`** — One post to Discord is tried once.
 - **`discord_post_gate.py`** — Alias of `channels.discord.post_gate` (phase-1a restructure); one transition window.
 - **`discord_proactive_send.py`** — Send-leg of proactive text delivery through the shared DeliveryProvider.
 - **`discord_reader.py`** — Alias of `channels.discord.reader` (phase-1a restructure); one transition window.
@@ -236,6 +238,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`progress_stream.py`** — Progress-streaming helpers for the messaging bridges (issue: Hermes-style streaming tool output, 2026-06-05).
 - **`prompt_excerpt.py`** — What the owner must read from a blocked terminal pane: the prompt minus the chrome around it.
 - **`python-binary.ts`** — Resolve a python3 interpreter that will actually run.
+- **`quiet_args.py`** — argparse without the words that were typed: a line it refuses can hold a login or a message, and its output can end in a start log.
 - **`quota_availability.py`** — Shared authority for whether Claude quota telemetry is usable.
 - **`quota_projection.py`** — Quota usage history + even-pace projection series for the dashboard chart.
 - **`quota_record.py`** — One writer of `state/quota-state.json` from Claude Code's own reports, for logins without the credential proxy: the status line's `rate_limits` and the StopFailure hook's `error: "rate_limit"`.
@@ -264,6 +267,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`result_ready.py`** — Alias of `delivery.readiness` (phase-1a restructure); one transition window.
 - **`result_router.py`** — Alias of `delivery.router` (phase-1a restructure); one transition window.
 - **`room_action_cli.py`** — Room Actions as this session's own agent, through an installed room-ops command run as a child.
+- **`room_observe.py`** — The queue of notes for the owner about rooms an agent only reads: when a message is worth one, at most one DM per room per ten minutes, each message once.
 - **`roster_membership.py`** — Which workers a pool roster counts as members: each key of its `workers` mapping whose row is not `state: "retired"` (a row that is not a mapping is a member).
 - **`runtime-health.py`** — runtime-health.py — derive this Sutando core's live health as one JSON object.
 - **`runtime_models.py`** — The models the core's runtime itself offers, read from its own model picker, by exact name.
@@ -353,9 +357,11 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`tmux_probe.py`** — Tri-state tmux session probe shared by every core-liveness reader.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
 - **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
+- **`tried_time.py`** — How long a message has been tried: the one rule for every sender that gives a message up after some time.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.
+- **`unsent_message.py`** — What becomes of a chat message that did not go out whole: the one rule for the Slack, Telegram and Discord bridges.
 - **`url-scheme.ts`** — Scheme normalization for URLs handed to Chrome via AppleScript.
 - **`util_paths.py`** — Resolve personal-asset paths with private-dir-first lookup.
 - **`util_paths.ts`** — TypeScript twin of src/util_paths.py — personal-asset path resolution.
@@ -388,6 +394,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`voice-task-status-writer.ts`** — Writes the relay agent's task table out for the status page, the way bodhi's history stores write the conversation: the table lives in memory and calls back after each change; this writes asynchronously, one write at a time, coalescing changes that arrive while a write is in flight (the last state wins).
 - **`voice_room_membership.py`** — The gateway bridge's room-membership verifier for room-bound voice sessions.
 - **`watch-tasks-stream.sh`** — Streaming task watcher — the canonical task-detection path.
+- **`watched_tasks.py`** — Which tasks are of a message that was only read (a room watched quietly), also when their files are gone.
 - **`watcher-rearm-session-hint.sh`** — SessionStart(compact|resume) hook: when no ready session-role watcher holds this session's inbox, inject the exact command that re-arms it.
 - **`watcher_identity.py`** — Watcher identity: is a process THE task watcher, and which inbox does it read?
 - **`watcher_rearm.py`** — Which inbox a Claude session owes a task watcher, and the Monitor command that re-arms it.
@@ -396,6 +403,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`web-voice-transport.ts`** — web-voice-transport — the framework-agnostic browser voice-client CORE.
 - **`wedge_probes.py`** — Watcher and standby wedge signatures for the shared wedge detector: pure probes that publish nothing.
 - **`work-request-check.ts`** — The relay agent's text-model decisions.
+- **`work-request-rules.ts`** — The relay agent's default check on a `work` request: local rules, no model call.
 - **`worker_auth_state.py`** — Is a Claude CLI pane still signed out?
 - **`worker_lane.py`** — A pool worker's own agent served by a gateway bridge: the wiring every bridge entry point installs.
 - **`workspace_default.py`** — Canonical workspace-directory resolution for Sutando services.

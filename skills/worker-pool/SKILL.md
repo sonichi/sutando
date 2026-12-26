@@ -580,6 +580,9 @@ limit-recovery probe, whose pane prompt names the routed payload. A worker with 
 the flag cannot address (no room, CLI, agent id or core lane on its server) is refused, never
 quietly sent through the folder.
 
+A message you were only sent to read (a watched room) stays one when you hand it on: name it with `--parent-task`.
+The worker's task then says `only_read: true`, and nothing it writes about it goes to a room or a person.
+
 **The reply.** The worker's lane delivers the hand-off like any message to its agent, and the
 worker answers it as an ordinary result: a reply in that message's thread. The core's gateway
 delivers that reply to the core as a new task, threaded to the hand-off message

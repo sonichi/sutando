@@ -252,7 +252,7 @@ class RedirectedResultAttachments(unittest.TestCase):
                 self._task(f"task-roomless-{n}", room="")
                 self._answer(f"task-roomless-{n}", f"{lead}the report [file: {fpath}]\n")
                 self.assertEqual(self._uploads(), [])
-                self.assertIn(f"[attachment not sent: {fpath} (origin room unknown)]",
+                self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} (origin room unknown)]",
                               self._one_post()["body"])
 
     def test_a_redirected_reply_with_no_recorded_room_names_no_local_path(self):
@@ -282,12 +282,12 @@ class RedirectedResultAttachments(unittest.TestCase):
             f"[attachment not sent: {os.path.basename(fpath)} (refused by the server)]", body)
         self.assertNotIn(fpath, body, "the redirected text carries no local path")
 
-    def test_a_refused_file_with_no_redirect_keeps_its_note_as_before(self):
+    def test_a_refused_file_with_no_redirect_is_named_without_its_path(self):
         fpath = self._file()
         self._task("task-refused-here")
         with patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
             self._answer("task-refused-here", f"the report [file: {fpath}]\n")
-        self.assertIn(f"[attachment not sent: {fpath} (HTTP 413)]", self._one_post()["body"])
+        self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} (HTTP 413)]", self._one_post()["body"])
 
     def test_a_signal_task_uploads_on_its_own_lease_whatever_the_body_names(self):
         fpath = self._file()

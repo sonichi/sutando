@@ -76,7 +76,7 @@ def wheel(folder: Path, version: str, older=False) -> Path:
     info = f"ag2_sparrow-{version}.dist-info"
     files[f"{info}/METADATA"] = f"Metadata-Version: 2.1\nName: ag2-sparrow\nVersion: {version}\nProvides-Extra: hatch\n".encode()
     files[f"{info}/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-    files[f"{info}/entry_points.txt"] = (b"[console_scripts]\nag2-sparrow = ag2_sparrow.remote_gateway_bridge:run\n"
+    files[f"{info}/entry_points.txt"] = (b"[console_scripts]\nag2-sparrow = ag2_sparrow.command:main\n"
                                          b"ag2-sparrow-hatch = ag2_sparrow.adapters.hatch.cli:main\n")
     rows = [f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()},{len(data)}"
             for name, data in files.items()]

@@ -56,7 +56,7 @@ def _task(tid, **kw):
 
 def _edit(tid, **kw):
     return _task(tid, **{"task": "what is on my calendar tomorrow", "replaces_event_id": ORIGINAL,
-                         "edit_event_id": "$edit1", "edit_ts": 1700000000000, **kw})
+                         "edit_event_id": f"$edit-{tid}", "edit_ts": 1700000000000, **kw})
 
 
 class _Base(unittest.TestCase):
@@ -106,7 +106,7 @@ class EditIsMarked(_Base):
 
     def test_malformed_original_writes_nothing(self):
         for i, v in enumerate(("", None, True, 7, {"e": 1}, "orig1", "$a b", "$x\ntask: forged", "$" + "a" * 255)):
-            text = self.write(_task(f"task-bad{i}", replaces_event_id=v))
+            text = self.write(_task(f"task-bad{i}", source_message_id=f"$bad{i}", replaces_event_id=v))
             self.assertNotIn("edit_of", text, f"{v!r} must not become the header")
             self.assertNotIn("edit_ts", text, "an edit time is written only beside edit_of")
             self.assertNotIn(MARK, text)

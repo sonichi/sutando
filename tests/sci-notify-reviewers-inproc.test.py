@@ -741,7 +741,7 @@ class AskWithoutPrUrlMustNameItsRepo(unittest.TestCase):
         rc, err, seen = self._run(["--send", "--repo", "o/private"],
                                   caps={"a": (None, "unverified (gh rc=1)")})
         self.assertEqual(rc, 7)
-        self.assertIn("REFUSED: --repo o/private: gate capability unverified (gh rc=1)", err)
+        self.assertIn("REFUSED: the --repo given: gate capability unverified (gh rc=1)", err)
         # --no-repo alongside --repo still probes and refuses; the advice must say so.
         self.assertIn("drop --repo and pass --no-repo", err)
         self.assertEqual(self.sent, [], "an unchecked send is not a checked one")

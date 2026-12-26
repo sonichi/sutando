@@ -11,6 +11,8 @@
 import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, appendFileSync, renameSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
@@ -21,8 +23,9 @@ import { tryStampText } from './task_envelope.js';
 import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
+import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
-import { createVoiceTaskStore, planReconcile } from './relay-agent.js';
+import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
@@ -720,9 +723,11 @@ export function _resetVoiceTaskCancelsForTest(): void {
 	_cancelledVoiceTasks.clear();
 }
 
-// Dedup window: identical task text within 2 minutes → return existing taskId.
-const DEDUP_WINDOW_MS = 2 * 60 * 1000;
-const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 150);
+// Identical task text still pending within this window is marked as a possible repeat; it is always sent.
+const REPEAT_WINDOW_MS = 2 * 60 * 1000;
+const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim();
+// Ids are clock-based: two requests in one millisecond must not share a file.
+let lastVoiceTaskId = 0;
 
 /** True if the task file (in tasks/, tasks/processed/, or tasks/archive/
  * — including month-partitioned subdirs `tasks/archive/YYYY-MM/`) is
@@ -903,7 +908,7 @@ export function _forwardOfflineThenArchive(
 
 /** Every header line of a voice task above `task:`; one writer for the work and cancel tools. An
  *  origin-bound task stays `source: voice`, takes the target as `channel_id`, and adds the adapter's keys. */
-export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null, lane?: WorkLane): string {
+export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null, lane?: WorkLane, possibleRepeatOf?: unknown): string {
 	const lines = [
 		`id: ${taskId}`,
 		`timestamp: ${timestamp}`,
@@ -922,6 +927,7 @@ export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId:
 	// The relay's check judged it quick (one lookup, command or short generation) or long (building, writing,
 	// research): the core does a quick one at once and gives a long one to a subagent, so neither waits on the other.
 	if (lane) lines.push(`lane: ${lane}`);
+	if (typeof possibleRepeatOf === 'string' && TASK_ID.test(possibleRepeatOf)) lines.push(`possible_repeat_of: ${possibleRepeatOf}`);
 	lines.push(`user_id: ${ownerId}`, 'access_tier: owner', 'priority: urgent');
 	return lines.join('\n') + '\n';
 }
@@ -1034,6 +1040,52 @@ export function _shouldFallthrough(file: string): boolean {
 	// grammar); voice must neither speak it nor archive the bridge's only copy.
 	if (DESTINED_PROACTIVE_RE.test(file)) return false;
 	return file.startsWith('task-') || file.startsWith('voice-') || file.startsWith('proactive-');
+}
+
+const WATCHED_TASKS_SCRIPT = fileURLToPath(new URL('./watched_tasks.py', import.meta.url));
+const WITHHELD_ASK_AGAIN_MS = 60_000;
+const WITHHELD_ASK_AT_ONCE = 200;
+type Withheld = 'yes' | 'no' | 'unknown' | 'failed';
+const _withheld = new Map<string, { said: Withheld; until: number }>();
+let _withheldAsking = false;
+
+/** Asks src/watched_tasks.py, in the background, which of these results/ files voice must leave alone. */
+function askWithheld(files: string[], done: (said: string[] | null) => void): void {
+	const py = resolvePython();
+	if (!py) { done(null); return; }
+	execFile(py, [WATCHED_TASKS_SCRIPT, 'withheld', '--channel', 'voice', '--state', STATE_DIR, '--tasks', TASK_DIR, ...files],
+		{ timeout: 10_000 }, (err, stdout) => done(err ? null : String(stdout).trim().split('\n')));
+}
+
+/** The files voice may not show, log or speak now: about a message that was only read, an owner notice, or not told
+ *  yet. `again` runs once an answer is in. When nobody can be asked, only voice's own tasks go on. */
+export function withheldFromVoice(files: string[], again: () => void, now = Date.now(), ask = askWithheld): Set<string> {
+	const results = files.filter(f => f.startsWith('task-') || f.startsWith('proactive-'));
+	const present = new Set(results);
+	for (const known of _withheld.keys()) if (!present.has(known)) _withheld.delete(known);
+	const open = results.filter(f => !((_withheld.get(f)?.until ?? 0) > now));
+	if (open.length > 0 && !_withheldAsking) {
+		_withheldAsking = true;
+		const asked = open.slice(0, WITHHELD_ASK_AT_ONCE);
+		ask(asked, said => {
+			_withheldAsking = false;
+			const whole = said !== null && said.length === asked.length;
+			if (!whole) console.error(`${ts()} [TaskBridge] ${asked.length} result file(s) could not be checked for watched messages; asked again later`);
+			asked.forEach((f, i) => {
+				const word: Withheld = !whole ? 'failed' : said[i] === 'yes' || said[i] === 'no' ? said[i] : 'unknown';
+				_withheld.set(f, { said: word, until: word === 'yes' || word === 'no' ? Infinity : now + WITHHELD_ASK_AGAIN_MS });
+			});
+			again();
+		});
+	}
+	const ours = (f: string) => {
+		const id = _offlineCopyTask(f) ?? f.replace(/\.txt$/, '');
+		return _pendingTasks.has(id) || _isVoiceTask(id);
+	};
+	return new Set(results.filter(f => {
+		const said = _withheld.get(f)?.said;
+		return !(said === 'no' || (said === 'failed' && ours(f)));
+	}));
 }
 
 /** Mirrors proactive_routing._DESTINATION_RE on a proactive-* name. */
@@ -1216,25 +1268,11 @@ export const workTool: ToolDefinition = {
 			console.log(`${ts()} [TaskBridge] WARNING: watcher offline — task will be queued for next cron pass`);
 		}
 
-		// Dedup: if the same task text is already pending (within DEDUP_WINDOW_MS),
-		// return the existing taskId instead of writing a duplicate task file.
-		const normalizedTask = normalizeTask(task);
 		const now = Date.now();
-		for (const [existingId, pending] of _pendingTasks) {
-			if (
-				normalizeTask(pending.taskText) === normalizedTask &&
-				now - pending.submittedAt < DEDUP_WINDOW_MS
-			) {
-				console.log(`${ts()} [TaskBridge] Dedup: task matches ${existingId} (submitted ${Math.round((now - pending.submittedAt) / 1000)}s ago)`);
-				return {
-					status: 'duplicate',
-					taskId: existingId,
-					message: `Task already pending as ${existingId}. Do NOT submit again — tell the user you are already working on it.`,
-				};
-			}
-		}
+		const possibleRepeatOf = args.possible_repeat_of
+			?? [..._pendingTasks].find(([, p]) => normalizeTask(p.taskText) === normalizeTask(task) && now - p.submittedAt < REPEAT_WINDOW_MS)?.[0];
 
-		const taskId = `task-${Date.now()}`;
+		const taskId = `task-${lastVoiceTaskId = Math.max(Date.now(), lastVoiceTaskId + 1)}`;
 		// Resolve per-task timeout. 0 → no timeout. Negative or NaN → default.
 		// Cap at 6 hours to prevent runaway pending-state if the voice agent
 		// hallucinates a giant value.
@@ -1244,7 +1282,7 @@ export const workTool: ToolDefinition = {
 			else if (timeout_minutes > 0) timeoutMs = Math.min(timeout_minutes, 360) * 60 * 1000;
 		}
 		// Reserved before the first await: an identical call during the spoken-turn wait
-		// must meet this entry in the dedup check above, not write a second task file.
+		// must meet this entry in the repeat check above, so its task is marked.
 		const lane: WorkLane | undefined = (args as { lane?: unknown }).lane === 'quick' ? 'quick' : (args as { lane?: unknown }).lane === 'long' ? 'long' : undefined;
 		const pendingEntry = () => ({ submittedAt: Date.now(), timeoutMs, dmOnTimeout: dm_on_timeout === true, taskText: task, lane });
 		_pendingTasks.set(taskId, pendingEntry());
@@ -1290,11 +1328,11 @@ export const workTool: ToolDefinition = {
 			const originGuidance = origin?.contextLine ? `\n${origin.contextLine.replace(/[\r\n]+/g, ' ')}` : '';
 			_rememberTaskOrigin(taskId, origin);
 			const content =
-				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane) +
+				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane, possibleRepeatOf) +
 				`task: ${confineUserContent(task)}${originGuidance}${spokenBlock}${contextBlock}\n`;
 			await _delegation.submitTask(taskId, content);
 		} catch (err) {
-			_pendingTasks.delete(taskId);   // nothing was written: the reservation must not dedup a retry
+			_pendingTasks.delete(taskId);   // nothing was written: a retry must not be marked as a repeat of it
 			throw err;
 		}
 		// Default FALSE (Susan PR #578 silent-timeout contract restored after
@@ -1730,33 +1768,16 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 	}
 	console.log(`${ts()} [TaskBridge] Watching for results in ${RESULT_DIR}`);
 
-	// Check every 2 seconds for new result files
-	setInterval(() => {
-		// Defensive try/catch around the timeout-check loop. Without this,
-		// a single throw during _pendingTasks iteration (corrupt entry,
-		// race with concurrent delete/set, unhandled rejection in a
-		// destructure of `pending`) takes down the visible behavior of
-		// this tick — the readdir block below has its own try/catch, but
-		// the loop above did not. Observed live 2026-05-16: post-restart
-		// voice-agent's result-watcher fell silent (no TaskBridge log
-		// lines across 30+ minutes) while the 30s health monitor's
-		// setInterval kept firing normally — same Node process, same
-		// event loop, so the only differential was an early throw in
-		// this body that propagated past the setInterval callback.
-		try {
-			_sweepTimeouts(onResult);
-		} catch (err) {
-			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
-		}
-
+	const scan = (): void => {
 		try {
 			const files = readdirSync(RESULT_DIR).filter(f => f.endsWith('.txt')).sort();
 			if (files.length === 0) return;
 
 			const clientConnected = isClientConnected();
+			const withheld = withheldFromVoice(files.filter(f => !_deliveredResults.has(f)), scan);
 
 			for (const file of files) {
-				if (_deliveredResults.has(file)) continue;
+				if (_deliveredResults.has(file) || withheld.has(file)) continue;
 				const path = join(RESULT_DIR, file);
 				// `[dm-only]` is a Discord-routing privacy marker (see
 				// src/result_markers.py) — on the Python bridge side it suppresses
@@ -2003,5 +2024,27 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				console.error(`${ts()} [TaskBridge] result-scan threw (non-fatal):`, err);
 			}
 		}
+	};
+
+	// Check every 2 seconds for new result files
+	setInterval(() => {
+		// Defensive try/catch around the timeout-check loop. Without this,
+		// a single throw during _pendingTasks iteration (corrupt entry,
+		// race with concurrent delete/set, unhandled rejection in a
+		// destructure of `pending`) takes down the visible behavior of
+		// this tick — the readdir block below has its own try/catch, but
+		// the loop above did not. Observed live 2026-05-16: post-restart
+		// voice-agent's result-watcher fell silent (no TaskBridge log
+		// lines across 30+ minutes) while the 30s health monitor's
+		// setInterval kept firing normally — same Node process, same
+		// event loop, so the only differential was an early throw in
+		// this body that propagated past the setInterval callback.
+		try {
+			_sweepTimeouts(onResult);
+		} catch (err) {
+			console.error(`${ts()} [TaskBridge] timeout-check loop threw (non-fatal, continuing watch):`, err);
+		}
+
+		scan();
 	}, 2000);
 }

@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 59 of them, including outbox.py and its
+canonical for those modules — currently 66 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -35,6 +35,8 @@ MAP = {
     "src/local_task_protocol.py": "local_task_protocol.py",
     # AgentTrigger event vocabulary + playbook ids; the bridge sanitizes trigger headers through it
     "src/agent_triggers.py": "agent_triggers.py",
+    # which served task is another copy of a message already taken; the bridge's own intake gate asks it
+    "src/lane_dedupe.py": "lane_dedupe.py",
     "src/result_markers.py": "result_markers.py",
     "src/delivery/readiness.py": "result_ready.py",
     # the one results/ publisher: the bridge stages and renames through it
@@ -58,6 +60,8 @@ MAP = {
     "src/bounded_file_read.py": "bounded_file_read.py",
     # which homeservers are DotSpaces; the bridge's IPv4 preference asks it per gateway host
     "src/dotspace.py": "dotspace.py",
+    # the one builder of a link to a room or message; the notice about lost replies links the question
+    "src/ag2space_links.py": "ag2space_links.py",
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
@@ -75,9 +79,13 @@ MAP = {
     # send_failure_policy.resolve_failed_send imports it; vendoring one without
     # the other ships a copy that dies on first call (ModuleNotFoundError).
     "src/proactive_recovery.py": "proactive_recovery.py",
+    # what a bridge does with its command line; the bridge asks it when a launcher starts it
+    "src/bridge_args.py": "bridge_args.py",
     # outbox core + its transport seam: src-canonical like send_failure_policy,
     # so the coverage gate (source = src) can see them.
     "src/outbox.py": "outbox.py",
+    # how long a message has been tried, asleep not counted: outbox imports it
+    "src/tried_time.py": "tried_time.py",
     "src/outbox_adapter.py": "outbox_adapter.py",
     # operator recovery surface; src-canonical for the same reason as outbox.py
     "src/outbox_cli.py": "outbox_cli.py",
@@ -85,7 +93,12 @@ MAP = {
     "src/undelivered_quarantine.py": "undelivered_quarantine.py",
     # the destined-proactive filename grammar every bridge and the voice drain read
     "src/proactive_routing.py": "proactive_routing.py",
+    # which tasks were only read; every sender that knows its task asks it, and proactive_routing before any claim
+    "src/watched_tasks.py": "watched_tasks.py",
     # task ordering (urgent > normal > low, FIFO within a tier) for every inbox consumer
+    # The notes for the owner about rooms an agent only reads, and the one way such a note is sent.
+    "src/owner_notice.py": "owner_notice.py",
+    "src/room_observe.py": "room_observe.py",
     "src/task_priority.py": "task_priority.py",
     "src/agent_turn.py": "agent_turn.py",
     # the one reader of a number from untrusted JSON

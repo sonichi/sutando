@@ -164,7 +164,7 @@ def test_poll_results_checks_sentinel_before_main_send():
     # `continue`, then the sentinel check, then the try-block with
     # the send. The first `await channel.send(` should be after both.
     skip_continue_pos = body.find("Skipped (already replied or deduped)")
-    first_send_pos = body.find("await channel.send(", skip_continue_pos)
+    first_send_pos = body.find("await _say(channel,", skip_continue_pos)
     assert delivered_pos > 0, "_drd.is_delivered NOT called in poll_results"
     assert first_send_pos > 0, "could not locate post-skip channel.send"
     assert delivered_pos < first_send_pos, (
@@ -189,7 +189,7 @@ def test_poll_results_marks_delivered_in_send_block():
     body = poll_block.group(1)
     mark_pos = body.find("_drd.confirm(RESULTS_DIR, _send_tok")
     skip_continue_pos = body.find("Skipped (already replied or deduped)")
-    first_send_pos = body.find("await channel.send(", skip_continue_pos)
+    first_send_pos = body.find("await _say(channel,", skip_continue_pos)
     assert mark_pos > 0, "_drd.confirm NOT called in poll_results"
     assert first_send_pos > 0
     assert mark_pos > first_send_pos, (

@@ -15,7 +15,6 @@ wrapper starts this mode beside the bridge).
 it is restarted when the connection it serves changes, held after its stand-down (exit 75), and absent
 while there is nothing to run.
 """
-import argparse
 import os
 import sys
 from pathlib import Path
@@ -26,6 +25,7 @@ for _p in (str(_SRC), str(REPO / "packages" / "ag2-sparrow")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from quiet_args import QuietParser  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 from ag2_sparrow.sparrowd import WorkerSpec, run  # noqa: E402
 
@@ -280,7 +280,7 @@ def external_supervisor(marker: str) -> "str | None":
 
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description="supervise Sparrow's resident loops")
+    ap = QuietParser(description="supervise Sparrow's resident loops")
     ap.add_argument("--agent-bridges", action="store_true",
                     help="supervise only the agent bridges declared under <workspace>/agents (the host's "
                          "gateway bridge and the skill loops run elsewhere)")

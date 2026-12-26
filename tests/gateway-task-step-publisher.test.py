@@ -157,6 +157,26 @@ class Publisher(unittest.TestCase):
             self.assertEqual(len(self.calls), 1)
 
 
+    def test_a_message_that_was_only_read_has_no_steps(self):
+        tasks_dir, results = self.root / "tasks", self.root / "results"
+        tasks_dir.mkdir(); results.mkdir()
+        tid = "task-dev~task-a"
+        for facts, marked, sent in (("watch_mode: observe\n", False, 0), ("room_watch: observe\nsender_may_ask: false\n", False, 0),
+                                    ("", True, 0), ("", False, 1)):
+            for typed in (None, lambda _tid: {"phase": "Thinking", "summary": "Thinking"}):
+                with self.subTest(facts=facts, marked=marked, typed=bool(typed)), \
+                        patch.multiple(gw, GATEWAY_INSTANCE="dev", TASKS_DIR=tasks_dir, RESULTS_DIR=results, _STATE=self.root,
+                                       _ATTEMPTS=None, _STEP_PUBLISHER=self.pub, TASK_STATUS=typed):
+                    self.calls.clear(); self.pub.sent.clear(); self.clock += 10
+                    self.row("free words about the room")
+                    (tasks_dir / f"{tid}.txt").write_text(f"id: {tid}\nchannel_id: !r:test\nchannel_kind: room\ntask_id: task-a\n"
+                                                          f"execution_generation: 3\n{facts}task: test\n")
+                    mark = gw.watched_tasks.mark_path(self.root, tid)
+                    mark.parent.mkdir(exist_ok=True)
+                    mark.write_text("{}") if marked else mark.unlink(missing_ok=True)
+                    gw._publish_task_steps_snapshot({tid})
+                    self.assertEqual(len(self.calls), sent)
+
     def test_secret_redaction_precedes_length_cap(self):
         secret = "sk-ant-" + "a" * 60
         self.row("Inspect " + secret + " " + "z" * 180)

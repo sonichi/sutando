@@ -13,10 +13,13 @@ import urllib.parse
 from typing import Optional
 
 try:
-    import dotspace
-except ImportError:  # imported by file path: the sibling resolver sits in this directory
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import dotspace
+    from . import dotspace  # the ag2_sparrow package's copy
+except ImportError:
+    try:
+        import dotspace
+    except ImportError:  # imported by file path: the sibling resolver sits in this directory
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import dotspace
 
 MATRIX_TO = "https://matrix.to/#/"
 # The app's route section for a room; a URL path segment, not a filesystem path.

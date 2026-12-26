@@ -39,6 +39,9 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/result_disposal.py
     packages/ag2-sparrow/ag2_sparrow/dedup_recovery.py
     packages/ag2-sparrow/ag2_sparrow/dotspace.py
+    packages/ag2-sparrow/ag2_sparrow/ag2space_links.py
+    packages/ag2-sparrow/ag2_sparrow/tried_time.py
+    packages/ag2-sparrow/ag2_sparrow/lane_dedupe.py
     packages/ag2-sparrow/ag2_sparrow/file_lock.py
     packages/ag2-sparrow/ag2_sparrow/workspace_lock.py
     packages/ag2-sparrow/ag2_sparrow/chat_secret_filter.py
@@ -48,6 +51,7 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/vault_set_grammar.py
     packages/ag2-sparrow/ag2_sparrow/send_failure_policy.py
     packages/ag2-sparrow/ag2_sparrow/proactive_recovery.py
+    packages/ag2-sparrow/ag2_sparrow/bridge_args.py
     packages/ag2-sparrow/ag2_sparrow/outbox.py
     packages/ag2-sparrow/ag2_sparrow/outbox_adapter.py
     packages/ag2-sparrow/ag2_sparrow/proactive_routing.py

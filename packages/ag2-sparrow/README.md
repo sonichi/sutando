@@ -274,6 +274,19 @@ in gateway timings. The bridge still tracks the result until its own
 delivery completes. Staged tasks and attempt fencing keep their separate
 rules.
 
+### When a server sends the same work again
+
+- **The same message under a new task id** (same room, message id, sender tier and words) is settled as a
+  redelivery and never run a second time, while its first task is still known here and for at most 24 hours.
+  An edit, a deliberate second run, an event, a click and a message whose record cannot be read all run. The
+  rule is `lane_dedupe`, the one Sutando's own gateway uses. From the fifth copy of one message on, the owner
+  gets one line a day.
+- **The same task id over and over**: after 20 servings of one run it is no longer answered; it was acked and
+  closed each time before. The count starts again with the process.
+- `gateway-status.json` names both under `repeats` until an hour passed without any, and the Hatch health check
+  says so.
+- **HTTP 429 on the task poll** with a `Retry-After` is waited out, for at most 5 minutes.
+
 ### Measuring gateway time
 
 Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
@@ -343,9 +356,25 @@ shows its agent one rendering, from the header, and does not also fetch the rule
 marked `watch_mode: observe`, and only to an engine that says `watch-observe-v1` in its poll and
 heartbeat. Sparrow says it only when its host sets `OBSERVE_PLAYBOOK_INSTALLED` (a `() -> bool`,
 asked each time) and that answers `True`: the host has a playbook that decides what is worth
-telling the owner. A standalone Sparrow, or any engine without such a playbook, never says it,
+telling the owner, or when its own watcher is on (below). Any other Sparrow never says it,
 so the platform starts no watch for that agent and sends it no such message. Leave
 `SPARROW_OBSERVE_REACT` off for an agent that watches: that receipt goes by room, not by message.
+
+**The built-in watcher** is for an agent with no such playbook: set `SPARROW_ROOM_WATCH=1` (default
+off). Sparrow then reads a watched message itself. It writes no task file, so your engine is not
+woken and nothing is posted in the room. Rules in code, not a model, decide whether somebody is looking for the
+owner: a mention, their name, or a question in reply to them. If so, the owner gets a note in
+their DM with the words (200 characters, credentials taken out) and a link.
+
+- Put the owner's names in `SPARROW_OWNER_NAMES`, separated by commas. Without it, only their id counts.
+- The first note of a room waits 2 minutes, and a message answered in that time is left out. After that,
+  one note per room every 10 minutes at most; each message is told once.
+- An agent's message counts only when it mentions the owner.
+- It needs the owner's checked DM. Without one Sparrow does not say `watch-observe-v1`.
+- A message it cannot keep is left unserved and comes again; it never goes to your engine instead.
+- A host playbook wins: the built-in watcher is then off.
+
+To turn it off, unset the setting and restart Sparrow.
 
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
@@ -430,12 +459,28 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that needs the owner's go is parked with
+main session. Before such a block the worker runs `ag2-sparrow-hatch wait <result_file>`: one line in the
+item's room says that it needs another step; the item stays open and the owner gets no card. A message
+that is still open after 20 minutes, neither held nor answered nor announced this way, gets one line from
+the next keepawake run (every 15 minutes) instead; one older than two hours gets none. An item gets at
+most one of the two. When half an hour after `wait` there is still no answer, one more line says so and asks
+the person to write again if they still need it. The keepawake run says one line per person and room, which
+speaks for every open message they had written there by then. On a DotSpace a line whose send had no clear
+outcome is sent again under the same key, for 10 minutes and 5 tries; elsewhere it is not.
+`wait` exits 0 only when the room was told. A message that is nothing but such a line, the mention of one member before it aside (also
+several times in a row; two spellings are one member only when the address is the same, letter for letter), gets none back when an agent sent it: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1.
+A link to a member counts as a mention only when its label is their address, its local part or the display name
+known here for that address: the sender's from the task, this agent's own from the last `hold --ask`. Any other
+label is the sender's own words, and such a message gets a line. An agent is one whose name ends in `.agent`, or one the server lists or marks as an agent in the task. Anyone
+else counts as a person: they get a line, and exactly that line again from them in the same thread gets none,
+so two agents nobody can tell from people stop too. Such an item stays open. An item that needs the owner's go is parked with
 `ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
 owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
-relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+relay token Sparrow already holds. When the server has refused that sign-in for an hour, and still does (time in which it was only away does not count), the asker gets one
+"it isn't done yet" line and the owner one line that a new sign-in is needed; the item stays open, and an answer
+the owner gave meanwhile counts once the sign-in works. The proposal, the operation id (`hold-<task id>`) and the
 question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
 a repeat asks with the same words and never makes a second card. An id already used for other
 words is looked up: that card counts only when its question, DM, owner and words are these;
@@ -1390,6 +1435,8 @@ task delivery — a channel failure never affects the task loop.
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
+| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
+| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source

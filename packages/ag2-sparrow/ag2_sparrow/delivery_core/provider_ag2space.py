@@ -59,6 +59,10 @@ DELIVERY_PATH = "/v1/results/{}/delivery"
 CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
+# How often a result whose room send the broker gave up on is offered again, about ten minutes: a
+# resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
+DEAD_LETTER_ATTEMPTS = 9
+
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
 
@@ -82,6 +86,20 @@ def _settled_result_code(e: urllib.error.HTTPError) -> "str | None":
     return code if code in SETTLED_RESULT_CODES[e.code] else ""
 
 
+FILTER_PAGE_MARKS = (b"<title>attention required! | cloudflare</title>", b"you have been blocked", b"cf-error-details",
+                     b"error code 1020")
+
+
+def filter_page(e: BaseException) -> bool:
+    """Whether a content filter in front of the gateway refused this request: a 403 whose body is Cloudflare's
+    own HTML block page. The request never reached the gateway, so its sign-in is not in question."""
+    if not (isinstance(e, urllib.error.HTTPError) and e.code == 403):
+        return False
+    room_refused_sender(e)                      # buffers the body
+    page = e.sparrow_body.getvalue().lstrip().lower()
+    return page.startswith((b"<!doctype html", b"<html")) and any(mark in page for mark in FILTER_PAGE_MARKS)
+
+
 class AG2SpaceResultProvider:
     """``request``: ``(method, path, payload_dict) -> parsed-json dict``,
     raising urllib errors on failure — the bridge's ``_req`` signature."""
@@ -93,9 +111,15 @@ class AG2SpaceResultProvider:
                  confirm_waits=CONFIRM_WAITS,
                  sleep: Callable[[float], None] = time.sleep,
                  read_back: bool = True,
-                 empty_is_lost: Callable[[], bool] = lambda: False):
+                 empty_is_lost: Callable[[], bool] = lambda: False,
+                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope,
+                 blocked: Callable[..., bool] = lambda _item_id, _envelope, _error: False):
         self._request = request
+        # Told of each block page an answer got; True: its text is what is blocked, so it is given up.
+        self._blocked = blocked
         self._empty_is_lost = empty_is_lost
+        # The envelope as it leaves now, from the stored one, which stays as it was published.
+        self._at_send = at_send
         self.read_back = read_back
         self._confirm_waits = tuple(confirm_waits)
         self._sleep = sleep
@@ -131,8 +155,12 @@ class AG2SpaceResultProvider:
         if not isinstance(envelope, dict) or not envelope.get("id"):
             raise ProviderPermanentRefused(f"envelope for {item_id} lacks a result id")
         try:
-            resp = self._request("POST", RESULTS_PATH, envelope) or {}
+            resp = self._request("POST", RESULTS_PATH, self._at_send(item_id, envelope)) or {}
         except urllib.error.HTTPError as e:
+            if filter_page(e):
+                if self._blocked(item_id, envelope, e):
+                    raise ProviderPermanentRefused(f"a filter in front of the gateway blocks {item_id}") from e
+                raise ProviderIndeterminate(f"a filter in front of the gateway blocked {item_id}: HTTP 403") from e
             settled = _settled_result_code(e)
             if settled:
                 # The task closed or moved on server-side: nothing is left to deliver.
@@ -176,8 +204,8 @@ class AG2SpaceResultProvider:
             self._dead.move_to_end(rid)
             while len(self._dead) > DEAD_MEMORY_LIMIT:
                 self._dead.popitem(last=False)
-            raise ProviderRefused(
-                f"broker dead-lettered {item_id} after accepting it: {reason}")
+            raise ProviderBoundedRefused(
+                f"broker dead-lettered {item_id} after accepting it: {reason}", DEAD_LETTER_ATTEMPTS)
         if status == "delivered":
             self._dead.pop(rid, None)
             return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED,
@@ -185,10 +213,10 @@ class AG2SpaceResultProvider:
         if rid in self._dead:
             # Known non-delivery stays known: an unreadable or non-terminal poll after a
             # readable send failure is not evidence the broker sent it.
-            raise ProviderRefused(
+            raise ProviderBoundedRefused(
                 f"broker dead-lettered {item_id} earlier and has not reported it delivered "
                 f"since: {self._dead[rid]} (latest read: "
-                f"{(status + ('/' + reason if reason else '')) or 'unreadable'})")
+                f"{(status + ('/' + reason if reason else '')) or 'unreadable'})", DEAD_LETTER_ATTEMPTS)
         return DeliveryReceipt(
             outcome=DeliveryOutcome.CONFIRMED, provider_ref=ref,
             detail=(f"delivery unconfirmed ({status or 'unsettled'})"
@@ -219,10 +247,41 @@ def room_refused_sender(e: urllib.error.HTTPError) -> bool:
     return is_room_membership_refusal(e.code, buffered.getvalue())
 
 
-def _never_connected(exc: BaseException) -> bool:
+def never_connected(exc: BaseException) -> bool:
     """A failure urllib can only raise before the request was written: no connection was made."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
+class AG2SpaceRoomFileProvider:
+    """Uploads one file into a room through the injected `upload(room, path) -> (ok, reason)`. The server gives every
+    upload a new event and recognises no repeat, so one that may have landed is never sent again."""
+
+    capabilities = ProviderCapabilities(reconcile_capable=False, idempotent_send=False)
+
+    def __init__(self, upload: "Callable[[str, str], tuple[bool, str]]", nothing_sent: "tuple[str, ...]", unclear: str):
+        self._upload, self._nothing_sent, self._unclear = upload, nothing_sent, unclear
+
+    def deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
+        try:
+            file = json.loads(payload.decode("utf-8"))
+            room, path = file["room_id"], file["path"]
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
+            raise ProviderPermanentRefused(f"malformed file item {item_id}: {e}") from e
+        try:
+            ok, reason = self._upload(room, path)
+        except Exception as e:  # noqa: BLE001 — the request may have left, whatever broke while its answer was read
+            raise ProviderIndeterminate(f"upload of {item_id} broke: {type(e).__name__}") from e
+        if ok:
+            return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED, destination=room)
+        if reason in self._nothing_sent:
+            raise ProviderRefused(reason)
+        if reason == self._unclear:
+            raise ProviderIndeterminate(reason)
+        raise ProviderPermanentRefused(reason, reason=f"refused: {reason}")
+
+    def reconcile(self, attempt: DeliveryAttempt) -> Optional[DeliveryReceipt]:
+        return None
 
 
 class AG2SpaceRoomMessageProvider:
@@ -233,12 +292,23 @@ class AG2SpaceRoomMessageProvider:
     capabilities = ProviderCapabilities(reconcile_capable=False, idempotent_send=False)
 
     def __init__(self, send: Callable[..., dict],
-                 record_receipt: Callable[[str, str], None]):
+                 record_receipt: Callable[[str, str], None],
+                 repeats_dropped: "Callable[[str], bool] | None" = None):
         self._send = send
         self._record_receipt = record_receipt
+        # item id -> whether the gateway drops a repeat of it under the same key; None: for no item.
+        self._repeats_dropped = repeats_dropped
 
     def deliver(self, item_id: str, payload: bytes,
                 idempotency_key: str) -> DeliveryReceipt:
+        try:
+            return self._deliver(item_id, payload, idempotency_key)
+        except ProviderIndeterminate as e:
+            if self._repeats_dropped is None or not self._repeats_dropped(item_id):
+                raise
+            raise ProviderRefused(f"{e}; sent again under the same key") from e
+
+    def _deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
         try:
             message = json.loads(payload.decode("utf-8"))
             room, body = message["room_id"], message["body"]
@@ -263,7 +333,7 @@ class AG2SpaceRoomMessageProvider:
                 raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
             raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
-            if _never_connected(e):
+            if never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
         if room_response_refused(resp):

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import types
@@ -110,7 +111,7 @@ class GateTests(unittest.TestCase):
 
     def test_degrade_reasons(self):
         self.assertIn("unimplemented", _gateway.degrade_reason(404))
-        self.assertIn("not a joined member", _gateway.degrade_reason(403))
+        self.assertEqual(_gateway.degrade_reason(403), "refused (403); the server gave no reason")
         self.assertIn("HTTP 500", _gateway.degrade_reason(500))
 
 
@@ -527,7 +528,7 @@ class ReactTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rc, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
 
 
 # ----- join ----- #
@@ -557,7 +558,7 @@ class JoinTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(jn, "http_json", side_effect=err):
-            self.assertIn("not a joined member", jn.join_room(ROOM, HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", jn.join_room(ROOM, HS, gate=None)["reason"])
 
 
 # ----- unified CLI ----- #
@@ -640,11 +641,11 @@ class GatewayTokenOnboardingTests(EnvCase):
         self.assertEqual(headers["Authorization"], "Bearer baresecret")
 
     def test_degrade_reason_distinguishes_401_from_403(self):
-        # 401 = auth failure (bad bearer), 403 = real non-member. Keeping them
-        # distinct is what stops a token bug being misread as "not a member".
+        # 401 = auth failure (bad bearer), 403 = a refusal of any kind. Neither
+        # alone says anything about membership.
         self.assertIn("auth", _gateway.degrade_reason(401).lower())
         self.assertNotIn("member", _gateway.degrade_reason(401).lower())
-        self.assertIn("member", _gateway.degrade_reason(403).lower())
+        self.assertNotIn("member", _gateway.degrade_reason(403).lower())
 
 
 class OutboxAllowlistTests(EnvCase):
@@ -916,6 +917,36 @@ class MentionBodyTests(EnvCase):
     def test_empty_message_is_bare_mxid(self):
         self.assertEqual(mn.build_body("@x:hs", ""), "@x:hs")
 
+    def test_a_message_that_already_starts_with_the_member_is_not_tagged_twice(self):
+        me, other = "@dot.agent:hs.example", "@ann:hs.example"
+        to = "https://matrix.to/" + f"#/{me}"
+        for text in (f"{me} please look", f"{me}: please look", f"{me}, please look", f"{me} \u2014 please look", f"{me} \u2013 please look",
+                     f"{me} - please look", f"{me}\uff0cplease look", me, f"{me}:", f"  {me}\nplease look", f"{me.upper()} please look",
+                     f"[Dot]({to}) please look", f"[Dot]({to}): please look", f"[Dot]({me}), please look",
+                     f"[Dot]({to.replace('@', '%40')}) \u2014 please look", f"[Dot]({to}?via=hs.example) please look",
+                     f"{me} {other} please look", f"{other}, {me} please look", "[Ann](https://matrix.to/" + f"#/{other}) {me}: please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), text.strip(), "as written")
+        for text in ("please look", f"{other} please look", f"[Dot]({to.replace(me, other)}) please look", f"please ask {me}",
+                     f"{me}.org please look", f"{me}:8448 please look", f"{me}-2 please look", f"x{me} please look", "@dot.agent please look",
+                     f"[{me}](https://example.org/x) please look", f"[Dot](https://example.org/{me}) please look", f"({me}) please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), f"{me} \u2014 {text}")
+
+    def test_a_link_that_never_closes_is_read_in_one_pass(self):
+        for opened in ("[a](", "[a](https://matrix.to/" + "#/", "[a](@x:hs?"):
+            text, began = opened + "@" * 50000, time.process_time()
+            self.assertEqual(mn.build_body("@peer:hs", text), f"@peer:hs \u2014 {text}")
+            self.assertLess(time.process_time() - began, 1, opened)
+
+    def test_a_message_kept_as_written_still_names_the_member_in_the_mention_data(self):
+        for text, body in (("@peer:hs review it", "@peer:hs review it"), ("@other:hs review it", "@peer:hs \u2014 @other:hs review it")):
+            sent = []
+            with mock.patch.object(mn, "http_json", lambda m, u, h, p=None, **k: sent.append(p) or (200, {"ok": True, "event_id": "$e"})), \
+                    mock.patch.object(mn, "gateway", lambda *a, **k: ("https://gw.example", {})), mock.patch.object(mn, "account_refusal", lambda *a: None):
+                self.assertTrue(mn.mention("@peer:hs", text, "!r:hs", "@me:hs", agents=[])["ok"])
+            self.assertEqual([(p["body"], p["mentions"]) for p in sent], [(body, ["@peer:hs"])])
+
     def test_ambiguous_handle_does_not_post(self):
         # mention() must refuse to post on an ambiguous handle (never mention the
         # wrong agent) — returns ok:false + candidates, no network touched.
@@ -979,7 +1010,7 @@ class RoomsTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rm, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rm.joined_rooms(HS)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rm.joined_rooms(HS)["reason"])
 
 
 # ----- events: subscription ops (#184) ----- #
@@ -1045,7 +1076,7 @@ class EventsSubscribeTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(ev, "http_json", side_effect=err):
-            self.assertIn("not a joined member",
+            self.assertIn("refused (403); the server gave no reason",
                           ev.subscribe(ROOM, ["message.created"], agent_mxid=HS, gate=None)["reason"])
 
 
@@ -1869,7 +1900,7 @@ class DegradeReasonFromTests(unittest.TestCase):
 
     def test_403_appends_the_servers_reason(self):
         r = _gateway.degrade_reason_from(self._err(403, '{"error": "permission denied: platform grant events.subscribe missing"}'))
-        self.assertIn("not a joined member", r)
+        self.assertTrue(r.startswith("refused (403)"), r)
         self.assertIn("events.subscribe missing", r)
 
     def test_401_appends_too_and_keeps_the_token_diagnosis(self):

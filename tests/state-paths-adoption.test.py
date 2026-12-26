@@ -152,9 +152,17 @@ ALLOWLIST = {
     "src/core_lineage.py",
     # roster_membership's "state" is a roster row's field name, not a path; it reads no file.
     "src/roster_membership.py",
+    # work-request-rules' "notes" is a word in a spoken-request word list, not a path.
+    "src/work-request-rules.ts",
     # the seat's host declaration: "results" and "state" are its JSON keys, and every
     # directory is the absolute path the launcher wrote there; it resolves no workspace.
     "src/agent/codex/app-server/supervised_host.py",
+    # proactive_routing never resolves the workspace: tasks/ is beside the state folder of the
+    # activity file its caller names; vendored where src/ (the resolver) is not importable.
+    "src/proactive_routing.py",
+    # watched_tasks never resolves the workspace: its folders are the caller's, or those around the
+    # task file its caller names; vendored where src/ (the resolver) is not importable.
+    "src/watched_tasks.py",
     # task_lookup never resolves the workspace: it takes it from its caller and the
     # folders from connections.task_home ("tasks"/"results" are that dict's keys).
     "src/task_lookup.py",

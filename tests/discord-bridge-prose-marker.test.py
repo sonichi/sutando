@@ -37,6 +37,9 @@ def test_no_send_sites_for_file_not_found_remain_in_discord():
     bad_patterns = [
         '.send(f"(file not found: ',
         ".send(f'(file not found: ",
+        '_say(channel, f"(file not found: ',
+        '_ch, f"(file not found: ',
+        '_put(f"(file not found: ',
     ]
     for pat in bad_patterns:
         assert pat not in SRC_DISCORD, (
@@ -67,7 +70,7 @@ def test_file_not_allowed_still_surfaces_to_user():
     to the user. It's a security signal (someone's trying to exfil a
     file outside the allowlist) and silencing it would degrade
     operator + user awareness."""
-    assert '.send(f"(file not allowed: ' in SRC_DISCORD, (
+    assert '_say(channel, f"(file not allowed: ' in SRC_DISCORD, (
         "(file not allowed: ...) warning was removed too — that's a "
         "security signal and must stay user-visible"
     )

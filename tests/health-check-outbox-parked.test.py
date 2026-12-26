@@ -107,6 +107,17 @@ class OutboxParkedProbe(unittest.TestCase):
                                            "reason": "max-attempts", "payload": payload})
         return root
 
+    def test_a_parked_reply_whose_task_was_closed_since_is_not_reported(self):
+        self._reply("task-closed", "PARKED", payload="{}")
+        self._reply("task-closed.lease-close", "DELIVERED")
+        self.assertEqual(self.hc.check_outbox_parked(self.ws)["status"], "ok")
+        self._reply("task-closed.lease-close", "READY")
+        self.assertIn("task-closed", self.hc.check_outbox_parked(self.ws)["detail"])
+
+    def test_a_file_that_did_not_go_out_with_its_answer_is_no_lost_reply(self):
+        self._reply("file~task-1~a~b", "PARKED", payload="{}", root_name=".outbox-result-files")
+        self.assertEqual(self.hc.check_outbox_parked(self.ws)["status"], "ok")
+
     def test_a_parked_reply_whose_body_is_gone_says_re_send_not_requeue(self):
         self._reply("task-gone", "PARKED")
         r = self.hc.check_outbox_parked(self.ws)
