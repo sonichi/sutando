@@ -2427,7 +2427,8 @@ def main():
             stands = verdict == "escalate" and kind == sag.KIND
             agents_room_notice.account_question(workspace, a.seat, asked=(
                 (True if account_card and not account_acted and not account_card.get("retrying") else None) if stands
-                else False if verdict == "resolve" and state in ("running", "idle-ready") else None))
+                else False if verdict == "resolve" and state in ("running", "idle-ready") else None),
+                serving=gateway_alive(a.app_data, state_dir) is not False)
         if a.once:
             return
         _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)

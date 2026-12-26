@@ -90,7 +90,7 @@ The room where you and your agents talk, by its id. Set it once on each computer
 { "bridges": { "agents_room": "!your-room:example.org" } }
 ```
 
-Empty by default. While a session stands at Claude Code's question which account to go on with, and I can't answer it, you get a card as before; with a room set, one plain line there says so too, and one more when it is over. The line names no account and no address. If no bridge takes it within 15 minutes it is withdrawn, not queued. The one reader is `resolve_agents_room()` in `src/sutando_config.py`.
+Empty by default. While a session stands at Claude Code's question which account to go on with, and I can't answer it, you get a card as before; with a room set, one plain line there says so too, for all sessions of the computer together, and one more when the last of them is through. The line names no account and no address, and says that only you can choose. No bridge posts it later than 15 minutes after it was written; it is tried once more when the bridge is back and the question still stands. The one reader is `resolve_agents_room()` in `src/sutando_config.py`.
 
 ## Verified digests in Team results (`SUTANDO_VERIFIED_DIGEST_SOURCES`)
 
