@@ -55,6 +55,14 @@ const OTHER_ACCOUNT_RE = /\bbelongs to another account\b/i
 const ACCOUNT_KIND = 'session-account'
 /** A task whose turns only ever answer in words is announced again so many times, then left where it is. */
 const WORDS_ONLY_AGAIN = 3
+/** A line the person typed during a turn starts a turn of its own this soon after it, or was taken into that turn. */
+const QUEUED_LINE_MS = 2_000
+/** How often our line for the person is tried again while something stands in the input box. */
+const GO_ON_AGAIN_MS = 10_000
+// $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
+const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending >/dev/null 2>&1; echo "rc=$?"'
+// The sender's exits after which the line may stand in the box or have been sent: never typed a second time.
+const GO_ON_UNSURE = new Set(['9', '10', '125'])
 /** How near to the end of a stopped turn our own Escape must have gone out to be the one that stopped it. */
 const OWN_STOP_MS = 10_000
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
@@ -370,6 +378,10 @@ export class TaskWatch {
   private holdOn = false
   private origin: string | undefined
   private personSpoke = false
+  // A turn was stopped, and no turn of the person's own has started since: the engine takes no plugin input.
+  private stopSeen = false
+  // The person typed during a turn after that Stop. The engine counts only input that starts a turn (goOnForPerson).
+  private askedMidTurn = false
   private probing = false
   private bounced = false
   private stillNoted = false
@@ -391,7 +403,9 @@ export class TaskWatch {
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
   promptSubmitted(origin: string | undefined): void {
     this.origin = origin
-    if (this.paused && origin !== undefined && PERSON_ORIGINS.has(origin)) this.personSpoke = true
+    if (origin === undefined || !PERSON_ORIGINS.has(origin)) return
+    if (this.turnRunning) this.askedMidTurn ||= this.paused || this.stopSeen
+    else if (this.paused) this.personSpoke = true
   }
 
   // turn.start and turn.complete also fire for each subagent's loop, with its `agentId`; only the main
@@ -400,6 +414,7 @@ export class TaskWatch {
     if (agentId !== undefined) return
     if (this.paused) this.lift(this.origin)
     this.turnBy = this.origin
+    if (this.origin !== undefined && PERSON_ORIGINS.has(this.origin)) this.stopSeen = this.askedMidTurn = false
     this.ownStop = false
     this.origin = undefined
     this.turnRunning = true
@@ -431,9 +446,13 @@ export class TaskWatch {
       if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
     this.turnBy = undefined
-    if (how.reason === 'aborted') detach(this.noteOwnStop())
+    if (how.reason === 'aborted') {
+      this.stopSeen = true
+      this.askedMidTurn = false         // stopped again, after what they typed
+      detach(this.noteOwnStop())
+    }
+    if (this.paused && this.askedMidTurn) detach(this.goOnForPerson())
     this.turnText = ''
-    if (this.paused && this.personSpoke) this.lift('composer')
     this.requeueNoticed()
     for (const wake of this.idleWaiters.splice(0)) wake()
   }
@@ -452,6 +471,7 @@ export class TaskWatch {
     this.stillNoted = false
     this.note(`a Stop stands (${why}): holding announcements, no submit until the person sends input`)
     this.showWaiting()
+    if (this.askedMidTurn && !this.turnRunning) detach(this.goOnForPerson())
     if (this.holdOn) return
     this.holdOn = true
     detach(this.watchHold(++this.holdId))
@@ -481,6 +501,45 @@ export class TaskWatch {
     }
     this.probing = true
     this.note(`a main turn not attested as the person's (${origin ?? 'no origin'}): trying the ${n} held task(s) once when it ends`)
+  }
+
+  /**
+   * The person typed during a turn while a Stop stood, and the turn took the line in: for the engine nobody has sent
+   * input, so it goes on refusing. They asked to go on, so the next held announcement is typed for them through the
+   * shared sender, never over text that stands there; as input of its own it ends the Stop, and lift does the rest.
+   */
+  private async goOnForPerson(): Promise<void> {
+    const turns = this.mainTurns
+    const over = () => this.stopped || !this.paused || this.turnRunning || this.mainTurns !== turns || !this.askedMidTurn
+    await this.host.sleep(QUEUED_LINE_MS)
+    if (over()) return                  // it started a turn of its own
+    this.origin = undefined
+    const socket = (await this.host.run(['printenv', 'TMUX']))?.trim().split(',')[0]
+    const pane = (await this.host.run(['printenv', 'TMUX_PANE']))?.trim()
+    let last: string | null = null
+    for (;;) {
+      const held = this.ann.names()
+      const left = held.length ? await this.stillPending(held.map((n) => `TASK_FILE: ${n}`).join('\n')) : null
+      if (over()) return
+      if (left === null) {
+        // Nothing to type: they asked to go on, so no hold is left; the next task that is refused comes back here.
+        this.ann.take()
+        this.paused = false
+        this.started()
+        this.stopSeen = this.askedMidTurn = true
+        return
+      }
+      const name = taskNames(left)[0]
+      const out = socket && pane
+        ? await this.host.run(['bash', '-c', GO_ON_SH, 'bash', `${this.repo}/scripts/tmux-send-line.sh`, socket, pane, `TASK_FILE: ${name}`], 60_000) : null
+      const rc = out === null ? null : /rc=(\d+)\s*$/.exec(out)?.[1] ?? null
+      if (rc !== last || rc === null) this.note(`the person typed during a turn, which the engine does not count: typing ${name} for them (${rc === null ? 'not possible here' : `exit ${rc}`})`)
+      last = rc
+      if (rc === '0') return
+      if (!over()) this.host.status(`${this.ann.count()} waiting — type once more to resume`)
+      if (rc === null || GO_ON_UNSURE.has(rc)) return
+      await this.host.sleep(GO_ON_AGAIN_MS)
+    }
   }
 
   /**
@@ -750,6 +809,7 @@ export class TaskWatch {
   /** Submits start turns again, so no Stop stands: the wait is over and its status line goes. */
   private started(): void {
     this.endHold()
+    this.stopSeen = this.askedMidTurn = false
     this.givenUp = false
     this.unstarted = 0
     if (this.paused || !this.shown) return

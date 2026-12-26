@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; noTmux?: boolean } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -96,6 +96,8 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   const publishes: string[][] = []
   const names: string[][] = []
   const outcomes = [...(opts.publishOutcomes ?? [])]
+  const typed: string[] = []
+  const exits = [...(opts.senderExits ?? [])]
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const refuse = (n: number) => { rejects = n }
@@ -110,6 +112,21 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
         return state.screen === undefined || opts.monitorDead || !new RegExp(argv[2]).test(line) ? null : '4242\n'
       }
+      if (argv[4] === '/repo/scripts/tmux-send-line.sh') {
+        expect(argv.slice(5, 7)).toEqual(['/tmp/t.sock', '%3'])
+        const rc = exits.length ? exits.shift()! : '0'
+        typed.push(argv[7])
+        if (rc !== '0') return rc === null ? null : `rc=${rc}\n`
+        // Input of its own: the engine lets go of the Stop, and a turn runs with it.
+        w.promptSubmitted('composer')
+        w.turnStart(undefined, argv[7])
+        w.toolBegan(); w.toolEnded()
+        dispositions[argv[7].replace('TASK_FILE: ', '')] = 'answered'
+        w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+        void w.flush()
+        return 'rc=0\n'
+      }
+      if (opts.noTmux && argv[1]?.startsWith('TMUX')) return null
       if (argv[0] === 'printenv' && argv[1].startsWith('TMUX')) return argv[1] === 'TMUX' ? '/tmp/t.sock,77,0\n' : '%3\n'
       if (argv[0] === 'rm' || argv[0] === 'cat' && argv[1].includes('/stop-interrupts/')) {
         expect(argv[1]).toBe(`${ws}/state/stop-interrupts/own-stop.77-3.json`)
@@ -183,7 +200,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, host, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse, state, delays }
+  return { w, done, host, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse, state, delays, typed }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -715,6 +732,145 @@ function personResumes(h: ReturnType<typeof setup>) {
   h.w.turnIdle()
   void h.w.flush()
 }
+
+// A machine turn runs while a Stop stands and task-1 is held; the person types into it. `end`: how that turn ends.
+async function typesDuringATurn(h: ReturnType<typeof setup>, end: { reason?: string; answer?: string } = { reason: 'completed', answer: 'ok' }) {
+  await holdOne(h)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.promptSubmitted('task-notification')
+  h.w.turnStart(undefined, 'a background command ended')
+  h.w.promptSubmitted('composer')
+  await h.clock.advance(20_000)
+  h.w.turnIdle(undefined, end)
+  void h.w.flush()
+}
+
+test('stop, the person types during a running turn, the turn ends: the next task goes out, and nobody types twice', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await typesDuringATurn(h)
+  expect(trailOf(h).join(' ')).not.toContain('the Stop is over')
+  expect(h.typed).toEqual([])
+  await h.clock.advance(60_000)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+  expect(h.submitted).toEqual(['TASK_FILE: task-2.txt'])
+  expect(h.statuses[h.statuses.length - 1]).toBe(undefined)
+  await h.clock.advance(3_600_000)
+  expect(h.typed.length).toBe(1)
+  expect(h.publishes).toEqual([])
+})
+
+test('a line that waited behind the turn starts one of its own: it ends the Stop, and nothing is typed for the person', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await typesDuringATurn(h)
+  await h.clock.advance(1_000)
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(60_000)
+  expect(h.typed).toEqual([])
+  expect(taskNames(h.submitted.join('\n'))).toEqual(['task-1.txt', 'task-2.txt'])
+})
+
+test('the Stop shows only at the first refusal, after the person typed into the next turn: the task still goes out', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'the long job')
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.promptSubmitted('task-notification')
+  h.w.turnStart(undefined, 'a background command ended')
+  h.w.promptSubmitted('composer')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(2_000)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(60_000)
+  expect(h.attempts.length).toBe(1)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+})
+
+test('the refusal arrives while that turn still runs and ends a second later: one line is typed, not two', async () => {
+  const h = setup({ dropSubmits: 1, submitDelays: [3_000], senderExits: ['5'] })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'the long job')
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+  h.w.promptSubmitted('task-notification')
+  h.w.turnStart(undefined, 'a background command ended')
+  h.w.promptSubmitted('composer')
+  await h.clock.advance(2_500)
+  expect(trailOf(h).join(' ')).toContain('a Stop stands')
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(8_000)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+  await h.clock.advance(60_000)
+  expect(h.typed.length).toBe(2)
+})
+
+test('nobody typed after the Stop, or they stopped again after it: nothing is typed for them', async () => {
+  const again = setup({ dropSubmits: 1 })
+  await typesDuringATurn(again, { reason: 'aborted', answer: '' })
+  await again.clock.advance(200_000)
+  expect(again.typed).toEqual([])
+  const before = setup({ dropSubmits: 1 })
+  await before.clock.advance(0)
+  before.w.turnStart(undefined, 'the long job')
+  before.w.promptSubmitted('composer')                 // typed before the Stop
+  before.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  before.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await before.clock.advance(5_000)
+  before.w.promptSubmitted('task-notification')
+  before.w.turnStart(undefined, 'a background command ended')
+  before.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void before.w.flush()
+  await before.clock.advance(200_000)
+  expect(before.typed).toEqual([])
+  expect(before.submitted).toEqual([])
+})
+
+test('text in the box is left alone and the line tried again; the hint asks to type once more', async () => {
+  const h = setup({ dropSubmits: 1, senderExits: ['5', '5'] })
+  await typesDuringATurn(h)
+  await h.clock.advance(5_000)
+  expect(h.typed.length).toBe(1)
+  expect(h.statuses[h.statuses.length - 1]).toBe('2 waiting — type once more to resume')
+  await h.clock.advance(60_000)
+  expect(h.typed.length).toBe(3)
+  expect(taskNames(h.submitted.join('\n'))).toEqual(['task-2.txt'])
+})
+
+test('a line that may stand in the box, or a session outside tmux: typed once at most, and the hint asks to type once more', async () => {
+  for (const opts of [{ senderExits: ['9'] }, { senderExits: ['10'] }, { senderExits: ['125'] }, { senderExits: [null] }, { noTmux: true }]) {
+    const h = setup({ dropSubmits: 1, ...opts })
+    await typesDuringATurn(h)
+    await h.clock.advance(200_000)
+    expect(h.typed.length).toBe('noTmux' in opts ? 0 : 1)
+    expect(h.statuses[h.statuses.length - 1]).toBe('2 waiting — type once more to resume')
+    personResumes(h)
+    await h.clock.advance(60_000)
+    expect(taskNames(h.submitted.join('\n'))).toEqual(['task-1.txt', 'task-2.txt'])
+  }
+})
+
+test('the running turn answered every held task: the hold ends, and a later task still gets through the Stop', async () => {
+  const h = setup({ dropSubmits: 2 })
+  await holdOne(h)
+  h.w.promptSubmitted('task-notification')
+  h.w.turnStart(undefined, 'a background command ended')
+  h.w.promptSubmitted('composer')
+  h.dispositions['task-1.txt'] = 'answered'
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(400_000)
+  expect(h.typed).toEqual([])
+  expect(h.publishes).toEqual([])
+  expect(h.statuses[h.statuses.length - 1]).toBe(undefined)
+  h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  expect(h.typed).toEqual(['TASK_FILE: task-3.txt'])
+})
 
 // Our turn on task-1 is stopped before its first tool call; `mark` is what stop_interrupt.py left, if it was that.
 async function stopped(h: ReturnType<typeof setup>, mark?: Record<string, unknown>) {
