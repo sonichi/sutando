@@ -184,6 +184,19 @@ class VaultPushLag(unittest.TestCase):
         self.push("other/ffffff")
         self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
 
+    def test_an_unreadable_history_is_not_read_as_never_backed_up(self):
+        self.install_job(loaded=False)
+        ref = self.ws / ".git" / "refs" / "remotes" / "origin" / "host" / "me" / "abc123"
+        head = self.ws / ".git" / "HEAD"
+        good = {ref: ref.read_text(), head: head.read_text()}
+        for broken in (ref, head):
+            broken.write_text("broken")
+            got = self.run_check(SHIPPED)
+            self.assertEqual(got["status"], "ok")
+            self.assertIn("could not be read whether this computer backed up before", got["detail"])
+            broken.write_text(good[broken])
+        self.assertEqual(self.run_check(SHIPPED)["status"], "warn")
+
     def test_the_supported_uninstall_after_a_past_backup_is_ok(self):
         plist = self.install_job(loaded=False)
         self.assertEqual(self.run_check(SHIPPED)["status"], "warn")

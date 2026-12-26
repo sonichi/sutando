@@ -2956,18 +2956,38 @@ def _own_vault_branch() -> str:
     return f"{_host_label()}/{ws_id}"
 
 
-def _vault_job_stopped(vault: dict, job: str) -> "str | None":
-    """An installed job launchd does not have, on a host that never opted out: None when that
-    is no sign of a stopped backup. The evidence of a past backup is this host's own branch on
+def _backed_up_before() -> "bool | None":
+    """Whether this host has a branch of its own on the vault; None when that could not be read."""
+    if not (WORKSPACE_DIR / ".git").exists():
+        return False
+    try:
+        out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), "for-each-ref", "--format=%(refname)",
+                              f"refs/remotes/origin/host/{_host_label()}/"], capture_output=True, text=True,
+                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.stdout.strip():
+        return True
+    # git exits 0 and only warns when it skips a ref it cannot read.
+    return None if out.returncode or out.stderr.strip() else False
+
+
+def _vault_job_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
+    """(status, detail) for an installed job launchd does not have, on a host that never opted
+    out; None when that is no sign of a stopped backup. The evidence of a past backup is this host's own branch on
     the vault, never the job."""
     if job != "not-loaded" or vault.get("_opted_out"):
         return None
     if vault.get("enabled"):
-        return ("backup is switched on, but its job is installed and not loaded, so nothing is backed up; "
-                "run bash scripts/install-workspace-sync.sh to start it")
-    if _vault_git("rev-parse", "--verify", "-q", f"refs/remotes/origin/host/{_own_vault_branch()}"):
-        return ("backup job is not active on a computer that backed up before. If that is intended, switch it off "
-                "with the supported uninstall command: bash scripts/install-workspace-sync.sh --uninstall")
+        return ("warn", "backup is switched on, but its job is installed and not loaded, so nothing is backed up; "
+                        "run bash scripts/install-workspace-sync.sh to start it")
+    before = _backed_up_before()
+    if before:
+        return ("warn", "backup job is not active on a computer that backed up before. If that is intended, switch it off "
+                        "with the supported uninstall command: bash scripts/install-workspace-sync.sh --uninstall")
+    if before is None:
+        return ("ok", "a backup job is installed but not loaded, and it could not be read whether this "
+                      "computer backed up before")
     return None
 
 
@@ -3019,7 +3039,7 @@ def check_memory_sync() -> dict:
     scheduled = job == "on"
     stopped = _vault_job_stopped(vault, job)
     if stopped:
-        return {"name": name, "status": "warn", "detail": stopped}
+        return {"name": name, "status": stopped[0], "detail": stopped[1]}
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
