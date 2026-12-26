@@ -2937,7 +2937,7 @@ def _vault_intercept_fns():
     return _VAULT_INTERCEPT_FNS
 
 
-_VAULT_UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+_VAULT_UNAVAILABLE = vault_set_grammar.UNAVAILABLE
 
 
 def _local_redact_vault_set(text: str) -> str:
@@ -8652,12 +8652,6 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
-# What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
-# cleaning a cleaned text again changes nothing.
-_VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
-    _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
-
-
 # The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
 _CREDENTIAL_MIN = 20
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}").fullmatch
@@ -8694,8 +8688,7 @@ def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text
-    parts = _VAULT_PLACEHOLDER_RE.split(text)
-    return "".join(part if n % 2 or not part else _redact_quoted(part, found) for n, part in enumerate(parts))
+    return _redact_quoted(text, found)
 
 
 def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
@@ -8746,7 +8739,7 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
 
 
 # A re-sent copy never stores: a late store could put an old value over a newer one.
-_RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
+_RESENT_VAULT = vault_set_grammar.RESENT
 
 
 def _sealed_click_only(task: dict) -> dict:

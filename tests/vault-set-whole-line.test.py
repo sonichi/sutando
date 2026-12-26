@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parent.parent
 MARK = "zq"
 OWNER_ONLY = {"telegram"}  # everyone Telegram lets in is the owner
 
-# Not one word and not one quoted text: refused, and gone with the rest of its line.
+# In neither accepted form (one word, or one quoted text, alone on the line): refused, and all after it goes.
 REFUSED = {
     "a name with a space": "vault set MY KEY zqhunter2",
     "a quoted name with a space": 'vault set "MY KEY" zqhunter2',
@@ -49,7 +49,34 @@ REFUSED = {
     "a zero-width space": "vault​set KEY zqhunter2​zqtail",
     "an equals sign": "vault set KEY = zqone zqtwo",
     "a private key": "vault set KEY -----BEGIN PRIVATE KEY-----\nzqAAAA\nzqBBBB\n-----END PRIVATE KEY-----",
-    "after other words": "please vault set key zqhunter2 zqtail",
+    "after other words": "please vault set thing zqhunter2 zqtail",
+    "words after a quoted text": 'vault set KEY "zqabc" and zqmore',
+    "JSON in quotes": 'vault set KEY "{"a": "zqone",\n"b": "zqtwo",\n"c": "zqthree"\n}"',
+    "JSON in single quotes": "vault set KEY '{\"a\": \"it's zqone\",\n\"b\": \"zqtwo\"\n}'",
+    "JSON without quotes": 'vault set KEY {\n"a": "zqone",\n"b": "zqtwo"\n}',
+    "JSON on one line": 'vault set KEY {"a":"zqone"}',
+    "a list": "vault set KEY [\nzqone\n]",
+    "a text closed by its own apostrophe": "vault set KEY \u2018zqit\u2019s one\nzqtwo\u2019",
+    "one word a line": "vault set KEY zqAAAA1\nzqBBBB2\nzqCCCC3",
+    "a quote closed too early": 'vault set KEY "zqone"\nzqtwo"',
+    "bold": "**vault set** KEY zqone",
+    "one star": "*vault set* KEY zqone",
+    "underscores": "__vault set__ KEY zqone",
+    "struck out": "~~vault set~~ KEY zqone",
+    "as code": "`vault set` KEY zqone",
+    "hidden": "||vault set KEY zqone zqtwo||",
+    "a colon": "vault set: KEY zqone",
+    "a list item": "1. vault set KEY zqone zqtwo",
+    "a password in a sentence": "please vault set password zqcorrect zqhorse",
+    "my password in a sentence": "please vault set my password zqcorrect zqhorse",
+    "no name, one word": "vault set zqhunter2",
+    "no name, an equals sign": "vault set = zqhunter2",
+    "behind an answer of ours": "vault set KEY [STORED-IN-KEYCHAIN] zqnew",
+    "behind something like one": "vault set KEY [vault: ] zqnew",
+    "a zero-width joiner": "vault set\u200cKEY zqone zqtwo",
+    "a soft hyphen": "vault set\u00adKEY zqone zqtwo",
+    "a direction mark": "vault\u200fset KEY zqone zqtwo",
+    "a blank letter": "vault set KEY\u3164zqone zqtwo",
 }
 # One quoted text, so stored as typed.
 STORED = {
@@ -90,14 +117,15 @@ class EveryBridge(unittest.TestCase):
         for name in chat.BRIDGES:
             for case, text in REFUSED.items():
                 with self.subTest(bridge=name, case=case):
-                    self.nothing_left(name, Message(f"first line\n{text}"), ["first line", "VAULT-NOT-STORED", "in quotes"])
+                    task = self.nothing_left(name, Message(f"first line\n{text}\nzqlast line"), ["first line", grammar.COMPUTER])
+                    self.assertTrue("VAULT-NOT-STORED" in task or "NOT STORED" in task, task)
         self.assertEqual([p.name for p in chat.STORE.glob("item.*")], [])
 
     def test_the_same_from_someone_who_is_not_the_owner(self):
         for name in set(chat.BRIDGES) - OWNER_ONLY:
             for case, text in {**REFUSED, **{k: f"vault set KEY {v}" for k, (v, _) in STORED.items()}}.items():
                 with self.subTest(bridge=name, case=case):
-                    self.nothing_left(name, Message(text, owner=False), ["non-owner tier"])
+                    self.nothing_left(name, Message(f"{text}\nzqlast line", owner=False), ["non-owner tier"])
         self.assertEqual([p.name for p in chat.STORE.glob("item.*")], [])
 
     def test_a_quoted_value_is_stored_whole_and_leaves_nothing(self):
@@ -105,16 +133,18 @@ class EveryBridge(unittest.TestCase):
             for n, (case, (typed, value)) in enumerate(STORED.items()):
                 with self.subTest(bridge=name, case=case):
                     key = f"{name.upper().replace('-', '_')}_{n}"
-                    self.nothing_left(name, Message(f"vault set {key} {typed} and then restart"),
-                                      [f"vault set {key} [STORED-IN-KEYCHAIN] and then restart"])
+                    self.nothing_left(name, Message(f"vault set {key} {typed}\nand then restart"),
+                                      [f"vault set {key} [STORED-IN-KEYCHAIN]", "and then restart"])
                     self.assertEqual(held(key), value)
         self.forget()
 
-    def test_several_commands_each_lose_their_own_line_only(self):
+    def test_several_commands_are_each_handled_until_one_is_refused(self):
         for name in chat.BRIDGES:
-            text = 'vault set A_KEY zqone zqtwo\nkeep this\nvault set B_KEY "zqthree four"\nand this'
-            self.nothing_left(name, Message(text), ["keep this", "and this", "vault set B_KEY [STORED-IN-KEYCHAIN]"])
-        self.forget()
+            text = 'vault set A_KEY "zqone"\nkeep this\n`vault set B_KEY "zqtwo words".`\nand this\nvault set C_KEY zqa zqb\nvault set D_KEY "zqc"'
+            task = self.nothing_left(name, Message(text), ["keep this", "and this", "vault set A_KEY [STORED-IN-KEYCHAIN]",
+                                                          "vault set B_KEY [STORED-IN-KEYCHAIN]", "vault set C_KEY [VAULT-NOT-STORED]"])
+            self.assertEqual((held("A_KEY"), held("B_KEY"), held("D_KEY"), "D_KEY" in task), ("zqone", "zqtwo words", None, False))
+            self.forget()
 
     def test_a_sentence_that_mentions_the_command_stays(self):
         for name in chat.BRIDGES:
@@ -134,7 +164,7 @@ class EveryBridge(unittest.TestCase):
         for name in ("discord", "sspace", "sspace-package"):  # Slack and Telegram drop edits
             for case, text in REFUSED.items():
                 with self.subTest(bridge=name, case=case):
-                    self.nothing_left(name, Message(text, edited=True), ["VAULT-NOT-STORED"])
+                    self.nothing_left(name, Message(text, edited=True), ["vault set "])
 
     def test_a_store_that_cannot_be_started_is_answered_and_leaves_nothing(self):
         for name in chat.BRIDGES:
@@ -167,7 +197,7 @@ class EveryBridge(unittest.TestCase):
 class Grammar(unittest.TestCase):
     def test_cleaning_a_cleaned_text_changes_nothing(self):
         import vault_intercept
-        for text in [*REFUSED.values(), 'vault set K "a b" and more', "vault set KEY unknownvalue1"]:
+        for text in [*REFUSED.values(), 'vault set K "a b"\nand more', "vault set KEY unknownvalue1", 'vault set K ""']:
             with patch.object(vault_intercept, "_store_in_keychain"):
                 handled = vault_intercept.intercept_vault_commands(text)
                 again = vault_intercept.intercept_vault_commands(handled.text)
@@ -175,12 +205,25 @@ class Grammar(unittest.TestCase):
             for cleaned in (handled.text, grammar.redact_vault_commands(text)):
                 self.assertEqual(grammar.redact_vault_commands(cleaned), cleaned, text)
 
-    def test_only_a_sentence_of_plain_words_inside_a_line_is_a_mention(self):
-        for text in (MENTION, "can the vault set command replace one?", "how do I use vault set KEY"):
+    def test_only_a_sentence_of_plain_words_that_names_no_secret_is_a_mention(self):
+        for text in (MENTION, f"{MENTION}\nmy number is 5550100", "can the vault set command replace one?", "how do I use vault set KEY",
+                     "how does vault set work?\nThanks", "I ran vault_set_grammar.py", "is that a vault set", "read \U0001f468\u200d\U0001f4bb the vault set docs"):
             self.assertEqual(grammar.redact_vault_commands(text), text)
-        for text in ("vault set thing zqworks", "@bot vault set thing zqworks", "- vault set thing zqworks",
-                     "try vault set password zqhunter2", "try vault set password zqHuNtEr", "try vault set KEY zqword"):
+        for text in ("vault set thing zqworks", "@bot vault set thing zqworks", "- vault set thing zqworks", "user: vault set my zqwords",
+                     "try vault set thing zqhunter2", "try vault set thing zqHuNtEr", "try vault set KEY zqword", "try vault set thing\nzqhunter2",
+                     *(f"try vault set {name} zqplain zqwords" for name in ("password", "passphrase", "passcode", "pass", "pin", "secret", "token", "key", "code"))):
             self.assertNotIn(MARK, grammar.redact_vault_commands(text), text)
+
+    def test_formatting_closed_after_the_value_is_no_part_of_it(self):
+        for text, value in (("`vault set KEY zqword`", "zqword"), ("**vault set KEY zqword**", "zqword"), ('_vault set KEY "zqa b"_', "zqa b"),
+                            ("||vault set KEY zqword||", "zqword"), ("**`vault set KEY zqword`**", "zqword"), ("vault set KEY zqword*", "zqword*")):
+            seen = []
+            self.assertEqual(grammar.replace_commands(text, lambda c: seen.append(c) or "X"), "X", text)
+            self.assertEqual([(c.key, c.value) for c in seen], [("KEY", value)], text)
+
+    def test_a_name_that_may_be_the_value_is_not_said_back(self):
+        for text in ("vault set zqhunter2", "vault set zqhunter2 again", "vault set sk-zq1 now", "vault set \u201czqa b\u201d"):
+            self.assertIn("vault set [name] ", grammar.redact_vault_commands(text))
 
     def test_an_attached_file_on_the_line_stays_and_is_no_part_of_the_value(self):
         for file in ("[File attached: /tmp/a b.pdf]", "[Photo attached: /tmp/a.png]", "[remote-media: https://example.org/m/1 mime=image/png]"):

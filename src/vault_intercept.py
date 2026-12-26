@@ -26,8 +26,8 @@ Supported syntax (all case-insensitive):
     vault set KEY `value`         (backtick-quoted — backticks stripped)
     vault set KEY `value with spaces`  (backtick-quoted with spaces)
 
-Multiple commands in one message are all intercepted in a single pass. A value that is neither one word
-nor one quoted text is refused, and the whole rest of its line is removed (vault_set_grammar).
+Multiple commands in one message are all intercepted in a single pass. A command in neither accepted
+form is refused, and everything after it is removed (vault_set_grammar).
 
 `redact_vault_commands(text)` is the non-storing variant: it scrubs vault-set
 patterns from text without touching the Keychain.  Use it for non-owner-tier
@@ -45,7 +45,8 @@ import threading
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from vault_set_grammar import Command, replace_commands
+import vault_set_grammar as grammar
+from vault_set_grammar import Command, ToTheEnd, replace_commands
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
 
 _ACCOUNT = "sutando"
@@ -419,20 +420,20 @@ def intercept_vault_commands(text: str) -> InterceptResult:
     stored: list[str] = []
     failed: list[str] = []
 
-    def _replacer(command: Command) -> "str | None":
-        key, value, is_quoted = command.key, command.value, command.quoted
-        shown = key or "[name]"
-        if value is None and not command.mention:
+    def _replacer(command: Command) -> str:
+        key, value, is_quoted, shown = command.key, command.value, command.quoted, command.shown
+
+        def _refused(answer: str) -> str:
             failed.append(shown)
-            return (f"vault set {shown} [VAULT-NOT-STORED] [vault: nothing was stored, and everything after the name was "
-                    f"removed, because the value is not one word or one quoted text. AGENT: ask the owner to send "
-                    f"it again with the whole value in quotes; never repeat any of it]")
+            return ToTheEnd(f"vault set {shown} {answer}")
+
+        if value is None:
+            return _refused(grammar.UNREADABLE)
         if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            failed.append(key)
-            return f"vault set {key} [VAULT-EMPTY-VALUE]"
+            return _refused(grammar.EMPTY)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
-        # same: the scanner may have missed it. Only the grammar's `mention` is left alone.
+        # same: the scanner may have missed it.
         if not is_quoted:
             try:
                 from secret_scanner import DETECT_SECRETS_ACTIVE, install_hint, scan_secrets
@@ -443,8 +444,6 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                                            f"--break-system-packages if PEP 668 blocks it)")
             # Capability gate: the guarded import loads even when degraded,
             # so an ImportError gate would skip this refusal (yixuan, #3103).
-            if command.mention and not (DETECT_SECRETS_ACTIVE and value and scan_secrets(value)):
-                return None
             if not DETECT_SECRETS_ACTIVE:
                 # detect-secrets (the FP backstop) isn't installed. The vault-set
                 # regex is DELIBERATELY loose — it matches `vault set K V` anywhere,
@@ -465,7 +464,6 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                     f"store immediately; see the task text for the install command.",
                     flush=True,
                 )
-                failed.append(key)
                 # The install hint must name THIS interpreter (sys.executable),
                 # not a bare `python3`: the bridges are launched with whichever
                 # interpreter had their client library (see the probes in
@@ -478,53 +476,29 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # `pip install --user` are refused by PEP 668, so the previous
                 # bare `python3 -m pip install detect-secrets` could not succeed
                 # on the most common Sutando host. Verified 2026-07-20.
-                return (
-                    f"vault set {key} [vault: REFUSED — detect-secrets not installed, "
-                    f"can't validate an unquoted value. AGENT: {install_hint(sys.executable)}. "
-                    f"Then tell the owner to send this command again (or quote the value next "
-                    f"time). Never echo or ask for the value.]"
-                )
+                return _refused(f"{grammar.NO_SCANNER}{install_hint(sys.executable)}. Then tell the owner to send "
+                                f"this command again (or quote the value next time). Never echo or ask for the value.]")
             if not scan_secrets(value):
-                # Not a sentence that mentions the command, but the value
-                # wasn't recognized as a known secret shape. That's a classifier
-                # miss, not proof of prose — issue #2074: a real Discord
-                # client secret and pa-/al-prefixed API keys both slipped
-                # through here as unrecognized-therefore-untouched, leaking
-                # plaintext to disk (same root cause #2052 hit for bare
-                # UUIDs, fixed by widening recognition — but recognition can
-                # never be exhaustive, so THIS branch must fail closed too).
-                # Never store an unvalidated value; redact and surface it so
-                # the owner can resend quoted (which bypasses the guard
-                # entirely) to store it for real.
-                failed.append(key)
-                return (
-                    f"vault set {key} [vault: value not recognized as a secret, so it was "
-                    f"NOT STORED **and the value has been discarded** — nothing of it was "
-                    f"kept anywhere, so the owner will need it again. Resend the command with "
-                    f"the value QUOTED — quoting skips this classifier and ATTEMPTS storage; "
-                    f"it is stored only if the reply says STORED-IN-KEYCHAIN]"
-                )
+                # A classifier miss is no proof of prose (#2074), so this fails closed.
+                return _refused(grammar.UNRECOGNISED)
         try:
             _store_in_keychain(key, value)
             stored.append(key)
-            return f"vault set {key} [STORED-IN-KEYCHAIN]"
+            return f"vault set {key} {grammar.STORED}"
         except IndexNotWritten:
             stored.append(key)
-            return (f"vault set {key} [STORED-IN-KEYCHAIN] [vault: it is stored, but the list of names could not be "
-                    f"written, so it is not listed. AGENT: tell the owner both]")
+            return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
         except (NotWritten, VaultBusy):
-            failed.append(key)
-            return f"vault set {key} [VAULT-STORE-FAILED] [vault: nothing was written. AGENT: tell the owner so]"
+            return _refused(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
-            failed.append(key)
-            return f"vault set {key} [VAULT-STORE-FAILED]"
+            return _refused(grammar.FAILED)
 
-    def _handled(command: Command) -> "str | None":
+    def _handled(command: Command) -> str:
         try:
             return _replacer(command)
         except Exception:  # noqa: BLE001 - as above
-            failed.append(command.key or "[name]")
-            return f"vault set {command.key or '[name]'} [VAULT-STORE-FAILED]"
+            failed.append(command.shown)
+            return ToTheEnd(f"vault set {command.shown} {grammar.FAILED}")
 
     return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
 
@@ -536,4 +510,4 @@ def redact_vault_commands(text: str) -> str:
     while ensuring the Keychain is never written by an untrusted sender. Delegates
     to the canonical vault_set_grammar implementation (single source) rather than reimplementing it here.
     """
-    return _grammar_redact_vault_commands(text, placeholder="[vault: non-owner tier — ignored]")
+    return _grammar_redact_vault_commands(text, placeholder=grammar.NOT_OWNER)
