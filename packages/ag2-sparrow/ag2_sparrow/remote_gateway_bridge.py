@@ -1884,32 +1884,81 @@ def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "di
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
 
-def _retry_review_control_results() -> None:
+CONTROL_SCAN_MAX = 4096         # names read in one round
+CONTROL_ROUND_MAX = 512         # live records tried in one round
+CONTROL_MARK_KEEP_S = 28 * 86400.0
+
+
+def _held_expired(path: Path, record: dict) -> bool:
+    """Whether a held record has waited a day for its task to be served again, counted as tried time (one
+    planned pause for a night asleep); the count is kept in the record."""
+    now = time.time()
+    last = record.get("held_seen")
+    waited = float(record.get("held_tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        waited += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["held_seen"], record["held_tried_s"] = now, waited
     try:
-        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:512]
+        _atomic_private_json(path, record)
+    except OSError as exc:
+        _log(f"review control result {record.get('id')} wait not noted: {diagnostics.describe(exc)}")
+    return waited > REPLY_RETRY.window_s
+
+
+def _retry_review_control_results() -> None:
+    """The periodic round: live records only. Held records wait for their task's second serve (and are given
+    up after a day), marks of settled ones are removed after some weeks; neither counts toward the round's cut."""
+    try:
+        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:CONTROL_SCAN_MAX]
     except OSError:
         return
+    live = []
     for path in paths:
+        record = _read_private_json(path)
+        if not record or not record.get("id"):
+            continue
+        if record.get("settled"):
+            if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
+                path.unlink(missing_ok=True)
+            continue
+        if isinstance(record.get("held_at"), (int, float)):
+            if _held_expired(path, record):
+                _settle_control_result(path, record, "given up: its task was not served again within a day")
+            continue
+        live.append(path)
+        if len(live) >= CONTROL_ROUND_MAX:
+            break
+    for path in live:
         if not _post_control_result(path, own=False):
             return
+
+
+def _post_own_control_result(task: dict) -> None:
+    """The task's own saved result, posted first when it is served: held text and settled marks included."""
+    _post_control_result(_control_result_path(str(task.get("id") or "")), own=True)
 
 
 def _settle_control_result(path: Path, record: dict, why: str) -> None:
     """End a saved control result without losing its words: a real text is kept in the undelivered
     folder, and the record stays as a small mark that its task was handled (a task served again finds
-    it, as for any saved result)."""
-    body = str(record.get("body") or "")
-    if body.strip() and body.strip() != "[no-send]":
-        keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
-        UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        _atomic_private_json(keep, record)
-        _log(f"review control result {record.get('id')} {why}; its text is kept in "
-             f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
-    else:
-        _log(f"review control result {record.get('id')} {why}")
-    _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
-                                **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
-                                   if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+    it, as for any saved result). A write that fails keeps the record as it is."""
+    try:
+        body = str(record.get("body") or "")
+        if body.strip() and body.strip() != "[no-send]":
+            keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+            UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_private_json(keep, record)
+            _log(f"review control result {record.get('id')} {why}; its text is kept in "
+                 f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
+        else:
+            _log(f"review control result {record.get('id')} {why}")
+        _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
+                                    "settled_at": time.time(),
+                                    **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
+                                       if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+    except Exception as exc:  # noqa: BLE001 — the record stays as it was
+        _log(f"review control result {record.get('id')} could not be set aside, kept as it is: "
+             f"{diagnostics.describe(exc)}")
 
 
 def _note_control_failure(path: Path, record: dict) -> bool:
@@ -1935,20 +1984,16 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
     A 409 result_room_unknown holds the record, text and all, for the task to be served again (the gateway
-    leaves no done mark): that serve posts it (`own`), the periodic round does not, and after a day it ends
-    through `_settle_control_result`, as does a 5xx tried for a day. False when the gateway took nothing at
-    all (a 5xx stops the round), so the others wait for the next poll."""
+    leaves no done mark): that serve (`own`) posts it, whatever its age, and the periodic round does not.
+    A settled mark is posted as its `[no-send]` by that serve, and goes once the gateway takes it. A 5xx tried
+    for a day ends a record through `_settle_control_result`. False when the gateway took nothing at all (a
+    5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
-    if not record or not record.get("id") or record.get("settled") \
+    if not record or not record.get("id") \
             or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
-    held = record.get("held_at")
-    if isinstance(held, (int, float)):
-        if time.time() - held > REPLY_RETRY.window_s:
-            _settle_control_result(path, record, "given up: its task was not served again within a day")
-            return True
-        if not own:
-            return True
+    if not own and (record.get("settled") or isinstance(record.get("held_at"), (int, float))):
+        return True
     try:
         answer = _req("POST", "/v1/results", {
             "id": record["id"], "body": record.get("body") or "[no-send]",
@@ -1961,6 +2006,8 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
+        if record.get("settled"):
+            return True                         # a mark is only a mark: the next serve tries again
         if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
             if not isinstance(record.get("held_at"), (int, float)):
                 record["held_at"] = time.time()
@@ -9934,7 +9981,7 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
         return False
     if watched:
         _queue_review_control_result(task)
-        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
+        _post_own_control_result(task)     # its own; the poll beat has the rest
     _set_fate(fates, task, "consumed" if watched else "dropped")
     return True
 
@@ -9950,7 +9997,7 @@ def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
         return False
     _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
     _queue_review_control_result(task)
-    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _post_own_control_result(task)
     _set_fate(fates, task, "consumed")
     return True
 
@@ -9963,12 +10010,14 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     if hitl_out:
         body = _hitl_control_body(hitl_out)
         _queue_review_control_result(task, body=body)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"hitl: consumed card click {task.get('id')} from the task relay ({hitl_out})")
         _set_fate(fates, task, "consumed")
         return False
     if _handle_review_decision(task):
         _queue_review_control_result(task)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -9976,6 +10025,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     taken = _handle_owner_dm_command(task)
     if taken:
         _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
