@@ -1170,14 +1170,14 @@ class TheCard(World):
 
     def test_a_short_name_that_the_server_would_notify_gets_no_card(self):
         """The server mentions a joined member by the short name, or by that name plus `.agent`, also in a `plain` message."""
-        for text in ("@ada please remove the old page", "ask @ada.", "(@ada)", "hi @ADA!", "a\n@ada", "@ada, @lin", "“@ada”", "`x`@ada", "@pat.r", "@ada-", "so: @ada"):
+        for text in ("@ada please remove the old page", "ask @ada.", "(@ada)", "hi @ADA!", "a\n@ada", "@ada, @lin", "“@ada”", "`x`@ada", "@pat.r", "@ada-", "so: @ada", "@ada: please remove the old page", "@ada:", "hi @pat.r: look"):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 self.assertEqual((got.asked, self.space.asks()), (False, []))
                 self.assertIn(self.NAMES, got.line)
             self.doCleanups()
             self.setUp()
-        for text in ("mail pat@a.example or ada+x@b.example", "5 @ 3 euros", "see a.example/@ada", "x@", "@ada/notes@2"):
+        for text in ("mail pat@a.example or ada+x@b.example", "pat@a.example: please", "at 5: go", "5 @ 3 euros", "see a.example/@ada", "x@", "@ada/notes@2"):
             with self.subTest(text):
                 self.assertTrue(self.ask(block("send", text=text)).asked)
             self.doCleanups()
@@ -1192,14 +1192,22 @@ class TheCard(World):
                     self.assertIn(self.LINK, got.line)
                 self.doCleanups()
                 self.setUp()
-        for text in ("https://to.space.example/x", "https://goto.s.space/x", "https://s.space/x", "https://into.space", "go to space"):
+        for text in ("see https://to%2Es.space/#/!r:x", "https://to\u3002s\u3002space/#/!r:x", "https://t\u043e.s.space/x", "https://a@to%2es.space/x",
+                     "https://\uff54o.s.space", "http://%74o.s.space?x"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(self.LINK, got.line)
+            self.doCleanups()
+            self.setUp()
+        for text in ("https://a.example/100%25/\u00e9?q=%2E#\u00fc", "https://to.space.example/x", "https://goto.s.space/x", "https://s.space/x", "https://into.space", "go to space"):
             with self.subTest(text):
                 self.assertTrue(self.ask(block("send", text=text)).asked)
             self.doCleanups()
             self.setUp()
 
     def test_a_room_whose_name_only_looks_the_same(self):
-        for name in ("\u0422eam", "Te\u0430m", "\u03a4\u0435\u0430m", "\uff34eam", "TEAM", "\u0422\u0415\u0410\u041c"):
+        for name in ("\u0422eam", "Te\u0430m", "\u03a4\u0435\u0430m", "\uff34eam", "Te\u0251m", "TEAM", "\u0422\u0415\u0410\u041c"):
             for topic, asked in (("Sales", True), ("Launch", False)):
                 with self.subTest(name, topic=topic):
                     self.rooms[TEAM]["topic"] = "Launch"
@@ -1211,7 +1219,8 @@ class TheCard(World):
                 self.setUp()
 
     def test_what_looks_the_same_on_a_card(self):
-        for a, b in (("Plan 1", "Plan l"), ("Plan I", "Plan l"), ("O2", "02"), ("Mail", "MAIL"), ("\u0421\u041e\u041d", "COH"), ("\u0391\u0392", "AB"),
+        for a, b in (("Plan 1", "Plan l"), ("Plan I", "Plan l"), ("O2", "02"), ("Mail", "MAIL"), ("\u0421\u041e\u041d", "COH"), ("\u0391\u0392", "AB"), ("core", "\u03f2ore"), ("CORE", "\u03f9ORE"),
+                     ("gate", "\u0261\u0251te"), ("\u03c2", "\u03c3"), ("caf\u00e9", "cafe\u0301"),
                      ("\u041c\u0418\u0420", "\u043c\u0438\u0440"), ("\u0397\u03a3", "\u03b7\u03c3")):
             self.assertTrue(owner_target._same(a, b) and owner_target._same(b, a), (a, b))
         for a, b in (("Mail", "Mall"), ("Plan 1", "Plan 2"), ("\u041c\u0438\u0440", "\u041c\u043e\u0440"), ("Bob", "\u0432ob"), ("Resume", "R\u00e9sum\u00e9"), ("Team", "Teams")):

@@ -48,12 +48,12 @@ AGAIN_ACT = "You said yes before, but what I do on a yes has changed since. This
 _FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
 _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
-# Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one (a mail address
-# is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
-_NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@:]|\.[\w\-])", re.IGNORECASE)
+# Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one, here also
+# before a colon (a mail address is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
+_NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@]|\.[\w\-])", re.IGNORECASE)
 # Links a client shows as other words than their address: Markdown's, matrix.to, and the link pages of the spaces, each
-# named `to.` before its server, whichever server that is.
-_OTHER_WORDS = re.compile(r"\][(:]|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
+# named `to.` before its server, whichever server that is. A host written with % or with other letters than ASCII could be any.
+_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f])|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 
