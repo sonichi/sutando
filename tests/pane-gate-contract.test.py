@@ -2090,5 +2090,25 @@ class DialogBelow(unittest.TestCase):
         self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "refused"))
 
 
+class WhatStands(unittest.TestCase):
+    """What a line would meet: only text in the box is somebody's, a dialog in its place only reads like text."""
+
+    def test_the_command_names_it(self):
+        rule = "─" * 60
+        permission = (REPO / "tests/fixtures/permission_card/claude-rm-prompt-start-scrolled-off.txt").read_text()
+        trust = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()
+        for what, runtime, screen, said, in_box in (
+                ("an empty box", "claude", f"{rule}\n❯ \n{rule}\n", "empty", True), ("one row", "claude", f"{rule}\n❯ half a line\n{rule}\n", "text", True),
+                ("a numbered list typed", "claude", f"{rule} a-name ─\n❯ 1. one\n  2. two\n{rule}\n", "text", True),
+                ("a permission question", "claude", permission, "dialog", False), ("a question without numbers", "claude", trust, "dialog", False),
+                ("a box cut by the screen", "claude", f"❯ half a line\n{rule}\n", "unseen", False), ("no box", "claude", "Loading\n", "unseen", False),
+                ("Codex, a line", "codex", "› half a line\n", "text", True), ("Codex, a picker", "codex", CODEX_PICKER, "dialog", True), ("Codex, nothing", "codex", "Loading\n", "unseen", True)):
+            with self.subTest(what), mock.patch.object(pg, "_read_stdin", return_value=screen):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(pg.main(["what-stands", "--runtime", runtime]), 0)
+                self.assertEqual(out.getvalue(), said + "\n")
+                self.assertEqual(pg.main(["in-box", "--runtime", runtime]), 0 if in_box else pg.EXIT_UNSAFE)
+
+
 if __name__ == "__main__":
     unittest.main()
