@@ -91,6 +91,21 @@ class OnCue(OnTmux):
                 self.assertEqual(got, (10, "", "", ""), self.said)
                 self.assertIn("an unknown line stands below its input box: 'Delete it? (yes/no)'", self.said)
 
+    def test_the_last_look_gets_no_answer(self):
+        """One late look hangs for longer than a look may take. Our word goes all the same; not once somebody typed behind it."""
+        def late(t, then):
+            hang = ('[ -e "$CUE_DIR/hung" ] || { [ $(($(date +%s) - $(cat "$CUE_DIR/began"))) -lt 7 ] || { touch "$CUE_DIR/hung"\n'
+                    + then + 'exec sleep 6; }; }\n')
+            return {BEFORE_TYPING: 'date +%s > "$CUE_DIR/began"\n' + t.draws(UNKNOWN, "Delete it"), **{n: hang for n in range(BEFORE_ENTER, 60)}}
+
+        def go(pane, typed):
+            got = pane.cued(lambda t: late(t, t.types(" with the") if typed else ""))
+            return got, (pane.dir / "hung").exists()
+        for typed, (got, hung), said in self.each(go, (False, True)):
+            with self.subTest(typed=typed):
+                self.assertTrue(hung, "no look was held")
+                self.assertEqual(got, (9, "continue with the", "", "") if typed else (10, "", "", ""), said)
+
     def test_somebody_types_behind_our_word_at_every_later_look(self):
         for look in (DRAWN, BEFORE_ENTER):
             with self.subTest(look):

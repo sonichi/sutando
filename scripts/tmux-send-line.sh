@@ -212,7 +212,8 @@ if [ -n "$STRICT" ]; then
   TYPED=1
   person() { echo "tmux-send-line: somebody types behind '$LINE': no Enter, and nothing is removed" >&2; exit 9; }
   withheld() {
-    case "$SEEN" in may|moved|ended|below) W="$WHY"; S="$SEEN"
+    # After a look that got no answer too: clear_own looks for itself, and removes only a box that holds exactly the line.
+    case "$SEEN" in may|moved|ended|below|unread) W="$WHY"; S="$SEEN"
       clear_own && { echo "tmux-send-line: Enter withheld ($S: $W); '$LINE' was removed again" >&2; exit 10; }; SEEN="$S"; WHY="$W" ;; esac
     echo "tmux-send-line: pane changed after the write ($SEEN: $WHY) — '$LINE' typed, Enter withheld" >&2; exit 9
   }
