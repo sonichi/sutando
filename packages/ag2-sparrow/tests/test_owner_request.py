@@ -1027,7 +1027,7 @@ class TheCard(World):
             self.setUp()
 
     HOSTILE = ("[Approve](https://a.example/x)", "https://a.example/x", "pat@a.example", "@pat.r:example.org", "```", "# Big", "Step 1: go")
-    # As the clients find them in a card's text: a named link, an address with its scheme, a mail address, a full user id.
+    # What a text may become in a client: a named link, an address with its scheme, a mail address, a full user id.
     CLIENT = re.compile(r"\[[^\]]*\]\([^)]*\)|\w+://\S|[\w.+-]+@[\w-]+\.\w|@[^\s:]+:[^\s]")
 
     def test_6_no_text_on_the_card_becomes_a_link_or_a_mention(self):
@@ -1121,7 +1121,8 @@ class TheCard(World):
             self.assertEqual(owner_target.seen(fine), fine)
 
     def test_a_link_kept_apart_from_its_words_gets_no_card(self):
-        for text in ("Pay [here][x] today\n\n[x]: https://example.org/a", "Pay [here] today\n\n[here]: https://example.org/a", "a\n > >  [x]: https://example.org/a"):
+        for text in ("Pay [here][x] today\n\n[x]: https://example.org/a", "Pay [here] today\n\n[here]: https://example.org/a", "a\n > >  [x]: https://example.org/a",
+                     "Pay [here][x] today\n\n- [x]: https://example.org/a", "Pay [here][a\\]b] today\n\n[a\\]b]: https://example.org/a", "[Monday]: lunch"):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 self.assertEqual((got.asked, self.space.asks()), (False, []))

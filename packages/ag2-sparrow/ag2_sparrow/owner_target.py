@@ -79,8 +79,9 @@ class Seen(NamedTuple):
 
 
 def seen(line: str) -> str:
-    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter of its own
-    writing only, since it may draw nothing on another, and no more than MARKS_MAX of them: more run over the lines around them. The emoji sign counts right after a character of its list."""
+    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter of its own writing
+    only, since it may draw nothing on another, and no more than MARKS_MAX of them, since more run over the lines around
+    them. The emoji sign counts right after a character of its list."""
     out, marks, letter = [], MARKS_MAX, ""
     for char in line:
         kind = unicodedata.category(char)
