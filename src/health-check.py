@@ -2881,6 +2881,8 @@ def check_memory_index_integrity() -> "dict | None":
 
 VAULT_FETCH_STALE_H = 48
 VAULT_UNPUSHED_WARN_H = 24
+# sync-workspace.sh alerts at the same count by default; it removes the file on a successful push.
+VAULT_REFUSED_WARN_COUNT = 3
 # A peer with nothing new for longer than the upper bound is taken as retired, so it stops warning.
 VAULT_PEER_QUIET_DAYS = (7, 30)
 
@@ -2930,13 +2932,26 @@ def _vault_sync_job() -> str:
             table = ""
         if any(str(REPO_DIR / "scripts" / "sync-workspace.sh") in line for line in table.splitlines() if not line.lstrip().startswith("#")):
             return "on"
+    return state
+
+
+def _vault_sync_declared() -> bool:
+    """Whether this host's crons.json has the shipped sync entry, not paused. The starter list
+    carries it, so it says what may run, never what does."""
     try:
         crons = json.loads((WORKSPACE_DIR / "hosts" / _host_label() / "crons.json").read_text())
     except (OSError, ValueError):
-        return state
-    declared = any(isinstance(c, dict) and "sync-workspace.sh" in f"{c.get('prompt')} {c.get('shell_command')}"
-                   for c in (crons if isinstance(crons, list) else []))
-    return "on" if declared else state
+        return False
+    return any(isinstance(c, dict) and c.get("name") == "sync-workspace" and c.get("disabled") is not True
+               for c in (crons if isinstance(crons, list) else []))
+
+
+def _vault_fetched_lately() -> bool:
+    try:
+        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
+    except OSError:
+        return False
+    return age_s <= VAULT_FETCH_STALE_H * 3600
 
 
 def _vault_git(*args) -> "list[str] | None":
@@ -2948,14 +2963,6 @@ def _vault_git(*args) -> "list[str] | None":
     return out.stdout.splitlines() if out.returncode == 0 else None
 
 
-def _own_vault_branch() -> str:
-    try:
-        ws_id = (WORKSPACE_DIR / ".sutando-vault" / "ws-id").read_text().strip()
-    except OSError:
-        ws_id = ""
-    return f"{_host_label()}/{ws_id}"
-
-
 def _backed_up_before() -> "bool | None":
     """Whether this host has a branch of its own on the vault; None when that could not be read."""
     if not (WORKSPACE_DIR / ".git").exists():
@@ -2963,20 +2970,20 @@ def _backed_up_before() -> "bool | None":
     try:
         out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), "for-each-ref", "--format=%(refname)",
                               f"refs/remotes/origin/host/{_host_label()}/"], capture_output=True, text=True,
-                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
     except (OSError, subprocess.SubprocessError):
         return None
     if out.stdout.strip():
         return True
     # git exits 0 and only warns when it skips a ref it cannot read.
-    return None if out.returncode or out.stderr.strip() else False
+    return None if out.returncode or "broken ref" in out.stderr else False
 
 
 def _vault_job_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
     """(status, detail) for an installed job launchd does not have, on a host that never opted
     out; None when that is no sign of a stopped backup. The evidence of a past backup is this host's own branch on
     the vault, never the job."""
-    if job != "not-loaded" or vault.get("_opted_out"):
+    if job != "not-loaded" or vault.get("_opted_out", True):
         return None
     if vault.get("enabled"):
         return ("warn", "backup is switched on, but its job is installed and not loaded, so nothing is backed up; "
@@ -3003,18 +3010,26 @@ def _vault_push_problem() -> "str | None":
     unpushed = _vault_git("log", "--format=%ct", "HEAD", "--not", "--remotes=origin")
     if unpushed is None:
         return "could not read whether the workspace backup reached the vault (git failed)"
+    try:
+        refused = int((git_dir / "sutando-push-failures").read_text())
+    except (OSError, ValueError):
+        refused = 0
+    if refused >= VAULT_REFUSED_WARN_COUNT:
+        problems.append(f"the last {refused} workspace backups were refused or failed, so nothing new reaches the "
+                        f"vault; run bash scripts/sync-workspace.sh --push-only to see why")
     if unpushed:
         age_h = (time.time() - min(map(int, unpushed))) / 3600
         if age_h > VAULT_UNPUSHED_WARN_H:
             problems.append(f"workspace backup is not reaching the vault: {len(unpushed)} commit(s) unpushed, "
                             f"oldest {age_h / 24:.0f}d ago; run bash scripts/sync-workspace.sh --push-only to see why")
-    own = _own_vault_branch()
     low, high = VAULT_PEER_QUIET_DAYS
     for line in _vault_git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
                            "refs/remotes/origin/host/") or []:
         stamp, _, peer = line.partition(" ")
+        if not stamp.isdigit():
+            continue
         days = (time.time() - int(stamp)) / 86400
-        if peer != own and low < days < high:
+        if peer.split("/")[0] != _host_label() and low < days < high:
             problems.append(f"nothing new from {peer.split('/')[0]} in the vault for {days:.0f}d "
                             f"(idle, switched off, or its backup stopped)")
     return "; ".join(problems) or None
@@ -3036,14 +3051,18 @@ def check_memory_sync() -> dict:
     name = "memory-sync"
     vault = _resolved_vault()
     job = _vault_sync_job()
-    scheduled = job == "on"
-    stopped = _vault_job_stopped(vault, job)
+    # An entry in crons.json counts only while the sync is seen to run, and never against the
+    # owner's own "off"; a loaded job counts even then, because backups do leave this host.
+    scheduled = job == "on" or (not vault.get("_opted_out", True) and _vault_sync_declared()
+                                and _vault_fetched_lately())
+    stopped = None if scheduled else _vault_job_stopped(vault, job)
     if stopped:
         return {"name": name, "status": stopped[0], "detail": stopped[1]}
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
-        return {"name": name, "status": "ok", "detail": "cross-machine sync disabled (config opt-out)" + _VAULT_JOB_NOTES[job]}
+        why = "config opt-out" if vault.get("_opted_out", True) else "shipped default"
+        return {"name": name, "status": "ok", "detail": f"cross-machine sync disabled ({why})" + _VAULT_JOB_NOTES[job]}
     repo_url = _vault_remote_url(vault)
     if not repo_url and not scheduled:
         # Not configured anywhere → single-machine mode is a valid choice, not

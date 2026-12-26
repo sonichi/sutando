@@ -30,7 +30,7 @@ spec.loader.exec_module(hc)
 
 OFF = {"enabled": False, "remote_url": "", "_explicit_disable": True, "_opted_out": True}
 SHIPPED = {**OFF, "_opted_out": False}
-ON = {"enabled": True, "remote_url": "https://vault.example/v.git", "_explicit_disable": False}
+ON = {"enabled": True, "remote_url": "https://vault.example/v.git", "_explicit_disable": False, "_opted_out": False}
 
 
 def read_plist(path):
@@ -220,7 +220,8 @@ class VaultPushLag(unittest.TestCase):
             write(self.ws / "local.json", False)
             self.assertTrue(opted_out())
         for choice in (True, False):
-            with patch.object(sutando_config, "vault_opted_out", lambda **kw: choice):
+            with patch.object(sutando_config, "vault_opted_out", lambda **kw: choice), \
+                 patch.object(sutando_config, "load_config", lambda *a, **kw: {}):
                 self.assertIs(hc._resolved_vault()["_opted_out"], choice)
 
     def test_a_job_that_stopped_running_is_stale_though_the_config_says_off(self):
@@ -242,18 +243,99 @@ class VaultPushLag(unittest.TestCase):
         self.assertEqual(job(), "on")
         self.launchd = (113, "")
         self.assertEqual(job(), "not-loaded")
+
+    def declare(self, entry=None):
         crons = self.ws / "hosts" / "me" / "crons.json"
-        crons.parent.mkdir(parents=True)
-        crons.write_text(json.dumps([{"name": "x", "prompt": "/morning"}]))
-        self.assertEqual(job(), "not-loaded")
-        crons.write_text(json.dumps([{"name": "s", "shell_command": "bash scripts/sync-workspace.sh"}]))
-        self.assertEqual(job(), "on")
+        crons.parent.mkdir(parents=True, exist_ok=True)
+        shipped = json.loads((REPO / "skills" / "schedule-crons" / "crons.example.json").read_text())
+        entry = entry or next(c for c in shipped if c["name"] == "sync-workspace")
+        crons.write_text(json.dumps([entry]))
+
+    def test_what_a_crons_entry_must_say_to_name_the_sync(self):
+        declared = lambda: self.on_host(hc._vault_sync_declared)
+        self.assertFalse(declared())
+        for entry, want in (({"name": "nightly", "prompt": "check that scripts/sync-workspace.sh ran"}, False),
+                            ({"name": "sync-workspace", "disabled": True}, False),
+                            ({"name": "sync-workspace", "shell_command": "bash scripts/sync-workspace.sh"}, True)):
+            self.declare(entry)
+            self.assertEqual(declared(), want)
+        self.declare()
+        self.assertTrue(declared())
+
+    def test_the_shipped_crons_entry_changes_no_state_once_the_sync_stops_running(self):
+        def states():
+            self.launchd = (113, "")
+            none = [self.run_check(OFF), self.run_check(SHIPPED)]
+            plist = self.install_job(loaded=False)
+            unloaded = [self.run_check(v) for v in (ON, OFF, SHIPPED)]
+            self.launchd = (64, "")
+            unknown = [self.run_check(v) for v in (OFF, SHIPPED)]
+            self.install_job()
+            loaded = [self.run_check(v) for v in (ON, OFF, SHIPPED)]
+            plist.unlink()
+            return none + unloaded + unknown + loaded
+
+        self.commit(hours=72)
+        self.fetched(hours=72)
+        without = states()
+        self.declare()
+        self.assertEqual(states(), without)
+        self.assertEqual([s["status"] for s in without],
+                         ["ok", "ok", "warn", "ok", "warn", "ok", "ok", "warn", "warn", "warn"])
+
+    def test_a_crons_entry_counts_while_the_sync_is_seen_to_run(self):
+        self.declare()
+        self.install_job(loaded=False)
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+        self.commit(hours=72)
+        self.assertIn("1 commit(s) unpushed", self.run_check(SHIPPED)["detail"])
+        self.assertEqual(self.run_check(OFF)["status"], "ok")
+
+    def test_the_shipped_entry_on_a_host_that_never_synced_is_ok(self):
+        self.declare()
+        (self.ws / ".git" / "FETCH_HEAD").unlink()
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], got["detail"]), ("ok", "cross-machine sync disabled (shipped default)"))
+
+    def test_refused_backups_warn_though_nothing_was_committed_and_the_fetch_is_fresh(self):
+        self.install_job()
+        count = self.ws / ".git" / "sutando-push-failures"
+        for text, status in (("2\n", "ok"), ("3\n", "warn"), ("5700\n", "warn"), ("", "ok"), ("x", "ok")):
+            count.write_text(text)
+            self.assertEqual(self.run_check(SHIPPED)["status"], status, text)
+        count.write_text("5700\n")
+        self.assertIn("the last 5700 workspace backups were refused or failed", self.run_check(SHIPPED)["detail"])
+
+    def test_the_count_is_read_from_the_file_the_sync_writes(self):
+        self.assertIn("/sutando-push-failures", (REPO / "scripts" / "sync-workspace.sh").read_text())
+
+    def test_another_workspace_of_this_host_is_not_a_peer(self):
+        self.peer("me", days=14)
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_a_ref_that_is_no_commit_is_skipped(self):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.ws, input=b"x",
+                              capture_output=True, check=True).stdout.decode().strip()
+        self.git("update-ref", "refs/remotes/origin/host/odd/ffffff", blob)
+        self.peer("other-host", days=14)
+        self.assertIn("nothing new from other-host", self.run_check()["detail"])
+
+    def test_unreadable_settings_never_give_the_neutral_warning(self):
+        self.install_job(loaded=False)
+        self.assertEqual(self.run_check({"enabled": False, "remote_url": "", "_explicit_disable": False})["status"], "ok")
+
+    def test_off_macos_a_crontab_line_is_the_job(self):
+        line = f"*/15 * * * * bash {hc.REPO_DIR / 'scripts' / 'sync-workspace.sh'}"
+        for table, want in ((line, "on"), ("# " + line, "none"), ("", "none")):
+            with patch.object(hc.sys, "platform", "linux"), \
+                 patch.object(hc.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, table)):
+                self.assertEqual(hc._vault_sync_job(), want)
 
     def test_a_peer_with_nothing_new_is_named_without_claiming_its_backup_failed(self):
-        self.peer("mini", days=14)
+        self.peer("other-host", days=14)
         got = self.run_check()
         self.assertEqual(got["status"], "warn")
-        self.assertEqual(got["detail"], "nothing new from mini in the vault for 14d "
+        self.assertEqual(got["detail"], "nothing new from other-host in the vault for 14d "
                                         "(idle, switched off, or its backup stopped)")
 
     def test_an_active_or_long_retired_peer_is_not(self):
