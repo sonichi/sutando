@@ -36,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
+from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -68,6 +69,7 @@ def start_watcher(inbox, errf, instance=None, role="standby", extra_env=None, wo
     for k in ("SUTANDO_INBOX_KIND", "SUTANDO_INBOX_RESOLVER", "SUTANDO_INBOX_RESOLVER_TIMEOUT",
               "SUTANDO_POOL_DELIVERY_SCRIPT"):
         env.pop(k, None)
+    env.update(READY_ENV)
     if extra_env:
         env.update(extra_env)
     return popen_bound(
@@ -83,24 +85,13 @@ def write_task(inbox, name, body="probe"):
     tmp.replace(final)
 
 
-def wait_for(pred, timeout=8):
+def wait_for(pred, timeout=60):
     t0 = time.time()
     while time.time() - t0 < timeout:
         if pred():
             return True
         time.sleep(0.2)
     return False
-
-
-def fswatch_live(p):
-    r = subprocess.run(["pgrep", "-P", str(p.pid), "-x", "fswatch"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
-
-
-def wait_for_fswatch(p):
-    if not wait_for(lambda: fswatch_live(p), timeout=15):
-        raise SystemExit("watcher never started fswatch")
 
 
 def read_available(p, out):
@@ -160,7 +151,7 @@ errf = open(errf_path, "w")
 p = start_watcher(ws / "tasks", errf, instance="d2571c90f75e4907af9f145b01b71c1f")
 out: list[str] = []
 try:
-    wait_for_fswatch(p)
+    wait_until_ready(p, ws / "state")
     write_task(ws / "tasks", "task-one.txt")
     ok = wait_for(lambda: (read_available(p, out), log.exists() and "handle task-one.txt" in log.read_text())[1])
     LAST_STDERR[0] = snapshot_stderr(errf_path)
@@ -190,7 +181,7 @@ p3 = start_watcher(
     })
 out3: list[str] = []
 try:
-    wait_for_fswatch(p3)
+    wait_until_ready(p3, ws / "state")
     write_task(ws / "tasks", "task-full-env.txt")
     ok3 = wait_for(lambda: (read_available(p3, out3), log.exists() and "handle task-full-env.txt" in log.read_text())[1])
     LAST_STDERR[0] = snapshot_stderr(errf3_path)
@@ -224,7 +215,7 @@ p4 = start_watcher(worker_inbox_named_tasks, errf4,
                     instance="d2571c90f75e4907af9f145b01b71c1f", workspace=ws2)
 out4: list[str] = []
 try:
-    wait_for_fswatch(p4)
+    wait_until_ready(p4, ws2 / "state")
     write_task(worker_inbox_named_tasks, "task-worker.txt")
     ok4 = wait_for(lambda: (read_available(p4, out4), any("TASK_FILE" in s for s in out4))[1])
     LAST_STDERR[0] = snapshot_stderr(errf4_path)

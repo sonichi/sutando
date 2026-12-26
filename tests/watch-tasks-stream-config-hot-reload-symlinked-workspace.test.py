@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
+from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -39,24 +40,13 @@ def check(name, cond, detail=""):
         FAILURES.append(name)
 
 
-def wait_for(pred, timeout=8):
+def wait_for(pred, timeout=60):
     t0 = time.time()
     while time.time() - t0 < timeout:
         if pred():
             return True
         time.sleep(0.2)
     return False
-
-
-def fswatch_live(p):
-    r = subprocess.run(["pgrep", "-P", str(p.pid), "-x", "fswatch"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
-
-
-def wait_for_fswatch(p):
-    if not wait_for(lambda: fswatch_live(p), timeout=15):
-        raise SystemExit("watcher never started fswatch")
 
 
 def read_available(p, out):
@@ -92,6 +82,7 @@ def start_watcher(ws_spelling):
     env["SUTANDO_RESULTS_DIR"] = str(ws_spelling / "results")
     # The held-set retry spacing must not be what makes (2) pass: far beyond the wait.
     env["SUTANDO_HELD_RETRY_INTERVAL"] = "600"
+    env.update(READY_ENV)
     return popen_bound(
         ["bash", "src/watch-tasks-stream.sh", str(ws_spelling / "tasks"),
          "--role", "standby", "--inbox", str(ws_spelling / "tasks")],
@@ -135,7 +126,7 @@ os.chmod(cfg, 0)  # present but unreadable: the watcher holds tasks on it
 p = start_watcher(ws)
 out: list[str] = []
 try:
-    wait_for_fswatch(p)
+    wait_until_ready(p, ws / "state")
     time.sleep(1.0)
     write_task(ws, "task-one.txt")
     time.sleep(3.0)

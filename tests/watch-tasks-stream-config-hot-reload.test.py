@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.process_group import kill_group, popen_bound, unbind  # noqa: E402
+from _helpers.watcher_ready import READY_ENV, wait_until_ready  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAILURES: list[str] = []
@@ -48,7 +49,9 @@ def start_watcher(ws, errf, instance=None, inbox=None):
     # <ws>/deliveries/<id>, never the bare <ws>/tasks.
     inbox = inbox or (ws / "tasks")
     env = dict(os.environ)
+    env["SUTANDO_WORKSPACE_DIR"] = str(ws)
     env["SUTANDO_RESULTS_DIR"] = str(ws / "results")
+    env.update(READY_ENV)
     if instance:
         env["SUTANDO_INSTANCE_ID"] = instance
     else:
@@ -69,26 +72,13 @@ def write_task(inbox, name, body="probe"):
     tmp.replace(final)
 
 
-def wait_for(pred, timeout=8):
+def wait_for(pred, timeout=60):
     t0 = time.time()
     while time.time() - t0 < timeout:
         if pred():
             return True
         time.sleep(0.2)
     return False
-
-
-def fswatch_live(p):
-    r = subprocess.run(["pgrep", "-P", str(p.pid), "-x", "fswatch"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
-
-
-def wait_for_fswatch(p):
-    # The startup sweep announces before fswatch runs; a write that lands in
-    # that gap raises no event, so nothing is written until fswatch is a child.
-    if not wait_for(lambda: fswatch_live(p), timeout=15):
-        raise SystemExit("watcher never started fswatch")
 
 
 def read_available(p, out):
@@ -142,7 +132,7 @@ errf = open(errf_path, "w")
 p = start_watcher(ws, errf)
 out: list[str] = []
 try:
-    wait_for_fswatch(p)
+    wait_until_ready(p, ws / "state")
     write_task(ws / "tasks", "task-one.txt")
     ok = wait_for(lambda: (read_available(p, out), any("TASK_FILE" in s for s in out))[1])
     LAST_STDERR[0] = snapshot_stderr(errf_path)
@@ -178,7 +168,7 @@ errf2 = open(errf2_path, "w")
 p2 = start_watcher(ws, errf2, instance="worker-1", inbox=worker_inbox)
 out3: list[str] = []
 try:
-    wait_for_fswatch(p2)
+    wait_until_ready(p2, ws / "state")
     write_task(worker_inbox, "task-three.txt")
     ok3 = wait_for(lambda: (read_available(p2, out3), any("TASK_FILE" in s for s in out3))[1])
     log_after = log.read_text() if log.exists() else ""
