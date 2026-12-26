@@ -53,8 +53,8 @@ def judge(times: list, known: dict, changed: list) -> tuple:
         if fails:
             what += " If neither is possible, put its time into the cost table and say why in the pull request."
         said.append(f"::{'error' if fails else 'warning'} file={path},title=Slow test file::{path} took {took} s; "
-                    f"tests/python-suite-costs.txt: {table}. One file is stopped at 240 s, and a slow runner may take "
-                    f"2.6 times as long. {what} tests/_helpers/suite_parts.py splits one suite into several files.")
+                    f"tests/python-suite-costs.txt: {table}. A file is stopped at its time limit, and a slow runner may "
+                    f"take 2.6 times as long. {what} tests/_helpers/suite_parts.py splits one suite into several files.")
         bad = bad or fails
     return said, bad
 
