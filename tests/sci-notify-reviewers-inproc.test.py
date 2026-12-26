@@ -494,6 +494,27 @@ class FailurePaths(unittest.TestCase):
             again = ["--reviewers", "rui", "--allow-single", "x", "--send", "--widen-override", "he said nothing came"]
             self.assertEqual(self._run(again + self.M)[1], 1, "asked for on purpose")
 
+    def test_a_row_another_run_settled_meanwhile_is_left_alone(self):
+        (row,) = self._unsure()
+        self.led.unlink()
+
+        def other_run_first(_row):
+            self.mod._save_maybe([])
+            return "$e", True
+        with patch.object(self.mod, "ledger_path", return_value=self.led), patch.object(self.mod, "_ask_in_room", other_run_first):
+            self.mod.settle_maybe()
+        self.assertEqual(self._asked(), [])
+
+    def test_a_list_of_unsure_asks_that_cannot_be_used_is_said_and_stops_nothing(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), patch.object(self.mod, "settle_maybe", side_effect=OSError("x")), \
+                patch.object(self.mod, "_maybe_asks", side_effect=ImportError("x")), \
+                patch.object(self.mod, "record_maybe", side_effect=OSError("disk full")):
+            rc, sends = self._run(self.ARGS + self.M, send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
+        self.assertEqual((rc, sends), (10, 2))
+        self.assertIn("were not looked up (OSError)", err.getvalue())
+        self.assertIn("that is not recorded (OSError)", err.getvalue())
+
     def test_a_row_that_was_recorded_is_gone_even_if_the_next_one_breaks(self):
         (row,) = self._unsure()
         self.led.unlink()

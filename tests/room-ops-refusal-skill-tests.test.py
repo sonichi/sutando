@@ -10,7 +10,7 @@ isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"))
 from test_room_ops import (  # noqa: E402,F401
-    DegradeReasonFromTests, EventsSubscribeTests, GateTests, GatewayTokenOnboardingTests, JoinTests, ReactTests, RoomsTests)
+    DegradeReasonFromTests, EventsEmitTests, EventsSubscribeTests, GateTests, GatewayTokenOnboardingTests, JoinTests, ReactTests, RoomsTests)
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,9 @@ every status line, and the bug would be invisible from the call site.
 
 Run: python3 tests/room-ops-say.test.py
 """
+import contextlib
 import io
+import json
 import os
 import pathlib
 import sys
@@ -240,6 +242,31 @@ class SayNetworkFailureTests(unittest.TestCase):
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertEqual(res["state"], "not_sent")
         self.assertIn("down", res["reason"])
+
+    def test_the_key_reaches_the_verb_and_a_mention_without_an_id_is_done(self):
+        import mention
+        import room_ops
+        sent = []
+
+        def post(method, url, headers, payload):
+            sent.append(payload)
+            return 200, {"ok": True}
+        peer = "@peer:ag2.space"
+        for mod, argv in ((sy, ["say", ROOM, "hello"]), (mention, ["mention", peer, "hello", ROOM])):
+            out = io.StringIO()
+            with self.subTest(argv[0]), mock.patch.object(mod, "http_json", post), contextlib.redirect_stdout(out), \
+                    mock.patch.object(mod, "gateway", return_value=("https://gw.example", {})), \
+                    mock.patch.object(room_ops, "_record_say"), mock.patch.object(mention, "resolve_user", return_value={
+                        "ok": True, "mxid": peer, "candidates": [], "resolved_by": "directory"}):
+                room_ops._main([*argv, "--key", "say:1"])
+            said = json.loads(out.getvalue())
+            self.assertEqual((said["state"], said["reason"], sent[-1]["dedupe_key"]), ("done", sy.NO_ID, "say:1"))
+
+    def test_an_error_whose_body_breaks_off_is_unknown(self):
+        err = urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO())
+        err.read = mock.Mock(side_effect=OSError("cut"))
+        with _capture(raises=err)[0]:
+            self.assertEqual(sy.say("hello", ROOM, agent_mxid="@me:hs")["state"], "unknown")
 
     def test_a_refusal_after_an_unclear_try_is_still_unknown(self):
         answers = [TimeoutError("slow"), urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "invalid message"}'))]
