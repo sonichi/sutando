@@ -81,6 +81,10 @@ class TransportError(ProvisionError):
     """The server gave no HTTP answer."""
 
 
+class NotStarted(ProvisionError):
+    """Nothing was asked of the server: the claim stands as it was, and so does its secret."""
+
+
 class NotCertain(ProvisionError):
     """Nobody can tell whether the claim was redeemed, or whether its token works."""
 
@@ -286,10 +290,10 @@ def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
            request: Optional[Callable[..., Reply]] = None, sleep: Callable[[float], None] = time.sleep) -> dict:
     """POST the claim's redeem route as the bearer's agent and return the 200 body with its three parts. An answer
     that doesn't say what became of the claim is asked for again (the server re-delivers to the same caller and
-    secret), then NotCertain. A 410 is final; a refusal in the server's own words too, unless an earlier try got no
+    secret), then NotCertain. A claim that is dead or used up is final; a refusal in the server's own words too, unless an earlier try got no
     clear answer and may have redeemed it."""
     if not CLAIM_ID_RE.fullmatch(claim_id or ""):
-        raise ProvisionError("the claim id is not one a server issues (letters, digits, _ and - only)")
+        raise NotStarted("the claim id is not one a server issues (letters, digits, _ and - only)")
     url = origin_of(gateway_url) + REDEEM_PATH.format(claim_id=claim_id)
     why = "no answer"
     for attempt in range(REDEEM_ATTEMPTS):
@@ -307,10 +311,11 @@ def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
             continue
         code = error_code(body)
         why = f"http {status}" + (f" {code}" if code else "")
-        if status == 410:
-            why += " (the claim is dead: retire the agent and create it again)"
-        if status == 410 or code and 400 <= status < 500 and status not in (408, 425, 429):
-            if attempt and status != 410:
+        over = status == 410 or code == "claim_redeemed"
+        if over:
+            why += f" (the claim is {'dead' if status == 410 else 'used up'}: retire the agent and create it again)"
+        if over or code and 400 <= status < 500 and status not in (408, 425, 429):
+            if attempt and not over:
                 why += ", after a try that got no clear answer"
                 break
             raise ProvisionError(f"the claim was not redeemed: {why}")
@@ -324,16 +329,21 @@ def _said(e: Exception) -> str:
 
 def _redeem_and_save(worker: str, claim_id: str, expected: str, known: list, *, workspace, vault, lane, request,
                      preview, sleep) -> dict:
-    secret = held(_vault(vault), claim_key(worker))
-    if not secret:
-        raise ProvisionError(f"worker {worker} has no pending claim secret: run provision-begin first")
-    known.append(secret)
-    if not _MXID_RE.fullmatch(expected or ""):
-        raise ProvisionError("the agent id must be the one agent.create returned (an @name:server id)")
-    row = core_lane(workspace, lane)
-    _no_identity_yet(worker, row, workspace, "nothing was redeemed")
-    gateway, token = connections.connection_credential(row, vault=vault)
-    known.append(bearer_of(token))
+    try:
+        secret = held(_vault(vault), claim_key(worker))
+        if not secret:
+            raise ProvisionError(f"worker {worker} has no pending claim secret: run provision-begin first")
+        known.append(secret)
+        if not _MXID_RE.fullmatch(expected or ""):
+            raise ProvisionError("the agent id must be the one agent.create returned (an @name:server id)")
+        row = core_lane(workspace, lane)
+        _no_identity_yet(worker, row, workspace, "nothing was redeemed")
+        gateway, token = connections.connection_credential(row, vault=vault)
+        known.append(bearer_of(token))
+    except (ProvisionError, connections.ConnectionsError) as e:
+        raise NotStarted(_said(e)) from None
+    except Exception as e:  # noqa: BLE001 - a vault that is locked, say; its text is not ours to vouch for
+        raise NotStarted(f"unexpected {type(e).__name__}") from None
     body = redeem(gateway, bearer_of(token), claim_id, secret, request=request, sleep=sleep)
     relay_url, bearer, agent_id = (body[k] for k in REDEEMED)
     known.append(bearer)
@@ -356,8 +366,8 @@ def _save(worker: str, token: str, expected: str, gateway: str, *, workspace, va
         raise ProvisionError("the redeem answer names a gateway that is not the core's; nothing stored")
     seen = (preview or connections.preview_connection)(token)
     mxid = str(seen.get("agent_mxid") or "") if seen.get("verified") else ""
-    if not mxid and seen.get("authenticated") is None:
-        raise NotCertain("the claim was redeemed, but the gateway didn't answer when its token was checked "
+    if not mxid and seen.get("authenticated") is not False:
+        raise NotCertain("the claim was redeemed, but the gateway didn't say whose token it is "
                          f"({seen.get('error') or 'no verdict'}); nothing stored yet")
     if mxid != expected:
         raise ProvisionError(f"the gateway does not confirm the redeemed token is agent {expected}'s "
@@ -391,33 +401,40 @@ def _forget(worker: str, vault, read: Optional[str]) -> str:
         return f"the claim secret could not be deleted from the vault ({type(e).__name__})"
 
 
-def _again(worker: str, claim_id: str, agent_id: str, workspace: Optional[Path], lane: Optional[str]) -> str:
-    """How to finish a claim whose end nobody knows. None of what it names is a secret."""
+def _command(worker: str, claim_id: str, agent_id: str, workspace: Optional[Path], lane: Optional[str],
+             flags: Iterable[str]) -> str:
+    """The command that finishes this claim, on a line of its own. None of what it names is a secret."""
     argv = ["python3", "skills/worker-pool/scripts/pool_identity.py"]
     if workspace is not None and Path(workspace) != Path(resolve_workspace(migrate=False)):
         argv += ["--workspace", str(workspace)]
-    argv += ["provision-finish", worker, "--claim-id", claim_id, "--agent-id", agent_id, *(["--lane", lane] if lane else [])]
-    return (f"The secret is kept. Run this within five minutes of the approval: {shlex.join(argv)} . Don't run "
-            "provision-begin before, it replaces the secret; provision-abort gives up")
+    argv += ["provision-finish", worker, "--claim-id", claim_id, "--agent-id", agent_id, *(["--lane", lane] if lane else []),
+             *flags]
+    return f" Don't run provision-begin before it, that replaces the secret; provision-abort gives up.\n{shlex.join(argv)}"
 
 
 def finish(worker: str, claim_id: str, agent_id: str, *, workspace: Optional[Path] = None, vault=None,
            lane: Optional[str] = None, request: Optional[Callable[..., Reply]] = None,
            preview: Optional[Callable[[str], dict]] = None,
-           sleep: Callable[[float], None] = time.sleep) -> dict:
+           sleep: Callable[[float], None] = time.sleep, flags: Iterable[str] = ()) -> dict:
     """Redeem `claim_id` with `worker`'s pending secret and the core's own lane credential, and save
     the answered bearer as the worker's connection once the answer and the gateway both name
-    `agent_id`, the agent `agent.create` returned. The pending secret goes when this ends for good. While nobody
-    can tell, an interrupt included, it is kept, because the same claim and secret get the same answer for five
-    minutes; the error then prints the command that finishes it. No failure echoes a secret."""
+    `agent_id`, the agent `agent.create` returned. The pending secret goes when this ends for good. It is kept when
+    nothing was asked, and while nobody can tell, an interrupt included, because the same claim and secret get the
+    same answer for two minutes; the error then prints the command that finishes it, with the caller's own `flags`.
+    No failure echoes a secret."""
     known: list = []
     out, error = None, ""
-    again = _again(worker, claim_id, agent_id, workspace, lane)
+    command = _command(worker, claim_id, agent_id, workspace, lane, flags)
+    again = ("The secret is kept. Run this right away: once a claim is redeemed, the server repeats its answer for two "
+             f"minutes only.{command}")
     try:
         out = _redeem_and_save(worker, claim_id, agent_id, known, workspace=workspace, vault=vault, lane=lane,
                                request=request, preview=preview, sleep=sleep)
     except NotCertain as e:
         raise NotCertain(f"{scrub(e, known)}. {again}") from None
+    except NotStarted as e:
+        raise NotStarted(f"{scrub(e, known)}. Nothing was sent, and the claim is as it was. When that is put right, run "
+                         f"this within five minutes of the approval.{command}") from None
     except (ProvisionError, connections.ConnectionsError) as e:
         error = scrub(_said(e), known)
     except KeyboardInterrupt:
@@ -584,7 +601,8 @@ def provision(worker: str, operation_id: str, name: str, *, display_name: str = 
               timeout: float = APPROVAL_TIMEOUT_S, workspace: Optional[Path] = None, vault=None,
               lane: Optional[str] = None, request: Optional[Callable[..., Reply]] = None,
               preview: Optional[Callable[[str], dict]] = None, sleep: Callable[[float], None] = time.sleep,
-              clock: Callable[[], float] = time.monotonic, say: Optional[Callable[[str], None]] = None) -> dict:
+              clock: Callable[[], float] = time.monotonic, say: Optional[Callable[[str], None]] = None,
+              flags: Iterable[str] = ()) -> dict:
     """Call `agent.create` for `worker` as the core's own agent, wait for the owner's approval by
     asking again with the same `operation_id`, and redeem the claim as soon as the agent exists.
     A wait that times out or is interrupted keeps the pending secret, because the request may still
@@ -624,7 +642,7 @@ def provision(worker: str, operation_id: str, name: str, *, display_name: str = 
             f"agent.create {why} ({scrub(error_code(env), known) or 'no reason given'}); nothing was created and "
             "the pending secret is forgotten", left) if x))
     return finish(worker, claim_id, agent_id, workspace=workspace, vault=vault, lane=pinned, request=request,
-                  preview=preview, sleep=sleep)
+                  preview=preview, sleep=sleep, flags=flags)
 
 
 def retire(worker: str, *, workspace: Optional[Path] = None, vault=None,
