@@ -624,21 +624,87 @@ class Answered(_Ws):
         self.assertIn("this task closed the card: act on them", said)
         self.assertNotIn("resolve", said)
 
+    def test_words_for_a_question_in_a_chat_this_agent_cannot_see(self):
+        """The server says NOT_FOUND for a room the caller is not in, as for a question that does not exist."""
+        out = self.posted("rq_words")
+        hidden = self.platform.questions.pop("rq_words")
+        for given in ({}, {"channel": WORKER_DM}):
+            rc, said = self.words(**given)
+            self.assertEqual(rc, 1)
+            self.assertIn("do not act on the words: this agent cannot see the chat that question was asked in", said)
+            self.assertIn("Ask the owner to tap the card, or to answer in that chat", said)
+        self.assertEqual(room_db.RoomClosers(self.ws).entries(), [], "nobody here closes it")
+        rc, said = self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")
+        self.assertEqual((rc, self.store.status_of(out["ask_id"])), (1, "Open"), said)
+        self.assertIn("its card may still be open", said)
+        self.platform.questions["rq_words"] = hidden
+        self.platform.answer("rq_words")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertTrue(got["closed"], "the tap alone counts")
+
+    def test_words_for_a_question_nobody_here_knows(self):
+        """Asked on another computer, or a wrong id."""
+        rc, said = self.words(qid="rq_elsewhere")
+        self.assertEqual(rc, 1)
+        self.assertIn("do not act on the words as its answer: this agent sees no such question", said)
+        self.assertIn("ask the owner to tap the card", said)
+        self.assertNotIn("ordinary message", said)
+
+    def typed(self, session, qid="rq_words"):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+            return self.cli("words", "--question-id", qid)
+
+    def test_words_typed_in_a_session(self):
+        out = self.posted("rq_words")
+        chat = ("resolve", out["ask_id"], "--answered", "--how", "chat")
+        self.assertIn("words --question-id rq_words` (with `--task-file <file>` when", self.cli(*chat)[1])
+        rc, said = self.typed("s-1")
+        self.assertEqual(rc, 0, said)
+        self.assertTrue(said.startswith("words: close the card first:"), said)
+        self.assertIn("so a restart does not lose them", said)
+        self.assertIn("another task (session-s-1) is closing this card", self.typed("s-2")[1])
+        self.assertIn("another task (session-s-1) is closing this card", self.words()[1])
+        self.platform.close("rq_words")
+        for run in ("again", "resumed after a restart"):
+            with self.subTest(run):
+                self.assertIn("this session closed the card: act on the owner's latest words", self.typed("s-1")[1])
+        self.assertIn("closed by somebody else for session-s-1", self.typed("s-2")[1], "a session started anew")
+        self.assertEqual(self.cli(*chat)[0], 0)
+        self.assertEqual(self.store.status_of(out["ask_id"]), "Answered")
+
+    def test_typed_words_kept_in_a_chat_task_file_outlive_the_session(self):
+        self.posted("rq_words")
+        tf = self.ws / "tasks" / "task-chat-1.txt"
+        tf.write_text("id: task-chat-1\nsource: chat\naccess_tier: owner\ntask: hold it\n")
+        for says in ("close the card first", "this task closed the card: act on them"):
+            self.assertIn(says, self.cli("words", "--question-id", "rq_words", "--task-file", str(tf))[1])
+            self.platform.close("rq_words")
+
+    def test_typed_words_without_a_session_id_or_a_record(self):
+        out = self.posted("rq_words")
+        rc, said = self.typed("")
+        self.assertEqual(rc, 1)
+        self.assertIn("this session has no id. Write them as a task file", said)
+        self.platform.post(out["room_question"], "rq_free", op="op-free")
+        with mock.patch.object(room_db, "owner_dm", return_value=DM):
+            self.assertIn("close the card first", self.typed("s-1", "rq_free")[1], "the owner's own DM")
+        with mock.patch.object(room_db, "owner_dm", return_value=None):
+            self.assertIn("names a room", self.typed("s-1", "rq_free")[1])
+
     def test_words_that_cannot_be_looked_up_say_so(self):
         out = self.posted("rq_words")
-        for qid, says in ((out["ask_id"], "that is not a room question's id"), ("rq_nowhere", "treat the words as an ordinary message")):
+        for qid, says in ((out["ask_id"], "that is not a room question's id"),):
             with self.subTest(qid):
                 rc, said = self.words(qid=qid)
                 self.assertEqual(rc, 1)
                 self.assertIn(says, said)
-        self.assertIn("name no room", self.words("bare", qid="rq_free", channel="")[1])
         self.platform.down = True
         rc, said = self.words()
         self.assertEqual(rc, 1)
         self.assertIn("run this again before you act on the words", said)
         self.assertIn("task file unreadable", self.cli("words", "--question-id", "rq_words", "--task-file", "/nonexistent/x")[1])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.cli("words", "--question-id", "rq_words")
+            self.cli("words")
         task = {"name": "x", "room": DM}
         self.assertIn("adapter failed", reader.room_question_words(self.ws, None, task, mock.Mock(
             gather=1, room_question_words=mock.Mock(side_effect=RuntimeError("x"))))["message"])

@@ -361,6 +361,11 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     return ok, msg
 
 
+# The server says NOT_FOUND for a room the caller is not in, as it does for a question that does not exist.
+NOT_SEEN = "this agent cannot see the chat that question was asked in"
+ANSWER_THERE = "Ask the owner to tap the card, or to answer in that chat"
+
+
 def _card_decides(ws: Path, ask_id: str) -> str:
     """Why words in the chat cannot close this ask yet, by the server's record of its card; '' when they can,
     or when it has no card or no record that can be read."""
@@ -369,11 +374,13 @@ def _card_decides(ws: Path, ask_id: str) -> str:
     if not qid:
         return ""
     state, rcpt, _ = room_q.inspect_question(ws, rec["room"], qid)
+    if state == room_q.ABSENT:
+        return f"not closed: {NOT_SEEN}, so its card may still be open. {ANSWER_THERE}"
     if state != room_q.FOUND:
         return ""
     if rcpt["status"] == "pending":
         return ("not closed: its card can still be tapped. First run `python3 src/pending_questions_reader.py words "
-                f"--question-id {qid} --task-file <the task file of the owner's message>` and do what it says")
+                f"--question-id {qid}` (with `--task-file <file>` when the owner's message is a task) and do what it says")
     if rcpt["status"] == "answered":
         return (f"not closed as answered in chat: a tap answered question {qid} first, and the task that asked "
                 "acts on it")
@@ -1024,21 +1031,35 @@ def _room_question_answered(ws: Path, task: dict) -> list:
     return out
 
 
+CHAT_TASK_RECIPE = "recipe: docs/claude-md-moved-detail.md#chat-path-task-and-result-recipes"
+
+
 def room_question_words(workspace: Path, question_id: str, task: dict) -> dict:
     """{"ok", "message"}: what the task that got the owner's answer in words does next, by the server's record of
     the question. While the card can be tapped it is told to close it, and noted here first, so that the same task
-    started again still acts, and any other task takes its words as a message of their own."""
+    started again still acts, and any other task takes its words as a message of their own. Words typed in a session
+    come without a task: the note then names the session, which keeps its id when it is resumed."""
     ws = Path(workspace)
     if not core_ask.QUESTION_ID_RE.match(question_id or "") or is_ask_or_row_id(question_id):
         return {"ok": False, "message": "that is not a room question's id; `list` prints it"}
-    me = str(task.get("name") or "")
+    session, me = "", str(task.get("name") or "")
+    if not me:
+        session = str(task.get("session") or "")
+        me = f"session-{session}" if session else ""
+    if not me:
+        return {"ok": False, "message": "nothing here tells whose words these are: this session has no id. Write them "
+                f"as a task file ({CHAT_TASK_RECIPE}) and run this again with --task-file"}
     ask_id, rec = next(((a, r) for a, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), ("", {}))
-    room = rec.get("room") or task.get("room")
-    if not room or not me:
-        return {"ok": False, "message": "not read: the task's own headers name no room"}
+    room = rec.get("room") or task.get("room") or owner_dm(owner_routing(ws))
+    if not room:
+        return {"ok": False, "message": "not read: neither the message nor this workspace names a room"}
     state, rcpt, why = room_q.inspect_question(ws, room, question_id)
     if state == room_q.ABSENT:
-        return {"ok": False, "message": "no such question in that room: treat the words as an ordinary message"}
+        return {"ok": False, "message": f"do not act on the words: {NOT_SEEN}, and a tap there can still count. "
+                f"{ANSWER_THERE}" if rec else "do not act on the words as its answer: this agent sees no such question. "
+                "It may have been asked on another computer or in a chat this agent is not in, and its card may still be "
+                "open. Check the id with `list`; if it is right, ask the owner to tap the card, or to answer in the chat "
+                "where it was asked"}
     if state != room_q.FOUND:
         return {"ok": False, "message": f"not read ({why}): run this again before you act on the words"}
     status, reason = rcpt["status"], rcpt.get("cancel_reason")
@@ -1057,7 +1078,10 @@ def room_question_words(workspace: Path, question_id: str, task: dict) -> dict:
         return {"ok": True, "message": "close the card first: call room.action.execute with `room.question.close`, "
                 f"room_id {room}, arguments question_id {question_id} and reason `answered_in_chat`. Then run this "
                 "same command again: until the card is closed a tap can still win. If the close is refused or not "
-                "available, do not act on the words: tell the owner to tap the card"}
+                "available, do not act on the words: tell the owner to tap the card"
+                + (f". These words are in this session only: if the work outlasts this turn, write them as a task file "
+                   f"first ({CHAT_TASK_RECIPE}) and pass it with --task-file, so a restart does not lose them"
+                   if session else "")}
     if status == "answered":
         said = json.dumps(rcpt.get("option_label") or rcpt.get("text") or "", ensure_ascii=False)
         return {"ok": True, "message": f"a tap came first ({said}), and the task that asked acts on it: do not do that "
@@ -1069,7 +1093,9 @@ def room_question_words(workspace: Path, question_id: str, task: dict) -> dict:
                 f"the words{then}"}
     by = RoomClosers(ws).task_of(question_id)
     if reason == "answered_in_chat" and by == me:
-        return {"ok": True, "message": f"the words count, this task closed the card: act on them{then}"}
+        mine = "this session closed the card: act on the owner's latest words" if session else \
+            "this task closed the card: act on them"
+        return {"ok": True, "message": f"the words count, {mine}{then}"}
     who = f" for {by}" if reason == "answered_in_chat" and by else ""
     return {"ok": True, "message": f"closed by somebody else{who} ({reason or status}): these words are not the answer "
             "to that question any more. Treat them as an ordinary new message and act on them as one"}

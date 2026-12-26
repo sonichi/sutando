@@ -43,8 +43,8 @@ health-check's `decision-card-clicks` warn uses so a deferred or expired click i
 `answered --task-file <task>` on the new turn of a task whose room question was answered, which
 closes the row of each question that task asked once the platform's own record shows it answered
 by the person it was asked of (`room_question_answered`), and prints the choice from that record;
-and `words --question-id <id> --task-file <task>` on the owner's message that answers a room question
-in words, before acting on it: it prints the next step by the platform's record (`room_question_words`),
+and `words --question-id <id> [--task-file <task>]` on the owner's message that answers a room question
+in words, before acting on it (words typed in this session have no task file): it prints the next step by the platform's record (`room_question_words`),
 and its only write is a note of which task closes the card;
 and `verify --question-id <id> [--room <room>] [--expect-option <id>] [--json]`, read-only, which
 prints one room question's receipt from the platform's record and exits 0 only when it is answered
@@ -66,6 +66,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import sys
 import threading
@@ -619,7 +620,7 @@ def main(argv=None) -> int:
                     help="clicks: only say whether a pass is owed (exit 0 when it is, 1 when not); "
                          "its only write is crediting this pass to each handed lease")
     ap.add_argument("--task-file", default=None, help="answered: the woken task whose question was answered; words: the "
-                    "owner's message that answers one in words")
+                    "owner's message that answers one in words; left out for words typed in this session")
     ap.add_argument("--question-id", default=None, help="verify, words: the room question to read")
     ap.add_argument("--room", default=None, help="verify: its room; default the ask's own, else the owner's DM")
     ap.add_argument("--expect-option", default=None, help="verify: the option id that must be the one selected")
@@ -675,15 +676,17 @@ def main(argv=None) -> int:
             print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())[:200]}")
         return 0
     if args.command == "words":
-        if not args.question_id or not args.task_file:
-            ap.error("words needs --question-id <the room question> and --task-file <the owner's message>")
-        try:
-            text = Path(args.task_file).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as e:
-            print(f"words: task file unreadable ({why_of(e)})")
-            return 1
-        got = room_question_words(args.workspace, args.question_id,
-                                  {**wake_task(text, args.workspace), "name": Path(args.task_file).stem}, store)
+        if not args.question_id:
+            ap.error("words needs --question-id <the room question>")
+        task = {"session": (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()}
+        if args.task_file is not None:
+            try:
+                text = Path(args.task_file).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                print(f"words: task file unreadable ({why_of(e)})")
+                return 1
+            task = {**wake_task(text, args.workspace), "name": Path(args.task_file).stem}
+        got = room_question_words(args.workspace, args.question_id, task, store)
         print(f"words: {got['message'] if got['ok'] else said(got['message'])}")
         return 0 if got["ok"] else 1
     if args.command == "status":

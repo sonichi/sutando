@@ -901,7 +901,7 @@ def answer_in_words_rule(question_id: str = "<its question_id>") -> str:
     return ("If the owner answers a room question in words instead of tapping, that is an ordinary message, a task "
             "of its own, and that task does what the words ask. Before it acts on them it runs `python3 "
             f"src/pending_questions_reader.py words --question-id {question_id} --task-file <that message's task "
-            "file>` and does what that says. The task that asked wakes when the card closes and does not repeat the "
+            "file>` (without --task-file for words typed in this session) and does what that says. The task that asked wakes when the card closes and does not repeat the "
             "work. If the words fit more than one open question, ask the owner which one they meant")
 
 

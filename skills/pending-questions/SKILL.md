@@ -107,7 +107,8 @@ is a room question, for the core and every pool worker alike:
   prints the question id of each open one; when the words fit more than one, ask which was meant.
   A question a task asked by the rule in its own file has no row: its id is in that task's result
   note. Before acting, `src/pending_questions_reader.py words --question-id <id> --task-file <the
-  message's task>` prints the next step, by the server's record:
+  message's task>` prints the next step, by the server's record. Words typed in a session have no
+  task: leave `--task-file` out and the note names the session, which a resumed session shares.
   - open: close the card with the Action `room.question.close` (reason `answered_in_chat`), then
     run it again. The server lets the close or a tap win, never both. The task is noted on disk
     first (`room-closers/`), so the same task started again knows the close as its own; the server
@@ -119,6 +120,8 @@ is a room question, for the core and every pool worker alike:
     (refused while the card can still be tapped, or once a tap answered it).
   - closed for another task, or for another reason: the words are an ordinary new message ("yes",
     then "no, wait"), never dropped.
+  - not to be seen from here (another agent's chat, another computer): the words are not acted on;
+    the owner is asked to tap the card or to answer in that chat. The row stays open.
   - answered by a tap: the waiting task has it; words that ask for something else are a new message.
   - expired: the words count, after a look at what the waiting task did when it expired.
   The close wakes the waiting task, which is told that the owner answered in words and that it must
