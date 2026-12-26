@@ -158,8 +158,14 @@ class TestReference(unittest.TestCase):
         rf.post_feedback(f"{self.base}/api/feedback", {"title": "x"}, "tok", receipt=receipt)
         self.assertEqual(receipt["id"], "after-the-hop")
 
-    def test_an_answer_without_a_usable_id_is_still_a_filed_report(self):
-        for answer in (b'{"ok":true}', b"not json", b'{"ok":true,"id":42}', b"[]", b""):
+    def test_an_answer_that_does_not_say_it_was_filed_is_no_filed_report(self):
+        for answer in (b"not json", b"[]", b"", b"{}"):
+            Handler.answer = answer
+            with self.subTest(answer), self.assertRaises(rf.write_outcome.NotDone):
+                rf.post_feedback(f"{self.base}/api/feedback", {"title": "x"}, "tok")
+
+    def test_an_ok_without_a_usable_id_is_still_a_filed_report(self):
+        for answer in (b'{"ok":true}', b'{"ok":true,"id":42}'):
             Handler.answer = answer
             receipt: dict = {}
             self.assertEqual(rf.post_feedback(f"{self.base}/api/feedback", {"title": "x"}, "tok",

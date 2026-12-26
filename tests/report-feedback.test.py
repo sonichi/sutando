@@ -473,7 +473,7 @@ class TestAskFirst(unittest.TestCase):
                 did = report_feedback.write_draft(ws, {"kind": "bug", "severity": "high", "title": "relay down", "body": "details", "auto": True})
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                    mock.patch.object(report_feedback, "_open", side_effect=_capture):
                 self._run(["--decide", did, "file"])
             self.assertEqual(posted[0][0], "https://x/api/feedback")
             body = posted[0][1]
@@ -546,7 +546,7 @@ class TestAskFirst(unittest.TestCase):
             d2 = report_feedback.write_draft(ws, {"kind": "bug", "severity": "low", "title": "no logs on disk", "body": "b", "auto": False})
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                    mock.patch.object(report_feedback, "_open", side_effect=_capture):
                 with mock.patch.object(report_feedback, "logs_excerpt", return_value=("tail of log", ["a.log"])):
                     self._run(["--decide", d1, "file"])
                 with mock.patch.object(report_feedback, "logs_excerpt", return_value=("", [])), \
@@ -584,7 +584,7 @@ class TestAskFirst(unittest.TestCase):
             ws = self._ws(td, {"askFirst": True, "autoReport": True})
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.dict(os.environ, {"REMOTE_TASK_URL": "", "REMOTE_TASK_TOKEN": ""}), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=AssertionError("nothing is posted")), \
+                    mock.patch.object(report_feedback, "_open", side_effect=AssertionError("nothing is posted")), \
                     mock.patch.object(report_feedback, "read_cloud_auth", side_effect=AssertionError("must not file")):
                 self._run(["--title", "gateway dropped the relay", "--auto"])
                 self._run(["--recovery", report_feedback.list_drafts(ws)[0]["id"], "failed"])
@@ -694,7 +694,7 @@ class TestAskFirst(unittest.TestCase):
                 spec = importlib.util.spec_from_file_location("apply_clicks_hook_rt", Path(__file__).resolve().parent.parent / "skills" / "report-feedback" / "hooks" / "apply-clicks.py")
                 hook = importlib.util.module_from_spec(spec); spec.loader.exec_module(hook)
                 with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                        mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                        mock.patch.object(report_feedback, "_open", side_effect=_capture):
                     self.assertEqual(hook.main(workspace=ws, rf=report_feedback), 0)
             self.assertEqual(posted[0][0], "https://x/api/feedback")
             body = posted[0][1]
@@ -766,7 +766,7 @@ class TestAskFirst(unittest.TestCase):
             m.apply_action(ActionReply(hitl_id=rid, expected_revision=1, action_id="file", guard=did))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                    mock.patch.object(report_feedback, "_open", side_effect=_capture):
                 with mock.patch.object(HitlManager, "resolve", side_effect=OSError("store lock lost")):
                     with self.assertRaises(OSError):
                         self._run(["--apply"])
@@ -849,7 +849,7 @@ class TestAskFirst(unittest.TestCase):
             m.apply_action(ActionReply(hitl_id=rid, expected_revision=1, action_id="file", guard=did))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                    mock.patch.object(report_feedback, "_open", side_effect=_capture):
                 # crash after the 2xx, before the receipt
                 with mock.patch.object(report_feedback, "mark_filed", side_effect=OSError("died")):
                     with self.assertRaises(OSError):
@@ -881,7 +881,7 @@ class TestAskFirst(unittest.TestCase):
             self.assertTrue(report_feedback.posting_marker(ws, did2).exists(), "no answer: held, not a draft")
             # a client error proves no write: the draft is a draft again, a retry may post
             did3 = report_feedback.write_draft(ws, {"kind": "bug", "severity": "low", "title": "three", "body": "b", "auto": True})
-            bad_req = urllib.error.HTTPError("https://x/api/feedback", 400, "bad", {}, io.BytesIO(b"invalid_payload"))
+            bad_req = urllib.error.HTTPError("https://x/api/feedback", 400, "bad", {}, io.BytesIO(b'{"error": "invalid_payload"}'))
             with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
                     mock.patch.object(report_feedback, "post_feedback", side_effect=bad_req):
                 self.assertEqual(report_feedback.decide(ws, {"sendLogs": False}, did3, "file"), 1)
@@ -898,7 +898,7 @@ class TestAskFirst(unittest.TestCase):
             # and an explicit --decide file on an in-flight draft is the owner re-posting on purpose
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                    mock.patch.object(report_feedback, "_open", side_effect=_capture):
                 self._run(["--decide", did2, "file"])
             self.assertEqual(len(posted), 2)
             self.assertFalse(report_feedback.posting_marker(ws, did2).exists())
@@ -1113,6 +1113,9 @@ class TestWhyNoLogs(unittest.TestCase):
 class _FakeResp:
     status = 200
 
+    def read(self):
+        return b'{"ok": true}'
+
     def __enter__(self):
         return self
 
@@ -1128,6 +1131,15 @@ class _FakeRespWithId(_FakeResp):
 
 
 class TestMain(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.ws = Path(folder.name)
+        (self.ws / "state").mkdir()
+        ws = mock.patch.object(report_feedback, "resolve_workspace", return_value=self.ws)
+        ws.start()
+        self.addCleanup(ws.stop)
+
     def _run(self, argv):
         with mock.patch.object(sys, "argv", ["report-feedback.py", *argv]):
             report_feedback.main()
@@ -1136,7 +1148,7 @@ class TestMain(unittest.TestCase):
         """The agent replies with this id; before, the answer's body was never read."""
         out = io.StringIO()
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeRespWithId()), \
+                mock.patch.object(report_feedback, "_open", return_value=_FakeRespWithId()), \
                 contextlib.redirect_stdout(out):
             self._run(["--title", "hello", "--no-logs"])
         self.assertIn("OK: filed bug report (201). Reference: 0b9c7e1a-feedback.", out.getvalue())
@@ -1149,7 +1161,7 @@ class TestMain(unittest.TestCase):
             did = report_feedback.write_draft(ws, {"kind": "bug", "severity": "low", "title": "t", "body": "b"})
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeRespWithId()), \
+                    mock.patch.object(report_feedback, "_open", return_value=_FakeRespWithId()), \
                     contextlib.redirect_stdout(out):
                 self._run(["--decide", did, "file"])
         self.assertIn(f"from draft {did}. Reference: 0b9c7e1a-feedback.", out.getvalue())
@@ -1178,7 +1190,7 @@ class TestMain(unittest.TestCase):
 
     def test_successful_post_no_logs(self):
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()) as uo:
+                mock.patch.object(report_feedback, "_open", return_value=_FakeResp()) as uo:
             self._run(["--title", "hello", "--no-logs"])
         self.assertEqual(uo.call_count, 1)
         payload = json.loads(uo.call_args.args[0].data)
@@ -1198,7 +1210,7 @@ class TestMain(unittest.TestCase):
 
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
                 mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=_capture):
+                mock.patch.object(report_feedback, "_open", side_effect=_capture):
             self._run(argv)
         return seen["ctx"]
 
@@ -1274,7 +1286,7 @@ class TestMain(unittest.TestCase):
 
     def test_successful_post_sets_explicit_user_agent(self):
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()) as uo:
+                mock.patch.object(report_feedback, "_open", return_value=_FakeResp()) as uo:
             self._run(["--title", "hello", "--no-logs"])
 
         request = uo.call_args.args[0]
@@ -1287,16 +1299,27 @@ class TestMain(unittest.TestCase):
             (ws / "logs" / "x.log").write_text("hello world\n")
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()):
+                    mock.patch.object(report_feedback, "_open", return_value=_FakeResp()):
                 self._run(["--title", "hi", "--body", "detail", "--kind", "feature"])
 
     def test_http_error_exits_1(self):
-        err = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"invalid_payload"))  # type: ignore[arg-type]
+        err = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b'{"error": "invalid_payload"}'))  # type: ignore[arg-type]
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=err):
+                mock.patch.object(report_feedback, "_open", side_effect=err):
             with self.assertRaises(SystemExit) as cm:
                 self._run(["--title", "hello", "--no-logs"])
         self.assertEqual(cm.exception.code, 1)
+
+    def test_an_answer_that_does_not_say_it_was_filed_is_unknown(self):
+        for name, body in (("page", b"<html>sign in</html>"), ("nothing", b""), ("no word", b"{}")):
+            answer, out = _FakeResp(), io.StringIO()
+            answer.read = lambda body=body: body
+            with self.subTest(name), mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
+                    mock.patch.object(report_feedback, "_open", return_value=answer) as asked, contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    self._run(["--title", f"it broke {name}", "--no-logs"])
+                self.assertEqual((cm.exception.code, asked.call_count), (4, 1))
+                self.assertNotIn("OK: filed", out.getvalue())
 
     def test_auto_disabled_exits_3_without_posting(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1304,7 +1327,7 @@ class TestMain(unittest.TestCase):
             (ws / "state").mkdir()
             (ws / "state" / "feedback-prefs.json").write_text(json.dumps({"autoReport": False}))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen") as uo:
+                    mock.patch.object(report_feedback, "_open") as uo:
                 with self.assertRaises(SystemExit) as cm:
                     self._run(["--title", "engine crash", "--auto"])
         self.assertEqual(cm.exception.code, 3)
@@ -1317,7 +1340,7 @@ class TestMain(unittest.TestCase):
             (ws / "state" / "feedback-prefs.json").write_text(json.dumps({"autoReport": True}))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()) as uo:
+                    mock.patch.object(report_feedback, "_open", return_value=_FakeResp()) as uo:
                 self._run(["--title", "engine crash", "--auto", "--no-logs"])
                 self._run(["--recovery", report_feedback.list_drafts(ws)[0]["id"], "failed"])
                 with self.assertRaises(SystemExit) as cm:
@@ -1334,7 +1357,7 @@ class TestMain(unittest.TestCase):
             (ws / "state" / "feedback-prefs.json").write_text(json.dumps({"sendLogs": False}))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()) as uo:
+                    mock.patch.object(report_feedback, "_open", return_value=_FakeResp()) as uo:
                 self._run(["--title", "hi"])
         payload = json.loads(uo.call_args.args[0].data.decode())
         self.assertNotIn("last_logs_excerpt", payload["context"])
@@ -1346,18 +1369,26 @@ class TestMain(unittest.TestCase):
             (ws / "state" / "feedback-prefs.json").write_text(json.dumps({"autoReport": True}))
             with mock.patch.object(report_feedback, "resolve_workspace", return_value=ws), \
                     mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                    mock.patch.object(report_feedback.urllib.request, "urlopen", return_value=_FakeResp()) as uo:
+                    mock.patch.object(report_feedback, "_open", return_value=_FakeResp()) as uo:
                 self._run(["--title", "engine crash", "--auto", "--no-logs"])
                 self._run(["--recovery", report_feedback.list_drafts(ws)[0]["id"], "failed"])
         payload = json.loads(uo.call_args.args[0].data.decode())
         self.assertIs(payload["context"]["auto"], True)
 
-    def test_generic_error_exits_1(self):
+    def test_an_unknown_end_exits_4_and_holds_the_report_as_a_draft_in_flight(self):
         with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
-                mock.patch.object(report_feedback.urllib.request, "urlopen", side_effect=OSError("boom")):
+                mock.patch.object(report_feedback, "_open", side_effect=OSError("boom")):
             with self.assertRaises(SystemExit) as cm:
                 self._run(["--title", "hello", "--no-logs"])
-        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(cm.exception.code, 4)
+        (held,) = report_feedback.list_drafts(self.ws, state="posting")
+        self.assertEqual(held["payload"]["title"], "hello")
+        sent = []
+        with mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
+                mock.patch.object(report_feedback, "post_feedback",
+                                  side_effect=lambda _u, payload, *_a, **_k: sent.append(payload) or 200):
+            report_feedback.decide(self.ws, report_feedback.read_prefs(self.ws), held["id"], "file")
+        self.assertEqual(sent[0]["context"]["idempotency_key"], held["id"], "the key the first try carried")
 
 
 if __name__ == "__main__":

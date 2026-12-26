@@ -34,10 +34,13 @@ discoverable here so we require one of those when creating.
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
-import urllib.request
-import urllib.error
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
+import write_outcome  # noqa: E402
 
 
 class NoConnection(RuntimeError):
@@ -101,23 +104,12 @@ def resolve_token(repo, room=None):
     return (url or None), (secret or None)
 
 
-def call(url, secret, payload, timeout=10):
-    req = urllib.request.Request(
-        f"{url}/v1/room", data=json.dumps(payload).encode(), method="POST",
-        headers={"Authorization": f"Bearer {secret}",
-                 "User-Agent": "sutando-core/1.0",
-                 "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, {"error": e.read(200).decode(errors="replace")}
-    except Exception as e:
-        return None, {"error": f"{type(e).__name__}: {e}"}
+LOOK = ("a room may have been made: look for it, then put its id into this entry's `room`, or delete its `room_unsure` "
+        "to have one made")
 
 
-def ensure_one(url, secret, owner, entry, dry_run):
-    """Return (status_str, detail). Mutates entry['room'] on success."""
+def ensure_one(url, secret, owner, entry, dry_run, write=lambda: None):
+    """Return (status_str, detail). Mutates entry['room'] on success; `write` keeps each change of the entry."""
     name = entry["name"]
     room = entry.get("room")
     if not room or room in (False, None):
@@ -134,17 +126,43 @@ def ensure_one(url, secret, owner, entry, dry_run):
     payload = {"op": "create", "name": f"Sutando · {name}"}
     if owner:
         payload["invite"] = [owner]
-    s, res = call(url, secret, payload)
-    rid = res.get("room_id") if isinstance(res, dict) else None
-    if not rid:
-        return "CREATE_FAIL", f"{s} {res}"
+    if entry.get("room_unsure"):
+        return "CHECK", LOOK
+    headers = {"Authorization": f"Bearer {secret}", "User-Agent": "sutando-core/1.0"}
+
+    def save(rid, unsure):
+        entry["room"] = rid or room
+        entry.pop("room_unsure", None)
+        if unsure:
+            entry["room_unsure"] = True
+        write()
+    got = write_outcome.create_room(url, payload, headers, save=save)
+    if got.state == write_outcome.UNKNOWN:
+        return "CREATE_UNSURE", f"{got.words()}. {LOOK}"
+    if not got.done:
+        return "CREATE_FAIL", got.why
+    rid = entry["room"]
     body = (f"**[Sutando cron room: {name}]**\n"
             f"Schedule: `{entry.get('cron', 'dynamic')}`\n"
             f"This room receives the output of the **{name}** cron. "
             f"Created by ensure-cron-room (schedule-crons), invited at creation.")
-    call(url, secret, {"op": "message", "room_id": rid, "body": body})
-    entry["room"] = rid
-    return "created", rid
+    said = write_outcome.post_message(url, {"op": "message", "room_id": rid, "body": body}, headers)
+    return "created", rid if said.done else f"{rid} (its first message: {said.words()})"
+
+
+def write_whole(path, data):
+    """All of it or nothing: a run that is stopped here must not cost the crons."""
+    path = os.path.realpath(path)       # a linked file: the copy goes beside the real one, on its disk
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".crons-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def main():
@@ -180,14 +198,12 @@ def main():
         return 2
 
     for e in opted:
-        status, detail = ensure_one(url, secret, a.owner, e, a.dry_run)
+        status, detail = ensure_one(url, secret, a.owner, e, a.dry_run, lambda: write_whole(a.crons_file, data))
         print(f"  {e['name']:22s} {status:14s} {detail}")
-        if status == "created" and not a.dry_run:
-            # write back immediately — a later hang can't lose this room id
-            json.dump(data, open(a.crons_file, "w"), indent=2)
+        if status == "created":
             time.sleep(0.2)
     if not a.dry_run:
-        json.dump(data, open(a.crons_file, "w"), indent=2)
+        write_whole(a.crons_file, data)
     return 0
 
 

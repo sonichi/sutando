@@ -57,7 +57,9 @@ class _Server(BaseHTTPRequestHandler):
             self.wfile.write(b'{"id": 42, "text": "stub todo", "completed": true}')
         elif self.path == "/v1/room" and isinstance(parsed, dict) \
                 and parsed.get("op") == "create":
-            if parsed.get("invite") == ["@noroom:stub"]:
+            if parsed.get("invite") == ["@refused:stub"]:
+                self.wfile.write(b'{"error": "no", "posted": false}')
+            elif parsed.get("invite") == ["@noroom:stub"]:
                 self.wfile.write(b'{}')          # create "succeeds" without an id
             else:
                 self.wfile.write(b'{"room_id": "!created:stub"}')
@@ -195,6 +197,7 @@ class TestBeeActions(unittest.TestCase):
         c = _Server.calls[-1]
         self.assertEqual((c["method"], c["path"]), ("POST", "/v1/room"))
         self.assertEqual(c["auth"], "Bearer tok-gw")
+        self.assertTrue(c["body"].pop("dedupe_key"))
         self.assertEqual(c["body"], {"op": "message", "room_id": "!bee:ag2.space",
                                      "body": "hello from sutando"})
 
@@ -274,19 +277,42 @@ class TestBeeActions(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(_Server.calls, [])
 
-    def test_register_room_create_without_id_exits_1(self):
-        rc, _ = self._run_room("register-room", "--invite", "@noroom:stub")
-        self.assertEqual(rc, 1)
+    def test_a_room_that_may_have_been_made_is_not_made_a_second_time(self):
+        env = {"BEE_ROOM_OWNER": "@noroom:stub"}
+        rcs = [self._run_room("post-room", "hi", env=env)[0] for _ in range(2)]
+        self.assertEqual((rcs, [c["body"]["op"] for c in _Server.calls]), ([4, 4], ["create"]))
+        self.assertEqual(self._run_room("register-room", "--room", "!found:stub")[0], 0)
+        self.assertEqual(self._run_room("post-room", "hi", env=env)[0], 0)
+        self.assertEqual(_Server.calls[-1]["body"]["room_id"], "!found:stub")
 
-    def test_post_room_gateway_http_and_network_errors_exit_1(self):
+    def test_a_creation_that_did_not_end_well_keeps_the_room_that_was_stored(self):
+        stored = Path(self.tmpdir.name) / "bee-room.json"
+        for who, unsure in (("@refused:stub", False), ("@noroom:stub", True)):
+            self._run_room("register-room", "--room", "!mine:stub")
+            with self.subTest(who):
+                self.assertNotEqual(self._run_room("register-room", "--invite", who)[0], 0)
+                got = json.loads(stored.read_text())
+                self.assertEqual((got["room_id"], got.get("unsure", False)), ("!mine:stub", unsure))
+                self.assertEqual(self._run_room("post-room", "hi")[0], 0)
+                self.assertEqual(_Server.calls[-1]["body"]["room_id"], "!mine:stub")
+
+    def test_a_room_that_was_refused_may_be_asked_for_again(self):
+        rcs = [self._run_room("post-room", "hi", env={"BEE_ROOM_OWNER": who})[0] for who in ("@refused:stub", "@owner:stub")]
+        self.assertEqual(rcs, [1, 0])
+
+    def test_register_room_create_without_id_exits_4(self):
+        rc, _ = self._run_room("register-room", "--invite", "@noroom:stub")
+        self.assertEqual(rc, 4)
+
+    def test_post_room_gateway_error_is_unknown_and_no_connection_a_failure(self):
         rc, _ = self._run_room("post-room", "msg",
                                env={"REMOTE_TASK_TOKEN": f"{self.base}/gwfail|tok",
                                     "BEE_ROOM_ID": "!bee:ag2.space"})
-        self.assertEqual(rc, 1)                        # HTTPError branch
+        self.assertEqual(rc, 4)                        # a 5xx: nobody knows
         rc, _ = self._run_room("post-room", "msg",
                                env={"REMOTE_TASK_TOKEN": "http://127.0.0.1:1|tok",
                                     "BEE_ROOM_ID": "!bee:ag2.space"})
-        self.assertEqual(rc, 1)                        # URLError branch
+        self.assertEqual(rc, 1)                        # never connected
 
     def test_register_room_zero_args_refuses_ownerless_create(self):
         # The review repro: no --room, no --invite, no BEE_ROOM_OWNER must

@@ -36,6 +36,7 @@ from typing import Optional
 # here because tests and the redirect guard read them off this module.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import cloud_auth  # noqa: E402
+import write_outcome  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
@@ -656,27 +657,23 @@ def logs_excerpt(ws: Path):
         return None, []
 
 
-def reference_id(resp) -> str | None:
-    """The report's id from the feedback API's `{"ok": true, "id": ...}` answer, or None:
-    a 2xx whose body is unreadable or names no id is still a filed report."""
-    try:
-        ref = json.loads(resp.read() or b"{}").get("id")
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
-    return ref if isinstance(ref, str) and ref else None
-
-
 def reference_note(receipt: dict) -> str:
     return f" Reference: {receipt['id']}." if receipt.get("id") else ""
 
 
+def _open(req, timeout: float):
+    """Follows no redirect: post_feedback decides about each."""
+    return urllib.request.build_opener(cloud_auth._NoRedirect).open(req, timeout=timeout)
+
+
 def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
                   receipt: dict | None = None) -> int:
-    """POST the report, following one 307/308 hop itself; `receipt` gets the report's `id`.
+    """POST the report, following one redirect itself; `receipt` gets the report's `id`. An answer that doesn't say
+    it was filed (a web page, an empty one) raises write_outcome.NotDone.
 
-    urllib only auto-follows 307/308 for GET/HEAD — for POST it raises instead,
-    so a cloud host that redirects (sutando.ag2.ai -> .space) makes every report
-    fail with `feedback API 307` and file nothing.
+    urllib raises on a POST's 307/308 and repeats its 301/302/303 as a GET without the report, so a cloud
+    host that redirects would file nothing. Here the report is posted again, to a trusted host over https
+    only. A 303 says the answer is elsewhere, not the API: it is a failure.
     """
     req = urllib.request.Request(
         url,
@@ -689,12 +686,16 @@ def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            if receipt is not None:
-                receipt["id"] = reference_id(r)
-            return r.status
+        with _open(req, timeout=20) as r:
+            got = write_outcome.of_answer(r.status, r.read(), lambda answer: answer.get("id"))
+        if not got.done:
+            raise write_outcome.NotDone(got)
+        if receipt is not None:
+            ref = got.answer.get("id")
+            receipt["id"] = ref if isinstance(ref, str) and ref else None
+        return got.status
     except urllib.error.HTTPError as e:
-        if e.code not in (307, 308) or _hops >= 2:
+        if e.code not in (301, 302, 307, 308) or _hops >= 1:
             raise
         loc = e.headers.get("Location")
         if not loc:
@@ -931,18 +932,27 @@ def _main() -> None:
         "body": body_with_versions(a.body.strip() or a.title.strip(), ctx["versions"]),
         "context": ctx,
     }
+    # Kept as a draft in flight until the answer is here, so that an unknown end is never filed again on a guess.
+    draft_id = write_draft(ws, {"kind": a.kind, "severity": a.severity, "title": payload["title"],
+                                "body": a.body.strip() or a.title.strip(), "auto": bool(a.auto), "no_logs": bool(a.no_logs)})
+    mark_posting(ws, draft_id)
+    ctx["idempotency_key"] = draft_id
     receipt: dict = {}
     try:
         status = post_feedback(f"{base.rstrip('/')}/api/feedback", payload, token, receipt=receipt)
-        if a.auto:
-            record_auto_report(ws, a.title)
-        print(f"OK: filed {a.kind} report ({status}).{reference_note(receipt)}")
-    except urllib.error.HTTPError as e:
-        print(f"ERROR: feedback API {e.code}: {e.read().decode(errors='replace')[:300]}")
-        sys.exit(1)
-    except Exception as e:  # noqa: BLE001
-        print(f"ERROR: {e}")
-        sys.exit(1)
+    except Exception as e:  # noqa: BLE001 - whatever broke, the outcome says what is known
+        got = write_outcome.of_error(e)
+        if got.state != write_outcome.UNKNOWN:
+            posting_marker(ws, draft_id).unlink(missing_ok=True)
+            print(f"ERROR: feedback API {got.why}")
+            sys.exit(1)
+        print(f"ERROR: {got.why}. The report may have been filed; it is held as draft {draft_id}. Don't file it again: "
+              f"--decide {draft_id} file (the same key, so it can't be filed twice) or skip.")
+        sys.exit(4)
+    posting_marker(ws, draft_id).unlink(missing_ok=True)
+    if a.auto:
+        record_auto_report(ws, a.title)
+    print(f"OK: filed {a.kind} report ({status}).{reference_note(receipt)}")
 
 
 def main() -> None:

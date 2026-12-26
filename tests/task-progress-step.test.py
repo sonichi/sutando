@@ -244,7 +244,7 @@ class StepTests(unittest.TestCase):
         for p in self.patches[:1]:
             p.stop()
         try:
-            with mock.patch.object(notify.urllib.request, "urlopen", fake_urlopen):
+            with mock.patch("same_host_open.urlopen", fake_urlopen):
                 self.assertTrue(notify._post("https://gw.example/v1/rooms/r/media", {"a": 1}, {}, timeout=60))
         finally:
             self.patches[0].start()

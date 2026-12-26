@@ -149,13 +149,16 @@ class TestGatewayNotify(unittest.TestCase):
         class FakeResp:
             status = 200
 
+            def read(self_):
+                return b'{"event_id": "$e"}'
+
             def __enter__(self_):
                 return self_
 
             def __exit__(self_, *a):
                 return False
 
-        import urllib.request as u
+        import same_host_open as u
         orig = u.urlopen
         u.urlopen = lambda req, timeout=10: (captured.update(
             url=req.full_url, body=req.data), FakeResp())[1]
@@ -175,7 +178,7 @@ class TestGatewayNotify(unittest.TestCase):
 
     def test_default_sender_false_on_network_error(self):
         self._write_env("REMOTE_ALERT_ROOM=!room:ag2.space\nREMOTE_TASK_URL=https://gw\nREMOTE_TASK_TOKEN=secret\n")
-        import urllib.request as u
+        import same_host_open as u
         orig = u.urlopen
 
         def boom(*a, **k):
@@ -183,9 +186,27 @@ class TestGatewayNotify(unittest.TestCase):
 
         u.urlopen = boom
         try:
-            self.assertFalse(self.hc._default_gateway_sender("x"))
+            self.assertIsNone(self.hc._default_gateway_sender("x"), "nobody knows: not True, and not a plain False")
         finally:
             u.urlopen = orig
+
+    def test_an_alert_that_may_have_arrived_is_sent_once_more_and_then_not_again(self):
+        checks, state = [{"name": "core", "status": "down", "detail": "gone"}], self.root / "last.json"
+        for later in (None, True):
+            with self.subTest(second_send=later):
+                state.unlink(missing_ok=True)
+                sent, answers = [], [None, later]
+                runs = [self.hc.notify_gateway_for_failures(
+                    checks, state_file=state, sender=lambda text: sent.append(text) or answers.pop(0)) for _ in range(4)]
+                self.assertEqual(runs, [False, True, True, True], "the Mac notification shows after the first")
+                self.assertEqual([t.startswith("You may have read this already") for t in sent], [False, True])
+
+    def test_an_unclear_alert_is_forgotten_once_the_failure_is_over(self):
+        state, sent = self.root / "last.json", []
+        down = [{"name": "core", "status": "down", "detail": "gone"}]
+        for checks in (down, [], down):
+            self.hc.notify_gateway_for_failures(checks, state_file=state, sender=lambda text: sent.append(text))
+        self.assertEqual([t.startswith("You may have read") for t in sent], [False, False], "days later it is a new failure")
 
     def test_uses_default_state_file(self):
         # state_file omitted -> defaults under WORKSPACE_DIR/state; still sends once.

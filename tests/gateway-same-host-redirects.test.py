@@ -4,26 +4,19 @@ Real servers on this computer, with an invented token and a certificate made for
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import subprocess
 import sys
-import tempfile
-import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
+from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
-import ssl  # noqa: E402
-
 from ag2_sparrow import connect_common, event_channel, gateway_instance, human_action  # noqa: E402
 from ag2_sparrow.delivery_core import provider_ag2space as provider  # noqa: E402
 
@@ -32,59 +25,11 @@ CODES = (301, 302, 303, 307, 308)
 FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": ()}
 
 
-class Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def __init__(self, cert=None):
-        super().__init__(("127.0.0.1", 0), Handler)
-        self.asked, self.sent, self.answer, self.only = [], [], None, ""
-        if cert:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(cert)
-            self.socket = tls.wrap_socket(self.socket, server_side=True)
-        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
-
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        self.server.asked.append((self.command, self.path))
-        self.server.sent.append(sent)
-        away = self.server.answer if self.path != "/there" and self.path.endswith(self.server.only) else None
-        body = b'{"ok": true}'
-        self.send_response(away[0] if away else 200)
-        if away and away[1]:
-            self.send_header("Location", away[1])
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_POST = do_GET
-
-    def log_message(self, *_a):
-        pass
-
-
-@unittest.skipUnless(shutil.which("openssl"), "needs openssl for a certificate")
+@needs_openssl
 class RedirectsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        folder = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(folder.cleanup)
-        pem, conf = Path(folder.name, "cert.pem"), Path(folder.name, "conf")
-        conf.write_text("[req]\ndistinguished_name=n\nx509_extensions=v\nprompt=no\n[n]\nCN=localhost\n"
-                        "[v]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", str(conf),
-                        "-keyout", str(pem), "-out", str(pem) + ".crt"], check=True, capture_output=True)
-        pem.write_text(pem.read_text() + Path(str(pem) + ".crt").read_text())
-        # No proxy: each request must reach the server it names.
-        env = mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(pem), "no_proxy": "*"})
-        env.start()
-        cls.addClassCleanup(env.stop)
-        cls.gate, cls.other, cls.plain = Server(pem), Server(pem), Server()
-        for server in (cls.gate, cls.other, cls.plain):
-            cls.addClassCleanup(server.server_close)
-            cls.addClassCleanup(server.shutdown)
+        start_servers(cls)
         cls.port = cls.gate.server_port
         cls.url = f"https://localhost:{cls.port}"
 
@@ -121,6 +66,26 @@ class RedirectsTest(unittest.TestCase):
                     want = (("answered", ["/v1/here", "/there"], []) if code in FOLLOWED[method]
                             else (code, ["/v1/here"], []))
                     self.assertEqual(self.ask(method, deadline, code, to), want)
+
+    def test_a_redirected_cancel_ack_is_sent_again_under_its_operation_id(self):
+        attempt = mock.MagicMock()
+        turn = attempt.transition.return_value.__enter__.return_value
+        turn.claims.return_value = [{"op": "op_1", "body": {}}]
+        self.gate.asked.clear()
+        self.gate.answer, asked, real = (302, "/there"), [], gw._req
+
+        def req(*args, **kw):
+            asked.append(kw["operation_id"])
+            return real(*args, **kw)
+        with mock.patch.object(gw, "_ATTEMPTS", attempt), mock.patch.object(gw, "_req", req), \
+                mock.patch.dict(gw._PASS, deadline=time.monotonic() + 20):
+            gw._drive_cancel_acks("tsk_1")
+            self.assertFalse(turn.release_claim.called or turn.cancel_acked.called, "the claim waits for the next pass")
+            self.gate.answer = None
+            gw._drive_cancel_acks("tsk_1")
+        self.assertEqual(asked, ["op_1", "op_1"])
+        self.assertEqual([path for _m, path in self.gate.asked], ["/v1/tasks/tsk_1/cancel-ack"] * 2)
+        self.assertEqual(turn.cancel_acked.call_count, 1)
 
     def test_a_redirect_to_anywhere_else_is_a_failed_answer_and_nobody_is_asked(self):
         for to in (f"https://localhost:{self.other.server_port}/there", f"https://127.0.0.1:{self.port}/there",

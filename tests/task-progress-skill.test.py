@@ -204,7 +204,7 @@ class TestSendSlack(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = b'{"ok": true}'
         with patch.object(self.mod, "_token", return_value="xoxb-fake"), \
-             patch("urllib.request.urlopen", return_value=mock_resp):
+             patch("same_host_open.urlopen", return_value=mock_resp):
             result = self.mod.send_slack("D123", "hello")
         self.assertTrue(result)
 
@@ -215,7 +215,7 @@ class TestSendSlack(unittest.TestCase):
 
     def test_api_error_returns_false(self):
         with patch.object(self.mod, "_token", return_value="xoxb-fake"), \
-             patch("urllib.request.urlopen", side_effect=Exception("timeout")):
+             patch("same_host_open.urlopen", side_effect=Exception("timeout")):
             result = self.mod.send_slack("D123", "hello")
         self.assertFalse(result)
 
@@ -225,7 +225,7 @@ class TestSendSlack(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = b'{"ok": false, "error": "channel_not_found"}'
         with patch.object(self.mod, "_token", return_value="xoxb-fake"), \
-             patch("urllib.request.urlopen", return_value=mock_resp):
+             patch("same_host_open.urlopen", return_value=mock_resp):
             result = self.mod.send_slack("D123", "hello")
         self.assertFalse(result)
 
@@ -497,7 +497,7 @@ class TestSendTelegram(unittest.TestCase):
         mock_resp.__exit__ = MagicMock(return_value=False)
         mock_resp.read.return_value = b'{"ok": true, "result": {"message_id": 42}}'
         with patch.object(self.mod, "_token", return_value="9999:fake"), \
-             patch("urllib.request.urlopen", return_value=mock_resp):
+             patch("same_host_open.urlopen", return_value=mock_resp):
             result = self.mod.send_telegram("123456", "hello")
         self.assertTrue(result)
 
@@ -529,10 +529,11 @@ class TestSendRemoteGateway(unittest.TestCase):
                           return_value={"REMOTE_TASK_URL": "https://gw.example/relay",
                                         "REMOTE_TASK_TOKEN": "bearer-fake"}), \
              patch.dict(os.environ, clean_env, clear=True), \
-             patch("urllib.request.urlopen", fake_urlopen):
+             patch("same_host_open.urlopen", fake_urlopen):
             result = self.mod.send_remote_gateway("someprovider", "!room:server", "hello")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")
+        self.assertTrue(captured["payload"].pop("dedupe_key"))
         self.assertEqual(captured["payload"],
                          {"op": "message", "room_id": "!room:server", "body": "hello"})
 
@@ -629,7 +630,7 @@ class TestSendRemoteGateway(unittest.TestCase):
 
         cfg, app = self._symlinked_channels_root()
         with patch.dict(os.environ, self._clean_env(cfg, app), clear=True), \
-             patch("urllib.request.urlopen", fake_urlopen):
+             patch("same_host_open.urlopen", fake_urlopen):
             result = self.mod.send_remote_gateway("ag2space", "!room:ag2.space", "hi")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")
@@ -716,10 +717,11 @@ class TestSendRemoteGateway(unittest.TestCase):
         with patch.object(self.mod, "_env_file",
                           return_value={"AG2_REMOTE_TOKEN": "https://gw.example/relay|sekret"}), \
              patch.dict(os.environ, clean_env, clear=True), \
-             patch("urllib.request.urlopen", fake_urlopen):
+             patch("same_host_open.urlopen", fake_urlopen):
             result = self.mod.send_remote_gateway("ag2space", "!room:ag2.space", "hi")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")
+        self.assertTrue(captured["payload"].pop("dedupe_key"))
         self.assertEqual(captured["payload"],
                          {"op": "message", "room_id": "!room:ag2.space", "body": "hi"})
         self.assertEqual(captured["auth"], "Bearer sekret")
@@ -785,7 +787,7 @@ class TestSendRemoteGateway(unittest.TestCase):
         with patch.object(self.mod, "_env_file",
                           return_value={"REMOTE_TASK_TOKEN": "https://gw.example/relay|sekret"}), \
              patch.dict(os.environ, clean_env, clear=True), \
-             patch("urllib.request.urlopen", fake_urlopen):
+             patch("same_host_open.urlopen", fake_urlopen):
             result = self.mod.send_remote_gateway("ag2space", "!room:ag2.space", "hi")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")

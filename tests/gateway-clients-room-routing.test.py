@@ -30,6 +30,7 @@ import tempfile
 import textwrap
 import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -120,7 +121,7 @@ class Base(unittest.TestCase):
         self.cap = _load("fake_room_collab", self.scripts / "room_collab.py")
 
     def no_network(self):
-        return mock.patch("urllib.request.urlopen", side_effect=AssertionError("no request may be sent"))
+        return mock.patch("same_host_open.urlopen", side_effect=AssertionError("no request may be sent"))
 
 
 class TestRoomEnv(Base):
@@ -279,6 +280,70 @@ class TestCronRoom(Base):
     def test_ensure_cron_room_creates_on_the_primary(self):
         self.assertEqual(self.ensure.resolve_token(str(ROOT)), (gateway(PRIMARY), secret(PRIMARY)))
 
+    def test_a_cron_room_that_may_have_been_made_is_not_made_again(self):
+        entry, asked = {"name": "digest", "room": "auto"}, []
+
+        def urlopen(req, timeout=None):
+            asked.append(json.loads(req.data)["op"])
+            raise TimeoutError("no answer")
+        with mock.patch("same_host_open.urlopen", urlopen):
+            said = [self.ensure.ensure_one(gateway(PRIMARY), "t", "@o:s.space", entry, False) for _ in range(2)]
+        self.assertEqual([s for s, _ in said], ["CREATE_UNSURE", "CHECK"])
+        self.assertEqual((asked, entry["room"]), (["create"], "auto"))
+        self.assertIn("a room may have been made", said[1][1])
+
+    def test_a_run_stopped_while_it_asks_for_a_room_leaves_a_note(self):
+        crons, asked = self.three.root / "crons.json", []
+        crons.write_text(json.dumps([{"name": "digest", "room": "auto"}]))
+
+        def stopped(req, timeout=None):
+            asked.append(json.loads(req.data)["op"])
+            raise SystemExit("killed")
+        argv = ["x", "--crons-file", str(crons), "--repo", str(ROOT), "--owner", "@o:s.space"]
+        with mock.patch("same_host_open.urlopen", stopped), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.ensure.main()
+            self.assertEqual(self.ensure.main(), 0)
+        self.assertEqual(asked, ["create"])
+        self.assertEqual(json.loads(crons.read_text()), [{"name": "digest", "room": "auto", "room_unsure": True}])
+
+    def test_a_linked_crons_file_is_written_beside_the_real_one(self):
+        real, linked = self.three.root / "elsewhere", self.three.root / "crons-link.json"
+        real.mkdir()
+        (real / "crons.json").write_text("[]")
+        linked.symlink_to(real / "crons.json")
+        folders, make = [], self.ensure.tempfile.mkstemp
+        with mock.patch.object(self.ensure.tempfile, "mkstemp", lambda **kw: folders.append(kw["dir"]) or make(**kw)):
+            self.ensure.write_whole(str(linked), [{"name": "c"}])
+        self.assertEqual(folders, [os.path.realpath(real)])
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(json.loads((real / "crons.json").read_text()), [{"name": "c"}])
+
+    def test_what_became_of_a_cron_room_is_said_and_written_down(self):
+        refusal = lambda: urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "no room for you"}'))  # noqa: E731
+        for name, answers, says, room in (
+                ("made", [b'{"room_id": "!new:s.space"}', b'{"event_id": "$e"}'], "!new:s.space", "!new:s.space"),
+                ("made, its first message refused", [b'{"room_id": "!new:s.space"}', refusal()], "no room for you", "!new:s.space"),
+                ("refused", [refusal()], "no room for you", "auto")):
+            crons, out = self.three.root / "crons.json", io.StringIO()
+            crons.write_text(json.dumps([{"name": "digest", "room": "auto", "cron": "0 9 * * *"}]))
+            asked = []
+
+            def urlopen(req, timeout=None):
+                asked.append(json.loads(req.data))
+                got = answers[len(asked) - 1]
+                if isinstance(got, Exception):
+                    raise got
+                return io.BytesIO(got)
+            with self.subTest(name), mock.patch("same_host_open.urlopen", urlopen), mock.patch.object(self.ensure.time, "sleep"), \
+                    mock.patch.object(sys, "argv", ["x", "--crons-file", str(crons), "--repo", str(ROOT), "--owner", "@o:s.space"]), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(self.ensure.main(), 0)
+                self.assertIn(says, out.getvalue())
+                self.assertEqual(json.loads(crons.read_text())[0]["room"], room)
+                self.assertEqual((asked[0]["op"], asked[0]["invite"], len(asked)), ("create", ["@o:s.space"], len(answers)))
+
     def test_ensure_cron_room_main_skips_when_the_primary_has_no_token(self):
         crons = self.three.root / "crons.json"
         crons.write_text(json.dumps([{"name": "c", "room": "auto"}]))
@@ -307,8 +372,8 @@ class TestCronRoom(Base):
         def urlopen(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization")))
             return io.BytesIO(b'{"event_id": "$e"}')
-        with mock.patch("urllib.request.urlopen", urlopen):
-            self.assertEqual(self.notify._post_to_room(ROOMS["dev.s.space"], "hi", str(ROOT)), "$e")
+        with mock.patch("same_host_open.urlopen", urlopen):
+            self.assertEqual(self.notify._post_to_room(ROOMS["dev.s.space"], "hi", str(ROOT)).answer, {"event_id": "$e"})
         self.assertEqual(sent, [(gateway("dev.s.space") + "/v1/room", "Bearer " + secret("dev.s.space"))])
 
     def test_cron_notify_refuses_an_unserved_room(self):
@@ -364,8 +429,8 @@ class TestHealthCheck(Base):
 
         def urlopen(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization"), json.loads(req.data)["room_id"]))
-            return Resp(b"{}")
-        with mock.patch("urllib.request.urlopen", urlopen):
+            return Resp(b'{"ok": true}')
+        with mock.patch("same_host_open.urlopen", urlopen):
             self.assertTrue(self.hc._default_gateway_sender("alert"))
         self.assertEqual(sent, [(gateway(PRIMARY) + "/v1/room", "Bearer " + secret(PRIMARY), ROOMS[PRIMARY])])
 

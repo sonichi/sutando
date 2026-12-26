@@ -278,6 +278,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(rf.posting_marker(self.ws, incident).exists())
         self.assertEqual(len(rf.hitl_manager(self.ws).active()), 1)
 
+    def test_the_same_failure_again_is_not_filed_on_top_of_an_unknown_one(self):
+        self.post.side_effect = rf.write_outcome.NotDone(rf.write_outcome.Outcome('unknown', 'the answer was empty or no JSON'))
+        self.run_cli('--recovery', self.queue(), 'failed')
+        self.run_cli('--apply')
+        with self.assertRaises(SystemExit) as second:
+            self.queue()
+        self.run_cli('--apply')
+        self.assertEqual((second.exception.code, self.post.call_count), (3, 1))
+
     def test_signout_keeps_report_and_uses_current_log_preference_on_retry(self):
         incident = self.queue()
         self.auth.return_value = (None, None)

@@ -216,9 +216,12 @@ def _thaw(value):
 def http_error_code(e) -> "tuple[str, dict]":
     """The `error_code` of an HTTP error body and the parsed body ({} when unreadable)."""
     try:
-        raw = (e.read() or b"").decode("utf-8", "replace")
-    except OSError:
+        # A request with a deadline has read the body already and closed it.
+        kept = getattr(e, "sparrow_body", None)
+        raw = (e.read() if kept is None else kept.getvalue()) or b""
+    except (OSError, ValueError):
         return "", {}
+    raw = raw.decode("utf-8", "replace")
     return error_code_of(raw)
 
 

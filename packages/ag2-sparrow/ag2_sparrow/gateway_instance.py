@@ -18,12 +18,10 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from . import diagnostics, file_lock, gateway_credentials, local_task_protocol, task_io
+from . import diagnostics, file_lock, gateway_credentials, local_task_protocol, same_host_open, task_io
 
 INSTANCE_RE = local_task_protocol.INSTANCE_ID_RE
 
@@ -70,6 +68,7 @@ redact_url = gateway_credentials.redact_url
 redact_text = gateway_credentials.redact_text
 scrub_exception = gateway_credentials.scrub_exception
 register_gateway_secrets = diagnostics.register_gateway_url
+SameHostRedirects = same_host_open.SameHostRedirects
 
 
 @contextlib.contextmanager
@@ -82,30 +81,10 @@ def gateway_call(gateway_url: str):
         raise scrub_exception(e, gateway_url) from None
 
 
-class SameHostRedirects(urllib.request.HTTPRedirectHandler):
-    """Follows a redirect only for a read, and only to the host the request was for, over https; any other 3xx is an
-    HTTPError, a failed answer like the rest."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if req.get_method() not in ("GET", "HEAD"):
-            return None         # urllib would make a read of it, whose answer would pass for the post's
-        follow = super().redirect_request(req, fp, code, msg, headers, newurl)
-        # full_url, not req.host: a proxy replaces the latter by its own.
-        asked = urllib.parse.urlsplit(req.full_url)
-        same = (follow is not None and follow.type == "https"
-                and _host_port(follow.host, "https") == _host_port(asked.netloc, asked.scheme))
-        return follow if same else None
-
-
-def _host_port(netloc: "str | None", scheme: str) -> str:
-    """The host and port asked, without the scheme's own port."""
-    return (netloc or "").lower().removesuffix(":443" if scheme == "https" else ":80")
-
-
 def urlopen(req: Any, timeout: float):
     """urllib's urlopen for a request to the gateway: it stays on the gateway's host."""
     with gateway_call(req.full_url):
-        return urllib.request.build_opener(SameHostRedirects).open(req, timeout=timeout)
+        return same_host_open.urlopen(req, timeout=timeout)
 
 
 def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
