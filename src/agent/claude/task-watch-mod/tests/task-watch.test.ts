@@ -80,7 +80,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   const attempts: string[] = []
   const delays = [...(opts.submitDelays ?? [])]
   const ws = opts.ws ?? '/ws'
-  const engine = { silent: opts.silent ?? false }
+  const engine = { silent: opts.silent ?? false, dead: opts.deadTurns ?? false }
   let drops = opts.dropSubmits ?? 0
   const logs: string[] = []
   const trail: string[] = []
@@ -187,7 +187,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       submitted.push(text)
       if (engine.silent) return
       w.turnStart(undefined, text)
-      if (!opts.deadTurns) { w.toolBegan(); w.toolEnded() }
+      if (!engine.dead) { w.toolBegan(); w.toolEnded() }
       w.turnIdle(undefined, { reason: opts.reason, answer: opts.answer })
       void w.flush()
     },
@@ -1140,23 +1140,25 @@ test('turns that start with our message and die without a tool call are failed s
   await h.clock.advance(4 * MINUTE)
   more(h, 3)
   await h.clock.advance(5 * MINUTE)
-  expect(h.submitted.length).toBe(3)
   expect(bodies(h).length).toBe(1)
   expect(bodies(h)[0]).toMatch(/^3 new messages have been waiting/)
   await h.clock.advance(HOURS)
   expect(bodies(h).length).toBe(1)
   // Once it works, what those turns took and left is announced again, once.
+  const before = h.submitted.length
+  h.engine.dead = false
   await turn(h, 'go on', true, 'composer')
   await h.clock.advance(MINUTE)
   expect(bodies(h).slice(1)).toEqual([RUNNING])
-  expect(h.submitted.length).toBe(4)
-  expect(taskNames(h.submitted[3])).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
-  // One alone is enough, since nothing is sent again while it waits.
+  expect(h.submitted.length).toBe(before + 1)
+  expect(taskNames(h.submitted[before]).sort()).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
+  // One message alone: it is sent again twice before the owner hears of it.
   const one = setup({ deadTurns: true })
   await holdOne(one)
   await one.clock.advance(FAILED_STARTS_MS - 2 * MINUTE)
   expect(one.publishes).toEqual([])
   await one.clock.advance(4 * MINUTE)
+  expect(one.submitted.length).toBe(3)
   expect(bodies(one).length).toBe(1)
   expect(bodies(one)[0]).toMatch(/^1 new message has been waiting/)
   // One whose task is answered all the same is no failed start.
@@ -1174,22 +1176,26 @@ test('a turn that gave an answer or that the person stopped is no dead one; an e
     await holdOne(h)
     more(h, 2)
     await h.clock.advance(HOURS)
-    expect(h.submitted.length).toBe(2)
+    const sent = h.submitted.length
+    if (notices) expect(sent).toBeGreaterThan(4)
+    else expect(sent).toBe(2)
     expect(bodies(h).length).toBe(notices)
+    h.engine.dead = false
     // Whatever such a turn said, its task still waits: it is announced again once a turn has worked, and then no more.
     await turn(h, 'go on', true, 'composer')
     await h.clock.advance(MINUTE)
-    expect(h.submitted.length).toBe(3)
-    expect(taskNames(h.submitted[2])).toEqual(['task-1.txt', 'task-2.txt'])
+    expect(h.submitted.length).toBe(sent + 1)
+    expect(taskNames(h.submitted[sent])).toEqual(['task-1.txt', 'task-2.txt'])
     h.dispositions['task-1.txt'] = h.dispositions['task-2.txt'] = 'answered'
     await turn(h, 'go on', true, 'composer')
     await h.clock.advance(HOURS)
-    expect(h.submitted.length).toBe(3)
+    expect(h.submitted.length).toBe(sent + 1)
   }
 })
 
 test('a task answered in words only is announced again three times and then stays; one whose turns fail is not given up', async () => {
-  for (const [opts, sent] of [[{ answer: 'I see nothing to do.', reason: 'completed' }, 4], [{ answer: '', reason: 'error' }, 21]] as const) {
+  for (const [opts, sent] of [[{ answer: 'I see nothing to do.', reason: 'completed' }, 4], [{ answer: '', reason: 'error' }, 41]] as const) {
+    // One that failed also goes out again by itself a minute later.
     const h = setup({ deadTurns: true, ...opts })
     await holdOne(h)
     for (let i = 0; i < 20; i++) {
@@ -1208,12 +1214,82 @@ test('what dead turns took is announced again after the person\'s next turn, als
   expect(bodies(h).length).toBe(1)
   await turn(h, 'scheduled', false, 'scheduled-trigger')
   await h.clock.advance(MINUTE)
-  expect(h.submitted.length).toBe(1)
+  expect(h.submitted.length).toBe(3)
   await turn(h, 'go on', false, 'composer')
   await h.clock.advance(MINUTE)
+  expect(h.submitted.length).toBe(4)
+  expect(taskNames(h.submitted[3])).toEqual(['task-1.txt'])
+  expect(bodies(h)).not.toContain(RUNNING)
+})
+
+test('one passing fault of the server: the message is sent again after a minute, and the owner hears nothing', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  h.engine.dead = false                     // the next turn works, and answers it
+  await h.clock.advance(58_000)
+  expect(h.submitted.length).toBe(1)
+  await h.clock.advance(3_000)
   expect(h.submitted.length).toBe(2)
   expect(taskNames(h.submitted[1])).toEqual(['task-1.txt'])
-  expect(bodies(h)).not.toContain(RUNNING)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(HOURS)
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
+})
+
+test('a fault that lasts: two tries before the notice, then one every half hour, and the first that works ends it', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(FAILED_STARTS_MS - 2 * MINUTE)
+  expect([h.submitted.length, h.publishes.length]).toEqual([2, 0])
+  await h.clock.advance(4 * MINUTE)
+  expect([h.submitted.length, bodies(h).length]).toEqual([3, 1])
+  await h.clock.advance(35 * MINUTE)
+  expect(h.submitted.length).toBe(4)
+  h.engine.dead = false
+  await h.clock.advance(30 * MINUTE)
+  expect(h.submitted.length).toBe(5)
+  expect(bodies(h).slice(1)).toEqual([RUNNING])
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(HOURS)
+  expect([h.submitted.length, bodies(h).length]).toEqual([5, 2])
+})
+
+test('not sent again: at a usage limit, while another turn runs until it ends, or when the task is done meanwhile', async () => {
+  const limit = setup({ deadTurns: true, screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) })
+  await holdOne(limit)
+  await limit.clock.advance(5 * MINUTE)
+  expect(limit.submitted.length).toBe(1)
+  limit.state.screen = JSON.stringify({ state: 'idle', kind: '' })
+  await limit.clock.advance(MINUTE)
+  expect(limit.submitted.length).toBe(2)
+  const busy = setup({ deadTurns: true })
+  await holdOne(busy)
+  busy.w.turnStart(undefined, 'a long job')
+  await busy.clock.advance(5 * MINUTE)
+  expect(busy.submitted.length).toBe(1)
+  busy.w.turnIdle(undefined, { reason: 'error', answer: '' })
+  void busy.w.flush()
+  await busy.clock.advance(1_000)
+  expect(busy.submitted.length).toBe(2)
+  const done = setup({ deadTurns: true })
+  await holdOne(done)
+  done.dispositions['task-1.txt'] = 'answered'
+  await done.clock.advance(HOURS)
+  expect([done.submitted.length, done.publishes]).toEqual([1, []])
+})
+
+test('a tool call that never came back to its hook does not silence the session once its turn is over', async () => {
+  for (const late of [false, true]) {
+    const h = setup({ dropSubmits: 1_000_000, dropReason: OTHER_ACCOUNT })
+    await h.clock.advance(0)
+    h.w.turnStart(undefined, 'a job')
+    h.w.toolBegan()
+    h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+    if (late) h.w.toolEnded()               // it comes back after all, when its turn is long over
+    await holdOne(h)
+    await h.clock.advance(FAILED_STARTS_MS + 2 * MINUTE)
+    expect(bodies(h).length).toBe(1)
+  }
 })
 
 test('a workspace path with signs a pattern would read finds its monitor too', async () => {
@@ -1630,7 +1706,7 @@ test('a task named mid-turn and still pending when the turn ends (deferred) is a
   // The turn that announcement started neither names it again nor announces it a third time.
   h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
   expect(await h.w.midTurn()).toBe(null)
-  h.w.turnIdle()
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Later.' })
   void h.w.flush()
   await h.clock.advance(3_600_000)
   expect(h.attempts).toEqual(['TASK_FILE: task-1.txt'])
