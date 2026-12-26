@@ -115,7 +115,8 @@ class TheOnePlace(unittest.TestCase):
 
     def test_every_writer_of_a_task_goes_through_it(self):
         """A new writer that takes someone's words must confine them, as these do."""
-        for path in ("src/agent-api.py", "src/slack-bridge.py", "src/discord-bridge.py", "src/telegram-bridge.py", "src/github-webhook.py"):
+        bridges = [f"src/{name}-bridge.py" for name in ("slack", "discord", "telegram")]
+        for path in ("src/agent-api.py", "src/github-webhook.py", *bridges):
             self.assertIn("confine_user_content(", (REPO / path).read_text(), path)
         for path in ("src/task-bridge.ts", "skills/phone-conversation/scripts/conversation-server.ts"):
             source = (REPO / path).read_text()
