@@ -15,10 +15,10 @@ Run: .github/workflows/real-keychain-vault.yml
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -199,7 +199,9 @@ def suites():
             self.add(connections.TOKEN_B, fetch=connections.agents("@s:beta-fixture.net"))
             import vault_intercept
             self.vi, self.spawned = vault_intercept, []
-            box = Path(os.path.realpath(self.tmp.name)) / "keychain-box"
+            tmp = tempfile.TemporaryDirectory()         # not self.tmp: that one goes before the keychain does
+            self.addCleanup(tmp.cleanup)
+            box = Path(os.path.realpath(tmp.name))
             install(box / "bin", box / "store")
             self.addCleanup(drop_keychain, Current.db)
             self.keychain = RealDouble()
@@ -280,6 +282,7 @@ def suites():
             self.assertEqual((rc, out), (1, ""))
             print(f"[a plain save on a locked keychain said: {self.said.strip()}]", flush=True)
             unlock()
+            print(f"[and the {'old' if self.raw() == OLD else 'new'} value is there]", flush=True)
             self.assertIn(self.raw(), (OLD, NEW))
             if self.raw() == NEW:
                 self.assertIn("vault_keychain_state_unknown", self.said)
