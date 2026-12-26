@@ -12,26 +12,33 @@
 #   bash scripts/review-checks.sh --diff pr.diff             # scan a diff file
 #   bash scripts/review-checks.sh --guide path/to/REVIEW.md --diff pr.diff
 #   bash scripts/review-checks.sh --allow-empty --diff pr.diff  # empty input OK
+#   git diff | bash scripts/review-checks.sh --wait 120      # for a slow diff on stdin
 #
 # Guide resolution: --guide wins; else <repo>/REVIEW.md. Missing
 # guide -> generic fallback patterns + a stderr note (degrades safely).
 #
-# Exit: 0 = clean; 1 = a check flagged something; 2 = usage error, EMPTY input, or
+# Exit: 0 = clean; 1 = a check flagged something; 2 = usage error, EMPTY input, no
+#       diff on stdin (a terminal, or nothing within --wait seconds, default 30), or
 #       scanner failure — all fail-closed, no PASS. --allow-empty makes empty = 0.
 set -u
 
 DIFF_FILE=""
 GUIDE=""
 ALLOW_EMPTY=""
+WAIT=30
+usage() { sed -n '2,22p' "${BASH_SOURCE[0]}"; }
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --diff)  DIFF_FILE="${2:?--diff needs a path}"; shift 2;;
         --guide) GUIDE="${2:?--guide needs a path}";    shift 2;;
         --allow-empty) ALLOW_EMPTY=1; shift;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0;;
+        --wait)  WAIT="${2:?--wait needs seconds}";     shift 2;;
+        -h|--help) usage; exit 0;;
         *) echo "review-checks: unknown arg '$1'" >&2; exit 2;;
     esac
 done
+
+[[ "$WAIT" =~ ^[1-9][0-9]*$ ]] || { echo "review-checks: --wait needs a whole number of seconds" >&2; exit 2; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
@@ -40,6 +47,16 @@ if [[ -n "$DIFF_FILE" ]]; then
     [[ -r "$DIFF_FILE" ]] || { echo "review-checks: cannot read diff '$DIFF_FILE'" >&2; exit 2; }
     DIFF="$(cat "$DIFF_FILE")"
 else
+    # Looks only, so nothing is lost; any other failure (no python3) leaves it to the scanners below.
+    [[ ! -t 0 ]] && python3 -c 'import select, sys
+sys.exit(0 if select.select([0], [], [], float(sys.argv[1]))[0] else 3)' "$WAIT" 2>/dev/null
+    waited=$?
+    if [[ -t 0 || $waited -eq 3 ]]; then
+        [[ -t 0 ]] && why="stdin is a terminal" || why="nothing arrived on stdin within ${WAIT}s"
+        echo "review-checks: ERROR — no diff: $why. Nothing was scanned, so this is NOT a pass." >&2
+        usage >&2
+        exit 2
+    fi
     DIFF="$(cat)"
 fi
 # Non-empty test via regex (NOT ${DIFF//…/} — that global substitution is
