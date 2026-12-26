@@ -12,7 +12,7 @@ Run: python3 tests/room-ops-room-connection.test.py
 """
 from _helpers.hermetic_env import isolate_os_environ
 
-isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1", ROOM_OPS_NO_LEDGER="1")
 
 import contextlib
 import importlib.util

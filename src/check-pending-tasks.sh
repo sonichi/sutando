@@ -353,11 +353,13 @@ elif [ -n "$UNPROCESSED" ]; then
     echo '{}'
     exit 0
   fi
+  # An answer that may stand in the room already must not be written a second time into the result.
+  UNSURE="$("$PYBIN" "$REPO_DIR/src/turn_ledger.py" --workspace "$WORKSPACE" unknown-for-task 2>/dev/null)" || UNSURE=""
   # `reason` is what a blocking Stop delivers to the model, so the task names and
   # bodies ride it (a top-level additionalContext is not read on this event; it is
   # kept for the wire-shape pin). A real JSON encoder: hand-rolled escaping put a raw
   # newline inside a string value, so every block decision was unparseable.
-  SUTANDO_BLOCK_REASON="$BLOCK_REASON:$UNPROCESSED_NAMES (block ${REPEAT_N:-?} of $REPEAT_CAP this turn end). Read and process them NOW:" \
+  SUTANDO_BLOCK_REASON="$BLOCK_REASON:$UNPROCESSED_NAMES (block ${REPEAT_N:-?} of $REPEAT_CAP this turn end). Read and process them NOW:${UNSURE:+ First: $UNSURE}" \
     SUTANDO_HOOK_BODY="$UNPROCESSED" "$PYBIN" -c 'import json,os,sys
 body = os.environ.get("SUTANDO_HOOK_BODY", "")
 cap = 8000

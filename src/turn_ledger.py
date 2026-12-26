@@ -37,6 +37,16 @@ this agent:
     `room-actions.jsonl.1`, so both are read. Its lines carry no session and
     therefore count for every session, like an untagged ledger line.
 
+A MESSAGE THAT MAY HAVE ARRIVED. `room_ops` records a send that got no clear answer with `state: "unknown"`, its
+command and how to send it again under the same key. Such an entry is this session's alone, whatever its age. A
+message is settled by the same session's later message into the same room, or by `arrived <room>`, once the agent has
+seen it there. A CHANGE (a page edit, a redaction: kind "action") is no message: it neither counts as the turn's nor
+settles one, and is settled by its own operation id alone. A no-send settles the one message that is open; with several, it
+doesn't say which, and it never settles a change. A result file or a room action carries no session, so neither settles anything. Until then the
+turn is reminded in the entry's own words, never told to reply on top of a message: that would post the answer twice.
+A program that posts through `room_ops` for its own purpose sets `ROOM_OPS_NO_LEDGER`, so its posts are never taken
+for the turn's answer.
+
 The results surface is deliberately NOT recursive. A delivered result is
 archived into `results/archive/YYYY-MM/` within seconds, so an archived result
 belongs to an earlier turn boundary — and a turn that replied long ago and then
@@ -105,7 +115,7 @@ from workspace_default import resolve_workspace, status_read_path, write_status 
 __all__ = [
     "LEDGER_NAME", "STOP_NAME", "ledger_path", "record_send", "record_no_send",
     "last_action_after", "delivery_after", "last_stop_ts", "mark_stop", "stop_gate",
-    "no_send_this_turn",
+    "no_send_this_turn", "open_unknowns", "unknown_words", "record_arrived", "CHANGE",
     "ROOM_ACTIONS_NAME", "room_actions_path",
 ]
 
@@ -114,6 +124,7 @@ STOP_NAME = "turn-stop.json"
 TURN_NAME = "turn-reminder.json"
 # Written by the desktop's MCP proxy, not by this module; see the docstring.
 ROOM_ACTIONS_NAME = "room-actions.jsonl"
+CHANGE = "action"      # the ledger kind of what is no message: a page edit, a redaction
 NOT_A_REPLY = frozenset({"room.message.react", "room.message.unreact"})
 
 # An entry is ~90 bytes and the only question ever asked of this file is "since
@@ -276,10 +287,17 @@ def _trim(path: Path) -> None:
 
 
 def record_send(kind: str, target: str, workspace: Path | str | None = None,
-                 session: str | None = None) -> None:
-    """Record that a message went out — `kind` is the surface, `target` its address."""
+                 session: str | None = None, *, command: str = "", unknown: bool = False, again: str = "") -> None:
+    """Record that a message went out — `kind` is the surface, `target` its address, `command` what sent it.
+    `unknown`: it may have gone out; `again` is the flag that sends the same one once more."""
     session = _resolve_session(session)
     entry = {"ts": time.time(), "kind": str(kind), "target": str(target)}
+    if command:
+        entry["command"] = str(command)
+    if unknown:
+        entry["state"] = "unknown"
+    if again or unknown:
+        entry["again"] = str(again)
     if session:
         entry["session"] = session
     _append(entry, workspace)
@@ -324,7 +342,8 @@ def last_action_after(ts: float, workspace: Path | str | None = None,
     """The most recent ledger entry newer than `ts` that counts for `session`, or None."""
     session = _resolve_session(session)
     newer = [e for e in read_entries(workspace)
-             if float(e["ts"]) > ts and _entry_matches_session(e, session)]
+             if float(e["ts"]) > ts and _entry_matches_session(e, session) 
+             and e.get("state") != "unknown" and e.get("kind") != CHANGE]
     return max(newer, key=lambda e: float(e["ts"])) if newer else None
 
 
@@ -451,6 +470,15 @@ def begin_turn(workspace: Path | str | None = None, session: str | None = None) 
                  _workspace(workspace))
 
 
+def _turn_start(ws: Path, session: str | None) -> float | None:
+    """When this turn began, while no reminder has taken that record over."""
+    try:
+        raw = json.loads(status_read_path(_scoped_name(TURN_NAME, session), ws).read_text())
+        return float(raw["ts"]) if not raw.get("reminded") else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def reminder_spent(workspace: Path | str | None = None, session: str | None = None) -> bool:
     session = _resolve_session(session)
     try:
@@ -466,6 +494,8 @@ def spend_reminder(workspace: Path | str | None = None, session: str | None = No
     write_status(_scoped_name(TURN_NAME, session), {"reminded": True, "ts": time.time()},
                  _workspace(workspace))
 
+
+ONLY_REMINDER = "This is the only reminder for this turn."
 
 # Below this, the message was effectively the last thing the turn did.
 ENDED_ON_A_MESSAGE_S = 20.0
@@ -510,6 +540,64 @@ def no_send_this_turn(workspace: Path | str | None = None, session: str | None =
         for e in read_entries(ws))
 
 
+def open_unknowns(workspace: Path | str | None = None, session: str | None = None) -> list[dict]:
+    """This turn's sends of this very session whose end nobody knows: the newest message of each room, and each
+    change. See the module docstring for what settles which."""
+    session = _resolve_session(session)
+    ws = _workspace(workspace)
+    since = last_stop_ts(ws, session)
+    if since is None:       # a pool worker's turns are never marked: from the turn's start, else the last hour
+        since = _turn_start(ws, session) or time.time() - 3600
+    found: dict = {}
+    for e in read_entries(ws):
+        if float(e["ts"]) <= since or (e.get("session") or None) != session:
+            continue
+        if e.get("kind") == "no-send":
+            messages = [k for k in found if k[0] == "message"]
+            if len(messages) == 1:
+                del found[messages[0]]
+            continue
+        what = (CHANGE, _operation(e)) if e.get("kind") == CHANGE else ("message", e.get("target"))
+        if e.get("state") == "unknown":
+            found[what] = e
+        else:
+            found.pop(what, None)
+    return list(found.values())
+
+
+def _operation(entry: dict) -> str:
+    """The operation id in an entry's `--operation-id <id>`."""
+    return str(entry.get("again") or "").rpartition(" ")[2]
+
+
+def record_arrived(what: str, workspace: Path | str | None = None, session: str | None = None) -> bool:
+    """The agent looked: the open message in room `what`, or the change with operation id `what`, went through."""
+    for e in open_unknowns(workspace, session):
+        if what == (_operation(e) if e.get("kind") == CHANGE else e.get("target")):
+            record_send(e["kind"], e.get("target") or "", workspace, session, command="arrived", again=e.get("again") or "")
+            return True
+    return False
+
+
+def unknown_words(entry: dict, for_task: bool = False) -> str:
+    """What to do about one of `open_unknowns`. `for_task`: a task is still waiting for its answer."""
+    room, again = entry.get("target") or "?", entry.get("again") or ""
+    command = str(entry.get("command") or "say")
+    at = time.strftime("%I:%M %p", time.localtime(float(entry["ts"]))).lstrip("0")
+    arrived = "python3 src/turn_ledger.py arrived"
+    if entry.get("kind") == CHANGE:
+        op = _operation(entry)
+        return (f"Your change of {at} (`{command}` in `{room}`) got no clear answer. Ask what became of it "
+                f"(`room_ops.py action operation '{room}' {op}`): if it ran, record that with `{arrived} {op}`; if it "
+                f"did not, run the same command again with `{again}`, which does it only once.")
+    replied = ", and if it answered this task, write `[REPLIED]` as the task's result" if for_task else ""
+    missing = (f"if it is not, run the same command again with `{again}`, which posts it only once" if again else
+               "only if it is not, send it again")
+    return (f"Your message of {at} (`room_ops.py {command}`) may have arrived; nothing confirmed it. Don't write it "
+            f"anew. Look in the room (`room_ops.py read '{room}'`): if it is there, record that with "
+            f"`{arrived} '{room}'`{replied}; {missing}.")
+
+
 def _refusal(ws: Path, session: str | None) -> str | None:
     """`stop_gate`'s decision alone; it writes nothing."""
     # An absent ledger means nothing was ever sent, which is what this gate
@@ -517,6 +605,19 @@ def _refusal(ws: Path, session: str | None) -> str | None:
     since = last_stop_ts(ws, session)
     if since is None:
         return None
+    unsure = open_unknowns(ws, session)
+    if unsure and reminder_spent(ws, session):
+        return None
+    said = " ".join(map(unknown_words, unsure))
+    if any(e.get("kind") != CHANGE for e in unsure):
+        # Never "reply" here: the reply may stand in the room.
+        return f"{said} {ONLY_REMINDER}"
+    silent = _silence(ws, session, since)
+    return " ".join(x for x in (said, silent or (said and ONLY_REMINDER)) if x) or None
+
+
+def _silence(ws: Path, session: str | None, since: float) -> str | None:
+    """Why the turn must not end for want of a message; None when it has one, or a no-send, or was reminded."""
     # An explicit no-send is a decision ABOUT this turn, so its age cannot make it
     # stale; only a message is judged on whether the turn ended on it.
     if any(e.get("kind") == "no-send" and _entry_matches_session(e, session)
@@ -533,13 +634,14 @@ def _refusal(ws: Path, session: str | None) -> str | None:
             "no-send. Reply — post to the room (`room_ops.py say`) or write the "
             "result file the task expects — or, if silence is right, record it: "
             "`python3 src/turn_ledger.py no-send \"<why>\"`. "
-            "This is the only reminder for this turn.")
+            + ONLY_REMINDER)
 
 
 def main(argv: list[str]) -> int:
     """`stop-gate [--commit]` (exit 1 + reason on stdout when the turn must not
     end; only `--commit` records the stop, so a hand run changes nothing),
-    `send KIND TARGET`, `no-send REASON`, `no-send-this-turn` (exit 0 yes, 1 no). `--workspace` pins the directory for a
+    `send KIND TARGET`, `no-send REASON`, `no-send-this-turn` (exit 0 yes, 1 no), `arrived ROOM-OR-OPERATION-ID` (the
+    agent saw that an unclear message or change went through), `unknown-for-task` (what to do about each message of this turn that may have arrived, for an agent that still owes a task its answer). `--workspace` pins the directory for a
     caller that already resolved it. `--session ID` overrides the session used
     to scope the reminder/boundary/ledger checks — mainly for tests simulating
     more than one session; ordinary callers need not pass it, since every
@@ -570,6 +672,14 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "no-send-this-turn":
         return 0 if no_send_this_turn(ws, session) else 1
+    if cmd == "arrived" and len(args) == 2:
+        if record_arrived(args[1], ws, session):
+            return 0
+        print(f"nothing open for {args[1]!r}: give the room of a message, or the operation id of a change", file=sys.stderr)
+        return 1
+    if cmd == "unknown-for-task":
+        print("\n".join(unknown_words(e, for_task=True) for e in open_unknowns(ws, session)))
+        return 0
     if cmd == "send" and len(args) >= 3:
         record_send(args[1], args[2], ws, session)
         return 0
@@ -577,7 +687,8 @@ def main(argv: list[str]) -> int:
         record_no_send(" ".join(args[1:]), ws, session)
         return 0
     print(f"usage: {Path(__file__).name} [--workspace DIR] [--session ID] "
-          "turn-start | stop-gate [--commit] | send KIND TARGET | no-send REASON | no-send-this-turn",
+          "turn-start | stop-gate [--commit] | send KIND TARGET | no-send REASON | no-send-this-turn | "
+          "arrived ROOM-OR-OPERATION-ID | unknown-for-task",
           file=sys.stderr)
     return 2
 

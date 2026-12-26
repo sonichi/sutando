@@ -130,7 +130,7 @@ class HistoryTests(unittest.TestCase):
             file = Path(temp) / "body.txt"
             body = "Literal `code` $(do not execute)\nSecond line"
             file.write_text(body)
-            with patch.object(cli._say, "say", return_value={"ok": True, "event_id": "event"}) as say, patch.object(cli, "_record_say"), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(cli._say, "say", return_value={"ok": True, "event_id": "event"}) as say, patch.object(cli, "_record"), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli._main(["say", "room", "--body-file", str(file)]), 0)
             self.assertEqual(say.call_args.args[0], body)
 

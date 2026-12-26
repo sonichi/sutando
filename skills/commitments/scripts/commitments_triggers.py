@@ -17,6 +17,7 @@ each is injected in tests.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -73,7 +74,8 @@ def _relative(path: str) -> bool:
 
 def _run(argv: List[str], timeout: float = CHECK_TIMEOUT) -> Tuple[int, str]:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})     # a reminder is no turn's answer
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 127, str(exc)
     return p.returncode, p.stdout

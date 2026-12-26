@@ -15,7 +15,7 @@ from unittest import mock
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
-isolate_os_environ()
+isolate_os_environ(ROOM_OPS_NO_LEDGER="1")
 
 _ROOM_OPS = pathlib.Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"
 sys.path.insert(0, str(_ROOM_OPS))
@@ -29,7 +29,7 @@ HS = "@agent:hs"
 
 class ExtraContentTests(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict(os.environ, hermetic_env(RELAY_URL="https://r"), clear=True)
+        env = mock.patch.dict(os.environ, hermetic_env(RELAY_URL="https://r", ROOM_OPS_NO_LEDGER="1"), clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -106,7 +106,7 @@ class WrapperShapedExtraContentTests(unittest.TestCase):
     posted a summon as plain prose: the gateway dropped the unknown keys silently."""
 
     def setUp(self):
-        env = mock.patch.dict(os.environ, hermetic_env(RELAY_URL="https://r"), clear=True)
+        env = mock.patch.dict(os.environ, hermetic_env(RELAY_URL="https://r", ROOM_OPS_NO_LEDGER="1"), clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -115,7 +115,7 @@ class WrapperShapedExtraContentTests(unittest.TestCase):
         with mock.patch.object(sy, "http_json",
                                side_effect=lambda m, u, h, p: (sent.append(p), (200, {"event_id": "$e"}))[1]), \
                 mock.patch.object(sy, "gate_allows", return_value=True), \
-                mock.patch.object(room_ops, "_record_say"):
+                mock.patch.object(room_ops, "_record"):
             with contextlib.redirect_stdout(out):
                 rc = room_ops._main(["say", ROOM, "hi", "--extra-content", json.dumps(extra)])
         return rc, json.loads(out.getvalue()), sent

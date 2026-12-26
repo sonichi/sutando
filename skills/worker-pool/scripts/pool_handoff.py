@@ -19,6 +19,7 @@ sender, compared with the agent that was asked.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -96,7 +97,8 @@ def route_for(workspace, worker: str, *, sender: str, core: str, tier: str = "te
 
 
 def _default_runner(argv):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=CALL_TIMEOUT_S)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=CALL_TIMEOUT_S,
+                          env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})    # a hand-off is no turn's answer
 
 
 def _call(runner, route: dict, verb_args: list) -> "dict | None":

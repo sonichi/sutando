@@ -65,25 +65,39 @@ import write_outcome       # noqa: E402
 KEY_HELP = "send an earlier one again, under the key its `again` named: the server posts it only once"
 
 
-def _record_say(res):
-    """Note a successful `say` in the turn ledger, so the Stop hook can see it.
+# Set by a program that posts for its own purpose: its posts are never this turn's answer.
+NO_LEDGER = "ROOM_OPS_NO_LEDGER"
 
-    `say` writes nothing to disk, so a turn that replies this way left no record
-    anywhere and read as silence to `src/check-pending-tasks.sh`.
 
-    An unknown end is recorded as well: the message may stand in the room, and a turn told to reply would post it
-    twice. Refused and not sent never are.
+def _is_message(action, arguments):
+    """Whether an Action puts something into the room that a person reads there, as a message is read."""
+    return action == "room.question.ask" or action == "room.media.upload" and (arguments or {}).get("post") is True
 
-    Never raises: this is bookkeeping after a message that already went out, and
-    the whole skill must keep working on an install where `src/` is not reachable.
+
+def _record(command, res, message=True):
+    """Note what `command` sent in the turn ledger, so the Stop hook can see it.
+
+    A send writes nothing to disk, so a turn that replies this way left no record anywhere and read as silence to
+    `src/check-pending-tasks.sh`. Done goes by `ok`, not by an event id: the server's word is enough. An unknown end
+    is noted as one, with the flag that sends the same one again. Refused, held and not sent never are. What is no
+    `message`, a page edit say, is noted as a change: it never counts as the turn's answer.
+
+    Never raises: this is bookkeeping after a message that already went out, and the whole skill must keep working on
+    an install where `src/` is not reachable.
     """
     try:
-        if not (res.get("ok") or res.get("state") == write_outcome.UNKNOWN):
+        unknown = res.get("state") == write_outcome.UNKNOWN
+        if os.environ.get(NO_LEDGER) or not (res.get("ok") or unknown):
             return
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         sys.path.insert(0, os.path.join(repo, "src"))
         import turn_ledger  # noqa: PLC0415 — optional, and only on the send path
-        turn_ledger.record_send("room", res.get("room_id") or "")
+        key = str(res.get("again") or "").partition("same key: ")[2]
+        if not key and res.get("verb") == "execute" and res.get("operation_id"):
+            key = f"--operation-id {res['operation_id']}"
+        turn_ledger.record_send("room" if message else turn_ledger.CHANGE, res.get("room_id") or "", command=command,
+                                unknown=unknown,
+                                again=key if key.startswith("--") or not key else f"--key {key}")
     except Exception:
         pass
 
@@ -366,6 +380,7 @@ def _run(argv):
     elif a.cmd == "send":
         res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption,
                                 thread_root=a.thread_root, operation_id=a.operation_id)
+        _record("send", res)
     elif a.cmd == "join":
         res = _join.join_room(a.room_id, a.agent_mxid)
     elif a.cmd == "rooms":
@@ -384,6 +399,7 @@ def _run(argv):
         res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to,
                                **({"thread_root": a.thread_root} if a.thread_root else {}),
                                **({"key": a.key} if a.key else {}))
+        _record("mention", res)
     elif a.cmd == "history":
         try:
             start = datetime.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
@@ -423,7 +439,7 @@ def _run(argv):
         if a.key:
             _kw["key"] = a.key
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
-        _record_say(res)
+        _record("say", res)
     elif a.cmd == "skills":
         import room_skills
         res = room_skills.run(a.skill_args)
@@ -440,6 +456,9 @@ def _run(argv):
         res = _action.run(a.verb, a.room_id, a.action, arguments, task_file=a.action_task_file,
                           no_task=a.no_task,
                           agent_mxid=a.agent_mxid, operation_id=a.operation_id)
+        if a.verb == "execute":
+            message = _is_message(a.action, arguments)
+            _record("action execute" if message else a.action, res, message)
         # Unlike the older verbs, an Action that did not complete never exits 0.
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1

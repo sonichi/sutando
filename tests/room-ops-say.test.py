@@ -25,7 +25,7 @@ from unittest import mock
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
-isolate_os_environ()
+isolate_os_environ(ROOM_OPS_NO_LEDGER="1")
 
 _ROOM_OPS = pathlib.Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"
 sys.path.insert(0, str(_ROOM_OPS))
@@ -256,7 +256,7 @@ class SayNetworkFailureTests(unittest.TestCase):
             out = io.StringIO()
             with self.subTest(argv[0]), mock.patch.object(mod, "http_json", post), contextlib.redirect_stdout(out), \
                     mock.patch.object(mod, "gateway", return_value=("https://gw.example", {})), \
-                    mock.patch.object(room_ops, "_record_say"), mock.patch.object(mention, "resolve_user", return_value={
+                    mock.patch.object(room_ops, "_record"), mock.patch.object(mention, "resolve_user", return_value={
                         "ok": True, "mxid": peer, "candidates": [], "resolved_by": "directory"}):
                 room_ops._main([*argv, "--key", "say:1"])
             said = json.loads(out.getvalue())
