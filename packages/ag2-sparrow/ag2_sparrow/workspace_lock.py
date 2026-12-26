@@ -528,6 +528,13 @@ def read_holder(role: str, workspace: Path | str | None = None) -> dict | None:
     return _read(_lock_path(ws, role))
 
 
+def held_by_another(role: str, workspace: Path | str | None = None) -> bool:
+    """Whether a live process other than this one holds `role` now; reads, never writes.
+    An absent, unreadable or stale lease is False: only a proven successor counts."""
+    holder = read_holder(role, workspace)
+    return holder is not None and not _is_mine(holder) and lease_is_live(holder)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="workspace_lock")
     sub = ap.add_subparsers(dest="cmd", required=True)

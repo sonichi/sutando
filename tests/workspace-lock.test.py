@@ -131,6 +131,26 @@ class LockTest(unittest.TestCase):
         finally:
             child.kill(); child.wait()
 
+    def test_held_by_another_is_true_only_for_a_live_successor(self):
+        self.assertFalse(self.mod.held_by_another("gw", self.ws))       # no lease
+        self.mod.acquire("gw", self.ws)
+        self.assertFalse(self.mod.held_by_another("gw", self.ws))       # our own lease
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self._plant("gw", pid=child.pid, hb_age_s=1)
+            before = self._lock_path().read_text()
+            self.assertTrue(self.mod.held_by_another("gw", self.ws))    # a live successor
+            self.assertEqual(self._lock_path().read_text(), before, "the check wrote the lease")
+            self._plant("gw", pid=child.pid, hb_age_s=10_000)
+            self.assertFalse(self.mod.held_by_another("gw", self.ws))   # stale: anyone may take it
+        finally:
+            child.kill(); child.wait()
+        self._plant("gw", pid=FAKE_PID, hb_age_s=1)
+        with self._probing({FAKE_PID: ("dead", None)}):
+            self.assertFalse(self.mod.held_by_another("gw", self.ws))   # nobody behind it
+        self._lock_path().write_text("{not json")
+        self.assertFalse(self.mod.held_by_another("gw", self.ws))       # unreadable proves nothing
+
     def test_holder_alive_under_another_uid_is_deferred(self):
         self._plant("gw", pid=FAKE_PID, hb_age_s=1)
         with self._probing({FAKE_PID: ("unknown", None)}):

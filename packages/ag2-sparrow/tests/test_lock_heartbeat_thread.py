@@ -39,6 +39,8 @@ started = pathlib.Path(os.environ["PROBE_STARTED"])
 gate = pathlib.Path(os.environ["PROBE_GATE"])
 m._LOCK_STALE_S = %d
 m._LOCK_PASS_MAX_S = float(os.environ["PROBE_PASS_MAX"])
+if os.environ.get("PROBE_EXIT_BOUND"):
+    m._EXIT_HOOKS_BOUND_S = float(os.environ["PROBE_EXIT_BOUND"])
 
 warmup = float(os.environ.get("PROBE_WARMUP", "0"))
 first_poll = None
@@ -83,7 +85,7 @@ def _load(base):
     return importlib.reload(mod)
 
 
-def _spawn(base, pass_max, warmup=0, hang_release=False, fill_output=False):
+def _spawn(base, pass_max, warmup=0, hang_release=False, fill_output=False, exit_bound=None):
     for sub in ("tasks", "results", "state"):
         (base / sub).mkdir()
     started, gate = base / "started", base / "gate"
@@ -96,7 +98,8 @@ def _spawn(base, pass_max, warmup=0, hang_release=False, fill_output=False):
            "PROBE_STARTED": str(started), "PROBE_GATE": str(gate),
            "PROBE_PASS_MAX": str(pass_max), "PROBE_WARMUP": str(warmup),
            "PROBE_HANG_RELEASE": "1" if hang_release else "",
-           "PROBE_FILL_OUTPUT": "1" if fill_output else ""})
+           "PROBE_FILL_OUTPUT": "1" if fill_output else "",
+           "PROBE_EXIT_BOUND": "" if exit_bound is None else str(exit_bound)})
     env.pop("SUTANDO_BRIDGE_LOCK", None)
     child = subprocess.Popen([sys.executable, "-c", _CHILD % (str(PKG_ROOT), str(SRC_DIR), STALE_S)],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -276,6 +279,36 @@ def test_a_full_output_pipe_cannot_block_the_forced_exit():
         print("PASS test_a_full_output_pipe_cannot_block_the_forced_exit")
 
 
+def test_a_reaped_holder_stuck_in_a_pass_ends_itself():
+    """A pass that never returns never reaches the loop's lost-lock exit. Once a live
+    successor holds the lock, the heartbeat thread ends the holder after the grace."""
+    with tempfile.TemporaryDirectory() as d:
+        base = pathlib.Path(d)
+        child, gate = _spawn(base, pass_max=STALE_S, exit_bound=2)
+        m2 = _load(base)
+        try:
+            time.sleep(STALE_S * 4)
+            assert child.poll() is None, "child exited while its pass was blocked"
+            r = m2._ws_acquire(m2._LOCK_ROLE, m2._LOCK_WS, stale_seconds=STALE_S)
+            assert r.status == "reaped", r.status
+            t0 = time.monotonic()
+            try:
+                child.wait(2 + STALE_S + 10)   # the gate stays shut: the pass never returns
+            except subprocess.TimeoutExpired:
+                raise AssertionError(f"the reaped holder pid={child.pid} was still polling "
+                                     f"{time.monotonic() - t0:.0f}s after a successor took the lock")
+            out = child.stdout.read()
+            assert child.returncode == 70, (child.returncode, out)
+            assert "another process holds the poller lock while the main loop is stuck" in out, out
+            lock = m2._LOCK_WS / "state" / "locks" / f"{m2._LOCK_ROLE}.lock"
+            assert json.loads(lock.read_text())["pid"] == os.getpid(), \
+                "the reaped holder overwrote the successor's lock"
+        finally:
+            _stop(child, gate)
+            m2._ws_release(m2._LOCK_ROLE, m2._LOCK_WS)
+        print("PASS test_a_reaped_holder_stuck_in_a_pass_ends_itself")
+
+
 if __name__ == "__main__":
     test_a_long_loop_pass_does_not_let_a_successor_reap_the_holder()
     test_a_hung_loop_pass_lets_a_successor_reap_the_holder()
@@ -283,4 +316,5 @@ if __name__ == "__main__":
     test_a_lost_lock_still_stops_the_poller()
     test_a_hung_exit_hook_cannot_keep_a_lost_holder_alive()
     test_a_full_output_pipe_cannot_block_the_forced_exit()
+    test_a_reaped_holder_stuck_in_a_pass_ends_itself()
     print("all ok")
