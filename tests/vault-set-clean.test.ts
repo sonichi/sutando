@@ -5,7 +5,10 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { requirePython } from '../src/python-binary.js';
 import { join } from 'node:path';
 
 const TMP = mkdtempSync(join(tmpdir(), 'sutando-vault-clean-'));
@@ -55,6 +58,14 @@ describe('cleanVaultSet', () => {
 		const never = () => { throw new Error('called'); };
 		for (const text of ['', 'set the vault', 'open the vault settings']) assert.equal(cleanVaultSet(text, never), text);
 		assert.equal(cleanVaultSet('the vault set command works fine, thanks'), 'the vault set command works fine, thanks');
+	});
+
+	it('cleans every shape of the Python tests, and looks at every line the grammar finds', () => {
+		const helper = fileURLToPath(new URL('./_helpers/vault_shapes.py', import.meta.url));
+		const { shapes, lines } = JSON.parse(execFileSync(requirePython(), [helper], { encoding: 'utf8', maxBuffer: 1 << 26 }));
+		assert.ok(shapes.length > 80 && lines.length > 2000);
+		for (const [text, cleaned] of shapes) assert.equal(cleanVaultSet(text), cleaned);
+		for (const line of lines) assert.equal(cleanVaultSet(line, () => 'looked'), 'looked', JSON.stringify(line));
 	});
 
 	it('withholds the whole text when it cannot be cleaned', () => {

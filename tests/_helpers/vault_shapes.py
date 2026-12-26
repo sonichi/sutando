@@ -93,3 +93,28 @@ REFUSED = {
 # With the accepted ones, for a way in that stores none of them.
 SHAPES = {**REFUSED, "one word": "vault set KEY zqhunter2", "one quoted text": 'vault set KEY "zqmy pass phrase"',
           "a curly quoted text": "vault set KEY \u201czqmy pass phrase\u201d"}
+
+
+def lines_the_grammar_finds(count=3000):
+    """Random lines around the two words, of those only the ones the grammar takes for the command."""
+    import random
+    from vault_set_grammar import names_the_command
+    pick = random.Random(5).choice
+    odd = ["", "", " ", "\n", "-", ":", "*", "_", "`", "\u200b", "\u200d", "\u00ad", "\u3000", "\u00a0", "\u202e", "\ufe0f", "\u3164", "\u0301",
+           "\u030c", "\u20dd", "\uff1a", "\uff0d", "\u8bf7", "\u3092", "\uc744", "\u300d", "\u201c", "\u0444", "\u00e9", "\U0001f511", "/", "."]
+    vault, sets = ["vault", "Vault", "VAULT", "\uff36\uff21\uff35\uff2c\uff34", "\uff56ault"], ["set", "SET", "\uff53\uff45\uff54", "\u017fet"]
+    found = set()
+    while len(found) < count:
+        line = "".join([pick(odd), pick(odd), pick(vault), pick(odd), pick(odd), pick(odd), pick(sets), pick(odd), pick(odd), "KEY zqword"])
+        if names_the_command(line):
+            found.add(line)
+    return sorted(found)
+
+
+if __name__ == "__main__":  # for the TypeScript tests
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+    from task_body_guard import clean_vault
+    json.dump({"shapes": [[text, clean_vault(text)] for text in SHAPES.values()], "lines": lines_the_grammar_finds()}, sys.stdout)
