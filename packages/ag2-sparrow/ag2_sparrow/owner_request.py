@@ -21,6 +21,9 @@ from .result_markers import split_owner_ask
 SWITCH = "OWNER_REQUEST_CARDS"
 # Who may cause a card: OWNER_AND_COLLABORATORS unless the owner of the agent widened it.
 OWNER_AND_COLLABORATORS, EVERYBODY = "owner_and_collaborators", "everybody"
+# Goes up with any change of the listener's own words on a card: a yes to a card of another wording is not held to these.
+WORDING = 1
+YES_DAYS = owner_question.EXPIRES_S // (24 * 3600)
 WHY_MAX, MESSAGE_MAX, NAME_MAX, PROMPT_MAX = 600, 200, 80, 2000
 PER_DAY, OPEN_EACH, OPEN_ALL, CARDS_MAX = 3, 1, 5, 2
 ASKED = "I've asked my owner."
@@ -158,16 +161,18 @@ def sentence(act: dict, facts: dict) -> list:
     """The listener's own lines, from the act and the facts alone, and the yes button."""
     if act["do"] == "send":
         if "person" in facts:
-            return [f"Send this message to “{facts['person']}” (account {facts['account']}).", "Only the two of us are in that chat."]
+            return [f"Send this message to “{facts['person']}” (account {facts['account']}).", f"Only “{facts['person']}” and I are in that chat."]
         about = f" Its topic is “{facts['topic']}”." if facts.get("topic") else ""
         return [f"Send this message to the room “{facts['room']}”.{about}", _reach(facts)]
     thing = f"the {facts.get('kind', 'page')} “{facts['title']}” in “{facts['room']}”" + (
         f", last edited {facts['edited']}" if "edited" in facts
         else f", the {_nth(facts['place'])} of {facts['alike']} with this name" if "place" in facts else "")
+    about = f" The room's topic is “{facts['topic']}”." if facts.get("topic") else ""
     if act["do"] == "remove":
-        return [f"Remove {thing}.", "I can't undo this. Its text stays stored in the room, and pages under it stay."]
+        built = " PDFs built from it are deleted." if facts.get("builds") else ""
+        return [f"Remove {thing}.{about}", f"I can't undo this. Its text stays stored in the room, and pages under it move to the top level.{built}"]
     comma = "," if "edited" in facts or "place" in facts else ""
-    return [f"Rename {thing}{comma} to “{act['new_name']}”.",
+    return [f"Rename {thing}{comma} to “{act['new_name']}”.{about}",
             *([f"“{facts['room']}” already has a page called “{facts['taken']}”."] if "taken" in facts else [])]
 
 
@@ -179,11 +184,12 @@ def button(act: dict, facts: dict) -> str:
 
 def _until(now: float) -> str:
     at = datetime.fromtimestamp(now + owner_question.EXPIRES_S).astimezone()
-    return f"Open until {at.day} {at:%B %Y}, {at.hour % 12 or 12}:{at:%M %p} ({at:%Z})."
+    return f"Open until {at.day} {at:%B %Y}, {at.hour % 12 or 12}:{at:%M %p} ({at:%Z}). After a yes I have {YES_DAYS} days to do it."
 
 
-def _quoted(text: str) -> list:
-    return [f"> {line}".rstrip() for line in text]
+def _quoted(text) -> list:
+    """Each line as a quote. An empty one keeps its space: without it a client shows the bare sign."""
+    return [f"> {line.rstrip()}" for line in text]
 
 
 def message_on(card: str) -> str:
@@ -193,9 +199,26 @@ def message_on(card: str) -> str:
 
 
 def words(record: dict, facts: dict, now: float) -> dict:
-    """The card as it goes out now: `prompt` and `options`. NotAsked when it doesn't fit whole."""
+    """The card as it goes out now: `prompt` and `options`, and what `as_shown` makes them from again. NotAsked when it doesn't fit whole."""
+    until = _until(now)
+    return {**_card(record, facts, until), "until": until, "wording": WORDING}
+
+
+def as_shown(record: dict) -> bool:
+    """Whether the card the owner answered says what `record` holds now. Its words are made anew, so a yes never counts
+    for something else than what the card showed."""
+    if record.get("wording") != WORDING:
+        return True         # an update came between; `verdict` still holds the card on the server to the record's words
+    try:
+        card = _card(record, record["facts"], record.get("until") or "")
+    except (KeyError, owner_question.NotAsked):
+        return False
+    return card == {k: record.get(k) for k in card}
+
+
+def _card(record: dict, facts: dict, until: str) -> dict:
     act = record["act"]
-    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts), _until(now)]
+    lines = [record["asker"], *([record["again"]] if record.get("again") else []), *sentence(act, facts), until]
     if act["do"] == "send":
         lines += ["", "The message:", *_quoted(act["text"].split("\n"))]
     if record.get("message"):

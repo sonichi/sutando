@@ -21,6 +21,8 @@ MEMBERS, ACCESS = "room.members.list", "room.member_access.read"
 _ROOM_ID = r"![A-Za-z0-9._=/+-]{1,200}(?::[A-Za-z0-9.:-]{1,200})?"
 _PAGE = re.compile(rf"page (?P<page>\S{{1,80}}) in (?P<room>{_ROOM_ID})")
 _LISTED = re.compile(r"(markdown|html)-[a-z0-9]{8}")
+# The server keeps the PDFs built from such a page and deletes them with it.
+_BUILT = (".tex", ".typ")
 _KINDS = {"markdown": "Doc page", "html": "HTML page"}
 # What a person sees: letters, digits, punctuation, symbols, and marks on a letter. Within these kinds Unicode still has
 # characters that draw nothing (its Default_Ignorable ones, and six that are blank).
@@ -211,9 +213,10 @@ def read_page(call: agent_actions.Client, room: str, kind: str, new_name: str = 
     if not _LISTED.fullmatch(kind):
         raise Refused("a room's main page or whiteboard can't be removed or renamed this way")
     try:
-        room_name = _named(_mine(call, room)[room].get("name"))
+        rooms = _mine(call, room)
     except Gone as e:
         raise Unreadable(str(e)) from None
+    room_name = _named(rooms[room].get("name"))
     rows = _read(call, PAGES_LIST, room).get("pages")
     if not isinstance(rows, list):
         raise Unreadable("the page list says nothing")
@@ -226,6 +229,10 @@ def read_page(call: agent_actions.Client, room: str, kind: str, new_name: str = 
     taken = [r for r in rows if r is not mine and new_name and _same(str(r.get("title") or ""), new_name)]
     if taken:
         facts["taken"] = shown(str(taken[0].get("title")))
+    if _family(mine) == "markdown" and title.strip().lower().endswith(_BUILT):
+        facts["builds"] = True
+    if _namesakes(rooms, room):
+        facts["topic"] = _told_by_topic(call, rooms, room, _about(call, room))
     content = _read(call, PAGES_READ, room, {"kind": kind, "max_bytes": READ_LEAST}).get("content_hash")
     if not content:
         raise Unreadable("the page's content has no hash")
@@ -264,34 +271,39 @@ def read_room(call: agent_actions.Client, room: str, agent: str, owner: str) -> 
     rows = _mine(call, room)
     name = str(rows[room].get("name") or "")
     facts = {"room": _named(name)}
-    try:
-        meta = (call.tool("room.inspect", {"room_id": room}).get("room") or {}).get("safe_metadata") or {}
-    except agent_actions.ActionError as e:
-        if e.transient:
-            raise
-        raise Unreadable(str(e)) from None
+    meta = _about(call, room)
     rule, listed = meta.get("join_rule"), meta.get("directory_listed")
     if not rule or not isinstance(listed, bool):
         raise Unreadable("who can join the room is not known")
     facts.update(rule=rule, listed=listed, history=meta.get("history_visibility") or "shared",
                  guests=_guests(call, room, {agent, owner}))
-    if sum(_same(str(r.get("name") or ""), name) for r in rows.values()) > 1:
-        facts["topic"] = _told_by_topic(call, rows, room, name, meta)
+    if _namesakes(rows, room):
+        facts["topic"] = _told_by_topic(call, rows, room, meta)
     return Seen(facts, {"room": room, "name": name})
 
 
-def _told_by_topic(call: agent_actions.Client, rows: dict, room: str, name: str, meta: dict) -> str:
+def _about(call: agent_actions.Client, room: str) -> dict:
+    """The room's settings and topic."""
+    try:
+        return (call.tool("room.inspect", {"room_id": room}).get("room") or {}).get("safe_metadata") or {}
+    except agent_actions.ActionError as e:
+        if e.transient:
+            raise
+        raise Unreadable(str(e)) from None
+
+
+def _namesakes(rows: dict, room: str) -> list:
+    """The other rooms this agent is in whose names look the same on a card."""
+    name = str(rows[room].get("name") or "")
+    return [r for r in rows if r != room and _same(str(rows[r].get("name") or ""), name)]
+
+
+def _told_by_topic(call: agent_actions.Client, rows: dict, room: str, meta: dict) -> str:
+    """The topic that tells `room` from its namesakes. Unfit when none does."""
     topic = shown(str(meta.get("topic") or ""))
-    for other in rows:
-        if other != room and _same(str(rows[other].get("name") or ""), name):
-            try:
-                view = call.tool("room.inspect", {"room_id": other}).get("room") or {}
-            except agent_actions.ActionError as e:
-                if e.transient:
-                    raise
-                raise Unreadable(str(e)) from None
-            if not topic or _same(str((view.get("safe_metadata") or {}).get("topic") or ""), topic):
-                raise Unfit("another room has the same name")
+    for other in _namesakes(rows, room):
+        if not topic or _same(str(_about(call, other).get("topic") or ""), topic):
+            raise Unfit("another room has the same name")
     return topic
 
 

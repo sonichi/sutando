@@ -35,6 +35,7 @@ CHANGED = "It changed after my owner said yes, so I haven't done it. I'm asking 
 CHANGED_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. I'm asking them again."
 CHANGED_END = "It changed after I asked my owner, so I haven't done it. Please ask them directly."
 CHANGED_END_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. Please ask them directly."
+OTHER_WORDS = f"{YES}, but I can't match that to what the card showed, so I haven't done it. Ask again if you still need it."
 HELD = f"{YES}. It now waits for the platform's approval."
 REFUSED = f"{YES}, but the server didn't allow it, so it isn't done."
 NOT_HELD = {"declined": "The platform's approval was declined, so it isn't done.",
@@ -135,6 +136,8 @@ class _Pass:
             return record
         if owner_question.run_out(record):
             return owner_question._end(self.host, self.tid, {**record, "state": "unused"})
+        if not owner_request.as_shown(record):
+            return self._end("not_done", OTHER_WORDS)
         try:
             seen = self._look()
         except Gone as e:
@@ -169,7 +172,7 @@ class _Pass:
             raise
         if seen is True:
             return self._done()
-        if too_late or seen is Gone or not self._stands(who):
+        if too_late or seen is Gone or not self._stands(who) or not owner_request.as_shown(self.record):
             return self._end("unconfirmed", UNSURE)
         if seen is None or not self._same(seen):
             return self._changed(seen)
