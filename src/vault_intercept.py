@@ -387,10 +387,10 @@ def _store_in_keychain(key: str, value: str) -> Saved:
         return Saved(_store_in_keychain_locked(key, value, line), overtook)
 
 
-def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
+def _store_in_keychain_locked(key: str, value: str, line: str, save_id: "str | None" = None) -> str:
     _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line,
                     replaces=_entry(key) is not None)
-    save_id = secrets.token_hex(16)
+    save_id = save_id or secrets.token_hex(16)
     try:
         fp_key = _fingerprint_key(make=True)
     except RuntimeError:
