@@ -30,7 +30,8 @@ def read_for(state: dict, account) -> bool:
 
 class CodexModels(model_switch.ModelSwitch):
     """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for.
-    The saved `current` is a model a turn was seen to run on, else ''; `default` is the one expected with no pick."""
+    The saved `current` is a model a turn was seen to run on, else ''; `default` is the list's own default, `expected`
+    the model a turn with no pick should run on while none was seen ('': not known)."""
 
     def __init__(self, *args, account, **kwargs):
         super().__init__(*args, **kwargs)
@@ -98,20 +99,31 @@ class CodexModels(model_switch.ModelSwitch):
         state = self.state()
         return bool(self._pick(state) or self.pending(state)) and not self._listed()
 
+    def failed(self, mid) -> bool:
+        """Whether `mid` is the last model a turn failed on or the account refused, with no pick in force since."""
+        state = self.state()
+        return bool(mid) and mid in (state.get("told"), state.get("turned_down")) and not (
+            state.get("wanted") or state.get("confirmed"))
+
     def stand_in(self, configured, on="") -> "str | None":
         """The model to name while the pick cannot be used, or when the thread is still `on` one that failed (it
-        keeps the last one named, so naming none could run on that again): `configured()`, the owner's own in Codex's config, else the list's default.
+        keeps the last one named, so naming none could run on that again): after a failure the one the owner was
+        told is still in use, then `configured()`, the owner's own in Codex's config, else the list's default.
         None when nothing listed fits or the config cannot be read: the owner's choice is not overridden unseen."""
-        listed = self._listed()
-        state = self.state()
-        failed = bool(on) and on == state.get("told") and not state.get("wanted") and not state.get("confirmed")
+        listed, failed = self._listed(), self.failed(on)
         if not (self.missing() or failed) or not listed:
             return None
+        if failed and self.observed() != on and self.observed() in listed:
+            return self.observed()
         own = configured()
         if own is None:
             return None
         default = str(self.state().get("default") or "")
-        return next((mid for mid in (own, default) if mid in listed), None)
+        return next((mid for mid in (own, default) if mid in listed and not (failed and mid == on)), None)
+
+    def expect(self, model) -> None:
+        if str(self.state().get("expected") or "") != str(model or ""):
+            self.save(expected=str(model or ""))
 
     def _mark(self, why: str) -> None:
         pick, gone = self.missing(), self.state().get(GONE) or {}
@@ -167,10 +179,10 @@ class CodexModels(model_switch.ModelSwitch):
         return "info", "Model: %s isn't available now" % name, text + " Your pick is kept. Send /model to choose another.", ""
 
     def in_use(self, state: dict, names: dict) -> str:
-        pick, now, default = self.missing(), self.observed(), str(state.get("default") or "")
+        pick, now, expected = self.missing(), self.observed(), str(state.get("expected") or "")
         said = super().in_use(state, names) if now and now != pick else ""
         if not pick:
-            return said or (EXPECTED % self.display(names, default) if default else NOT_SEEN)
+            return said or (EXPECTED % self.display(names, expected) if expected else NOT_SEEN)
         return (said and said + " ") + "Your pick, %s, isn't available now." % self.display(names, pick)
 
     def wanted(self) -> "str | None":

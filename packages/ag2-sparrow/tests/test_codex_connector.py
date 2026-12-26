@@ -1196,6 +1196,54 @@ class PickGoneTest(CardWorld, unittest.TestCase):
         self.assertNotIn(" model=", self.serve("task-3", "hi"), "named once: the thread keeps it")
         self.assertEqual((self.page()["current"], self.posted("$none")), ("gpt-5.6-sol", []))
 
+    def test_after_a_failed_switch_the_next_turn_runs_on_the_model_the_owner_was_told_not_the_lists_default(self):
+        self.codex(config_model="gpt-6-sol")
+        self.assertIn("ran=gpt-6-sol", self.serve("task-0", "[[ran]] hi"))
+        self.codex(config_model="")
+        self.serve("task-pick", "/model gpt-6-astra")
+        self.posted("$c1")
+        self.serve("task-1", "hi")
+        self.assertIn("I'm still using Stub Large.", self.posted("$c2")[0][1]["text"])
+        self.assertIn("ran=gpt-6-sol", self.serve("task-2", "[[ran]] hi"))
+        self.assertEqual(self.page()["current"], "gpt-6-sol")
+
+    def test_a_named_model_the_account_refuses_is_left_by_the_next_turn_with_or_without_a_restart(self):
+        for n, restart in enumerate((True, False)):
+            with self.subTest(restart=restart):
+                self.codex(noaccess="")
+                self.assertIn("ran=gpt-5.6-sol", self.serve("task-a%d" % n, "[[ran]] hi"))
+                self.codex(noaccess="gpt-5.5")
+                self.serve("task-b%d" % n, "/model gpt-5.5")
+                self.dm("task-c%d" % n, "hi")
+                if restart:
+                    self.assertEqual(run_connector(self.work, once=1), 0)
+                self.dm("task-d%d" % n, "[[ran]] hi", channel="!room:s.space", kind="room")
+                self.assertEqual(run_connector(self.work, once=1 if restart else 2), 0)
+                self.assertEqual(self.state()["held"], "task-c%d" % n, "nobody picked another")
+                self.assertIn("ran=gpt-5.6-sol", result(self.work, "task-d%d" % n))
+                self.assertEqual(self.page()["current"], "gpt-5.6-sol")
+                self.serve("task-e%d" % n, "/model gpt-5.6-sol")
+
+    def test_the_expected_model_is_the_owners_own_in_codexs_config(self):
+        self.codex(config_model="gpt-6-sol")
+        self.serve("task-ask", "/model")
+        self.assertTrue(self.posted("$c1")[0][1]["text"].startswith("Expected model: Stub Large."))
+        self.assertEqual((self.page()["current"], self.page()["expected"]), (None, "gpt-6-sol"))
+        said = self.serve("task-1", "[[ran]] hi")
+        self.assertIn("ran=gpt-6-sol", said)
+        self.assertNotIn(" model=", said)
+
+    def test_no_model_is_expected_by_name_when_the_config_cannot_be_read_unless_the_thread_reports_one(self):
+        listed = [{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]
+        for reported, expected in (("", None), ("gpt-6-sol", "gpt-6-sol")):
+            c, _ = self.served([listed])
+            (self.work / "state" / "model.json").write_text("{}")
+            c.thread_id, c.thread_models = "th", {"th": reported}
+            c.list_models()
+            self.assertEqual(self.page().get("expected"), expected)
+            if not expected:
+                self.assertEqual(c.models.in_use(c.models.state(), {}), cc.codex_models.NOT_SEEN)
+
     def test_a_notice_already_owed_is_kept_when_the_pick_goes(self):
         c, _ = self.served([[{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]], {})
         c.models.save(untold=[{"picked": "x", "key": "k", "at": 1}], asked_in=self.DM)
@@ -1275,9 +1323,9 @@ class PickGoneTest(CardWorld, unittest.TestCase):
 
 
 class ModelCardTest(CardWorld, unittest.TestCase):
-    EXPECTED = "Expected model: Stub Model. The one in use is known after your next message."
-
     """The owner's model card (model_switch): asked for in their DM, tapped, and confirmed there."""
+
+    EXPECTED = "Expected model: Stub Model. The one in use is known after your next message."
 
     def state(self):
         return json.loads((self.work / "state" / "model.json").read_text())

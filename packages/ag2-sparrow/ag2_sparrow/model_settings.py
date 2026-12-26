@@ -10,7 +10,7 @@ own report, or once a turn ran on a pick), never the page's pick. `pending` is a
 applied yet: the connector runs every next turn on it, whoever sent it, then settles it (`current` on a
 switch; dropped, and named in `refused`, when the runtime would not take it). A page pick names no
 room (`asked_in` is ''), so its outcome is not posted as a card in any DM: the page reads it here.
-`expected` is there only while no turn has shown a model in use: the one the next turn should run on.
+`expected` is there only while no turn has shown a model in use: the one a turn with no pick should run on.
 `unavailable` is there only while the owner's last pick cannot be used: that pick, kept for when it can.
 """
 from __future__ import annotations
@@ -56,7 +56,7 @@ def status(state_dir, allowed=None, trusted=None) -> dict:
     state = _read(state_dir, trusted)
     current, told = str(state.get("current") or ""), str(state.get("told") or "")
     refused = told if told and told != current and not state.get("wanted") else ""
-    gone, expected = _unavailable(state_dir), "" if current else str(state.get("default") or "")
+    gone, expected = _unavailable(state_dir), "" if current else str(state.get("expected") or "")
     return {"current": current or None, "available": _offered(state, allowed), "pending": pending(state) or None,
             "refused": refused or None, **({"unavailable": gone} if gone else {}),
             **({"expected": expected} if expected else {})}

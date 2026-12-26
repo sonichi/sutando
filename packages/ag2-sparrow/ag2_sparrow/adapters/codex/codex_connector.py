@@ -531,6 +531,7 @@ class Connector:
         self.turn_login = None    # the stat of the login file the current attempt was sent on
         self.auth_note = ""       # what was done about the login for the current task, for its metrics row
         self.thread_models = {}   # thread id -> the model Codex reports for it, or the last one a turn named on it
+        self.named_models = {}
         self.list_again_at = 0.0  # no list is asked for again before an owner's turn until then (monotonic)
         self.config_again_at = 0.0
         self.turn_ran_on = None   # the model the current turn was asked to run on (None: the thread's own)
@@ -839,8 +840,24 @@ class Connector:
             log("model/list failed:", str(e)[:200])
             return False
         default = next((m.get("id") for m in offered if m.get("isDefault")), "")
-        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered], self.args.model or default)
+        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered], default)
+        self.models.expect("" if self.models.observed() else self.expected_model(default))
         return True
+
+    def thread_on(self) -> str:
+        """The model a turn that names none would run on: the last one named on the thread, else the one it reports."""
+        return self.named_models.get(self.thread_id) or self.thread_models.get(self.thread_id, "")
+
+    def expected_model(self, default) -> str:
+        """The model a turn with no pick should run on, before one was seen to; '' when that cannot be told."""
+        if self.args.model:
+            return self.args.model
+        own, on = self.configured_model(), self.thread_on()
+        named = self.models.stand_in(lambda: own, on)
+        if named or (on and not self.models.failed(on) and on != self.models.missing()):
+            return named or on
+        likely = "" if own is None else own or default or ""
+        return "" if self.models.failed(likely) else likely
 
     def list_at_start(self) -> None:
         """Save the list before any card is asked for: the settings page reads only what is saved."""
@@ -891,7 +908,7 @@ class Connector:
         if not getattr(self.args, "state", None):
             return self.args.model
         return self.models.wanted() or self.models.confirmed() or self.args.model or self.models.stand_in(
-            self.configured_model, self.thread_models.get(self.thread_id, ""))
+            self.configured_model, self.thread_on())
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""
@@ -1100,6 +1117,7 @@ class Connector:
             raise Unconfined("thread/start answered with permission profile %r" % (active,))
         self.thread_id = res["thread"]["id"]
         self.thread_models[self.thread_id] = str(res.get("model") or "")
+        self.named_models.pop(self.thread_id, None)
         self.bind_launch(tools)
         log("started thread", self.thread_id, caps.workspace, "ephemeral" if ephemeral else "durable")
 
@@ -1146,6 +1164,7 @@ class Connector:
             res, tools = self.resume_thread(caps, wanted, tools or {})
             self.thread_id = res["thread"]["id"]
             self.thread_models[self.thread_id] = str(res.get("model") or "")
+            self.named_models.pop(self.thread_id, None)
             self.bind_launch(tools)
             log("resumed the %s" % what, self.thread_id, *(("with the ag2-space MCP tools",) if tools else ()))
         except (RuntimeError, TimeoutError) as e:
@@ -1441,11 +1460,13 @@ class Connector:
             params["cwd"] = cwd
         self.turn_id, self.turn_declined, self.turn_items = None, [], {}
         self.turn_limit, self.turn_unauth, self.turn_worked = None, None, False
+        if model:
+            self.named_models[self.thread_id] = model
         res = self.rpc.request("turn/start", params)
         turn_id = self.turn_id = res["turn"]["id"]
         done = self.wait_turn(turn_id, self.args.turn_timeout)
-        if model and not (done and done[0] == "failed" and model_refused(done[2])):
-            self.thread_models[self.thread_id] = model      # refused, the thread's model is what it was
+        if not (done and done[0] == "failed" and model_refused(done[2])):
+            self.thread_models[self.thread_id] = self.thread_on()       # one refused was never seen to run
         if done is not None:
             return done
         log("turn timeout; turn/interrupt", turn_id)
@@ -1631,9 +1652,10 @@ class Connector:
         try:
             if not self.list_models():
                 return False
-            refused = str(self.turn_ran_on or self.model_used() or self.models.observed())
+            refused = str(self.turn_ran_on or self.rerouted or self.thread_on() or self.models.observed())
             # The refused pick is dropped: it is not passed again, nor shown as the model in use.
             self.models.save(wanted="", confirmed="", told="", refused=refused or model_switch.REFUSED_UNNAMED,
+                             turned_down=refused,
                              held=task_id, held_room=room, held_at=time.time())
             state = self.models.state()
             shown = bool(self.models.offered(state)) and self.models.post(room, self.models.menu(state))

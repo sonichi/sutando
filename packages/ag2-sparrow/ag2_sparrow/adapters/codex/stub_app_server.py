@@ -278,7 +278,8 @@ for line in sys.stdin:
             refuse_turn(tid, turn_id, item_id, {
                 "message": "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.",
                 "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None}, text)
-        elif "[[noaccess]]" in text and not p.get("model"):    # the account cannot run the thread's own model
+        elif THREADS[tid]["model"] in home_file("stub-noaccess").split() or (
+                "[[noaccess]]" in text and not p.get("model")):    # the account cannot run the thread's model
             refuse_turn(tid, turn_id, item_id, {
                 "message": "The 'stub-model' model is not supported when using Codex with a ChatGPT account.",
                 "codexErrorInfo": "other", "additionalDetails": None}, text)
