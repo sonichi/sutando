@@ -43,6 +43,14 @@ def derive(sup=None, hold=None, status=None, quota=None, wedge=None, **kw):
     return crs.derive(sup, hold, status, quota, wedge, now=kw.pop("now", NOW), **kw)
 
 
+RULE = "─" * 60
+ACCOUNT_PANE = "\n".join((RULE, "  This session belongs to another account", "",
+                          "  Started as    another account", "  Logged in as  user@example.com", "",
+                          "  ❯ Exit Claude Code", "    Change login", "    Copy to user@example.com and continue", "",
+                          "  Enter to confirm · Esc to exit"))
+IDLE_PANE = f"✻ Worked for 3s\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+
+
 class States(unittest.TestCase):
     """One row per state the spec's failure table names."""
 
@@ -497,21 +505,21 @@ class Writer(unittest.TestCase):
 class Monitor(unittest.TestCase):
     """The monitor tick is the caller: the core's monitor writes the record, a worker seat's does not."""
 
-    def _tick(self, *extra):
+    def _tick(self, *extra, pane="Please log in to continue\n", health="needs_login", ws=None):
         spec = importlib.util.spec_from_file_location("ciw_recovery", SRC / "core-input-watch.py")
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        ws = Path(tempfile.mkdtemp())
+        ws = ws or Path(tempfile.mkdtemp())
         out = ws / "state" / "core-supervisor.json"
 
         class _RH:
             TMUX_SOCKET = SESSION = None
 
             def derive(self):
-                return {"health": "needs_login"}
+                return {"health": health}
         argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--out", str(out), "--once",
                 "--no-chat-escalation", "--login-confirm-s", "0", *extra]
-        with mock.patch.object(m, "capture_styled", lambda *a: "Please log in to continue\n"), \
+        with mock.patch.object(m, "capture_styled", lambda *a: pane), \
                 mock.patch.object(m, "_load_runtime_health", lambda: _RH()), \
                 mock.patch.object(m, "gateway_alive", lambda *a: True), \
                 mock.patch.object(m, "session_runtime", lambda *a: "claude"), \
@@ -528,10 +536,53 @@ class Monitor(unittest.TestCase):
         sup = json.loads((ws / "state" / "core-supervisor.json").read_text())
         self.assertEqual((sup["state"], rec["state"], rec["runtime"]), ("logged-out", "signed_out", "claude"))
 
+    def test_the_account_question_is_named_and_the_name_goes_when_the_screen_does(self):
+        ws = self._tick("--no-auto-answer", "--stable", "1", pane=ACCOUNT_PANE, health="working")
+        rec = crs.read(ws)
+        self.assertEqual((rec["state"], rec.get("reason")), ("blocked_prompt", "session-account"))
+        self._tick("--no-auto-answer", "--stable", "1", pane=IDLE_PANE, health="idle", ws=ws)
+        rec = crs.read(ws)
+        self.assertEqual(rec["state"], "idle")
+        self.assertNotIn("reason", rec)
+
     def test_a_worker_seats_monitor_writes_none(self):
         ws = self._tick("--seat", "worker-1")
         self.assertTrue((ws / "state" / "core-supervisor.json").exists())
         self.assertFalse((ws / "state" / "core-recovery.json").exists())
+
+
+class AccountQuestion(unittest.TestCase):
+    """The account question is named in `reason`; `state` keeps a value every server accepts."""
+
+    SUP = {"state": "blocked-human", "kind": "session-account", "prompt": ACCOUNT_PANE}
+
+    def test_it_is_a_blocked_prompt_with_its_own_reason(self):
+        rec = derive(self.SUP, runtime="claude")
+        self.assertEqual((rec["state"], rec.get("reason")), ("blocked_prompt", "session-account"))
+        self.assertNotIn("escape_prompt", rec["actions"])
+
+    def test_another_prompt_has_no_reason(self):
+        self.assertNotIn("reason", derive({"state": "blocked-human", "kind": "permission"}))
+
+    def test_the_reason_is_never_carried_from_the_last_record(self):
+        prev = derive(self.SUP)
+        for sup in ({"state": "running"}, {"state": "idle-ready"}, {"state": "crashed"},
+                    {"state": "blocked-human", "kind": "permission"}):
+            with self.subTest(sup=sup):
+                self.assertNotIn("reason", derive(sup, prev=prev, now=NOW + 5))
+
+    def test_a_pause_in_force_keeps_its_state_and_still_names_the_question(self):
+        rec = derive(self.SUP, HOLD, runtime="claude")
+        self.assertEqual((rec["state"], rec.get("reason")), ("paused_limit", "session-account"))
+
+    def test_a_codex_core_is_never_given_it(self):
+        self.assertNotIn("reason", derive(self.SUP, runtime="codex"))
+
+    def test_the_record_keeps_only_a_known_reason(self):
+        base = {"v": 1, "state": "blocked_prompt"}
+        self.assertEqual(crs.coerce(dict(base, reason="session-account")).get("reason"), "session-account")
+        for bad in ("Logged in as someone@example.com", "other", 3, None, ["session-account"]):
+            self.assertNotIn("reason", crs.coerce(dict(base, reason=bad)), repr(bad))
 
 
 class Contract(unittest.TestCase):
@@ -552,8 +603,13 @@ class Contract(unittest.TestCase):
                      model="opus", waiting_tasks=2, restarts_10m=0, runtimes_available=("claude", "codex"))
         self.assertEqual(got, want)
 
+    def test_the_writer_produces_the_account_question_fixtures_recovery_block(self):
+        want = fixture("heartbeat.session_account.json")["health"]["recovery"]
+        got = derive(AccountQuestion.SUP, runtime="claude", model="opus", waiting_tasks=1, restarts_10m=0)
+        self.assertEqual(got, want)
+
     def test_the_heartbeat_fixtures_name_the_capability_and_fit_the_bounds(self):
-        for name in ("heartbeat.json", "heartbeat.codex.json"):
+        for name in ("heartbeat.json", "heartbeat.codex.json", "heartbeat.session_account.json"):
             body = fixture(name)
             self.assertIn(crs.CAPABILITY, body["capabilities"])
             self.assertEqual(crs.coerce(body["health"]["recovery"]), body["health"]["recovery"])

@@ -47,6 +47,23 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 
 `offline` is never written: the server derives it from missing heartbeats.
 
+### `reason`
+
+`reason` says which prompt blocks the core. It is optional and has one value:
+
+| `reason` | When |
+|---|---|
+| `session-account` | the monitor reads Claude Code's "This session belongs to another account" screen |
+
+A record with a `reason` needs the owner: a reader that knows the field must not show it as
+working, whatever it does with `state`. `state` is unchanged (`blocked_prompt`, or
+`paused_limit` / `out_of_credits` while a limit is also in force), because a server drops a whole
+record whose `state` it does not know. A reader that does not know `reason` ignores it, so on an
+older server this screen reads as any other blocked prompt. `reason` is taken from the current
+screen on every tick and never carried over, so the first record after the screen goes has none;
+`since` and `incident` still follow `state`, not `reason`. A Codex core never carries it. A
+worker seat or an extra agent lane sends no recovery record, so this does not cover them.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
@@ -292,13 +309,13 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 
 ## Contract fixtures
 
-`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,action,receipt}.json` are literal bodies, copied
+`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,action,receipt}.json` are literal bodies, copied
 byte-identical into the backend and the clients. `receipt.json` is the receipt as first
 contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
 shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started
 detached action (plus `pending`). Both fields are optional, and a reader that does not know them
 must ignore them. The engine copy is the source of truth; the tests
-assert the writer produces both heartbeat fixtures' `health.recovery` block, the HITL wire parses
+assert the writer produces each heartbeat fixture's `health.recovery` block, the HITL wire parses
 `action.json`, and `receipt.json` uses the shared vocabulary.
 
 Show the record as it would be written now: `python3 src/core_recovery_state.py show`.

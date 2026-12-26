@@ -1,0 +1,34 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "core-status",
+    "worker_health.v1",
+    "core_recovery.v1"
+  ],
+  "health": {
+    "alive": true,
+    "motion": "idle",
+    "condition": "unknown",
+    "recovery": {
+      "v": 1,
+      "incident": "inc_d09026e2",
+      "state": "blocked_prompt",
+      "reason": "session-account",
+      "since": 1763730120,
+      "runtime": "claude",
+      "model": "opus",
+      "waiting_tasks": 1,
+      "restarts_10m": 0,
+      "actions": [
+        "refresh_options",
+        "restart_core"
+      ]
+    }
+  }
+}
