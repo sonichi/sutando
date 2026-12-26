@@ -118,6 +118,18 @@ of a new sign-in) takes it off the record. If the record exists but is not, as a
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
 workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
+A desktop copy that names only part of an account (an email alone, as an older desktop kept it) has another
+key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
+therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read whole or not at all like the
+record), a short hash each of the removed account's id, organisation id and email; it names no account.
+`import-desktop` compares a copy by those parts when its key is not recorded. Two whole accounts that differ
+(the same email in another organisation) are two accounts: the other one is added. A part copy that agrees
+with a removed account on every part both name is not added and not settled: it is reported in `left` with
+`retry: true` until Anthropic's profile says whose it is, then counted in `forgotten` or added. An account
+removed while only part of it was known (an email alone) holds back every later copy on that email, whole
+ones included, since what was removed cannot be told from them; signing in to one again saves it and takes
+it off the record.
+
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \

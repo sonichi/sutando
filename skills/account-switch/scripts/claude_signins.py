@@ -936,6 +936,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
             if key == current_key(cdir):
                 return False, f"{entry['label']} is the account in use, so I kept it."
             # Recorded before anything is removed, so a copy the desktop app still keeps does not bring it back.
+            forgotten_signins.note_who(forgotten_signins.path_of(ws, "claude"), key, entry.get("account"))
             forgotten_signins.add(forgotten_signins.path_of(ws, "claude"), key)
             _delete(SAVED_SERVICE, key)
             accounts.pop(key)
@@ -954,6 +955,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 # ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
 # Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
 
+UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
 DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
 # {desktop key: {fp, key}}: the account a desktop copy was found to be, so it is not asked about again while unchanged.
@@ -1015,6 +1017,8 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
     A copy of an account the owner removed here (forgotten_signins) is not added again, and counted in
     `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
+    A copy that names only part of an account (an email alone) and could be a removed one is not added
+    either: it is left with `retry` until the profile says whose it is, then counted or added.
 
     With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
     that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
@@ -1026,6 +1030,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
         accounts = _index(ws)
         seen = _read_seen(ws)
         removed = forgotten_signins.read(forgotten_signins.path_of(ws, "claude"))
+        who = forgotten_signins.read_who(forgotten_signins.path_of(ws, "claude"))
         for dkey in sorted(listed):
             try:
                 oauth = _oauth_of(_read(DESKTOP_PREFIX + dkey))
@@ -1065,6 +1070,18 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if entry is None and key in removed:
                 forgotten += 1
                 seen[dkey] = {"fp": fp, "key": key}
+                continue
+            # A copy naming part of an account has another key than the whole account: compared by its parts.
+            if entry is None and removed and who is None:
+                left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.who_path(
+                    forgotten_signins.path_of(ws, "claude"))), "retry": True})
+                continue
+            held = forgotten_signins.could_be(who or {}, removed, acct) if entry is None else ""
+            if held == forgotten_signins.SAME:
+                forgotten += 1
+                continue
+            if held == forgotten_signins.MAYBE:
+                left.append({"key": dkey, "why": UNRESOLVED, "retry": True})
                 continue
             try:
                 _keep(ws, accounts, key, acct, oauth)

@@ -426,6 +426,112 @@ class ClaudeImport(ClaudeBase):
             json.loads(out.getvalue())
 
 
+class ClaudeRemovedByParts(ClaudeBase):
+    """A removed account stays removed when the desktop's copy names only part of it (an email alone), which
+    has another key than the whole account; another organisation on that email is never held back by it."""
+
+    PART = {"emailAddress": ACCT_A["emailAddress"]}
+    KA, KA2, KPART = cs.account_digest(ACCT_A), cs.account_digest(ACCT_A2), cs.account_digest(PART)
+    D = "a" * 16
+
+    def removed(self, acct, tag):
+        """`acct` saved here, then removed by the owner."""
+        cs._keep(self.ws, cs._index(self.ws), cs.account_digest(acct), cs._identity(acct), oauth(tag))
+        ok, words = cs.forget(self.ws, None, cs.account_digest(acct))
+        self.assertTrue(ok, words)
+
+    def moved(self):
+        got = cs.import_desktop(self.ws, self.store)
+        return got["imported"] != [], got["forgotten"], [(x["key"], x["retry"]) for x in got["left"]]
+
+    def answer(self, tag, acct):
+        self.answers[oauth(tag)["accessToken"]] = acct
+
+    def test_removed_whole_then_a_part_copy_waits_and_the_same_organisation_stays_removed(self):
+        self.removed(ACCT_A, "gone")
+        self.assertEqual(self.KPART == self.KA, False, "the part has another key than the whole account")
+        self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
+        for _ in range(2):  # no profile answer: not added, not settled, tried again
+            self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
+            self.assertEqual(cs._index(self.ws), {})
+        self.answer("a1", ACCT_A)
+        for _ in range(2):  # the profile says it is the removed one: it stays removed
+            self.assertEqual(self.moved(), (False, 1, []))
+            self.assertEqual(cs._index(self.ws), {})
+
+    def test_removed_whole_then_a_part_copy_waits_and_another_organisation_is_added(self):
+        self.removed(ACCT_A, "gone")
+        self.desktop(self.D, "alice@example.com", oauth("a2"), meta=self.PART)
+        self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
+        self.answer("a2", ACCT_A2)
+        self.assertEqual(self.moved(), (True, 0, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA2})
+        self.assertEqual(set(cs.forgotten_signins.read(cs.forgotten_signins.path_of(self.ws, "claude"))), {self.KA})
+
+    def test_removed_as_a_part_then_no_copy_on_that_email_comes_back_by_itself(self):
+        self.removed(self.PART, "gone")
+        # The same part again, with no profile answer: the same key.
+        self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
+        self.assertEqual(self.moved(), (False, 1, []))
+        # The profile now names a whole account on that email: what was removed named nothing it contradicts.
+        self.answer("a1", ACCT_A)
+        self.assertEqual(self.moved(), (False, 1, []))
+        self.desktop("b" * 16, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        self.assertEqual(self.moved(), (False, 2, []))
+        self.assertEqual(cs._index(self.ws), {})
+        # Another email is another account.
+        self.desktop("c" * 16, "bob@work.io", oauth("b1"), meta=ACCT_B)
+        self.assertEqual(self.moved(), (True, 2, []))
+        self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_B)})
+
+    def test_another_organisation_on_the_email_never_removed_is_untouched_throughout(self):
+        cs._keep(self.ws, cs._index(self.ws), self.KA2, cs._identity(ACCT_A2), oauth("kept-a2"))
+        self.removed(ACCT_A, "gone")
+        kept = lambda: (set(cs._index(self.ws)), json.loads(self.read_saved(self.KA2)))  # noqa: E731
+        self.assertEqual(kept(), ({self.KA2}, oauth("kept-a2")))
+        self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
+        self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
+        self.assertEqual(kept(), ({self.KA2}, oauth("kept-a2")))
+        self.answer("a1", ACCT_A)
+        self.assertEqual(self.moved(), (False, 1, []))
+        self.assertEqual(kept(), ({self.KA2}, oauth("kept-a2")))
+
+    def test_a_whole_copy_of_another_organisation_is_added_with_no_profile_answer(self):
+        self.removed(ACCT_A, "gone")
+        self.desktop(self.D, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        self.assertEqual(self.moved(), (True, 0, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA2})
+
+    def test_whose_each_removed_account_was_names_no_account_and_is_read_whole_or_not_at_all(self):
+        gone = cs.forgotten_signins
+        record = gone.path_of(self.ws, "claude")
+        self.removed(ACCT_A, "gone")
+        who = gone.who_path(record)
+        self.assertEqual(who.name, "claude-signins-forgotten-who.json")
+        self.assertEqual(who.stat().st_mode & 0o777, 0o600)
+        for part in (ACCT_A["emailAddress"], ACCT_A["accountUuid"], ACCT_A["organizationUuid"], "Acme"):
+            self.assertNotIn(part, who.read_text())
+        self.assertEqual(gone.read_who(record), {self.KA: gone.who_of(ACCT_A)})
+        self.assertEqual(gone.who_of(self.PART)[:2], ["", ""])
+        self.assertEqual(gone.who_of({"emailAddress": " Alice@Example.com "}), gone.who_of(self.PART))
+        # Unreadable: a copy that is not the removed key is left to be tried again, and nothing is removed.
+        who.write_text('{"v": 1, "who": {"zz": []}}')
+        self.assertIsNone(gone.read_who(record))
+        self.desktop(self.D, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], [(x["key"], x["retry"]) for x in got["left"]]), ([], [(self.D, True)]))
+        self.assertIn("state/claude-signins-forgotten-who.json", got["left"][0]["why"])
+        cs._keep(self.ws, cs._index(self.ws), cs.account_digest(ACCT_B), cs._identity(ACCT_B), oauth("b"))
+        ok, _ = cs.forget(self.ws, None, cs.account_digest(ACCT_B))
+        self.assertFalse(ok)
+        self.assertIn(cs.account_digest(ACCT_B), cs._index(self.ws))
+        # Saved again on purpose: off both records.
+        who.unlink()
+        self.removed(ACCT_A, "again")
+        cs._keep(self.ws, cs._index(self.ws), self.KA, cs._identity(ACCT_A), oauth("back"))
+        self.assertEqual((gone.read(record), gone.read_who(record)), ({}, {}))
+
+
 class ClaudeRetire(ClaudeBase):
     """A desktop entry is retired only once the copy here that covers it reads back usable now."""
 

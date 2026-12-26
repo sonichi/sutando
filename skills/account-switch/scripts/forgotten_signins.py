@@ -20,10 +20,17 @@ part of it. (A later format changes `v`; this version then holds back rather tha
 It stays so until the file is put right by hand: both answers name it by its path in the workspace
 (`state/<store>-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
+Beside it, `<store>-signins-forgotten-who.json` (0600): {"v": 1, "who": {<store key>: [a, o, e]}}, a short
+hash each of the removed account's id, organisation id and email ("" for a part it did not have). A desktop
+copy that names only part of an account (an email alone) gets another key than the whole account does, so
+the key cannot tell it is the one removed; `could_be` compares the parts. It names no account either. It is
+written before the key is recorded, and read whole or not at all, as the record is.
+
 Call under the store's lock. Stdlib and src/local_record.py only.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -100,5 +107,80 @@ def clear(path: Path, key: str) -> None:
     if keys and key in keys:
         try:
             _write(path, {k: v for k, v in keys.items() if k != key})
+            who = read_who(path)
+            if who and key in who:
+                _write_who(path, {k: v for k, v in who.items() if k != key})
         except OSError:
             pass  # the account is saved and listed, so no import consults its key
+
+
+# ── whose each removed account was, for a copy that names only part of one ───────────────────────
+
+SAME, MAYBE = "same", "maybe"
+_PARTS = ("accountUuid", "organizationUuid", "emailAddress")
+
+
+def who_path(path: Path) -> Path:
+    return Path(path).with_name(Path(path).name.replace("-forgotten.json", "-forgotten-who.json"))
+
+
+def who_of(acct: object) -> list:
+    """[account id, organisation id, email] of an `oauthAccount`, each hashed, "" for a part it lacks."""
+    parts = [str(acct.get(k) or "").strip().lower() for k in _PARTS] if isinstance(acct, dict) else ["", "", ""]
+    return [hashlib.sha256(p.encode("utf-8")).hexdigest()[:16] if p else "" for p in parts]
+
+
+def read_who(path: Path) -> Optional[dict]:
+    """{key: [a, o, e]}; {} when there is no file; None unless the whole document is as this version writes it."""
+    try:
+        data = json.loads(who_path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    if not (isinstance(data, dict) and set(data) == {"v", "who"} and data["v"] == 1 and _whole(data["v"])
+            and isinstance(data["who"], dict)):
+        return None
+    part = lambda x: isinstance(x, str) and (x == "" or _KEY_RE.fullmatch(x) is not None)  # noqa: E731
+    if not all(isinstance(k, str) and _KEY_RE.fullmatch(k) and isinstance(v, list) and len(v) == 3
+               and all(part(x) for x in v) for k, v in data["who"].items()):
+        return None
+    return dict(data["who"])
+
+
+def _write_who(path: Path, who: dict) -> None:
+    from local_record import write_whole
+    write_whole(who_path(path), {"v": 1, "who": dict(sorted(who.items()))})
+    who_path(path).chmod(0o600)
+
+
+def note_who(path: Path, key: str, acct: object) -> None:
+    """Keep whose account `key` is, before it is recorded as removed. OSError when it cannot be written;
+    Unreadable, the file untouched, when what is there cannot be read."""
+    who = read_who(path)
+    if who is None or read(path) is None:
+        raise Unreadable(str(who_path(path)))
+    _write_who(path, {**who, key: who_of(acct)})
+
+
+def could_be(who: dict, removed: dict, acct: object) -> str:
+    """Whether a copy naming `acct` could be a removed account its own key does not match. SAME: a removed
+    account names nothing the copy contradicts, and the copy names a whole account or the removed one did not.
+    MAYBE: the copy names only part of an account and agrees with a removed one on every part both name, so
+    another organisation on that email cannot be ruled out. "": neither. Two whole accounts that differ are
+    two accounts."""
+    mine = who_of(acct)
+    found = ""
+    for key in removed:
+        theirs = who.get(key)
+        if not theirs:
+            continue
+        both = [(a, b) for a, b in zip(mine, theirs) if a and b]
+        if not both or any(a != b for a, b in both):
+            continue
+        if all(mine) and all(theirs):
+            continue  # the same whole account has the same key: the caller matched it already
+        if all(mine):
+            return SAME
+        found = MAYBE
+    return found
