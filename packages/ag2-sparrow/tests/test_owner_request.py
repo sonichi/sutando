@@ -48,6 +48,11 @@ class Stop(BaseException):
     """The listener's process ends here."""
 
 
+# As the server's description of the option has it, word for word: not read from the code under test.
+NOTIFIES_NOBODY = "A name that only stands in the text notifies nobody."
+PLAIN = {"type": "boolean", "default": False, "description": f"True shows it exactly as written. {NOTIFIES_NOBODY}"}
+
+
 def block(do="remove", why=WHY, **more):
     known = {"remove": {"target": f"page {PAGE} in {ROOM}"}, "rename": {"target": f"page {PAGE} in {ROOM}", "new_name": "Notes 2026"},
              "send": {"to": f"room {TEAM}", "text": TEXT}}
@@ -180,7 +185,7 @@ class World(Base):
             return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
         if name == "room.actions.describe":
-            known = {"body": {"type": "string"}, **({"plain": {"type": "boolean"}} if self.knows_plain else {})}
+            known = {"body": {"type": "string"}, **({"plain": PLAIN} if self.knows_plain else {})}
             return True, {"action": action, "input_schema": {"type": "object", "properties": known, "additionalProperties": False}}
         if self.no_pages and action == "room.commons.pages.list":
             return False, {"code": "FORBIDDEN"}
@@ -1406,10 +1411,12 @@ class TheCard(World):
     def test_no_card_on_an_answer_that_only_mentions_the_option(self):
         real = self.space.tool
         right = {"action": "room.message.send", "input_schema": {
-            "type": "object", "properties": {"plain": {"type": "boolean"}}, "additionalProperties": False}}
+            "type": "object", "properties": {"plain": PLAIN}, "additionalProperties": False}}
         schema = right["input_schema"]
         odd = {f"plain is {p!r}": {**right, "input_schema": {**schema, "properties": {"plain": p}}}
-               for p in (False, True, None, "boolean", {}, [], {"type": "string"}, {"type": ["boolean", "null"]})}
+               for p in (False, True, None, "boolean", {}, [], {**PLAIN, "type": "string"}, {**PLAIN, "type": ["boolean", "null"]},
+                         {"type": "boolean"}, {**PLAIN, "description": None}, {**PLAIN, "description": [NOTIFIES_NOBODY]},
+                         {**PLAIN, "description": "True shows it exactly as written."}, {**PLAIN, "description": NOTIFIES_NOBODY.replace("nobody", "everybody")})}
         odd["another action"] = {**right, "action": "room.message.edit"}
         odd["no action"] = {"input_schema": schema}
         odd["unknown options allowed"] = {**right, "input_schema": {**schema, "additionalProperties": True}}
@@ -1424,6 +1431,26 @@ class TheCard(World):
                 self.assertIn(req.FORMATS, got.line)
         self.space.tool = lambda n, a: (True, right) if n == "room.actions.describe" else real(n, a)
         self.assertTrue(self.ask(block("send")).asked)
+
+    def test_a_server_that_may_notify_by_a_bare_name_is_told_apart_and_answered_alike(self):
+        """It knows `plain`, but doesn't promise that "Ada, please look" notifies nobody: the card couldn't show who hears it."""
+        lines = []
+        for properties in ({"body": {"type": "string"}}, {"plain": {**PLAIN, "description": "True shows it exactly as written."}}):
+            real = self.space.tool
+            self.space.tool = lambda n, a, real=real, properties=properties: (True, {"action": "room.message.send", "input_schema": {
+                "type": "object", "properties": properties, "additionalProperties": False}}) if n == "room.actions.describe" else real(n, a)
+            got = self.ask(block("send"))
+            self.assertEqual((got.asked, self.space.asks()), (False, []))
+            lines.append(got.line)
+            self.doCleanups()
+            self.setUp()
+        self.assertEqual(lines[0], lines[1])
+        self.assertIn(req.FORMATS, lines[0])
+        for do in ("remove", "rename"):
+            self.space.tool = lambda n, a, real=self.space.tool: (False, {"code": "FORBIDDEN"}) if n == "room.actions.describe" else real(n, a)
+            self.assertTrue(self.ask(block(do)).asked, "only a message notifies")
+            self.doCleanups()
+            self.setUp()
 
     def test_no_card_while_the_server_cannot_be_asked_what_it_takes(self):
         def answering(code):

@@ -155,9 +155,14 @@ def _read(call: agent_actions.Client, action: str, room: str, arguments: "dict |
         raise Unreadable(str(e)) from None
 
 
+# In the server's description of `plain`, word for word (its services/actions/room/operations.py, NAMES_NOTIFY_NOBODY). An older
+# server knows the option and still notifies a member whose name merely stands in the text, which no card can show.
+SAYS_WHO_IS_NOTIFIED = "A name that only stands in the text notifies nobody."
+
+
 def sends_as_written(call: agent_actions.Client, room: str) -> bool:
-    """Whether this server can show a message exactly as it is written (`plain`). One that can't formats it, and the
-    room may then say something else than the card."""
+    """Whether this server can send a message exactly as it is written (`plain`): shown so, and notifying nobody that the
+    text doesn't mention. One that can't formats it, and the room may then say something else than the card."""
     try:
         got = call.tool("room.actions.describe", {"action": "room.message.send", "room_id": room})
     except agent_actions.ActionError as e:
@@ -169,6 +174,7 @@ def sends_as_written(call: agent_actions.Client, room: str) -> bool:
     plain = options.get("plain") if isinstance(options.get("plain"), dict) else {}
     # A server that ignores unknown options would format the text and still say that it was sent.
     return (got.get("action") == "room.message.send" and plain.get("type") == "boolean"
+            and isinstance(plain.get("description"), str) and SAYS_WHO_IS_NOTIFIED in plain["description"]
             and known.get("additionalProperties") is False)
 
 
