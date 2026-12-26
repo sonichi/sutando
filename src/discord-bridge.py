@@ -185,7 +185,7 @@ from policy.egress.result import (attachment_notice_name, collaborator_attachmen
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import asked_by_agent, fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -583,6 +583,23 @@ def write_owner_activity(channel: str, summary: str, channel_id=None) -> None:
     )
 
 
+async def _as_a_reply(post, channel, words: str, message_id) -> None:
+    """Post `words` as a reply to `message_id`, when there is one. Discord refuses a reply to a system message even
+    with fail_if_not_exists=False: after that plain no, and only then, they go out without the reference."""
+    if not message_id:
+        await post(channel, words)
+        return
+    ref = discord.MessageReference(message_id=message_id, channel_id=channel.id, fail_if_not_exists=False)
+    try:
+        await post(channel, words, reference=ref)
+    except Exception as e:
+        refused = getattr(discord, "HTTPException", None)
+        if refused is None or not isinstance(e, refused) or not unsent_message.goes_on(e):
+            raise
+        print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
+        await post(channel, words)
+
+
 def _dedup_recover(task_id: str, holder_id, channel_id):
     """Shared dedup recovery bound to Discord's dirs. Returns (action, payload);
     the caller routes or sends, because those are async here."""
@@ -652,7 +669,7 @@ def _anchor_from_task_file(task_id: str):
         live = find_task_file(TASKS_DIR, task_id)
         if live is not None:
             candidates.append(live)
-        for pattern in (f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
+        for pattern in (f"{task_id}.txt", f"*/{task_id}.txt", f"*/{task_id}.claimed-core-*.txt"):
             candidates.extend(sorted(ARCHIVE_TASKS_DIR.glob(pattern)))
     except Exception:
         pass
@@ -4376,6 +4393,7 @@ async def _handle_discord_message(message, force=False):
             f"receiving_instance: {getattr(getattr(client, 'user', None), 'id', '')}\n"
             f"{parent_msg_line}"
             f"user_id: {message.author.id}\n"
+            f"{'sender_kind: agent' + chr(10) if getattr(message.author, 'bot', False) is True else ''}"
             f"{collaborator_line}"
             f"priority: {priority}\n"
             f"task: {user_task_text}\n"
@@ -5119,13 +5137,16 @@ async def poll_results():
                         send = _answer_send(task_id, channel, result_file, tier=_guard_tier)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
+                            # A bridge takes a reply to its own message as addressed to it, also from a bot.
+                            _line_anchor = None if asked_by_agent(TASKS_DIR, task_id) else source_message_anchor
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
                                 save_pending_replies()
                             elif _act == "report" and send.start():
-                                await discord_one_try.post(channel, _pl)
+                                await _as_a_reply(discord_one_try.post, channel, _pl, _line_anchor)
                                 _delivered = True
+                                print(f"  [dedup] {report_record(task_id, _skip.extra, _pl)}", flush=True)
                         except Exception as e:
                             print(f"  [dedup] recovery routing failed: {e}", flush=True)
                             if send.begun:
@@ -5285,25 +5306,7 @@ async def poll_results():
                     if clean_text:
                         first = True
                         for chunk in _chunk_for_discord(clean_text):
-                            ref = discord.MessageReference(message_id=reply_to_id, channel_id=channel.id, fail_if_not_exists=False) if (first and reply_to_id) else None
-                            try:
-                                await _say(channel, chunk, reference=ref)
-                            except Exception as e:
-                                # Replying to a *system* message (e.g. the
-                                # thread_created stub a new thread leaves in
-                                # the parent channel) is rejected with 50035
-                                # "Cannot reply to a system message" even with
-                                # fail_if_not_exists=False (observed 2026-06-10:
-                                # an owner reply was dropped entirely). The
-                                # content matters more than the quote anchor —
-                                # retry once as a fresh message.
-                                # Only after a plain no: after anything else the first may be there.
-                                _http_exc = getattr(discord, "HTTPException", None)
-                                if ref is None or _http_exc is None or not isinstance(e, _http_exc) \
-                                        or not unsent_message.goes_on(e):
-                                    raise
-                                print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
-                                await _say(channel, chunk)
+                            await _as_a_reply(_say, channel, chunk, reply_to_id if first else None)
                             first = False
                         try:
                             import outbox_log

@@ -439,6 +439,9 @@ _TASK_SOURCE_RE = re.compile(r"^source:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_USER_RE = re.compile(r"^user_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ROOM_RE = re.compile(r"^source_room_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ASKED_BY_RE = re.compile(r"^asked_by:\s*(\S+)\s*$", re.MULTILINE)
+_TASK_FROM_AGENT_RE = re.compile(r"^(?:sender_kind:\s*agent|agent_chain_run:\s*[1-9]\d*)\s*$", re.MULTILINE)
+_TASK_ROSTER_RE = {k: re.compile(rf"^{k}:[ \t]*(\S.*)$", re.MULTILINE) for k in ("room_agent_members", "room_members")}
+_AGENT_NAME_RE = re.compile(r"@[^:\s]+\.agent:\S+")
 
 
 def task_channel_id(task_text: str | None) -> str | None:
@@ -511,6 +514,35 @@ def task_user_id(task_text: str | None) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def asker_and_place(task_text: str | None) -> tuple[str, str]:
+    """Who asked, and in which conversation; "" for what the task does not say. A relay ask has no channel, and its
+    `user_id` is the account it runs for: only `asked_by` says who asked it."""
+    text = task_text or ""
+    channel, asked_by, room = task_channel_id(text), _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
+    who = asked_by.group(1) if asked_by else (task_user_id(text) or "") if channel else ""
+    place = channel or (room.group(1) if room else "")
+    return who, place and f"{task_source(text) or ''} {place}"
+
+
+def asker_is_agent(task_text: str | None) -> bool:
+    """Whether an agent, not a person, asked this. The bridge's own headers say it: the sender's kind, the count of
+    agent messages in a row, or the room's roster. Only where none of them does, the account's name decides."""
+    text = task_text or ""
+    if _TASK_FROM_AGENT_RE.search(text):
+        return True
+    asked_by = _TASK_ASKED_BY_RE.search(text)
+    who = asked_by.group(1) if asked_by else task_user_id(text)
+    if not who:
+        return False
+    agents, members = (m.group(1) if (m := _TASK_ROSTER_RE[k].search(text)) else ""
+                       for k in ("room_agent_members", "room_members"))
+    if who in re.split(r"[,\s]+", agents):
+        return True
+    # A list that ends in "(+3 more)" is cut: who is not on it may still be an agent.
+    whole = agents and not re.search(r"\(\+\d+ more\)", agents)
+    return not (whole and who in re.split(r"[,\s]+", members)) and _AGENT_NAME_RE.fullmatch(who) is not None
+
+
 def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> str | None:
     """Sender-aware dedup support — the silence the channel check cannot see.
 
@@ -529,8 +561,8 @@ def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> 
     requeue path re-asks at most once (`dedup_requeue_count >= 1` -> report),
     and a spurious re-ask costs a message where a missed one costs the answer.
     """
-    if not holder_task_text:
-        return None
+    if not holder_task_text or not deduped_user_id:
+        return None                 # who is not named, on either side, proves nothing
     m = _TASK_USER_RE.search(holder_task_text)
     if not m:
         return None
