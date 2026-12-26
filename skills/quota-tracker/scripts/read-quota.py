@@ -302,6 +302,20 @@ def print_accounts(data: dict, current=None) -> None:
               if current else "The login the core is on now could not be read, so no row is marked.")
 
 
+def _shown_week(data, now):
+    """(used, reset) of the 7-day window when the app would show a newer fresh usage report's (quota_status.project
+    with `shown`), else None: no report, an older one, or a refusal that stands keep the stored figure."""
+    try:
+        import quota_status
+        shown, stored = quota_status.project(data, now, shown=True), quota_status.project(data, now)
+    except Exception:  # noqa: BLE001 - a copy of this script run without src/, or a record project cannot read
+        return None
+    week = (shown or {}).get("seven_day")
+    if not week or week == (stored or {}).get("seven_day"):
+        return None
+    return week["used_pct"] / 100.0, str(week["resets_at"] or "")
+
+
 def main():
     if "--accounts" not in sys.argv and core_on_api_key():
         # No window applies, so no number is shown; a 0% here would read as a fresh allowance.
@@ -337,6 +351,9 @@ def main():
     util_7d = _optional_float(headers.get("anthropic-ratelimit-unified-7d-utilization"))
     reset_5h = headers.get("anthropic-ratelimit-unified-5h-reset", "")
     reset_7d = headers.get("anthropic-ratelimit-unified-7d-reset", "")
+    shown = _shown_week(data, now)       # the 7-day figure the app shows: a newer fresh report's, else the stored one
+    if shown:
+        util_7d, reset_7d = shown
     # The API also meters a top-tier-model weekly lane (`7d_oi`); a pinned
     # Opus/Fable core can exhaust it while the all-model windows read fine.
     util_7d_oi_raw = headers.get("anthropic-ratelimit-unified-7d_oi-utilization")
