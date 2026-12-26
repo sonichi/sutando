@@ -139,8 +139,16 @@ def feedback(url):
         return client.post_feedback(url + "/v1/feedback", {}, TOKEN)
 
 
+def a_read(url):
+    import same_host_open
+    request = urllib.request.Request(url + "/v1/room", headers={"Authorization": f"Bearer {TOKEN}"})
+    with same_host_open.urlopen(request, timeout=5) as answer:
+        return answer.status == 200
+
+
 POSTS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api)
-CALLERS = (*POSTS, feedback)
+READS = (a_read,)
+CALLERS = (*POSTS, *READS, feedback)
 
 
 @needs_openssl
@@ -180,6 +188,11 @@ class CallersTest(unittest.TestCase):
                     self.assertEqual(self.ask(caller, code, "/there"), (False, 1, []))
                     self.assertIn("the server redirected this request, and it was not repeated", self.said)
                     self.assertNotIn("https://", self.said)
+
+    def test_a_read_redirected_on_its_own_host_still_works(self):
+        for caller in READS:
+            with self.subTest(caller=caller.__name__):
+                self.assertEqual(self.ask(caller, 302, "/there"), (True, 2, []))
 
     def test_an_address_with_http_is_told_to_use_https(self):
         self.addCleanup(setattr, self, "url", self.url)
