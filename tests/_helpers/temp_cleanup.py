@@ -19,6 +19,7 @@ import tempfile
 PREFIX = "st-"
 LONG = 32
 _NAME = re.compile(re.escape(PREFIX) + r"[A-Za-z0-9_]{8}")
+CALLER_TEMP = tempfile.gettempdir()     # what it was before this process got its own
 _made: "list[tuple[str, int, int]]" = []       # path, device, inode
 _owner = os.getpid()
 
