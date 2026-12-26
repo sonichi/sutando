@@ -248,8 +248,10 @@ def _take_journal_lock(state_dir: Path, wait_s: "float | None" = None) -> "tuple
     while True:
         try:
             fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            if os.name == "nt":
+        except (FileExistsError, PermissionError) as e:
+            if os.name != "nt" and isinstance(e, PermissionError):
+                raise
+            if os.name == "nt":  # PermissionError there: another process is just removing the lock
                 if _reclaim_windows_lock(lock):
                     continue
                 if time.monotonic() >= deadline:

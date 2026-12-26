@@ -62,6 +62,30 @@ class ProcessChecks(unittest.TestCase):
                         self.assertIsNone(held)
                         self.assertEqual(lock.read_text(), "41 old 1")
 
+    def test_a_lock_being_removed_is_waited_for_on_windows_only(self):
+        for name, refusals, wait_s in (("nt", 2, 5), ("nt", 10 ** 6, 0), ("posix", 1, 5)):
+            with self.subTest(name=name, refusals=refusals), tempfile.TemporaryDirectory() as tmp:
+                fake = Mock(wraps=os)
+                fake.name = name
+                fake.O_WRONLY, fake.O_CREAT, fake.O_EXCL = os.O_WRONLY, os.O_CREAT, os.O_EXCL
+                left = [refusals]
+
+                def opened(*args):
+                    left[0] -= 1
+                    if left[0] >= 0:
+                        raise PermissionError
+                    return os.open(*args)
+
+                fake.open.side_effect = opened
+                with patch.object(agent_turn, "os", fake):
+                    if name == "posix":
+                        with self.assertRaises(PermissionError):
+                            agent_turn._take_journal_lock(Path(tmp), wait_s=wait_s)
+                        continue
+                    held = agent_turn._take_journal_lock(Path(tmp), wait_s=wait_s)
+                    self.assertEqual(held is not None, wait_s > 0)
+                    agent_turn._release_journal_lock(held)
+
     def test_busy_dead_journal_times_out(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
