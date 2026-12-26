@@ -199,7 +199,7 @@ class RedirectsTest(unittest.TestCase):
                 with self.subTest(to=name, code=code, key_known=known):
                     self.gate.answer = (code, to)
                     lane = provider.AG2SpaceRoomMessageProvider(gw._post_room_message, mock.Mock(), lambda _item: known)
-                    with self.assertRaises(provider.ProviderRefused if known else provider.ProviderIndeterminate):
+                    with self.assertRaises(provider.ProviderRepeatSoon if known else provider.ProviderIndeterminate):
                         lane.deliver("item", message, "key")
 
     def test_a_file_into_a_room_that_is_redirected_may_have_been_sent(self):
@@ -248,7 +248,7 @@ class RedirectsTest(unittest.TestCase):
         inbox.durable_cursor.return_value = None
         store.pending.return_value = [{"action_id": "a", "questions": [{"question": "?"}]}]
         stream = event_channel.EventChannel(inbox, base, sign_in, log=log.append)
-        cards = human_action.CardPoster(store, base, sign_in, "!room:example.org", log=log.append)
+        cards = human_action.CardPoster(store, gw._post_room_op, "!room:example.org", log=log.append)
         lane = {"_lane_mcp_url": lambda: f"{base}/v1/here", "_agent_access_token": lambda refresh=False: TOKEN,
                 "_provision_base": lambda: base, "_reenroll_identity": lambda: "@agent:example.org",
                 "REENROLL_ENABLED": True, "_log": log.append,

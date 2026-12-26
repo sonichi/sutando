@@ -250,7 +250,7 @@ def read(result_dir: Path, tid: str) -> "dict | None":
 
 def read_checked(result_dir: Path, tid: str) -> "dict | None":
     """`read`, but an unreadable hold dir or marker raises OSError instead of reading as None:
-    one that cannot be read now is not one that is absent."""
+    one that cannot be read now is not one that is absent. Nor is one from ahead of the clock, until settle_clock ran."""
     name = _name(tid)
     dfd = _open_dir(result_dir, create=False)
     if dfd is None:
@@ -259,6 +259,8 @@ def read_checked(result_dir: Path, tid: str) -> "dict | None":
         record, why = _json_at(dfd, name)
         if record is None and bounded_file_read.unreadable(why):
             raise OSError(f"the hold marker of {tid} is {why}")
+        if _ahead((record or {}).get("since")):
+            raise OSError(f"the hold marker of {tid} is from a clock that was ahead")
         return _marker(record)
     finally:
         os.close(dfd)
@@ -447,6 +449,35 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
         os.close(dfd)
 
 
+# The moments a hold or a card record keeps, all of them past when they were written.
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at",
+            "refused_from", "refused_at")
+
+
+def _ahead(value) -> bool:
+    return (bounded_number(value, 0, _MAX_EPOCH) or 0) > time.time() + SINCE_SKEW_S
+
+
+def settle_clock(result_dir: Path) -> None:
+    """Bring each moment that lies ahead of the clock back to now, in the order they had: the clock was set back since
+    they were written, and an item would else be left alone until the clock has caught up."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return
+    try:
+        with _locked(dfd):
+            records = {n: _json_at(dfd, n, _ASK_MAX_BYTES)[0] or {} for n in os.listdir(dfd)
+                       if n.endswith((".json", ".ask")) and valid_tid(n.rpartition(".")[0])}
+            ahead = {n: [k for k in _MOMENTS if _ahead(r.get(k))] for n, r in records.items()}
+            times, now = sorted({records[n][k] for n, keys in ahead.items() for k in keys}), time.time()
+            settled = {t: now - (len(times) - i) / 1000 for i, t in enumerate(times)}      # a millisecond apart
+            for name, keys in ahead.items():
+                if keys:
+                    _replace_at(dfd, name, {**records[name], **{k: settled[records[name][k]] for k in keys}})
+    finally:
+        os.close(dfd)
+
+
 def prune(result_dir: Path, task_dir: Path) -> None:
     """Drop the holds of tasks no longer in `task_dir` (answered and archived)."""
     dfd = _open_dir(result_dir, create=False)
@@ -461,7 +492,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
@@ -474,7 +505,7 @@ def _ask_fields(record) -> "dict | None":
     texts = ("operation_id", "room", "agent", "owner", "prompt")
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
-            and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))
+            and isinstance(record.get("question_id", ""), str) and bounded_number(record.get("at"), 0, _MAX_EPOCH) is not None
             and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record
