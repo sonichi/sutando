@@ -55,21 +55,28 @@ _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 
 _MARK = "*_~`|"  # chat formatting that may stand around the command, or around a part of it
-_DOUBLE, _SINGLE = "\"“”„‟«»＂", "'‘’‚‛‹›＇"
+_DOUBLE, _SINGLE = "\"“”„‟«»＂「」『』", "'‘’‚‛‹›＇"
 _STRAIGHT = "\"'`"
 _ALIKE = {q: kind for kind in (_DOUBLE, _SINGLE, "`") for q in kind}
+# Only A to Z and digits belong to the two words: Chinese or Japanese is written without a space beside them.
+# Between them stands a space, a line end or a colon, or a hyphen, unless that names a file (`vault-set-x`).
+_BETWEEN = rf"(?:[{_MARK}]*[ \n][ \n{_MARK}]*|[{_MARK}]* *(?::|-(?! *set[-._]\w)) *[{_MARK}]*)"
 # Any sign that is no letter or digit ends "set", but a quote goes with it only when it closes there: any
-# other opens what follows. The two words may stand on two lines.
-_COMMAND = re.compile(rf"(?<![^\W_])vault[{_MARK}]*[ \n][ \n{_MARK}]*(?P<set>set)(?![^\W_])"
-                      rf"(?:[^\w \n{_DOUBLE}{_SINGLE}]|_|[{_DOUBLE}{_SINGLE}](?=[ \n.,;:!?]|$))*[ {_MARK}:]*", re.IGNORECASE)
+# other opens what follows.
+_COMMAND = re.compile(rf"(?<![A-Z0-9])vault{_BETWEEN}(?P<set>set)(?![A-Z0-9])"
+                      rf"(?:[^\w \n{_DOUBLE}{_SINGLE}]|_|[」』]|[{_DOUBLE}{_SINGLE}](?=[ \n.,;:!?]|$))*[ {_MARK}:]*",
+                      re.IGNORECASE)
 _NAME = re.compile(r"([^ =\n]+)(?: *= *| +|$)")
 # A name that is safe to say back; anything else may be the value itself, a code in capitals and digits too.
 _PLAIN_NAME = re.compile(r"[A-Z]{1,12}|(?=[^_]+_)[A-Z][A-Z0-9_]*")
 _SECRET_WORDS = frozenset(
     "password passwd pwd passphrase passcode pass pin secret token key code credential credentials".split())
+_SECRET_EAST_ASIAN = re.compile("密码|密碼|口令|密钥|密鑰|秘密|令牌|パスワード|暗証番号|비밀번호|암호|패스워드")
+# Written without spaces, so beside a word in A to Z it does not tell where that word ends.
+_EAST_ASIAN = re.compile("[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
 
 # A sign after "set" that no sentence puts there: it hands over what follows (an equals sign, a bracket, a slash).
-_HANDS_OVER = re.compile(rf"[^\w \n{_DOUBLE}{_SINGLE}{_MARK}.,;:!?)]")
+_HANDS_OVER = re.compile(rf"[^\w \n{_DOUBLE}{_SINGLE}{_MARK}.,;:!?)。、]")
 # A line that is a name and a value, without the command.
 _NAME_AND_VALUE = re.compile(rf"\W*(?:[A-Z][A-Z0-9]*_[A-Z0-9_]* +(?:[^ ]+|[{_DOUBLE}{_SINGLE}`].*) *|\w+\W* *=.*)")
 # A file a bridge names on the message's line; it is no part of a value, and stays.
@@ -97,9 +104,16 @@ class ToTheEnd(str):
 
 
 def _seen(text: str) -> str:
-    """`text` with every character that shows as nothing made a plain space, position for position."""
-    return "".join(c if c == "\n" or (c.isprintable() and c not in _BLANK and unicodedata.category(c) != "Cf") else " "
+    """`text`, position for position, with every character that shows as nothing made a plain space, and a
+    full-width letter or sign made the one it stands for."""
+    return "".join(c if c == "\n" or c.isascii() and c.isprintable() else
+                   _plain(c) if c.isprintable() and c not in _BLANK and unicodedata.category(c) != "Cf" else " "
                    for c in text)
+
+
+def _plain(c: str) -> str:
+    plain = unicodedata.normalize("NFKC", c)
+    return plain if len(plain) == 1 else c
 
 
 def _opens(before: str) -> bool:
@@ -113,10 +127,12 @@ def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> boo
     if _opens(before) or _HANDS_OVER.search(said) or _COMMAND.search(rest):
         return False
     following = next((line for line in after.split("\n") if line.strip()), "")
-    if not name and not rest and said.rstrip()[-1:] in tuple(".?!"):
+    if not name and not rest and said.rstrip()[-1:] in tuple(".?!。"):
         return not _NAME_AND_VALUE.fullmatch(following)
-    bare = name.rstrip(".,!?;:)")
-    if not rest and not after.strip() and (not bare or _PLAIN_NAME.fullmatch(bare)):
+    bare = name.rstrip(".,!?;:)。、")
+    if _SECRET_EAST_ASIAN.search(f"{name} {rest or following}"):
+        return False
+    if not rest and not after.strip() and (not bare or _PLAIN_NAME.fullmatch(bare) or re.fullmatch(r"[^\W\d_a-zA-Z]+", bare)):
         return True
     words = (rest or following).split()
     if not name and len(words) == 1 and after.strip() != following.strip():
@@ -146,7 +162,7 @@ def _value(view: str, at: int, line_end: int) -> "tuple[int, int, bool, int] | N
     # A next line of one word that is no plain word, no command and no closing mark may be the value going on.
     following = view[line_end + 1:].split("\n", 1)[0].strip()
     goes_on = " " not in following and re.search(r"\w", following) and not _WORD.fullmatch(following)
-    if quote in "{[" or " " in line or goes_on:
+    if quote in "{[" or " " in line or goes_on or _EAST_ASIAN.search(line):
         return None
     return at, at + len(line) - (len(line) > 1 and line[-1] in ".,!?;"), False, line_end
 
@@ -174,7 +190,7 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     if cleaned and not re.search(r"\w", _ATTACHED.sub("", view[cleaned.end():line_end])):
         return None, start, cleaned.end(), cleaned.end()
     rest, after = _ATTACHED.sub(" ", view[at:line_end]).strip(), view[line_end:]
-    said = m[0] + (view[named.end(1):at] if named else "")
+    said = view[m.end("set"):m.end()] + (view[named.end(1):at] if named else "")
     nothing = not (key or rest or after.strip() or _HANDS_OVER.search(said))
     if not cleaned and (nothing or _is_mention(before, said, key, rest, after)):
         return None, start, m.end("set"), m.end("set")
@@ -189,9 +205,9 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
 def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
     """`text` with each command replaced by what `handle` answers for it, None to leave it. A command with no
     value, and one answered ToTheEnd, takes everything after it. An attached file it covers stays."""
-    if "vault" not in text.lower():
-        return text
     view, out, done = _seen(text), [], 0
+    if "vault" not in view.lower():
+        return text
     m = _COMMAND.search(view)
     while m:
         command, start, value_end, end = _read(text, view, m)
@@ -204,6 +220,11 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
             done = end
         m = _COMMAND.search(view, end)
     return "".join(out) + text[done:]
+
+
+def names_the_command(line: str) -> bool:
+    """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
+    return bool(_COMMAND.search(_seen(line)))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
