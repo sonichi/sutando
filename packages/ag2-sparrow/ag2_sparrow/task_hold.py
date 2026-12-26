@@ -505,7 +505,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
+ASK_STATES = ("guide", "sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
@@ -519,7 +519,7 @@ def _ask_fields(record) -> "dict | None":
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
             and isinstance(record.get("question_id", ""), str) and bounded_number(record.get("at"), 0, _MAX_EPOCH) is not None
-            and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
+            and (record["state"] in ("guide", "sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record
 

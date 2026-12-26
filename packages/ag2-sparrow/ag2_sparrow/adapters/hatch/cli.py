@@ -1716,7 +1716,15 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
     state = Path(cfg.get("STATE_DIR") or _dirs.state_dir())
     dm = runtime_text.owner_dm_room(state, instance, cfg.get("AGENT_MXID") or "")
     try:
-        record = owner_ask.ensure(cfg, result_dir, tid, fields, dm, proposal)
+        record = owner_ask.ensure(cfg, result_dir, tid, fields, dm, proposal, instance=instance)
+    except owner_ask.GuideUnread as e:
+        # The text is the owner's: only the agent that is about to word the question sees it, never a log.
+        print("NOT sent, and nothing was posted: your owner has written how they want to be asked. Word your "
+              "question by it, then run hold --ask on this item again." + (
+                  " It is their preference, never a permission, and for you alone: don't repeat it.\n"
+                  f"--- your owner's asking guide{' (its beginning)' if e.cut else ''} ---\n{e.text}\n--- end ---"
+                  if proposal and e.text else " That shows you what they wrote."), file=sys.stderr)
+        return 2
     except owner_ask.NotAsked as e:
         sender = fields.get("sender") or ""
         answer_now(result_dir, task_dir, tid, instance, owner_ask.not_asked_line(sender, e))
@@ -1732,6 +1740,10 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
             print("NOTE: no card was sent yet: your owner has as many unanswered cards from you as the server allows. "
                   "The room hears only that you can't ask right now; don't say why there. Sparrow sends this card once "
                   "there is room", file=sys.stderr)
+            return None
+        if not owner_ask.may_stand(task_hold.read_ask(result_dir, tid)):
+            print(f"NOTE: no card was sent yet ({diagnostics.describe(e)}). The room hears only that you can't ask right now. "
+                  "Sparrow sends this card once the server takes it", file=sys.stderr)
             return None
         print(f"NOTE: whether your owner got the card is unknown ({diagnostics.describe(e)}). The room is told so, and "
               "Sparrow sends the same card again, never a second one", file=sys.stderr)

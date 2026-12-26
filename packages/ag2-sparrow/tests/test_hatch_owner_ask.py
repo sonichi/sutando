@@ -53,6 +53,8 @@ class Space:
         self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
         self.one_copy, self.unposted = False, set()  # refuse a card equal to one still open, as a newer server does
+        self.guide, self.senders, self.mode_refusal = None, {}, None
+        self.refusal, self.refused_before_lookup = None, False
         self.full = False  # the owner has no place left for one more card
         self.posted, self.after_post = [], []  # the cards in the DM; what the next asks are answered with once done
         space = self
@@ -124,8 +126,19 @@ class Space:
             return False, {"code": "ACTION_REQUIRES_EXECUTE"}
         words = json.dumps([a["arguments"], a["room_id"]], sort_keys=True)
         known = self.operations.get(a["operation_id"])
+        if self.refusal and (self.refused_before_lookup or not known):
+            return False, self.refusal
         if known and known[0] != words:
             return False, {"code": "CONFLICT", "message": "operation_id is already bound to another request"}
+        args = a["arguments"]
+        if not known and args.get("guide") == "not_shown":
+            sender = self.senders.get(a.get("task_id"))
+            if self.mode_refusal or sender in (None, OWNER):
+                return False, self.mode_refusal or {"code": "FORBIDDEN", "error_code": "ask_guide_mode_refused", "details": {
+                    "reason": "ask_guide_mode_refused", "why": "owners_own_ask" if sender else "unknown_asker", "posted": False}}
+        elif not known and self.guide and args.get("guide_hash") != self.guide[1]:
+            return False, {"code": "CONFLICT", "error_code": "ask_guide_unread", "details": {
+                "reason": "ask_guide_unread", "text": self.guide[0], "guide_hash": self.guide[1], "truncated": False}}
         if not known and self.one_copy:
             card = ("prompt", "options", "target_members")
             for (_w, other), op in zip(self.operations.values(), self.operations):
@@ -810,7 +823,8 @@ class Asking(Base):
                     self.assertIn(self.record()["state"], owner_question.UNCONFIRMED)
                     self.assertIsNone(self.said(), "not closed")
                     self.assertIsNotNone(task_hold.read(self.results, TID))
-                    self.only_the_honest_line()
+                    if name != "RATE_LIMITED":      # that one is said before anything is sent
+                        self.only_the_honest_line()
                     self.space.answer(option)
                     self.later(owner_question.RETRY_AFTER_S + 1)
                     self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
@@ -1119,7 +1133,7 @@ class Asking(Base):
         self.assertIn(PROPOSAL, second["arguments"]["body"])
         self.only_the_honest_line()
         self.assertEqual(self.later(owner_question.EXPIRES_S + 1), 1)
-        self.assertEqual(self.said(), f"{ASKER} {owner_question.ENDED['expired']}\n")
+        self.assertEqual(self.said(), f"{ASKER} {owner_question.NEVER_CONFIRMED}\n")
         self.assertEqual((self.later(owner_question.EXPIRES_S + 1), len(self.told())), (0, 2))
 
     def test_a_server_slower_than_the_wait_gets_the_honest_line_and_no_second_one_when_confirmed(self):
@@ -1192,6 +1206,210 @@ class Asking(Base):
         self.later(owner_question.RETRY_AFTER_S + 1)
         self.assertEqual(self.record()["state"], "approved")
         self.assertIn("owner_approved", self.items()[TID])
+
+
+class Guide(Base):
+    """The owner has written how they want to be asked: the server refuses a question worded without it. Here the owner
+    asked for the work: the agent sees the guide."""
+    TEXT, HASH = "Say what it costs first.\nOne question a card.", "sha256:" + "a" * 64
+
+    def setUp(self):
+        super().setUp()
+        self.space.senders = {TID: OWNER}
+        self.task(TID, OWNER, ROOM, "Post our launch date", name="Design")
+
+    def test_the_agent_words_it_by_the_guide_and_the_owner_gets_one_card(self):
+        self.space.guide = (self.TEXT, self.HASH)
+        code, said = self.hold()
+        self.assertEqual((code, self.TEXT in said, "never a permission" in said), (2, True, True), said)
+        self.assertEqual((len(self.space.asks()), self.space.posted, self.said()), (1, [], None), "no second try, no card")
+        self.assertEqual((list(self.results.glob("proactive-*")), task_hold.read(self.results, TID)), ([], None))
+        self.assertIn(TID, self.items(), "the item stays the agent's")
+        code, said = self.hold("Costs nothing. Post it?")
+        self.assertEqual(code, cli.REPLY_POSTED, said)
+        last = self.space.asks()[-1]
+        self.assertEqual((last["operation_id"], last["arguments"]["guide_hash"]), (f"hold-{TID}", self.HASH))
+        self.assertTrue(last["arguments"]["prompt"].startswith("Costs nothing. Post it?"))
+        self.assertEqual((self.space.posted, self.record()["state"]), (["q_1"], "open"))
+        self.assertIn("I've asked my owner.", next(self.results.glob("proactive-about-*")).read_text())
+        self.space.answer("approve")
+        self.answer_task()
+        self.assertIn("owner_approved", self.items()[TID])
+
+    def test_a_guide_changed_meanwhile_is_shown_again(self):
+        self.space.guide = (self.TEXT, self.HASH)
+        self.hold()
+        self.space.guide = ("Ask in Chinese.", "sha256:" + "b" * 64)
+        code, said = self.hold()
+        self.assertEqual((code, "Ask in Chinese." in said, self.space.posted), (2, True, []))
+        self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_POSTED, ["q_1"]))
+
+    def test_with_no_guide_no_hash_is_sent(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertNotIn("guide_hash", self.space.asks()[0]["arguments"])
+
+    def test_a_guide_met_by_a_later_try_gives_the_item_back_and_prints_no_guide(self):
+        serve = self.space.tool
+        self.space.tool = lambda name, a: ((False, {"code": "UPSTREAM_UNAVAILABLE"})
+                                           if a.get("action") == "room.question.ask" else serve(name, a))
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertIsNotNone(task_hold.read(self.results, TID))
+        self.space.tool, self.space.guide = serve, (self.TEXT, self.HASH)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertNotIn(self.TEXT.split("\n")[0], err.getvalue())
+        self.assertEqual((self.space.posted, task_hold.read(self.results, TID), self.said()), ([], None, None))
+        self.assertIn(TID, self.items())
+        self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_POSTED, ["q_1"]))
+
+    def test_a_refusal_without_a_usable_guide_is_no_guide(self):
+        for text, digest in ((None, self.HASH), ("  ", self.HASH), (self.TEXT, ""), (self.TEXT, "abc")):
+            with self.subTest(text=text, digest=digest):
+                self.setUp()
+                self.space.guide = (text, digest)
+                self.assertEqual((self.hold()[0], self.record()), (cli.REPLY_NOT_POSTED, None))
+                self.assertIn("they have written how they want to be asked, and I couldn't read it", self.said())
+
+    def test_hidden_characters_of_the_guide_do_not_reach_the_terminal(self):
+        self.space.guide = ("a\x1b[2Jb\u202ec\nd", self.HASH)
+        self.assertIn("a[2Jbc\nd", self.hold()[1])
+
+    def test_a_hold_with_no_proposal_says_how_to_see_the_guide(self):
+        self.space.guide = (self.TEXT, self.HASH)
+        code, said = self.hold(ask=False)
+        self.assertEqual((code, self.TEXT in said, "hold --ask" in said), (2, False, True))
+
+
+class GuideOfSomebodyElsesTurn(Base):
+    """The same guide when somebody else asked for the work: it is the owner's own, so that turn never sees it."""
+    TEXT, HASH = Guide.TEXT, Guide.HASH
+
+    def setUp(self):
+        super().setUp()
+        self.space.guide, self.space.senders = (self.TEXT, self.HASH), {TID: ASKER}
+
+    def test_the_card_goes_out_at_once_as_one_written_without_the_guide(self):
+        code, said = self.hold()
+        self.assertEqual((code, self.TEXT in said), (cli.REPLY_POSTED, False), said)
+        first, second = self.space.asks()
+        self.assertEqual((first.get("task_id"), "guide" in first["arguments"]), (None, False), "a server without the rule sees no change")
+        self.assertEqual((second["task_id"], second["arguments"]["guide"], "guide_hash" in second["arguments"]), (TID, "not_shown", False))
+        self.assertEqual(first["operation_id"], second["operation_id"])
+        self.assertEqual((self.space.posted, self.record()["state"]), (["q_1"], "open"))
+        self.assertNotIn("Say what it costs", json.dumps(self.record()) + "".join(p.read_text() for p in self.results.glob("*.txt")))
+
+    def test_a_lost_answer_is_asked_for_again_the_same_way(self):
+        serve, lost = self.space.tool, []
+
+        def tool(name, a):
+            got = serve(name, a)
+            if a.get("action") == "room.question.ask" and got[0] and not lost:
+                lost.append(1)
+                return False, {"code": "UPSTREAM_UNAVAILABLE"}
+            return got
+        self.space.tool = tool
+        self.assertEqual((self.hold()[0], self.record()["state"], self.space.posted), (cli.REPLY_POSTED, "open", ["q_1"]))
+        self.assertEqual(self.space.asks()[1], self.space.asks()[2])
+
+    def test_an_outage_on_the_second_send_leaves_the_card_to_a_later_try(self):
+        self.space.mode_refusal = {"code": "UPSTREAM_UNAVAILABLE"}
+        self.assertEqual((self.hold()[0], self.record()["state"], self.said()), (cli.REPLY_POSTED, "sending", None))
+        self.space.mode_refusal = None
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual((self.space.posted, self.record()["state"]), (["q_1"], "open"))
+
+    def test_a_server_that_takes_no_question_without_the_guide_is_told_to_the_asker(self):
+        for refusal in ({"code": "INVALID_INPUT"}, {"code": "FORBIDDEN", "error_code": "ask_guide_mode_refused",
+                                                    "details": {"reason": "ask_guide_mode_refused", "why": "task_not_live"}}):
+            with self.subTest(refusal):
+                self.setUp()
+                self.space.mode_refusal = refusal
+                code, said = self.hold()
+                self.assertEqual((code, self.TEXT in said, self.space.posted), (cli.REPLY_NOT_POSTED, False, []))
+                self.assertEqual(len(self.space.asks()), 2, "a refusal is not tried again")
+                self.assertIn("I couldn't ask them: they have written how they want to be asked, and I can't read that", self.said())
+                self.assertNotIn("guide", self.said(), "the owner's own affair")
+
+    def test_when_the_server_says_the_owner_asked_the_agent_gets_the_guide(self):
+        self.space.senders = {TID: OWNER}
+        code, said = self.hold()
+        self.assertEqual((code, self.TEXT in said, self.record()["state"]), (2, True, "guide"))
+        self.space.guide = ("Ask in Chinese.", "sha256:" + "b" * 64)
+        before = len(self.space.asks())
+        code, said = self.hold()
+        self.assertEqual((code, "Ask in Chinese." in said), (2, True))
+        self.assertNotIn("guide", self.space.asks()[before]["arguments"], "the agent has seen a guide: never said otherwise")
+        self.assertEqual((len(self.space.asks()), self.hold()[0], self.space.posted), (before + 1, cli.REPLY_POSTED, ["q_1"]))
+
+    def test_another_open_question_about_the_task_is_said_as_that(self):
+        self.space.mode_refusal = {"code": "CONFLICT", "error_code": "ask_guide_mode_refused",
+                                   "details": {"reason": "ask_guide_mode_refused", "why": "one_open_per_task"}}
+        self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_NOT_POSTED, []))
+        self.assertIn("another question about this is already waiting for them", self.said())
+
+    def passes(self):
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def test_a_later_try_hears_the_same_reason_as_the_first(self):
+        for general, why, reason in (("CONFLICT", "one_open_per_task", "another question about this is already waiting for them"),
+                                     ("FORBIDDEN", "task_not_live", "they have written how they want to be asked, and I can't read that")):
+            with self.subTest(why):
+                self.space.mode_refusal = {"code": "UPSTREAM_UNAVAILABLE"}
+                self.hold()
+                self.space.mode_refusal = coded(general, "ask_guide_mode_refused", why=why)
+                self.passes()
+                self.assertIn(reason, self.said() or "still open")
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_later_try_that_hears_the_owner_asked_gives_the_item_back(self):
+        self.space.mode_refusal = {"code": "UPSTREAM_UNAVAILABLE"}
+        self.hold()
+        self.space.mode_refusal, self.space.senders = None, {TID: OWNER}
+        self.passes()
+        self.assertEqual((self.said(), task_hold.read(self.results, TID)), (None, None))
+        self.hold(), self.hold()        # one may only show the guide
+        self.assertEqual(self.space.posted, ["q_1"])
+
+    def test_a_card_whose_answer_was_lost_is_not_given_up_for_a_refusal_that_proves_nothing(self):
+        serve = self.space.tool
+
+        def loses(name, a):
+            got = serve(name, a)
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if (a.get("arguments") or {}).get("guide") == "not_shown" else got
+        self.space.tool = loses
+        self.hold()
+        self.assertEqual((self.space.posted, self.record()["card"]), (["q_1"], owner_question.MAY_STAND))
+        self.space.tool = serve
+        self.space.refusal, self.space.refused_before_lookup = coded("INVALID_INPUT"), True
+        self.passes()
+        self.assertIsNone(self.said(), "the owner has the card")
+        self.space.refusal = None
+        self.passes()
+        self.assertEqual((self.record()["state"], self.space.posted), ("open", ["q_1"]))
+
+    def test_the_guide_never_reaches_somebody_elses_turn_even_if_the_server_asks_for_it_again(self):
+        self.space.mode_refusal = coded("CONFLICT", "ask_guide_unread", text=self.TEXT, guide_hash=self.HASH)
+        code, said = self.hold()
+        self.assertEqual((code, self.TEXT in said, self.space.posted), (cli.REPLY_NOT_POSTED, False, []))
+        self.assertIn("I can't read that for somebody else's request", self.said())
+
+    def test_a_guide_that_can_not_be_read_is_no_matter_for_somebody_elses_question(self):
+        self.space.guide = ("", self.HASH)
+        self.assertEqual((self.hold()[0], self.space.posted), (cli.REPLY_POSTED, ["q_1"]))
+
+    def test_the_turn_is_named_as_the_server_knows_it(self):
+        host = owner_ask.Hatch(self.cfg, self.results, self.tasks, "two")
+        self.assertEqual(owner_question._turn(host, "task-two~task-9"), {"task_id": "task-9"}, "no file, no headers")
+        path = self.tasks / f"{TID}.txt"
+        path.write_text(path.read_text().replace("source: ag2space\n", "source: ag2space\ntask_id: task-9\nexecution_generation: 3\n"))
+        self.space.senders = {"task-9": ASKER}
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        last = self.space.asks()[-1]
+        self.assertEqual((last["task_id"], last["execution_generation"]), ("task-9", 3))
 
 
 class AnotherAdapter(Base):
@@ -1305,6 +1523,132 @@ class AnotherAdapter(Base):
         with mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
             owner_question.sweep(own)
         self.assertEqual(own.held, [TID])
+
+
+TOLD_LATER, TOLD_UNSURE = "I can't put this to my owner right now", "I can't confirm that the question arrived"
+CLOSED, AGAIN, UNSURE = "closed", "again", "unsure"
+TURNED_DOWN = "the question wasn't accepted"
+
+
+def coded(general, code="", **details):
+    return {"code": general, "message": "no", **({"error_code": code} if code else {}), "details": details}
+
+
+# Every refusal the server's code can give to this question, on its production and its test branch as of 25 December 2026:
+# (its answer, whether it comes before the server looks the operation id up, what becomes of the question, the asker's reason).
+EVERY_REFUSAL = {
+    "limit": (coded("RATE_LIMITED", "open_question_limit"), False, AGAIN, ""),
+    "equal card": (coded("CONFLICT", "open_question_exists", same_question_id="q_x", posted=True), False, CLOSED, "the same question is already with them"),
+    "equal card, unposted": (coded("CONFLICT", "open_question_exists", same_question_id="q_x", posted=False), False, CLOSED,
+                             "the same question is already with them"),
+    "guide, asked for twice": (coded("CONFLICT", "ask_guide_unread", text="", guide_hash="x"), False, CLOSED,
+                               "they have written how they want to be asked, and I can't read that for somebody else's request"),
+    **{f"without the guide: {why}": (coded("CONFLICT" if why == "one_open_per_task" else "FORBIDDEN", "ask_guide_mode_refused", why=why), False, CLOSED,
+                                     "another question about this is already waiting for them" if why == "one_open_per_task" else
+                                     "they have written how they want to be asked, and I can't read that for somebody else's request")
+       for why in ("one_open_per_task", "task_not_live", "no_task", "unknown_asker", "new_one")},
+    "only in the DM": (coded("FORBIDDEN", "owner_dm_required"), False, CLOSED,
+                       "they only want to be asked in their direct chat with me, and I couldn't find that one"),
+    "owner unknown": (coded("UPSTREAM_UNAVAILABLE", "owner_lookup_unavailable"), False, AGAIN, "the server couldn't look up who my owner is"),
+    "settings unread": (coded("UPSTREAM_UNAVAILABLE", "owner_ask_settings_unavailable"), False, AGAIN,
+                        "the server couldn't look up how they want to be asked"),
+    "not sent": (coded("UPSTREAM_UNAVAILABLE", "publication_not_sent"), False, AGAIN, "the server couldn't post the question in our direct chat"),
+    "a later copy": (coded("CONFLICT", "publication_retired"), False, CLOSED, "a later copy of the same question is with them already"),
+    "chain stopped": (coded("CONFLICT", "agent_chain_stopped"), False, CLOSED, "agents have written back and forth too often with no person in between"),
+    "replaces nothing": (coded("INVALID_INPUT", "supersedes_invalid"), False, CLOSED, TURNED_DOWN),
+    "replaced already": (coded("CONFLICT", "replacement_in_progress"), False, CLOSED, TURNED_DOWN),
+    "cannot answer": (coded("INVALID_INPUT", "target_cannot_answer"), True, CLOSED, "the server says that they can't answer question cards"),
+    **{code: (coded("INVALID_INPUT", code), True, CLOSED, TURNED_DOWN) for code in (
+        "targets_required", "targets_cannot_answer", "image_not_on_homeserver", "setup_whole_invalid", "setup_for_invalid", "invalid_task_status")},
+    "task closed": (coded("CONFLICT", "task_already_terminal"), True, CLOSED, "the server has this request as closed already"),
+    "task taken up again": (coded("CONFLICT", "stale_execution_generation"), True, CLOSED, TURNED_DOWN),
+    "other task": (coded("CONFLICT", "operation_binding_mismatch"), True, CLOSED, TURNED_DOWN),
+    "invalid": (coded("INVALID_INPUT"), True, CLOSED, TURNED_DOWN), "forbidden": (coded("FORBIDDEN"), True, CLOSED, TURNED_DOWN),
+    "not found": (coded("NOT_FOUND"), True, CLOSED, TURNED_DOWN), "sign-in": (coded("UNAUTHORIZED"), True, CLOSED, TURNED_DOWN),
+    "too fast": (coded("RATE_LIMITED"), True, AGAIN, "the server takes no more questions from me right now"),
+    "unavailable": (coded("UPSTREAM_UNAVAILABLE"), True, UNSURE, ""), "matrix": (coded("UPSTREAM_MATRIX_ERROR"), True, UNSURE, ""),
+    "in progress": (coded("CONFLICT"), False, UNSURE, ""),
+    # and what it may say one day
+    "new, invalid": (coded("INVALID_INPUT", "brand_new"), True, CLOSED, TURNED_DOWN), "new, forbidden": (coded("FORBIDDEN", "brand_new"), True, CLOSED, TURNED_DOWN),
+    "new, limited": (coded("RATE_LIMITED", "brand_new"), True, AGAIN, "the server takes no more questions from me right now"),
+    "new, conflict": (coded("CONFLICT", "brand_new"), False, UNSURE, ""), "new, unavailable": (coded("UPSTREAM_UNAVAILABLE", "brand_new"), False, UNSURE, ""),
+    "new, no such word": (coded("BRAND_NEW", "brand_new"), False, UNSURE, ""),
+}
+
+
+class EveryRefusal(Base):
+    """No refusal ends in "My owner didn't answer": nobody was asked, or that is not known."""
+
+    def heard(self):
+        return [p.read_text() for p in self.results.glob("proactive-about-*")]
+
+    def days(self, count):
+        """A pass every six hours."""
+        now = time.time()
+        for n in range(1, count * 4 + 1):
+            with mock.patch("time.time", lambda n=n: now + n * 6 * 3600), contextlib.redirect_stderr(io.StringIO()):
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def each(self):
+        for name, row in EVERY_REFUSAL.items():
+            with self.subTest(name):
+                self.space.refusal, self.space.refused_before_lookup = row[0], row[1]
+                yield row[2:]
+            self.doCleanups()
+            self.setUp()
+
+    def test_at_the_first_try(self):
+        for becomes, why in self.each():
+            code, said = self.hold()
+            closed = f"{ASKER} This needs my owner's OK, and I couldn't ask them: {why}. Please ask them directly.\n"
+            if becomes == CLOSED:
+                self.assertEqual((code, self.said(), self.record(), self.heard()), (cli.REPLY_NOT_POSTED, closed, None, []), said)
+                continue
+            self.assertEqual((code, self.said()), (cli.REPLY_POSTED, None), said)
+            (line,) = self.heard()
+            self.assertIn(TOLD_LATER if becomes == AGAIN else TOLD_UNSURE, line)
+            self.assertEqual("no card was sent yet" in said, becomes == AGAIN, said)
+            self.days(15)
+            asked_never = owner_question.NEVER_ASKED if not why else f"I wasn't able to ask my owner within 7 days: {why}. So I haven't done this. " \
+                "Ask again if you still need it."
+            self.assertEqual(self.said(), f"{ASKER} {asked_never if becomes == AGAIN else owner_question.NEVER_CONFIRMED}\n")
+            self.assertEqual(self.space.posted, [])
+
+    def test_when_an_earlier_try_was_lost(self):
+        """A refusal from after the lookup shows that no card stands under this id; one from before it shows nothing."""
+        refusals = [(n, r) for n, r in EVERY_REFUSAL.items() if n != "in progress"]
+        for name, (refusal, before, becomes, why) in refusals:
+            for posted in ((False, True) if before else (False,)):
+                with self.subTest(name, posted=posted):
+                    if posted:                      # the card is there, only the answers were lost
+                        self.space.after_post = [(503, {})] * owner_question.TRIES
+                        self.hold()
+                    else:
+                        self.space.refusal, self.space.refused_before_lookup = coded("UPSTREAM_UNAVAILABLE"), True
+                        self.hold()
+                    self.assertEqual(self.record()["card"], owner_question.MAY_STAND)
+                    self.space.refusal, self.space.refused_before_lookup = refusal, before
+                    self.days(15)
+                    self.assertNotIn("didn't answer", self.said())
+                    if not before and becomes == CLOSED:
+                        self.assertIn(f"I couldn't ask them: {why}.", self.said())
+                    elif not before and becomes == AGAIN:
+                        self.assertIn("I wasn't able to ask my owner within 7 days", self.said())
+                    else:
+                        self.assertEqual(self.said(), f"{ASKER} {owner_question.NEVER_CONFIRMED}\n")
+                self.doCleanups()
+                self.setUp()
+
+    def test_once_the_reason_is_gone_the_card_goes_out(self):
+        for becomes, _why in self.each():
+            self.hold()
+            self.space.refusal = None
+            self.days(1)
+            self.assertEqual(self.space.posted, [] if becomes == CLOSED else ["q_1"])
+            if becomes != CLOSED:
+                self.space.questions["q_1"]["status"] = "expired"
+                self.days(1)
+                self.assertEqual(self.said(), f"{ASKER} {owner_question.ENDED['expired']}\n", "this one the owner did get")
 
 
 class SameQuestion(Base):
@@ -1448,7 +1792,7 @@ class NoPlace(Base):
 
     def test_a_passing_failure_after_the_limit_changes_the_end_only_when_a_card_may_have_gone_out(self):
         for code, sent, said in (("sign_in", False, owner_question.NEVER_ASKED), ("http_403", False, owner_question.NEVER_ASKED),
-                                 ("http_403", True, owner_question.ENDED["expired"]), ("", True, owner_question.ENDED["expired"])):
+                                 ("http_403", True, owner_question.NEVER_CONFIRMED), ("", True, owner_question.NEVER_CONFIRMED)):
             with self.subTest(code=code, sent=sent):
                 self.setUp()
                 self.space.full = True
@@ -1539,7 +1883,7 @@ class NoPlace(Base):
         self.sweep_at(5 * 24 * 3600 + owner_question.EXPIRES_S + 1)
         self.assertEqual((self.said(), len(self.space.asks())), (None, asked), "seven unclear days: no new try, and the last one runs out")
         self.sweep_at(2 * owner_question.EXPIRES_S + 2)
-        self.assertEqual(self.said(), f"{ASKER} {owner_question.ENDED['expired']}\n")
+        self.assertEqual(self.said(), f"{ASKER} {owner_question.NEVER_CONFIRMED}\n")
 
     def test_one_try_a_pass_while_there_is_no_room(self):
         self.space.full = True
