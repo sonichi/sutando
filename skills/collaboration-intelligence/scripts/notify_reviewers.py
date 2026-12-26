@@ -804,15 +804,15 @@ def record_maybe(target: dict, interaction_id: str, refs, ts: str = "") -> None:
 def _ask_in_room(row: dict) -> "tuple[str | None, bool]":
     """(the event id of the ask, or None; whether the room was read back past the time it was sent). Only then does
     not finding it prove that it never arrived."""
-    from pr_opener import _when
-    asked = _when(row.get("ts"))
+    from room_time import message_time
+    asked = message_time(row.get("ts"))
     for limit in ("100", "1000"):
         payload, _why = _room_ops_json("read", str(row.get("room")), "--limit", limit)
         messages = [m for m in (payload or {}).get("messages") or [] if isinstance(m, dict)]
         for m in messages:
             if f"Interaction-Id: {row.get('interaction_id')}" in str(m.get("body")):
                 return str(m.get("event_id") or ""), True
-        times = [t for t in (_when(m.get("ts")) for m in messages) if t]
+        times = [t for t in (message_time(m.get("ts")) for m in messages) if t]
         # A minute, because the room's clock isn't this one's.
         if asked and times and min(times) < asked - datetime.timedelta(minutes=1):
             return None, True
