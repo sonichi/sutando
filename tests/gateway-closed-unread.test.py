@@ -433,6 +433,11 @@ class ClosedUnread(unittest.TestCase):
         self.assertEqual(sum(ln.startswith("task:") for ln in text.splitlines()), 1)
         self.assertIsNone(activity_bus.trusted_cancel_target(text, note.name), "never read as a stop")
 
+    def test_a_secret_somebody_put_into_a_name_reaches_neither_the_record_nor_the_note(self):
+        self.close(self.served(sender_name="vault set KEY zqMadeUp1234567890", room_name="vault set KEY zqMadeUp0987654321"))
+        note, = self.notes()
+        self.assertNotIn("zqMadeUp", note.read_text() + RECORD.read_text())
+
     def test_every_reader_takes_the_note_for_the_bridges_own(self):
         self.close(self.served())
         note, = self.notes()
