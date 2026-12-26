@@ -107,6 +107,12 @@ marked expired is replaced; a copy with no sign-in or no account that can be tol
 card runs it once per data folder (copies only); the desktop runs it with `--retire`, which leaves in its own
 index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
+**An owner the profile has not confirmed is not remembered.** With no profile answer a desktop copy is filed
+by the identity the desktop kept beside it, which can name another organisation on the same email. Such a
+copy still counts as already held when that account is saved and working, but it is not remembered and
+`--retire` leaves its desktop entry, so the next run asks the profile again and files it under its own
+organisation. It never replaces a saved sign-in marked expired: it is reported in `left` with `retry: true`.
+
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
 dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).

@@ -612,6 +612,79 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual((gone.read(record), gone.read_who(record)), ({}, {}))
 
 
+class ClaudeUnconfirmedOwner(ClaudeBase):
+    """One email in two organisations, and the desktop's kept identity names the other one. With no profile
+    answer that identity is all there is: nothing is remembered from it, it replaces no expired sign-in, and
+    the next run, with the profile answering, files the sign-in under its own organisation."""
+
+    ORG_A = {"accountUuid": "0a0a0a0a-aaaa-4aaa-8aaa-0a0a0a0a0a0a", "emailAddress": "a@x.co",
+             "organizationUuid": "0b0b0b0b-bbbb-4bbb-8bbb-0b0b0b0b0b0b", "organizationName": "Org A"}
+    ORG_B = dict(ORG_A, organizationUuid="0c0c0c0c-cccc-4ccc-8ccc-0c0c0c0c0c0c", organizationName="Org B")
+    KA, KB = cs.account_digest(ORG_A), cs.account_digest(ORG_B)
+    D = "a" * 16
+
+    def setUp(self):
+        super().setUp()
+        cs._keep(self.ws, cs._index(self.ws), self.KB, cs._identity(self.ORG_B), oauth("b"))
+        # Org A's sign-in, beside details that still say Org B.
+        self.desktop(self.D, "a@x.co", oauth("a"), meta=self.ORG_B)
+
+    def seen(self):
+        path = self.ws.joinpath(*cs.DESKTOP_SEEN)
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def corrected(self):
+        """The next start, the profile answering: Org A's sign-in under Org A, Org B's as it was."""
+        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+        self.asked.clear()
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual(self.asked, [oauth("a")["accessToken"]], "asked again")
+        self.assertEqual((len(got["imported"]), got["left"]), (1, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA, self.KB})
+        self.assertEqual(json.loads(self.read_saved(self.KA)), oauth("a"))
+        self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"))
+        self.assertEqual(self.seen().get(self.D, {}).get("key"), None, "an added copy is found by its fingerprint")
+
+    def test_with_the_other_saved_and_working_it_is_not_remembered_or_retired_and_is_corrected_next_start(self):
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((got["imported"], got["duplicates"], got["left"], got["retired"]), ([], 1, [], 0))
+        self.assertEqual(self.seen(), {}, "nothing is remembered from an identity the profile did not confirm")
+        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {self.D}, "not retired")
+        self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"))
+        self.corrected()
+
+    def test_with_the_other_marked_expired_it_does_not_replace_it_and_is_corrected_next_start(self):
+        cs._mark_dead(self.ws, self.KB)
+        for _ in range(2):  # still no answer at a later start: the same
+            got = cs.import_desktop(self.ws, self.store)
+            self.assertEqual((got["imported"], [(x["key"], x["retry"]) for x in got["left"]]), ([], [(self.D, True)]))
+            self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"), "the expired sign-in is not replaced")
+            self.assertIs(cs._index(self.ws)[self.KB].get("dead"), True)
+            self.assertEqual(self.seen(), {})
+        self.corrected()
+        self.assertIs(cs._index(self.ws)[self.KB].get("dead"), True, "Org B is still expired")
+
+    def test_a_confirmed_sign_in_still_replaces_an_expired_one_and_is_remembered(self):
+        cs._mark_dead(self.ws, self.KB)
+        self.desktop("b" * 16, "a@x.co", oauth("b-new"), meta=self.ORG_B, proven=self.ORG_B)
+        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual(len(got["imported"]), 2)
+        self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b-new"))
+        self.assertNotIn("dead", cs._index(self.ws)[self.KB])
+
+    def test_a_removed_account_named_only_by_the_kept_identity_is_not_remembered_as_removed(self):
+        ok, words = cs.forget(self.ws, None, self.KB)
+        self.assertTrue(ok, words)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], got["forgotten"]), ([], 1))
+        self.assertEqual(self.seen(), {})
+        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((len(got["imported"]), got["forgotten"]), (1, 0))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA})
+
+
 class ClaudeRetire(ClaudeBase):
     """A desktop entry is retired only once the copy here that covers it reads back usable now."""
 
