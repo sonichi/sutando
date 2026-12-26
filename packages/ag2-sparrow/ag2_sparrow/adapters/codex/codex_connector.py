@@ -839,9 +839,7 @@ class Connector:
             log("model/list failed:", str(e)[:200])
             return False
         default = next((m.get("id") for m in offered if m.get("isDefault")), "")
-        # The model in use is the one a turn last ran on; a pending pick is not it yet.
-        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered],
-                         self.models.state().get("current") or self.args.model or default, default)
+        self.models.seen([(m.get("id"), m.get("displayName")) for m in offered], self.args.model or default)
         return True
 
     def list_at_start(self) -> None:
@@ -912,7 +910,10 @@ class Connector:
         if status == "completed":
             self.models.ran_without(self.model_used(), room if owner and dm else None)
         wanted = self.models.wanted()
-        before = str(self.models.state().get("current") or "")
+        before = self.models.observed()
+        if not before and self.rerouted and status == "completed":
+            before = self.rerouted      # the first model any turn was seen to run on
+            self.models.ran_on(before)
         took = bool(wanted) and status == "completed" and not (self.rerouted and self.rerouted != wanted)
         ran = wanted if took else (before if before != wanted else "")
         return self.models.tell(not self.models.unverified(), ran, room, may_fail=owner)
@@ -1630,7 +1631,7 @@ class Connector:
         try:
             if not self.list_models():
                 return False
-            refused = str(self.turn_ran_on or self.models.state().get("current") or "")
+            refused = str(self.turn_ran_on or self.model_used() or self.models.observed())
             # The refused pick is dropped: it is not passed again, nor shown as the model in use.
             self.models.save(wanted="", confirmed="", told="", refused=refused or model_switch.REFUSED_UNNAMED,
                              held=task_id, held_room=room, held_at=time.time())

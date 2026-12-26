@@ -1167,6 +1167,25 @@ class PickGoneTest(CardWorld, unittest.TestCase):
                 self.assertIn("ran=" + runs, self.serve("task-" + runs, "[[ran]] hi", channel="!r:s.space", kind="room"))
                 self.assertEqual((self.page()["current"], self.posted("$none")), (runs, []))
 
+    def test_a_model_no_turn_was_seen_to_run_on_is_never_shown_as_the_one_in_use(self):
+        # Nothing saved; the guess an earlier version saved; and --model.
+        for n, (saved, extra, expected) in enumerate((({}, (), "Stub Model"), ({"current": "gpt-5.5"}, (), "Stub Model"),
+                                                      ({}, ("--model", "gpt-6-sol"), "Stub Large"))):
+            with self.subTest(saved=saved, extra=extra):
+                (self.work / "state").mkdir(parents=True, exist_ok=True)
+                (self.work / "state" / cc.SHARED_THREAD).unlink(missing_ok=True)
+                (self.work / "state" / "model.json").write_text(json.dumps(saved))
+                self.serve("task-ask-%d" % n, "/model", extra=extra)
+                text = self.posted("$a%d" % n)[0][1]["text"]
+                self.assertTrue(text.startswith("Expected model: %s." % expected), text)
+                self.assertNotIn("using", text)
+                self.assertEqual((self.page()["current"], self.page()["expected"]),
+                                 (None, "gpt-6-sol" if extra else "gpt-5.6-sol"))
+                self.serve("task-turn-%d" % n, "hi", extra=extra)
+                self.serve("task-after-%d" % n, "/model", extra=extra)
+                self.assertTrue(self.posted("$b%d" % n)[-1][1]["text"].startswith("Now using %s." % expected))
+                self.assertNotIn("expected", self.page())
+
     def test_a_notice_already_owed_is_kept_when_the_pick_goes(self):
         c, _ = self.served([[{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]], {})
         c.models.save(untold=[{"picked": "x", "key": "k", "at": 1}], asked_in=self.DM)
@@ -1246,6 +1265,8 @@ class PickGoneTest(CardWorld, unittest.TestCase):
 
 
 class ModelCardTest(CardWorld, unittest.TestCase):
+    EXPECTED = "Expected model: Stub Model. The one in use is known after your next message."
+
     """The owner's model card (model_switch): asked for in their DM, tapped, and confirmed there."""
 
     def state(self):
@@ -1266,7 +1287,7 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         ((room, card),) = self.posted()
         self.assertEqual((room, card["state"], [b["label"] for b in card["buttons"]]),
                          (self.DM, "pending", ["Stub Model", "Stub Large", "Stub Broken", "Stub Moved", "Stub 5", "Stub 6"]))
-        self.assertEqual(card["text"], "Now using Stub Model. Also: Stub 7, Stub 8, Stub New (send /model and the name).")
+        self.assertEqual(card["text"], self.EXPECTED + " Also: Stub 7, Stub 8, Stub New (send /model and the name).")
         said = card["buttons"][1]["reply"]
         self.assertEqual(self.serve("task-2", said, reply_to="$card1", click=said), "[no-send] the model card answers\n")
         self.assertEqual((self.state()["wanted"], metrics(self.work)[-1]["card"]), ("gpt-6-sol", "model-picked"))
@@ -1314,7 +1335,7 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         self.assertEqual(metrics(self.work)[-1]["model_switch"], "not-switched")
         ((room, card),) = self.posted("$card3")
         self.assertEqual((room, card["state"], card["text"]),
-                         (self.DM, "error", "I could not switch to Stub Broken. I'm still using Stub Model. Send /model "
+                         (self.DM, "error", "I could not switch to Stub Broken. I'm still using my default model. Send /model "
                                             "to try again."))
         self.assertEqual(self.state()["wanted"], "")
         self.assertNotIn("model=", self.serve("task-4", "again"), "no pick of the owner's took: Codex's own model")
@@ -1652,11 +1673,11 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         self.pick("Stub Broken")
         ((_, coming),) = self.posted("$card2")
         self.assertIn("Switching to Stub Broken on your next message", coming["text"])
-        # Reopened before any turn: the model in use is still Codex's own, and the pick is pending.
+        # Reopened before any turn: no model was seen in use, so one is only expected, and the pick is pending.
         self.assertEqual(self.serve("task-again", "/model"), "[no-send] the model card answers\n")
         ((_, menu),) = self.posted("$card3")
-        self.assertTrue(menu["text"].startswith("Now using Stub Model. Pending: Stub Broken, on your next message."))
-        self.assertEqual(self.state()["current"], "gpt-5.6-sol")
+        self.assertTrue(menu["text"].startswith(self.EXPECTED + " Pending: Stub Broken, on your next message."))
+        self.assertEqual(self.state()["current"], "")
         said = next(b["reply"] for b in menu["buttons"] if b["label"] == "Stub Broken")
         self.assertEqual(self.serve("task-repeat", said, reply_to="$card3", click=said), "[no-send] the model card answers\n")
         ((_, still),) = self.posted("$card4")
@@ -1664,7 +1685,7 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         self.assertIn("Switching to Stub Broken on your next message", still["text"])
         self.serve("task-turn", "hello")
         ((_, failed),) = self.posted("$card5")
-        self.assertEqual(failed["text"], "I could not switch to Stub Broken. I'm still using Stub Model. Send /model "
+        self.assertEqual(failed["text"], "I could not switch to Stub Broken. I'm still using my default model. Send /model "
                                          "to try again.")
         # A switch that took is the model in use from then on, and stays so when a later pick fails.
         self.pick("Stub Large", "$card6")
@@ -1684,7 +1705,7 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         with mock.patch.object(model_switch.connector_cards, "queue", side_effect=OSError("disk full")):
             c, _ = self.connector()
             self.assertEqual(c.models.tell(True, "gpt-5.6-sol"), "untold")
-        self.assertEqual((self.state()["wanted"], self.state()["current"]), ("", "gpt-5.6-sol"), "the refused pick is dropped")
+        self.assertEqual((self.state()["wanted"], self.state()["current"]), ("", ""), "the refused pick is dropped")
         self.assertNotIn("model=", self.serve("task-3", "hello"), "the refused switch is not asked for again")
         ((_, card),) = self.posted("$card3")
         self.assertEqual((card["state"], metrics(self.work)[-1]["model_switch"]), ("error", "not-switched"))

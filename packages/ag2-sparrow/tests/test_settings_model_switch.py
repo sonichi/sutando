@@ -133,7 +133,7 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[0], 1)
         self.assertEqual(codex_t.run_connector(self.work, once=0), 0)      # started, no turn and no card
         rc, shown = page(codex_cli.main, self.work)
-        self.assertEqual((rc, shown["current"]), (0, "gpt-5.6-sol"))
+        self.assertEqual((rc, shown["current"], shown["expected"]), (0, None, "gpt-5.6-sol"), "no turn has run yet")
         ids = [m["id"] for m in shown["available"]]
         self.assertIn("gpt-99.3-nova", ids, "a model newer than this connector")
         self.assertNotIn("gpt-6-hidden", ids)
@@ -173,7 +173,7 @@ class CodexTest(unittest.TestCase):
     def test_the_next_owner_and_collaborator_turns_carry_the_page_pick(self):
         self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
         rc, shown = page(codex_cli.main, self.work, "--set", "gpt-6-sol")
-        self.assertEqual((rc, shown["pending"], shown["current"]), (0, "gpt-6-sol", "gpt-5.6-sol"))
+        self.assertEqual((rc, shown["pending"], shown["current"]), (0, "gpt-6-sol", None))
         owner = "id: task-t1\ntimestamp: 2026-11-14T00:00:00Z\nsource: ag2space\nchannel_id: !room:s.space\n" \
                 "access_tier: owner\ntask: hello\n"
         self.assertIn("model=gpt-6-sol", self.turn("task-t1", owner), "turn/start carries the pick")

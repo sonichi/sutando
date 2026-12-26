@@ -11,6 +11,8 @@ from ... import card_ask, card_words, model_switch
 WORDS_MAX = 60
 LISTED_FOR = "listed_for"     # the fingerprint of the account the saved list was read for
 GONE = "gone"                 # the owner's pick while it cannot be used: {"id", "why", "told"}
+EXPECTED = "Expected model: %s. The one in use is known after your next message."
+NOT_SEEN = "The model in use is known after your next message."
 UNLISTED, UNCHECKED = "not offered now", "not checked"
 _TAIL = re.compile(r"(?:[\s,]*(?:models?|模型|please|pls|now|吧|一下))*[\s.!?。！？]*$", re.I)
 _VERSION = re.compile(r"\d+(?:\.\d+)*")
@@ -27,7 +29,8 @@ def read_for(state: dict, account) -> bool:
 
 
 class CodexModels(model_switch.ModelSwitch):
-    """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for."""
+    """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for.
+    The saved `current` is a model a turn was seen to run on, else ''; `default` is the one expected with no pick."""
 
     def __init__(self, *args, account, **kwargs):
         super().__init__(*args, **kwargs)
@@ -40,11 +43,19 @@ class CodexModels(model_switch.ModelSwitch):
         """Another account's list is not shown on the settings page either."""
         if self.state().get("available") and not self.current_list():
             self.save(available=[])
+        if str(self.state().get("current") or "") != self.observed():
+            self.save(current="")
 
-    def seen(self, offered, current, default=""):
+    def observed(self) -> str:
+        """The saved model in use, if a turn was seen to run on it: an earlier version saved its guess there too."""
+        state = self.state()
+        current = str(state.get("current") or "")
+        return current if current in (state.get("observed"), self._pick(state)) else ""
+
+    def seen(self, offered, default=""):
         if not self.current_list():
             self.save(**{"available": [], LISTED_FOR: self.account()})
-        super().seen(offered, current)
+        super().seen(offered, self.observed())
         if str(self.state().get("default") or "") != str(default or ""):
             self.save(default=str(default or ""))
         self._back()
@@ -118,13 +129,18 @@ class CodexModels(model_switch.ModelSwitch):
                 again.update(wanted=gone["id"], told="")
         self.save(**{GONE: None}, **again)
 
+    def ran_on(self, ran: str) -> None:
+        state = self.state()
+        if (state.get("current"), state.get("observed")) != (ran, ran):
+            self.save(current=ran, observed=ran)
+
     def ran_without(self, ran: str, dm=None) -> None:
         """After a turn that ran on no pick: `ran`, the model Codex reports, is the one in use. For a pick that
         could not be used one notice is owed (`tell` sends it). `dm`: this turn's room when it is the owner's DM."""
         if self.wanted():       # `tell` says what came of it
             return
-        if (ran or self.missing()) and self.state().get("current") != ran:
-            self.save(current=ran)
+        if ran or self.missing():
+            self.ran_on(ran)
         if not self.missing():
             return
         self._mark(UNLISTED if self._listed() else UNCHECKED)
@@ -149,11 +165,11 @@ class CodexModels(model_switch.ModelSwitch):
         return "info", "Model: %s isn't available now" % name, text + " Your pick is kept. Send /model to choose another.", ""
 
     def in_use(self, state: dict, names: dict) -> str:
-        pick, now = self.missing(), str(state.get("current") or "")
+        pick, now, default = self.missing(), self.observed(), str(state.get("default") or "")
+        said = super().in_use(state, names) if now and now != pick else ""
         if not pick:
-            return super().in_use(state, names)
-        lead = "" if now == pick else super().in_use(state, names) + " "
-        return lead + "Your pick, %s, isn't available now." % self.display(names, pick)
+            return said or (EXPECTED % self.display(names, default) if default else NOT_SEEN)
+        return (said and said + " ") + "Your pick, %s, isn't available now." % self.display(names, pick)
 
     def wanted(self) -> "str | None":
         """The pick, only while Codex lists it: a saved id it does not offer is never put on a turn."""

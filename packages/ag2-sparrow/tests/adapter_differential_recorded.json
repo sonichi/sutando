@@ -141,7 +141,7 @@
    "state": {
     "app-server-stub.stderr": "",
     "done": "task-1700000000001\ntask-1700000000002\ntask-1700000000003\ntask-1700000000004\n",
-    "live-view.log": "\n── <hh:mm:ss> owner, owner ──\n> first owner task\nSTUB echo: Sutando task task-1700000000001 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=False cwd=<base>/basic] room=!room:ag2.space from=your owner tier=owner\n── turn completed ──\n\n── <hh:mm:ss> guest, restricted ──\n> a guest task\nSTUB echo: Sutando task task-1700000000002 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=None ephemeral=True cwd=<tmp>]\n── turn completed ──\n\n── <hh:mm:ss> owner, owner ──\n> no room here\nSTUB echo: Sutando task task-1700000000003 (source=ag2space, channel_id=?, access_tier=owne [sandbox=read-only ephemeral=False cwd=<base>/basic] room=task:task-1700000000003 from=your owner tier=owner\n── turn completed ──\n\n── <hh:mm:ss> owner, owner ──\n> second owner task\nSTUB echo: Sutando task task-1700000000004 (source=ag2space, channel_id=!other:ag2.space, a [sandbox=read-only ephemeral=False cwd=<base>/basic] room=!other:ag2.space from=your owner tier=owner\n── turn completed ──\n",
+    "live-view.log": "\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> first owner task\nSTUB echo: Sutando task task-1700000000001 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=False cwd=<base>/basic] room=!room:ag2.space from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n\n\u2500\u2500 <hh:mm:ss> guest, restricted \u2500\u2500\n> a guest task\nSTUB echo: Sutando task task-1700000000002 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=None ephemeral=True cwd=<tmp>]\n\u2500\u2500 turn completed \u2500\u2500\n\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> no room here\nSTUB echo: Sutando task task-1700000000003 (source=ag2space, channel_id=?, access_tier=owne [sandbox=read-only ephemeral=False cwd=<base>/basic] room=task:task-1700000000003 from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> second owner task\nSTUB echo: Sutando task task-1700000000004 (source=ag2space, channel_id=!other:ag2.space, a [sandbox=read-only ephemeral=False cwd=<base>/basic] room=!other:ag2.space from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n",
     "metrics.jsonl": [
      {
       "chars": 212,
@@ -230,7 +230,8 @@
      ],
      "current": "gpt-5.6-sol",
      "default": "gpt-5.6-sol",
-     "listed_for": "6e340b9cffb37a98"
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
     }
    }
   },
@@ -291,7 +292,7 @@
    "state": {
     "app-server-stub.stderr": "",
     "done": "task-1700000000004\n",
-    "live-view.log": "\n── <hh:mm:ss> owner, owner ──\n> second owner task\nSTUB echo: Sutando task task-1700000000004 (source=ag2space, channel_id=!other:ag2.space, a [sandbox=read-only ephemeral=False cwd=<base>/pre-existing result] room=!other:ag2.space from=your owner tier=owner\n── turn completed ──\n",
+    "live-view.log": "\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> second owner task\nSTUB echo: Sutando task task-1700000000004 (source=ag2space, channel_id=!other:ag2.space, a [sandbox=read-only ephemeral=False cwd=<base>/pre-existing result] room=!other:ag2.space from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n",
     "metrics.jsonl": [
      {
       "chars": 227,
@@ -347,7 +348,8 @@
      ],
      "current": "gpt-5.6-sol",
      "default": "gpt-5.6-sol",
-     "listed_for": "6e340b9cffb37a98"
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
     }
    }
   },
@@ -453,7 +455,7 @@
    "state": {
     "app-server-stub.stderr": "",
     "done": "task-1700000000001\ntask-1700000000005\n",
-    "live-view.log": "\n── <hh:mm:ss> owner, owner ──\n> first owner task\nSTUB echo: Sutando task task-1700000000001 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=False cwd=<base>/restart] room=!room:ag2.space from=your owner tier=owner\n── turn completed ──\n\n── <hh:mm:ss> owner, owner ──\n> a follow-up in the same room\nSTUB echo: Sutando task task-1700000000005 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=None cwd=<base>/restart] room=!room:ag2.space from=your owner tier=owner\n── turn completed ──\n",
+    "live-view.log": "\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> first owner task\nSTUB echo: Sutando task task-1700000000001 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=False cwd=<base>/restart] room=!room:ag2.space from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> a follow-up in the same room\nSTUB echo: Sutando task task-1700000000005 (source=ag2space, channel_id=!room:ag2.space, ac [sandbox=read-only ephemeral=None cwd=<base>/restart] room=!room:ag2.space from=your owner tier=owner\n\u2500\u2500 turn completed \u2500\u2500\n",
     "metrics.jsonl": [
      {
       "chars": 214,
@@ -520,7 +522,8 @@
      ],
      "current": "gpt-5.6-sol",
      "default": "gpt-5.6-sol",
-     "listed_for": "6e340b9cffb37a98"
+     "listed_for": "6e340b9cffb37a98",
+     "observed": "gpt-5.6-sol"
     }
    }
   },
@@ -587,7 +590,7 @@
    "state": {
     "app-server-stub.stderr": "",
     "done": "task-1700000000006\n",
-    "live-view.log": "\n── <hh:mm:ss> owner, owner ──\n> [[stall]] slow\n── turn timeout ──\n",
+    "live-view.log": "\n\u2500\u2500 <hh:mm:ss> owner, owner \u2500\u2500\n> [[stall]] slow\n\u2500\u2500 turn timeout \u2500\u2500\n",
     "metrics.jsonl": [
      {
       "chars": 64,
@@ -641,7 +644,7 @@
        "name": "Stub New"
       }
      ],
-     "current": "gpt-5.6-sol",
+     "current": "",
      "default": "gpt-5.6-sol",
      "listed_for": "6e340b9cffb37a98"
     }
@@ -649,7 +652,7 @@
   }
  },
  "merge_base": "e36e6fb7c391580dedce73908b5d090a95137aa4",
- "recorded_because": "lock refusal text changed by the single-flock contract (lock note v6 §1.2 lines); chars compared by value; routine and Codex behaviour otherwise unchanged",
+ "recorded_because": "lock refusal text changed by the single-flock contract (lock note v6 \u00a71.2 lines); chars compared by value; routine and Codex behaviour otherwise unchanged",
  "routine": {
   "429 then ok": {
    "provider": [
