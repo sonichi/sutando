@@ -134,6 +134,15 @@ class Parts(unittest.TestCase):
             texts, withheld, _still = vault_turns.clean_turns(turns([text, "> It stores something.", "call Bob on 5550100", DENTIST]))
             self.assertEqual((texts[2:], any(withheld), _still), (["call Bob on 5550100", DENTIST], False, False), text)
 
+    def test_a_question_about_the_command_keeps_the_later_turns_when_the_call_is_read_as_one_text(self):
+        for asked in ("what does vault set do?", "how does `vault set KEY` work?"):
+            said = [asked, "> It stores a secret in the Keychain.", DENTIST, "> Done, on 12 May at 3:30.", "Thanks"]
+            texts, withheld, _still = vault_turns.clean_turns(turns(said))
+            self.assertEqual((texts, any(withheld)), ([line[2:] if line.startswith("> ") else line for line in said], False))
+            joined = "\n".join(f"{role}: {text}" for (role, _), text in zip([("assistant" if x.startswith("> ") else "user", x) for x in said], texts))
+            self.assertEqual(clean_vault(joined), joined)
+            self.assertNotIn(MARK, clean_vault(f"{joined}\nuser: KEY zqhunter2"), "a name and a value said later still go")
+
     def test_only_the_users_turns_are_withheld_and_a_call_may_end_while_waiting(self):
         said = turns(["vault set KEY", "> What is the value?"])
         texts, withheld, still = vault_turns.clean_turns(said)
