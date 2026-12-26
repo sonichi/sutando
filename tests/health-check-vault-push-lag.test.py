@@ -294,6 +294,7 @@ class VaultPushLag(unittest.TestCase):
         self.fetched(hours=72)
         got = self.run_check(SHIPPED)
         self.assertEqual((got["status"], "no download was seen for 3d" in got["detail"]), ("warn", True))
+        self.assertIn(f"remove the sync-workspace entry from {self.ws / 'hosts' / 'me' / 'crons.json'}", got["detail"])
         self.assertEqual(self.run_check(OFF)["status"], "ok")
         self.declare({"name": "sync-workspace", "disabled": True})
         self.assertEqual(self.run_check(SHIPPED)["status"], "ok")

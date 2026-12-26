@@ -3016,8 +3016,8 @@ def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
     except OSError:
         seen = "at all"
     return ("warn", f"backup is scheduled in this computer's cron list, but no download was seen {seen}, so it has "
-                    f"probably stopped; run bash scripts/sync-workspace.sh to see. If that is intended, pause or "
-                    f"remove the sync-workspace entry")
+                    f"probably stopped; run bash scripts/sync-workspace.sh to see. If no backup is wanted here, "
+                    f"remove the sync-workspace entry from {WORKSPACE_DIR / 'hosts' / _host_label() / 'crons.json'}")
 
 
 def _vault_push_problem() -> "str | None":
