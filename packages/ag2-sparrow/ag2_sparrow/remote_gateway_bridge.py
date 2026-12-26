@@ -6949,17 +6949,18 @@ def _post_task_beats(inflight: "set[str]", force: bool = False) -> None:
     if _ATTEMPTS.unowned() and _ATTEMPTS.take_ownership():
         _log("attempt ledger: ownership taken — attempts are recorded and served again")
     _settle_ledger(inflight)
-    wire = {_broker_tid(t) for t in inflight}
+    wire, dropped = {_broker_tid(t) for t in inflight}, []
     for wire_tid in sorted(wire):
         with _ATTEMPTS.transition(wire_tid) as t:   # each reads the record, acts, then writes it
             _resolve_stop(t)
             _want_cancel_ack(t)
-            dropped = _watch_dispatch(t)
+            dropped.append(_watch_dispatch(t))
         _drive_cancel_acks(wire_tid)
-        if dropped:
-            _tell_dropped(*dropped)
     for err in _send_task_beats(wire):
         _fence_attempt(err["task_id"], err)
+    read_by = time.monotonic() + stalled_ask.READ_S     # after the beats, and one limit for all: polling waits for it
+    for run in filter(None, dropped):
+        _tell_dropped(*run, deadline=read_by)
 
 
 def _send_task_beats(wire_tids) -> list:
@@ -7026,12 +7027,12 @@ def _queued_headers(tid: str) -> dict:
     return _headers_of(text)
 
 
-def _messages_back_to(room: str, ask: str) -> "list | None":
+def _messages_back_to(room: str, ask: str, deadline: float) -> "list | None":
     """The room's messages from now back to `ask`, or None when it is not within reach or a page is unusable."""
     found, before = [], ""
     for _ in range(stalled_ask.PAGES):
         page = _req("GET", f"/v1/rooms/{urllib.parse.quote(room, safe='')}/messages?limit={stalled_ask.PAGE}"
-                    + (f"&before={urllib.parse.quote(before, safe='')}" if before else ""), timeout=10)
+                    + (f"&before={urllib.parse.quote(before, safe='')}" if before else ""), timeout=10, deadline=deadline)
         messages = page.get("messages") if isinstance(page, dict) else None
         if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
             return None
@@ -7044,7 +7045,7 @@ def _messages_back_to(room: str, ask: str) -> "list | None":
     return None
 
 
-def _tell_dropped(tid: str, headers: dict) -> None:
+def _tell_dropped(tid: str, headers: dict, deadline: float) -> None:
     """Say on the ask that it has no final answer, once and best effort: a room that cannot be read, or
     one where the agent may have answered already, gets no line. The gateway posts no failed result's
     text, so the line is a message of its own."""
@@ -7053,7 +7054,7 @@ def _tell_dropped(tid: str, headers: dict) -> None:
     if not (stalled_ask.owes_line(headers) and root and (_MATRIX_ROOM_RE.match(room) or is_bare_room(room))):
         return
     try:
-        messages = _messages_back_to(room, ask)
+        messages = _messages_back_to(room, ask, deadline)
     except (OSError, ValueError, http.client.HTTPException) as e:
         _log(f"task {tid}: its room could not be read ({diagnostics.describe(e)}) — the asker is not told")
         return

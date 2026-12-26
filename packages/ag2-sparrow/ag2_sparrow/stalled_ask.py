@@ -6,6 +6,7 @@ from __future__ import annotations
 
 LINE = "I took this up but have no final answer on record. If you're still missing something, please ask again."
 PAGE, PAGES = 200, 5        # how far back the ask is looked for: a stall is noticed up to two hours late
+READ_S = 15                   # for every room read in one pass, however many asks were dropped
 
 
 def owes_line(headers: dict) -> bool:
@@ -37,8 +38,9 @@ def _conversation(messages: list, ask: str, root: "str | None") -> set:
 
 def said_nothing_since(messages, me: str, ask: str, root: "str | None", dm: bool) -> bool:
     """True only when the messages hold the ask and nothing of the agent's after it that could be its answer.
-    In a DM any post could be. In a room, any but one plainly elsewhere: joined to another conversation, to
-    messages that are all here, and not to something the asker wrote since."""
+    In a DM any post could be. In a room, any but one plainly elsewhere: in another conversation, where what it
+    replies to is here to be read (a thread that began before these messages is another), and not an answer to
+    something the asker wrote since."""
     if not (me and ask and isinstance(messages, list) and all(isinstance(m, dict) for m in messages)):
         return False
     if any(type(m.get("ts")) not in (int, float) for m in messages):

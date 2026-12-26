@@ -39,10 +39,11 @@ def _http(code, body):
 
 class FakeGateway:
     def __init__(self, **answers):
-        self.calls, self.answers, self.ops = [], answers, []
+        self.calls, self.answers, self.ops, self.deadlines = [], answers, [], []
 
     def __call__(self, method, path, payload=None, timeout=None, **k):
         gw.task_attempts.assert_unlocked(f"{method} {path}")      # no provider call inside a transition
+        self.deadlines.append(k.get("deadline"))
         self.calls.append((method, path, payload))
         self.ops.append(k.get("operation_id"))
         ans = self.answers.get(path.split("?")[0])
@@ -2169,6 +2170,29 @@ class Hooks(unittest.TestCase):
         endless = lambda _payload: {"messages": [noise], "cursor": "c"}
         self.assertIsNone(self.dropped("task-drop-beyond", answer=endless, **room))
         self.assertEqual(len(self.reads), gw.stalled_ask.PAGES, "it stops looking")
+
+    def test_dropped_asks_are_read_after_the_beats_and_all_within_one_limit(self):
+        mock.patch.object(gw, "_reenroll_identity", return_value="@me:x").start()
+        tids, live = ["task-drop-one", "task-drop-two"], "task-drop-live"
+        for tid in (*tids, live):
+            fake, clock = self.held_in_queue(tid, **{**self.ASK, "source_message_id": f"$ask-{tid}"})
+        fake.answers["/v1/rooms/%21r%3Ax/messages"] = {
+            "messages": [self.msg(f"$ask-{tid}", 100, "@o:x") for tid in tids]}
+        clock[0] += 12
+        for tid in tids:
+            self.row(tid, clock[0], "processing")
+        clock[0] += gw.task_attempts.STALLED_S
+        self.row(live, clock[0], "processing")
+        fake.calls.clear(), fake.deadlines.clear()
+        gw._post_task_beats({*tids, live}, force=True)
+        self.addCleanup(lambda: [(gw.RESULTS_DIR / f"proactive-dropped-{t}.txt").unlink(missing_ok=True) for t in tids])
+        paths = [c[1].split("?")[0] for c in fake.calls]
+        reads = [i for i, p in enumerate(paths) if p.endswith("/messages")]
+        self.assertEqual(len(reads), 2)
+        self.assertLess(paths.index(gw.task_attempts.TASK_HEARTBEAT_PATH), reads[0], "the live task beats first")
+        limits = {fake.deadlines[i] for i in reads}
+        self.assertEqual(len(limits), 1, "one limit for every read")
+        self.assertLessEqual(limits.pop() - time.monotonic(), gw.stalled_ask.READ_S)
 
     def test_a_workers_dropped_ask_is_told_by_that_workers_bridge_alone(self):
         import worker_lane
