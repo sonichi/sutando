@@ -170,6 +170,8 @@ class HostSeams(unittest.TestCase):
     def test_a_pane_that_cannot_be_read_gets_no_key(self):
         ok, sent, _ = self._send("Enter", pane="")
         self.assertEqual((ok, sent), (False, []))
+        ok, sent, _ = self._send(self.LINE, pane="")
+        self.assertEqual((ok, sent), (None, []), "nothing of the line went")
         ok, sent, _ = self._send("Enter", on_probe=lambda hold: 1 / 0)
         self.assertEqual((ok, sent), (False, []))
 

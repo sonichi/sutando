@@ -469,6 +469,22 @@ class Free(Base):
                 self.assertEqual((len(run.asked), cleared.called), (1, not ours), "125: the menu may still come up, and it is ours")
                 self.assertEqual("/model may still stand in its input box" in memo["note"], code != 1, memo["note"])
 
+    def test_a_sender_that_cannot_run_and_one_that_never_ends(self):
+        """No bash: nothing was typed. No end within its time: nobody knows, and the menu may still come up."""
+        for broken, ours in ((OSError("no bash"), False), (subprocess.TimeoutExpired("x", 60), True)):
+            with self.subTest(broken=broken):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+
+                class Broken(Runner):
+                    def __call__(self, argv, **kw):
+                        if argv[1].endswith("tmux-send-line.sh"):
+                            raise broken
+                        return super().__call__(argv, **kw)
+                memo = {}
+                with mock.patch.object(las.self_opened_gate, "clear") as cleared:
+                    self.step(memo, Broken())
+                self.assertEqual((cleared.called, "/model may still stand" in memo["note"]), (not ours, ours), memo["note"])
+
     def test_an_open_question_is_not_told_as_a_screen_nobody_could_read(self):
         run, memo = Runner(ask=11), {"mine": True}      # its menu had taken the refusal off the screen, so no card follows
         for i in range(las.TRIES):

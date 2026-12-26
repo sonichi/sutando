@@ -305,6 +305,14 @@ def case_i2_the_owner_hears_of_a_refusal_once_a_day_and_not_at_night() -> list[s
         t = passes(1, t)
         if len(h.sent) != 2 or question not in h.sent[1]:
             fails.append(f"i2) another reason is another message, sent {h.sent}")
+        # A message that can't be sent is not counted as told.
+        h.refused, h.send_ok = "a third reason", False
+        t = passes(1, t)
+        h.send_ok, before = True, len(h.sent)
+        t = passes(1, t)
+        if len(h.sent) != before + 1:
+            fails.append(f"i2) what could not be sent is told later, once, sent {len(h.sent) - before}")
+        del h.sent[2:]
         h.refused = hc.NUDGE_BUSY
         t = passes(1, t)
         if len(h.sent) != 2:
@@ -504,6 +512,8 @@ def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
         said = hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(rc))
         if words not in str(said):
             fails.append(f"n) exit {rc!r} of the sender should say {words!r}, got {said!r}")
+    if hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="not:a name", runner=sender(0)) != hc._NUDGE_FAILED:
+        fails.append("n) a name that is no session's is a refusal, never an exception")
     # With nothing given, the socket comes from the live heartbeat and the session from the default.
     saved_ws, saved_session_env = hc.WORKSPACE_DIR, os.environ.pop("SUTANDO_TMUX_SESSION", None)
     try:
