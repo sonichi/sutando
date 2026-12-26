@@ -41,7 +41,7 @@ def test_archive_contents(pyz):
                    if n != "__main__.py" and not n.startswith("ag2_sparrow/"))
     assert not stray, f"pyz ships files outside the package: {stray}"
     assert not [n for n in names if "__pycache__" in n or n.endswith(".pyc")], names
-    assert "ag2_sparrow.remote_gateway_bridge" in zipfile.ZipFile(pyz).read("__main__.py").decode()
+    assert "ag2_sparrow.command" in zipfile.ZipFile(pyz).read("__main__.py").decode()
     assert pyz.read_bytes().startswith(b"#!/usr/bin/env python3\n")
     print(f"PASS pyz ships all {len(pkgs)} packages and {len(_sources())} modules, nothing else")
 
@@ -87,6 +87,13 @@ def test_smoke_cli(pyz):
     else:
         raise AssertionError("smoke_entry with no command did not exit")
     print("PASS smoke_entry CLI passes the pyz and refuses an empty command")
+    env = dict(smoke_entry.minimal_env(str(pyz.parent)), PYTHONPATH=str(pyz))
+    argv = subprocess.run([sys.executable, "-c", "from ag2_sparrow.team_guardrail import CONFINED_CODEX_ARGV as a;"
+                           "print('\\0'.join(a))"], capture_output=True, text=True, env=env, check=True).stdout.strip()
+    with contextlib.redirect_stdout(out):
+        assert smoke_entry.main(["--confined-codex", *argv.split("\0")]) == 0
+    assert "starts" in out.getvalue(), out.getvalue()
+    print("PASS the confined runner starts from inside the pyz")
 
 
 if __name__ == "__main__":

@@ -75,6 +75,13 @@ class ModelSwitch:
         """A model's name as the card shows it: the runtime's own name for `mid`, else `mid` itself."""
         return names.get(mid) or mid or fallback
 
+    def current_name(self) -> str:
+        """The model in use as the card names it ("Now using …"), '' when none is known: what a sender who
+        is not the owner is told when they ask which model this agent runs on."""
+        state = self.state()
+        names = {m["id"]: m["name"] for m in self.offered(state)}
+        return self.display(names, str(state.get("current") or ""), "")
+
     def named_in(self, words: str) -> str:
         """The model the owner's own words name for a direct pick ("switch to haiku"), '' for none: the card
         desk then picks it as a tap would. A runtime opts in by overriding this."""
@@ -97,6 +104,10 @@ class ModelSwitch:
     def offered(self, state: dict) -> list:
         """The models a card offers: what the runtime listed, within the allowlist."""
         return [m for m in state.get("available") or [] if isinstance(m, dict) and self.ok(m.get("id"))]
+
+    def earlier(self) -> list:
+        """Choices of an earlier menu, no longer offered: a card posted with one still picks exactly it."""
+        return []
 
     def pending(self, state: dict) -> str:
         """A pick no turn has applied yet ('' when none): it is coming, not in use, and may yet be refused."""
@@ -203,12 +214,12 @@ class ModelSwitch:
             self.log("model card not built:", str(e)[:200])
             return None
 
-    def post(self, room, built, key: str = "", at_ns: int = 0, edit: str = "") -> bool:
+    def post(self, room, built, key: str = "", at_ns: int = 0, edit: str = "", below: bool = False) -> bool:
         if built is None or not self.usable():
             return False
         try:
             connector_cards.queue(self.bridge_state, str(room or ""), *built, key=key, at_ns=at_ns,
-                                  edit=edit if str(edit or "").startswith("$") else "")
+                                  edit=edit if str(edit or "").startswith("$") else "", below=below)
             return True
         except (OSError, ValueError) as e:
             self.log("model card not queued:", "%s: %s" % (type(e).__name__, e))
@@ -230,7 +241,7 @@ class ModelSwitch:
         """Answer a tap on a model card that no longer acts: a fresh card in its place when one can be
         shown, else the words."""
         fresh = bool(self.offered(state)) and self.post(sent.get("channel_id"), self.menu(state),
-                                                        edit=card_desk.tapped_event(sent))
+                                                        edit=card_desk.tapped_event(sent), below=True)
         self.publish(result_file, ANSWERED if fresh else self.quoted(EXPIRED_NO_CARD) + "\n")
         return "model-card-expired"
 
@@ -250,7 +261,7 @@ class ModelSwitch:
             return "model-unlisted"
         keys = (lambda m: (m["id"].lower(), m["name"].lower())) if by_name else (
             (lambda m: (model_verb(m["id"]),)) if by_verb else (lambda m: (m["id"],)))
-        ids = [m["id"] for m in self.offered(state) if picked in keys(m)]
+        ids = [m["id"] for m in self.offered(state) + (self.earlier() if by_verb else []) if picked in keys(m)]
         # One model per button: a verb that names none, or more than one, picks nothing.
         if len(ids) != 1 and (by_verb or not ids):
             self.publish(result_file, self.quoted(NOT_USABLE) + "\n")
@@ -263,7 +274,7 @@ class ModelSwitch:
             self.save(wanted=picked, asked_in=room, told="", card=tapped, refused="")
         same = outcome == "model-same"
         card = self.built(state, picked=picked, same=same)
-        self.publish(result_file, ANSWERED if self.post(room, card, edit=tapped)
+        self.publish(result_file, ANSWERED if self.post(room, card, edit=tapped, below=True)
                      else self.quoted(self.words(state, picked=picked, same=same)) + "\n")
         return outcome
 

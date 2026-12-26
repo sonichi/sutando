@@ -35,6 +35,11 @@ apply_claude_tmux_defaults() {
   command -v tmux > /dev/null 2>&1 || return 0
   tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" set-option -g mouse on 2>/dev/null || true
+  # Shift+Enter and OSC 8 links reach the pane only with these; an array option, so append once.
+  [ "$(tmux -S "$TMUX_SOCKET" show-options -sv extended-keys 2>/dev/null)" = off ] \
+    && { tmux -S "$TMUX_SOCKET" set-option -s extended-keys on 2>/dev/null || true; }
+  tmux -S "$TMUX_SOCKET" show-options -sv terminal-features 2>/dev/null | grep -qxF 'xterm*:extkeys:hyperlinks' \
+    || tmux -S "$TMUX_SOCKET" set-option -sa terminal-features 'xterm*:extkeys:hyperlinks' 2>/dev/null || true
   # Clear any stale model pin. `setenv -u` with no -t hits tmux's DEFAULT session,
   # which on a multi-session socket is not necessarily the caller's, so target each.
   tmux -S "$TMUX_SOCKET" setenv -gu SUTANDO_CORE_MODEL 2>/dev/null || true
@@ -162,96 +167,11 @@ resolve_claude_config_dir_and_seed() {
     if [ -n "$PY" ] && "$PY" -c 'import sys' > /dev/null 2>&1; then
       # No override: claude starts in this checkout, which a git repo makes Claude Code ask
       # about (2026-10-22: a PR checkout's core restarted into that prompt and sat there).
-      _ccd="$_ccd" _cwd="${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}" _home="$(cd "$HOME" 2>/dev/null && pwd -P)" _accept_bypass="${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" "$PY" - <<'PY' || echo "  ⚠ onboarding-seed skipped (non-fatal)"
-import json, os
-ccd = os.environ["_ccd"]
-target = os.path.join(ccd, ".claude.json")
-try:
-    cfg = json.load(open(target)) if os.path.exists(target) else {}
-    if not isinstance(cfg, dict):
-        cfg = {}
-except Exception:
-    cfg = {}
-glob = {}
-try:
-    with open(os.path.join(os.path.expanduser("~"), ".claude.json")) as f:
-        g = json.load(f)
-        if isinstance(g, dict):
-            glob = g
-except Exception:
-    pass
-changed = False
-chrome_seeded = False
-if cfg.get("hasCompletedOnboarding") is not True:
-    cfg["hasCompletedOnboarding"] = True
-    changed = True
-# Claude-in-Chrome onboarding seed: a session launched with --chrome shows a
-# "Claude in Chrome" acknowledgement prompt on first run in a fresh scoped
-# config, which --dangerously-skip-permissions does not bypass. Pre-accept it
-# the same way as hasCompletedOnboarding.
-if cfg.get("hasCompletedClaudeInChromeOnboarding") is not True:
-    cfg["hasCompletedClaudeInChromeOnboarding"] = True
-    changed = True
-    chrome_seeded = True
-if cfg.get("theme") is None and glob.get("theme") is not None:
-    cfg["theme"] = glob["theme"]
-    changed = True
-# Claude Code's "Flicker-free output" upsell shows until this counter reaches 3
-# (what "Not now" writes); a headless core cannot take the trial (P1-24).
-upsell_seeded = False
-if (cfg.get("fullscreenUpsellSeenCount") or 0) < 3:
-    cfg["fullscreenUpsellSeenCount"] = 3
-    changed = True
-    upsell_seeded = True
-# A detached session cannot answer a trust prompt: trust only its start dir and the
-# --add-dir home folder, by physical path (what getcwd() reports).
-trusted_dirs = []
-for d in dict.fromkeys(x for x in (os.environ.get("_cwd"), os.environ.get("_home")) if x):
-    projects = cfg.get("projects")
-    if not isinstance(projects, dict):
-        projects = cfg["projects"] = {}
-    entry = projects.get(d)
-    if not isinstance(entry, dict):
-        entry = projects[d] = {}
-    if entry.get("hasTrustDialogAccepted") is not True:
-        entry["hasTrustDialogAccepted"] = True
-        changed = True
-        trusted_dirs.append(d)
-# Dangerous-mode seed (env-gated, detached-only). A session launched with
-# --dangerously-skip-permissions shows a "Bypass Permissions mode / Yes, I
-# accept" prompt on first run in a fresh scoped config, which that flag does
-# NOT bypass — a detached no-TTY session hangs on it forever. Pre-accept by
-# seeding skipDangerousModePermissionPrompt in <ccd>/settings.json, gated on
-# the dedicated SUTANDO_ACCEPT_BYPASS_PERMISSIONS opt-in so only a caller that
-# explicitly asked for headless auto-accept gets it.
-if os.environ.get("_accept_bypass"):
-    settings_path = os.path.join(ccd, "settings.json")
-    try:
-        st = json.load(open(settings_path)) if os.path.exists(settings_path) else {}
-        if not isinstance(st, dict):
-            st = {}
-    except Exception:
-        st = {}
-    if st.get("skipDangerousModePermissionPrompt") is not True:
-        st["skipDangerousModePermissionPrompt"] = True
-        s_tmp = settings_path + ".tmp"
-        with open(s_tmp, "w") as f:
-            json.dump(st, f, indent=2)
-        os.replace(s_tmp, settings_path)
-        print("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
-if changed:
-    tmp = target + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, target)
-    print("  ✓ onboarding-seed: hasCompletedOnboarding set in .claude.json")
-    if chrome_seeded:
-        print("  ✓ chrome-seed: hasCompletedClaudeInChromeOnboarding set in .claude.json")
-    for d in trusted_dirs:
-        print("  ✓ trust-seed: hasTrustDialogAccepted set for %s" % d)
-    if upsell_seeded:
-        print("  ✓ upsell-seed: fullscreenUpsellSeenCount set in .claude.json")
-PY
+      _seed=("$PY" "$(dirname "${BASH_SOURCE[0]}")/seed_claude_config.py" --config-dir "$_ccd"
+             --trust-dir "${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}"
+             --trust-dir "$(cd "$HOME" 2>/dev/null && pwd -P)")
+      [ -z "${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" ] || _seed+=(--accept-bypass)
+      "${_seed[@]}" || echo "  ⚠ onboarding-seed skipped (non-fatal)"
     fi
   else
     _ccd_rc=$?
@@ -444,12 +364,67 @@ resolve_claude_credential_proxy() {
   fi
 }
 
+# 0 when nobody but this user or root can swap anything on path $1, by its real path: every folder up to /
+# is theirs, is closed to group and others or sticky, and has no macOS access rule letting anyone else write.
+dir_chain_is_private() {
+  local d me
+  d="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$d" ] || return 1
+  me="$(id -un)"
+  while :; do
+    [ -n "$(find "$d" -prune -type d \( -user "$(id -u)" -o -user 0 \) \( -perm -1000 -o ! -perm -020 ! -perm -002 \) 2>/dev/null)" ] || return 1
+    if [ "$(uname)" = Darwin ]; then
+      /bin/ls -lde "$d" 2>/dev/null | awk -v me="user:$me" '
+        /^ [0-9]+: / && / allow / && /add_file|add_subdirectory|delete|write|append|chown/ && $2 != me { bad = 1 }
+        END { exit (NR == 0 || bad) }' || return 1
+    fi
+    [ "$d" = / ] && return 0
+    d="$(dirname "$d")"
+  done
+}
+
+# Appends --plugin-dir for plugin folder $1 to SURFACE_ARGS, or returns 1 with one line on stderr.
+# Claude Code can refuse to start on a plugin path with a space, so such a folder goes in through a link.
+add_plugin_dir() {
+  local dir="$1" root="${HOME:-}/.cache/sutando/claude-plugins" target rest="" link base
+  case "$dir" in
+    *[[:space:]]*) ;;
+    *) SURFACE_ARGS+=(--plugin-dir "$dir"); return 0 ;;
+  esac
+  target="$dir"
+  # A plugin of this checkout keeps its place under it: our plugins find the repo from their own path.
+  for base in "$REPO" "$(cd "$REPO" 2>/dev/null && pwd -P)"; do
+    [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
+    case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
+  done
+  # The link decides which code Claude runs, so it lives only where nobody else can change it: checked
+  # on the nearest folder that exists before anything is made, and on the link folder itself after.
+  base="$root"
+  while [ ! -e "$base" ] && [ ! -L "$base" ]; do base="$(dirname "$base")"; done
+  if [ -d "$dir" ] && [ ! -L "$root" ] && dir_chain_is_private "$base" \
+     && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
+     && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
+     && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
+    link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
+    # `ln -f` removes before it creates, so a session starting beside this one can find the link gone.
+    for _ in 1 2 3 4 5; do
+      if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
+        SURFACE_ARGS+=(--plugin-dir "$link$rest")
+        return 0
+      fi
+      [ -e "$link" ] && [ ! -L "$link" ] && break
+      ln -sfn "$target" "$link" 2>/dev/null || sleep 0.1
+    done
+  fi
+  echo "  ⚠ plugin not loaded: no private path without spaces could be made for $dir" >&2
+  return 1
+}
+
 # Appends --plugin-dir for each enabled skill's Claude plugin to SURFACE_ARGS.
 # Reads REPO, PY.
 add_skill_claude_plugins() {
   declare -F skill_manifest_claude_plugins >/dev/null || return 0
   while IFS= read -r -d '' _plugin_dir; do
-    SURFACE_ARGS+=(--plugin-dir "$_plugin_dir")
+    add_plugin_dir "$_plugin_dir" || true
   done < <(skill_manifest_claude_plugins "$REPO" "$PY")
 }
 
@@ -500,7 +475,8 @@ add_task_watch_mod() {
     echo "task-watch Mod: Claude Code ${have:-unknown} is not at least ${min:-unknown}; this session keeps the Monitor watcher" >&2
     return 0
   fi
-  SURFACE_ARGS+=(--plugin-dir "$dir")
+  # Without its plugin the marker stays empty, so the session keeps the Monitor watcher.
+  add_plugin_dir "$dir" || return 0
   TASK_WATCH_MOD=1
 }
 
@@ -588,22 +564,161 @@ claude_cli_resolves() {
   return 1
 }
 
-# Creates a new tmux session running claude with the fully-assembled args, then
-# polls up to ~5s for it to actually come up (a `new-session` accepting the
-# command proves tmux liked it, not that the child process is alive). Reads
-# TMUX_SOCKET, SESSION, ENV_ARGS, CWD_ARGS, SURFACE_ARGS, SETTINGS_ARGS,
-# SESSION_ARGS, BOOT_PROMPT. Returns 0 if the session came up live, 1 otherwise
+# Sets SETUP_TOKEN_PREFIX to start claude with a fresh per-launch client secret, read from a one-time
+# 0600 file (never an argv), for a launch src/claude_setup_token.py finds eligible; empty otherwise.
+resolve_claude_setup_token_env() {
+  SETUP_TOKEN_PREFIX=()
+  SETUP_TOKEN_FILE=""
+  [ -r "$REPO/src/claude_setup_token.sh" ] || return 0
+  . "$REPO/src/claude_setup_token.sh"
+  claude_drop_setup_token_client
+  # A tmux server started from inside the core holds a secret globally; no pane may inherit it.
+  case "$(tmux -S "$TMUX_SOCKET" show-environment -g CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null)" in
+    "CLAUDE_CODE_OAUTH_TOKEN=$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"*)
+      tmux -S "$TMUX_SOCKET" set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null || true ;;
+  esac
+  # Test harnesses use the host's real workspace; they must not change the launch they inspect.
+  [ "${SUTANDO_TEST_MODE:-}" != 1 ] || return 0
+  { [ -n "${PY:-}" ] && [ -f "$REPO/src/claude_setup_token.py" ]; } || return 0
+  SETUP_TOKEN_FILE="$("$PY" "$REPO/src/claude_setup_token.py" client --session "$SESSION" \
+    --config-dir "${CLAUDE_CONFIG_DIR:-}" 2>/dev/null)" || SETUP_TOKEN_FILE=""
+  [ -n "$SETUP_TOKEN_FILE" ] && [ -f "$SETUP_TOKEN_FILE" ] || { SETUP_TOKEN_FILE=""; return 0; }
+  SETUP_TOKEN_PREFIX=("$REPO/src/agent/claude/cli/setup-token/claude" "$SETUP_TOKEN_FILE" "$SESSION")
+  echo "  ✓ Claude signs in through the credential proxy (an account's setup token, else its sign-in)"
+}
+
+# Sets CLAUDE_CMD, the claude command line built from the caller's globals. Call it once per start:
+# the setup-token file it names is read once.
+build_claude_cmd() {
+  resolve_claude_setup_token_env
+  CLAUDE_CMD=(${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"}
+    "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME"
+    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$BOOT_PROMPT")
+}
+
+# Creates the tmux session running claude, from the globals in the caller contract above.
+# Extra arguments run as further tmux commands in the same request.
+create_claude_session() {
+  claude_cli_resolves || return 1
+  build_claude_cmd
+  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
+    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}" "$@" || true
+}
+
+# create_claude_session, then polls up to ~5s for it to actually come up (a
+# `new-session` accepting the command proves tmux liked it, not that the child
+# process is alive). Returns 0 if the session came up live, 1 otherwise
 # (caller decides what that means — abort, retry, or a heal path).
 launch_claude_session() {
-  claude_cli_resolves || return 1
-  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
-    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" \
-    ${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
-    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} \
-    -- "$BOOT_PROMPT" || true
+  create_claude_session || return 1
   for _ in $(seq 1 25); do
     claude_named_session_running && return 0
     sleep 0.2
   done
+  return 1
+}
+
+# Starts claude in the existing pane $1, replacing what runs there. The pane is kept if claude
+# exits, so its last words can be read; claude_pane_settles ends that.
+respawn_claude_pane() {
+  build_claude_cmd
+  tmux -S "$TMUX_SOCKET" set-option -w -t "$1" remain-on-exit on 2>/dev/null || true
+  tmux -S "$TMUX_SOCKET" clear-history -t "$1" 2>/dev/null || true
+  tmux -S "$TMUX_SOCKET" respawn-pane -k -t "$1" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
+    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}"
+}
+
+# Reads a quit claude's screen on stdin and prints a fixed reason with the exit status $1. Nothing
+# from the screen is printed: it may hold a conversation or a local path.
+claude_quit_reason() {
+  local refusal
+  refusal="$(grep '^Not starting:')"
+  case "$refusal" in
+    *--plugin-dir*) printf 'plugin_dir_refused: Claude Code refused a plugin folder (exit %s)' "$1" ;;
+    ?*) printf 'start_refused: Claude Code refused to start (exit %s)' "$1" ;;
+    *) printf 'quit_at_start: Claude Code quit without a known reason (exit %s)' "$1" ;;
+  esac
+}
+
+# 0 when pane $1's command has exited, with the reason and its status in CLAUDE_QUIT.
+claude_pane_quit() {
+  local state i=0
+  while :; do
+    state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
+    case "$state" in "1 "*) ;; *) return 1 ;; esac
+    # tmux can miss the SIGCHLD that carries the exit status; a child of its own ending makes it look again.
+    [ "$state" = "1 " ] && [ "$i" -lt 20 ] || break
+    tmux -S "$TMUX_SOCKET" run-shell -b true 2>/dev/null || true
+    sleep 0.1; i=$((i + 1))
+  done
+  [ "$state" != "1 " ] || state="1 unknown"
+  CLAUDE_QUIT="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null | claude_quit_reason "${state#1 }")"
+}
+
+# Returns 0 once claude has been up in pane $1 for ~5s, so one that starts, prints why it will not
+# run and exits is not taken for a live session. Otherwise 1, with CLAUDE_QUIT set if it exited.
+claude_pane_settles() {
+  local seen="" i=0
+  CLAUDE_QUIT=""
+  while [ "$i" -lt 25 ]; do
+    [ -n "$1" ] && claude_pane_quit "$1" && return 1
+    if [ -z "$seen" ] && claude_named_session_running; then
+      [ -n "$1" ] || return 0
+      seen=1; i=0
+    fi
+    sleep 0.2; i=$((i + 1))
+  done
+  [ -n "$1" ] && tmux -S "$TMUX_SOCKET" set-option -wu -t "$1" remain-on-exit 2>/dev/null
+  # Read after the option is off: an exit just before that leaves a dead pane behind.
+  [ -n "$1" ] && claude_pane_quit "$1" && return 1
+  claude_named_session_running
+}
+
+# Drops every --plugin-dir from SURFACE_ARGS, and with it the task-watch Mod's marker, so the
+# session starts the Monitor watcher. Returns 1 when there was none to drop.
+drop_claude_plugins() {
+  local kept=() skip="" found="" arg
+  for arg in ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"}; do
+    if [ -n "$skip" ]; then skip=""; continue; fi
+    if [ "$arg" = --plugin-dir ]; then skip=1; found=1; continue; fi
+    kept+=("$arg")
+  done
+  [ -n "$found" ] || return 1
+  SURFACE_ARGS=(${kept[@]+"${kept[@]}"})
+  TASK_WATCH_MOD=""
+  export SUTANDO_TASK_WATCH_MOD=""
+  # The last -e for a name wins, over the earlier one and over what the session holds.
+  ENV_ARGS+=(-e "SUTANDO_TASK_WATCH_MOD=")
+  tmux -S "$TMUX_SOCKET" set-environment -t "=$SESSION" SUTANDO_TASK_WATCH_MOD "" 2>/dev/null || true
+}
+
+# Claude Code refuses a --session-id that already has a transcript, so a retry after a start
+# that got as far as writing one begins a new session. Only that pair goes: the model pin stays.
+drop_used_session_id() {
+  [ "${SESSION_ARGS[0]:-}" = --session-id ] || return 0
+  compgen -G "$CLAUDE_CONFIG_DIR/projects/*/${SESSION_ARGS[1]}.jsonl" >/dev/null || return 0
+  SESSION_ARGS=("${SESSION_ARGS[@]:2}")
+}
+
+# Waits for the claude just started in pane $1; one that quits at start is started exactly once more,
+# in the same pane, without plugins. Sets CLAUDE_LAUNCH_NOTE (retried) or CLAUDE_LAUNCH_FAILURE (returns 1).
+confirm_claude_or_retry_without_plugins() {
+  local first
+  CLAUDE_LAUNCH_NOTE=""
+  claude_pane_settles "$1" && return 0
+  [ -n "$CLAUDE_QUIT" ] || return 1
+  first="$CLAUDE_QUIT"
+  if drop_claude_plugins; then
+    echo "  ⚠ core quit at start: $first; starting it once more without plugins" >&2
+    drop_used_session_id
+    if respawn_claude_pane "$1" && claude_pane_settles "$1"; then
+      CLAUDE_LAUNCH_NOTE="core quit at start: $first; restarted without plugins"
+      return 0
+    fi
+    CLAUDE_LAUNCH_FAILURE="core quit at start: $first; without plugins: ${CLAUDE_QUIT:-did not come up}"
+  else
+    CLAUDE_LAUNCH_FAILURE="core quit at start: $first"
+  fi
+  tmux -S "$TMUX_SOCKET" kill-pane -t "$1" 2>/dev/null || true
   return 1
 }

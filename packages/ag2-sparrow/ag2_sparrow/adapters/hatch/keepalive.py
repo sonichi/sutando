@@ -12,28 +12,35 @@ keepawake line is under two intervals old, unknown while a task that has not run
 is that young, else abnormal (`keepawake-not-running`). A fresh keepawake line does not
 mask the hook: the row is also abnormal when the hook has not run in HOOK_STALE_S
 (`hook-not-running`), Sparrow runs but its gateway connection has been down over the
-listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`), or a held
-task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
+listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`)
+or past the hook's wake window (`task-overdue`), an answer waits in the outbox over DELIVERY_PENDING_S
+(`task-delivery-pending`), or a held task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
 or left the queue with no receipt (`task-held-line-unconfirmed`).
 `keepalive report` lists the log's gaps, and reads the lines of the earlier
 watchdog-and-probe pair too."""
 from __future__ import annotations
 
 import calendar
+import contextlib
 import datetime
+import hashlib
 import math
 import json
 import os
+import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from ... import _dirs, agent_identity, delivery_destination, diagnostics, task_hold, workspace_lock
+from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, installed_package,
+                 task_hold, workspace_lock)
 from ...persisted_number import bounded_number
-from . import cli as _cli, task_fields
+from . import cli as _cli, liveness, running_version, task_fields
 
 TASK, INTERVAL_MIN = "sparrow-keepawake", 15
 # Tasks an earlier install wrote; re-running install removes them.
@@ -43,7 +50,17 @@ STALE_S = 2 * INTERVAL_MIN * 60
 NOT_RUNNING = "keepawake-not-running"
 HOOK_NOT_RUNNING, HOOK_STALE_S = "hook-not-running", 5 * 60
 TASK_NOT_PICKED_UP, TASK_PICKUP_S = "task-not-picked-up", 15 * 60
+# The hook's MAX_WAKES and REWAKE_AFTER_MS. A task open longer than their product is past the
+# window the hook's wakes span; only its age is known here, not whether its wakes ran out.
+HOOK_MAX_WAKES, HOOK_REWAKE_AFTER_S = 3, 30 * 60
+TASK_OVERDUE, TASK_OVERDUE_S = "task-overdue", HOOK_MAX_WAKES * HOOK_REWAKE_AFTER_S
+# Answered, but the outbox has not delivered the answer and its record has not moved this long.
+TASK_DELIVERY_PENDING, DELIVERY_PENDING_S = "task-delivery-pending", 15 * 60
 LISTENER_NOT_CONNECTED = "listener-not-connected"
+# Its gateway refused the relay token: a restart does not fix that, a new token does.
+TOKEN_REJECTED = "token-rejected"
+LISTENER_WEDGED = "listener-wedged"
+WEDGED_AFTER_S, TOKEN_RETRY_S = liveness.WEDGED_AFTER_S, liveness.TOKEN_RETRY_S
 # A healthy row's reason while a task waits on a deliberate hold, never a problem.
 TASK_HELD = "task-held-for-owner"
 # A hold whose room line the drain has not delivered this long is reported, never acted on: the
@@ -56,16 +73,36 @@ NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 OLD_DRAIN = "drain-predates-send-lock"
 # How long a live drain may go without its lane record before it counts as an older drain.
 LANE_GRACE_S = 120
+# Another install's upgrade of this Python environment is unsettled: nothing is restarted.
+UPGRADE_HELD = "upgrade-held"
+RESTART_PENDING, UNSUPPORTED_INSTALL = running_version.RESTART_PENDING, "unsupported-install"
 REASON_HINTS = {
+    UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
+                  "so its files are unverified and Sparrow is not restarted until it settles",
     HOOK_NOT_RUNNING: f"the hook has not run in the last {HOOK_STALE_S // 60} minutes; see "
                       "the hook run line above",
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
                         "the hook is not waking a worker for it, or a worker handed it off "
                         "without running hold",
+    TASK_OVERDUE: f"an s.space task has been open over {TASK_OVERDUE_S // 60} minutes, longer than "
+                  f"the hook's {HOOK_MAX_WAKES} wakes {HOOK_REWAKE_AFTER_S // 60} minutes apart "
+                  "normally take; its hook log shows whether it hit the rewake cap: check its "
+                  "thread. The row is healthy with this reason once a later task was answered",
+    TASK_DELIVERY_PENDING: f"a task was answered, but Sparrow's outbox has not delivered the answer "
+                           f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
+                           "minutes (queued, retrying or parked): check Sparrow's log and "
+                           "RESULT_DIR/undelivered/. The row is healthy with this reason once a later "
+                           "answer was delivered. Without a time: a result or an outbox record there cannot be read",
     LISTENER_NOT_CONNECTED: "Sparrow is running but not connected to its gateway, so no task reaches "
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
                             "verify names the error",
+    TOKEN_REJECTED: "the gateway rejected this agent's relay token (HTTP 401/403), so no "
+                    "task reaches this agent and restarting Sparrow does not help: put a valid relay "
+                    "token in REMOTE_TASK_TOKEN (the .env file AG2_DEVICE_ENV names); Sparrow tries "
+                    "again as soon as that file changes",
+    LISTENER_WEDGED: f"Sparrow held its lock with no successful poll for over "
+                     f"{liveness.WEDGED_AFTER_S // 60} minutes; keepawake stopped it",
     TASK_HELD: "a worker parked an s.space task for your go (ag2-sparrow-hatch hold)",
     TASK_HELD_UNDELIVERED: f"a task was held over {HELD_LINE_DELIVER_S // 60} minutes ago and its "
                            "room notice is still queued, being sent, was parked after failed "
@@ -77,6 +114,11 @@ REASON_HINTS = {
     UPGRADE_FAILED: "an automatic ag2-sparrow upgrade failed; its outcome and the version "
                     "installed now are in hatch-upgrade.json and hatch-upgrade.log in the "
                     "state dir",
+    RESTART_PENDING: "a newer ag2-sparrow is installed than the one Sparrow runs, and Sparrow was not "
+                     "restarted yet; keepawake says why, and restarts it once per installed version",
+    UNSUPPORTED_INSTALL: "a newer ag2-sparrow is served, but this copy cannot update itself (an editable, "
+                         "source or web install, or one without its install record); install the served "
+                         "version by hand",
 }
 RUN_TIMEOUT_S = 120
 GAP_MINUTES = 16
@@ -86,6 +128,15 @@ LOG_NAME = "keepalive-probe.log"
 TAIL_BYTES = 4096
 STOP_WAIT_S = 20.0
 START_WAIT_S = 30.0
+
+
+def task_name() -> str:
+    """The keepawake task of this install (cli.instance): a named instance's carries its name."""
+    return f"{TASK}{gateway_instance.suffix(_cli.instance())}"
+
+
+def log_name() -> str:
+    return LOG_NAME.replace(".log", f"{gateway_instance.suffix(_cli.instance())}.log")
 
 
 def default_cron_dir() -> Path:
@@ -99,7 +150,7 @@ def cron_dir(cfg: dict) -> Path:
 def log_path(cfg: dict, override: str | None = None) -> Path:
     if override:
         return Path(override).expanduser()
-    return Path(cfg["KEEPALIVE_LOG"]) if cfg.get("KEEPALIVE_LOG") else _cli._home() / LOG_NAME
+    return Path(cfg["KEEPALIVE_LOG"]) if cfg.get("KEEPALIVE_LOG") else _cli._home() / log_name()
 
 
 def _state_dir(cfg: dict) -> Path:
@@ -110,33 +161,520 @@ def _activity_file(cfg: dict) -> Path:
     return Path(cfg.get("ACTIVITY_FILE") or _cli._home() / ".muse" / "last_active")
 
 
-def task_file(name: str = TASK, minutes: int = INTERVAL_MIN) -> str:
-    return f"{name}__interval@{minutes}m.md"
+def task_file(name: "str | None" = None, minutes: int = INTERVAL_MIN) -> str:
+    return f"{name or task_name()}__interval@{minutes}m.md"
 
 
 def health_command(command: str) -> str:
     """REMOTE_HEALTH_COMMAND for Sparrow: this adapter's health row."""
-    return shlex.join([command, "keepalive", "health"])
+    return _cli.command_line(command, "keepalive", "health")
 
 
 def keepawake_command(command: str) -> str:
-    return f"timeout {RUN_TIMEOUT_S} {shlex.join([command, 'keepalive', 'keepawake'])}"
+    return f"timeout {RUN_TIMEOUT_S} {_cli.command_line(command, 'keepalive', 'keepawake')}"
+
+
+REPAIR_NAME = "keepawake.sh"
+REPAIR_MARKER = "# Written by ag2-sparrow-hatch install; re-run install to update it."
+REPAIR_TIMEOUT_S = 600
+PROBE_TIMEOUT_S = 20
+BACKOFF_MIN = 30
+# Placeholders are shell words install fills; the script runs with no ag2-sparrow importable.
+REPAIR_SCRIPT = """#!/bin/sh
+{marker}
+# Runs keepawake; when its command no longer runs, first reinstalls the recorded wheels offline.
+CMD={cmd}
+PY={py}
+BASE={base}
+VENV={venv}
+WHEEL={wheel}
+PIN={pin}
+HOUSE={house}
+REQS={reqs}
+LOG={log}
+OUT={out}
+ENABLED={enabled}
+CONFIG={config}
+TOKEN={token}
+LOCK={lock}
+SWITCH={switch}
+FAILED={failed}
+STAGING={staging}
+STATE="$VENV.switching"
+NEW=
+# Kill a command that ignores the stop signal, where this timeout can.
+if timeout -k 1 5 true >/dev/null 2>&1; then KILL="-k 10"; else KILL=; fi
+
+say() {{
+  line="$(date -u +%Y-%m-%dT%H:%M:%SZ) repair $*"
+  printf '%s\\n' "$line"
+  printf '%s\\n' "$line" >>"$LOG" 2>/dev/null
+}}
+# A failed repair is not tried again for {backoff} minutes; its reason is kept for the line.
+fail() {{
+  record "$FAILED" "$1" keep
+  say "outcome=blocked reason=$1 see=$OUT"
+  exit 1
+}}
+runs() {{
+  timeout $KILL {probe_timeout} "$1" --help >/dev/null 2>&1 9>&- 8>&-
+}}
+# Only the recorded wheels, each by its sha256: no index, no source build, no pip configuration.
+pip_install() {{
+  python=$1
+  shift
+  PIP_CONFIG_FILE=/dev/null PYTHONPATH= timeout $KILL {repair_timeout} "$python" -m pip install --isolated --disable-pip-version-check --no-index \\
+    --find-links "$HOUSE" --only-binary :all: --require-hashes "$@" -r "$REQS" >>"$OUT" 2>&1 9>&- 8>&-
+}}
+not_enabled() {{
+  [ -n "$NEW" ] && rm -rf "$NEW"
+  printf '%s\\n' "keepawake: this install is not enabled; nothing was done"
+  exit 0
+}}
+# Uninstall takes this lock to remove the marker, so a switch or start never follows it.
+switch_begin() {{
+  exec 8>"$SWITCH"
+  flock -w {switch_wait} 8 || fail switch-lock-busy
+  [ -f "$ENABLED" ] || not_enabled
+}}
+switch_end() {{
+  exec 8>&-
+}}
+# Writes one line to a file by replacement and reads it back. A failed rename keeps the old file;
+# a wrong read-back is removed, unless $3 is keep: then it stays and the call still fails.
+record() {{
+  tmp="$1.tmp.$$"
+  if ! {{ printf '%s\\n' "$2" >"$tmp"; }} 2>/dev/null; then rm -f "$tmp"; return 1; fi
+  timeout $KILL {probe_timeout} sync "$tmp" 2>/dev/null || :
+  if ! mv "$tmp" "$1"; then rm -f "$tmp"; return 1; fi
+  [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
+  [ "$3" = keep ] || rm -f "$1"
+  return 1
+}}
+# The journal; nothing moves unless this returns 0. Inside a switch, keep: a failed write leaves the
+# journal it replaces, or one cut to nothing that resolve reads through the staging record.
+journal() {{
+  record "$STATE" "$1" "$2"
+}}
+# A recorded path is this script's only as <venv>.new.<digits>: prints the digits, or nothing.
+suffix_of() {{
+  case "$1" in "$VENV".new.*) ;; *) return ;; esac
+  digits=${{1#"$VENV".new.}}
+  case "$digits" in ''|*[!0-9]*) return ;; esac
+  printf '%s\\n' "$digits"
+}}
+# 0 when only recover may act: a recovery record, or a journal and a staging record no run can read.
+stuck() {{
+  case $(cat "$STATE" 2>/dev/null) in "recovering "*) return 0 ;; discard|restored) return 1 ;; esac
+  [ -z "$(suffix_of "$(cat "$STATE" 2>/dev/null)")" ] && [ -z "$(suffix_of "$(cat "$STAGING" 2>/dev/null)")" ]
+}}
+# Finishes or undoes a switch from any point. 0: runs, backup and journal gone; 1: a step failed;
+# 2: nothing runs, the rest kept; 3: see $why; 4: no marker; 5: backoff; 6: unreadable journal, kept.
+resolve() {{
+  new=$(cat "$STATE" 2>/dev/null)
+  if [ "$new" = discard ]; then
+    discard
+    return $?
+  fi
+  stuck && return 6
+  # A journal cut or torn to anything else is read from the staging record.
+  if [ "$new" != restored ] && [ -z "$(suffix_of "$new")" ]; then new=$(cat "$STAGING" 2>/dev/null); fi
+  suffix=$(suffix_of "$new")
+  if [ -n "$suffix" ]; then old="$VENV.old.$suffix"; else new= old=; fi
+  if ! runs "$CMD"; then
+    # The environment, a new one and a backup of this switch's name all at once is no state of
+    # this script's: the backup is someone's own, so the switch is dropped and it is left alone.
+    if [ -n "$new" ] && [ -d "$new" ] && [ -e "$VENV" ] && [ -e "$old" ]; then
+      rm -rf "$new"
+      rm -f "$STATE"
+      return 2
+    fi
+    if [ -n "$new" ] && [ -d "$new" ]; then
+      if [ -e "$VENV" ]; then mv "$VENV" "$old" || return 1; fi
+      mv "$new" "$VENV" || return 1
+    fi
+  fi
+  # The new environment is in place. A venv's commands name the path they were installed at, so
+  # pip writes them again here; the switch stands only if that install succeeds and the command runs.
+  if [ -n "$new" ] && [ -e "$VENV" ] && ! [ -e "$new" ]; then
+    # An in-place step that failed is not tried again before the backoff ends; nothing starts.
+    case $(cat "$FAILED" 2>/dev/null) in
+      in-place-*) [ -z "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ] || return 5 ;;
+    esac
+    why=
+    pip_install "$VENV/bin/python" --force-reinstall --no-deps || why=in-place-install-failed
+    [ -n "$why" ] || runs "$CMD" || why=in-place-command-does-not-run
+    if [ -n "$why" ]; then
+      if [ -e "$old" ]; then
+        mv "$VENV" "$new" || return 1
+        mv "$old" "$VENV" || return 1
+        journal restored keep || return 1
+        rm -rf "$new"
+        record "$FAILED" "$why" keep || return 4
+        return 3
+      fi
+      # No backup to go back to, and a command that may still answer: it is taken out, so
+      # nothing starts it. The staging record and the journal say so before it moves.
+      if ! record "$STAGING" "$new" || ! journal discard keep; then
+        record "$FAILED" "$why" keep || return 4
+        return 3
+      fi
+      discard
+      return $?
+    fi
+  fi
+  runs "$CMD" || return 2
+  # Only what the journal names goes: this switch's backup and its new environment.
+  [ -n "$new" ] && rm -rf "$old" "$new"
+  rm -f "$STATE"
+}}
+# Takes the environment the staging record names out of the final path and removes it.
+discard() {{
+  out=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+  [ -n "$out" ] || return 1
+  if [ -e "$VENV" ] && ! [ -e "$VENV.new.$out" ]; then mv "$VENV" "$VENV.new.$out" || return 1; fi
+  why=${{why:-in-place-install-failed}}
+  record "$FAILED" "$why" keep || return 4
+  rm -rf "$VENV.new.$out"
+  rm -f "$STATE"
+  return 3
+}}
+# What a run does with resolve's answer; a switch that did not stand ends the run with one line.
+resolved() {{
+  case $1 in
+    0) return 0 ;;
+    2) return 2 ;;
+    3) NEW=; say "outcome=blocked reason=$why see=$OUT"; exit 1 ;;
+    4) NEW=; say "outcome=blocked reason=backoff-marker-not-written see=$OUT"; exit 1 ;;
+    6) NEW=; record "$FAILED" journal-unrecognized keep
+       say "outcome=blocked reason=journal-unrecognized see=$OUT next=$0 recover"; exit 1 ;;
+    5) NEW=; say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"; exit 1 ;;
+    *) fail switch-not-finished ;;
+  esac
+}}
+
+# Refuses unless the pinned wheel and its wheelhouse are there as recorded.
+wheel_ok() {{
+  if ! [ -f "$WHEEL" ]; then
+    say "outcome=refused reason=wheel-missing wheel=$WHEEL"
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$WHEEL")
+  else
+    got=$(shasum -a 256 "$WHEEL")
+  fi
+  got=${{got%% *}}
+  if [ "$got" != "$PIN" ]; then
+    say "outcome=refused reason=wheel-sha256-mismatch wheel=$WHEEL"
+    exit 1
+  fi
+  if ! [ -f "$REQS" ] || ! [ -d "$HOUSE" ]; then
+    say "outcome=refused reason=wheelhouse-missing wheels=$HOUSE"
+    exit 1
+  fi
+}}
+# By hand, under the run lock: the environment in the final path is never trusted, only set
+# aside; a fresh offline build replaces it, and only then do the journal and staging record go.
+recover() {{
+  NEW= Q=
+  stop() {{ [ -n "$NEW" ] && rm -rf "$NEW"; say "recover outcome=blocked reason=$1 see=$OUT"; exit 1; }}
+  [ -n "$VENV" ] || {{ say "recover outcome=refused reason=not-a-venv-install"; exit 1; }}
+  if ! [ -f "$STATE" ] || ! stuck; then say "recover outcome=refused reason=nothing-to-recover"; exit 1; fi
+  wheel_ok
+  [ -x "$BASE" ] || BASE=$(command -v python3) || stop no-python
+  was=$(cat "$STATE") n=
+  case "$was" in "recovering "*) n=${{was#recovering }}; case "$n" in ''|*[!0-9]*) n= ;; esac ;; esac
+  # A recovery cut short: its own build goes and the environment it set aside comes back first.
+  if [ -n "$n" ]; then
+    switch_begin
+    rm -rf "$VENV.new.$n"
+    if [ -e "$VENV.quarantine.$n" ]; then
+      if [ -e "$VENV" ]; then mv "$VENV" "$VENV.new.$n" || stop unfinished-recovery; rm -rf "$VENV.new.$n"; fi
+      mv "$VENV.quarantine.$n" "$VENV" || stop unfinished-recovery
+    fi
+    switch_end
+  fi
+  NEW="$VENV.new.$$" Q="$VENV.quarantine.$$"
+  if [ -e "$NEW" ] || [ -e "$Q" ]; then NEW=; stop name-in-use; fi
+  timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || stop venv
+  pip_install "$NEW/bin/python" || stop pip-install
+  runs "$NEW/bin/${{CMD##*/}}" || stop new-command-does-not-run
+  switch_begin
+  # The record names both moves before either is made, and stays until the command has run in place.
+  journal "recovering $$" keep || stop record-not-written
+  if [ -e "$VENV" ]; then mv "$VENV" "$Q" || stop quarantine-not-moved; fi
+  if ! mv "$NEW" "$VENV"; then
+    [ -e "$Q" ] && mv "$Q" "$VENV"
+    stop switch-not-finished
+  fi
+  # Commands name the path they were installed at, so pip writes them again in the final path.
+  if ! pip_install "$VENV/bin/python" --force-reinstall --no-deps || ! runs "$CMD"; then
+    mv "$VENV" "$NEW" && {{ ! [ -e "$Q" ] || mv "$Q" "$VENV"; }} && journal "$was" keep
+    stop in-place-install-failed
+  fi
+  rm -f "$STATE" "$STAGING" "$FAILED"
+  switch_end
+  say "recover outcome=recovered quarantined=$Q"
+  exit 0
+}}
+# A schedule that outlives the install, its config or its token does nothing.
+if ! [ -f "$ENABLED" ] || ! [ -f "$CONFIG" ] || ! [ -f "$TOKEN" ]; then
+  not_enabled
+fi
+# Uninstall's guard on a start is the switch lock, so without flock nothing is started.
+for tool in flock timeout; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    say "outcome=blocked reason=$tool-missing needs=$tool"
+    exit 1
+  fi
+done
+# One run at a time; the kernel drops the lock when this process ends, however it ends.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  say "outcome=busy reason=another-run-holds-the-lock"
+  exit 0
+fi
+mkdir -p "${{OUT%/*}}"
+[ "${{1-}}" = recover ] && recover
+
+if [ -n "$VENV" ] && [ -f "$STATE" ]; then
+  switch_begin
+  resolve
+  resolved $? || :
+  switch_end
+fi
+
+if ! runs "$CMD"; then
+  wheel_ok
+  if [ -n "$(find "$FAILED" -mmin -{backoff} 2>/dev/null)" ]; then
+    say "outcome=blocked reason=backoff last=$(cat "$FAILED") retry-after={backoff}m"
+    exit 1
+  fi
+  if [ -n "$VENV" ]; then
+    [ -x "$BASE" ] || BASE=$(command -v python3) || fail no-python
+    # A run killed while building left what it recorded here; nothing else of that name is touched.
+    left=$(suffix_of "$(cat "$STAGING" 2>/dev/null)")
+    if [ -n "$left" ]; then
+      rm -rf "$VENV.new.$left"
+      rm -f "$STATE.tmp.$left" "$STAGING.tmp.$left" "$FAILED.tmp.$left"
+    fi
+    NEW="$VENV.new.$$"
+    if [ -e "$NEW" ] || [ -e "$VENV.old.$$" ]; then NEW=; fail name-in-use; fi
+    record "$STAGING" "$NEW" || {{ NEW=; fail staging-not-recorded; }}
+    timeout $KILL {repair_timeout} "$BASE" -m venv "$NEW" >>"$OUT" 2>&1 9>&- || {{ rm -rf "$NEW"; fail venv; }}
+    pip_install "$NEW/bin/python" || {{ rm -rf "$NEW"; fail pip-install; }}
+    # The old environment stays until the new one's command has run where it was built.
+    runs "$NEW/bin/${{CMD##*/}}" || {{ rm -rf "$NEW"; fail new-command-does-not-run; }}
+    switch_begin
+    journal "$NEW" || {{ rm -rf "$NEW"; fail journal-not-written; }}
+    resolve
+    resolved $? || {{ NEW=; fail command-still-missing; }}
+    switch_end
+    NEW=
+    rm -f "$STAGING"
+  else
+    switch_begin
+    pip_install "$PY" --force-reinstall || fail pip-install
+    runs "$CMD" || fail command-still-missing
+    switch_end
+  fi
+  say "outcome=reinstalled wheel=$WHEEL"
+fi
+rm -f "$FAILED"
+switch_begin
+{keepawake} 9>&- 8>&-
+"""
+SWITCH_WAIT_S = 200
+
+
+def enabled_path() -> Path:
+    """Present while this install's keepalive is meant to run; uninstall removes it."""
+    return _cli.config_path().with_name("keepawake.enabled")
+
+
+def repair_lock_path() -> Path:
+    return _cli.config_path().with_name("keepawake.lock")
+
+
+def switch_lock_path() -> Path:
+    """Held by a run while it switches the environment or starts keepawake, and by uninstall."""
+    return _cli.config_path().with_name("keepawake.switch")
+
+
+def _take_switch(wait_s: float) -> "int | None":
+    """The script's switch lock (flock on one file), or None when it stayed held or cannot be taken."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    path, deadline = switch_lock_path(), time.monotonic() + wait_s
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
+
+
+def wheelhouse_path() -> Path:
+    """The wheels a reinstall may use: the pinned wheel and its dependencies, fetched by install."""
+    return _cli.config_path().with_name("keepawake.wheels")
+
+
+def requirements_path() -> Path:
+    """One line per wheel in the wheelhouse, each with its sha256."""
+    return _cli.config_path().with_name("keepawake.requirements")
+
+
+def failed_path() -> Path:
+    return _cli.config_path().with_name("keepawake.failed")
+
+
+def _pip_download(wheel: Path, dest: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-m", "pip", "download", "--disable-pip-version-check",
+                           "--only-binary", ":all:", "--dest", str(dest), str(wheel)],
+                          capture_output=True, text=True, timeout=REPAIR_TIMEOUT_S)
+
+
+def build_wheelhouse(wheel: str, pin: str) -> str:
+    """Fetch `wheel`'s dependency wheels beside it and record every sha256, so a later
+    reinstall needs no index. '' when done, else why not; the wheel itself keeps `pin`."""
+    house, source = wheelhouse_path(), Path(wheel).expanduser()
+    fresh = house.with_name(house.name + ".new")
+    shutil.rmtree(fresh, ignore_errors=True)
+    fresh.mkdir(parents=True)
+    try:
+        fetched = _pip_download(source, fresh)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"the dependency wheels could not be fetched ({diagnostics.describe(e)})"
+    if fetched.returncode:
+        return f"the dependency wheels could not be fetched (pip download exited {fetched.returncode})"
+    lines = []
+    for path in sorted(fresh.iterdir()):
+        parts = path.name.split("-")
+        if path.suffix != ".whl" or len(parts) < 5:
+            return f"{path.name} is not a wheel; only wheels are installed by a reinstall"
+        digest = file_sha256(path)
+        if path.name == source.name and digest != pin:
+            return f"the fetched copy of {path.name} has sha256 {digest}, not the pinned {pin}"
+        name = re.sub(r"[-_.]+", "-", parts[0]).lower()
+        lines.append(f"{name}=={parts[1]} --hash=sha256:{digest}\n")
+    if not (fresh / source.name).is_file():
+        return f"pip download did not keep {source.name}"
+    shutil.rmtree(house, ignore_errors=True)
+    fresh.rename(house)
+    _cli._write(requirements_path(), "".join(lines), 0o600)
+    return ""
+
+
+def repair_path() -> Path:
+    """The home-persistent script the scheduler runs when install recorded a pinned wheel."""
+    return _cli.config_path().with_name(REPAIR_NAME)
+
+
+def pinned_wheel(cfg: dict) -> "tuple[str, str] | None":
+    """(wheel path, sha256) install recorded for the keepalive's reinstall, or None."""
+    wheel, pin = cfg.get("KEEPAWAKE_WHEEL") or "", cfg.get("KEEPAWAKE_WHEEL_SHA256") or ""
+    return (wheel, pin) if wheel and pin else None
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def wheel_problem(wheel: str, pin: str) -> str:
+    """Why `wheel` cannot be the keepalive's pinned wheel; '' when its sha256 is `pin`."""
+    if not wheel or not pin:
+        return "--wheel and --wheel-sha256 go together"
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        return "--wheel-sha256 is not 64 lowercase hex characters"
+    path = Path(wheel).expanduser()
+    try:
+        got = file_sha256(path)
+    except OSError as e:
+        return f"{path} cannot be read ({diagnostics.describe(e)})"
+    if got != pin:
+        return f"{path} has sha256 {got}, not the pinned {pin}; nothing was installed"
+    return ""
+
+
+def render_repair(cfg: dict) -> str:
+    wheel, pin = pinned_wheel(cfg)
+    venv = sys.prefix if sys.prefix != sys.base_prefix else ""
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    words = {"cmd": _command(cfg), "py": cfg.get("SPARROW_PYTHON") or sys.executable,
+             "base": base if venv else "", "venv": venv, "wheel": wheel, "pin": pin,
+             "log": str(log_path(cfg)), "out": str(_state_dir(cfg) / "hatch-keepalive-repair.log"),
+             "enabled": str(enabled_path()), "config": str(_cli.config_path()),
+             "token": str(_cli.device_env_path()), "lock": str(repair_lock_path()),
+             "switch": str(switch_lock_path()), "house": str(wheelhouse_path()),
+             "reqs": str(requirements_path()), "failed": str(failed_path()),
+             "staging": str(failed_path().with_name("keepawake.staging"))}
+    return REPAIR_SCRIPT.format(marker=REPAIR_MARKER, repair_timeout=REPAIR_TIMEOUT_S,
+                                switch_wait=SWITCH_WAIT_S, probe_timeout=PROBE_TIMEOUT_S,
+                                backoff=BACKOFF_MIN,
+                                keepawake=keepawake_command(_command(cfg)),
+                                **{k: shlex.quote(v) for k, v in words.items()})
+
+
+def scheduled_command(cfg: dict) -> str:
+    """What the scheduler runs: the repair script when a pinned wheel is recorded, else keepawake."""
+    if pinned_wheel(cfg):
+        return shlex.quote(str(repair_path()))
+    return keepawake_command(_command(cfg))
+
+
+def disable_repair() -> None:
+    """Mark this install's keepalive as not meant to run: a schedule that still fires does nothing."""
+    if not enabled_path().exists():
+        return
+    held = _take_switch(SWITCH_WAIT_S)
+    try:
+        enabled_path().unlink(missing_ok=True)
+    finally:
+        if held is not None:
+            os.close(held)
+    if held is None:
+        print(f"NOTE keepalive: a run still held {switch_lock_path()} after {SWITCH_WAIT_S}s; the "
+              "marker is removed, so any later switch or start is refused")
+
+
+def install_repair(cfg: dict) -> None:
+    """Write the repair script for a recorded pinned wheel; without one, remove ours."""
+    path = repair_path()
+    failed_path().unlink(missing_ok=True)
+    if pinned_wheel(cfg):
+        _cli._write(enabled_path(), "", 0o600)
+        _cli._install_file(path, render_repair(cfg), 0o700, refuse_drift=False, force=True)
+    elif path.is_file() and REPAIR_MARKER in path.read_text(encoding="utf-8", errors="replace"):
+        path.unlink()
+        print(f"removed: {path} (no pinned wheel is recorded)")
 
 
 def register_step(cfg: dict) -> str:
     """What the agent must do: Hatch's scheduler does not run task files dropped on disk."""
     return (f"create a scheduled task through your scheduler (a file on disk is not enough): "
-            f"name {TASK}, every {INTERVAL_MIN} minutes, running exactly: "
-            f"{keepawake_command(_command(cfg))} ; then confirm it appears in your scheduled "
+            f"name {task_name()}, every {INTERVAL_MIN} minutes, running exactly: "
+            f"{scheduled_command(cfg)} ; then confirm it appears in your scheduled "
             "task list")
 
 
-def render_task(command: str) -> str:
-    return (f"{TASK_MARKER}\n# {TASK} (every {INTERVAL_MIN} minutes)\n\n"
+def render_task(command: str, scheduled: str = "") -> str:
+    return (f"{TASK_MARKER}\n# {task_name()} (every {INTERVAL_MIN} minutes)\n\n"
             "Run this command once, then stop. It keeps this agent awake, restarts the AG2 "
             "Space listener (Sparrow) only if it is down, and appends one line to the "
             "keepalive log. Change nothing else, retry nothing, and post nothing anywhere.\n\n"
-            f"```sh\n{keepawake_command(command)}\n```\n")
+            f"```sh\n{scheduled or keepawake_command(command)}\n```\n")
 
 
 def _command(cfg: dict) -> str:
@@ -175,8 +713,34 @@ def listener_not_connected(cfg: dict, now: float) -> bool:
 
 
 def listener_label(cfg: dict, now: float, up: bool) -> str:
-    """The `listener=` value for a listener_up result."""
-    return "down" if not up else "up-not-connected" if listener_not_connected(cfg, now) else "up"
+    """The `listener=` value for a listener_up result; with HOOK_FETCH=1, judged by the last good poll."""
+    if _hook_fetch_on(cfg) and token_rejected(cfg):
+        return TOKEN_REJECTED
+    if not up:
+        return "down"
+    if _hook_fetch_on(cfg) and wedged_holder(cfg, now) is not None:
+        return "wedged"
+    return "up-not-connected" if listener_not_connected(cfg, now) else "up"
+
+
+def _hook_fetch_on(cfg: dict) -> bool:
+    from . import hook_fetch
+    return hook_fetch.enabled(cfg)
+
+
+def token_rejected(cfg: dict) -> bool:
+    """Sparrow's last status says the gateway refused the relay token."""
+    return liveness.auth_refused(liveness.read_status(_state_dir(cfg), _instance(cfg)))
+
+
+def token_retry_due(cfg: dict, now: float) -> bool:
+    return liveness.token_retry_due(cfg, now)
+
+
+def wedged_holder(cfg: dict, now: float) -> "int | None":
+    """The live lock holder liveness.wedged names, else None."""
+    snap = liveness.snapshot(cfg)
+    return snap["pid"] if liveness.wedged(snap, now) else None
 
 
 def disconnected_since(cfg: dict) -> "float | None":
@@ -202,11 +766,11 @@ def _install_task(directory: Path, text: str, force: bool) -> bool:
     """Write the task; a same-named task install did not write is kept unless `force`.
     False = kept, ours not installed."""
     target = directory / task_file()
-    others = [p for p in _found(directory, TASK) if p != target]
+    others = [p for p in _found(directory, task_name()) if p != target]
     foreign = [p for p in [target, *others] if p.exists() and not _ours(p)]
     if foreign and not force:
         for p in foreign:
-            print(f"NOTE keepalive: {p} was not written by install (a hand-made {TASK}?), so "
+            print(f"NOTE keepalive: {p} was not written by install (a hand-made {task_name()}?), so "
                   f"it was kept and {target.name} was not installed; re-run with --force to "
                   "replace it")
         return False
@@ -226,27 +790,30 @@ def _remove_old_tasks(directory: Path, force: bool) -> None:
             ours = _ours(p)
             if ours or force:
                 p.unlink()
-                print(f"removed: {p} (replaced by {TASK})" + ("" if ours else " (hand-made)"))
+                print(f"removed: {p} (replaced by {task_name()})" + ("" if ours else " (hand-made)"))
             else:
                 print(f"NOTE keepalive: {p} was not written by install, so it was kept; "
-                      f"{TASK} replaces it, so remove it, or re-run with --force")
+                      f"{task_name()} replaces it, so remove it, or re-run with --force")
 
 
 def install_tasks(cfg: dict, force: bool) -> None:
     """Install the keepawake task and remove the ones it replaces. Never fails the install."""
     directory = cron_dir(cfg)
-    if _install_task(directory, render_task(_command(cfg)), force):
+    install_repair(cfg)
+    if _install_task(directory, render_task(_command(cfg), scheduled_command(cfg)), force):
         print(f"keepalive: {directory / task_file()} (install record), log {log_path(cfg)}")
-    _remove_old_tasks(directory, force)
-    print(f"REQUIRED keepalive: {TASK} every {INTERVAL_MIN} minutes: "
-          f"{keepawake_command(_command(cfg))} (register it through your scheduler)")
+    if not _cli.instance():
+        _remove_old_tasks(directory, force)
+    print(f"REQUIRED keepalive: {task_name()} every {INTERVAL_MIN} minutes: "
+          f"{scheduled_command(cfg)} (register it through your scheduler)")
 
 
 def uninstall_tasks(cfg: dict) -> int:
     directory, rc = cron_dir(cfg), 0
-    found = [p for name in (TASK, *OLD_TASKS) for p in _found(directory, name)]
+    old = () if _cli.instance() else OLD_TASKS
+    found = [p for name in (task_name(), *old) for p in _found(directory, name)]
     if not found:
-        print(f"nothing to remove: no {TASK} task in {directory}")
+        print(f"nothing to remove: no {task_name()} task in {directory}")
     for p in found:
         if _ours(p):
             p.unlink()
@@ -256,19 +823,24 @@ def uninstall_tasks(cfg: dict) -> int:
             rc = 1
     for name in ("hatch-keepalive.json", "hatch-keepalive-probe.json"):
         (_state_dir(cfg) / name).unlink(missing_ok=True)
+    disable_repair()
+    if repair_path().is_file():
+        print(f"disabled: {repair_path()} is kept and now does nothing, so a scheduled task that "
+              f"still runs it reinstalls and starts nothing; delete the {task_name()} task from "
+              "your scheduler")
     print(f"The keepalive log {log_path(cfg)} was kept.")
     return rc
 
 
-def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
-    exe = _cli._find_console_script(_cli.SPARROW_COMMAND)
-    if not exe:
-        return False, f"{_cli.SPARROW_COMMAND} not found beside {sys.executable} or on PATH"
+def sparrow_environ(cfg: dict) -> dict:
+    """The environment a Sparrow started for this install runs with: its pinned identity, the
+    device credential file, its dirs and instance."""
     mxid = _cli.saved_mxid(cfg.get("AGENT_MXID"))
     if not mxid:
         print(_cli.NO_SAVED_MXID, file=sys.stderr)
     env = agent_identity.launch_environ(os.environ, mxid)
-    env.update(AG2_DEVICE_ENV=str(_cli.device_env_path()), REMOTE_HEALTH_COMMAND=health_command(_command(cfg)))
+    env.update(AG2_DEVICE_ENV=str(_cli.device_env_path()), REMOTE_HEALTH_COMMAND=health_command(_command(cfg)),
+               SPARROW_HATCH_CONFIG=str(_cli.config_path()))  # its health command reads this install's config
     for key, var in (("TASK_DIR", "AGENT_CONNECT_TASK_DIR"),
                      ("RESULT_DIR", "AGENT_CONNECT_RESULT_DIR"),
                      ("STATE_DIR", "AGENT_CONNECT_STATE_DIR")):
@@ -276,6 +848,16 @@ def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
             env[var] = cfg[key]
     if _instance(cfg):
         env["GATEWAY_INSTANCE"] = _instance(cfg)
+    else:
+        env.pop("GATEWAY_INSTANCE", None)        # a stray one in the caller's shell is another install's
+    return env
+
+
+def _spawn_sparrow(cfg: dict) -> "tuple[bool, str]":
+    exe = _cli._find_console_script(_cli.SPARROW_COMMAND)
+    if not exe:
+        return False, f"{_cli.SPARROW_COMMAND} not found beside {sys.executable} or on PATH"
+    env = sparrow_environ(cfg)
     out = _state_dir(cfg) / "hatch-keepalive-sparrow.log"
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -304,12 +886,12 @@ def restart_listener(cfg: dict, bound: "tuple | None" = None) -> "tuple[bool | N
         return False, (f"{_cli.service_path()} is installed but systemctl --user did not answer; "
                        "no detached Sparrow is started beside that service")
     if bound is not None and owner != "ours":
-        return False, f"{_cli.SERVICE_NAME} is no longer this install's unit; nothing was restarted"
+        return False, f"{_cli.service_name()} is no longer this install's unit; nothing was restarted"
     if owner == "ours":
         # A unit left failed by its start limit stays down until reset.
         props = _cli._unit_props()
         if props is None:
-            return False, (f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state; "
+            return False, (f"systemctl --user show {_cli.service_name()} did not give a well-formed state; "
                            "it was neither reset nor restarted")
         if bound is not None:
             why = _generation_moved(cfg, props, *bound[1:]) if bound[0] == "running" \
@@ -319,15 +901,15 @@ def restart_listener(cfg: dict, bound: "tuple | None" = None) -> "tuple[bool | N
         if bound is not None and bound[0] == "stopped":
             # Only `start`, a no-op for a unit that came up after the check; a failed unit that
             # needs reset-failed is left to the next pass's down-listener restart.
-            r = _cli._systemctl(("--user", "start", "ag2-sparrow.service"))
+            r = _cli._systemctl(("--user", "start"), unit=_cli.service_name())
             if _cli._ok(r):
-                return True, f"systemctl --user start {_cli.SERVICE_NAME}"
-            return False, f"systemctl --user start {_cli.SERVICE_NAME} failed ({_cli._why(r)})"
-        _cli._systemctl(("--user", "reset-failed", "ag2-sparrow.service"))
-        r = _cli._systemctl(("--user", "restart", "ag2-sparrow.service"))
+                return True, f"systemctl --user start {_cli.service_name()}"
+            return False, f"systemctl --user start {_cli.service_name()} failed ({_cli._why(r)})"
+        _cli._systemctl(("--user", "reset-failed"), unit=_cli.service_name())
+        r = _cli._systemctl(("--user", "restart"), unit=_cli.service_name())
         if _cli._ok(r):
-            return True, f"systemctl --user restart {_cli.SERVICE_NAME}"
-        return False, f"systemctl --user restart {_cli.SERVICE_NAME} failed ({_cli._why(r)})"
+            return True, f"systemctl --user restart {_cli.service_name()}"
+        return False, f"systemctl --user restart {_cli.service_name()} failed ({_cli._why(r)})"
     return _spawn_sparrow(cfg)
 
 
@@ -338,7 +920,7 @@ def _generation_moved(cfg: dict, props: dict, old: int, lock: dict) -> "str | No
     """Why the unit or the lock no longer runs the legacy generation `old` took as `lock`; None
     while the unit is exactly active with it as MainPID and the lock still proves that drain."""
     if props["ActiveState"] != "active" or props["MainPID"] != old:
-        return (f"{_cli.SERVICE_NAME} no longer runs the old Sparrow (pid {old}): "
+        return (f"{_cli.service_name()} no longer runs the old Sparrow (pid {old}): "
                 f"ActiveState={props['ActiveState']}, MainPID={props['MainPID']}")
     now = _cli._lock_record(_state_dir(cfg), _instance(cfg)) or {}
     if any(now.get(k) != lock.get(k) for k in _IDENTITY) or drain_predates_send_lock(cfg) != old:
@@ -350,7 +932,7 @@ def _not_stopped(cfg: dict, props: dict, old: int) -> "str | None":
     """Why the unit may not be started after `old` stopped: it is not down, or a live Sparrow
     holds the lock (a current generation came up meanwhile). None while both are clear."""
     if props["ActiveState"] not in ("inactive", "failed") or props["MainPID"] != 0:
-        return (f"{_cli.SERVICE_NAME} came up while the old Sparrow (pid {old}) stopped: "
+        return (f"{_cli.service_name()} came up while the old Sparrow (pid {old}) stopped: "
                 f"ActiveState={props['ActiveState']}, MainPID={props['MainPID']}")
     holder = _cli.live_lock_holder(_cli._lock_record(_state_dir(cfg), _instance(cfg)))
     if holder is not None:
@@ -645,11 +1227,12 @@ def unproven_holder(record: "dict | None", pid: int) -> "str | None":
     return f"pid {pid} is not proven to be the process that wrote Sparrow's lock: {why}"
 
 
-def stop_proven(record: "dict | None", pid: int) -> "tuple[bool, str | None]":
+def stop_proven(record: "dict | None", pid: int,
+                refuse: "Callable[[], str | None] | None" = None) -> "tuple[bool, str | None]":
     """SIGTERM the lock holder `pid` and wait: (stopped, why it was not signalled). The
-    proof (unproven_holder) is read after a pidfd is opened and the signal goes through
-    that pidfd, so it reaches the proven process or none. With no pidfd (macOS, or one
-    that could not be opened) nothing is signalled: a bare pid is never trusted."""
+    proof (unproven_holder), and the caller's own `refuse`, are read after a pidfd is opened and
+    the signal goes through that pidfd, so it reaches the proven process or none. With no pidfd
+    (macOS, or one that could not be opened) nothing is signalled: a bare pid is never trusted."""
     try:
         handle = _pidfd_open(pid)
     except ProcessLookupError:
@@ -661,7 +1244,7 @@ def stop_proven(record: "dict | None", pid: int) -> "tuple[bool, str | None]":
         return False, (f"no stable process handle for pid {pid} on this platform (no pidfd); "
                        "stop Sparrow by hand to upgrade")
     try:
-        why = unproven_holder(record, pid)
+        why = unproven_holder(record, pid) or (refuse() if refuse is not None else None)
         return (False, why) if why else (_stop(pid, handle), None)
     finally:
         if isinstance(handle, int):
@@ -696,14 +1279,14 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
     if owner == "ours":
         props = _cli._unit_props()
         if props is None:
-            return False, f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state", None
+            return False, f"systemctl --user show {_cli.service_name()} did not give a well-formed state", None
         main_pid = props["MainPID"]
         outside = holder if holder is not None and holder != main_pid else None
         unproven = unproven_holder(record, outside) if outside is not None else None
         if unproven:
-            return False, f"{unproven}, beside {_cli.SERVICE_NAME}; nothing was signalled", None
-        r = _cli._systemctl(("--user", "stop", "ag2-sparrow.service"))
-        how = f"systemctl --user stop {_cli.SERVICE_NAME}"
+            return False, f"{unproven}, beside {_cli.service_name()}; nothing was signalled", None
+        r = _cli._systemctl(("--user", "stop"), unit=_cli.service_name())
+        how = f"systemctl --user stop {_cli.service_name()}"
         if not _cli._ok(r):
             return False, f"{how} failed ({_cli._why(r)})", "unit"
         if main_pid and not _wait_gone(main_pid):
@@ -713,7 +1296,7 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
             if unproven:
                 return False, f"{how}; {unproven}; it was not signalled", "unit"
             if not stopped:
-                return False, f"the Sparrow outside {_cli.SERVICE_NAME} (pid {outside}) did not stop", "unit"
+                return False, f"the Sparrow outside {_cli.service_name()} (pid {outside}) did not stop", "unit"
             how += f"; stopped the Sparrow outside it (pid {outside})"
         manager = "unit"
     elif holder is None:
@@ -733,8 +1316,8 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
 
 def ensure_sparrow(cfg: dict, health: bool) -> int:
     """Leave a Sparrow running and connected: start one if none runs, replace one outside
-    the installed service, one that is a stale_listener, or (with `health`) one that lacks
-    REMOTE_HEALTH_COMMAND."""
+    the installed service, one that is a stale_listener, one that is not the installed version
+    (running_version), or (with `health`) one that lacks REMOTE_HEALTH_COMMAND."""
     state, instance = _state_dir(cfg), _instance(cfg)
     started = time.time()
     owner, alive, fresh = resolve_sparrow(cfg)
@@ -745,12 +1328,12 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
         print(f"NOTE sparrow: {_cli.service_path()} was not written by install, so install "
               "neither starts nor replaces the Sparrow it runs; run ag2-sparrow-hatch verify")
         return 0
-    start, stopped, since = False, None, None
+    start, stopped, since, unreadable = False, None, None, False
     stale = stale_listener(cfg, alive) if owner is None and alive is not None else None
     if owner == "ours":
         props = _cli._unit_props()
         if props is None:
-            return _unit_state_unknown(cfg, holder, f"systemctl --user show {_cli.SERVICE_NAME} did not "
+            return _unit_state_unknown(cfg, holder, f"systemctl --user show {_cli.service_name()} did not "
                                        "give a well-formed state")
         active = props["ActiveState"] in ("active", "reloading")
         if active:
@@ -765,17 +1348,17 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             device_env = _cli.device_env_path()
             if not device_env.is_file():
                 print(f"error: Sparrow was not started: {device_env} is missing, so "
-                      f"{_cli.SERVICE_NAME} was left stopped. Put your relay token in it as one "
+                      f"{_cli.service_name()} was left stopped. Put your relay token in it as one "
                       "line REMOTE_TASK_TOKEN=<token>, chmod 600 it, then run: systemctl --user "
-                      f"start {_cli.SERVICE_NAME}", file=sys.stderr)
+                      f"start {_cli.service_name()}", file=sys.stderr)
                 return 1
             if holder is not None and holder != props["MainPID"]:
                 if not is_sparrow_pid(holder):
                     _left_running(holder)
-                    print(f"error: {_cli.SERVICE_NAME} was not started while pid {holder} holds "
+                    print(f"error: {_cli.service_name()} was not started while pid {holder} holds "
                           "Sparrow's lock; run install again once it exits", file=sys.stderr)
                     return 1
-                print(f"replacing: the Sparrow outside {_cli.SERVICE_NAME} (pid {holder})")
+                print(f"replacing: the Sparrow outside {_cli.service_name()} (pid {holder})")
                 if not stop_holder(cfg, holder):
                     return 1
                 stopped = holder
@@ -791,9 +1374,8 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
         return _await_connected(state, instance, started)
     elif holder is not None:
         problem = health_env_problem(cfg, holder)
-        if problem == UNKNOWN_ENV:
-            _left_running(holder)
-        elif health and problem == NO_HEALTH_COMMAND:
+        unreadable = problem == UNKNOWN_ENV
+        if health and problem == NO_HEALTH_COMMAND:
             ok, how = replace_sparrow(cfg, holder)
             if not ok:
                 print(f"error: Sparrow was not replaced: {how}", file=sys.stderr)
@@ -802,6 +1384,10 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             return _await_connected(state, instance, started)
     else:
         start = not listener_up(cfg, started)
+    if not start and (rc := _install_current(cfg, started)) is not None:
+        return rc
+    if unreadable:
+        _left_running(holder)
     if start:
         ok, how = restart_listener(cfg)
         if not ok:
@@ -811,6 +1397,23 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             return 1
         print(f"started: {how}")
     return _await_connected(state, instance, started if start else since)
+
+
+def _install_current(cfg: dict, now: float) -> "int | None":
+    """install's part of running_version.bring_current, under the upgrade lock: 0 once the installed version
+    runs, 1 when its restart failed, None when nothing was restarted (said, when it stays pending)."""
+    from . import self_upgrade
+    with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
+        done = running_version.bring_current(cfg, now) if free else None
+    if done is None:
+        return None
+    ok, how = done
+    if ok is None:
+        print(f"NOTE sparrow: restart pending: {how}")
+        return None
+    print(f"started: {how}" if ok else f"error: Sparrow was not replaced: {how}",
+          file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
 
 
 def _connected_since(state: Path, instance: str, since: "float | None") -> "tuple[bool, str]":
@@ -841,11 +1444,7 @@ def _await_connected(state: Path, instance: str, since: "float | None") -> int:
 
 def _status_snapshot(state: Path, instance: str) -> "dict | None":
     """Sparrow's status file, read once; None when it cannot be read as an object."""
-    try:
-        status = json.loads(_cli.sparrow_status_path(state, instance).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return status if isinstance(status, dict) else None
+    return liveness.read_status(state, instance)
 
 
 def _successor(cfg: dict, old: "tuple[int, str | None]", since: float) -> "tuple[int | None, str]":
@@ -906,7 +1505,7 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
         return False, f"{_cli.service_path()} is installed but systemctl --user did not answer; nothing was restarted"
     props = _cli._unit_props() if owner == "ours" else None
     if owner == "ours" and props is None:
-        return False, (f"systemctl --user show {_cli.SERVICE_NAME} did not give a well-formed state; "
+        return False, (f"systemctl --user show {_cli.service_name()} did not give a well-formed state; "
                        "nothing was restarted")
     since = time.time()
     lock = _cli._lock_record(_state_dir(cfg), _instance(cfg))
@@ -919,7 +1518,7 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
         ok, how = restart_listener(cfg, bound=("running", old, lock or {}))
     elif owner == "ours":
         print(f"replacing: Sparrow (pid {old}) predates the hold-line send lock and runs outside "
-              f"{_cli.SERVICE_NAME} (ActiveState={props['ActiveState']}, MainPID={props['MainPID']})")
+              f"{_cli.service_name()} (ActiveState={props['ActiveState']}, MainPID={props['MainPID']})")
         if not stop_holder(cfg, old):
             return False, f"the old Sparrow (pid {old}) was not stopped; the unit was not restarted"
         ok, how = restart_listener(cfg, bound=("stopped", old))
@@ -937,13 +1536,20 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
 def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     from . import self_upgrade
     now = time.time() if now is None else now
-    settled, blocked = None, None
+    # Read before the decision is made, so one an installer overtakes is never put down to the new install.
+    inspected = installed_package.identity()
+    settled, blocked, fence = None, None, None
     # Held across the probe and the restart, so an upgrade cannot start in between.
     with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
         if free:
-            # A dead upgrade is settled first: a restart must never run its unverified target.
-            settled, blocked = _settle_upgrade(cfg, now)
-        if free and not blocked:
+            # First another install's unsettled attempt: settling may restart or roll back.
+            fence = self_upgrade.env_hold(_state_dir(cfg))
+            # A dead upgrade is settled next: a restart must never run its unverified target.
+            settled, blocked = (None, self_upgrade.recovery_blocked(_state_dir(cfg))) if fence \
+                else _settle_upgrade(cfg, now)
+            if settled:
+                inspected = installed_package.identity()  # it may have put the version before back
+        if free and not blocked and not fence:
             up, restarted, rc, reason = _keep_listener(cfg, now)
         else:
             up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
@@ -954,9 +1560,17 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         rc, reason = 1, UPGRADE_FAILED
         print(f"error: Sparrow is not restarted: {blocked}; run ag2-sparrow-hatch install to "
               "put a verified version back", file=sys.stderr)
-    upgrade = _served_setup(cfg, settled, blocked) if free else "running"
+    elif fence:
+        rc, reason = 1, UPGRADE_HELD
+        print(f"error: Sparrow is not restarted: {fence}", file=sys.stderr)
+    upgrade = _served_setup(cfg, settled, blocked) if free and not fence else (
+        "running" if not free else "env-held")
+    if free and not blocked and not fence:
+        _end_lapsed_asks(cfg)
+        _say_still_open(cfg, now)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
-        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
+        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "") \
+        + (f" install={inspected}" if upgrade and inspected else "")
     _log_line(log, line)
     return rc
 
@@ -973,10 +1587,17 @@ def _log_line(log: Path, line: str) -> None:
 
 
 def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
-    """Restart Sparrow if it is down, or replace one without the health command:
-    (listener label as found, restarted, rc, reason)."""
+    """Restart Sparrow if it is down, or replace one without the health command or one that is not the
+    installed version (running_version): (listener label as found, restarted, rc, reason)."""
     up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
     label = listener_label(cfg, now, up)
+    snap = liveness.snapshot(cfg) if up and _hook_fetch_on(cfg) else None
+    if snap is not None and liveness.wedged(snap, now):
+        return label, *_stop_wedged(cfg, snap, now)
+    if not up and _hook_fetch_on(cfg) and not token_retry_due(cfg, now):
+        print("listener is down: the gateway rejected the relay token; not restarted until the "
+              "token file changes", file=sys.stderr)
+        return label, 0, 1, TOKEN_REJECTED
     if not up:
         ok, how = restart_listener(cfg)
         if ok:
@@ -1002,7 +1623,40 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
             else:
                 print(f"the replace failed: {how}", file=sys.stderr)
                 rc = 1
+        else:
+            current = running_version.bring_current(cfg, now)
+            if current is not None:
+                ok, how = current
+                restarted, rc, reason = int(ok is True), int(ok is False), RESTART_PENDING
+                print(f"restarted: {how}" if ok else f"restart pending: {how}",
+                      file=sys.stdout if ok else sys.stderr)
     return label, restarted, rc, reason
+
+
+def _stop_wedged(cfg: dict, judged: dict, now: float) -> "tuple[int, int, str]":
+    """Stop the holder `judged` found wedged, only while the lock still names that generation (pid,
+    process start, lock taken at) and it is still wedged, and prove it gone before anything may poll;
+    the hook's passes then take over: (restarted, rc, reason). A unit-run Sparrow is left to its unit."""
+    pid = judged["pid"]
+    if _unit_owner() is not None:
+        print(f"listener is wedged (pid {pid}); a user service runs Sparrow, so keepawake leaves it to "
+              "that service", file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    again = liveness.snapshot(cfg)
+    if liveness.generation(again) != liveness.generation(judged) or not liveness.wedged(again, now):
+        print(f"not stopped: the lock no longer names the wedged Sparrow (pid {pid}) or it polled since")
+        return 0, 0, LISTENER_WEDGED
+    stopped, unproven = stop_proven(again["record"], pid)
+    if unproven or not stopped:
+        print(f"listener is wedged (pid {pid}) and was not stopped: {unproven or 'it did not exit'}",
+              file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    left = liveness.snapshot(cfg)["pid"]
+    if left is not None:
+        print(f"stopped the wedged Sparrow (pid {pid}), but pid {left} holds the lock now", file=sys.stderr)
+        return 0, 1, LISTENER_WEDGED
+    print(f"listener was wedged: stopped Sparrow (pid {pid}); the hook fetches tasks itself (HOOK_FETCH=1)")
+    return 0, 0, LISTENER_WEDGED
 
 
 def _settle_upgrade(cfg: dict, now: float) -> "tuple[str | None, str | None]":
@@ -1029,27 +1683,67 @@ def _served_setup(cfg: dict, settled: "str | None" = None,
         setup = runtime_text.refresh_cache(_state_dir(cfg), _instance(cfg))
         if blocked:
             return settled or "recovery-blocked"
+        if setup is None and not settled:
+            setup = runtime_text.package_over_mcp(cfg, _state_dir(cfg), _instance(cfg))
         return settled or self_upgrade.maybe_start(cfg, setup)
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE served setup: {diagnostics.describe(e)}", file=sys.stderr)
         return settled
 
 
+def _end_lapsed_asks(cfg: dict) -> None:
+    """Read the owner cards still open, so a lapsed one ends its item; never fails the run."""
+    from . import owner_ask
+    try:
+        owner_ask.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                        Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
+    except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+        print(f"NOTE hold: {diagnostics.describe(e)}", file=sys.stderr)
+
+
+def _say_still_open(cfg: dict, now: float) -> None:
+    """One line for each message nobody did anything about, so none ends in silence; never fails the run."""
+    from . import still_open
+    try:
+        still_open.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                         Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg), now)
+    except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+        print(f"NOTE still open: {diagnostics.describe(e)}", file=sys.stderr)
+
+
 def last_keepawake(log: Path) -> float | None:
     """The time of the log's last keepawake line, or None."""
+    return _last_line(log)[0]
+
+
+def last_upgrade_decision(log: Path) -> "str | None":
+    """What the last keepawake run decided about the served version (its `upgrade=` word), or None when it decided
+    nothing or looked at another install than the one here now (its `install=` word)."""
+    ran, said = _last_line(log)
+    words = dict(w.split("=", 1) for w in said if "=" in w)
+    decision, inspected = words.get("upgrade"), words.get("install")
+    if decision is None or inspected is not None:
+        return decision if inspected == installed_package.identity() else None
+    # Unnamed: written by 0.12.23 or older, or by an install without a record. It counts only in a later second
+    # than the files here; the next run by this version names its install.
+    changed = installed_package.changed_at()
+    return decision if changed is None or ran >= int(changed) + 1 else None
+
+
+def _last_line(log: Path) -> "tuple[float | None, list[str]]":
     try:
         with log.open("rb") as fh:
             fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
             lines = fh.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return None, []
     for line in reversed(lines):
         parts = line.split()
         if len(parts) > 1 and parts[1] == "keepawake":
             ts = _parse_utc(parts[0])
             if ts is not None:
-                return ts
-    return None
+                return ts, parts[2:]
+    return None, []
 
 
 def _mtime(path: Path) -> float | None:
@@ -1070,43 +1764,60 @@ def hook_last_run(cfg: dict) -> "float | None":
     return run[0] if run is not None else _mtime(_cli.installed_marker_path())
 
 
-def open_tasks(cfg: dict, now: float) -> "tuple[float | None, float | None, dict]":
-    """(mtime of the oldest open task nobody holds, earliest deliberate hold, {outcome: earliest
-    hold} for holds whose room line is 'undelivered' or 'unconfirmed') across every instance,
-    the agent's own tasks excepted."""
+def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict]":
+    """(mtimes of the open tasks nobody holds and the outbox has no answer for, oldest first; earliest
+    deliberate hold; {outcome: earliest hold} for holds whose room line is 'undelivered' or
+    'unconfirmed') across every instance, the agent's own tasks excepted. A task the outbox has an answer
+    for is a cleanup that has not run, never a waiting task; what became of the answer is answers.undelivered's."""
+    from . import answers
     agent = (cfg.get("AGENT_MXID") or "").lower()
     result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
     try:
         items = task_fields.list_open_tasks(Path(cfg.get("TASK_DIR") or _dirs.task_dir()),
                                             result_dir, instance=None)
     except OSError:
-        return None, None, {}
-    oldest = held = None
+        return [], None, {}  # health_row reports a folder that cannot be read
+    # A task file that is there and cannot be read is still a task nobody took.
+    known = {item["task_id"] for item in items}
+    waiting: list = [at for path, at in answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[0]
+                     if path.stem not in known and not os.path.lexists(result_dir / path.name)]
+    held = None
     stuck: dict = {}
     for item in items:
         if (item.get("sender") or "").lower() == agent:
             continue
-        mark = task_hold.read(result_dir, item["task_id"])
         ts = _mtime(Path(item["task_file"]))
-        # A task whose answer the outbox already has is a failed cleanup, never a hold.
-        if mark is not None and not _cli.task_settled(result_dir, item["task_id"]):
+        if answers.recorded(result_dir, item["task_id"], _state_dir(cfg)):
+            continue
+        mark = task_hold.read(result_dir, item["task_id"])
+        if mark is not None:
             held = min(t for t in (held, mark["since"]) if t is not None)
             outcome = _cli.hold_line_outcome(result_dir, item["task_id"])
             # The task is open, so a line withdrawn at its send left the asker with nothing.
             outcome = "undelivered" if outcome == "withdrawn" else outcome
             if outcome != "delivered":
                 stuck[outcome] = min(t for t in (stuck.get(outcome), mark["since"]) if t is not None)
-        elif oldest is None and ts is not None:
-            oldest = ts
-    return oldest, held, stuck
+        elif ts is not None:
+            waiting.append(ts)
+    return sorted(waiting), held, stuck
+
+
+def _answered_later(cfg: dict, arrived: float) -> bool:
+    """Whether a task that arrived after `arrived` was answered and the broker took it: pickup works since."""
+    from . import answers
+    result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
+    archive = Path(cfg.get("TASK_DIR") or _dirs.task_dir()) / "archive"
+    # Archiving renames the file, so its time is still the task's arrival.
+    later = [p for p in archive.rglob("task-*.txt") if (_mtime(p) or 0) > arrived]
+    return any(answers.really_answered(result_dir, p.stem, _state_dir(cfg)) for p in later)
 
 
 def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     """The core row for Sparrow's heartbeat; None while no keepawake task is installed.
     `alive` also counts the hook's activity marker."""
-    from . import runtime_text, self_upgrade
+    from . import answers, runtime_text, self_upgrade
     now = time.time() if now is None else now
-    tasks = _found(cron_dir(cfg), TASK)
+    tasks = _found(cron_dir(cfg), task_name())
     if not tasks:
         return None
     tune = runtime_text.tunables(runtime_text.current_cache(_state_dir(cfg), _instance(cfg)))
@@ -1125,25 +1836,58 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if hook is not None and not _within(now, hook, hook_stale_s):
         problems.append((HOOK_NOT_RUNNING, hook + hook_stale_s))
     # Before TASK_NOT_PICKED_UP: a lost connection is why a task waits, so it is the reason sent.
-    if listener_not_connected(cfg, now):
+    if _hook_fetch_on(cfg) and token_rejected(cfg):
+        refused = bounded_number((liveness.read_status(_state_dir(cfg), _instance(cfg)) or {}).get("ts"), 0, 1e11)
+        problems.append((TOKEN_REJECTED, refused))
+    elif _hook_fetch_on(cfg) and wedged_holder(cfg, now) is not None:
+        problems.append((LISTENER_WEDGED, disconnected_since(cfg)))
+    elif listener_not_connected(cfg, now):
         down_s = tune["listener_disconnect_age_s"]
         since = disconnected_since(cfg)
         if since is None or not _within(now, since, down_s):
             problems.append((LISTENER_NOT_CONNECTED, None if since is None else since + down_s))
-    oldest, held, stuck = open_tasks(cfg, now)
-    if oldest is not None and now - oldest > tune["stuck_task_age_s"]:
-        problems.append((TASK_NOT_PICKED_UP, oldest + tune["stuck_task_age_s"]))
+    waiting, held, stuck = open_tasks(cfg, now)
+    pickup_s = tune["stuck_task_age_s"]
+    overdue_s = max(pickup_s, TASK_OVERDUE_S)
+    # A task inside the wake window outranks an older one: it is what fails now.
+    late = [t for t in waiting if pickup_s < now - t <= overdue_s]
+    if late:
+        problems.append((TASK_NOT_PICKED_UP, late[0] + pickup_s))
+    overdue = [t for t in waiting if now - t > overdue_s]
+    # A later task answered since proves pickup works: the old one is then named, without the alarm.
+    unproven = next((t for t in overdue if not _answered_later(cfg, t)), None)
+    if unproven is not None:
+        problems.append((TASK_OVERDUE, unproven + overdue_s))
+    if answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[1]:
+        problems.append((TASK_NOT_PICKED_UP, None))
+    unsent, refused, parked, unreadable = answers.undelivered(
+        Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), _state_dir(cfg))
+    if unreadable:
+        problems.append((TASK_DELIVERY_PENDING, None))
+    pending = min((t for t in (unsent, refused) if t is not None), default=None)
+    if pending is not None and now - pending > DELIVERY_PENDING_S:
+        problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
     for outcome, reason in (("undelivered", TASK_HELD_UNDELIVERED), ("unconfirmed", TASK_HELD_UNCONFIRMED)):
         since = stuck.get(outcome)
         if since is not None and now - since > HELD_LINE_DELIVER_S:
             problems.append((reason, since + HELD_LINE_DELIVER_S))
+    late = running_version.behind(cfg)
+    if late is not None:
+        problems.append((RESTART_PENDING, running_version.pending_since(cfg, late["installed"], now)))
     failed = self_upgrade.failed_since(_state_dir(cfg))
+    decision = last_upgrade_decision(log)
+    if failed is None and decision is not None:
+        failed = self_upgrade.unfinished_since(_state_dir(cfg), decision)
     if failed is not None:
         problems.append((UPGRADE_FAILED, failed))
+    if decision == UNSUPPORTED_INSTALL:
+        problems.append((UNSUPPORTED_INSTALL, None))
     # Fresh but never run: no evidence either way yet.
     condition = "abnormal" if problems else "healthy" if ran is not None else "unknown"
     reason, since = (problems[0] if problems else (TASK_HELD, held) if held is not None
-                     else (None, None))
+                     else (TASK_OVERDUE, overdue[0] + overdue_s) if overdue
+                     else (TASK_DELIVERY_PENDING, parked + DELIVERY_PENDING_S)
+                     if parked is not None and now - parked > DELIVERY_PENDING_S else (None, None))
     return {"alive": alive, "motion": "unknown", "condition": condition,
             "reason": reason, "since": since}
 
@@ -1161,6 +1905,7 @@ def status_line(cfg: dict, now: float | None = None) -> "tuple[str, dict | None]
     flag = up and unmanaged_health_problem(cfg)[1] == NO_HEALTH_COMMAND
     return (f"{_utc(now)} listener={label} "
             f"last_keepawake={_utc(last) if last is not None else 'never'} health={health}"
+            + running_version.versions(cfg)
             + (f" flag=sparrow-{NO_HEALTH_COMMAND}" if flag else ""), row)
 
 
@@ -1214,7 +1959,8 @@ def main(args) -> int:
     if args.action == "keepawake":
         return keepawake(cfg, log)
     if args.action == "health":
-        row = health_row(cfg, log)
+        with contextlib.redirect_stdout(sys.stderr):  # stdout is the row alone
+            row = health_row(cfg, log)
         if row is not None:
             print(json.dumps(row, sort_keys=True))
         return 0

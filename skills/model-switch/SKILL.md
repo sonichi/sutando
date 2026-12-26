@@ -1,12 +1,12 @@
 ---
 name: model-switch
-description: "Change the core's model without the CLI: send /model to the live core's pane through the shared sender, wait for the CLI to accept it (answering its confirm dialog only under --confirm), record only once accepted; persistence is the CLI's own."
+description: "Change the core's model without the CLI: send /model to the live core's pane through the shared sender, wait for the CLI to accept it (answering its confirm dialog only under --confirm), record only once accepted; persistence is the CLI's own. A pool worker's session is switched only while it runs in a Claude folder of its own, and recorded per worker."
 user-invocable: true
 ---
 
 # model-switch
 
-`scripts/switch-model.sh <model> [--dry-run] [--confirm] [--accept-timeout S]` — `<model>` is one of the
+`scripts/switch-model.sh <model> [--dry-run] [--confirm] [--accept-timeout S] [--target core|worker]` — `<model>` is one of the
 CLI's aliases (`default|opus|sonnet|haiku|fable`) or a `claude-*` id, either with an optional `[1m]`
 tag (`default` takes none);
 anything else is refused before any write (exit 2).
@@ -20,7 +20,8 @@ acceptance from an earlier switch cannot pass as this one; (3) `/model <model>` 
 shared sender; (4) **wait for the CLI to accept**: a NEW `Set model to` line is the switch. A `[1m]` switch the CLI answers without naming the context size (Claude Code 2.1.322: "Set model to Sonnet 5.5 and saved as your default for new sessions") counts only when that line is new and the runtime's `settings.json` was saved after the send and names exactly that model (`pane-observe.sh --settings`); a line stating another size never counts. A warm
 core (cached conversation) first shows *"Yes, switch / No, go back"*; with `--confirm` — pass it on
 an owner instruction, the flag is the authorization — the helper answers Enter once and waits again;
-without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. No
+without it the dialog is cancelled (Escape) and the script exits 6 with nothing recorded. Either key goes only while that
+question, about that model, stands on a screen read right before it (`scripts/switch_question.py`); once it is gone nothing is pressed. No
 acceptance within `--accept-timeout` (default 20 s) is exit 8, nothing recorded. (5) Only then record
 `<workspace>/state/model-switch.json` `{model, previous, previous_source, accepted, confirmed, ts, by,
 settings_read}` — `previous` from the runtime's `settings.json`, else the last record (the CLI does not
@@ -64,6 +65,69 @@ overrides.
 Python comes from `sutando-config.sh python-bin`, never bare `python3`. The core-side entry
 `scripts/switch-model.sh` only execs this script. An owner message like "switch model to opus" is
 handled by running it; the dashboard's Quota tile shows the model the proxy then sees.
+
+## A pool worker's session
+
+Claude Code's `/model` saves the pick as the default of the Claude folder the session **runs in**
+(this CLI offers only "Yes, switch / No": there is no "this session only"). A pool worker normally
+runs in the core's folder, so a switch typed into its pane would change the core's default and every
+other worker's. So the script first tells whose session it targets (`scripts/worker_target.py`):
+
+- **The core's** (any session that is not a worker's): everything above, unchanged.
+- **A worker's** (`sutando-worker-<worker id>`, from `--session` or the session's own
+  `SUTANDO_TMUX_SESSION`): switched only while its running session uses a Claude folder of its own
+  (`skills/worker-pool/scripts/worker_claude_folder.py`, `<core folder>-workers/<worker id>`). What
+  is checked is the pane the send reaches, not a name: the one pane that session has on the selected
+  tmux socket (several panes, or no such session there: refused), its process and any `claude` child
+  of it. A same-named session on another tmux server never counts. Each of those processes must
+  carry that session's name and one `CLAUDE_CONFIG_DIR`, read from the running process, not from
+  disk. That folder must be the worker's own slot: a real directory, in a real `<core folder>-workers`
+  directory, with a `settings.json` of its own. A slot (or the directory holding the slots) that is a
+  link is refused wherever it points, another worker's folder and the core's included. The core's
+  folder, any other folder, no Claude process in the pane or an environment that cannot be read is
+  **exit 15**: nothing sent, nothing recorded; the message says to give the worker its own folder
+  (`worker_claude_folder.py ensure <core folder> <worker id>`) and restart it. A folder made while
+  the worker runs is not in use until that restart.
+- **The pane must stay the one that was checked.** The check is repeated right before the send,
+  before the confirming Enter and before the record; a different pane process or folder is exit 15
+  with nothing recorded. The send, the confirming Enter and the cancelling Escape are also bound to
+  the checked pane pid in tmux itself (`--expected-pid`, through `scripts/tmux-send-line.sh` and
+  `src/tmux-pane-keys.sh`), so keys never reach a pane replaced after the last check (exit 7 on the
+  send, 8 on the Enter or Escape).
+- **What is read comes from that pane too.** The baseline count, the acceptance line and the confirm
+  dialog are captured by the checked pane's id (`pane-observe.sh --pane <id> --expected-pid <pid>`),
+  never by session name, and only while that pane's process is still the checked one (its pid is
+  read before and after each capture in one tmux command list). Text on any other pane, or on the
+  pane after its process was replaced, never counts: a lost or replaced pane is exit 15, nothing
+  recorded.
+- **Not told apart** is **exit 14**, never a switch of the core: a worker session naming no worker
+  id; a session and a `SUTANDO_WORKER_ID` that name different workers (pass `--session` to name the
+  one meant); a worker's session (`SUTANDO_WORKER_ID` set) whose target resolved to the core's;
+  `--target` contradicting the session. `--target core` from a worker's session switches the core on
+  purpose.
+
+A worker's switch runs the same preflight, send, acceptance and confirm steps, with its own lock,
+and records `<workspace>/state/workers/<worker id>/model-switch.json` (the core's fields plus
+`worker`; `previous` and `settings_read` are the worker's own `settings.json`). It then keeps the
+worker's launch pick in step (`skills/worker-pool/scripts/worker_model.py set`; `default` drops the
+pick), so the next start does not undo the switch. It never writes `<workspace>/state/model-switch.json`,
+the model card's state or the core's `settings.json`. `--offline` is the core's (a worker: exit 2),
+and a down worker is never started from here. A picker a worker's switch leaves on screen is not
+dismissed by the core supervisor, which watches the core's pane only.
+
+**`--shared-folder`: a worker in the core's folder, switched in place.** With this flag a worker whose
+running session is in the core's Claude folder (`worker_target.py shared`, the same pane, process and
+environment checks) is switched too, without a restart, under the core's switch lock as well as its own.
+The CLI saves the pick as that folder's default; nothing of ours writes that file. Every session starts
+on an explicit model instead: the core on its own pick (`src/core_model_pick.py`, `<workspace>/state/core-model`,
+written by every core switch, `[1m]` and `default` kept exactly; passed as `--model` by
+`src/agent/claude/cli/start-cli.sh`), a worker on its launch pick, and a worker with none on the core's
+(recorded as its pick at that launch). Before the first such worker switch the folder's default as it was is
+kept as the core's pick when the core has none. What remains: a plain `claude` started by hand in that
+folder starts on the last pick of any session.
+
+`--dry-run` prints the session kind (`core`, `worker (<id>)` or `unidentified`), the record path and
+whether the switch would be refused (with the exit code), and exits 0 without sending.
 
 ## A Codex core
 
@@ -110,10 +174,15 @@ under those titles (a Codex core: `MODEL_SWITCH_CODEX_CHOICES` when set, else th
 itself lists in its home's `models_cache.json`, hidden ones left out, by Codex's priority); each carries a slug of its id (`sonnet-1m`), unique on the card, and the exact ids
 the card was built with are kept by its event id (`<workspace>/state/model-card-choices.json`). A tap
 is resolved through its own card's ids (`sonnet[1m]`), so it never changes the context size the list
-names, and it acts only while the list still has that id. An entry whose id is not a model name (one
+names, and it acts only while the list still has that id or `MODEL_SWITCH_CHOICES_BEFORE` names it as an earlier
+choice (then it switches to exactly that id). A choice with a version in its id says it in its title, as `Opus 5.6`
+(`claude-opus-5-6`) does because `opus` gives 5.5 before Claude Code 2.1.354; a title without a version (`Sonnet`,
+`Haiku`, `Fable`) is the CLI's alias and follows it. An entry whose id is not a model name (one
 starting with `-`, say) or whose title is too long for a button is left out. The card names the model in
-use, read only from `<workspace>/state/model-switch.json` and matched by exact id (an id the list
-lacks is named as recorded and no button is marked); with no record it says "the default model". A
+use: the one the core's session reports, else its configured one (`src/core_session_model.py`); the
+record in `<workspace>/state/model-switch.json` names it only while it agrees. It is matched to the
+list by exact id (an id the list lacks is named as it runs and no button is marked); when nothing
+says it reads "the default model". A
 card shows up to six models as buttons; a longer list (up to 60) is a row per family ("GPT-6 Sol"),
 its levels ("High", "Low") the row's taps, the family in use tagged "In use", so every model is one tap. With no readable list the menu is not posted (`{"status": "failed", "why": …}`: say
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.
@@ -160,3 +229,69 @@ One card, updated in place: the "switching" answer is an edit of the tapped menu
 card), and the outcome edits that same event again. A tap adds no message. Only where the edit cannot
 be made (a tap with no card event, or the edit refused) are the "switching" answer and the outcome
 posted as cards of their own, as above.
+
+### A pool worker's own card
+
+In the owner's checked DM with a pool worker, `/model` gets that worker's card: the worker's watcher
+answers it in code (`src/switch_card_intercept.py --worker`, which also runs a tap on it, so a worker
+that is busy or at its limit still answers), posted as the worker's own agent, card id
+`worker-model-switch`, buttons `card:model:worker:<slug>`. Its model in use is the worker's: its last
+accepted switch when newer than its run's launch, else its launch model. A tap runs
+`switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-folder`
+detached, then `settle --worker <id>`. Its records are under `<workspace>/state/workers/<id>/`.
+
+## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
+
+When on (`on`/`off`; a host `.env` value overrides the manifest), a core or worker that stands at a usage
+limit is switched once to the next model its runtime offers that is neither in use nor limited
+(`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
+limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
+switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
+fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
+gets one Escape first. An account switch's own unsent `continue` (recorded, never seen taken, at most six hours
+old) is taken out of the input box first, on this path and on a tapped or typed switch; any other text refuses
+the switch as before. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+model's own, while another model is offered, never moves the shared sign-in to another account
+(`model_only`), whether this setting is on or off.
+
+**An explicit off.** `off` in the host's `.env` also stops the monitor's answers to Claude Code's own Fable offers (the
+refusal that says "switch models with /model", and its "Switch to … and continue" row): the limit card follows
+instead. While nobody has set it, those are answered as before.
+
+**Which model.** Never one that can cost extra. The monitor types `/model` once into the empty input box, reads Claude
+Code's own menu and closes it with Escape; nothing is chosen in it. A model counts as free only when its whole row, with the
+indented lines under it, is word for word one known to be free (`_FREE_WORDS` in `src/runtime_models.py`, read off 2.1.353
+and 2.1.358). One line of the menu that is not recognized, wherever it stands, and nothing counts as free. Of those it takes the first in the order of the model card's choices (`switch-model.sh --choices`): the
+exact version if listed, else the version of that family the menu lists. In a low window the list scrolls: it is read
+once round with Down, one look per key, and put together by its numbers (`src/model_menu.py`); only Down and Escape are ever
+pressed there, and Claude Code must say afterwards that it kept the model. A gap, a number with two texts or a changed
+window makes it unclear. A row for a model picked by its id, also the bare one ("claude-opus-5-6 ✔ Custom model"), is known only in the exact
+form seen, and never free by itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
+menu that cannot be read (a window under about 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
+session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
+owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
+A switch that is refused five times, for example because of unsent text in the input box, is told to the owner once per
+limit, since no card follows once the menu has taken the refusal off the screen.
+Right after a change of the account the limit on screen may be the old account's: for two minutes after the change, or after
+the "continue" sent for it, nothing is switched, asked or said. Then it goes on only when that continue went out or the
+session made requests since, else half an hour after the change. A change in the middle of a switch ends it without a word.
+A changed sign-in that nobody has recorded counts from when it was first seen, also across a restart of the monitor; several
+of them in a row keep it quiet for ten minutes at most.
+The account card and a worker's "has stood still" card come once the two minutes are over, and say when the limit may still
+be the previous account's. All of it is counted by the monitor's own running time, so a clock that is set changes nothing.
+The switch itself is made only for the account it was decided on (`switch-model.sh --expect-account`, exit 18: the sign-in
+changed before the key, and none went); one that changes right after the key is named in the message.
+Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
+
+The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:
+the launcher copied those in when the session started, so a later change would not show. Asked by hand,
+`switch-model.sh --auto-on-limit-setting`, `--auto-on-limit-owner` and `--choices` read the `.env` first too, and say on
+stderr when the session holds an older copy. Before the menu is opened and
+before the switch the setting is asked again and the session's model compared: turned off, or another model picked
+meanwhile, ends it. A switch refused before anything was typed
+(exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up
+the window; any other failure does. The limit card says what was tried. When the monitor is restarted in the middle of a
+switch, the refusal is off the screen and no card follows: the next monitor tells the owner once that the session waits,
+while nobody went on there, and switches nothing. `python3 src/limit_auto_switch.py read-menu --session <tmux session> --workspace <workspace>` reads the menu
+of an idle session the same way, prints every row and what counts as free, and chooses nothing. `python3 src/limit_auto_switch.py status`
+reads, and only reads, what a limit would do now for each session.

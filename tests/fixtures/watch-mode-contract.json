@@ -1,0 +1,495 @@
+{
+  "about": "What the platform puts on a room message's task and whether the engine may answer it in the room. `watch_mode` `observe`: read, never answer. In a room the agent watches quietly every message carries `room_watch` `observe` and `sender_may_ask`: one whose `sender_may_ask` is not true is only read, also when it names the agent. A task that is only read names in `watched_for` whom the agent watched for when the platform made it; only that person may be told of it, and nobody when it is missing. The platform and the engine each test their own half against this same file.",
+  "observe_capability": "watch-observe-v1",
+  "cases": [
+    {
+      "name": "another person addresses it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": true,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "the owner addresses it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": true,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "nobody addresses it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "nobody addresses it, set to answer every message",
+      "card": {
+        "visibility": "all",
+        "trigger": "always"
+      },
+      "from": "member",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "watch_mode": "answer"
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "another of the owner's agents addresses it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "sibling",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@sibling.agent:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "a reply to its message, with no mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "reply",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "replied_to_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "a message that mentions it and its owner, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention with the owner",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions": "@owner:hs.example",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "its name in the text without a mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": false,
+      "how": "name",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "its name in the text, from a client that sends no mention list, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": false,
+      "how": "name, from a client that sends no mention list",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner speaks without a mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true,
+      "playbook": "room-watch"
+    },
+    {
+      "name": "the owner speaks without a mention, in a room nobody set",
+      "card": {},
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false"
+      },
+      "answered_in_room": true,
+      "playbook": "room-watch"
+    },
+    {
+      "name": "the owner speaks without a mention where they must mention it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "ownerTrigger": "mention"
+      },
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner asks another agent, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "how": "mention of another agent",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions": "@sibling.agent:hs.example",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner replies to another agent, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "how": "reply to another agent",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false",
+        "replied_to_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner asks it and another agent, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": true,
+      "how": "mention of it and another agent",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions": "@sibling.agent:hs.example",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "the owner replies to another agent and mentions it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": true,
+      "how": "reply to another agent, mentioning it",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "true",
+        "replied_to_you": "false",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "someone who may not ask writes, nobody addressed, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone who may not ask mentions it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone who may not ask replies to its message, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "reply",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false,
+        "replied_to_you": "false",
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone not on its list of people mentions it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "audience": "specific",
+        "audienceUsers": []
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner addresses it where only the owner may ask, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "mention",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "owner",
+      "addressed": true,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    }
+  ]
+}

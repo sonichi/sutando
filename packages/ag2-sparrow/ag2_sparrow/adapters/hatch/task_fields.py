@@ -8,6 +8,7 @@ left out of the list, so that hook never wakes a worker for it."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ipaddress
 import json
 import os
@@ -28,10 +29,9 @@ MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
 EXIT_BAD_AGENT = 3
 HELD_AWARE_ENV = "HATCH_HOOK_HELD_AWARE"
 CHANNEL_KINDS = ("dm", "room")
-_SENDER_PREFIX = re.compile(r"\[AG2Space\s+[^\]]+\]\s*")
 # The gateway folds a message onto one line, so a reply fallback ("> <@sender> quoted"
 # lines, a blank line, the reply) arrives as "> <@sender> quoted  reply".
-_REPLY_FALLBACK = re.compile(r">\s?<[^>\s]+>.*?\s{2,}(?=\S)")
+_REPLY_FALLBACK = re.compile(r"\A>\s?<[^>\s]+>.*?(?<!\s)\s{2,}(?=\S)")
 
 
 def valid_mxid(value: str) -> bool:
@@ -49,7 +49,7 @@ def valid_mxid(value: str) -> bool:
 def _split(text: str) -> "tuple[str, str]":
     """(sender prefix, the message after it without a Matrix reply fallback, which is
     the quoted message replied to, not the reply)."""
-    prefix = _SENDER_PREFIX.match(text)
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
     head = prefix.group(0) if prefix else ""
     rest = text[len(head):]
     fallback = _REPLY_FALLBACK.match(rest)
@@ -60,6 +60,23 @@ def snippet(body: str) -> str:
     """The message's first line, sender prefix kept, without a reply fallback."""
     head, rest = _split(body.split("\n", 1)[0].strip())
     return (head + rest)[:SNIPPET_MAX]
+
+
+def own_words(task_file: Path) -> str:
+    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable. A prefix or a
+    quote that names no address may be words of theirs, so it stays."""
+    try:
+        parsed = attested_headers(task_file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    start = local_task_protocol.quoted_block_spans(parsed.body)[0]
+    text = parsed.body[start or 0:].strip()
+    head, rest = _split(text)
+    cut = text[:len(text) - len(rest)][len(head):]
+    named = [head.strip()[len("[AG2Space"):-1].strip()] if head else []
+    named += [cut.split("<", 1)[1].split(">", 1)[0]] if cut else []
+    lines = (rest if all(map(valid_mxid, named)) else text).splitlines()
+    return next((s for line in lines if (s := line.strip()) and not s.startswith(">")), "")
 
 
 def _field(headers: dict, key: str) -> "str | None":
@@ -172,7 +189,14 @@ def main(argv=None) -> int:
     if not args.task_dir.is_dir():
         print(f"task dir not found: {args.task_dir}", file=sys.stderr)
         return 2
-    items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+    with contextlib.redirect_stdout(sys.stderr):  # stdout is the answer, one JSON list: nothing else may print there
+        if args.agent is not None:  # the hook's call: with HOOK_FETCH=1, one bounded relay pass first
+            from . import hook_fetch
+            hook_fetch.maybe_fetch()
+        items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+        if items and task_hold.asks(args.result_dir):
+            from . import cli, owner_ask
+            items = owner_ask.apply(items, cli._installed_config(), args.task_dir, args.result_dir, args.gateway_instance)
     if os.environ.get(HELD_AWARE_ENV) != "1":
         items = [item for item in items if not item.get("held")]
     json.dump(items, sys.stdout)

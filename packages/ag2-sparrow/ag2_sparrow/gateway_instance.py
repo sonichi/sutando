@@ -121,6 +121,8 @@ def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
 
 ROOM_PIECE_MIN = 6  # a shorter localpart is a "piece" of nearly any secret and reveals none
 MATRIX_ROOM_RE = re.compile(r"!([A-Za-z0-9._~=-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
+# Room version 12: an id is its create event's SHA-256, always 43 characters.
+SERVERLESS_ROOM_RE = re.compile(r"![A-Za-z0-9_-]{43}")
 MATRIX_USER_RE = re.compile(r"@([A-Za-z0-9._=/+-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
 
 
@@ -142,6 +144,16 @@ def owner_room(room: Any, identity: str) -> str:
     ids without a server part (room version 12) are refused. The one check every writer and reader
     of the owner DM applies, so an echoed credential never becomes a room."""
     return _own_server_id(room, MATRIX_ROOM_RE, identity)
+
+
+def owner_room_candidate(room: Any, identity: str) -> str:
+    """owner_room, or a whole room id with no server part (room version 12); any other length is an id that was
+    cut. It names no server, so only a caller that proves the room's members before each use may take it."""
+    if isinstance(room, str) and SERVERLESS_ROOM_RE.fullmatch(room):
+        local = room[1:]
+        piece = len(local) >= ROOM_PIECE_MIN and diagnostics.holds_or_is_piece(local)
+        return "" if diagnostics.contains_secret(room) or piece else room
+    return owner_room(room, identity)
 
 
 def owner_mxid(owner: Any, identity: str) -> str:

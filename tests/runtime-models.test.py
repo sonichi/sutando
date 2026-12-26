@@ -32,9 +32,10 @@ import runtime_models as RM
 from hitl import recovery, tui_gate
 from hitl.manager import HitlManager, HitlStore
 from hitl.replies import REPLY_FIELD, HitlReplyHandler
-from hitl.schema import STATUS_PENDING, STATUS_RESOLVED
+from hitl.schema import STATUS_PENDING
 
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
+PICKER_354 = (REPO / "tests" / "fixtures" / "pane-claude-model-picker-2.1.354.txt").read_text()
 MENU = (REPO / "tests" / "fixtures" / "core_recovery" / "seat-rate-limit-options.txt").read_text().rstrip("\n")
 CODEX_PICKER = ("  Select Model and Effort\n  1. gpt-6-sol  Frontier\n› 4. gpt-5.5 (current)  Proven model\n\n"
                 "  GPT-6-Sol ultra · ~/x")
@@ -53,6 +54,16 @@ class Parse(unittest.TestCase):
             ("fable-5-1", "Fable 5.1", "claude-fable-5-1"),
             ("haiku", "Haiku 4.5", "claude-haiku-4-5")])
 
+    def test_the_picker_with_a_lowercase_footer_is_read_too(self):
+        self.assertIn("esc to cancel", PICKER_354)
+        rows = RM.parse_picker(PICKER_354, "claude")
+        self.assertEqual([(r["label"], r["arg"]) for r in rows], [
+            ("Default (Sonnet 5.6)", "default"),
+            ("Sonnet 5.6", "claude-sonnet-5-6"),
+            ("Fable 5.2", "claude-fable-5-2"),
+            ("Opus 5.6", "claude-opus-5-6"),
+            ("Haiku 5.5", "claude-haiku-5-5")])
+
     def test_the_codex_picker_rows_carry_the_current_mark(self):
         rows = RM.parse_picker(CODEX_PICKER, "codex")
         self.assertEqual([(r["label"], r["current"], r["arg"]) for r in rows],
@@ -69,8 +80,9 @@ class Parse(unittest.TestCase):
             self.assertEqual([e["label"] for e in RM.offer(ws, "claude", "claude-opus-5-5", "fable")],
                              ["Sonnet 5 (1M context)", "Haiku 4.5"])
             self.assertEqual(RM.summary(ws, "claude", "claude-opus-5-5", "fable"),
-                             "This runtime offers: Default (Opus 5.5) · Opus 5.5 (in use) · Sonnet 5 (1M context) · "
-                             "Fable 5.1 (hit its limit) · Haiku 4.5.")
+                             "This runtime offers: Default (Opus 5.5) (may cost extra) · Opus 5.5 (may cost extra) (in use) · "
+                             "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) (hit its limit) · Haiku 4.5 (may cost extra).",
+                             "a row in words not known to be free says so")
 
 
 class Probe(unittest.TestCase):
@@ -99,6 +111,14 @@ class Probe(unittest.TestCase):
         self.assertEqual(len(RM.entries(self.ws, "claude")), 5)
         self.assertEqual(self.step(LIMIT), "")
         self.assertEqual(len(self.sent), 2, "one read per request")
+
+    def test_a_lowercase_footer_picker_it_opened_is_its_own_and_closed(self):
+        RM.request_probe(self.ws, CORE)
+        self.assertEqual(self.step(LIMIT), "probing")
+        self.assertEqual(self.step(PICKER_354), "ours")
+        self.assertEqual(self.sent, [("/model", "Enter"), "Escape"])
+        self.assertEqual(len(RM.entries(self.ws, "claude")), 5)
+        self.assertFalse(RM._probe_path(self.ws, CORE).exists())
 
     def test_a_picker_someone_else_opened_is_read_and_left_alone(self):
         self.assertEqual(self.step(PICKER), "read")
@@ -356,7 +376,7 @@ class Menu(Base):
 
 
 class Refresh(Base):
-    def test_refresh_closes_the_card_and_the_next_card_carries_the_runtimes_list(self):
+    def test_refresh_keeps_the_limit_card_and_it_then_carries_the_runtimes_list(self):
         req = self.card()
         self.assertFalse([a for a in req.actions if a.id.startswith("switch_model:")], "no list read yet")
         self.assertIn("Tap Refresh options", req.message)
@@ -364,19 +384,20 @@ class Refresh(Base):
         target = RA.Target(self.ws, "/tmp/x.sock", CORE)
         [receipt] = RA.run_pending(self.mgr, target)
         self.assertEqual(receipt["outcome"], "done")
-        self.assertEqual(self.mgr.get(req.id).status, STATUS_RESOLVED, "the owner asked: this card gives way")
+        self.assertEqual(self.mgr.get(req.id).status, STATUS_PENDING, "a limit card is one message: it stays")
         sent = []
         send = lambda k: sent.append(k) or True  # noqa: E731
         self.assertEqual(RM.probe_step(self.ws, CORE, "claude", False, "blocked-human", True, LIMIT, send), "probing")
         fresh = self.card()
-        self.assertNotEqual(fresh.id, req.id)
+        self.assertEqual(fresh.id, req.id, "the next tick rewrites the same card")
         self.assertEqual(RM.probe_step(self.ws, CORE, "claude", False, "blocked-human", True, PICKER, send), "ours")
         RA.refresh_limit_card(self.mgr, self.ws, CORE, "claude")
         card = self.mgr.get(fresh.id)
         self.assertEqual(card.status, STATUS_PENDING)
         self.assertEqual([a.label for a in card.actions if a.id.startswith("switch_model:")],
-                         ["Switch to Sonnet 5 (1M context)", "Switch to Fable 5.1", "Switch to Haiku 4.5"])
-        self.assertIn("Opus 5.5 (in use)", card.message)
+                         ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)",
+                          "Switch to Haiku 4.5 (may cost extra)"])
+        self.assertIn("Opus 5.5 (may cost extra) (in use)", card.message)
         self.assertEqual(sent, [("/model", "Enter"), "Escape"])
 
     def test_the_monitor_tick_that_reads_its_own_picker_raises_no_picker_card(self):

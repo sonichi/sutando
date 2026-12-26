@@ -50,6 +50,7 @@ from ag2_sparrow.bounded_file_read import read_regular  # noqa: E402
 from ag2_sparrow.adapters.codex.connect_cli import COMMAND as CODEX_LOCAL_COMMAND  # noqa: E402
 import worker_lane  # noqa: E402
 from connections import worker_agents_dir  # noqa: E402
+from quiet_args import unsaid  # noqa: E402
 
 WRITTEN_BY = f"{CLAUDE_LOCAL.command} install"
 WRITERS = (WRITTEN_BY, f"{CODEX_LOCAL_COMMAND} install", worker_lane.WRITTEN_BY)
@@ -99,7 +100,18 @@ def seat_env(root: str, mxid: str) -> "tuple[dict, str]":
         problem = f"{seat} is not a seat .env"
     if not problem and _sources.named_token_file(env) != own:
         problem = f"the seat {seat} names a token file other than its own, {own}"
+    if not problem:
+        _sources.repair_seat_credentials(seat)
     return ({}, problem) if problem else (env, "")
+
+
+def _names_a_declaration(path: Path, agents: Path) -> bool:
+    home = path.parent
+    try:
+        return (path.name == adapter.DECLARATION and home.name.endswith(SUFFIX)
+                and home.resolve().parent == Path(agents).resolve())
+    except (ValueError, OSError, RuntimeError):      # a word no path can have, or a loop of links
+        return False
 
 
 def load(path: Path, agents: Path) -> "tuple[dict | None, str]":
@@ -107,8 +119,7 @@ def load(path: Path, agents: Path) -> "tuple[dict | None, str]":
     come from the path's segment, never from the file."""
     path = Path(path)
     home = path.parent
-    if path.name != adapter.DECLARATION or not home.name.endswith(SUFFIX) or \
-            home.resolve().parent != Path(agents).resolve():
+    if not _names_a_declaration(path, agents):
         return None, f"{path}: not a declaration directly under {agents}"
     segment = home.name[:-len(SUFFIX)]
     # What the file's own bytes can do is a skip with a reason; only a failure to look is unavailable.
@@ -316,12 +327,17 @@ def main(argv=None, workspace=None, get_key=None, run=runpy.run_module, vault=No
         from vault_intercept import get_vault_key as get_key
     if args[0] == "--preflight":
         return preflight(workspace, get_key, vault)
+    if not _names_a_declaration(Path(args[0]), worker_agents_dir(Path(workspace))):
+        print(f"sparrow-agent-bridge: not starting: its word names no declaration directly under {worker_agents_dir(Path(workspace))}",
+              file=sys.stderr)      # not the word itself: it may be a login
+        return 2
+    path = Path(args[0])
     try:
-        decl, why = load(Path(args[0]), worker_agents_dir(Path(workspace)))
+        decl, why = load(path, worker_agents_dir(Path(workspace)))
     except ScanUnavailable as e:
         decl, why = None, str(e)
-    if decl is None:
-        print(f"sparrow-agent-bridge: not starting: {why}", file=sys.stderr)
+    if decl is None:        # the reason, without the word: a path of the right shape can still be anything
+        print(f"sparrow-agent-bridge: not starting: {unsaid(why, path, args[0], path.parent.name[:-len(SUFFIX)])}", file=sys.stderr)
         return 2
     token, url = "", ""
     if decl.get("worker"):

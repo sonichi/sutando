@@ -263,7 +263,7 @@ class TaskMediaRoute(unittest.TestCase):
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone", f"x [file: {own / 'chart.png'}]")
         with patch.object(mod, "_guarded_result_body",
-                          side_effect=lambda tid, raw: (raw, None)):
+                          side_effect=lambda tid, raw, **_kw: (raw, None)):
             mod._post_ready_results({"task-team-gone"})
         self.assertEqual(self._media_posts(), [])
         posts = self._result_posts()
@@ -277,14 +277,16 @@ class TaskMediaRoute(unittest.TestCase):
         mod.LOCAL_TIER = "team"
         mod._load_tier_map = lambda: {}
         self._allow_this_workspace_results(mod)
-        mod._write_task(self._team_signal_task("task-team-gone2"))
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):  # verified at intake
+            mod._write_task(self._team_signal_task("task-team-gone2"))
         for f in mod.TASKS_DIR.glob("task-team-gone2*"):
             f.unlink()
         own = mod.RESULTS_DIR / "task-team-gone2"
         own.mkdir(parents=True, exist_ok=True)
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone2", f"x [file: {own / 'chart.png'}]")
-        mod._post_ready_results({"task-team-gone2"})
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):
+            mod._post_ready_results({"task-team-gone2"})
         self.assertEqual(self._media_posts(), [])
         self.assertEqual(self._result_posts(), [])
         # Left for retry, not delivered — the withheld marker is intact.
@@ -560,7 +562,7 @@ class TaskMediaRoute(unittest.TestCase):
                 with patch.object(mod, "_req", side_effect=one):
                     mod._post_ready_results(inflight)
                 body = [p for p in posts if p[0] == "/v1/results"][0][1]["body"]
-                self.assertIn(f"[attachment not sent: {fpath} ({needle}", body)
+                self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} ({needle}", body)
                 self.assertNotIn(tid, inflight, "a reported refusal still delivers")
 
     # -- 7. instance isolation ---------------------------------------------- #

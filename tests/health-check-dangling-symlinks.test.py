@@ -29,6 +29,7 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import importlib.util
+import io
 import tempfile
 import unittest
 from unittest import mock
@@ -253,6 +254,60 @@ class TestDanglingSkillSymlinks(unittest.TestCase):
         r = self.hc.check_skill_symlinks()
         self.assertEqual(r["status"], "warn")
         self.assertEqual(r["_orphaned"], ["from-another-clone"])
+
+    def test_fix_removes_only_the_link_of_a_skill_removed_here(self):
+        self._skill("alpha")
+        (self.dst / "alpha").symlink_to(self.src / "alpha")
+        (self.dst / "removed").symlink_to(self.src / "removed")
+        other = self.src.parent / "other checkout" / "skills"
+        (self.dst / "foreign").symlink_to(other / "foreign")
+        (self.dst / "renamed").symlink_to(self.src / "nowhere")
+        check = self.hc.check_skill_symlinks()
+        self.assertEqual(check["_retired"], ["removed"])
+        self.assertEqual(check["_orphaned"], ["foreign", "renamed"])
+        self.assertIn("1 left by a removed skill: removed", check["detail"])
+
+        self.hc.apply_skill_symlink_fixes([check], stream=io.StringIO())
+        self.assertFalse((self.dst / "removed").is_symlink())
+        for kept in ("alpha", "foreign", "renamed"):
+            self.assertTrue((self.dst / kept).is_symlink(), kept)
+        self.assertEqual(check["status"], "warn")
+        self.assertEqual(check["_retired"], [])
+
+    def test_fix_clears_the_warning_when_only_removed_skills_were_left(self):
+        self._skill("alpha")
+        (self.dst / "alpha").symlink_to(self.src / "alpha")
+        (self.dst / "removed").symlink_to(self.src / "removed")
+        check = self.hc.check_skill_symlinks()
+        out = io.StringIO()
+        self.hc.apply_skill_symlink_fixes([check], stream=out)
+        self.assertIn("removed 1 left by a removed skill (removed)", out.getvalue())
+        self.assertEqual(check["status"], "ok", check["detail"])
+
+    def test_fix_keeps_a_link_whose_skill_came_back_after_the_check(self):
+        (self.dst / "back").symlink_to(self.src / "back")
+        check = self.hc.check_skill_symlinks()
+        self.assertEqual(check["_retired"], ["back"])
+        self._skill("back")
+        self.hc.fix_skill_symlinks(check)
+        self.assertTrue((self.dst / "back").exists())
+
+    def test_fix_keeps_the_link_of_a_skill_that_is_itself_a_link_to_an_unmounted_place(self):
+        (self.src / "external").symlink_to(self.src.parent / "unmounted" / "external")
+        (self.dst / "external").symlink_to(self.src / "external")
+        check = self.hc.check_skill_symlinks()
+        self.assertEqual(check["_retired"], [])
+        self.assertEqual(check["_orphaned"], ["external"])
+        self.hc.fix_skill_symlinks(check)
+        self.assertTrue((self.dst / "external").is_symlink())
+
+    def test_fix_reports_a_link_it_could_not_remove(self):
+        (self.dst / "removed").symlink_to(self.src / "removed")
+        check = self.hc.check_skill_symlinks()
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            res = self.hc.fix_skill_symlinks(check)
+        self.assertEqual(res["status"], "warn")
+        self.assertIn("removed: denied", res["detail"])
 
     def test_fix_repairs_a_dangling_link(self):
         """--fix must unlink first; symlink_to() alone raises FileExistsError,

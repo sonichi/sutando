@@ -37,6 +37,13 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py
+    # A declared worker's bridge runs this file under its launcher's command line: only flags are refused.
+    sys.path.insert(0, str(_SRC))
+    import bridge_args
+    bridge_args.check(sys.argv, "Usage: python3 src/remote-gateway-bridge.py\n\nStarts the gateway bridge. It takes no "
+                      "arguments; its settings are environment variables (packages/ag2-sparrow/README.md).", flags_only=True)
+
 # src/ first (workspace_default, util_paths), then the in-repo package root so
 # ``import ag2_sparrow`` resolves without an install step (same code the PyPI
 # dist ships; the in-repo copy is canonical for the live core).
@@ -126,41 +133,121 @@ def _sutando_core_recovery():
 _SUTANDO_CORE_RECOVERY_READER = None if _OWN_DIRS else _sutando_core_recovery
 
 
-def _sutando_runtime_profile():
-    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
-    import runtime_profile
-    return runtime_profile.read(WS)
-
-
-# Like the recovery record: the core's lanes carry the core's profile, a pool worker's lane none.
-_SUTANDO_RUNTIME_PROFILE_READER = None if _OWN_DIRS else _sutando_runtime_profile
-
 _QUOTA_TRACKER_MANIFEST = _REPO / "skills" / "quota-tracker" / "manifest.json"
 
 
-def _sutando_quota_status():
+def _sutando_quota_status(scoped=False):
     """The core's quota block (src/quota_status.py); a Codex core has none."""
     import core_recovery_state
     import quota_status
-    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS))
+    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS), scoped=scoped)
+
+
+_WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
+_WORKER_FOLDER_MODULE: dict = {}
+
+
+def _sutando_worker_has_own_folder(worker):
+    """Whether the pool gave `worker` a Claude folder of its own; None when that cannot be told."""
+    import importlib.util
+    import core_limit_hold
+    core = core_limit_hold.launch_config_dir()
+    if not core or not _WORKER_FOLDER_SCRIPT.is_file():
+        return None
+    mod = _WORKER_FOLDER_MODULE.get("mod")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("_sutando_worker_claude_folder", _WORKER_FOLDER_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKER_FOLDER_MODULE["mod"] = mod
+    return mod.folder(core, worker).is_dir()
+
+
+def _sutando_worker_quota_status(worker, scoped=False):
+    """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
+    import quota_status
+    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder, scoped=scoped)
 
 
 def _sutando_quota_status_reader():
     """The debounced reader, or None; a broken quota module costs the block, never the start."""
     try:
         import skill_config
-        if _OWN_DIRS or not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
+        if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
             return None
         import quota_status
-        return quota_status.Debounced(_sutando_quota_status)
+        scoped = skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", _QUOTA_TRACKER_MANIFEST)
+        if not _OWN_DIRS:
+            return quota_status.Debounced(lambda: _sutando_quota_status(scoped))
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        if not worker:
+            return None
+        return quota_status.Debounced(_sutando_worker_quota_status(worker, scoped), keyed=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return None
 
 
-# Like the recovery record, the core's lanes only; off without quota-tracker or with its switch off.
+# A pool worker's lane carries its own seat's quota, the core's lanes the core's; off without quota-tracker.
 _SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
+
+
+def _sutando_quota_state_reader():
+    """A reader of why the lane has no quota block (quota_status.unknown), or None; off with the block."""
+    try:
+        import skill_config
+        if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
+            return None
+        import core_recovery_state
+        import quota_status
+        if not _OWN_DIRS:
+            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS), with_basis=True)
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        if not worker:
+            return None
+        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder,
+                                            with_basis=True)
+    except Exception:  # noqa: BLE001 -- the block's own reader already logged a broken module
+        return None
+
+
+_SUTANDO_QUOTA_STATE_READER = _sutando_quota_state_reader()
+
+
+def _SUTANDO_QUOTA_READING_CHECK(basis):
+    """The account reading rebuilt now for the folder's account and switch generation a reading was taken
+    for, or None: what is sent is this, never the captured reading."""
+    import quota_status
+    return quota_status.reading_for_basis(WS, basis)
+
+
+def _sutando_runtime_profile():
+    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
+    import runtime_profile
+    return runtime_profile.read(WS)
+
+
+def _sutando_runtime_profile_reader():
+    """The core's reader on the core's lanes; a pool worker's lane reads its own worker's block."""
+    if not _OWN_DIRS:
+        return _sutando_runtime_profile
+    try:
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[remote-gateway-bridge] runtime profile off: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+    if not worker:
+        return None
+    import runtime_profile
+    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder)
+
+
+_SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
@@ -303,10 +390,29 @@ def _voice_room_owner() -> str:
     return owner
 
 
+def _voice_room_served_here(room: str) -> bool:
+    """Whether `room` is on this lane's own server, by the rule the drain posts by; a lane that does
+    not know its own agent answers for no room, since another lane may be the one that serves it."""
+    own = _delivery_destination.homeserver_of(_reenroll_identity())  # noqa: F821
+    if not own:
+        _log_backoff(("voice-room-lane-unknown",),  # noqa: F821
+                     "voice-room: question left unanswered: this lane's own agent is unknown")
+        return False
+    return _delivery_destination.deliverable_here(room, own, _serves_bare_room)  # noqa: F821
+
+
 VOICE_ROOM_VERIFIER = RoomMembershipVerifier(
     WS / "state" / CHECK_DIR_NAME, members=_gateway_room_members,
-    agent_mxid=lambda: _reenroll_identity(), owner_mxid=_voice_room_owner, log=lambda m: _log(m))  # noqa: F821
-_VOICE_ROOM_HELD: set = set()
+    agent_mxid=lambda: _reenroll_identity(), owner_mxid=_voice_room_owner, log=lambda m: _log(m),  # noqa: F821
+    serves=_voice_room_served_here)
+_VOICE_ROOM_HELD: "dict[str, float]" = {}  # result name -> monotonic time of its first refusal since it last verified
+# A result refused this long goes to the owner's DM. Counted while this bridge runs and the machine is awake.
+VOICE_ROOM_HOLD_MAX_S = 600.0
+_voice_hold_clock = time.monotonic
+_VOICE_DM_NEVER: set = set()  # held results this bridge has found may not go to the DM
+VOICE_HELD_DM_LINE = ("This answers something you asked by voice. I couldn't confirm that you and I are both in the "
+                      "room it was meant for, so I'm sending it here instead.")
+_VOICE_MOVED_TO_DM = "moved-to-owner-dm"
 
 
 def _voice_result_room(path: Path) -> "str | None":
@@ -324,10 +430,10 @@ def _voice_room_allowed(name: str, room: str) -> bool:
     """The result named `name` may post into `room` only once the gateway
     confirms owner AND agent are joined; an unreadable room ("") never may."""
     if room and VOICE_ROOM_VERIFIER.verified(room):
-        _VOICE_ROOM_HELD.discard(name)
+        _VOICE_ROOM_HELD.pop(name, None)
         return True
     if name not in _VOICE_ROOM_HELD:
-        _VOICE_ROOM_HELD.add(name)
+        _VOICE_ROOM_HELD[name] = _voice_hold_clock()
         why = f"{room} is not a verified owner+agent room" if room else "its body could not be read"
         _log(f"voice-room: holding {name} — {why}")  # noqa: F821
     return False
@@ -336,7 +442,92 @@ def _voice_room_allowed(name: str, room: str) -> bool:
 def _voice_result_room_verified(path: Path) -> bool:
     """Pre-claim: the room the file names on disk right now must verify."""
     room = _voice_result_room(path)
-    return True if room is None else _voice_room_allowed(path.name, room)
+    if room is None or _voice_room_allowed(path.name, room):
+        return True
+    if room and _voice_hold_clock() - _VOICE_ROOM_HELD[path.name] >= VOICE_ROOM_HOLD_MAX_S:
+        _move_held_voice_result_to_dm(path, room)
+    return False
+
+
+def _held_voice_dm_ready(path: Path) -> str:
+    """The owner DM the lane that delivers owner-directed files has now, or "" to keep holding."""
+    if not owner_directed_is_mine(path):  # noqa: F821
+        from connections import owner_dm, unaddressed_owner
+        row = unaddressed_owner(WS)[0]
+        return owner_dm(row, WS) if row is not None else ""
+    dm = proactive_room()  # noqa: F821
+    return "" if not dm or _owner_dm_upgrade_held(dm) else dm  # noqa: F821
+
+
+def _held_voice_dm_text(text: str) -> str:
+    """The owner-DM shape of a room-bound result: no room, no thread of that room, its files kept."""
+    parsed = parse_markers(text, skip_after_channel=DELIVERY_SKIP_AFTER_CHANNEL)  # noqa: F821
+    files = [f"[file: {a.value}]" for a in parsed.actions if a.kind == "attach"]
+    return "\n".join(["[dm-only]", VOICE_HELD_DM_LINE, "", parsed.body.strip(), *files]).rstrip() + "\n"
+
+
+def _why_not_to_dm(path: Path, text: str, room: str, dm: str) -> str:
+    """Why this result may never take the DM route, or ""."""
+    withheld = team_result_guard.guard_proactive_for_destination(  # noqa: F821
+        text, room, dm, "guest", None, secret_filter=filter_chat_secrets)[1]  # noqa: F821
+    if withheld is not None:
+        return f"the result guard withholds it from that room ({withheld})"
+    item = read_item(_proactive_outbox_root(), _voice_room_item_id(path, text)) or {}  # noqa: F821
+    if item and (dispatch_unsettled(item) or item.get("status") in ("DELIVERED", "PARKED")):  # noqa: F821
+        return "a send to that room may have gone through"
+    return ""
+
+
+def _voice_room_item_id(path: Path, text: str) -> str:
+    """The outbox item the drain uses for this file while it is addressed to its room."""
+    attaches = _proactive_attachments(text)  # noqa: F821
+    routed = _proactive_route(text)[2].strip()  # noqa: F821
+    body = routed or ("(file attached)" if attaches else "")
+    return _proactive_item_id(path.stem, body, attaches)  # noqa: F821
+
+
+def _move_held_voice_result_to_dm(path: Path, room: str) -> None:
+    """Rewrite a held result, under the drain's own claim, so that from here on it names no room:
+    it goes to the room or to the DM, never both, whatever verifies or restarts next."""
+    if path.name in _VOICE_DM_NEVER:
+        return
+    dm = _held_voice_dm_ready(path)
+    if not dm:
+        return
+    claim = path.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
+    try:
+        path.rename(claim)
+    except OSError:
+        return  # another drain has it
+    staged = path.with_name(f".{path.name}.dm")  # one name, so a crash's leftover is replaced by the next try
+    try:
+        text = read_ready_result(claim)  # noqa: F821
+        if text is None or _proactive_route(text)[:2] != ("send", room):  # noqa: F821
+            return
+        why_not = _why_not_to_dm(path, text, room, dm)
+        if why_not:
+            _VOICE_DM_NEVER.add(path.name)
+            _log(f"voice-room: {path.name} stays held, not sent to the owner DM: {why_not}")  # noqa: F821
+            return
+        staged.write_text(_held_voice_dm_text(text), encoding="utf-8")
+        os.replace(staged, claim)
+        _VOICE_ROOM_HELD.pop(path.name, None)
+        _log(f"voice-room: {path.name} goes to the owner DM: {room} could not be verified for "  # noqa: F821
+             f"{int(VOICE_ROOM_HOLD_MAX_S // 60)} min")
+        # A send the room refused left an item; parked, so the list says where its answer went.
+        _delivery_core("proactive").backend.park_unclaimed(  # noqa: F821
+            _voice_room_item_id(path, text), _VOICE_MOVED_TO_DM)
+    except Exception as e:  # noqa: BLE001 - it stays held under one name; the next pass tries again
+        why = diagnostics.describe(e)  # noqa: F821
+
+        _log_backoff(("voice-room-dm", path.name),  # noqa: F821
+                     f"voice-room: {path.name} could not be moved to the owner DM ({why})")
+    finally:
+        _hand_back(claim, path)  # noqa: F821
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass  # the next try writes over it
 
 
 def _tagged_voice_result(name: str) -> bool:
@@ -448,7 +639,7 @@ def _lane_dedupe_gate(task: dict):
     try:
         return lane_dedupe.duplicate_reason(WS / "state", task, GATEWAY_INSTANCE, log=_log,  # noqa: F821
                                             owner_lanes=owners, wait_s=wait_s, defer=mode["defer"],
-                                            group=group)
+                                            group=group, held=_task_held)  # noqa: F821
     except lane_dedupe.OwnerPending:
         return INTAKE_DEFER  # noqa: F821
 
@@ -534,9 +725,48 @@ def _ag2space_task_status(local_tid: str):
 
 
 TASK_STATUS = _ag2space_task_status
+# Watching is declared only where its playbook is: without it nothing tells the owner anything.
+OBSERVE_PLAYBOOK_INSTALLED = lambda: agent_triggers.observes(_REPO / "skills")  # noqa: E731,F821
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
+
+
+def _sutando_owner_dm_command(words: str):
+    """The owner's "restart core" / "stop core": what claims the message, writes the app's intent and
+    gives the line to answer with (src/core_restart_intent.py), or None for any other words."""
+    import core_restart_intent as intent
+    if not intent.parse_restart_command(words):
+        return None
+
+    def act(message_id: str, eligible):
+        # A message already claimed is only finished: infinity can never pass the age limit.
+        age = float("inf") if intent.is_claimed(str(WS), "ag2space", message_id) else eligible()
+        done = None if age is None else intent.chat_request(str(WS), words, "ag2space", age, message_id)
+        return (done[1] or "") if done else None
+    return act
+
+
+def _sutando_owner_dm_command_answered(message_id: str) -> bool:
+    import core_restart_intent as intent
+    return intent.reply_recorded(str(WS), "ag2space", message_id)
+
+
+# The core's lanes and a pool worker's lane share the core's workspace; a seat is another agent's own.
+OWNER_DM_COMMAND = (_sutando_owner_dm_command
+                    if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
+OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
+
+
+def _ag2space_serves_bare_room(room: str) -> bool:
+    """A pool worker's claim gate has already picked its one lane; among the core's, its connections do."""
+    if _LANE_WORKER:
+        return True
+    from connections import serves_bare_room
+    return serves_bare_room(GATEWAY_INSTANCE, room, WS)  # noqa: F821
+
+
+SERVES_BARE_ROOM = _ag2space_serves_bare_room
 
 
 def _ag2space_lane_server() -> str:
@@ -614,11 +844,18 @@ def _card_undeliverable(req, room: str) -> None:
          f"no serving lane of it reaches {room or 'the owner DM'}")
 
 
+def start_voice_room_checks() -> None:
+    """Answer the voice session's room questions, for the core's agent: every lane sees the one request
+    folder, and a worker's lane would answer for its own agent, which the room need not hold."""
+    if not _LANE_WORKER:
+        VOICE_ROOM_VERIFIER.start()
+
+
 CARD_CLAIM = _ag2space_card_claim
 STAND_DOWN_GATE = (_legacy_stand_down if not GATEWAY_INSTANCE  # noqa: F821
                    and not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 
 if _RUN_MAIN:  # pragma: no cover — script-entry tail; the subprocess suite drives it
     __name__ = "__main__"
-    VOICE_ROOM_VERIFIER.start()
+    start_voice_room_checks()
     run()  # noqa: F821  (defined by the exec above)

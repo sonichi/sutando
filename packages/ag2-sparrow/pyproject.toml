@@ -21,7 +21,8 @@ classifiers = [
   "Operating System :: MacOS",
   "Intended Audience :: Developers",
 ]
-# Zero third-party runtime deps — the client is stdlib-only (urllib/json/...).
+# Stdlib-only at run time (urllib/json/...). `cryptography` is the `seal` extra below, so an upgrader
+# that installs with --no-deps and then runs `pip check` is not stopped by it.
 dependencies = []
 
 [project.urls]
@@ -38,12 +39,14 @@ openclaw = []
 # Antigravity CLI adapter (ag2_sparrow/adapters/antigravity): stdlib-only, so the extra
 # only names the feature; `ag2-sparrow-antigravity-local install` sets it up.
 antigravity = []
+# A card's sealed input box (ag2_sparrow/card_seal: ECDH P-256, HKDF, AES-GCM); without it the
+# Add-account card refuses with NO_SEAL. Imported lazily, so nothing else needs it.
+seal = ["cryptography>=42"]
 
 [project.scripts]
-ag2-sparrow = "ag2_sparrow.remote_gateway_bridge:run"
-# Separate entry, not a subcommand: remote_gateway_bridge.run() reads no
-# argv, so every current invocation starts the bridge and any dispatcher
-# would change one of them.
+ag2-sparrow = "ag2_sparrow.command:main"
+# Separate entry, not a subcommand: `ag2-sparrow` starts the bridge and takes no
+# arguments.
 ag2-sparrow-outbox = "ag2_sparrow.outbox_cli:main"
 ag2-sparrow-hatch = "ag2_sparrow.adapters.hatch.cli:main"
 ag2-sparrow-claude-local = "ag2_sparrow.adapters.claude_code.cli:main"
@@ -59,8 +62,8 @@ include = ["ag2_sparrow*"]
 
 # Non-Python files the Hatch adapter installs; they must ship in the wheel.
 [tool.setuptools.package-data]
-# the guarded pane-key send and its bounded wait, vendored from src/
-"ag2_sparrow" = ["*.sh"]
+# the guarded pane-key send and its bounded wait, and the digest allowlist's config declaration, vendored from src/
+"ag2_sparrow" = ["*.sh", "public_digest.manifest.json"]
 "ag2_sparrow.adapters.hatch" = ["*.sh", "*.json"]
 "ag2_sparrow.adapters.claude_routine" = ["*.md"]
 "ag2_sparrow.adapters.claude_cloud_session" = ["*.md"]

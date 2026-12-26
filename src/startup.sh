@@ -5,6 +5,8 @@
 set -e
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 
 # --with-app is opt-in and parsed here so an unknown flag cannot silently do
 # nothing: every other argument is still ignored exactly as before.
@@ -586,19 +588,11 @@ else
 fi
 
 echo "Checking permissions..."
-# macOS 15+ silently writes a tiny PNG when Screen Recording is denied (exit 0).
-# Discriminator: real captures are hundreds-of-KB to MB; denied artifacts <2KB.
-# An all-black 5120x2880 PNG compresses to ~43KB (PNG handles flat colors well),
-# so 5KB is the safe floor — well above any denied output, well below any real
-# capture even on a locked / dark / blank desktop.
+# Preflight only: a real screencapture here makes macOS show its Screen Recording prompt.
+SCREEN_PERM=unknown
+[ -n "$PY" ] && SCREEN_PERM="$("$PY" "$REPO/src/sutando_platform.py" screen-recording-permission 2>/dev/null || echo unknown)"
 PERM_OK=1
-screencapture -x /tmp/sutando-permcheck.png 2>/dev/null || PERM_OK=0
-if [ "$PERM_OK" -eq 1 ]; then
-  # wc -c is portable across BSD (macOS) and GNU coreutils (Homebrew may override).
-  permcheck_size=$(wc -c < /tmp/sutando-permcheck.png 2>/dev/null | tr -d ' ' || echo 0)
-  if [ "${permcheck_size:-0}" -lt 5000 ]; then PERM_OK=0; fi
-fi
-rm -f /tmp/sutando-permcheck.png
+[ "$SCREEN_PERM" = "denied" ] && PERM_OK=0
 if [ "$PERM_OK" -eq 0 ]; then
   echo "  ⚠ Screen Recording not granted (or stale)"
   echo "    → System Settings → Privacy & Security → Screen & System Audio Recording"
@@ -608,8 +602,10 @@ if [ "$PERM_OK" -eq 0 ]; then
     echo "    → A screen-capture server is already running on :7845 with the old (denied) perm."
     echo "      Kill it before re-running: lsof -ti:7845 | xargs kill"
   fi
-else
+elif [ "$SCREEN_PERM" = "granted" ]; then
   echo "  ✓ Screen Recording"
+else
+  echo "  ~ Screen Recording could not be checked"
 fi
 
 # Check Accessibility (needed for context drop shortcut)
@@ -818,6 +814,8 @@ start_credential_proxy() {
     _PROXY_SCRIPT="$REPO/skills/quota-tracker/scripts/credential-proxy.ts"
     [ -f "$_PROXY_SCRIPT" ] || _PROXY_SCRIPT="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path skills/quota-tracker/scripts/credential-proxy.ts)"
   fi
+  # The child inherits the CLAUDE_CONFIG_DIR exported above (the core's own, from
+  # resolve_claude_config_dir), so it hashes to the same keychain item as the core.
   run_node_service credential-proxy "$_PROXY_SCRIPT" > /tmp/credential-proxy.log 2>&1 &
   sleep 1
   if lsof -i :7846 > /dev/null 2>&1; then
@@ -1080,6 +1078,9 @@ channel_bridge_supervised() {
   return 1
 }
 
+# SUTANDO_BRIDGE_HANDOVER_S below: nothing starts a bare bridge again, so it waits a minute, in the background, for an
+# old one that is slow to stop. After that it ends, and the health check says why.
+
 # 6. Telegram bridge (optional — needs TELEGRAM_BOT_TOKEN, skip with SKIP_TELEGRAM=1)
 if [ "${SKIP_TELEGRAM:-}" = "1" ]; then
   echo "  ~ telegram bridge (skipped via SKIP_TELEGRAM)"
@@ -1104,7 +1105,7 @@ elif _TG_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
       done
     fi
     if [ -n "$TGPY" ]; then
-      "$TGPY" src/telegram-bridge.py > "$LOGS_DIR/telegram-bridge.log" 2>&1 &
+      SUTANDO_BRIDGE_HANDOVER_S=60 "$TGPY" src/telegram-bridge.py > "$LOGS_DIR/telegram-bridge.log" 2>&1 &
       echo "  ✓ telegram bridge ($TGPY)"
       _vault_scanner_check "$TGPY" "telegram bridge"
     else
@@ -1170,7 +1171,7 @@ elif _DC_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
     echo "  ✓ discord bridge (launchd-supervised)"
   elif ! pgrep -f "discord-bridge" > /dev/null 2>&1; then
     echo "  Starting Discord bridge with $PYTHON_WITH_DISCORD..."
-    PYTHONUNBUFFERED=1 "$PYTHON_WITH_DISCORD" src/discord-bridge.py > "$LOGS_DIR/discord-bridge.log" 2>&1 &
+    SUTANDO_BRIDGE_HANDOVER_S=60 PYTHONUNBUFFERED=1 "$PYTHON_WITH_DISCORD" src/discord-bridge.py > "$LOGS_DIR/discord-bridge.log" 2>&1 &
     echo "  ✓ discord bridge"
     _vault_scanner_check "$PYTHON_WITH_DISCORD" "discord bridge"
   else
@@ -1216,7 +1217,7 @@ elif _SL_ENV="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path channels
     # with if/then/fi, not `&&`: a failing `&&` chain is itself non-zero and
     # would abort identically. (@john-the-dev on #2638.)
     if [ -f "$_SL_ENV" ]; then set -a; . "$_SL_ENV"; set +a; fi
-    "$PYTHON_WITH_SLACK" src/slack-bridge.py > "$LOGS_DIR/slack-bridge.log" 2>&1 &
+    SUTANDO_BRIDGE_HANDOVER_S=60 "$PYTHON_WITH_SLACK" src/slack-bridge.py > "$LOGS_DIR/slack-bridge.log" 2>&1 &
     echo "  ✓ slack bridge"
     _vault_scanner_check "$PYTHON_WITH_SLACK" "slack bridge"
   else

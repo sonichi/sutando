@@ -52,6 +52,30 @@ class ConnectorCards(unittest.TestCase):
             return {"ok": True, "event_id": "$card1"} if answer is None else answer
         return cc.Poster(self.state, post, log=self.logs.append, clock=clock)
 
+    def test_queued_and_posted_cards_are_owner_only_whatever_the_umask(self):
+        # A card may carry a sign-in code: its files 0600 and their dirs 0700, an older open dir tightened too.
+        outbox = self.state.joinpath(*cc.OUTBOX)
+        outbox.mkdir(parents=True, mode=0o755)
+        os.chmod(outbox, 0o755)
+        (outbox / ("0" * 32 + ".json.tmp")).write_text("{}")
+        os.chmod(outbox / ("0" * 32 + ".json.tmp"), 0o644)
+        old = os.umask(0o022)
+        try:
+            body, card = model_card()
+            qid = cc.queue(self.state, ROOM, body, card, now=1000.0)
+            mode = lambda p: oct(p.stat().st_mode & 0o777)  # noqa: E731
+            self.assertEqual((mode(outbox / (qid + ".json")), mode(outbox), mode(outbox.parent)),
+                             ("0o600", "0o700", "0o700"))
+            cc._write(outbox / ("0" * 32 + ".json"), {"x": 1})
+            self.assertEqual(mode(outbox / ("0" * 32 + ".json")), "0o600", "a temp an older writer left is made private")
+            (outbox / ("0" * 32 + ".json")).unlink()
+            self.assertEqual(self.poster().sweep(), 1, "the card still posts")
+            posted = self.state.joinpath(*cc.POSTED)
+            self.assertEqual((mode(posted / (qid + ".json")), mode(posted)), ("0o600", "0o700"))
+            self.assertEqual(cc.absorb(self.state, self.root), 1, "and is still recorded")
+        finally:
+            os.umask(old)
+
     def posted(self):
         body, card = model_card()
         cc.queue(self.state, ROOM, body, card, now=1000.0)
@@ -142,10 +166,230 @@ class ConnectorCards(unittest.TestCase):
         self.assertEqual(sent["extra_content"], {"space.ag2.card": settled[1]})
         self.assertEqual(cc.absorb(self.state, self.root), 1)
         # The menu's buttons no longer act: the event now shows the settled card.
+        # The owner's tap on it is stale (refused with the out-of-date line), never a forgery and never acted on.
         verdict = cc.click(headers("Switch to Opus"), "Switch to Opus", self.root)
-        self.assertEqual(verdict.verdict, cc._core()[0].FORGED)
+        self.assertEqual(verdict.verdict, cc._core()[0].STALE)
         with self.assertRaises(ValueError):
             cc.queue(self.state, ROOM, *settled, edit="not-an-event")
+
+    def test_a_taps_answer_is_posted_under_the_tap_and_the_tapped_card_points_to_it(self):
+        ac, _ = cc._core()
+        self.posted()                                   # the menu, as $card1
+        answer = ac.build("model-switch-status", "pending", title="Model", body="Switching", text="Switching to Opus.",
+                          buttons=[ac.button("Undo", "reply", reply="Undo", command=ac.reply("model", "agent", "undo"))])
+        qid = cc.queue(self.state, ROOM, *answer, edit="$card1", below=True)
+        self.assertEqual(self.poster({"ok": True, "event_id": "$answer1"}).sweep(), 1)
+        new, moved = self.sent[-2:]
+        self.assertEqual((new["op"], new.get("event_id"), new["dedupe_key"]), ("message", None, "agent-card:" + qid))
+        self.assertEqual((moved["op"], moved["event_id"], moved["dedupe_key"], moved["body"]),
+                         ("edit", "$card1", "agent-card-moved:" + qid, cc.ANSWERED_BELOW))
+        pointer = moved["extra_content"]["space.ag2.card"]
+        self.assertEqual((pointer["id"], pointer["text"], pointer.get("buttons")), (cc.POINTER_CARD, cc.ANSWERED_BELOW, None))
+        self.assertIsNone(ac.problem(pointer), "the client draws the pointer")
+        self.assertEqual(cc.moved_to(self.state, "$card1"), "$answer1")
+        self.assertEqual(cc.absorb(self.state, self.root), 2)
+        # The tapped menu's buttons stop acting, as after an edit in place; the answer's act.
+        self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.STALE)
+        undo = headers("Undo", event="$answer1", card_click=json.dumps({"card_id": "model-switch-status", "action": "Undo"}))
+        self.assertEqual(cc.click(undo, "Undo", self.root).verdict, ac.COMMAND)
+
+    def test_a_later_edit_of_a_tapped_card_lands_on_its_answer_below_one_hop_only(self):
+        ac, _ = cc._core()
+        self.posted()
+        note = lambda text: ac.build("model-switch-status", "done", title="Model", body=text, text=text)
+        cc.queue(self.state, ROOM, *note("Switching."), edit="$card1", below=True)
+        self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+        # How it ended edits the answer in place, not the pointer left behind, and does not move again.
+        cc.queue(self.state, ROOM, *note("Switched."), edit="$card1")
+        cc.queue(self.state, ROOM, *note("Switched, really."), edit="$card1", below=True)
+        self.sent.clear()
+        self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+        self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+        self.assertEqual([(p["op"], p.get("event_id")) for p in self.sent], [("edit", "$answer1"), ("edit", "$answer1")])
+        # A tap on the answer moves its own answer below it; an edit of the first card still lands one hop away.
+        cc.queue(self.state, ROOM, *note("Again."), edit="$answer1", below=True)
+        self.poster({"ok": True, "event_id": "$answer2"}).sweep()
+        self.assertEqual((cc.moved_to(self.state, "$answer1"), cc.moved_to(self.state, "$card1")), ("$answer2", "$answer1"))
+        self.assertEqual(cc.moved_to(self.state, "$never"), "$never")
+
+    def test_the_answer_stands_when_the_tapped_card_cannot_be_pointed_to_it(self):
+        ac, _ = cc._core()
+        self.posted()
+        answer = ac.build("model-switch-status", "done", title="Model", body="Switched", text="Switched.")
+        cc.queue(self.state, ROOM, *answer, edit="$card1", below=True)
+
+        def post(payload):
+            self.sent.append(payload)
+            if payload["op"] == "edit":
+                raise OSError("relay down")
+            return {"ok": True, "event_id": "$answer1"}
+        self.assertEqual(cc.Poster(self.state, post, log=self.logs.append, clock=lambda: 1000.0).sweep(), 1)
+        self.assertEqual(cc.moved_to(self.state, "$card1"), "$answer1")
+        self.assertIn("agent-card: the tapped card was not pointed to its answer (OSError)", self.logs)
+        # No answer posted: nothing to point to, nothing moved, and the card stays queued.
+        qid = cc.queue(self.state, ROOM, *answer, edit="$other", below=True)
+        self.sent.clear()
+        self.assertEqual(self.poster({"ok": False}).sweep(), 0)
+        self.assertEqual([p["op"] for p in self.sent], ["message"])
+        self.assertEqual((cc.moved_to(self.state, "$other"), cc.outcome(self.state, qid)), ("$other", ""))
+
+    def below_answer(self):
+        """The menu posted and recorded as $card1, and an answer with a button queued under a tap on it."""
+        ac, _ = cc._core()
+        self.posted()
+        answer = ac.build("model-switch-status", "pending", title="Model", body="Switching", text="Switching to Opus.",
+                          buttons=[ac.button("Undo", "reply", reply="Undo", command=ac.reply("model", "agent", "undo"))])
+        return cc.queue(self.state, ROOM, *answer, edit="$card1", below=True)
+
+    def undo_tap(self):
+        ac, _ = cc._core()
+        tap = headers("Undo", event="$answer1", card_click=json.dumps({"card_id": "model-switch-status", "action": "Undo"}))
+        return cc.click(tap, "Undo", self.root).verdict
+
+    def test_a_tap_on_the_answer_acts_while_the_tapped_card_is_still_being_pointed_to_it(self):
+        ac, _ = cc._core()
+        self.below_answer()
+        during = {}
+
+        def post(payload):
+            self.sent.append(payload)
+            if payload["op"] == "edit":
+                # The pointer edit is on its way (it may be slow): the owner already sees the answer and taps it.
+                cc.absorb(self.state, self.root)
+                during.update(tap=self.undo_tap(), moved=cc.moved_to(self.state, "$card1"),
+                              old=cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict)
+            return {"ok": True, "event_id": "$answer1"}
+        self.assertEqual(cc.Poster(self.state, post, log=self.logs.append, clock=lambda: 1000.0).sweep(), 1)
+        self.assertEqual([p["op"] for p in self.sent[-2:]], ["message", "edit"])
+        self.assertEqual(during, {"tap": ac.COMMAND, "moved": "$answer1", "old": ac.STALE})
+
+    def desk(self, pause, clock=None):
+        from ag2_sparrow import card_desk
+        return card_desk.Desk(str(self.root), lambda f, b: None, lambda t: t, [], bridge_state=self.state,
+                              clock=clock or (lambda: 0.0), pause=pause)
+
+    def answer_tap(self, event="$answer1"):
+        return headers("Undo", event=event, card_click=json.dumps({"card_id": "model-switch-status", "action": "Undo"}))
+
+    def test_a_tap_on_the_answer_before_its_send_is_answered_waits_for_its_record_and_acts_once(self):
+        # Review on #6925: the room shows the new card while the send's answer is still on its way; a tap
+        # then must not be refused (no record yet) and must act only once that record is in.
+        ac, _ = cc._core()
+        self.below_answer()
+        self.sent.clear()
+        self.assertEqual(cc.click(self.answer_tap(), "Undo", self.root).verdict, ac.FORGED, "unrecorded: not a command")
+        poster, sweeps = self.poster({"ok": True, "event_id": "$answer1"}), []
+
+        def pause(_s):
+            sweeps.append(poster.sweep())    # the bridge's own thread: the send's answer comes in meanwhile
+        verdict = self.desk(pause).judged(self.answer_tap(), "Undo")
+        self.assertEqual((verdict.verdict, verdict.command.verb), (ac.COMMAND, "undo"))
+        self.assertEqual(sweeps, [1], "judged once the answer was recorded, not before")
+        self.assertEqual([p["op"] for p in self.sent], ["message", "edit"])
+        # A tap on an id that is not the posted card is still refused once the card is recorded: waited for, never trusted.
+        self.assertEqual(self.desk(pause).judged(self.answer_tap("$other"), "Undo").verdict, ac.FORGED)
+
+    def test_a_tap_whose_card_is_recorded_between_the_last_absorb_and_the_queue_check_acts(self):
+        # Review on #6925: the bridge posts and removes the queue entry after the desk's absorb but before its
+        # queue check; the record is on disk, not in the ledger, and the tap must still be judged on it.
+        ac, _ = cc._core()
+        self.below_answer()
+        poster, real, handed = self.poster({"ok": True, "event_id": "$answer1"}), cc.in_flight, []
+
+        def in_flight(*a):
+            if not handed:
+                handed.append(poster.sweep())       # the handoff: posted, recorded, dequeued, right here
+            return real(*a)
+        with mock.patch.object(cc, "in_flight", in_flight):
+            verdict = self.desk(lambda s: self.fail("the queue is clear: no wait")).judged(self.answer_tap(), "Undo")
+        self.assertEqual(handed, [1])
+        self.assertEqual(verdict.verdict, ac.COMMAND)
+        with mock.patch.object(cc, "in_flight", lambda *a: False):
+            self.assertEqual(self.desk(lambda s: None).judged(self.answer_tap("$other"), "Undo").verdict, ac.FORGED,
+                             "still checked against the record: another event is refused")
+
+    def test_a_tap_after_a_lost_send_answer_is_held_until_the_resend_records_it_and_never_acts_twice(self):
+        # Review on #6925: the send went through but its answer was lost; the card is sent again under its
+        # key (one message at the server), and a tap on it meanwhile waits for that record.
+        from ag2_sparrow import card_desk
+        ac, _ = cc._core()
+        qid = self.below_answer()
+        self.sent.clear()
+        now, answers = [1000.0], [TimeoutError("answer lost"), {"ok": True, "event_id": "$answer1"}]
+
+        def post(payload):
+            self.sent.append(payload)
+            got = answers.pop(0) if payload["op"] == "message" else {"ok": True, "event_id": "$card1"}
+            if isinstance(got, Exception):
+                raise got
+            return got
+        poster = cc.Poster(self.state, post, log=self.logs.append, clock=lambda: now[0])
+        self.assertEqual(poster.sweep(), 0)     # posted at the server, but this side never heard so
+
+        def pause(_s):
+            now[0] += cc.RETRY_BASE_S       # the retry's wait passes on the bridge's thread
+            poster.sweep()
+        verdict = self.desk(pause).judged(self.answer_tap(), "Undo")
+        self.assertEqual(verdict.verdict, ac.COMMAND)
+        messages = [p for p in self.sent if p["op"] == "message"]
+        self.assertEqual({p["dedupe_key"] for p in messages}, {"agent-card:" + qid}, "the resend is the same message")
+        self.assertEqual(len(messages), 2)
+        # The same task served again (a connector restart before it was done) is judged the same, once more, at once.
+        self.assertEqual(self.desk(lambda s: self.fail("no wait")).judged(self.answer_tap(), "Undo").verdict, ac.COMMAND)
+        # A card that stays unrecorded past the wait is not refused: the task is served again later.
+        self.setUp()
+        self.below_answer()
+        clock = iter(range(0, 1000, 5))
+        with self.assertRaises(card_desk.TapPending), mock.patch.object(cc, "absorb", side_effect=OSError("ledger")):
+            self.desk(lambda s: None, clock=lambda: float(next(clock))).judged(self.answer_tap(), "Undo")
+
+    def test_a_sweep_stopped_while_recording_an_answer_below_is_finished_by_the_next(self):
+        ac, _ = cc._core()
+
+        class Stopped(BaseException):
+            """The process ending mid-sweep: nothing in the sweep catches it."""
+
+        def run(stop_at):
+            """One sweep stopped at `stop_at`, then a new process's sweep; whether the stop was reached."""
+            self.setUp()
+            qid = self.below_answer()
+            self.sent.clear()
+            real_write, real_dirs, writes, hit = cc._write, cc._private_dirs, [0], []
+
+            def write(path, record):
+                writes[0] += 1
+                if stop_at == ("write", writes[0]):
+                    hit.append(1)
+                    raise Stopped()
+                real_write(path, record)
+
+            def dirs(folder):
+                if stop_at == "before-moved" and folder.name == cc.MOVED[-1]:
+                    hit.append(1)
+                    raise Stopped()      # the answer's event is known; where the tapped card went is not saved yet
+                real_dirs(folder)
+            with mock.patch.object(cc, "_write", write), mock.patch.object(cc, "_private_dirs", dirs):
+                try:
+                    self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+                except Stopped:
+                    pass
+            self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+            self.poster({"ok": True, "event_id": "$answer1"}).sweep()
+            cc.absorb(self.state, self.root)
+            self.assertEqual(cc.moved_to(self.state, "$card1"), "$answer1", stop_at)
+            self.assertEqual(cc.outcome(self.state, qid), "posted", stop_at)
+            self.assertEqual(self.undo_tap(), ac.COMMAND, stop_at)
+            self.assertEqual(cc.click(headers("Switch to Opus"), "Switch to Opus", self.root).verdict, ac.STALE, stop_at)
+            # One answer, under one key, and the tapped card pointed to it; never an edit of the answer by itself.
+            self.assertEqual({(p["op"], p.get("event_id"), p["dedupe_key"]) for p in self.sent},
+                             {("message", None, "agent-card:" + qid), ("edit", "$card1", "agent-card-moved:" + qid)}, stop_at)
+            self.assertEqual(list(self.state.joinpath(*cc.OUTBOX).glob("*.json")), [], stop_at)
+            return bool(hit)
+        self.assertTrue(run("before-moved"))
+        stops = 0
+        while run(("write", stops + 1)):
+            stops += 1
+        self.assertGreaterEqual(stops, 4, "the attempt mark, the note of the answer and both records")
 
     def test_an_edit_the_server_refuses_is_posted_as_a_new_card_and_a_network_failure_is_retried(self):
         ac, _ = cc._core()

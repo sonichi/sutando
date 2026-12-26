@@ -21,7 +21,7 @@ isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claude_code_fixtures import cli, ConnectBase, hold_consumer, inbox, unhold  # noqa: E402
-from ag2_sparrow import connector_cards, model_switch  # noqa: E402
+from ag2_sparrow import card_desk, connector_cards, model_switch  # noqa: E402
 
 from ag2_sparrow.adapters.claude_code import model_card  # noqa: E402
 
@@ -88,17 +88,26 @@ class Claim(Base):
 
     def test_the_owners_tap_picks_the_model_and_starts_the_live_switch(self):
         self.menu_posted()
-        said = "Use Opus"
+        said = "Use Opus 5.6"
         rc, out = self.claim(self.task("task-t", said, reply_to="$menu",
                                        click={"card_id": model_switch.CARD, "action": said}))
         self.assertEqual(rc, 1)
         self.assertIn("(model-picked)", out["refused"])
-        self.assertEqual(self.state()["wanted"], "opus")
+        self.assertEqual(self.state()["wanted"], "claude-opus-5-6")
         self.assertEqual(self.started, [self.root])
         self.assertEqual((self.results / "task-t.txt").read_text(), model_switch.ANSWERED)
         queued, = self.queued()
-        self.assertIn("Switching to Opus", queued["card"]["text"])
+        self.assertIn("Switching to Opus 5.6", queued["card"]["text"])
         self.assertEqual(queued.get("edit"), "$menu", "shown in place of the menu tapped, not as a second card")
+
+    def test_a_card_posted_with_an_earlier_choice_still_switches_to_exactly_it(self):
+        with mock.patch.object(model_card, "CHOICES", (("default", "Default"), ("opus", "Opus"))):
+            self.menu_posted()
+        said = "Use Opus"
+        rc, out = self.claim(self.task("task-e", said, reply_to="$menu", click={"card_id": model_switch.CARD, "action": said}))
+        self.assertIn("(model-picked)", out["refused"])
+        self.assertEqual((self.state()["wanted"], self.started), ("opus", [self.root]))
+        self.assertNotIn("opus", [m["id"] for m in self.state()["available"]], "honoured, not offered")
 
     def test_a_tap_by_anyone_but_the_owner_in_their_dm_is_refused_and_picks_nothing(self):
         self.menu_posted()
@@ -117,8 +126,29 @@ class Claim(Base):
         for t, said in (("task-o", "which model is best for coding?"), ("task-w", "/models please")):
             rc, out = self.claim(self.task(t, said))
             self.assertEqual((rc, out.get("admission")), (0, "owner"), t)
-        rc, out = self.claim(self.task("task-g", "/model", tier="owner", kind="room"))
-        self.assertEqual((rc, out.get("admission")), (0, "owner"), "/model outside the DM is ordinary text")
+        rc, out = self.claim(self.task("task-g", "/model", kind="room"))
+        self.assertEqual(rc, 1, "the owner's /model in a room is answered here, never by the session")
+        self.assertNotIn("admission", out)
+        self.assertIn("isn't available in a room", (self.results / "task-g.txt").read_text())
+        rc, out = self.claim(self.task("task-gt", "/model", tier="team", kind="room", extra="collaborator: true\n"))
+        self.assertEqual(rc, 1, "anyone else's /model in a room is answered here too, never by the session")
+        self.assertEqual((self.results / "task-gt.txt").read_text(), card_desk.SWITCH_OWNER_ONLY + "\n")
+        self.assertEqual(self.queued(), [], "and no card is posted there")
+        self.assertNotIn("wanted", self.state())
+
+    def test_a_collaborator_asking_which_model_is_told_its_name_and_never_the_account(self):
+        # Owner 2026-11-26: the model's name as the card shows it, from code; the account only to the owner.
+        model_switch.ModelSwitch(str(Path(self.root) / "state"), self.root, None, "x", None, lambda s: s,
+                                 lambda *a: None).save(current="sonnet[1m]", confirmed="sonnet[1m]")
+        rc, out = self.claim(self.task("task-q", "what model are you using?", tier="team", kind="room",
+                                       extra="collaborator: true\n"))
+        self.assertEqual(rc, 1, "answered here, never by the session")
+        self.assertEqual((self.results / "task-q.txt").read_text(), "I'm running on Sonnet (1M context).\n")
+        rc, out = self.claim(self.task("task-a", "which account are you on?", tier="team", kind="room",
+                                       extra="collaborator: true\n"))
+        self.assertEqual(rc, 1)
+        self.assertEqual((self.results / "task-a.txt").read_text(), card_desk.ACCOUNT_OWNER_ONLY + "\n")
+        self.assertEqual(self.queued(), [])
 
     def test_a_card_that_cannot_be_consulted_never_holds_a_task_back(self):
         with mock.patch.object(model_card, "card_matter", side_effect=RuntimeError("broken")):
@@ -240,6 +270,15 @@ class Apply(Base):
         with mock.patch.object(connector_cards, "absorb", side_effect=OSError("ledger")):
             self.assertEqual(model_card.card_matter(self.root, self.task("task-z", "hello"), cfg), ("", ""))
 
+    def test_a_tap_on_a_card_still_being_posted_is_told_to_come_again_never_handed_to_the_session(self):
+        # Review on #6925: a claim is answered once, so a tap still unrecorded after the wait is neither acted on nor the model's.
+        cfg = cli.read_config(cli.config_path())
+        with mock.patch.object(card_desk.Desk, "task", side_effect=card_desk.TapPending("not recorded yet")):
+            outcome, body = model_card.card_matter(self.root, self.task("task-p", "hello"), cfg)
+        self.assertEqual(outcome, "card-pending")
+        self.assertIn(model_card.TAP_PENDING, body)
+        self.assertEqual(model_card.desk(self.root, cfg, lambda f, b: None).bridge_state, str(model_card.cb.bridge_state(cfg)))
+
     def clock(self):
         now = [0.0]
         return now, (lambda: now[0]), (lambda secs: now.__setitem__(0, now[0] + secs))
@@ -352,7 +391,7 @@ class Apply(Base):
     def test_a_launch_that_fails_settles_the_pick_at_once_and_the_isolated_lookup_settles_nothing(self):
         cfg = cli.read_config(cli.config_path())
         self.menu_posted()
-        said = "Use Opus"
+        said = "Use Opus 5.6"
         t = self.task("task-f", said, reply_to="$menu", click={"card_id": model_switch.CARD, "action": said})
         with mock.patch.object(model_card, "start_apply", return_value=False):
             outcome, _ = model_card.card_matter(self.root, t, cfg)
@@ -413,9 +452,9 @@ class Named(Base):
     def test_the_owners_words_name_one_model_or_none(self):
         cfg = cli.read_config(cli.config_path())
         ms = model_card.switcher(self.root, cfg)
-        for said, mid in (("switch to haiku", "haiku"), ("Switch to Fable.", "fable[1m]"), ("use opus", "opus"),
-                          ("change the model to sonnet", "sonnet[1m]"), ("换成 haiku", "haiku"),
-                          ("切换到 Opus 模型", "opus"), ("please switch to the haiku model", "haiku")):
+        for said, mid in (("switch to haiku", "haiku"), ("Switch to Fable.", "fable[1m]"), ("use opus", "claude-opus-5-6"), ("use opus 5.6", "claude-opus-5-6"),
+                          ("change the model to sonnet", "sonnet"), ("use sonnet[1m]", "sonnet[1m]"), ("换成 haiku", "haiku"),
+                          ("切换到 Opus 模型", "claude-opus-5-6"), ("please switch to the haiku model", "haiku")):
             self.assertEqual(ms.named_in(said), mid, said)
         for said in ("switch to something faster", "what model are you on?", "use the force", "/model haiku",
                      "switch to haiku and then write me a long essay about the history of poetry please"):

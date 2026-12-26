@@ -64,6 +64,7 @@ from git_binary import git_argv  # noqa: E402
 from git_binary import GitUnavailable  # noqa: E402
 from git_binary import developer_tools_installed  # noqa: E402
 from channel_token import token_from_vault  # noqa: E402
+from port_pressure import check_ephemeral_port_pressure  # noqa: E402
 from channel_env_resolve import channel_configured  # noqa: E402
 from util_paths import _host_label, actor_env_names, channel_access_path, claude_home_path, default_memory_dir, legacy_dotted_workspace, shared_personal_path, stated_default_identity, watcher_sentinel_path, watcher_sentinel_paths  # noqa: E402
 import slack_access  # noqa: E402
@@ -75,6 +76,7 @@ from sutando_platform import (  # noqa: E402
     probe_pids,
     process_executable as _platform_process_executable,
     process_snapshot as _platform_process_snapshot,
+    screen_capture_permission,
 )
 from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
@@ -84,6 +86,7 @@ from cron_loop_policy import (  # noqa: E402
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
+import private_file  # noqa: E402
 import pool_suspension  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 import watcher_identity  # noqa: E402
@@ -99,6 +102,7 @@ from gateway_serving import (  # noqa: E402
 from task_archive import find_task_file  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
+from policy.guardrail import CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND  # noqa: E402
 import system_load  # noqa: E402
 # Workspace = runtime-state root (tasks/, results/, state/). REPO_DIR stays the
 # source-code root (src/, skills/, logs/, .env, build_log.md). Before PR #762's
@@ -918,6 +922,11 @@ def check_pane_key_fence(socket: "str | None" = None) -> dict:
         return {"name": "pane-key-fence", "status": "fail", "detail": (
             f"automated sends blocked on {', '.join(fenced)}; stop the old server and reconcile "
             "delivery before explicit recovery (docs/codex-core.md)")}
+    stuck = sorted(f"{pane} on {path}" for path in sockets for pane in tmux_pane_keys.stuck_panes(path, tmux=_resolve_tmux_bin()))
+    if stuck:
+        return {"name": "pane-key-fence", "status": "fail", "detail": (
+            f"automated sends blocked in pane {', '.join(stuck)}: a person's turn there ended and its input "
+            "line still holds text or cannot be read; open the pane, close any dialog and clear it there (Enter would send it)")}
     return {"name": "pane-key-fence", "status": "ok",
             "detail": "busy" if "busy" in states.values() else "clear"}
 
@@ -1669,21 +1678,52 @@ def check_workspace_wiring() -> "dict | None":
     }
 
 
+PRIVATE_FILE_PROBLEM_WINDOW_S = 24 * 3600
+
+
+def check_private_file_access(record: Optional[Path] = None, now: Optional[float] = None) -> "dict | None":
+    """A credential file not written, or left without its private access list, in the last day: which
+    files and why, never what they hold. None when there is nothing to say."""
+    record = record or WORKSPACE_DIR / "state" / private_file.PROBLEMS_NAME
+    since = (time.time() if now is None else now) - PRIVATE_FILE_PROBLEM_WINDOW_S
+    rows = private_file.recent_problems(record, since=since)
+    if not rows:
+        return None
+    latest = {str(r.get("path")): str(r.get("problem")) for r in rows}
+    shown = "; ".join(f"{path}: {why}" for path, why in list(latest.items())[:5])
+    more = f" (+{len(latest) - 5} more)" if len(latest) > 5 else ""
+    return {
+        "name": "private-file-access",
+        "status": "warn",
+        "detail": f"{len(latest)} file(s) could not be made private to this user: {shown}{more}",
+    }
+
+
 def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | None":
     """The periodic wakeup for decision-card clicks: a deferred click, or a handoff whose lease ran
-    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs."""
+    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs. A click
+    another session has left waiting too long is named with that session, since only it can take it.
+    A pass that runs on past its limit is named with its pid: nothing else would say so."""
     import pending_questions_reader as pq_reader  # noqa: PLC0415 — the core contract, adapter injected
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     try:
-        due, _ = pq_reader.due_clicks(ws, skill_roots.declared(pq_reader.DECLARATION, ws))
+        store = skill_roots.declared(pq_reader.DECLARATION, ws)
+        due, _ = pq_reader.due_clicks(ws, store)
+        held, _ = pq_reader.held_clicks(ws, store)
+        stuck = pq_reader.stuck_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    if not due:
-        return None
-    return {"name": "decision-card-clicks", "status": "warn",
-            "detail": (f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
-                       "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
-                       "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
+    parts = [stuck] if stuck else []
+    if due:
+        parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
+                     "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
+                     "`hitl_click: true` task (CLAUDE.md, Pending decisions); for one already acted on from the "
+                     "tap's message, `ack <ask-id> --acted` instead")
+    late = [f"{h['ask_id']} for {h['asker']}" for h in held or [] if h["overdue"]]
+    if late:
+        parts.append(f"{len(late)} answered card(s) wait for the session that sent them ({', '.join(late)}) — have "
+                     "that session run its own `clicks`; a retired worker's answers come to the core")
+    return {"name": "decision-card-clicks", "status": "warn", "detail": "; ".join(parts)} if parts else None
 
 
 def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
@@ -4177,20 +4217,17 @@ def fix_screen_capture() -> str:
     """Restart the screen-capture server (:7845), guarded like startup.sh.
 
     Order matters: reap any existing listener first (a dead-perm or wedged
-    server holds the port and would block the new bind), then re-verify
-    Screen Recording with a real capture — an all-black denial PNG
-    compresses to ~43KB at 5K resolution, so <5000 bytes means the
-    permission is missing or stale. Starting a server without the perm
-    would recreate the stale-:7845 state startup.sh's PERM_OK gate exists
-    to prevent: every /capture answered with a black-PNG denial.
+    server holds the port and would block the new bind), then check Screen
+    Recording with the non-prompting preflight. A real capture here would make
+    macOS show its "would like to record this computer's screen" prompt, so a
+    denied permission means no capture and no server: one started without the
+    perm answers every /capture with a black-PNG denial. An unknowable verdict
+    starts the server, which fails open the same way.
     """
     subprocess.run("/usr/sbin/lsof -ti:7845 | xargs kill 2>/dev/null", shell=True, capture_output=True)
-    probe = Path("/tmp/sutando-healthfix-permcheck.png")
-    subprocess.run(["/usr/sbin/screencapture", "-x", str(probe)], capture_output=True)
-    size = probe.stat().st_size if probe.exists() else 0
-    probe.unlink(missing_ok=True)
-    if size < 5000:
-        return ("not restarted — Screen Recording permission missing/stale; grant it in "
+    permission = screen_capture_permission()
+    if permission == "denied":
+        return ("not restarted — Screen Recording permission not granted; grant it in "
                 "System Settings → Privacy & Security, fully quit the terminal app, re-run startup.sh")
     log_path = WORKSPACE_DIR / "logs" / "screen-capture.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4199,7 +4236,8 @@ def fix_screen_capture() -> str:
                      start_new_session=True)
     time.sleep(1.5)
     after = check_port(7845, "screen-capture")
-    return "restarted on :7845" if after["status"] == "ok" else (
+    unknown = " (Screen Recording permission could not be checked)" if permission == "unknown" else ""
+    return f"restarted on :7845{unknown}" if after["status"] == "ok" else (
         f"restart attempted but port check says {after['status']} — see {log_path}")
 
 
@@ -4690,6 +4728,30 @@ def _evict_own_stale_bridge(name: str) -> "tuple[bool, str]":
     return (True, "evicted + confirmed exited")
 
 
+def _sparrowd_core_opted_in() -> "bool | None":
+    """Whether this workspace opts its core gateway bridge in to sparrowd: False only when the gate's
+    marker is proven absent, None when that cannot be told."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_gate_answer(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - an unreadable gate is unknown, never unset
+        return None
+
+
+def _sparrowd_core_refusal(name: str) -> str:
+    """Why health-check may not restart, evict or spawn the bridge `name` right now, through launchd or
+    directly; empty when it may. Only a proven "not opted in" lets the gateway bridge through."""
+    if name != "gateway-bridge":
+        return ""
+    opted = _sparrowd_core_opted_in()
+    if opted is False:
+        return ""
+    return (("this workspace opts its core gateway bridge in to sparrowd" if opted else
+             "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
+            + " — not restarting its launchd job, evicting or spawning a bridge beside it; sparrowd starts "
+            "and restarts its own core (docs/connections.md, \"The core bridge under sparrowd\")")
+
+
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     """Single supervision-aware owner of every bridge restart (down and stale).
 
@@ -4715,6 +4777,11 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
         return False, (f"BOTH this checkout's and another install's supervision are present "
                        f"for {name} (job/wrapper mix) — refusing to kickstart, kill, or spawn "
                        f"into a contested singleton; reconcile the installs manually")
+    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
+    # The gateway job's wrapper takes an opt-in it cannot read for unset and starts a bare bridge.
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     if verdict == "supervised":
         if kick_label is not None:
             try:
@@ -4725,6 +4792,9 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                     return True, f"restarted through launchd supervisor ({kick_label}, kickstart -k)"
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         if _kill_supervised_child(name):
             return True, ("killed this checkout's supervised child (confirmed exited); "
                           "the wrapper's keepalive respawns it on current code")
@@ -4738,10 +4808,16 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     if plan is None:
         return False, "no capable interpreter/env — restart skipped (see startup.sh launch requirements)"
     if stale:
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         evicted, why = _evict_own_stale_bridge(name)
         if not evicted:
             return False, (f"stale pre-eviction not verified ({why}) — refusing to spawn a "
                            f"duplicate next to a possibly-live stale process")
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     # _launch_bridge does real I/O (mkdir/open/Popen); a raising spawn must
     # degrade to a reported failure, never abort the whole health-check pass.
     try:
@@ -5360,6 +5436,31 @@ def _extract_close_reason(line: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Every voice-transport line names its source, so a voice failure is never read as another API's.
+VOICE_TRANSPORT_SOURCE = "Gemini Live voice"
+VOICE_PROVIDER_BOUNDARY = (
+    "The voice-* lines are about Gemini Live voice only: a voice failure is never a reason to "
+    "change the core's or the desktop's provider, account, runtime or model settings.")
+# voice-agent.ts logs its classifier's verdict once per category until voice recovers.
+_VOICE_FAILURE_CLASSIFIED = re.compile(r'\[VoiceFailure\] ([a-z_]+): .*\(raw="(.*)"\)\s*$')
+
+
+def _voice_close_categories(lines: list) -> dict:
+    """Close reason -> the voice agent's own classifier category, read from its log lines.
+
+    The whole log, not only from the startup banner on: the startup dial runs before the
+    banner, so a refused agent's one classification line usually precedes it.
+    """
+    categories = {}
+    for line in lines:
+        if "[VoiceFailure] " not in line:
+            continue
+        m = _VOICE_FAILURE_CLASSIFIED.search(line)
+        if m:
+            categories[m.group(2).strip()] = m.group(1)
+    return categories
+
+
 def check_voice_transport(voice_check: dict) -> dict:
     """Scan voice-agent.log from the most recent startup banner forward
     for abnormal Gemini transport closes. Flags things like:
@@ -5451,6 +5552,7 @@ def check_voice_transport(voice_check: dict) -> dict:
         if most_recent_abnormal is not None:
             reason = _extract_close_reason(most_recent_abnormal) or "unknown"
             code = _extract_close_code(most_recent_abnormal) or "?"
+            category = _voice_close_categories(lines).get(reason.strip())
             # Count [Health] state=CONNECTING lines after the abnormal close.
             # The health ticker fires every ~30s; >20 consecutive CONNECTING
             # lines = stuck for >10 min and bodhi won't self-recover.
@@ -5468,8 +5570,8 @@ def check_voice_transport(voice_check: dict) -> dict:
                 # veto_detail carries; the established veto stays the fallback.
                 _armed = process_pins.veto_detail(
                     _pin_verdicts(voice_check.get("name") or "voice-agent", _lstarts)) or _veto
-                base = (f"stuck CONNECTING ~{elapsed_min}min after "
-                        f"code={code} transport close")
+                base = (f"{VOICE_TRANSPORT_SOURCE} stuck CONNECTING ~{elapsed_min}min after "
+                        f"code={code} ({category or 'unclassified'}) transport close")
                 if _armed:
                     check["detail"] = f"{base}, but {_armed}"
                     check["restart_veto"] = _armed
@@ -5483,13 +5585,22 @@ def check_voice_transport(voice_check: dict) -> dict:
                 try:
                     socket.getaddrinfo("generativelanguage.googleapis.com", 443)
                     check["status"] = "warn"
-                    check["detail"] = "transient network drop (code=1006, DNS ok now — will recover on next connect)"
+                    check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: transient network drop "
+                                       "(code=1006, DNS ok now — will recover on next connect)")
                 except OSError:
                     check["status"] = "fail"
-                    check["detail"] = "network drop code=1006 and DNS still failing"
+                    check["detail"] = f"{VOICE_TRANSPORT_SOURCE}: network drop code=1006 and DNS still failing"
+            elif category == "location_unsupported":
+                check["status"] = "fail"
+                check["detail"] = (
+                    f"{VOICE_TRANSPORT_SOURCE}: Google refused this network's region "
+                    f"(code={code}, location_unsupported). Not a core or desktop API error; "
+                    "nothing to fix locally, and a restart does not help. Once the route reaches "
+                    "a supported region, voice can recover on the next connection attempt.")
             else:
                 check["status"] = "fail"
-                check["detail"] = f"unrecovered transport close: code={code} reason={reason[:80]}"
+                check["detail"] = (f"{VOICE_TRANSPORT_SOURCE}: unrecovered transport close "
+                                   f"code={code} ({category or 'unclassified'}) reason={reason[:80]}")
         elif abnormal_recovered:
             check["detail"] = "transport recovered after earlier error"
     except OSError as e:
@@ -5836,7 +5947,7 @@ def _statusline_quota_freshness(check: dict) -> dict:
     worked more than the gate's freshness window after the record's `last_checked`."""
     from quota_availability import FRESH_SEC, read_quota_record  # src/ is on sys.path
     rec = read_quota_record(WORKSPACE_DIR)
-    age = None if rec is None else rec.age_s
+    age = None if rec is None or rec.age_s is None else rec.age_s - rec.lag_s  # whether it writes at all
     if age is None:
         check["detail"] = "quota state from the Claude status line recorder (age unknown)"
         return check
@@ -6064,7 +6175,7 @@ def check_core_request_rejections(window_sec: int = 900, sustained: int = 5,
         check["detail"] = "quota-state.json present but unreadable"
         return check
     from quota_availability import trusted_record  # src/ is on sys.path
-    if isinstance(data, dict) and trusted_record(data) is None:
+    if isinstance(data, dict) and trusted_record(data, workspace=WORKSPACE_DIR) is None:
         check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     ledger = data.get("recent_rejections") if isinstance(data, dict) else None
@@ -6167,7 +6278,7 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         check["detail"] = "quota-state.json is not a JSON object"
         return check
     from quota_availability import trusted_record  # src/ is on sys.path
-    if trusted_record(data) is None:
+    if trusted_record(data, workspace=WORKSPACE_DIR) is None:
         check["detail"] = "quota record is another login's status line record — not this core's"
         return check
     headers = data.get("headers")
@@ -6187,7 +6298,9 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         # The freshness guard below gates only the exhausted branch, so the
         # REASSURING reading was stated as current at any age. Hedge, don't warn.
         try:
-            age_sec = time.time() - path.stat().st_mtime
+            from quota_availability import reading_age_s
+            now = time.time()
+            age_sec = reading_age_s(data, now - path.stat().st_mtime, now)
         except OSError:
             age_sec = None
         if age_sec is None:
@@ -6269,27 +6382,11 @@ def _window_summary(windows: dict) -> str:
     return ", ".join(parts)
 
 
-def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`.
-
-    Empty/whitespace -> None, so the caller falls back to the vanilla item —
-    the same contract the proxy implements.
-    """
-    dir_ = (config_dir or "").strip()
-    if not dir_:
-        return None
-    digest = hashlib.sha256(dir_.encode()).hexdigest()[:8]
-    return f"Claude Code-credentials-{digest}"
-
-
-def _keychain_service_exists(service: str) -> bool:
-    try:
-        return subprocess.run(
-            ["security", "find-generic-password", "-s", service],
-            capture_output=True, timeout=5,
-        ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+# Centralized: auth_preflight.py needs this exact resolution too.
+from keychain_service import (  # noqa: E402
+    scoped_keychain_service as _scoped_keychain_service,
+    keychain_service_exists as _keychain_service_exists,
+)
 
 
 # Distinct from None and from "": the environment could not be READ at all.
@@ -7124,6 +7221,22 @@ GATEWAY_CORE_HELD_DETAIL = (
     '"The core bridge under sparrowd")')
 
 
+GATEWAY_CORE_NOT_STARTED_DETAIL = (
+    "sparrowd could not start its core gateway bridge and is retrying: its launcher ended before any "
+    "bridge ran, so this install's own bridge is not serving. The launcher refuses a start for several "
+    "reasons; which one is in its latest \"[sparrow-core-bridge]\" line in the log sparrowd writes to "
+    '(docs/connections.md, "The core bridge under sparrowd")')
+
+
+def _sparrowd_core_not_started() -> bool:
+    """Whether a running sparrowd reports its core's launcher refused the start; False when none answers."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_start_refused(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing
+        return False
+
+
 def _sparrowd_core_held() -> bool:
     """Whether a running sparrowd reports its core gateway bridge held; False when none answers."""
     try:
@@ -7153,6 +7266,8 @@ def check_gateway_bridge() -> "dict | None":
         return None
     if _sparrowd_core_held():
         return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_HELD_DETAIL}
+    if _sparrowd_core_not_started():
+        return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_NOT_STARTED_DETAIL}
     try:
         # pgrep exits 1 for no-match but 2/3 when broken; probe_pids keeps those
         # apart. The relay name is a compat stub, so it is a real duplicate.
@@ -8403,6 +8518,16 @@ def _is_skill_link(path: Path) -> bool:
         return False
 
 
+def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
+    """A dangling symlink straight into this checkout's skills/: the skill was removed here."""
+    if not entry.is_symlink() or entry.exists():
+        return False
+    target = Path(os.path.join(entry.parent, os.readlink(entry)))
+    if os.path.lexists(target):  # the entry is still here: a link to an unmounted place
+        return False
+    return target.name == entry.name and target.parent.resolve() == skills_src.resolve()
+
+
 def check_skill_symlinks() -> dict:
     """Detect skills in the OSS repo checkout that are not symlinked into
     the Claude home's skills/ dir. A missing symlink means Claude Code never
@@ -8482,24 +8607,21 @@ def check_skill_symlinks() -> dict:
             # is self-consistent, and another DURABLE clone is a supported layout.
             misdirected.append((skill_name, os.path.realpath(dst)))
 
-    # Dangling links whose skill is NOT in this repo are missed by the loop
-    # above, which only walks repo skills. They are still dead entries that make
-    # a skill silently unloadable, so sweep the destination too. Reported, never
-    # auto-removed: the target may belong to another checkout that is simply
-    # not mounted right now, and deleting someone else's link is not this
-    # check's call.
+    # Dead links the repo walk above cannot see. Only one into this checkout is ours to
+    # remove: another target may be a checkout that is just not mounted right now.
     orphaned: list[str] = []
+    retired: list[str] = []
     try:
         repo_names = {d.name for d in skills_src.iterdir() if d.is_dir()}
         for entry in sorted(skills_dst.iterdir()):
             if entry.name in repo_names:
                 continue
             if _is_skill_link(entry) and not entry.exists():
-                orphaned.append(entry.name)
+                (retired if _is_retired_skill_link(entry, skills_src) else orphaned).append(entry.name)
     except OSError:
         pass
 
-    if not unlinked and not broken and not orphaned and not shadowed and not misdirected:
+    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected:
         return {"name": name, "status": "ok", "detail": f"all {sum(1 for d in skills_src.iterdir() if d.is_dir())} skills linked"}
 
     parts = []
@@ -8507,6 +8629,8 @@ def check_skill_symlinks() -> dict:
         parts.append(f"{len(broken)} dangling: {', '.join(broken[:4])}{'...' if len(broken) > 4 else ''}")
     if unlinked:
         parts.append(f"{len(unlinked)} unlinked: {', '.join(unlinked[:4])}{'...' if len(unlinked) > 4 else ''}")
+    if retired:
+        parts.append(f"{len(retired)} left by a removed skill: {', '.join(retired[:4])}{'...' if len(retired) > 4 else ''}")
     if orphaned:
         parts.append(f"{len(orphaned)} dangling not in this repo: {', '.join(orphaned[:4])}{'...' if len(orphaned) > 4 else ''}")
     if misdirected:
@@ -8554,6 +8678,7 @@ def check_skill_symlinks() -> dict:
         "_unlinked": unlinked,
         "_broken": broken,
         "_orphaned": orphaned,
+        "_retired": retired,
         # Deliberately NOT consumed by fix_skill_symlinks(): a real directory may
         # be an intentional local install someone is editing, and replacing it
         # with a symlink would discard that work silently. Reported only --
@@ -8565,7 +8690,7 @@ def check_skill_symlinks() -> dict:
 
 
 def fix_skill_symlinks(check: dict) -> dict:
-    """Create missing symlinks for unlinked skills (--fix handler)."""
+    """Create missing symlinks and remove those of retired skills (--fix handler)."""
     unlinked = check.get("_unlinked", [])
     broken = check.get("_broken", [])
     skills_src = Path(check.get("_skills_src", ""))
@@ -8586,9 +8711,20 @@ def fix_skill_symlinks(check: dict) -> dict:
             created.append(skill_name)
         except Exception as e:
             errors.append(f"{skill_name}: {e}")
+    removed: list[str] = []
+    for skill_name in check.get("_retired", []):
+        link = skills_dst / skill_name
+        try:
+            if _is_retired_skill_link(link, skills_src):
+                link.unlink()
+                removed.append(skill_name)
+        except OSError as e:
+            errors.append(f"{skill_name}: {e}")
     result = f"linked {len(created)}"
     if created:
         result += f" ({', '.join(created)})"
+    if removed:
+        result += f"; removed {len(removed)} left by a removed skill ({', '.join(removed)})"
     if errors:
         result += f"; errors: {'; '.join(errors)}"
     return {"name": "skill-symlinks", "status": "ok" if not errors else "warn", "detail": result}
@@ -8612,11 +8748,11 @@ def apply_skill_symlink_fixes(checks: list, stream=None) -> None:
     """
     out = stream if stream is not None else sys.stdout
     for c in checks:
-        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken")):
+        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken") or c.get("_retired")):
             result = fix_skill_symlinks(c)
             print(f"  {c['name']}: {result['detail']}", file=out)
             # RE-RUN the check instead of adopting the fixer's own verdict.
-            # `fix_skill_symlinks` repairs only `_unlinked`/`_broken`, and its
+            # `fix_skill_symlinks` repairs `_unlinked`/`_broken`/`_retired`, and its
             # status is computed solely from what it repaired — it is blind to
             # `_orphaned`, which it deliberately does not remove. Copying that
             # status over the check reported `ok` while a dangling link
@@ -8893,6 +9029,45 @@ def check_pool_advertisement() -> dict:
                           f"roster is v{rv} ({rooms} binding(s)); repair: {repair}"}
     return {"name": name, "status": "ok",
             "detail": f"advertisement matches roster v{rv} ({rooms} binding(s))"}
+
+
+_NEXT_LAUNCH = ("read from the host's current WORKER_POOL_ACT_AS_CORE, which a running seat takes only when "
+                "reseated, so a seat started before a change still has its old value")
+
+
+def check_pool_worker_identity() -> dict:
+    """A pool worker with no serving identity of its own, not covered by the pool's opt-in, acts as no one:
+    its room tools, progress notes, owner questions and proactive notes are refused, and only its task
+    results say so. Lists each with its reason and the fix."""
+    name = "pool-worker-identity"
+    roster_p = WORKSPACE_DIR / "state" / "roster.json"
+    if not roster_p.exists():
+        return {"name": name, "status": "ok", "detail": "no pool roster"}
+    import connections  # noqa: PLC0415
+    try:
+        rows = json.loads(roster_p.read_text(encoding="utf-8")).get("workers") or {}
+        opted_in = connections.pool_act_as_core_configured()
+        gaps = {w: connections.worker_identity_gap(w, WORKSPACE_DIR, opted_in) for w, row in rows.items()
+                if isinstance(row, dict) and row.get("state") != "retired"}
+    except connections.AmbiguousSetting as e:
+        return {"name": name, "status": "unknown", "detail": f"the switch cannot be read: {e}"}
+    except Exception as e:  # noqa: BLE001 - a probe failure is not a finding
+        return {"name": name, "status": "unknown", "detail": f"probe failed ({type(e).__name__})"}
+    total, gaps = len(gaps), {w: why for w, why in sorted(gaps.items()) if why}
+    if not gaps:
+        return {"name": name, "status": "ok",
+                "detail": f"every pool worker ({total}) acts as its own agent or is covered by the opt-in from its "
+                          f"next launch; {_NEXT_LAUNCH}"}
+    listed = ", ".join(f"{w} ({why})" for w, why in gaps.items())
+    fix = "give each its own agent (pool_identity.py add <worker> --device-flow)"
+    if "no_identity" in gaps.values() and not opted_in:
+        fix += ("; or, for no_identity only, set WORKER_POOL_ACT_AS_CORE=1 in the host's .env and reseat "
+                "(pool_manage.py reseat <worker>)")
+    elif opted_in:
+        fix += "; WORKER_POOL_ACT_AS_CORE is on but never covers a disabled or parked identity or an unreadable record"
+    return {"name": name, "status": "warn",
+            "detail": f"{len(gaps)} pool worker(s) will act as no one in rooms and proactive notes from their next "
+                      f"launch: {listed}; {_NEXT_LAUNCH}; repair: {fix}"}
 
 
 def check_task_queue(threshold_count: int = 3, threshold_age_sec: int = 300,
@@ -9259,6 +9434,35 @@ def _park_reason_tally(kept) -> str:
     return ", ".join(f"{n} {r}" for r, n in sorted(counts.items()))
 
 
+def check_message_marks() -> dict:
+    """The Slack, Telegram and Discord bridges note each send on disk, flushed, before they post it. Where that fails they
+    hold every message back, for up to a day, and only then say that they could not deliver it."""
+    results = WORKSPACE_DIR / "results"
+    if not results.is_dir():
+        return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
+    from proactive_recovery import try_a_mark
+    why, sure, links, locks = try_a_mark(results)
+    if not why and links and not locks:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"not sure: {results} is on a disk that has no file locks. The bridges send as usual, but if two of "
+                          "them run at once, one may take the other's mark away, and after a crash a message may come twice"}
+    if not why and links and (sure or os.name == "nt"):
+        return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
+    if not why and not links:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that has no links. The bridges answer as usual, and note a send the "
+                          "second way, by creating its mark. Messages of their own, reminders for example, wait: claiming "
+                          "one needs a link" + ("" if sure or os.name == "nt" else ". After a power cut an answer may come twice")}
+    if not why:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that cannot flush folders, as some network folders. The bridges send as "
+                          "usual, but after a power cut a message may come twice"}
+    return {"name": "message-marks", "status": "warn",
+            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). The disk may "
+                      "be full, read-only or damaged, or a process hangs with the lock of the marks; each message waits up to a day and is then "
+                      "kept in results/undelivered/"}
+
+
 def check_proactive_quarantine() -> dict:
     """Report proactive bodies that were SAVED from deletion and then forgotten.
 
@@ -9476,7 +9680,8 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
             continue
         bucket.append((path.name, int(age)))
     partial = f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)" if unreadable else ""
-    if not stale and not abandoned:
+    reasons, held = _owner_private_holds(now, threshold_age_sec)
+    if not stale and not abandoned and not held:
         status = "warn" if unreadable else "ok"
         # Name the window, not an absolute absence: a body younger than the
         # threshold is skipped above and is still undelivered.
@@ -9488,8 +9693,9 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     if stale:
         stale.sort(key=lambda item: -item[1])
         oldest_name, oldest_age = stale[0]
+        why = f", held: {reasons[oldest_name]}" if oldest_name in reasons else ""
         parts.append(f"{len(stale)} proactive body(ies) nobody has delivered; "
-                     f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
+                     f"oldest {oldest_name} ({_age_hm(oldest_age)}{why}); "
                      f"deliver or remove them — nothing clears these on its own")
     if abandoned:
         abandoned.sort(key=lambda item: -item[1])
@@ -9497,7 +9703,38 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    folder = next((h for h in held if h[0] == "the task folder"), None)
+    if folder:
+        held.remove(folder)
+        parts.insert(0, f"the task folder can't be read (for {_age_hm(folder[1])}): answers wait and go out once it can; "
+                        "check the rights of tasks/ and tasks/archive/")
+    if held:
+        held.sort(key=lambda item: -item[1])
+        what, age, why = held[0]
+        more = owner_private_holds_omitted()
+        parts.append(f"{len(held)} owner-private item(s) held unsent"
+                     + (f" (and {more} more held now, not listed)" if more else "")
+                     + f"; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
+
+
+def owner_private_holds_omitted() -> int:
+    import owner_private_holds  # noqa: PLC0415
+    return owner_private_holds.omitted(WORKSPACE_DIR)
+
+
+def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
+    """({held proactive file: reason}, [(card or notice, age, reason)] held past the threshold),
+    from owner_private_holds. A proactive file is reported by its own age above, so only its
+    reason is taken here; the unreadable ledger is reported at any age."""
+    import owner_private_holds  # noqa: PLC0415
+    reasons, held = {}, []
+    for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
+        if what.startswith("proactive-"):
+            reasons[what] = why
+        elif age >= threshold_age_sec or what in ("the owner-notice ledger", "the task folder"):
+            held.append((what, age, why))
+    return reasons, held
 
 
 def _is_watcher_argv(argv: str, pid: "int | None" = None) -> "bool | None":
@@ -10309,7 +10546,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
     # On EACCES glob yields nothing and is_dir() either answers False or raises,
     # by version; iterdir raises on all, and only ENOENT means "nothing to park".
     try:
-        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox"))
+        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox")
+                       and not p.name.startswith(".outbox-result-files"))       # each answer names its own
     except FileNotFoundError:
         roots = []
     except OSError as exc:
@@ -10340,6 +10578,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             continue
         for d in outbox.list_items(root, status="PARKED"):
             iid = str(d.get("item_id") or "?")
+            if d.get("item_id") and outbox.closed_without_it(root, iid):
+                continue
             gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
             parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
         for d in outbox.list_items(root, status="QUEUED"):
@@ -10853,7 +11093,11 @@ def _codex_delegation_consumer(tasks_dir=None, channels_dir=None, scan_cap: int 
     """
     if _codex_runtime_selected():
         return "core runtime is codex"
+    return _non_owner_consumer(tasks_dir, channels_dir, scan_cap)
 
+
+def _non_owner_consumer(tasks_dir=None, channels_dir=None, scan_cap: int = 500):
+    """The non-owner half of `_codex_delegation_consumer`: why someone else's task could arrive, or None."""
     try:
         import itertools
 
@@ -10973,6 +11217,25 @@ def check_codex_presence(which=shutil.which, consumer=None) -> dict:
 SANDBOX_UNAVAILABLE_MARK = "Sandbox unavailable"
 
 
+def check_confined_codex(which=shutil.which, consumer=None, run=subprocess.run) -> dict:
+    """Whether a non-owner codex run could be confined here, asked before a sender finds out."""
+    name = "confined-codex"
+    if not which("codex"):
+        return {"name": name, "status": "ok", "detail": "codex is not on PATH (see codex-presence)"}
+    if not (_non_owner_consumer if consumer is None else consumer)():
+        return {"name": name, "status": "ok", "detail": "no non-owner ingress on this host; not checked"}
+    try:
+        proc = run([*CONFINED_CODEX_ARGV, "--check"], capture_output=True, text=True,
+                   stdin=subprocess.DEVNULL, timeout=60)
+        why = "" if proc.returncode == 0 else ((proc.stderr or "").strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = f"the check did not finish ({type(exc).__name__})"
+    if not why:
+        return {"name": name, "status": "ok", "detail": "a non-owner codex run is confined on this host"}
+    return {"name": name, "status": "warn",
+            "detail": f"non-owner tasks are refused on this host, not answered: {why}"}
+
+
 def check_sandbox_delegation(window_sec: int = 86400) -> dict:
     """Report guest/team tasks that got the fallback sentinel instead of an answer.
 
@@ -11044,8 +11307,8 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason "
-        "— a model pin in ~/.codex/config.toml the installed CLI rejects is one."
+        f"`{CONFINED_CODEX_COMMAND} -- 'reply OK'` to see the reason, "
+        "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:
         detail += f" ({unreadable} result file(s) unreadable.)"
@@ -13416,7 +13679,7 @@ def _quota_record_from_statusline() -> bool:
     except (OSError, ValueError):
         return False
     from quota_availability import from_statusline  # src/ is on sys.path
-    return from_statusline(data)
+    return from_statusline(data, workspace=WORKSPACE_DIR)
 
 
 def check_credential_proxy() -> dict:
@@ -13726,6 +13989,10 @@ def run_all_checks() -> list[dict]:
     if _wiring:
         checks.append(_wiring)
 
+    _private = check_private_file_access()
+    if _private:
+        checks.append(_private)
+
     _card_clicks = check_decision_card_clicks()
     if _card_clicks:
         checks.append(_card_clicks)
@@ -13866,7 +14133,13 @@ def run_all_checks() -> list[dict]:
         if _should_skip_bridge(channel_name, env_path):
             continue
         import chat_bridges
+        import single_instance
         if not chat_bridges.configured(channels_dir, channel_name):
+            continue
+        # Before the process probe: that one also sees the other install's bridge and would call this one running.
+        _refused = single_instance.refused_words(name, WORKSPACE_DIR, _pid_alive)
+        if _refused:
+            checks.append({"name": name, "status": "warn", "detail": _refused})
             continue
         try:
             # Anchor to the script suffix; find_pids preserves anchors on every OS.
@@ -14058,6 +14331,9 @@ def run_all_checks() -> list[dict]:
             except OSError:
                 pass
 
+        if name == "slack-bridge" and status == "ok" and (WORKSPACE_DIR / "state" / "slack-may-post-twice.txt").exists():
+            status, detail = "warn", ("the installed slack_sdk may post a message twice after a cut connection; "
+                                      "install the version the bridge knows, or report it")
         _bridge_row = {"name": name, "status": status, "detail": detail}
         if bridge_veto:
             _bridge_row["restart_veto"] = bridge_veto
@@ -14167,9 +14443,11 @@ def run_all_checks() -> list[dict]:
     checks.append(check_task_queue(threshold_count=queue_count, threshold_age_sec=queue_age_sec))
     checks.append(check_pool_advertisement())
     checks.append(check_pool_suspended())
+    checks.append(check_pool_worker_identity())
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
+    checks.append(check_message_marks())
     checks.append(check_stranded_destined_proactive())
     checks.append(check_stale_proactive_backlog())
     checks.append(check_task_watcher())
@@ -14181,6 +14459,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_codex_task_notifier())
     checks.append(check_claude_task_notifier())
     checks.append(check_codex_presence())
+    checks.append(check_confined_codex())
     checks.append(check_sandbox_delegation())
     checks.append(check_skill_symlinks())
     checks.append(check_core_model_pin())
@@ -14188,6 +14467,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_runtime_identity())
     checks.append(check_live_tree_drift())
     checks.append(check_disk_space())
+    checks.append(check_ephemeral_port_pressure())
     checks.append(check_system_load())
 
     # Last, and only when this host declares any: a user probe must never
@@ -14374,6 +14654,8 @@ def emit_task_for_failures(checks: list[dict], state_file: Optional[Path] = None
     # body cannot shadow source/access_tier/priority.
     ts_iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     bullet_str = "\n".join(f"- {c['name']}: {c['status']} ({c['detail']})" for c in failures)
+    if any(c["name"].startswith("voice-") for c in failures):
+        bullet_str += "\n" + VOICE_PROVIDER_BOUNDARY
     from local_task_protocol import write_task_file
     task_path = write_task_file(
         tasks_dir, f"task-health-{now_ms}",

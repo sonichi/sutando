@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 try:
-    from ..file_lock import lock_fd, unlock_fd   # the vendored package layout
+    from ..file_lock import lock_fd_within, unlock_fd   # the vendored package layout
 except ImportError:
-    from file_lock import lock_fd, unlock_fd     # the repo's src/ on sys.path
+    from file_lock import lock_fd_within, unlock_fd     # the repo's src/ on sys.path
 
 from . import renotify
 from .schema import (
@@ -163,6 +163,9 @@ class HitlStore:
         self.archive_root = self.root.with_name(self.root.name + "-archive")
         self._lock_fd: Optional[int] = None
         self._lock_depth = 0
+        # How long `locked()` waits for another holder: None waits indefinitely, a number of seconds
+        # raises file_lock.LockTimeout after it. A caller with a deadline of its own sets it.
+        self.lock_timeout: Optional[float] = None
         self.last_skipped: tuple = ()
 
     @staticmethod
@@ -180,8 +183,14 @@ class HitlStore:
         """Serialize read-modify-write across processes sharing this store
         (a blocking hook and the bridge do). Re-entrant within one thread."""
         if self._lock_depth == 0:
-            self._lock_fd = os.open(str(self.root / ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
-            lock_fd(self._lock_fd)
+            path = self.root / ".lock"
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                lock_fd_within(fd, path, self.lock_timeout)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._lock_fd = fd
         self._lock_depth += 1
         try:
             yield
@@ -355,6 +364,8 @@ class HitlManager:
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
             action = validate_action(req, reply)
             req.chosen_action = action.id
+            req.accepted_revision = reply.expected_revision
+            req.accepted_event = reply.event_id
             if reply.answer is not None:
                 req.answer = reply.answer
             req.transition(STATUS_IN_PROGRESS)
@@ -362,6 +373,19 @@ class HitlManager:
                 patch(req)
             self.store.save(req)
             return action
+
+    def reopen(self, req_id: str, patch=None) -> Optional[HumanRequirement]:
+        """Put an open card back to pending as a new revision, in one locked write, so its one
+        message takes another tap. `patch(req)` runs before the save. None when it is closed or gone."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or req.terminal:
+                return None
+            req.reopen()
+            if patch is not None:
+                patch(req)
+            self.store.save(req)
+            return req
 
     def resolve(self, req_id: str) -> List[str]:
         """Mark resolved; returns the blocked task ids to resume."""

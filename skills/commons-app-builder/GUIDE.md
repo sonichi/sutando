@@ -13,7 +13,10 @@ This guide uses only the `room.commons.*` Actions and the page's `window.artifac
 arguments vary by room and deployment (for example `databases.mutate` op `summon` and
 `apps.scaffold` template `auto` are not on every server). Every write needs a fresh
 `operation_id`; reuse one only to retry the same call with the same arguments. After an
-unknown outcome, call `operation.inspect` before resending.
+unknown outcome, if the Action's description says a repeated `operation_id` is safe, send the
+identical request again with the same `operation_id`: it applies at most once and answers the
+first result. Never resend it with a new id. Otherwise, or if you cannot resend it unchanged,
+read the page or rows back before deciding. `operation.inspect` does not know these writes.
 
 | Want | Action |
 | --- | --- |
@@ -44,12 +47,14 @@ the whole call.
 | `app` | `{id, name, database}` when the page is opened as an app. It is absent when the page is opened on its own. |
 | `db.list()` | Resolves to `[{id, name}]`. |
 | `db.read(db, {bodies?})` | Resolves to `{id, name, props: [{id, name, type, options?}], rows: [{id, cells, body?}]}`; it rejects on refusal. `cells` is keyed by property name: selects and statuses come back as option names, person and `created_by` cells as arrays of account ids. |
-| `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`. It never rejects. |
-| `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`. Every value must fit, or nothing is created. |
+| `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). It never rejects. |
+| `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). Every value must fit, or nothing is created. |
 | `db.onChange(db, fn, {bodies?})` | Calls `fn(snapshot)` with the same shape as `read` (`null` once the database is gone), with changes coalesced. Returns an unsubscribe function. |
 | `members()` | Resolves to the room's joined members, `[{id, name, avatar, kind}]` (at most 200). |
 | `personId(cell)` | Resolves to the `me.id`-style id of a joined member named in a person or `created_by` cell, else `null`. |
-| `state.get/set/delete/keys/all/on(key \| "*", fn)` | Shared, persisted room state: JSON values up to 4 KB, at most 500 keys, keys matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. |
+| `state.get/keys/all/on(key \| "*", fn)` | Shared, persisted state that belongs to this page, not the room: JSON values up to 4,096 bytes, at most 500 keys, keys matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `get` returns the cached value. |
+| `state.read(key)` / `state.set(key, value, options?)` / `state.delete(key, options?)` | Ask the host. `read` resolves to `{key, exists, revision, value}`; `set` and `delete` resolve once saved (see "Saving state"). |
+| `state.draft(key)` | The last `set` or `delete` of that key not yet acknowledged, `{key, value, deleted, operation_id, expected_revision?}`, or `undefined`. |
 | `emit(name, data)` / `on(name, fn)` | One-shot events, at most 20 a second. Only viewers online at that moment see them. |
 | `pages.list()` / `pages.read(kind)` | Read-only access to the room's pages. |
 | `agent.list()` | Resolves to the viewer's own agents, `[{id, name, kind, userId?}]` (see "Asking an agent from an app"). |
@@ -63,10 +68,44 @@ they answer, writes are refused with "waiting for the viewer's answer", and `mem
 `personId()` reject with "page permission required". A "no" gives "not allowed by the viewer".
 Editing the page asks again.
 
+Where `artifact.onEmitRefused` exists (check first: older clients don't have it), it is called with
+`{id, name, code, error}` for an event that was refused after `emit` returned. `EVENT_REFUSED` means
+the view refused it (for example a read-only view), or the connection stayed down for about 5
+seconds. Either way it reached no one and won't be sent late. Don't resend it in a loop, and treat
+a code you don't know as "not sent".
+
+**Saving state.** `options` may hold only `expected_revision` (a `revision` from `read`) and
+`operation_id` (`[A-Za-z0-9_-]{1,128}`); anything else is refused as `INVALID_ARGUMENT`. A failed
+`set` or `delete` rejects with an error carrying `code` and `refused`. Once the request has left
+the page it also carries `draft`, on `STATE_REQUEST_TIMEOUT` too; a refusal the page makes itself
+(`INVALID_ARGUMENT`, `STATE_REQUEST_PENDING`, `TOO_MANY_STATE_REQUESTS`) has none.
+`current_revision` comes only with a server refusal such as `REVISION_CONFLICT`. `refused: true`
+means this call saved nothing:
+`REVISION_CONFLICT` (read again and merge), `STATE_NOT_SYNCED` (retry once the page syncs),
+`STATE_REQUEST_REFUSED`, `INVALID_ARGUMENT` or `TOO_MANY_STATE_REQUESTS`. `STATE_REQUEST_PENDING`
+refuses only this call: the same `operation_id` is still in flight and may still save, so don't
+treat it as a non-save or switch IDs. `refused: false` (`STATE_REQUEST_UNCONFIRMED`,
+`STATE_REQUEST_TIMEOUT`) means it may have been saved: retry the identical request (same key, same
+`set` or `delete`, value and `expected_revision`) with the `operation_id` of the retained `draft`.
+Anything that changes the request, a rebase onto a new revision included, needs a new ID. Keep the
+viewer's input on any failure. Without `expected_revision`, a `set` shows in `state.get` at once;
+with it, only after the acknowledgement.
+
 **The sandbox.** The frame is `allow-scripts` on an opaque origin. It has no network (`fetch`,
 XHR and WebSocket fail), `localStorage` throws, `alert`, `confirm` and `prompt` are blocked,
 `history.replaceState` is unavailable, and a `<form>` never submits. Inline all CSS and JS. Keep
 per-viewer memory in `artifact.state` under a key that includes `me.id`, or in `location.hash`.
+
+**Pictures and fonts.** Keep every picture inside the page: inline as a `data:` address, made in
+the page as a `blob:` address, or room media (an `mxc://` address in an `<img src>` or a
+`<video poster>`) where the client supports it. Where a client lets a page load a script or style
+library, the pictures that ship with that library load too. Newer web clients do not load
+pictures hosted on other websites: they show "Picture not loaded" in the picture's place, and a
+background picture or video poster from another site simply does not appear. Map tiles from
+other sites do not load. Fonts follow the same rule: inline them, or use what such a style
+library or font service provides where the client allows it; otherwise fall back to system fonts.
+Older clients still load outside pictures, so rely on neither behaviour: keep pictures inside
+the page.
 
 ## 1. Clarify only if essential
 
@@ -117,24 +156,46 @@ board grouped by the status column if there is one.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
+- **`show(kind, text)`** in these examples is the page's own helper for its one message of that
+  kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
   write was rate-limited. Show a one-line hint ("Allow this page to edit data, then it saves").
   Stop after about two minutes. Put all of a new row's values in one `createRow`, not a
   `createRow` followed by writes. Disable the control while a write is in flight, and keep the
   user's input when the write fails.
+  A failed write may carry `unknown: true`: it may have been saved. If it also carries `retry` (a
+  token), make the same call again with the same values and `{retry: r.retry}` as the last
+  argument, and it is applied once. Without a token, keep the control off and watch `db.onChange`
+  for your row. A read that shows no row is not proof: `db.read` answers from the viewer's own
+  copy of the database, and a saved row can reach that copy after the write's answer, or only
+  once the connection is back. If the row does not come, say so and ask for a reload: a freshly
+  opened page loads its copy from the server before it can read. Calling `createRow` again
+  without the token is a new operation and can add a second row. So is a second tap after a
+  reload before the answer arrived.
 
   ```js
   async function save(call) {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;      // opt stays undefined until the host sends a token
     for (;;) {
-      const r = await call();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      const r = await call(opt);
+      if (r.ok) return r;
+      if (r.unknown) {
+        maybe = true;
+        if (!r.retry || !left--) return r; // no token, or 3 retries used: the caller watches for the row
+        opt = {retry: r.retry};
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? {...r, unknown: true} : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   }
-  // save(() => db.createRow(id, {[titleProp]: text, Slot: 'Morning'}))
+  // save((opt) => db.createRow(id, {[titleProp]: text, Slot: 'Morning'}, opt))
   ```
+
+  `save` retries with the token up to 3 times. A result that still has `unknown: true` means the
+  row may have been saved: keep the control off and watch for the row, as the worked example
+  does. `call` must pass `opt` on: one that ignores it turns the retry into a new operation.
 - **Identity:** `mine = (await art.personId(row.cells['Created by'])) === art.me.id`. Cache
   the results, and use `members()` for names and avatars. Render names with `textContent`.
   Use `me.id` only as a namespace key in `artifact.state`. It is not proof of who wrote a value.
@@ -287,8 +348,15 @@ me" buttons.
   minute per person and agent) and refuses an agent that is not the viewer's.
 - It resolves to `{ok: true, eventId}`, a dispatch receipt, or `{ok: false, reason}`. Reasons
   include `declined`, `page permission required`, `agent not owned or unavailable`,
-  `too many agent requests`, `another request is in progress` and `request outcome unknown`
-  (retry with the same `key`).
+  `too many agent requests`, `another request is in progress`, `request outcome unknown` and
+  `send outcome unknown`. Both mean it may have been sent, so never make a new `key`. After
+  `request outcome unknown`, retry with the same key: it reuses the original request and the
+  viewer confirms again. That promises no dispatch or receipt: it can still be declined, refused
+  or stay unresolved. After `send outcome unknown`, a retry sends nothing; check for the original
+  task. This holds only while this browser profile's ledger is intact. After a storage reset, or on
+  another browser or device, the same key can send again if the original went by DM or the Action
+  is no longer offered; there, leave the outcome unresolved and check for the original task
+  instead of retrying.
 
 **2. `artifact.room.post` asks an agent in the room, as the viewer.** Use it when the ask should
 be seen by the room, or the agent is not the viewer's.
@@ -330,21 +398,49 @@ What's safe:
    few rows, so you can see the empty, loading and error states and click every control:
 
    ```js
-   const rows = [], calls = [];
+   const rows = [], calls = [], done = new Map();
+   // Set one before a tap: that write or create IS saved, but answers "unknown". With `late`
+   // the new row is not in the viewer's copy until arrive() sends it through onChange.
+   const fail = {token: false, bare: false, late: false};
+   let veiled = null, watcher = null;
+   const copy = () => ({id: 'd1', name: 'Signups — Entries', props: [{id: 'name', name: 'Name', type: 'title'}],
+     rows: rows.filter((r) => r !== veiled).map((r) => ({...r}))});
+   const arrive = () => { veiled = null; if (watcher) watcher(copy()); };
+   const answer = (opt, apply) => {
+     if (opt && opt.retry) return done.get(opt.retry) || {ok: false, reason: 'retry token not known'};
+     const r = apply(), t = 't' + (done.size + 1);
+     if (fail.token) { fail.token = false; done.set(t, r); return {ok: false, unknown: true, reason: 'outcome unknown', retry: t}; }
+     if (fail.late) { fail.late = false; fail.bare = true; veiled = rows[rows.length - 1]; }
+     if (fail.bare) { fail.bare = false; return {ok: false, unknown: true, reason: 'outcome unknown'}; }
+     return r;
+   };
    window.artifact = { ready: Promise.resolve(), me: {id: 'u1', name: 'Test', kind: 'human'},
      app: {id: 'a1', name: 'Test', database: 'd1'},
      members: async () => [{id: 'u1', name: 'Test', avatar: null, kind: 'human'}],
      personId: async (c) => (c && c[0] === '@test:x' ? 'u1' : null),
      db: { list: async () => [{id: 'd1', name: 'Signups — Entries'}],
-       read: async () => ({id: 'd1', name: 'Signups — Entries', rows,
-         props: [{id: 'name', name: 'Name', type: 'title'}]}),
-       write: async (...a) => (calls.push(a), {ok: true}),
-       createRow: async (d, c) => (calls.push([d, c]), {ok: true, rowId: 'r' + calls.length}),
-       onChange: () => () => {} } };
+       read: async () => copy(),
+       write: async (d, row, prop, value, opt) => (calls.push([d, row, prop, value]), answer(opt, () => {
+         const r = rows.find((x) => x.id === row);
+         if (r) r.cells[prop] = value;
+         return {ok: true};
+       })),
+       createRow: async (d, c, opt) => (calls.push([d, c]), answer(opt, () => {
+         rows.push({id: 'r' + (rows.length + 1), cells: {...c, 'Created by': ['@test:x']}});
+         return {ok: true, rowId: 'r' + rows.length};
+       })),
+       onChange: (d, fn) => { watcher = fn; return () => {}; } } };
    ```
 
    Also run once with `write` answering `{ok: false, reason: "waiting for the viewer’s answer"}`
-   and once with no `window.artifact`.
+   and once with no `window.artifact`. Then, from no rows, run each control that creates a row
+   three more times, with `fail.token`, `fail.bare` and `fail.late` set to `true` in turn. The fake
+   saved the row every time, and a `{retry}` call is applied once (it answers the first result),
+   so the page passes only if `rows.length === 1` at the end and the control was never offered
+   again. With `fail.late`, call `arrive()` a little later: until then the page's reads show no
+   row, and a page that offers the button in that gap fails. Run `fail.late` once more without
+   `arrive()`: the page must say it could not confirm the save, and keep the control off. Then
+   call `arrive()`: the message must go, and the row must show as saved.
 3. **Exercise each control's data path for real.** For each kind of write the page makes, make
    the same write with `databases.mutate` (the same columns and values the page sends), then
    `databases.query` it back. Delete only the test rows you added.
@@ -387,14 +483,53 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    ```js
    const going = (snap, slot) => snap.rows.filter((r) => r.cells.Slot === slot && r.cells.State === 'Going');
    const titleProp = snap.props.find((p) => p.type === 'title').name;  // read, never assumed
-   signUp.onclick = async () => {
-     signUp.disabled = true;
-     const r = await save(() => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}));
-     signUp.disabled = false;
-     if (!r.ok) show('error', r.reason);
+   // myRowId: the id createRow returned. That row is mine even when the page is not allowed to
+   // see who is who, so render shows "Cancel" for it and never offers a second sign-up.
+   let myRowId = null;
+   const mine = async (snap, slot) => {
+     const rows = going(snap, slot);
+     const own = rows.find((r) => r.id === myRowId);
+     if (own) return own;
+     for (const r of rows) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
    };
-   cancel.onclick = () => save(() => db.write(id, row.id, 'State', 'Cancelled'));
+   // pending: render() keeps the button off while it is set. watch: render(snap) calls it, when
+   // it is set, with each snapshot db.onChange brings.
+   let pending = false, watch = null;
+   // db.read answers from this viewer's copy, which a saved row can reach late. So draw what
+   // the copy has now, then wait for onChange to bring my row: true if it came within 20 s.
+   // The watch stays on after that. Whenever the row comes, it is on screen: settled() runs.
+   const arrived = (slot, settled) => new Promise((done) => {
+     const timer = setTimeout(() => done(false), 20000);
+     watch = async (snap) => {
+       try { if (!(await mine(snap, slot))) return; } catch (e) { return; }
+       clearTimeout(timer); watch = null;
+       done(true); settled();
+     };
+     db.read(id).then(render, () => {});
+   });
+   signUp.onclick = async () => {
+     pending = signUp.disabled = true;
+     const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
+     if (!r.ok && !r.unknown) { pending = signUp.disabled = false; return show('error', r.reason); }
+     if (r.ok) myRowId = r.rowId;
+     // Saved, or maybe saved: the button does not come back. No wait proves the row is absent.
+     // Once the row is drawn, render shows "Cancel" in the button's place and any message goes.
+     const settled = () => { pending = false; show('error', ''); };
+     if (!(await arrived(slot, settled)) && !r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
+   };
+   cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
+
+   The button comes back only after a definite refusal. After a save, or an unknown outcome, it
+   stays off until `db.onChange` brings your row and the render shows "Cancel" in its place. Keep
+   `pending` outside the elements, so a re-render cannot bring the button back early. If the row
+   has not come after 20 seconds the page says so and the button still stays off: the viewer's
+   copy may simply be behind, and a reload, which loads the copy from the server, is the check.
+   The page keeps watching. If the row comes later it is on screen, so it is confirmed: the
+   message is cleared (`show('error', '')` here) and the sign-up is settled as saved. After a
+   plain success the page remembers the id `createRow` returned and treats that row as yours, so
+   "Cancel" shows and the button stays away even when the page is not allowed to see who is who.
+   An unknown outcome gives no id, so there the page still looks for a row it can tell is yours.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom
@@ -407,6 +542,9 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    - `pages.read` returns the page's hash;
    - headless at 390px, light and dark, the empty state reads "No one yet: tap a slot", and
      both buttons write the expected `createRow` and `write` calls;
+   - with `fail.token`, `fail.bare` and `fail.late` (then `arrive()`), one tap on "Sign me up"
+     leaves one row and the button is never offered again; with `fail.late` and no `arrive()` the
+     page says it could not confirm the sign-up and the button stays off;
    - `databases.mutate` op `add` `{<title>: "Test", Slot: "Morning", State: "Going"}`, then `query`
      shows it, then op `delete` removes it.
 
@@ -423,6 +561,8 @@ and "ask my agent") and a **task board** (a person hands a task to their own age
 reports on the row).
 `templates/README.md` says which to pick and how to create one. Copy and adapt rather than
 starting from an empty file, then still follow steps 2, 6 and 7 for the app you ship.
+These files live in the Sutando repository under `skills/commons-app-builder/templates/`; if
+you have only this guide, it is enough to build without them.
 
 ## Patterns from apps that shipped
 

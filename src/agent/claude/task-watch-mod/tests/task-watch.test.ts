@@ -73,7 +73,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -91,6 +91,9 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   const dispositions: Record<string, string | null> = { ...(opts.dispositions ?? {}) }
   const checks: string[] = []
   const tierAsks: string[][] = []
+  const publishes: string[][] = []
+  const names: string[][] = []
+  const outcomes = [...(opts.publishOutcomes ?? [])]
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const hang = () => opts.hookCallsHang === true && hook.on
@@ -99,6 +102,14 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
+      if (argv[0] === 'printenv' && argv[1] === 'SUTANDO_WORKER_ID') return opts.worker ? `${opts.worker}\n` : null
+      if (argv[0] === '/py' && argv[1] === '-c' && argv[2].includes('proactive_filename')) {
+        expect(argv[3]).toBe('/repo/src')
+        names.push(argv.slice(4))
+        if (opts.nameDelay) await clock.sleep(opts.nameDelay)
+        const [ts, channel, worker] = argv.slice(4)
+        return `proactive-${ts}${worker ? `.by-${worker}` : ''}${channel ? `.to-${channel}` : ''}.txt\n`
+      }
       if (argv[2] === 'workspace') return '/ws\n'
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
       if (argv[2] === 'role-present') return `${held.length ? held.shift() : 'no'}\n`
@@ -108,6 +119,10 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
         tierAsks.push(paths)
         if (opts.tierDelay) await clock.sleep(opts.tierDelay)
         return opts.tierFails ? null : paths.map((p) => `${opts.tiers?.[p] ?? (opts.owner ? 'owner' : '')}\n`).join('')
+      }
+      if (argv[0] === 'bash' && argv[5] === '/repo/src/result_publish.py') {
+        publishes.push(argv.slice(6))
+        return outcomes.length ? outcomes.shift()! : 'rc=0\n'
       }
       if (argv[1] === '/repo/src/task_disposition.py') {
         const name = argv[argv.length - 1]
@@ -148,7 +163,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook }
+  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -237,20 +252,131 @@ test('a submit the engine refuses is kept and retried, never dropped', async () 
   expect(h.submitted).toEqual(['TASK_FILE: task-1.txt\nQUEUE: 3 pending after this'])
 })
 
-test('a submit that never settles times out: its announcement is kept and sent again, and later ones still arrive in order', async () => {
-  const h = setup({ submitDelays: [Infinity] })
+test('a submit that has not settled in its timeout is not sent again: it is still open, and later ones follow it in order', async () => {
+  const h = setup({ submitDelays: [200_000] })
   const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
   const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
   await h.clock.advance(0)
   h.children[0].out(`${first}\n`)
   await h.clock.advance(0)
   expect(h.attempts).toEqual([first])
-  expect(h.submitted).toEqual([])
   await h.clock.advance(30_000 + 5_000)
   h.children[0].out(`${second}\n`)
-  await h.clock.advance(0)
-  expect(h.attempts).toEqual([first, first, second])
+  await h.clock.advance(150_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first, second])
   expect(h.submitted).toEqual([first, second])
+})
+
+test('a submit that never settles is given up after 10 minutes: the task still pending is announced again, and a task announced meanwhile follows', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(590_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(20_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-1.txt')
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.filter((l) => l.includes('it never settled in 600s')).length).toBe(1)
+})
+
+test('a task answered while its submit was open is not announced again when the submit is given up', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(700_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([])
+})
+
+test('a submit given up that settles late changes nothing: no third notice', async () => {
+  const h = setup({ submitDelays: [700_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(610_000)
+  expect(h.attempts).toEqual([first, first])
+  await h.clock.advance(300_000)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted.length).toBe(2)
+})
+
+test('a lost notice with a turn between: once the turn ended and 30 s went by, the next task is announced within about 40 s', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(40_000)
+  h.w.turnStart()
+  await h.clock.advance(60_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(1_000)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(40_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.some((l) => l.includes('a turn has run since and it is still open'))).toBe(true)
+})
+
+test('a lost notice with a short turn at about 400 s: the sleep ends with the turn, and the next task follows within about 40 s of its end', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  // a lost notice, no turn yet: the loop sleeps in growing steps (5 s, 10 s, ... up to 5 min)
+  await h.clock.advance(399_000)
+  h.w.turnStart()
+  await h.clock.advance(5_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(10_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(35_000)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+})
+
+test('a 15-minute turn after a dialog: the held notice is not counted against, one notice in all', async () => {
+  const h = setup({ submitDelays: [945_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(35_000)
+  h.w.turnStart()
+  await h.clock.advance(900_000)
+  expect(h.attempts).toEqual([first])
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
+})
+
+test('a slow submit that settles within the limit is one notice', async () => {
+  const h = setup({ submitDelays: [400_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(700_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
 })
 
 test('while a submit is stuck the watcher is still read and a completed turn is not held; a late delivery is not repeated', async () => {
@@ -277,9 +403,10 @@ test('while a submit is stuck the watcher is still read and a completed turn is 
     'watcher announced: TASK_FILE: task-1.txt', 'watcher announced: QUEUE: 1 pending after this',
     'submit #1 start: TASK_FILE: task-1.txt | QUEUE: 1 pending after this',
     'watcher announced: TASK_FILE: task-2.txt', 'watcher announced: QUEUE: 0 pending after this',
-    'submit #1 timeout after 30000ms; kept, retrying in 5s',
+    'submit #1 timeout after 30000ms; still open, not sent again',
     'submit #1 settled after its timeout: delivered late',
-    'submit #1 is not sent again: it was delivered late',
+    'submit #1 ok',
+    'submit #1 confirmed: a main turn started with it',
     'submit #2 start: TASK_FILE: task-2.txt | QUEUE: 0 pending after this', 'submit #2 ok',
     'submit #2 confirmed: a main turn started with it',
   ])
@@ -499,6 +626,144 @@ test('a Stop that lands while a submit waits for its turn holds the text instead
   void h.w.flush()
   await h.clock.advance(3_600_000)
   expect(h.attempts).toEqual([first, first])
+})
+
+// A session cron firing its stored prompt: a main turn, but not the person's input.
+async function cronTurn(h: ReturnType<typeof setup>, origin: string | undefined) {
+  h.w.promptSubmitted?.(origin)
+  h.w.turnStart(undefined, '/proactive-loop')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(30 * 60_000)
+}
+
+test('a session cron\'s turn does not end a standing Stop: the hold stays, nothing is resubmitted, the owner is told once; the person\'s input releases it', async () => {
+  const h = setup({ dropSubmits: 1 })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  expect(h.attempts).toEqual([first])
+  for (let i = 0; i < 6; i++) await cronTurn(h, 'scheduled-trigger')
+  expect(h.attempts).toEqual([first])
+  expect(trailOf(h).filter((l) => l.includes('the person sent input')).length).toBe(0)
+  expect(h.statuses[h.statuses.length - 1]).toBe('1 task waiting — type anything to resume')
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.txt$/)
+  expect(h.publishes[0][1]).toMatch(/^1 new message is waiting .*type anything .* into my core terminal/)
+  expect(h.publishes[0][1]).not.toContain('task-1.txt')
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted).toEqual([first])
+  expect(h.publishes.length).toBe(1)
+})
+
+test('turns with no attested origin try a held Stop once; refused again, the hold stays until the person\'s input, and the owner is told once', async () => {
+  const h = setup({ dropSubmits: 2 })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  for (let i = 0; i < 6; i++) await cronTurn(h, undefined)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted).toEqual([])
+  expect(h.statuses[h.statuses.length - 1]).toBe('1 task waiting — type anything to resume')
+  expect(h.publishes.length).toBe(1)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.submitted).toEqual([first])
+  expect(h.publishes.length).toBe(1)
+})
+
+// Holds one task behind a Stop: the first submit is refused for it.
+async function holdOne(h: ReturnType<typeof setup>) {
+  await h.clock.advance(0)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(1_000)
+}
+
+function personResumes(h: ReturnType<typeof setup>) {
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+}
+
+test('input that ends the hold while the notice is being named publishes no notice', async () => {
+  const h = setup({ dropSubmits: 1, nameDelay: 10_000 })
+  await holdOne(h)
+  await h.clock.advance(300_000)
+  expect(h.names.length).toBe(1)
+  expect(h.publishes).toEqual([])
+  personResumes(h)
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.length).toBe(1)
+  expect(h.publishes).toEqual([])
+})
+
+test('an unclear publish a bridge then delivered and removed is never published again in that hold', async () => {
+  // The run gives no exit line; the fake results dir then has no trace of the file, as after a delivery.
+  const h = setup({ dropSubmits: 1, publishOutcomes: [null] })
+  await holdOne(h)
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(trailOf(h).some((l) => l.includes('outcome unknown'))).toBe(true)
+  expect(h.logs.some((l) => l.includes('unknown outcome'))).toBe(true)
+})
+
+test('a publish whose directory sync is unconfirmed counts as sent; a definite failure retries under the same name', async () => {
+  const sent = setup({ dropSubmits: 1, publishOutcomes: ['rc=3\n'] })
+  await holdOne(sent)
+  await sent.clock.advance(3_600_000)
+  expect(sent.publishes.length).toBe(1)
+  const failed = setup({ dropSubmits: 1, publishOutcomes: ['rc=1\n', 'rc=2\n', 'rc=4\n', 'rc=5\n', null] })
+  await holdOne(failed)
+  await failed.clock.advance(3_600_000)
+  expect(failed.publishes.length).toBe(5)
+  expect(new Set(failed.publishes.map((p) => p[0])).size).toBe(1)
+  expect(failed.names.length).toBe(1)
+})
+
+test('a publish killed by a signal has an unknown outcome and is not retried', async () => {
+  const h = setup({ dropSubmits: 1, publishOutcomes: ['rc=143\n'] })
+  await holdOne(h)
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(trailOf(h).some((l) => l.includes('outcome unknown'))).toBe(true)
+})
+
+test('a core leaves the notice to owner routing; a pool worker tags it for its own s.space lane', async () => {
+  const core = setup({ dropSubmits: 1 })
+  await holdOne(core)
+  await core.clock.advance(3_600_000)
+  expect(core.names[0].slice(1)).toEqual(['', ''])
+  expect(core.publishes[0][0]).not.toContain('.to-')
+  const worker = setup({ dropSubmits: 1, worker: 'w1' })
+  await holdOne(worker)
+  await worker.clock.advance(3_600_000)
+  expect(worker.names[0].slice(1)).toEqual(['ag2space', 'w1'])
+  expect(worker.publishes[0][0]).toMatch(/^\/ws\/results\/proactive-[0-9]+\.by-w1\.to-ag2space\.txt$/)
+})
+
+test('a Stop the person ends within the notice time tells the owner nothing', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(60_000)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.length).toBe(1)
+  expect(h.publishes).toEqual([])
 })
 
 const trailOf = (h: { trail: string[] }) => h.trail.map((l) => l.replace('/ws/logs/task-watch-mod.log: ', ''))

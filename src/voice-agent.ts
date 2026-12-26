@@ -59,8 +59,9 @@ function assertMacOS() {
 		process.exit(1);
 	}
 }
-import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, voiceTaskResultText } from './task-bridge.js';
+import { voiceTaskRows, workTool, submitWorkTask, captureWorkOrigin, voiceTaskStore, resetNoteViewingDebounce, logConversationAsync, logSessionBoundaryAsync, getRecentConversation, getSecondsSinceLastTurn, setTaskStatusCallback, setVoiceSessionOrigin, endVoiceClientSession, getVoiceSessionOrigin, setVoiceTaskOriginResolver, setVoiceTurnsProvider, setVoiceTaskEndedListener, publishResultFile, submitVoiceSessionEndTask, snapshotVoiceSessionOrigin, voiceTaskResultText } from './task-bridge.js';
 import { callEndInstruction, createCallEndReporter, sessionEndTask } from './voice-session-end.js';
+import { announceOffline, OfflineNoticeStore } from './voice-offline-notice.js';
 import { framedSystem } from './inject-framing.js';
 import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
@@ -73,10 +74,11 @@ import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndE
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
-import { wireDurableChannels, createSessionRecorder , heldByPacer} from './live-agent-runtime.js';
+import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
-import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
+import { WORK_CHECK_MODEL } from './work-request-check.js';
+import { relayChecksFor } from './work-request-rules.js';
 import {
 	classifyTransportClose,
 	fatalCloseForRecovery,
@@ -320,7 +322,7 @@ const VOICE_SHADOW_STT = VOICE_AGENT_CONFIG.shadowStt === true;
 // "divergenceCorrection": true additionally speaks a self-correction when
 // the shadow pass disagrees. Requires shadowStt.
 const VOICE_DIVERGENCE_CORRECTION = VOICE_AGENT_CONFIG.divergenceCorrection === true;
-// The relay agent's text-model checks: on by default; "relayCheck": false turns them off, {"model": …} picks the model.
+// The relay agent's checks: local rules by default; {"judge": "gemini"} opts in to the Gemini judge; "relayCheck": false turns them off.
 const RELAY_CHECK = resolveRelayCheck(VOICE_AGENT_CONFIG, WORK_CHECK_MODEL);
 // Phase 0.5 seams (design §2.1/§2.2): OFF unless configured — with nothing
 // set the VoiceSession config carries neither key and the wire behaviour is
@@ -896,16 +898,19 @@ async function main() {
 	// No client attached for this long parks the upstream (bodhi's upstreamRecovery idle park).
 	const IDLE_TEARDOWN_MS = Number(process.env.SUTANDO_VOICE_IDLE_TEARDOWN_MS) || 60_000;
 
-	// Declared outside the classifier IIFE below so the recovery hook can read it
-	// too; a banner already shown is what makes a recovery notice owed.
-	const voiceNotifiedCategories = new Set<string>();
+	// Shared with the recovery hook below: a banner already shown is what makes a recovery
+	// notice owed. Kept in the workspace, so a restarted agent does not announce it again.
+	const voiceNotifiedCategories = new OfflineNoticeStore(statusPath('voice-offline-notified.json', WORKSPACE_DIR));
+	// Announced by this process but not saved (the alert could not be written): still owes recovery.
+	const voiceTriedCategories = new Map<string, number>();
 
 	// Announce recovery and re-arm the alert. Clearing the set is what lets a later
-	// failure of the same category notify at all; the throttle is once-per-process.
+	// failure of the same category notify at all; the throttle is once per outage.
 	const notifyVoiceRecovered = (): void => {
-		if (voiceNotifiedCategories.size === 0) return;
-		const had = [...voiceNotifiedCategories].join(', ');
+		if (voiceNotifiedCategories.size === 0 && voiceTriedCategories.size === 0) return;
+		const had = [...new Set([...voiceNotifiedCategories, ...voiceTriedCategories.keys()])].join(', ');
 		voiceNotifiedCategories.clear();
+		voiceTriedCategories.clear();
 		console.log(`${ts()} [VoiceRecovered] ACTIVE after ${had} — notifying owner + re-arming alerts`);
 		try {
 			platformNotify(formatVoiceRecoveryNotification(new Date()), 'Sutando — voice online');
@@ -1023,20 +1028,22 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		inject: (text) => { void sessionRef?.injectText(text, { mode: 'live' }); },
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
+	// Gemini only when the owner chose it; the turn check exists only then.
+	const relayChecks = relayChecksFor(RELAY_CHECK, { apiKey: () => GEMINI_VOICE_API_KEY, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules });
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		store: voiceTaskStore,
 		speech: speechGate,
-		// A text model, not the voice model, decides whether a request is complete enough to submit.
-		check: RELAY_CHECK ? createGeminiWorkCheck({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`) }) : undefined,
+		// The relay, not the voice model, decides whether a request is complete enough to submit.
+		check: relayChecks.check,
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
 		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
-		// Every finished user turn too, whatever tool the voice model chose: is it a request for the core?
+		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
-		classify: RELAY_CHECK ? createGeminiTurnClassifier({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules }) : undefined,
+		classify: relayChecks.classify,
 		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
@@ -1049,9 +1056,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	const callEnd = createCallEndReporter({
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
+		origin: snapshotVoiceSessionOrigin,
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
-			await submitVoiceSessionEndTask(summary, transcript);
+			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
 		},
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
@@ -1175,7 +1183,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started', timestamp: new Date().toISOString() });
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Started: ${e.sessionId}`);
 			},
 			onSessionEnd: (e) => {
@@ -1228,6 +1235,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 
 	sessionRef = session;
+	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
@@ -1364,34 +1372,35 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			// client + the lifecycle snapshot (Step 12).
 			recordTerminalClassification(c);
 			emitAgentState();
-			if (notifiedCategories.has(c.category)) return;
-			notifiedCategories.add(c.category);
-			console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
-			// Surface via proactive-result channel — picked up by web-client
-			// task feed and the Discord/Telegram bridges if configured.
-			try {
-				const tsMs = Date.now();
-				const body = c.userActionUrl
-					? `${c.userMessage} ${c.userActionUrl}`
-					: c.userMessage;
-				publishResultFile(`proactive-voice-${c.category}-${tsMs}.txt`, body);
-			} catch (e) {
-				console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
-			}
-			// OS notification — visible even if no browser tab is open. Routed
-			// through the cross-platform platform.notify helper (osascript on
-			// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
-			try {
+			announceOffline(notifiedCategories, voiceTriedCategories, c.category, () => {
+				console.error(`${ts()} [VoiceFailure] ${c.category}: ${c.userMessage} (raw="${c.rawReason}")`);
+				// Surface via proactive-result channel — picked up by web-client
+				// task feed and the Discord/Telegram bridges if configured.
+				try {
+					const tsMs = Date.now();
+					const body = c.userActionUrl
+						? `${c.userMessage} ${c.userActionUrl}`
+						: c.userMessage;
+					publishResultFile(`proactive-voice-${c.category}-${tsMs}.txt`, body);
+					return true;
+				} catch (e) {
+					console.error(`${ts()} [VoiceFailure] proactive write failed: ${(e as Error)?.message ?? e}`);
+					return false;
+				}
+			}, () => {
+				// OS notification: seen even when no browser tab is open.
 				const safe = formatVoiceOfflineNotification(c.userMessage, new Date());
 				platformNotify(safe, 'Sutando — voice offline');
-			} catch {}
+			});
 		};
 		// A model the startup migration chose can be unavailable for this key; the process holds its
 		// model for life, so only a restart on the reverted config brings voice back.
 		const revertMigrationAndRestart = (): void => {
 			const r = revertModelMigration(VOICE_AGENT_CONFIG_PATH);
 			if (!r.reverted) return;
-			notifiedCategories.add('model_not_found');
+			// The revert notice stands in for this close's offline alert, in this process only: a
+			// restart on the reverted model that also fails must still announce.
+			voiceTriedCategories.set('model_not_found', Date.now() / 1000);
 			const outcome = restartAfterModelRevert(r, VOICE_NATIVE_AUDIO_MODEL, {
 				launchdManaged: isVoiceAgentLaunchdManaged(),
 				restart: (onExit) => fireGuardedRestart(undefined, onExit),
@@ -1761,9 +1770,6 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				resetSessionGateState();
 				recorder.reset();
 				recorder.events.push({ event: 'session_started:client_connect', timestamp: new Date().toISOString() });
-				// bodhi's onSessionStart won't re-fire (#1372 above), so start the
-				// usage ticker here too — otherwise this reconnect session emits no usage.
-				recorder.startTicker(VOICE_NATIVE_AUDIO_MODEL);
 				console.log(`${ts()} [Session] Client connected after prior flush — reset metrics buffer`);
 			}
 			writeVoiceState(true);

@@ -32,11 +32,11 @@ CLI:
     python3 src/delivery/pane_gate.py deliver <session> <line> --runtime codex
         [--socket PATH] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit] [--dry-run]
     python3 src/delivery/pane_gate.py limit-holds --runtime claude < capture.txt   # exit 0 = limit alone
+    (--or-sign-in-stop: or the CLI's stopped-continue line at an empty composer)
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -54,13 +54,16 @@ from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # 
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
 from file_lock import locked_file  # noqa: E402  (cross-platform; never fcntl directly)
+from quiet_args import QuietParser, unsaid  # noqa: E402
+from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
-from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
+from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _GHOST, _SGR, _prompt_glyph, after_prompt,
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
                            pending_text, prompt_line)
 from quota_availability import provider_allows_now  # noqa: E402
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
@@ -90,11 +93,10 @@ FABLE_TEXT = re.compile(r"reached your Fable limit|included Fable usage for this
 # The CLI's wait-for-the-reset banner ("Usage limit reached · …", "Continuing automatically at …"); near
 # the reset its second row reads "Continuing shortly · Esc to cancel", often captured without the first.
 LIMIT_WAIT = re.compile(r"Continuing automatically (?:at\b|shortly\b)|Continuing shortly\s*·\s*Esc to cancel"
-                        r"|\b(?:session|usage|weekly) limit reached\b"
+                        rf"|\b{_LIMIT_NOUN} reached\b"
                         # The limit's own title row, "Weekly limit · resets Nov 28 at 1pm": at the row's start,
                         # so a sentence that names a limit and a reset elsewhere is not one.
-                        r"|^[ \t⎿⚠]*(?:session|usage|weekly) limit\s*·\s*resets?\b", re.I | re.M)
-_LIMIT_NOUN = r"(?:session|usage|weekly) limit"
+                        rf"|^[ \t⎿⚠]*{_LIMIT_NOUN}\s*·\s*resets?\b", re.I | re.M)
 _LIMIT_TITLE = re.compile(
     rf"^[ \t⎿⚠]*(?:You(?:'ve| have) (?:hit|reached|used|exceeded) (?:all of )?your {_LIMIT_NOUN}"
     rf"|{_LIMIT_NOUN} reached)[ \t]*(?:[.!]?[ \t]*$|·[ \t]*(?:limit )?resets?\b)"
@@ -106,10 +108,10 @@ TURN_SHORT = re.compile(r"[01]s")
 # A turn the CLI refuses outright is a FINISHED turn: the reason is its `⎿` result and the
 # pane returns to the idle footer, so no gate is on screen. Explicit list, extended by hand.
 LIMIT_REFUSAL = re.compile(
-    r"out of usage credits|/usage-credits|hit your (?:session|usage|weekly) limit"
+    rf"out of usage credits|/usage-credits|{HIT_LIMIT}"
     # The CLI's own line: "You've used your weekly limit · resets …" opening its row and ending its clause.
     r"|(?:\A|(?<=\n)|(?<=⎿))[ \t⎿⚠]*You(?:'ve| have) (?:reached|used|exceeded) (?:all of )?your"
-    r" (?:session|usage|weekly) limit(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
+    rf" {_LIMIT_NOUN}(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
 REFUSAL = re.compile(
     LIMIT_REFUSAL.pattern
     # A bare "not logged in" is a refusal only as the CLI's own line-start `⎿` row.
@@ -123,12 +125,13 @@ def refusal_line(line: str) -> bool:
 CLAUDE_GATE_SIGNATURES: List[Tuple[str, "re.Pattern[str]"]] = [
     ("fable-limit", re.compile(r"❯\s*Switch to .{1,80}? and continue", re.I)),
     ("fable-limit-unfocused", FABLE_TEXT),
-    ("session-limit", re.compile(r"hit your (?:session|usage|weekly) limit", re.I)),
+    ("session-limit", re.compile(HIT_LIMIT, re.I)),
     ("usage-limit", LIMIT_WAIT),
     # Codex 0.160 asks "Trust this folder?"; Claude Code, "Do you trust the files in this folder?".
     ("folder-trust", re.compile(r"trust the files in this folder|Do you trust|Trust this folder\?", re.I)),
     ("bypass-permissions", re.compile(r"Bypass Permissions mode|Yes, I accept", re.I)),
     ("login", re.compile(r"Select login method|Paste code here|Browser didn'?t open", re.I)),
+    (SESSION_ACCOUNT, SESSION_ACCOUNT_TITLE),
     ("press-enter", re.compile(r"Press Enter to continue", re.I)),
     ("selection", re.compile(r"(❯\s*\d+\.|\bSelect\b).*", re.S)),
     ("permission", re.compile(r"Do you want to (proceed|allow)|Allow this action|permission to", re.I)),
@@ -249,11 +252,6 @@ class RuntimeAdapter:
 CLAUDE = RuntimeAdapter(
     name="claude", glyph=CLAUDE_COMPOSER.glyph, idle_ready=CLAUDE_IDLE,
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
-)
-# Codex's composer glyph varies by CLI version; its model row is the idle footer.
-CODEX_IDLE = re.compile(
-    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
-    re.I | re.M,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
 CODEX = RuntimeAdapter(
@@ -377,6 +375,85 @@ def gate_evidence(tail: str, styled_tail: Optional[str] = None,
     return "\n".join(kept)
 
 
+def _newer_gate(newer: str, adapter: RuntimeAdapter) -> Optional[str]:
+    """The dialog or picker drawn in `newer`, the rows below a composer line; None when they hold none."""
+    menu_gates = slash_menu_gate_rows(newer, adapter=adapter)
+    newer = gate_evidence(newer, adapter=adapter)
+    if not newer or not adapter.await_hint.search(newer):
+        return "unlisted" if menu_gates else None
+    for kind, rx in adapter.gate_signatures:
+        if rx.search(newer):
+            return kind
+    # An await hint we cannot name is an UNRECOGNISED dialog, not the absence of one.
+    # Falling through to "no gate" let a stale empty composer vouch for a live dialog.
+    return "unlisted"
+
+
+# What a dialog or picker looks like even without a key hint: a numbered choice, a drawn box, a yes/no question.
+_DIALOG_SHAPE = re.compile(r"^\s*(?:[❯›»>]\s*)?\d{1,2}[.)]\s+\S|^\s*[╭╰┌└│┃]|[(\[]y/n[)\]]", re.I | re.M)
+
+
+def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optional[str]:
+    """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
+    below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
+    whose clocks, counters and list of helpers change all the time and say nothing."""
+    if not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
+        return "its frame is not on the screen"
+    # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
+    below = "\n".join(ln for ln in after_prompt(capture, adapter, width).splitlines() if not LIMIT_WAIT.search(ln))
+    kind = _newer_gate(below, adapter) or ("unlisted" if _DIALOG_SHAPE.search(below) else None)
+    return f"a dialog stands below it ({kind})" if kind else None
+
+
+# What Claude Code draws below its input box while nothing there takes keys, as real screens showed it. The mode row is
+# known by its start: its hints change with every version and moment, and a narrow window cuts it anywhere.
+_MODE_ROW = re.compile(r"(?:⏵⏵|⏸) (?:(?:bypass permissions|accept edits|auto mode|plan mode) on\b.*|(?P<cut>[a-z ]*)…)|\? for shortcuts\b.*")
+_MODES = ("bypass permissions on", "accept edits on", "auto mode on", "plan mode on")
+# Only right below the box: the status line Sutando sets, the model first, else a share of a limit or the account.
+_STATUS_ROW = re.compile(r"(?:Opus|Sonnet|Haiku|Fable) ?(?:\d.*|…)|claude-[a-z]+-\d.*|(?:[^·?:]{2,40} · )?(?:5h|7d) [\d.]+%.*"
+                         r"|previous account\b.*|[^\s@]+@[^\s@]+(?: · .*)?")
+_BELOW_ROWS = (
+    re.compile(r"─+"),
+    re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
+    re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
+    re.compile(r"⧉\s+\S.*"),
+    re.compile(r"(?:[✔✗✘⚠] ?)?(?:Update (?:installed|available)|Auto-update failed|Checking for updates|Updating"
+               r"|\d+ MCP servers? \w+|\d+% until auto-compact|Context left until auto-compact)\b.*"),
+    re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
+)
+# What a known row may not carry, to its right either: a choice or a question. One hint of its own ends in a question mark.
+_ASKS = re.compile(r"[(\[] ?y(?:es)? ?/ ?no? ?[)\]]|[❯›◉○☐☑▸]|\[[ xX]\]|(?:^|\s)\d[.):] |\bpress (?:any|enter|a key)\b|\bpassword\b|(?<!wrong model)\?\s*$", re.I)
+_HELPER_HEAD, _HELPER_ROW = re.compile(r"⏺ ma(?:in|…).*|↑ \d+ more.*"), re.compile(r"⏺ main.*|◯ [\w:.-]+(?: {2,}\S.*| ?…)|[↑↓] \d+ more.*")
+
+
+def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0, staged: str = "") -> Optional[str]:
+    """Why no key may be typed into, or sent from, the composer: a dialog below it (dialog_below), or the first row there
+    that is not one Claude Code draws with its composer in use. A picker nobody has seen yet is thus never answered.
+    `staged`: the line a sender typed there, whose wrapped rows are its own."""
+    capture = (_unstaged(capture, adapter, staged, width) if staged else None) or capture
+    why = dialog_below(capture, adapter, width)
+    if why:
+        return why
+    helpers, first = False, True
+    for raw in after_prompt(capture, adapter, width).splitlines():
+        row = _SGR.sub("", raw).strip()
+        asks = bool(_ASKS.search(row))
+        if not row or not asks and any(rx.fullmatch(row) for rx in _BELOW_ROWS):
+            continue
+        status, first = first and not asks and _STATUS_ROW.fullmatch(row), False
+        mode = None if asks else _MODE_ROW.fullmatch(row)
+        if status or (mode and (mode["cut"] is None or any(m.startswith(mode["cut"].rstrip()) for m in _MODES))):
+            continue
+        helpers = helpers or bool(_HELPER_HEAD.fullmatch(row))
+        if helpers and _HELPER_ROW.fullmatch(row) or _HELPER_HEAD.fullmatch(row):
+            continue
+        # Named for the owner's card, and logged: never an account or a usage figure off somebody's own status line.
+        if re.search(r"@|\d\s*%", row):
+            return "an unknown status line stands below its input box"
+        return f"an unknown line stands below its input box: '{row.split(' · ')[0][:40]}'"
+    return None
+
+
 def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeAdapter) -> Optional[str]:
     """The gate kind holding the pane, or None. An empty composer at the bottom means no
     dialog owns the input -- UNLESS a gate has appeared BELOW that composer line since it
@@ -391,16 +468,7 @@ def _gate(capture: str, tail: str, line: Optional[PromptLine], adapter: RuntimeA
         footer_hits = list(adapter.idle_ready.finditer(tail))
         beyond_footer = tail[footer_hits[-1].end():] if footer_hits else ""
         newer = "\n".join(part for part in (following, beyond_footer) if part.strip())
-        menu_gates = slash_menu_gate_rows(newer, adapter=adapter)
-        newer = gate_evidence(newer, adapter=adapter)
-        if not newer or not adapter.await_hint.search(newer):
-            return "unlisted" if menu_gates else None
-        for kind, rx in adapter.gate_signatures:
-            if rx.search(newer):
-                return kind
-        # An await hint we cannot name is an UNRECOGNISED dialog, not the absence of one.
-        # Falling through to "no gate" let a stale empty composer vouch for a live dialog.
-        return "unlisted"
+        return _newer_gate(newer, adapter)
     styled = "\n".join(_tail_lines(capture))
     menu_gates = slash_menu_gate_rows(tail, styled, adapter)
     tail = gate_evidence(tail, styled, adapter)
@@ -702,6 +770,78 @@ def limit_holds(capture: Optional[str], adapter: RuntimeAdapter) -> bool:
     return abn is not None and abn.kind == "provider-limit"
 
 
+# Claude Code's line when a sign-in change cancels the automatic continue it set at a usage limit.
+SIGN_IN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
+
+
+def stopped_by_sign_in(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The CLI says a sign-in change stopped its automatic continue, below the last turn row, and
+    the pane is at an empty composer with no turn running."""
+    if not capture or not capture.strip():
+        return False
+    lines = _tail_lines(capture)
+    tail = "\n".join(_SGR.sub("", ln) for ln in lines)
+    if frame_working(tail) or turn_running(capture, adapter, waits=False):
+        return False
+    line = prompt_line(capture, adapter)
+    if line is None or line.text:
+        return False
+    return bool(SIGN_IN_STOPPED.search("\n".join(_SGR.sub("", ln) for ln in live_tail(lines))))
+
+
+def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: str,
+                      or_sign_in_stop: bool = True, width: int = 0) -> bool:
+    """After a sender typed `staged`: the composer holds exactly that text, and with it taken out the
+    pane still waits on the limit alone (or, with `or_sign_in_stop`, shows the stopped-continue line)."""
+    blank = _unstaged(capture, adapter, staged, width)
+    return blank is not None and (limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter)))
+
+
+def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, width: int = 0) -> Optional[str]:
+    """`capture` with exactly `staged` taken out of its composer, None when that holds anything else."""
+    line = prompt_line(capture, adapter, width) if capture else None
+    if line is None or line.text != staged:
+        return None
+    rows = capture.splitlines()
+    i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
+    glyph = _prompt_glyph(rows[i], adapter)
+    rows[i] = rows[i][:rows[i].find(glyph) + len(glyph)] + " "
+    # A line longer than the pane wraps onto rows of its own, which go with it.
+    while width > 0 and i + 1 < len(rows) and staged and rows[i + 1].strip() and _SGR.sub("", rows[i + 1]).strip() in staged:
+        del rows[i + 1]
+    return "\n".join(rows)
+
+
+#: What may_key answers when a key may go; every other word is a state no key goes in.
+MAY = "may"
+
+
+def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
+            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None) -> tuple:
+    """(state, why, row, text): the one answer to whether a sender's key may go to the composer now, off one screen.
+    MAY: it holds exactly `holds`, the pane still waits on the limit (asked with `limit`), below it stands only what
+    Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
+    "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
+    more), "away" (the cursor is elsewhere) or "below"."""
+    line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
+    if line is None or row is None:
+        return "unread", "no input box is seen", None, ""
+    text = line.text
+    if text != holds:
+        state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
+                 else "part" if holds.startswith(text) else "other")
+        return state, "the input box holds other text" if text else "the input box is empty", row, text
+    if limit and not (staged_stop_holds(capture, adapter, holds, or_sign_in_stop, width) if holds else
+                      limit_holds(capture, adapter) or (or_sign_in_stop and stopped_by_sign_in(capture, adapter))):
+        return "ended", "the pane no longer waits on the usage limit alone", row, text
+    why = unknown_below(capture, adapter, width, holds) if below == "known" else dialog_below(capture, adapter, width)
+    if why:
+        return "below", why, row, text
+    if cursor is not None and cursor[1] != row:
+        return "away", "the cursor is not in the input box", row, text
+    return MAY, "", row, text
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:
@@ -717,13 +857,36 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
-               8: "not-limited"}
+               8: "not-limited", 9: "typed-not-sent",
+               10: "typed-not-taken", 11: "not-clear-below"}
+
+
+# The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
+# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 6, 8})}
+
+
+def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
+    """Row of the current prompt line in a visible-pane capture (the last row with the runtime's glyph),
+    the row tmux's cursor_y counts; None when there is none."""
+    rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
+    return rows[-1] if rows else None
+
+
+def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
+    """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
+    "unknown" for every other outcome (9: typed, Enter withheld; 10: typed, not submitted, removed;
+    1, 75, 124, 125; an exit no one documented; a sender that did not finish: `code` None), since keys
+    may have reached the pane."""
+    if code == 0:
+        return "sent"
+    return "refused" if code in REFUSED_BEFORE_TYPING.get(runtime, frozenset()) else "unknown"
 
 
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
     The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
     if runtime not in ADAPTERS:
@@ -737,6 +900,10 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--skip-if-queued", skip_if_queued]
     if require_limit:
         argv.append("--require-limit")
+    if require_stopped:
+        argv.append("--require-stopped")
+    if clear_own:
+        argv.append("--clear-own")
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)
@@ -858,13 +1025,15 @@ def idle_stalls(workspace) -> dict:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="pane_gate")
+    ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
+        if name == "unknown-below":
+            p.add_argument("--staged", default="", help="the line already typed into the composer")
         if name == "classify":
             p.add_argument("--json", action="store_true")
         if name in ("classify", "safe"):
@@ -877,6 +1046,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    pr = sub.add_parser("prompt-row")
+    pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
     ct.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     cf = sub.add_parser("composer-frame")
@@ -889,6 +1060,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     hp.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
     lh = sub.add_parser("limit-holds")
     lh.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    lh.add_argument("--or-sign-in-stop", action="store_true",
+                    help="also accept the CLI's stopped-continue line at an empty composer")
+    lh.add_argument("--staged", default=None,
+                    help="after a write: the composer must hold exactly this text (staged_stop_holds)")
+    lh.add_argument("--width", type=int, default=0, help="pane width, to rejoin a wrapped staged line")
+    mk = sub.add_parser("may-key", help="one screen (stdin) with its first line '<pane id> <pid> <x> <y> <mode>': may a key go?")
+    mk.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    mk.add_argument("--holds", default="", help="what the composer must hold, exactly")
+    mk.add_argument("--width", type=int, default=0)
+    mk.add_argument("--limit", action="store_true", help="the pane must still wait on a usage limit")
+    mk.add_argument("--or-sign-in-stop", action="store_true")
+    mk.add_argument("--below", choices=("known", "dialog"), default="known")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -959,6 +1142,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(text)
         return 0
+    if a.cmd == "prompt-row":
+        row = prompt_row(_read_stdin(), adapter)
+        if row is None:
+            print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
+            return EXIT_UNSAFE
+        print(row)
+        return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.
@@ -987,14 +1177,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "after":
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
+    if a.cmd in ("dialog-below", "unknown-below"):
+        text = _read_stdin()
+        why = dialog_below(text, adapter, a.width) if a.cmd == "dialog-below" else unknown_below(text, adapter, a.width, a.staged)
+        if why:
+            print(why)
+        return EXIT_UNSAFE if why else 0
+    if a.cmd == "may-key":
+        at, _, text = _read_stdin().partition("\n")
+        at = at.split()
+        cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
+        state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
+                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor))
+        print(state, len(held), why)
+        return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":
-        if not limit_holds(_read_stdin(), adapter):
+        text = _read_stdin()
+        if a.staged is not None:
+            held = staged_stop_holds(text, adapter, a.staged, a.or_sign_in_stop, a.width)
+        else:
+            held = limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))
+        if not held:
             print("pane_gate: the pane does not wait on a usage limit alone", file=sys.stderr)
             return EXIT_UNSAFE
         return 0
     out = deliver(a.line, a.session, a.runtime, a.socket, a.refuse_if_pending, a.skip_if_queued, a.dry_run,
                   require_limit=a.require_limit)
-    print(f"{out.status}: {out.message}" if out.message else out.status, file=sys.stderr if out.code else sys.stdout)
+    said = unsaid(out.message, a.line, a.session, a.socket, a.skip_if_queued) if out.code else out.message
+    print(f"{out.status}: {said}" if said else out.status, file=sys.stderr if out.code else sys.stdout)
     return out.code
 
 

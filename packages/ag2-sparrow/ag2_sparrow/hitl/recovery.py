@@ -32,13 +32,19 @@ SWITCH_RUNTIME = "switch_runtime"
 RESTART_CORE = "restart_core"
 ESCAPE_PROMPT = "escape_prompt"
 REFRESH_OPTIONS = "refresh_options"
+# A session's "belongs to another account" screen: copy it once (verified on screen), copy it and keep
+# the owner's consent for that account pair, or leave the screen as it is.
+CONTINUE_ACCOUNT = "continue_account"
+CONTINUE_ACCOUNT_ALWAYS = "continue_account_always"
+LEAVE_ACCOUNT = "leave_account"
 # A model switch names an opaque token of one read of the runtime's own list (runtime_models),
 # never a model or a label; which tokens exist is that list's, checked before anything runs.
 _MODEL_KEY = re.compile(r"o[0-9a-f]{12}")
 # A runtime is named by a slug here; which runtimes exist is the engine's list
 # (core_recovery_state.RUNTIMES), checked before anything runs.
 _RUNTIME_ID = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
-_BARE = frozenset({RETRY_NOW, RESTART_CORE, ESCAPE_PROMPT, BUY_CREDITS, ADD_ACCOUNT, REFRESH_OPTIONS})
+_BARE = frozenset({RETRY_NOW, RESTART_CORE, ESCAPE_PROMPT, BUY_CREDITS, ADD_ACCOUNT, REFRESH_OPTIONS,
+                   CONTINUE_ACCOUNT, CONTINUE_ACCOUNT_ALWAYS, LEAVE_ACCOUNT})
 # An account is named by its opaque digest (core_recovery_state's), never an address or token.
 _ACCOUNT_ID = re.compile(r"^acct_[0-9a-f]{6}$")
 # Act on the core itself, so a worker seat's card never carries them.
@@ -54,11 +60,13 @@ NOT_OWNER = "not_owner"
 #: What audit_not_owner did: wrote the row, found it already there, or could not write.
 RECORDED, DUPLICATE, NOT_RECORDED = "recorded", "duplicate", "not_recorded"
 
-# The one sentence every surface uses about a worker's model (card, notice, reply, refusal).
-SEAT_MODEL_LOCKED = "Its model can't be switched yet: workers share the core's model setting."
+# The one sentence every surface uses about switching a worker's model (card, notice, reply, refusal).
+SEAT_MODEL_SWITCH = "To switch its model, use Change on its Model row in its profile."
 
 _LABELS = {REFRESH_OPTIONS: "Refresh options", RETRY_NOW: "Retry now", RESTART_CORE: "Restart core", ESCAPE_PROMPT: "Escape and retry",
-           BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account"}
+           BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account",
+           CONTINUE_ACCOUNT: "Continue this once", CONTINUE_ACCOUNT_ALWAYS: "Continue, and don't ask again",
+           LEAVE_ACCOUNT: "Leave it"}
 
 
 def parse(action_id: Any) -> Optional[Tuple[str, Optional[str]]]:
@@ -160,13 +168,28 @@ def event_time(event: Dict[str, Any]) -> Optional[float]:
     return ts / 1000.0
 
 
+#: Optional receipt field: the card revision the tap answered. With `action_id` it names the tap.
+TAP_REVISION = "tap_revision"
+#: Optional receipt field on a `done` receipt: the action was started and its result is not known
+#: yet (a restart finishing in a detached child). Holds what the executor needs to check it.
+PENDING = "pending"
+
+
 def receipt(hitl_id: str, incident: str, aid: str, outcome: str, reason: Optional[str],
-            at: float, recovery: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """A C3 receipt; `reason` is one plain sentence for the owner, None when done needs none."""
+            at: float, recovery: Optional[Dict[str, Any]] = None,
+            tap_revision: Optional[int] = None, pending: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """A C3 receipt; `reason` is one plain sentence for the owner, None when done needs none.
+    `tap_revision`, when known, is written in the same file, so a receipt names its own tap.
+    `pending` marks a done receipt as started only, its result still to be checked."""
     if outcome not in OUTCOMES:
         raise ValueError(f"unknown outcome: {outcome!r}")
-    return {"v": RECEIPT_VERSION, "hitl_id": hitl_id, "incident": incident, "action_id": aid,
+    body = {"v": RECEIPT_VERSION, "hitl_id": hitl_id, "incident": incident, "action_id": aid,
             "outcome": outcome, "reason": reason, "at": int(at), "recovery": dict(recovery or {})}
+    if isinstance(tap_revision, int) and not isinstance(tap_revision, bool):
+        body[TAP_REVISION] = tap_revision
+    if pending and outcome == "done":
+        body[PENDING] = dict(pending)
+    return body
 
 
 def write_receipt(workspace: Path, body: Dict[str, Any]) -> Path:

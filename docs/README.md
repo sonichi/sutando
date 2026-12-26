@@ -15,6 +15,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Configure a workspace](workspace-config.md) — defaults, overrides, and
   resolver APIs.
 - [Run Codex as the core](codex-core.md) — core selection, setup, and rollback.
+- [Run the Claude core on setup tokens](claude-setup-token.md) — per-account tokens past the browser login's time limit, with account switching.
 - [Use built-in tools](built-in-tools.md) — authoritative capability catalog.
 - [External runtime dependencies](runtime-dependencies.md) — what must be
   installed, what only a feature needs, and what to vendor when embedding.
@@ -62,6 +63,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Host CLI bindings](host-cli-bindings.md)
 - [DotSpace homeservers](dotspace.md) — which homeservers are AG2-operated, the well-known block, the `core.dotspace` config.
 - [Remote gateway protocol](remote-gateway-protocol.md)
+- [Sparrow MCP turn grants](mcp-turn-grants.md) — bounded grant reads and per-call authorization.
 - [Slack bridge](slack-bridge.md)
 - [Generated `src/` module map](src-map.md)
 - [Workspace operational contract](workspace-contract.md)

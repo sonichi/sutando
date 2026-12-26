@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import types
@@ -110,7 +111,7 @@ class GateTests(unittest.TestCase):
 
     def test_degrade_reasons(self):
         self.assertIn("unimplemented", _gateway.degrade_reason(404))
-        self.assertIn("not a joined member", _gateway.degrade_reason(403))
+        self.assertEqual(_gateway.degrade_reason(403), "refused (403); the server gave no reason")
         self.assertIn("HTTP 500", _gateway.degrade_reason(500))
 
 
@@ -365,19 +366,136 @@ class MediaTests(EnvCase):
         open(big, "wb").write(b"x" * (md.MAX_BYTES + 1))
         self.assertIn("exceeds", md.send_media(ROOM, big, HS, gate=None)["reason"])
 
+    def _action_upload(self, placed=None, answered=True):
+        calls = []
+
+        def fake(verb, room_id, action, arguments, **kw):
+            calls.append((verb, room_id, action, arguments, kw))
+            result = {"mxc": "mxc://hs/m", "event_id": "$up"}
+            if answered:
+                result["thread_root"] = placed
+            return {"ok": True, "state": "done", "operation_id": "ro-1", "result": result}
+        return calls, mock.patch.object(md._action, "run", side_effect=fake)
+
     def test_send_success(self):
-        os.environ["RELAY_URL"] = "https://r"
-        cap = {}
-
-        def fake(method, url, headers=None, data=None):
-            cap["data"] = data
-            return 200, b"{}", {}
-
-        with mock.patch.object(md, "http_request", side_effect=fake):
+        calls, patched = self._action_upload()
+        with patched, mock.patch.object(md, "http_request", side_effect=AssertionError("media route")):
             res = md.send_media(ROOM, self.f, HS, gate=None, caption="c")
         self.assertTrue(res["ok"])
-        sent = json.loads(cap["data"])
-        self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
+        verb, room_id, action, sent, kw = calls[0]
+        self.assertEqual((verb, room_id, action), ("execute", ROOM, "room.media.upload"))
+        self.assertEqual(base64.b64decode(sent["data_b64"]), b"IMG")
+        self.assertEqual((sent["mime"], sent["filename"], sent["post"], sent["caption"]),
+                         ("image/png", "ok.png", True, "c"))
+        self.assertNotIn("thread_root", sent)   # no flag -> main timeline, as before
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, None))
+        self.assertEqual((res["via"], res["thread_root"], res["placement"], res["event_id"]),
+                         ("action", None, "top_level", "$up"))
+
+    def test_send_forwards_thread_root_and_reports_the_placement(self):
+        calls, patched = self._action_upload(placed=EV)
+        out = io.StringIO()
+        with patched, contextlib.redirect_stdout(out):
+            rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls[0][3]["thread_root"], EV)
+        printed = json.loads(out.getvalue())
+        self.assertEqual((printed["ok"], printed["via"], printed["thread_root"], printed["placement"]),
+                         (True, "action", EV, "thread"))
+
+    def test_send_task_file_and_operation_id_reach_the_action_without_asked_by(self):
+        task = os.path.join(self.tmp, "task-1.txt")
+        open(task, "w").write("source: voice\ntask: post the chart\n")   # names no room sender
+        calls, patched = self._action_upload()
+        with patched, contextlib.redirect_stdout(io.StringIO()):
+            rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--task-file", task,
+                                 "--operation-id", "op-7"])
+        self.assertEqual(rc, 0)
+        kw = calls[0][4]
+        self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, "op-7"))
+
+    def test_send_into_a_thread_the_action_does_not_confirm_is_not_ok(self):
+        for placed, answered, state, placement in ((None, True, "placement_mismatch", "top_level"),
+                                                   (None, False, "uncertain", "unknown")):
+            calls, patched = self._action_upload(placed=placed, answered=answered)
+            out = io.StringIO()
+            with self.subTest(state=state), patched, contextlib.redirect_stdout(out):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
+            printed = json.loads(out.getvalue())
+            self.assertEqual(len(calls), 1)   # posted once, never retried
+            self.assertEqual((rc, printed["ok"], printed["state"], printed["placement"]),
+                             (1, False, state, placement))
+            self.assertIn("do NOT send it again", printed["reason"])
+
+    def test_send_reports_a_held_or_refused_upload_as_not_ok(self):
+        with mock.patch.object(md._action, "run", return_value={
+                "ok": False, "state": "held", "operation_id": "ro-2", "reason": "waiting for its approval"}):
+            res = md.send_media(ROOM, self.f, HS, gate=None, thread_root=EV)
+        self.assertEqual((res["ok"], res["state"], res["thread_root"], res["placement"]),
+                         (False, "held", None, "unknown"))
+        self.assertIn("approval", res["reason"])
+
+    def test_send_over_the_action_cap_without_the_flag_leaves_the_payload_unthreaded(self):
+        os.environ["RELAY_URL"] = "https://r"
+        for body in (b"", b"ok"):
+            cap = {}
+
+            def fake(method, url, headers=None, data=None):
+                cap["url"], cap["data"] = url, data
+                return 200, body, {}
+
+            with self.subTest(body=body), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action over the cap")), \
+                    mock.patch.object(md, "http_request", side_effect=fake):
+                res = md.send_media(ROOM, self.f, HS, gate=None)
+            self.assertTrue(cap["url"].endswith("/media"))
+            sent = json.loads(cap["data"])
+            self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
+            self.assertNotIn("thread_root", sent)
+            # The answer names no placement: the upload is ok, where it landed is not claimed.
+            self.assertEqual((res["ok"], res["via"], res["thread_root"], res["placement"]),
+                             (True, "media_route", None, "unknown"))
+
+    def test_send_over_the_action_cap_refuses_a_thread_or_operation_id_before_any_upload(self):
+        os.environ["RELAY_URL"] = "https://r"
+        for flags, said in ((["--thread-root", EV], "into a thread is not supported yet"),
+                            (["--operation-id", "op-7"], "cannot honour --operation-id")):
+            out = io.StringIO()
+            with self.subTest(flags=flags), mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                    contextlib.redirect_stdout(out), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action called")), \
+                    mock.patch.object(md, "http_request", side_effect=AssertionError("media route called")):
+                rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, *flags])
+            printed = json.loads(out.getvalue())
+            self.assertEqual((rc, printed["ok"]), (1, False))
+            self.assertIn("too large for the room.media.upload Action", printed["reason"])
+            self.assertIn(said, printed["reason"])
+
+    def test_send_over_the_action_cap_with_no_gateway_posts_nothing(self):
+        with mock.patch.object(md, "ACTION_BODY_MAX", 10), \
+                mock.patch.object(md, "http_request", side_effect=AssertionError("posted")):
+            res = md.send_media(ROOM, self.f, HS, gate=None)
+        self.assertEqual((res["ok"], res["reason"]), (False, "no gateway configured"))
+
+    def test_send_refuses_an_empty_thread_root_before_either_upload_path(self):
+        for value in ("", "  "):
+            out = io.StringIO()
+            with self.subTest(value=value), contextlib.redirect_stdout(out), \
+                    mock.patch.object(md._action, "run", side_effect=AssertionError("Action called")), \
+                    mock.patch.object(md, "http_request", side_effect=AssertionError("media route called")):
+                rc = room_ops._main(["send", ROOM, self.f, "--agent", HS, "--thread-root", value])
+            self.assertEqual(rc, 0)
+            printed = json.loads(out.getvalue())
+            self.assertFalse(printed["ok"])
+            self.assertIn("--thread-root was given empty", printed["reason"])
+
+    def test_send_refuses_a_malformed_thread_root_before_any_network_call(self):
+        os.environ["RELAY_URL"] = "https://r"
+        with mock.patch.object(md, "http_request", side_effect=AssertionError("posted unthreaded")), \
+                mock.patch.object(md._action, "run", side_effect=AssertionError("posted unthreaded")):
+            res = md.send_media(ROOM, self.f, HS, gate=None, thread_root="abc")
+        self.assertFalse(res["ok"])
+        self.assertIn("thread_root must be a Matrix event id", res["reason"])
 
 
 # ----- react ----- #
@@ -410,7 +528,7 @@ class ReactTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rc, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
 
 
 # ----- join ----- #
@@ -440,7 +558,7 @@ class JoinTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(jn, "http_json", side_effect=err):
-            self.assertIn("not a joined member", jn.join_room(ROOM, HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", jn.join_room(ROOM, HS, gate=None)["reason"])
 
 
 # ----- unified CLI ----- #
@@ -523,11 +641,11 @@ class GatewayTokenOnboardingTests(EnvCase):
         self.assertEqual(headers["Authorization"], "Bearer baresecret")
 
     def test_degrade_reason_distinguishes_401_from_403(self):
-        # 401 = auth failure (bad bearer), 403 = real non-member. Keeping them
-        # distinct is what stops a token bug being misread as "not a member".
+        # 401 = auth failure (bad bearer), 403 = a refusal of any kind. Neither
+        # alone says anything about membership.
         self.assertIn("auth", _gateway.degrade_reason(401).lower())
         self.assertNotIn("member", _gateway.degrade_reason(401).lower())
-        self.assertIn("member", _gateway.degrade_reason(403).lower())
+        self.assertNotIn("member", _gateway.degrade_reason(403).lower())
 
 
 class OutboxAllowlistTests(EnvCase):
@@ -799,6 +917,36 @@ class MentionBodyTests(EnvCase):
     def test_empty_message_is_bare_mxid(self):
         self.assertEqual(mn.build_body("@x:hs", ""), "@x:hs")
 
+    def test_a_message_that_already_starts_with_the_member_is_not_tagged_twice(self):
+        me, other = "@dot.agent:hs.example", "@ann:hs.example"
+        to = "https://matrix.to/" + f"#/{me}"
+        for text in (f"{me} please look", f"{me}: please look", f"{me}, please look", f"{me} \u2014 please look", f"{me} \u2013 please look",
+                     f"{me} - please look", f"{me}\uff0cplease look", me, f"{me}:", f"  {me}\nplease look", f"{me.upper()} please look",
+                     f"[Dot]({to}) please look", f"[Dot]({to}): please look", f"[Dot]({me}), please look",
+                     f"[Dot]({to.replace('@', '%40')}) \u2014 please look", f"[Dot]({to}?via=hs.example) please look",
+                     f"{me} {other} please look", f"{other}, {me} please look", "[Ann](https://matrix.to/" + f"#/{other}) {me}: please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), text.strip(), "as written")
+        for text in ("please look", f"{other} please look", f"[Dot]({to.replace(me, other)}) please look", f"please ask {me}",
+                     f"{me}.org please look", f"{me}:8448 please look", f"{me}-2 please look", f"x{me} please look", "@dot.agent please look",
+                     f"[{me}](https://example.org/x) please look", f"[Dot](https://example.org/{me}) please look", f"({me}) please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), f"{me} \u2014 {text}")
+
+    def test_a_link_that_never_closes_is_read_in_one_pass(self):
+        for opened in ("[a](", "[a](https://matrix.to/" + "#/", "[a](@x:hs?"):
+            text, began = opened + "@" * 50000, time.process_time()
+            self.assertEqual(mn.build_body("@peer:hs", text), f"@peer:hs \u2014 {text}")
+            self.assertLess(time.process_time() - began, 1, opened)
+
+    def test_a_message_kept_as_written_still_names_the_member_in_the_mention_data(self):
+        for text, body in (("@peer:hs review it", "@peer:hs review it"), ("@other:hs review it", "@peer:hs \u2014 @other:hs review it")):
+            sent = []
+            with mock.patch.object(mn, "http_json", lambda m, u, h, p=None, **k: sent.append(p) or (200, {"ok": True, "event_id": "$e"})), \
+                    mock.patch.object(mn, "gateway", lambda *a, **k: ("https://gw.example", {})), mock.patch.object(mn, "account_refusal", lambda *a: None):
+                self.assertTrue(mn.mention("@peer:hs", text, "!r:hs", "@me:hs", agents=[])["ok"])
+            self.assertEqual([(p["body"], p["mentions"]) for p in sent], [(body, ["@peer:hs"])])
+
     def test_ambiguous_handle_does_not_post(self):
         # mention() must refuse to post on an ambiguous handle (never mention the
         # wrong agent) — returns ok:false + candidates, no network touched.
@@ -862,7 +1010,7 @@ class RoomsTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rm, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rm.joined_rooms(HS)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rm.joined_rooms(HS)["reason"])
 
 
 # ----- events: subscription ops (#184) ----- #
@@ -928,7 +1076,7 @@ class EventsSubscribeTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(ev, "http_json", side_effect=err):
-            self.assertIn("not a joined member",
+            self.assertIn("refused (403); the server gave no reason",
                           ev.subscribe(ROOM, ["message.created"], agent_mxid=HS, gate=None)["reason"])
 
 
@@ -1752,7 +1900,7 @@ class DegradeReasonFromTests(unittest.TestCase):
 
     def test_403_appends_the_servers_reason(self):
         r = _gateway.degrade_reason_from(self._err(403, '{"error": "permission denied: platform grant events.subscribe missing"}'))
-        self.assertIn("not a joined member", r)
+        self.assertTrue(r.startswith("refused (403)"), r)
         self.assertIn("events.subscribe missing", r)
 
     def test_401_appends_too_and_keeps_the_token_diagnosis(self):

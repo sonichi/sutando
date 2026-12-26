@@ -30,9 +30,11 @@ from .shape import LOCAL
 
 NAME = "Claude Code"
 # The core's own menu (skills/model-switch MODEL_SWITCH_CHOICES), in its order: one card for every Claude.
-CHOICES = (("default", "Default"), ("opus", "Opus"), ("sonnet[1m]", "Sonnet (1M context)"),
-           ("haiku", "Haiku"), ("fable[1m]", "Fable (1M context)"))
-ALLOWED = frozenset(mid for mid, _ in CHOICES)
+CHOICES = (("default", "Default"), ("claude-opus-5-6", "Opus 5.6"), ("sonnet", "Sonnet"),
+           ("sonnet[1m]", "Sonnet (1M context)"), ("haiku", "Haiku"), ("fable[1m]", "Fable (1M context)"))
+# Choices of an earlier menu: a card already posted with one still switches to exactly it.
+BEFORE = (("opus", "Opus"),)
+ALLOWED = frozenset(mid for mid, _ in CHOICES + BEFORE)
 APPLY_DELAY_S, APPLY_TRIES = 2.0, 3
 # The session may be in a long turn: the switch waits for it to go idle, polling, for up to this long in
 # all (every try included), and only then says it could not switch, and why.
@@ -43,6 +45,7 @@ RETRYABLE = {"unsent text": "your message box in the session held unsent text",
              "unconfirmed": "Claude Code did not confirm the switch"}
 BUSY = "the session stayed busy with a turn for 5 minutes"
 NOT_APPLIED = "the switch was never applied"
+TAP_PENDING = "That card is still being posted, so I haven't done anything yet. Tap it again in a moment."
 # The detached apply's pid and start, kept in the card's own record (model.json): a pick with none alive is dead.
 APPLY_KEY = "apply"
 APPLY_LOCK = "model-apply.lock"
@@ -85,6 +88,9 @@ class ClaudeModels(model_switch.ModelSwitch):
             return family.capitalize()
         return mid[:1].upper() + mid[1:]
 
+    def earlier(self) -> list:
+        return [{"id": mid, "name": name} for mid, name in BEFORE]
+
     def named_in(self, words: str) -> str:
         if not words or len(words) > 60 or words.startswith("/"):
             return ""
@@ -92,7 +98,10 @@ class ClaudeModels(model_switch.ModelSwitch):
         if not m:
             return ""
         said = _base(m.group(1))
-        ids = [cid for cid, name in CHOICES if said in (cid.lower(), _base(cid), name.lower(), _base(name))]
+        exact = [cid for cid, name in CHOICES if m.group(1).strip().lower() in (cid.lower(), name.lower())]
+        ids = exact or [cid for cid, name in CHOICES if said in (cid.lower(), _base(cid), name.lower(), _base(name))]
+        if not ids and said in _FAMILIES:      # "opus": the version the menu offers
+            ids = [cid for cid, name in CHOICES if said in _base(cid)]
         return ids[0] if len(ids) == 1 else ""
 
 
@@ -182,8 +191,13 @@ def card_matter(root, task_id: str, cfg: dict, popen=subprocess.Popen, environ=N
         log("absorb failed:", "%s: %s" % (type(e).__name__, e))
     remember_owner_dm(root, path)
     said: dict = {}
-    outcome = desk(root, cfg, lambda result_file, body: said.update(body=body)).task(
-        path, os.path.join(root, "results", task_id + ".txt"))
+    try:
+        outcome = desk(root, cfg, lambda result_file, body: said.update(body=body)).task(
+            path, os.path.join(root, "results", task_id + ".txt"))
+    except card_desk.TapPending as e:
+        # A claim is answered once: the tap is told to come again, never handed to the session or acted on.
+        log("tap pending:", str(e))
+        return "card-pending", quoted(TAP_PENDING) + "\n"
     if not outcome:
         return "", ""
     if outcome == "model-picked" and start_apply(root, popen, environ) is False:
@@ -210,9 +224,11 @@ def remember_owner_dm(root, path) -> None:
 def desk(root, cfg: dict, publish) -> card_desk.Desk:
     """This agent's cards behind the shared desk: the model card here, the account card (account_card). The
     desk routes a tap, a stale tap, the owner's /model or /account (/login), or the session's mark."""
-    from . import account_card
+    from . import account_card, quota_card
     return card_desk.Desk(root, publish, quoted, [switcher(root, cfg, publish=publish)]
-                          + account_card.cards(root, cfg, publish, log))
+                          + account_card.cards(root, cfg, publish, log),
+                          lambda sent, result_file: quota_card.asked(root, cfg, sent, result_file, publish, log),
+                          lambda: quota_card.asked_in_room(root), bridge_state=str(cb.bridge_state(cfg)))
 
 
 MARKED_DIR = "card-marks"

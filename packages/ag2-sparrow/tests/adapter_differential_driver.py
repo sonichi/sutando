@@ -22,6 +22,14 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before the imports below: codex_connector reaches the agent's token file (the room tools' exchange).
+isolate_os_environ()
+# The isolation drops PYTHONPATH, so the routine-cap child finds this package by its own path, never an installed one.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 TASKS = [  # (id, tier, channel, body, mtime)
     ("task-1700000000001", "owner", "!room:ag2.space", "first owner task", 1000),
     ("task-1700000000002", "guest", "!room:ag2.space", "a guest task", 1001),
@@ -226,8 +234,11 @@ def codex(work, calls, extra=()):
         # served path byte for byte; the gate itself is pinned in test_codex_connector.
         rc = cc.main(["--server", "stub", "--work", str(work), "--poll", "0.01", "--allow-non-owner", *extra])
     if log.exists():
+        # The usage read at start (#6879) is new since the merge base and changes nothing; it is pinned in
+        # test_codex_connector, so the recording still compares every other call.
         calls += [{"method": m["method"], "params": m.get("params")}
-                  for m in map(json.loads, log.read_text().splitlines()) if m.get("method")]
+                  for m in map(json.loads, log.read_text().splitlines())
+                  if m.get("method") and m["method"] != "account/rateLimits/read"]
         log.unlink()
     return rc
 

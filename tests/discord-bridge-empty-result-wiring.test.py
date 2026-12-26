@@ -61,8 +61,6 @@ _LIVE = Path(db.RESULTS_DIR)
 _live_before = sorted(p.name for p in _LIVE.iterdir()) if _LIVE.exists() else None
 
 
-OWNER_ID = "424242424242"      # hermetic owner for the recipient proof
-SENT: list = []               # (recipient_id, text) actually written to a DM
 
 
 class _Tick(Exception):
@@ -79,34 +77,9 @@ def _drive(box: Path, task_id: str, iterations: int) -> list[str]:
     db.TASKS_DIR = box / "tasks"
     db.TASKS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # The stub needs a real fetch_user -> create_dm -> send chain that records the
-    # recipient: a log-line assertion passes even when no DM is attempted.
-    db.ACCESS_FILE = box / "access.json"
-    db.ACCESS_FILE.write_text(json.dumps({"allowFrom": [OWNER_ID]}))
-    SENT.clear()
-
-    class _DM:
-        def __init__(self, uid):
-            self.id = f"dm-{uid}"
-            self.recipient_id = str(uid)
-
-        async def send(self, text):
-            SENT.append((self.recipient_id, str(text)))
-
-    class _User:
-        def __init__(self, uid):
-            self.id = str(uid)
-            self.bot = False
-
-        async def create_dm(self):
-            return _DM(self.id)
-
     class _Client:
         def is_ready(self):
             return False
-
-        async def fetch_user(self, uid):
-            return _User(uid)
 
     db.client = _Client()
     out: list[str] = []
@@ -176,18 +149,12 @@ def main() -> int:
     check("  ...the result file is archived, not left to re-poll",
           not (box / "task-STUCK.txt").exists(),
           "left in results/ — the next poll finds it empty all over again")
-    # Recipient proof, not a log-line count: the code prints "delivery-failure" from
-    # inside its own except branch when the DM never happens. Assert the write.
-    check("OWNER-VISIBLE: exactly one DM was actually sent",
-          len(SENT) == 1,
-          f"{len(SENT)} DMs sent — 0 means nobody was notified and the previous "
-          f"string assertion was passing on the failure path itself")
-    check("  ...addressed to the resolved OWNER, not just 'someone'",
-          bool(SENT) and SENT[0][0] == OWNER_ID,
-          f"went to {SENT[0][0] if SENT else '<nobody>'}, expected {OWNER_ID}")
-    check("  ...and the body names the task, so the owner can act on it",
-          bool(SENT) and "task-STUCK" in SENT[0][1],
-          SENT[0][1][:120] if SENT else "<nothing sent>")
+    # The line itself, not a log line about it: a message to the owner (no channel named), which the bridge's own loop
+    # delivers, now or once the connection is back.
+    said = [p.read_text() for p in box.glob("proactive-not-sent-*.to-discord.txt")]
+    check("OWNER-VISIBLE: exactly one message to the owner is queued", len(said) == 1, str(said))
+    check("  ...for the owner, not for a channel", bool(said) and "[channel:" not in said[0], str(said))
+    check("  ...in plain words, the task stays in the log", bool(said) and "came out empty" in said[0] and "task-STUCK" not in said[0], str(said))
 
     # LIFECYCLE: every task-scoped map, and the SOURCE TASK, not just the result.
     check("TERMINAL: the source task is archived out of tasks/",

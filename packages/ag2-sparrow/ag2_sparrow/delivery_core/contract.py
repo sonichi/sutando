@@ -90,7 +90,11 @@ class ProviderRefused(Exception):
 
 
 class ProviderPermanentRefused(ProviderRefused):
-    """A definitive refusal which another automatic send cannot repair."""
+    """A definitive refusal which another automatic send cannot repair. `reason` is what the item is parked as."""
+
+    def __init__(self, *args, reason: str = "permanent-refusal"):
+        super().__init__(*args)
+        self.reason = reason
 
 
 class ProviderBoundedRefused(ProviderRefused):

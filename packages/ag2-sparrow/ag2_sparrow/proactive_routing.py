@@ -130,6 +130,38 @@ def proactive_filename(ts, channel: "str | None" = None, worker: "str | None" = 
     return f"proactive-{ts}{by}.to-{channel}.txt"
 
 
+OWNER_NOTICE_PREFIX = "proactive-owner-notice-"
+OWNER_NOTICE_BRIDGE = "ag2space"
+_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})"
+                              r"(?:\.by-[a-z0-9][a-z0-9-]{0,31})?\.to-ag2space\.txt\Z")
+
+
+def owner_notice_bind(agent: str, owner: str, room: str) -> str:
+    """What ties an owner notice to one connection's agent, its owner and that owner's DM."""
+    return hashlib.sha256(f"{agent}\0{owner}\0{room}".encode("utf-8")).hexdigest()[:16]
+
+
+def owner_notice_filename(token: str, agent: str, owner: str, room: str, worker: "str | None" = None) -> str:
+    """The name of a notice for the owner alone, bound to `agent`, its `owner` and the owner DM
+    `room`, and destined to the one bridge that can check them; its readers are below. `worker`: the
+    pool worker whose own lane writes it."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,45}", token or "") or not (agent and owner and room):
+        raise ValueError(f"not an owner-notice token and binding: {token!r}")
+    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE,
+                              worker)
+
+
+def is_owner_notice(name) -> bool:
+    """Whether a proactive name claims to be an owner notice, well formed or not."""
+    return Path(name).name.startswith(OWNER_NOTICE_PREFIX)
+
+
+def owner_notice_binding(name) -> str:
+    """The binding owner_notice_filename() wrote into `name`; "" for any other name."""
+    m = _OWNER_NOTICE_RE.match(Path(name).name)
+    return m.group(1) if m else ""
+
+
 def proactive_worker(name) -> "str | None":
     """The pool worker whose session wrote the proactive file `name` (its `.by-<worker>` tag), or
     None for a file the core's session wrote."""
@@ -254,11 +286,23 @@ def proactive_destination(name) -> "str | None":
     return m.group(1) if m else None
 
 
+def nobody_may_send(name, state_file_path: Path, this_channel: str) -> bool:
+    """Whether a bridge must leave a proactive file alone whatever its tag, its address or the owner's activity say:
+    it is about a message that was only read, or that cannot be told, or it is an owner notice, which only its own
+    bridge can check. Asked before every claim; the workspace is the activity file's."""
+    try:
+        from .watched_tasks import withheld  # noqa: PLC0415 - it imports this module
+    except ImportError:
+        from watched_tasks import withheld  # noqa: PLC0415
+    state = Path(state_file_path).parent
+    return withheld(name, state, state.parent / "tasks", this_channel) is not False
+
+
 def should_claim_proactive_file(name, state_file_path: Path,
                                 this_channel: str) -> bool:
     """Per-FILE claim decision: destination outranks activity routing. A file a pool worker's
     session stamped is its own lane's (`lane_claims_proactive`), never an activity-routed bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -274,7 +318,7 @@ def claims_unless_routed_elsewhere(name, state_file_path: Path, this_channel: st
     bridge channel routes there; with no record (or a non-bridge one) a lone
     bridge claims, while on a multi-bridge install the deterministic default
     (should_claim_proactive: discord) keeps the file. A worker-stamped file is never a bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -316,11 +360,19 @@ def fallback_claims_name(name, this_channel: str) -> bool:
 
 # Discord snowflake / Matrix room-or-alias / Slack channel id. Anchored whole:
 # a substring match would classify `#room:server` off its leading character.
+# A Matrix room id that names no server (room version 12): `!` + a SHA-256 in unpadded base64url.
+BARE_ROOM = r"![A-Za-z0-9_-]{43}"
+_BARE_ROOM_RE = re.compile(BARE_ROOM)
 _TARGET_KINDS = (
     ("discord", re.compile(r"\d{17,20}\Z")),
-    ("ag2space", re.compile(r"[!#][^\s:]+:[^\s:]+\Z")),
+    ("ag2space", re.compile(rf"(?:[!#][^\s:]+:[^\s:]+|{BARE_ROOM})\Z")),
     ("slack", re.compile(r"[CDG][A-Z0-9]{6,}\Z")),
 )
+
+
+def is_bare_room(room) -> bool:
+    """Whether `room` is a Matrix room id that names no server, by its exact format."""
+    return isinstance(room, str) and bool(_BARE_ROOM_RE.fullmatch(room))
 
 
 def target_channel_kind(target) -> "str | None":
@@ -380,7 +432,7 @@ def should_claim_proactive_peeked(name, body, state_file_path: Path,
         return False
     if should_claim_proactive_file(name, state_file_path, this_channel):
         return True
-    return body_target_channel(body) == this_channel
+    return body_target_channel(body) == this_channel and not nobody_may_send(name, state_file_path, this_channel)
 
 
 def redirect_target_is_foreign(target, this_channel: str) -> bool:

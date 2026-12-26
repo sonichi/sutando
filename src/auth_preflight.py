@@ -12,8 +12,9 @@ report, and the easy-restart flow can all call it.
 
 Static checks (default, fast, read-only):
   * `.claude.json` in the target dir carries a non-empty `oauthAccount`
-  * credentials exist: `.credentials.json` on disk OR the macOS Keychain
-    item (`Claude Code-credentials`) — existence only, value never read
+  * credentials exist: `.credentials.json` on disk OR the macOS Keychain item
+    scoped to this config dir, or the vanilla shared item as fallback
+    (`keychain_service.py`) — existence only, value never read
   * SSH context (`$SSH_CONNECTION`) — a locked keychain cannot be unlocked
     from an SSH-spawned process, so completing /login needs a GUI Terminal
 
@@ -35,22 +36,18 @@ import shlex
 import subprocess
 import sys
 
+from keychain_service import resolved_credential_service
+
+# Kept as a constant for anything still importing it directly; the real
+# lookup now also checks the per-config-dir scoped item (see below).
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 
 
-def keychain_has_credentials() -> bool:  # pragma: no cover - external I/O (security CLI)
-    """True when the macOS Keychain holds a Claude Code credentials item.
-
-    Existence check only — `-s <service>` lookup, output discarded, the
-    secret value is never requested. Non-macOS (no `security`) → False.
-    """
-    try:
-        r = subprocess.run(
-            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE],
-            capture_output=True, timeout=10)
-        return r.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def keychain_has_credentials(config_dir: str = "") -> bool:  # pragma: no cover - external I/O (security CLI)
+    """True when the Keychain holds a credentials item for this config dir —
+    the scoped per-install item, or the vanilla shared one. Existence only;
+    the secret value is never requested."""
+    return bool(resolved_credential_service(config_dir))
 
 
 def _oauth_account_present(config_dir: str) -> bool:
@@ -65,8 +62,30 @@ def _oauth_account_present(config_dir: str) -> bool:
         return False
 
 
+def setup_token_for(config_dir: str) -> bool:  # pragma: no cover - external I/O (security CLI)
+    """True when the config dir's account has a setup token the credential proxy signs it in with."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import claude_account
+    import claude_setup_token
+    return claude_setup_token.has_token(claude_account.account_fingerprint(config_dir))
+
+
+def routes_direct():  # pragma: no cover - runs the launchers' routing predicate
+    """True when the launchers route Claude sessions direct (no proxy), None when unknown."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import claude_signed_in
+    return claude_signed_in.direct_routing_on()
+
+
+def _setup_route(env, direct) -> bool:
+    """The launcher's own route rule (claude_setup_token), evaluated before startup routes the core."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import claude_setup_token
+    return claude_setup_token.route_allows_setup_token(env, direct, before_routing=True)
+
+
 def check_auth_state(config_dir: str, *, keychain_check=keychain_has_credentials,
-                     env=None) -> dict:
+                     env=None, setup_token_check=None, direct_check=None) -> dict:
     """Pure decision over the target config dir's auth state.
 
     Returns {verdict: "ok"|"login_required", reasons: [...], remedy: str|None,
@@ -82,11 +101,18 @@ def check_auth_state(config_dir: str, *, keychain_check=keychain_has_credentials
         reasons.append("no oauthAccount in .claude.json (fresh or never-logged-in config dir)")
 
     creds_file = os.path.isfile(os.path.join(config_dir, ".credentials.json"))
-    creds_keychain = bool(keychain_check())
-    if not creds_file and not creds_keychain:
+    creds_keychain = bool(keychain_check(config_dir))
+    # A setup token stands in for the browser login, but only the credential proxy can use it.
+    has_setup = oauth_ok and not (creds_file or creds_keychain) and bool(
+        (setup_token_check or setup_token_for)(config_dir))
+    creds_setup = has_setup and _setup_route(env, (direct_check or routes_direct)())
+    if has_setup and not creds_setup:
+        reasons.append("a setup token is stored, but Claude sessions here call Anthropic directly and only "
+                       "the credential proxy can use it: sign in, or turn the credential proxy back on")
+    elif not creds_file and not creds_keychain and not creds_setup:
         reasons.append("no credentials: .credentials.json absent and no Keychain item")
 
-    if oauth_ok and (creds_file or creds_keychain):
+    if oauth_ok and (creds_file or creds_keychain or creds_setup):
         return {"verdict": "ok", "reasons": [], "remedy": None, "ssh": ssh,
                 "config_dir": config_dir}
 

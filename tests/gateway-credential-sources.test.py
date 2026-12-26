@@ -799,6 +799,17 @@ class DiscoveryCases:
         self.assertRegex(self.o.mint_gateway_instance(), r"^[0-9a-f]{32}$")
         self.assertNotEqual(self.o.mint_gateway_instance(), self.o.mint_gateway_instance())
 
+    def test_the_relay_token_writer_replaces_only_the_token_lines(self):
+        old = ("# keep\nAGENT_MXID=@a:example.org\nREMOTE_TASK_TOKEN=old\nexport AG2_REMOTE_TOKEN=older\n"
+               "REMOTE_TASK_URL=https://x\nbare-token-line\nOTHER=1\n")
+        self.assertEqual(self.o.relay_env_with_token(old, GW, "new-bearer-JJJJ0000"),
+                         f"# keep\nAGENT_MXID=@a:example.org\nOTHER=1\nREMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "relay.env"
+            self.o.write_relay_token(str(path), "", relay_url=GW, bearer="new-bearer-JJJJ0000")
+            self.assertEqual(path.read_text(), f"REMOTE_TASK_TOKEN={GW}|new-bearer-JJJJ0000\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_a_seat_bridge_environment_exports_the_seat_and_clears_what_it_inherits(self):
         values = {"AGENT_MXID": "@a:example.org", "GATEWAY_INSTANCE": "a" * 32,
                   "REMOTE_TASK_TOKEN_FILE": "/s/token", "REMOTE_TASK_TIER": "team"}
@@ -835,9 +846,11 @@ class DiscoveryCases:
             return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                     for n in ast.walk(f) if isinstance(n, ast.Call) and ast.unparse(n.func) in names}
         self.assertEqual(where({"open"}), {"_declaration_owned"}, "the one read: the declaration's own check")
-        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace", "os.makedirs", "os.chmod"}),
+        self.assertEqual(where({"private_file.replace_text", "os.makedirs", "os.chmod"}),
                          {"write_bridge_declaration", "_replace_file", "write_seat_credentials"})
-        self.assertEqual(where({"os.unlink"}), {"write_bridge_declaration", "remove_bridge_declaration", "_replace_file"})
+        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace"}), set(),
+                         "a file is written through private_file, the one temp-and-replace writer")
+        self.assertEqual(where({"os.unlink"}), {"remove_bridge_declaration"})
 
 
 
@@ -1241,7 +1254,7 @@ class RealSinks(unittest.TestCase):
                 f"REMOTE_TASK_\\x54OKEN={secret}", f"REMOTE_TASK_\\124OKEN={secret}"))
                 + "ExecStart=/x\n")
             self.assertNotIn(secret, shown)
-            self.assertNotIn("x54", shown)
+            self.assertNotIn("x54", self.body(shown), "in the diff's own lines: a temp folder's random name can hold it")
             self.assertEqual(shown.count("-Environment=<withheld>\n"), 8)
 
     @staticmethod
@@ -1647,8 +1660,10 @@ IO_ALLOWED = {("remote_gateway_bridge.py", "_read_env_file"), ("remote_gateway_b
               # Antigravity's own Gemini API key, which the owner saved for that agent in the app (its
               # Keychain item, never a gateway credential): read here and sent only in ACP authenticate.
               ("adapters/antigravity/gemini_key.py", "_read_item"),
-              # The same item asked for by its attributes only (no key printed), and deleted on "Stop using the key".
-              ("adapters/antigravity/gemini_key.py", "key_saved"), ("adapters/antigravity/gemini_key.py", "clear_key")}
+              # The same item asked for by its attributes only (no key printed; key_marker keeps a version/dates), and
+              # deleted on "Stop using the key".
+              ("adapters/antigravity/gemini_key.py", "key_saved"), ("adapters/antigravity/gemini_key.py", "key_marker"),
+              ("adapters/antigravity/gemini_key.py", "clear_key")}
 # A command whose output is a credential store: the Keychain. The systemd user manager's environment
 # is SYSTEMD_PROBE's closed-world rule below, which evaluates no constant.
 STORE_READS = ("security", "find-generic-password")
@@ -2893,9 +2908,14 @@ class Guard(unittest.TestCase):
         tree2 = ast.parse((PKG / "ag2_sparrow" / "adapters" / "hatch" / "keepalive.py").read_text(encoding="utf-8"))
         calls = [n for t in (tree, tree2) for n in ast.walk(t) if isinstance(n, ast.Call) and _callee(n) == "_systemctl"]
         names = {e.value for n in calls for e in n.args[0].elts if e.value.endswith(".service")}
-        self.assertEqual(names, {"ag2-sparrow.service"})
-        self.assertGreaterEqual(len(calls), 10)
+        self.assertEqual(names, set(), "the unit goes in unit=, which the helper checks against UNIT_RE")
+        units = [ast.unparse(k.value) for n in calls for k in n.keywords if k.arg == "unit"]
+        self.assertEqual(set(units), {"service_name()", "_cli.service_name()"})
+        self.assertGreaterEqual(len(units), 10)
         self.assertIn("SERVICE_NAME = 'ag2-sparrow.service'", ast.unparse(tree))
+        # The per-install unit is SERVICE_NAME, a named install's carrying its instance.
+        self.assertIn("return SERVICE_NAME.replace('.service', f'{gateway_instance.suffix(instance())}.service')",
+                      ast.unparse(tree))
 
     def test_the_vendored_and_generated_copies_match_their_sources(self):
         for cmd in ([sys.executable, str(PKG / "tools" / "sync_from_src.py"), "--check"],

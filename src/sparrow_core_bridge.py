@@ -31,10 +31,10 @@ the gate-off wrapper) is refused, and the launcher retries with backoff until th
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +47,7 @@ for _p in (str(_SRC), str(REPO / "packages" / "ag2-sparrow")):
         sys.path.insert(0, _p)
 
 import connections  # noqa: E402
+from quiet_args import QuietParser  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
 from ag2_sparrow.exit_codes import POLL_STALL_EXIT_CODE  # noqa: E402
@@ -158,13 +159,38 @@ def decide(workspace: Path, environ: Mapping[str, str], *,
     return None, "no REMOTE_TASK_TOKEN configured and no named connection is primary"
 
 
-def core_gate(workspace: Path, repo: Path = REPO, run: Callable = subprocess.run) -> bool:
+def core_gate(workspace: Path, repo: Path = REPO, run: Optional[Callable] = None) -> bool:
     """Whether the opt-in gate is set, by the lib's `gateway_core_gate`; a check that cannot run is unset."""
     try:
-        return run(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate", str(workspace)],
-                   capture_output=True, timeout=30).returncode == 0
+        return (run or subprocess.run)(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate",
+                                        str(workspace)], capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+GATE_PARTS = ("state", "sparrowd", "core.enabled")  # the path `gateway_core_gate` tests, under the workspace
+
+
+def core_gate_answer(workspace: Path) -> Optional[bool]:
+    """The gate for a caller that must not act on a guess. True: its marker is a regular file. False: the
+    workspace is a folder and the marker, or a folder on the way to it, is proven not there. None:
+    anything else (a missing workspace, a refused or failed read, a marker that is not a regular file)."""
+    try:
+        if not stat.S_ISDIR(os.stat(workspace).st_mode):
+            return None
+        at = Path(workspace)
+        for part in GATE_PARTS:
+            at = at / part
+            try:
+                os.lstat(at)
+            except FileNotFoundError:
+                return False
+            mode = os.stat(at).st_mode
+            if not (stat.S_ISREG(mode) if part == GATE_PARTS[-1] else stat.S_ISDIR(mode)):
+                return None
+        return True
+    except (OSError, ValueError):
+        return None
 
 
 def lease_free(instance: str, workspace: Path) -> bool:
@@ -178,6 +204,19 @@ def lease_free(instance: str, workspace: Path) -> bool:
 def core_worker_state(workspace: Path, timeout: float = 2.0) -> Optional[str]:
     """The core worker's state as the running sparrowd reports it (`running`, `held`, ...); None when no
     sparrowd answers or it supervises no core."""
+    return core_worker(workspace, timeout).get("state")
+
+
+def core_start_refused(workspace: Path, timeout: float = 2.0) -> bool:
+    """Whether the running sparrowd is waiting to retry a core whose launcher last ended before any
+    bridge ran (LAUNCHER_FAILED_RC)."""
+    worker = core_worker(workspace, timeout)
+    return worker.get("state") == "backoff" and worker.get("last_exit") == LAUNCHER_FAILED_RC
+
+
+def core_worker(workspace: Path, timeout: float = 2.0) -> dict:
+    """The core worker's row in the running sparrowd's status; empty when no sparrowd answers or it
+    supervises no core."""
     import socket
     from ag2_sparrow.control_socket import control_socket_path
     try:
@@ -187,9 +226,10 @@ def core_worker_state(workspace: Path, timeout: float = 2.0) -> Optional[str]:
             c.connect(str(path))
             c.sendall(b'{"op": "status"}\n')
             status = json.loads(c.makefile("r").readline())
-        return status["workers"][CORE_WORKER]["state"]
+        worker = status["workers"][CORE_WORKER]
+        return worker if isinstance(worker, dict) else {}
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        return {}
 
 
 def claim_path(workspace: Path) -> Path:
@@ -347,7 +387,7 @@ def _lane_log(instance: str, workspace: Path) -> None:
 def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mapping[str, str]] = None,
          execve: Callable = os.execve, evict: Callable = evict_stray, alert: Callable = restart_alert,
          vault=None, legacy: Optional[Callable] = None, outside: Callable = outside_supervisor) -> int:
-    ap = argparse.ArgumentParser(description="run the host's core gateway bridge in place (sparrowd --core)")
+    ap = QuietParser(description="run the host's core gateway bridge in place (sparrowd --core)")
     ap.add_argument("--expect", default=None, metavar="INSTANCE",
                     help="the bridge sparrowd's scan decided on ('' = legacy); another one now stands down")
     args = ap.parse_args(argv)
@@ -364,7 +404,7 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
         return 75
     inst = str(decision["instance"])
     if args.expect is not None and args.expect != inst:
-        _log(f"the core bridge is now {inst or 'the legacy one'}, not {args.expect or 'the legacy one'}; "
+        _log(f"the core bridge is now {inst or 'the legacy one'}, not the one --expect names; "
              "standing down for sparrowd's next scan")
         return 75
     try:
@@ -388,7 +428,15 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
     alert(last_rc, ws)
     argv_exec = [sys.executable, str(LOADER)]
     if inst:
-        connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
+        try:
+            connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
+        except connections.StaleLaunchRecord as e:
+            # An earlier record left in place would read as this start's, so no bridge is started over it.
+            _log(f"lane {inst} not started: {e}; retrying with backoff")
+            return LAUNCHER_FAILED_RC
+        except OSError as e:
+            _log(f"lane {inst}: its launch record was not written ({type(e).__name__}) and no earlier one is left; "
+                 "status shows no launch record; starting the bridge")
         _lane_log(inst, ws)
     if not env.get(RESTART_OWNER_ENV):
         env[RESTART_OWNER_ENV] = "sparrowd"

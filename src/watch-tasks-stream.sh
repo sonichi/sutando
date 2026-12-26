@@ -47,6 +47,8 @@ source "$__SCRIPT_DIR/watcher_sentinel.sh"
 source "$__SCRIPT_DIR/task-emit.sh"
 # shellcheck source=bounded-wait.sh
 source "$__SCRIPT_DIR/bounded-wait.sh"
+# shellcheck source=./stop-child.sh
+source "$__SCRIPT_DIR/stop-child.sh"
 # shellcheck source=inbox-resolve.sh
 source "$__SCRIPT_DIR/inbox-resolve.sh"
 # shellcheck source=agent/task-event-handler-lookup.sh
@@ -317,7 +319,12 @@ case "$__holders" in
         0) kill -TERM "$__hpid" 2>/dev/null || true; __signaled=1 ;;
         2) __holder_live "$__hpid" && __abort_blind "$__hpid" ;;
       esac
-      for _ in $(seq 1 100); do __holder_live "$__hpid" || break; sleep 0.1; done
+      for __try in $(seq 1 100); do
+        __holder_live "$__hpid" || break
+        # Asked again every 2 s: bash can drop a trapped TERM (see src/stop-child.sh).
+        [ "$((__try % 20))" -ne 0 ] || { __still_holder "$__hpid" && kill -TERM "$__hpid" 2>/dev/null; } || true
+        sleep 0.1
+      done
       if __holder_live "$__hpid"; then
         __still_holder "$__hpid"; __sh=$?
         case "$__sh" in
@@ -346,7 +353,7 @@ case "$__holders" in
     done <<< "$__holders"
     ;;
 esac
-unset __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
+unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
 unset -f __holder_live __still_holder __abort_blind 2>/dev/null || true
 # Optional task handlers run synchronously, inline -- see run_handler_now().
 HANDLER_STATE_READY=""
@@ -1008,12 +1015,25 @@ dispatch_task() {
   # The owner's bare "switch account / model / core" gets its card in code, not from the core
   # (src/switch_card_intercept.py): the core missed it in words and cannot answer at its limit.
   # Anything it does not post, or any failure, falls through to the core unchanged.
-  if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ ! -e "$CLAIMS_DIR/$filename" ] \
-     && [ "$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
-          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT")" = switch-card-answered ]; then
+  local card_verdict=""
+  if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ ! -e "$CLAIMS_DIR/$filename" ]; then
+    card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
+          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT")" || true
+  elif [ ! -e "$CLAIMS_DIR/$filename" ]; then
+    # A pool worker: only its own model card, so the owner can switch it while it is busy or limited.
+    card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
+          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT" --worker)" || true
+  fi
+  if [ "$card_verdict" = switch-card-answered ]; then
     DECISION_IDENTITY="$identity"
     dispatch_note "$filename" "the owner's switch request got its card in code; not announced"
     record_admission
+    return 0
+  fi
+  if [ "$card_verdict" = switch-card-held ]; then
+    # Recognised, its line not written: held, never announced or admitted; the held retry asks again.
+    hold_task "$filename"
+    dispatch_note "$filename" "a card line could not be written; held for the retry, not announced"
     return 0
   fi
   read_handler_config_now
@@ -1312,23 +1332,27 @@ if [ -n "$HANDLER_CONFIG_DIR" ]; then
   mkdir -p "$HANDLER_CONFIG_DIR"
   fswatch_paths+=("$HANDLER_CONFIG_DIR")
 fi
-# fswatch's open of the FIFO blocks until fd 3's reader exists, opened once and kept for
-# life (a relaunch writes at once). 0: still up half a second later; 1: it was not.
+# The watcher opens both ends of the FIFO itself and hands fswatch the write end: waiting for fswatch to open
+# it would never end if fswatch died first. fd 3, the reader, is opened once and kept for life; no write end
+# is kept, so fswatch's death still reads as EOF. 0: still up half a second later; 1: it was not.
 FSWATCH_READER_OPEN=""
 FSWATCH_STARTED_AT=0
 launch_fswatch() {
+  if [ -z "$FSWATCH_READER_OPEN" ]; then
+    exec 4<> "$WATCH_RUNTIME_DIR/events"  # read-write never waits, and lets the next open through
+    exec 3< "$WATCH_RUNTIME_DIR/events"
+    FSWATCH_READER_OPEN=1
+  fi
+  exec 4> "$WATCH_RUNTIME_DIR/events"
   fswatch \
     -l 0.5 \
     --event Created \
     --event Renamed \
     --event Updated \
-    "${fswatch_paths[@]}" > "$WATCH_RUNTIME_DIR/events" 2>/dev/null &
+    "${fswatch_paths[@]}" >&4 2>/dev/null 3<&- 4>&- &
   FSWATCH_PID=$!
+  exec 4>&-
   FSWATCH_STARTED_AT="$(date +%s)"
-  if [ -z "$FSWATCH_READER_OPEN" ]; then
-    exec 3< "$WATCH_RUNTIME_DIR/events"
-    FSWATCH_READER_OPEN=1
-  fi
   local _
   for _ in 1 2 3 4 5; do
     kill -0 "$FSWATCH_PID" 2>/dev/null || return 1
@@ -1452,21 +1476,31 @@ if [ -n "${SUTANDO_WATCHER_BEAT:-}" ] && [ -f "${SUTANDO_WATCHER_BEAT}" ]; then
 fi
 # A session watcher lives only as long as the core that owns it: a SIGKILLed core
 # runs no Stop hook, and its orphan would hold the inbox until its next write.
-if [ -n "$WATCHER_OWNER_PID" ]; then
+# Without its own mark the check could not tell this watcher from a process that reused its pid.
+WATCHER_MARK="$(process_mark "$WATCHER_PID")"
+if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_MARK" ]; then
   (
+    # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
+    say() {
+      echo "watch-tasks-stream: $*" >&2
+      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s watch-tasks-stream: %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
+    }
     # The owner was the only reader of stderr: once it is gone a log write raises SIGPIPE.
     trap '' PIPE
     while sleep 3; do
-      kill -0 "$WATCHER_PID" 2>/dev/null || exit 0
+      now="$(process_mark "$WATCHER_PID")"
+      if [ "$now" != "$WATCHER_MARK" ]; then
+        # Gone, ended or replaced; an empty answer about a pid that still exists is ps failing.
+        [ -z "$now" ] && kill -0 "$WATCHER_PID" 2>/dev/null && continue
+        exit 0
+      fi
       read -r stat start <<< "$(ps -o stat=,lstart= -p "$WATCHER_OWNER_PID" 2>/dev/null)"
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
-      msg="watch-tasks-stream: the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
-      echo "$msg" >&2
-      # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
-      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
-      kill -TERM "$WATCHER_PID" 2>/dev/null
+      say "the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
+      # A minute of asking, then it is left alone: --force-restart clears a holder that will not go.
+      term_until_gone "$WATCHER_PID" "$WATCHER_MARK" 20 3 || say "the watcher did not exit after 20 TERMs; NOT stopped"
       exit 0
     done
   ) 3<&- > /dev/null &

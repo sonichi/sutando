@@ -149,24 +149,25 @@ def main() -> int:
 
     txt = results / name
     sending = results / name.replace(".txt", ".sending")
-    # It oscillates .txt -> .sending -> .txt while retrying; the defect is
-    # DESTRUCTION, so assert the body exists under either name.
-    survived = _settle(lambda: txt.exists() or sending.exists())
+    # The send had begun, so it may have arrived: the body is put away, never destroyed and never sent again.
+    kept = lambda: next((results / "undelivered").glob("proactive-release-on-send-failure*"), None)  # noqa: E731
+    survived = _settle(lambda: kept() is not None)
     check("a refused proactive DM is NOT destroyed", survived,
           "both the claim and the released file are gone — message lost")
 
     if survived:
-        # The watcher oscillates .txt/.sending, so exists()-then-read is a TOCTOU.
-        got = _read_either(txt, sending)
+        got = _read_either(kept())
         check("its body is intact", got == body, f"body became {str(got)[:40]!r}")
 
     check("nothing was delivered on the failure path",
           len(bridge.app.client.calls) == 0,
           f"{len(bridge.app.client.calls)} send(s) recorded")
 
-    check("it returns to the .txt stream that pollers scan",
-          _settle(lambda: txt.exists()),
-          "left stranded as .sending — invisible until the next restart sweep")
+    tried = raised["n"]
+    check("a send that broke off is not repeated, and one line says so",
+          not txt.exists() and not sending.exists() and not _settle(lambda: raised["n"] > tried + 1, timeout=3.0)
+          and any("confirm" in p.read_text() for p in (*results.glob("proactive-not-sent-*"), *results.rglob("undelivered/*"))),
+          f"txt={txt.exists()} sending={sending.exists()} sends={tried}->{raised['n']}")
 
     # PHASE 1b — REFUSED WITHOUT RAISING. This is the ordinary Slack failure and
     # the `except` above never sees it; only the delivery result does.

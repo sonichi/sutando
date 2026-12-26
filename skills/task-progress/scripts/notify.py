@@ -596,6 +596,15 @@ def _derive_from_task_file(path: str) -> dict:
     return {k: v for k, v in out.items() if v}
 
 
+def _only_read(task_file: str) -> bool:
+    """Whether the task is a room message this agent only reads, so its room gets no word from it."""
+    try:
+        from watched_tasks import file_only_read
+    except ImportError:     # skill running without the core tree
+        return False
+    return file_only_read(task_file) is not False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Send a task-progress update to a channel.")
     parser.add_argument("--task-file", default=None,
@@ -642,6 +651,10 @@ def main() -> int:
 
     payload = _task_payload(args.task_file) if args.task_file else None
     derived = _derive_from_task_file(str(payload or args.task_file)) if args.task_file else {}
+
+    if args.task_file and _only_read(str(payload or args.task_file)):
+        print("[task-progress] this message is only read (a watched room): no update is sent to that room", file=sys.stderr)
+        return 0
 
     # An explicit flag wins even when empty: --thread-root '' opts out of the file's thread.
     def _pick(explicit, fallback):
