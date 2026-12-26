@@ -2999,6 +2999,27 @@ def _vault_job_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
     return None
 
 
+def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
+    """(status, detail) when crons.json schedules the sync here, no installed job runs it, and no
+    recent download was seen on a host that backed up before; else None."""
+    if job == "on" or vault.get("_opted_out", True) or not _vault_sync_declared() or _vault_fetched_lately():
+        return None
+    before = _backed_up_before()
+    if before is None:
+        return ("ok", "a backup is scheduled in this computer's cron list, but it could not be read whether this "
+                      "computer backed up before")
+    if not before:
+        return None
+    try:
+        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
+        seen = f"for {age_s / 86400:.0f}d"
+    except OSError:
+        seen = "at all"
+    return ("warn", f"backup is scheduled in this computer's cron list, but no download was seen {seen}, so it has "
+                    f"probably stopped; run bash scripts/sync-workspace.sh to see. If that is intended, pause or "
+                    f"remove the sync-workspace entry")
+
+
 def _vault_push_problem() -> "str | None":
     """What is wrong with backups LEAVING this workspace, or a peer's arriving; None when fine.
 
@@ -3058,7 +3079,7 @@ def check_memory_sync() -> dict:
     vault = _resolved_vault()
     job = _vault_sync_job()
     # First, so that no entry in crons.json and no recent download can hide an inactive job.
-    stopped = _vault_job_stopped(vault, job)
+    stopped = _vault_job_stopped(vault, job) or _vault_schedule_stopped(vault, job)
     if stopped:
         return {"name": name, "status": stopped[0], "detail": stopped[1]}
     # An entry in crons.json never outranks the owner's own "off"; a loaded job does, because

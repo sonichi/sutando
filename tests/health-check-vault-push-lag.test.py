@@ -262,7 +262,7 @@ class VaultPushLag(unittest.TestCase):
         self.declare()
         self.assertTrue(declared())
 
-    def test_the_shipped_crons_entry_changes_no_state_once_downloads_stop(self):
+    def test_once_downloads_stop_the_shipped_crons_entry_matters_only_with_no_known_job(self):
         def states():
             self.launchd = (113, "")
             none = [self.run_check(OFF), self.run_check(SHIPPED)]
@@ -279,9 +279,31 @@ class VaultPushLag(unittest.TestCase):
         self.fetched(hours=72)
         without = states()
         self.declare()
-        self.assertEqual(states(), without)
+        declared = states()
         self.assertEqual([s["status"] for s in without],
                          ["ok", "ok", "warn", "ok", "warn", "ok", "ok", "warn", "warn", "warn"])
+        for i, (was, now) in enumerate(zip(without, declared)):
+            if i in (1, 6):  # nobody chose a setting; no job, or launchd did not say
+                self.assertEqual((now["status"], "scheduled in this computer's cron list" in now["detail"]), ("warn", True))
+            else:
+                self.assertEqual(now, was)
+
+    def test_a_backup_run_only_from_the_cron_list_that_stops_warns(self):
+        self.declare()
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+        self.fetched(hours=72)
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], "no download was seen for 3d" in got["detail"]), ("warn", True))
+        self.assertEqual(self.run_check(OFF)["status"], "ok")
+        self.declare({"name": "sync-workspace", "disabled": True})
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
+
+    def test_a_scheduled_backup_with_an_unreadable_history_says_so(self):
+        self.declare()
+        self.fetched(hours=72)
+        (self.ws / ".git" / "refs" / "remotes" / "origin" / "host" / "me" / "abc123").write_text("broken")
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], "could not be read" in got["detail"]), ("ok", True))
 
     def test_a_recent_download_never_silences_a_job_that_is_not_loaded(self):
         self.install_job(loaded=False)
@@ -301,6 +323,8 @@ class VaultPushLag(unittest.TestCase):
     def test_the_shipped_entry_on_a_host_that_never_synced_is_ok(self):
         self.declare()
         (self.ws / ".git" / "FETCH_HEAD").unlink()
+        self.assertIn("no download was seen at all", self.run_check(SHIPPED)["detail"])
+        self.git("update-ref", "-d", "refs/remotes/origin/host/me/abc123")
         got = self.run_check(SHIPPED)
         self.assertEqual((got["status"], got["detail"]), ("ok", "cross-machine sync disabled (shipped default)"))
 
