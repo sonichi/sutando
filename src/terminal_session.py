@@ -89,17 +89,22 @@ class TerminalSession:
         return EXISTS if r is not None and "duplicate session" in (r.stderr or "") else UNKNOWN
 
     def send_line(self, line: str, *, runtime: str = "claude", refuse_if_pending: bool = False,
-                  timeout: float = 60) -> int:
-        """Type `line` and Enter through the shared sender; its exit codes, 125 when unknown."""
+                  clear_own: bool = False, timeout: float = 60) -> int:
+        """Type `line` and Enter through the shared sender; its exit codes, 125 when unknown, 126 when it could not even
+        start. `clear_own` types nothing: it takes `line` out of a box that holds exactly it."""
         env = dict(os.environ)
         if self._tmux and os.path.isabs(self._tmux):
             env["PATH"] = os.path.dirname(self._tmux) + os.pathsep + env.get("PATH", "")
         argv = ["bash", str(SEND_LINE), self.name, line, "--socket", self.socket, "--runtime", runtime]
         if refuse_if_pending:
             argv.append("--refuse-if-pending")
+        if clear_own:
+            argv.append("--clear-own")
         try:
             return self._runner(argv, capture_output=True, text=True, timeout=timeout, env=env).returncode
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
+            return 126
+        except subprocess.SubprocessError:
             return 125
 
     def typist(self):

@@ -225,7 +225,7 @@ class Rules(unittest.TestCase):
         calls the same module, and the Claude data both read with is one glyph and one footer."""
         composer = rules.pane_composer
         for name in ("composer_text", "composer_frame_visible", "composer_boxed", "frame_plain", "prompt_line",
-                     "pending_text", "after_prompt", "PromptLine", "_prompt_glyph", "_SGR", "_GHOST", "SGR_STRIP",
+                     "pending_text", "after_prompt", "PromptLine", "_prompt_glyph", "_SGR", "self_contained", "SGR_STRIP",
                      "BORDER_LINE", "COMPOSER_PLACEHOLDER", "TIP_ROW", "CLAUDE_IDLE"):
             self.assertIs(getattr(pane_gate, name), getattr(composer, name), name)
         self.assertEqual((pane_gate.CLAUDE.glyph, pane_gate.CLAUDE.idle_ready, pane_gate.CLAUDE.alternate_glyphs,
