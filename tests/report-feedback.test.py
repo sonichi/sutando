@@ -1113,6 +1113,9 @@ class TestWhyNoLogs(unittest.TestCase):
 class _FakeResp:
     status = 200
 
+    def read(self):
+        return b'{"ok": true}'
+
     def __enter__(self):
         return self
 
@@ -1306,6 +1309,17 @@ class TestMain(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 self._run(["--title", "hello", "--no-logs"])
         self.assertEqual(cm.exception.code, 1)
+
+    def test_an_answer_that_does_not_say_it_was_filed_is_unknown(self):
+        for name, body in (("page", b"<html>sign in</html>"), ("nothing", b""), ("no word", b"{}")):
+            answer, out = _FakeResp(), io.StringIO()
+            answer.read = lambda body=body: body
+            with self.subTest(name), mock.patch.object(report_feedback, "read_cloud_auth", return_value=("https://x", "tok")), \
+                    mock.patch.object(report_feedback, "_open", return_value=answer) as asked, contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    self._run(["--title", f"it broke {name}", "--no-logs"])
+                self.assertEqual((cm.exception.code, asked.call_count), (4, 1))
+                self.assertNotIn("OK: filed", out.getvalue())
 
     def test_auto_disabled_exits_3_without_posting(self):
         with tempfile.TemporaryDirectory() as td:

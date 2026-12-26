@@ -138,10 +138,24 @@ def _bee_room(args) -> str:
         return ""
 
 
-def _persist_room(room_id: str) -> None:
+def _persist_room(room_id: str, unsure: bool = False) -> None:
+    """The room's id; `unsure` notes that one may have been made and nobody knows its id."""
     p = _room_state_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"room_id": room_id}) + "\n")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"room_id": room_id, **({"unsure": True} if unsure else {})}) + "\n")
+    os.replace(tmp, p)
+
+
+def _maybe_made() -> bool:
+    try:
+        return json.loads(_room_state_path().read_text()).get("unsure") is True
+    except Exception:
+        return False
+
+
+LOOK_FOR_ROOM = ("Look for a room \"Sutando · Bee\": record it with `register-room --room <id>`, or if there is none, delete "
+                 "bee-room.json in the workspace's state folder to have one made")
 
 
 class _RoomNotMade(Exception):
@@ -151,15 +165,16 @@ class _RoomNotMade(Exception):
 def _register_room(gbase: str, gheaders: dict, invite: str) -> str:
     """Create the Bee room (private, owner invited — a DM thread in practice),
     persist its id, and return it. Raises HTTPError on gateway failure."""
+    if _maybe_made():
+        raise _RoomNotMade(write_outcome.Outcome(write_outcome.UNKNOWN, "an earlier try got no clear answer"))
     payload = {"op": "create", "name": "Sutando · Bee"}
     if invite:
         payload["invite"] = [invite]
-    got = write_outcome.create_room(gbase, payload, {**gheaders, "User-Agent": "sutando-bee-actions/1.0"})
+    got = write_outcome.create_room(gbase, payload, {**gheaders, "User-Agent": "sutando-bee-actions/1.0"},
+                                    save=_persist_room)
     if not got.done:
         raise _RoomNotMade(got)
-    room_id = str(got.answer["room_id"]).strip()
-    _persist_room(room_id)
-    return room_id
+    return str(got.answer["room_id"]).strip()
 
 
 def _fail(msg: str, code: int = 1) -> "int":
@@ -275,7 +290,7 @@ def main() -> int:
             out = got.answer
         except _RoomNotMade as e:
             got = e.args[0]
-            return _fail(f"{args.verb} -> no room was registered: {got.words('Look for the room before you try again')}",
+            return _fail(f"{args.verb} -> no room was registered: {got.words(LOOK_FOR_ROOM)}",
                          4 if got.state == write_outcome.UNKNOWN else 1)
         except (OSError, RuntimeError) as e:
             return _fail(f"{args.verb} -> {e}")

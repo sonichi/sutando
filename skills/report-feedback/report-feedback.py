@@ -36,6 +36,7 @@ from typing import Optional
 # here because tests and the redirect guard read them off this module.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import cloud_auth  # noqa: E402
+import write_outcome  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
@@ -656,16 +657,6 @@ def logs_excerpt(ws: Path):
         return None, []
 
 
-def reference_id(resp) -> str | None:
-    """The report's id from the feedback API's `{"ok": true, "id": ...}` answer, or None:
-    a 2xx whose body is unreadable or names no id is still a filed report."""
-    try:
-        ref = json.loads(resp.read() or b"{}").get("id")
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
-    return ref if isinstance(ref, str) and ref else None
-
-
 def reference_note(receipt: dict) -> str:
     return f" Reference: {receipt['id']}." if receipt.get("id") else ""
 
@@ -677,7 +668,8 @@ def _open(req, timeout: float):
 
 def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
                   receipt: dict | None = None) -> int:
-    """POST the report, following one redirect itself; `receipt` gets the report's `id`.
+    """POST the report, following one redirect itself; `receipt` gets the report's `id`. An answer that doesn't say
+    it was filed (a web page, an empty one) raises write_outcome.NotDone.
 
     urllib raises on a POST's 307/308 and repeats its 301/302/303 as a GET without the report, so a cloud
     host that redirects would file nothing. Here the report is posted again, to a trusted host over https
@@ -695,9 +687,12 @@ def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
     )
     try:
         with _open(req, timeout=20) as r:
-            if receipt is not None:
-                receipt["id"] = reference_id(r)
-            return r.status
+            got = write_outcome.of_answer(r.status, r.read(), lambda answer: answer.get("id"))
+        if not got.done:
+            raise write_outcome.NotDone(got)
+        if receipt is not None:
+            receipt["id"] = got.answer.get("id")
+        return got.status
     except urllib.error.HTTPError as e:
         if e.code not in (301, 302, 307, 308) or _hops >= 1:
             raise
@@ -945,7 +940,6 @@ def _main() -> None:
     try:
         status = post_feedback(f"{base.rstrip('/')}/api/feedback", payload, token, receipt=receipt)
     except Exception as e:  # noqa: BLE001 - whatever broke, the outcome says what is known
-        import write_outcome
         got = write_outcome.of_error(e)
         if got.state != write_outcome.UNKNOWN:
             posting_marker(ws, draft_id).unlink(missing_ok=True)

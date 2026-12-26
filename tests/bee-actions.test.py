@@ -57,7 +57,9 @@ class _Server(BaseHTTPRequestHandler):
             self.wfile.write(b'{"id": 42, "text": "stub todo", "completed": true}')
         elif self.path == "/v1/room" and isinstance(parsed, dict) \
                 and parsed.get("op") == "create":
-            if parsed.get("invite") == ["@noroom:stub"]:
+            if parsed.get("invite") == ["@refused:stub"]:
+                self.wfile.write(b'{"error": "no", "posted": false}')
+            elif parsed.get("invite") == ["@noroom:stub"]:
                 self.wfile.write(b'{}')          # create "succeeds" without an id
             else:
                 self.wfile.write(b'{"room_id": "!created:stub"}')
@@ -274,6 +276,18 @@ class TestBeeActions(unittest.TestCase):
                                     "RELAY_TOKEN": "", "AG2_REMOTE_TOKEN": ""})
         self.assertEqual(rc, 2)
         self.assertEqual(_Server.calls, [])
+
+    def test_a_room_that_may_have_been_made_is_not_made_a_second_time(self):
+        env = {"BEE_ROOM_OWNER": "@noroom:stub"}
+        rcs = [self._run_room("post-room", "hi", env=env)[0] for _ in range(2)]
+        self.assertEqual((rcs, [c["body"]["op"] for c in _Server.calls]), ([4, 4], ["create"]))
+        self.assertEqual(self._run_room("register-room", "--room", "!found:stub")[0], 0)
+        self.assertEqual(self._run_room("post-room", "hi", env=env)[0], 0)
+        self.assertEqual(_Server.calls[-1]["body"]["room_id"], "!found:stub")
+
+    def test_a_room_that_was_refused_may_be_asked_for_again(self):
+        rcs = [self._run_room("post-room", "hi", env={"BEE_ROOM_OWNER": who})[0] for who in ("@refused:stub", "@owner:stub")]
+        self.assertEqual(rcs, [1, 0])
 
     def test_register_room_create_without_id_exits_4(self):
         rc, _ = self._run_room("register-room", "--invite", "@noroom:stub")

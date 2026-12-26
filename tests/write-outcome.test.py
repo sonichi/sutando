@@ -70,6 +70,10 @@ class OutcomeTest(unittest.TestCase):
         "not now": (http(429, {"error": "too many"}, Retry_After="7"), "not_sent"),
         "not now, by a web page": (http(429, b"<html>"), "unknown"),
         "408": (http(408, {"error": "x"}), "unknown"), "425": (http(425, {"error": "x"}), "unknown"),
+        "down, nothing posted": (http(503, {"error": "x", "posted": False}), "not_sent"),
+        "not now, nothing posted": (http(429, {"error": "x", "posted": False}, Retry_After="30"), "not_sent"),
+        "nothing posted, no other word": (http(500, {"posted": False}), "not_sent"),
+        "refused, but posted": (http(400, {"error": "x", "posted": True}), "unknown"),
         "redirected": (http(302), "unknown"), "a 5xx": (http(502, {"error": "x"}), "unknown"),
         "no connection": (urllib.error.URLError(ConnectionRefusedError(61, "x")), "not_sent"),
         "no such host": (urllib.error.URLError(socket.gaierror(8, "x")), "not_sent"),
@@ -109,7 +113,7 @@ class OutcomeTest(unittest.TestCase):
                 out, sent, _ = self.post(answer, known=False)
                 self.assertEqual((out.state, out.done, len(sent)), (state, state == "done", 1))
                 self.assertEqual(wo.NOT_CERTAIN in out.words("Look."), state == "unknown", out.words("Look."))
-        for name, wait in (("not now", 7.0), ("not now, without a time", wo.WAIT_S)):
+        for name, wait in (("not now", 7.0), ("not now, nothing posted", 30.0), ("not now, without a time", wo.WAIT_S)):
             self.assertEqual(self.post(self.ANSWERS[name][0], known=False)[0].wait_s, wait)
 
     def test_only_an_unknown_one_is_sent_again_and_only_where_the_key_is_known(self):
@@ -119,6 +123,22 @@ class OutcomeTest(unittest.TestCase):
                     _out, sent, _ = self.post(answer, known=known)
                     self.assertEqual(len(sent), 2 if state == "unknown" and known else 1)
                     self.assertEqual(sent[0], sent[-1], "the same again, key included")
+
+    def test_after_an_unclear_try_only_done_is_believed(self):
+        for name, later, state in (("no connection", self.ANSWERS["no connection"][0], "unknown"), ("not now", http(429, {"error": "x"}), "unknown"),
+                                   ("refused", http(400, {"error": "no"}), "unknown"), ("done", b'{"event_id": "$e"}', "done")):
+            with self.subTest(name):
+                out, sent, _ = self.post(TimeoutError("x"), later=later)
+                self.assertEqual((out.state, len(sent), out.wait_s), (state, 2, 0.0))
+                self.assertEqual(wo.NOT_CERTAIN in out.words(), state == "unknown")
+
+    def test_what_no_request_can_carry_is_not_sent_and_nothing_raises(self):
+        for url, payload in (("gateway.example", {}), ("", {}), (None, {}), (GATE, {"body": object()})):
+            with self.subTest(url=url):
+                self.assertEqual(wo.post_message(url, payload, {}).state, "not_sent")
+                saved = []
+                self.assertEqual(wo.create_room(url, payload, {}, save=lambda *a: saved.append(a)).state, "not_sent")
+                self.assertEqual(saved, [])
 
     def test_one_call_ends_within_its_time(self):
         for took in (0.0, 9.0, 15.0):
@@ -136,17 +156,29 @@ class OutcomeTest(unittest.TestCase):
                         opener=lambda req, timeout: out.append(json.loads(req.data)) or io.BytesIO(b'{"ok": true}'))
         self.assertEqual(out[0]["dedupe_key"], "mine")
 
-    def test_a_room_is_asked_for_once(self):
-        for answer, state in ((b'{"room_id": "!r:x"}', "done"), (b'{"ok": true}', "unknown"), (http(502), "unknown")):
-            asked = []
+    def test_a_room_is_asked_for_once_and_written_down_before_and_after(self):
+        for answer, state, after in ((b'{"room_id": "!r:x"}', "done", [("!r:x", False)]), (b'{"ok": true}', "unknown", []),
+                                     (http(502), "unknown", []), (http(400, {"error": "no"}), "refused", [("", False)])):
+            saved = []
 
             def opener(req, timeout):
-                asked.append(req)
+                self.assertEqual(saved, [("", True)], "before the request")
                 if isinstance(answer, Exception):
                     raise answer
                 return io.BytesIO(answer)
             with self.subTest(answer=answer), mock.patch.object(wo, "knows_keys", lambda _url: True):
-                self.assertEqual((wo.create_room(GATE, {"op": "create"}, {}, opener=opener).state, len(asked)), (state, 1))
+                got = wo.create_room(GATE, {"op": "create"}, {}, opener=opener, save=lambda *a: saved.append(a))
+                self.assertEqual((got.state, saved), (state, [("", True), *after]))
+
+        def full(room, unsure):
+            raise OSError("disk full")
+        self.assertEqual(wo.create_room(GATE, {}, {}, opener=None, save=full).state, "not_sent", "nothing was asked")
+        self.assertTrue(wo.create_room(GATE, {}, {}, opener=lambda *a, **k: io.BytesIO(b'{"room_id": "!r:x"}'),
+                                       save=lambda room, unsure: unsure or full(room, unsure)).done)
+
+    def test_a_caller_that_goes_by_exceptions_gets_the_same_outcome_back(self):
+        got = wo.Outcome("unknown", "HTTP 502")
+        self.assertIs(wo.of_error(wo.NotDone(got)), got)
 
     def test_which_servers_know_keys(self):
         self.assertTrue(wo.knows_keys("https://chat.s.space/relay"))
