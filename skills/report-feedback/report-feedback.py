@@ -39,6 +39,7 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
+from vault_set_grammar import names_the_command  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -207,7 +208,7 @@ def _redact(text: str) -> str:
     if not text:
         return text
     # A line that names the vault command goes whole.
-    text = re.sub(r"(?im)^.*\bvault[^\S\n]+set\b.*$", "<line removed: vault command>", text)
+    text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...

@@ -211,6 +211,11 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
     return "".join(out) + text[done:]
 
 
+def names_the_command(line: str) -> bool:
+    """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
+    return bool(_COMMAND.search(_seen(line)))
+
+
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
     """Scrub vault-set commands from `text`, a copy that stores none: everything after the first one goes."""
     if not text:
