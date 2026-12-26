@@ -1,6 +1,7 @@
-"""The shapes a `vault set` is typed in, with made-up values that carry MARK, which nothing else does."""
+"""The shapes a `vault set` is typed in, with made-up values that carry MARK or are CODE, which nothing else does."""
 
 MARK = "zq"
+CODE = "ZQSWY3DPEHPK3PXP"  # looks like a two-step sign-in key
 
 # In neither accepted form (one word, or one quoted text, alone on the line): refused, and all after it goes.
 REFUSED = {
@@ -43,6 +44,13 @@ REFUSED = {
     "a password in a sentence": "please vault set password zqcorrect zqhorse",
     "my password in a sentence": "please vault set my password zqcorrect zqhorse",
     "no name, one word": "vault set zqhunter2",
+    "a code in capitals where the name belongs": f"vault set {CODE}",
+    "such a code in a sentence": f"please vault set {CODE}",
+    "a password named late in a sentence": "please vault set the zqhome wifi password zqcorrect",
+    "a second command in a sentence": "the vault set command is vault set zqthing zqword",
+    "two lines": "vault\nset KEY zqone zqtwo",
+    "a comma after set": "vault set, KEY zqone zqtwo",
+    "an equals sign after set": "vault set=KEY zqone zqtwo",
     "no name, an equals sign": "vault set = zqhunter2",
     "behind an answer of ours": "vault set KEY [STORED-IN-KEYCHAIN] zqnew",
     "behind something like one": "vault set KEY [vault: ] zqnew",

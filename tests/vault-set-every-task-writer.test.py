@@ -35,7 +35,7 @@ os.environ.update({"SUTANDO_WORKSPACE": str(WS), "SUTANDO_TEST_MODE": "1", "SUTA
                    "SUTANDO_API_TOKEN": "made-up-token"})
 
 import task_body_guard as guard
-from _helpers.vault_shapes import MARK, SHAPES
+from _helpers.vault_shapes import CODE, MARK, SHAPES
 
 spec = importlib.util.spec_from_file_location("agent_api_vault", REPO / "src" / "agent-api.py")
 api = importlib.util.module_from_spec(spec)
@@ -71,7 +71,8 @@ class EveryWriter(unittest.TestCase):
         new = [p for p in (WS / "tasks").rglob("*.txt") if p not in before]
         self.assertEqual(len(new), 1, answered)
         left = "".join(p.read_bytes().decode("utf-8", "replace") for p in WS.rglob("*") if p.is_file())
-        self.assertNotIn(MARK, left + answered + self.out.getvalue())
+        for mark in (MARK, CODE):
+            self.assertNotIn(mark, left + answered + self.out.getvalue())
         task = new[0].read_text()
         new[0].unlink()  # an id is a millisecond: the next one may be the same
         return task
@@ -95,14 +96,14 @@ class EveryWriter(unittest.TestCase):
 
 class TheOnePlace(unittest.TestCase):
     def test_what_a_bridge_already_answered_is_left_alone(self):
-        for text in ('vault set KEY [STORED-IN-KEYCHAIN]\nand restart', "vault set KEY [vault: non-owner tier — ignored]",
+        for text in ('vault set KEY [STORED-IN-KEYCHAIN]\nand restart', "vault set KEY [vault: non-owner tier — ignored, with everything after it]",
                      "the vault set command works fine, thanks"):
             self.assertEqual(guard.confine_user_content(text), text)
 
     def test_every_shape_goes_and_a_second_pass_changes_nothing(self):
         for case, text in SHAPES.items():
             once = guard.confine_user_content(text)
-            self.assertNotIn(MARK, once, case)
+            self.assertNotRegex(once, f"{MARK}|{CODE}", case)
             self.assertEqual(guard.confine_user_content(once), once, case)
 
     def test_as_a_program_it_cleans_its_input_and_refuses_anything_else(self):
