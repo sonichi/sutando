@@ -588,9 +588,9 @@ class TestErrorHandling(unittest.TestCase):
         with patch("vault_intercept.subprocess.run", return_value=failed_proc):
             result = intercept_vault_commands(f"vault set K {value}")
         self.assertNotIn(value, result.text)
-        self.assertIn("[VAULT-STORE-FAILED]", result.text)
-        self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["K"])
+        # The read-back fails too, so nobody can say whether it was stored.
+        self.assertIn("[VAULT-STATE-UNKNOWN]", result.text)
+        self.assertEqual((result.stored, result.failed, result.unsure), ([], [], ["K"]))
 
     def test_partial_failure_redacts_all(self):
         """With N vault commands, a failure on command M must not expose 1..M-1 secrets."""
