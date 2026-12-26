@@ -396,8 +396,12 @@ python3 skills/worker-pool/scripts/pool_identity.py retire-remote <worker> [--lo
   refusal forgets the secret and names the reason. `approval_required` means the server cannot ask the owner
   yet: stop, and a person adds the agent in the app. A core may create five agents an hour.
 - The redeemed token is saved only when the redeem answer and the gateway both name the agent `agent.create`
-  returned. The secret is deleted when the redeem ends, whether it worked, failed or was interrupted. A failure
-  names what failed (the HTTP status and the server's reason) and never echoes a secret.
+  returned. The secret is deleted when the redeem worked or was refused. A failure names what failed (the HTTP
+  status and the server's reason) and never echoes a secret.
+- "It is not certain whether the claim was redeemed" (no clear answer, or an interrupt): the secret is kept, and the
+  message prints a `provision-finish` command. Run it as it stands, within five minutes of the approval; the server
+  gives the same answer again. Don't run `provision-begin` before it, that replaces the secret. To give up, run
+  `provision-abort`.
 - If the redeem worked but the token could not be confirmed or saved, the message names the agent: it now has a
   token nobody holds, so retire it and provision again. A dead claim (`claim_expired`, `claim_burned`) needs the
   same.

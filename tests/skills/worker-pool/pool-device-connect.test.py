@@ -239,9 +239,19 @@ class Edges(Base):
         self.refused(fake, "did not start a device connect (HTTP 429, rate_limited)")
         self.assertEqual(self.sent, [])
 
+    def test_a_start_without_a_clear_answer_says_so(self):
+        def dropped(*a, **k):
+            raise dc.pp.TransportError("TimeoutError")
+        for request, why in ((dropped, "no answer (TimeoutError)"), (lambda *a, **k: (302, {}, {}), "no clear answer (HTTP 302)"),
+                             (lambda *a, **k: (502, {}, {"code": "down"}), "no clear answer (HTTP 502)")):
+            with self.assertRaises(dc.DeviceConnectError) as e:
+                dc.start("https://chat.alpha-fixture.net", "reviewer", "", request=request)
+            self.assertIn(f"{why}: it is not certain whether the server started", str(e.exception))
+            self.assertIn("starting again gives a new link", str(e.exception))
+
     def test_a_dropped_poll_is_asked_again_and_a_refused_one_ends_the_wait(self):
         fake = ConnectFake(self.backend)
-        fake.poll_script = [dc.pp.TransportError("URLError")]
+        fake.poll_script = [dc.pp.TransportError("URLError"), 302, 408]
         self.assertEqual(self.connect(fake)["status"], "ok")
         fake = ConnectFake(self.backend, agent="@owner-desk-two.agent:alpha-fixture.net")
         fake.poll_script = [403]
@@ -900,6 +910,30 @@ class Cards(CardsBase):
         self.assertEqual(len(self.sent), 2)
         self.assertIn("/api/connect-page?code=U-", self.sent[0])
         self.assertTrue(self.sent[1].startswith("[dm-only]\n**Done:"))
+
+    def test_a_card_that_may_have_been_posted_is_asked_for_once_more_and_the_text_says_so(self):
+        for name, broken, sent, notes, asked in (
+                ("no answer at all", 9, True, 1, 2), ("the second time it answers", 1, True, 0, 2),
+                ("nothing reached the server", 9, False, 1, 1)):
+            actions, tries = FakeActions(), []
+
+            def execute(action, arguments, *, operation_id="", room_id=""):
+                tries.append(operation_id)
+                if len(tries) <= broken:
+                    raise dc.pp.TransportError("TimeoutError")
+                return actions.execute(action, arguments, operation_id=operation_id, room_id=room_id)
+            sink = dc.CardSink(execute, DM, sent=lambda s=sent: s)
+            card = dc.done_card(W, "Pylon", "reviewer", NEW_AGENT, server="alpha-fixture.net", subtitle="x", rotated=False)
+            with self.subTest(name):
+                shown = sink.show(*card, "op-1")
+                self.assertEqual((bool(shown), tries), (not notes, ["op-1"] * asked))
+                self.assertEqual(sink.unsure, bool(notes) and sent)
+        fake = ConnectFake(self.backend)
+
+        def silent(*a, **k):
+            raise dc.pp.TransportError("TimeoutError")
+        self.connect(fake, cards=dc.CardSink(silent, DM))
+        self.assertTrue(self.sent[0].startswith("[dm-only]\nYou may have this already.\n\n**Approve"), self.sent[0])
 
     def test_a_rotate_done_card_offers_only_the_dm(self):
         self.connect(ConnectFake(self.backend))

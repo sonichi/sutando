@@ -21,9 +21,11 @@ callers get ids and status.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import secrets
+import shlex
 import sys
 import time
 import urllib.error
@@ -38,6 +40,7 @@ sys.path[:0] = [p for p in (str(_HERE), str(_REPO / "src")) if p not in sys.path
 
 import connections
 import gateway_serving
+from workspace_default import resolve_workspace
 
 CLAIM_KEY_PREFIX = "AG2_PROVISION_CLAIM_"
 REDEEM_PATH = "/api/v1/agents/provision-claims/{claim_id}/redeem"
@@ -74,6 +77,10 @@ class TransportError(ProvisionError):
     """The server gave no HTTP answer."""
 
 
+class NotCertain(ProvisionError):
+    """Nobody can tell whether the claim was redeemed, or whether its token works."""
+
+
 class NotRetired(ProvisionError):
     """The server has not been seen to retire the agent, so nothing local was removed."""
 
@@ -107,12 +114,16 @@ def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             status, raw, got = resp.status, resp.read(max_bytes), resp.headers
     except urllib.error.HTTPError as exc:
-        status, raw, got = exc.code, exc.read(max_bytes), exc.headers
+        status, got = exc.code, exc.headers
+        try:
+            raw = exc.read(max_bytes)
+        except (OSError, http.client.HTTPException):
+            raw = b""
         exc.close()
         why = page(status, got, raw) if page and status != 401 else ""
         if why:
             raise ProvisionError(why) from None
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         raise TransportError(type(getattr(exc, "reason", exc)).__name__) from None
     try:
         body = json.loads(raw or b"{}")
@@ -269,8 +280,9 @@ def abort(worker: str, *, vault=None) -> None:
 
 def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
            request: Optional[Callable[..., Reply]] = None, sleep: Callable[[float], None] = time.sleep) -> dict:
-    """POST the claim's redeem route as the bearer's agent and return the 200 body. No answer or a 5xx
-    is asked again (the server re-delivers to the same caller and secret); any other status is final."""
+    """POST the claim's redeem route as the bearer's agent and return the 200 body. An answer that doesn't say what
+    became of the claim is asked for again (the server re-delivers to the same caller and secret), then NotCertain;
+    a refusal in the server's own words, or a 410, is final."""
     if not CLAIM_ID_RE.fullmatch(claim_id or ""):
         raise ProvisionError("the claim id is not one a server issues (letters, digits, _ and - only)")
     url = origin_of(gateway_url) + REDEEM_PATH.format(claim_id=claim_id)
@@ -283,15 +295,15 @@ def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
         except TransportError as e:
             why = f"no answer ({e})"
             continue
-        if status == 200:
+        if status == 200 and body:
             return body
         code = error_code(body)
         why = f"http {status}" + (f" {code}" if code else "")
         if status == 410:
             why += " (the claim is dead: retire the agent and create it again)"
-        if status < 500:
-            break
-    raise ProvisionError(f"the claim was not redeemed: {why}")
+        if status == 410 or code and 400 <= status < 500 and status not in (408, 425, 429):
+            raise ProvisionError(f"the claim was not redeemed: {why}")
+    raise NotCertain(f"it is not certain whether the claim was redeemed: {why}")
 
 
 def _said(e: Exception) -> str:
@@ -321,6 +333,8 @@ def _redeem_and_save(worker: str, claim_id: str, expected: str, known: list, *, 
             raise ProvisionError(f"the redeem answered for another agent than {expected}; nothing stored")
         return _save(worker, f"{relay_url}|{bearer}", expected, gateway, workspace=workspace, vault=vault,
                      preview=preview)
+    except NotCertain:
+        raise
     except (ProvisionError, connections.ConnectionsError) as e:
         raise ProvisionError(f"{_said(e)}. The claim's agent now has a token nobody holds: retire {expected} "
                              "and provision again") from None
@@ -331,6 +345,9 @@ def _save(worker: str, token: str, expected: str, gateway: str, *, workspace, va
         raise ProvisionError("the redeem answer names a gateway that is not the core's; nothing stored")
     seen = (preview or connections.preview_connection)(token)
     mxid = str(seen.get("agent_mxid") or "") if seen.get("verified") else ""
+    if not mxid and seen.get("authenticated") is None:
+        raise NotCertain("the claim was redeemed, but the gateway didn't answer when its token was checked "
+                         f"({seen.get('error') or 'no verdict'}); nothing stored yet")
     if mxid != expected:
         raise ProvisionError(f"the gateway does not confirm the redeemed token is agent {expected}'s "
                              f"({seen.get('error') or 'it names ' + (mxid or 'no agent')}); nothing stored")
@@ -363,26 +380,41 @@ def _forget(worker: str, vault, read: Optional[str]) -> str:
         return f"the claim secret could not be deleted from the vault ({type(e).__name__})"
 
 
+def _again(worker: str, claim_id: str, agent_id: str, workspace: Optional[Path], lane: Optional[str]) -> str:
+    """How to finish a claim whose end nobody knows. None of what it names is a secret."""
+    argv = ["python3", "skills/worker-pool/scripts/pool_identity.py"]
+    if workspace is not None and Path(workspace) != Path(resolve_workspace(migrate=False)):
+        argv += ["--workspace", str(workspace)]
+    argv += ["provision-finish", worker, "--claim-id", claim_id, "--agent-id", agent_id, *(["--lane", lane] if lane else [])]
+    return (f"The secret is kept. Run this within five minutes of the approval: {shlex.join(argv)} . Don't run "
+            "provision-begin before, it replaces the secret; provision-abort gives up")
+
+
 def finish(worker: str, claim_id: str, agent_id: str, *, workspace: Optional[Path] = None, vault=None,
            lane: Optional[str] = None, request: Optional[Callable[..., Reply]] = None,
            preview: Optional[Callable[[str], dict]] = None,
            sleep: Callable[[float], None] = time.sleep) -> dict:
     """Redeem `claim_id` with `worker`'s pending secret and the core's own lane credential, and save
     the answered bearer as the worker's connection once the answer and the gateway both name
-    `agent_id`, the agent `agent.create` returned. The pending secret is deleted however this ends,
-    an interrupt included; a failure says what failed and echoes no secret."""
+    `agent_id`, the agent `agent.create` returned. The pending secret goes when this ends for good. While nobody
+    can tell, an interrupt included, it is kept, because the same claim and secret get the same answer for five
+    minutes; the error then prints the command that finishes it. No failure echoes a secret."""
     known: list = []
-    out, error, left = None, "", ""
+    out, error = None, ""
+    again = _again(worker, claim_id, agent_id, workspace, lane)
     try:
-        try:
-            out = _redeem_and_save(worker, claim_id, agent_id, known, workspace=workspace, vault=vault, lane=lane,
-                                   request=request, preview=preview, sleep=sleep)
-        except (ProvisionError, connections.ConnectionsError) as e:
-            error = scrub(_said(e), known)
-        except Exception as e:  # noqa: BLE001 - an unexpected error's text is not ours to vouch for
-            error = f"unexpected {type(e).__name__}"
-    finally:
-        left = _forget(worker, vault, known[0] if known else None)
+        out = _redeem_and_save(worker, claim_id, agent_id, known, workspace=workspace, vault=vault, lane=lane,
+                               request=request, preview=preview, sleep=sleep)
+    except NotCertain as e:
+        raise NotCertain(f"{scrub(e, known)}. {again}") from None
+    except (ProvisionError, connections.ConnectionsError) as e:
+        error = scrub(_said(e), known)
+    except KeyboardInterrupt:
+        raise KeyboardInterrupt(f"interrupted, so it is not certain whether the claim was redeemed. {again}") from None
+    except Exception as e:  # noqa: BLE001 - an unexpected error's text is not ours to vouch for
+        raise NotCertain(f"unexpected {type(e).__name__}, so it is not certain whether the claim was redeemed. "
+                         f"{again}") from None
+    left = _forget(worker, vault, known[0] if known else None)
     if left:
         error = f"{error}; {left}" if error else f"the worker's connection was saved, but {left}: run provision-abort"
     if error:
