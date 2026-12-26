@@ -27,7 +27,7 @@ import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
-import { cleanVaultSet } from './vault-set-clean.js';
+import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
 	emitTaskProcessed,
@@ -291,7 +291,7 @@ export function _voiceContextAtAsk(): string | null {
 	const snap = _readSnapshot();
 	if (!snap) return null;
 	const items = Array.isArray(snap.items) ? snap.items : [];
-	const recent = renderItems(items.filter((i) => i.role === 'user' || i.role === 'assistant').slice(-CONTEXT_RECENT_ITEMS));
+	const recent = renderItems(items, CONTEXT_RECENT_ITEMS);
 	const summary = typeof snap.summary === 'string' ? snap.summary.trim() : '';
 	const parts = [summary ? `summary of the conversation before these turns:\n${summary}` : '', recent].filter(Boolean);
 	return parts.length ? parts.join('\n\n') : null;
@@ -301,8 +301,6 @@ export function _voiceContextAtAsk(): string | null {
 export const SPOKEN_MAX_CHARS = 2000;
 const _capUtterance = (text: string): string =>
 	text.length > SPOKEN_MAX_CHARS ? `${text.slice(0, SPOKEN_MAX_CHARS)} [… ${text.length - SPOKEN_MAX_CHARS} more characters]` : text;
-/** User items that are the runtime's own markers, not the owner's words. */
-const _NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
 
 /** The real user utterances of the CURRENT turn (newest last): user items after the last
  *  assistant item, plus the transcription still buffered by the runtime. Bound to the turn
@@ -312,18 +310,26 @@ export function _spokenTurns(count = 2, provider: VoiceTurnsProvider | null = _v
 	if (!snap) return [];
 	const items = Array.isArray(snap.items) ? snap.items : [];
 	const spoken: string[] = [];
+	const at: number[] = [];
 	for (let i = items.length - 1; i >= 0 && spoken.length < count; i--) {
 		const it = items[i];
 		if (!it) continue;
 		if (it.role === 'assistant') break;   // the turn boundary: everything older is a previous turn
 		if (it.role !== 'user' || typeof it.content !== 'string') continue;
 		const text = it.content.trim();
-		if (!text || _NOT_OWNER_WORDS.some((m) => text.startsWith(m))) continue;
+		if (!text || NOT_OWNER_WORDS.some((m) => text.startsWith(m))) continue;
 		spoken.unshift(text);
+		at.unshift(i);
 	}
 	const pending = typeof snap.pendingInput === 'string' ? snap.pendingInput.trim() : '';
-	if (pending && !spoken.includes(pending)) spoken.push(pending);
-	return spoken.slice(-count).map(_capUtterance);
+	const late = !!pending && !spoken.includes(pending);
+	if (!spoken.length && !late) return [];
+	// Cleaned with every turn before them: these may hold the value of a command given in an earlier turn.
+	const said = items.filter((it) => it && typeof it.content === 'string');
+	const { texts } = cleanVaultTurns(late ? [...said, { role: 'user', content: pending }] : said);
+	const words = at.map((i) => texts[said.indexOf(items[i])].trim());
+	if (late) words.push(texts[texts.length - 1]);
+	return words.slice(-count).map(_capUtterance);
 }
 
 /** How long a task write waits for the current turn's transcription to land. */

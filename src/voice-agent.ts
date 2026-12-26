@@ -68,7 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { cleanVaultSet } from './vault-set-clean.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -1553,9 +1553,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			itemsClear.clear('session-ending-turn-end');
 			return;
 		}
-		for (const item of items.slice(itemsClear.cursor.index)) {
+		const cleaned = cleanVaultTurns(items).texts;
+		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
-				const said = cleanVaultSet(item.content || '');
+				const said = cleaned[n];
 				console.log(`${ts()}   [${item.role}] ${said}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
