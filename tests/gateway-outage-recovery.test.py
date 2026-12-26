@@ -22,7 +22,7 @@ isolate_os_environ()
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'packages' / 'ag2-sparrow'))
-from ag2_sparrow import outbox, remote_gateway_bridge as gw, undelivered_quarantine
+from ag2_sparrow import dedup_recovery, outbox, remote_gateway_bridge as gw, undelivered_quarantine
 
 
 def _park_in_quarantine(rfile, results, when=None):
@@ -563,8 +563,8 @@ class RecoveryTest(unittest.TestCase):
         gw._post_ready_results(inflight)
         self.assertEqual(len(list(self.tasks.rglob('*.txt'))), 3)
         self.assertNotIn(HOLDER, self.server.accepted)
-        for tid in ('task-duplicate1', 'task-duplicate2'):
-            self.assertIn('operator recovery', self.server.accepted[tid]['body'])
+        short, whole = sorted(self.server.accepted[tid]['body'] for tid in ('task-duplicate1', 'task-duplicate2'))
+        self.assertEqual((whole, whole.partition(" If you")[0]), (dedup_recovery.NOT_CONFIRMED, short), "asked to send again once")
         self.assertTrue(undelivered_quarantine.find_quarantined(self.results, HOLDER))
 
     def test_concurrent_decisions_wait_for_one_holder(self):
@@ -679,7 +679,7 @@ class RecoveryTest(unittest.TestCase):
         (self.tasks / f'{HOLDER}.txt').unlink()
         action, body, room = gw._dedup_plan('task-duplicate1', HOLDER)
         self.assertEqual(action, 'report')
-        self.assertIn('could not be verified', body)
+        self.assertEqual(body, dedup_recovery.NOT_CONFIRMED)
         self.assertEqual(len(list(self.tasks.glob('task-*.txt'))), 2)
 
     def test_invalid_holder_identity_and_payload_fail_closed(self):

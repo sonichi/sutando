@@ -20,6 +20,8 @@ _PKG = _REPO / "packages" / "ag2-sparrow"
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
+from ag2_sparrow.dedup_recovery import ANOTHER_CHATS, NO_ANSWER_FOUND  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 TID = "task-633325612fbde6e777"
@@ -159,7 +161,7 @@ class GatewayDedupRecoveryTest(unittest.TestCase):
                 self.assertEqual(h.requeued_tasks(), [])
                 self.assertEqual(len(h.posts), 1)
                 self.assertEqual(h.posts[0]["payload"]["id"], self.gw._broker_tid(TID))
-                self.assertIn("different room", h.posts[0]["payload"]["body"])
+                self.assertEqual(h.posts[0]["payload"]["body"], ANOTHER_CHATS)
                 self.assertNotIn(TID, inflight)
 
     def test_empty_holder_is_re_asked(self):
@@ -176,7 +178,7 @@ class GatewayDedupRecoveryTest(unittest.TestCase):
         r = self._run("", orig=orig)
         self.assertEqual(r["requeued"], [], "looped instead of reporting")
         self.assertEqual(len(r["posts"]), 1, "owner was left with no reply at all")
-        self.assertIn("needs a direct answer", r["posts"][0]["payload"]["body"])
+        self.assertEqual(r["posts"][0]["payload"]["body"], NO_ANSWER_FOUND)
         self.assertNotIn(TID, r["inflight"], "task left in flight after reporting")
 
     def test_recovered_answer_is_delivered_under_the_original_id(self):
