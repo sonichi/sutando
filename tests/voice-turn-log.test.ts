@@ -131,16 +131,72 @@ describe('while the cleaner cannot run', () => {
 
 	it('the summary runs again after the longest wait even if the cleaner never does, and what was hidden stays so', async () => {
 		writeFileSync(BROKEN, '');
-		const items = [user('vault set KEY'), user('zqhunter2'), ...Array.from({ length: 9 }, () => user(DENTIST)), user('zqlast')];
-		const h = summarized(items.slice(0, -1).concat(items.slice(-1)).slice(0, 11), 6);
+		const h = summarized([user('vault set KEY'), user('zqhunter2'), ...Array.from({ length: 6 }, () => user(DENTIST)), user('zqlast'), user(DENTIST), user(DENTIST)], 6);
 		await h.turnEnd();
 		assert.equal(h.made.length, 0, 'ten of the user\'s turns after the command');
-		h.ctx.items.push(user(DENTIST), items[11]);
+		h.ctx.items.push(user(DENTIST), user(DENTIST));
 		await h.turnEnd();
 		assert.equal(h.made.length, 1, 'twelve');
 		assert.ok(!(h.made.join() + renderItems(h.ctx.items)).includes('zq'), 'the command is gone from the conversation, the turns it hid are still hidden');
 		h.ctx.items.push(user('and the car wash'));
 		assert.ok(renderItems(h.ctx.items).endsWith('user: and the car wash'));
+	});
+});
+
+describe('a long value while the cleaner cannot run', () => {
+	const PIECES = ['zqa 4 f', 'zqb1', 'zq next is zq4', 'the next is zq 7', 'zq bravo charlie', 'zq zq zq'];
+
+	it('is hidden to its last piece, everywhere, and the summary waits', async () => {
+		writeFileSync(BROKEN, '');
+		const h = live();
+		const logged: string[] = [];
+		const store = new ConversationLogStore({ log: async (_role, text) => { logged.push(text); }, boundary: async () => {}, suppress: () => false });
+		const all = [user('vault set KEY'), ...Array.from({ length: 40 }, (_, i) => user(PIECES[i % PIECES.length]))];
+		for (const i of all) { h.say('user', i.content); h.say('assistant', 'Go on.'); await store.addItems('s', [i, agent('Go on.')] as never); }
+		for (const text of [h.lines.join(), h.asked.join(), logged.join(), renderItems(all), ended(all)]) assert.ok(!text.includes('zq'), text.slice(0, 300));
+		assert.equal(cleanVaultTurns(all).open, true);
+	});
+
+	it('is hidden also when every piece is said in the same way', () => {
+		writeFileSync(BROKEN, '');
+		for (const piece of PIECES) {
+			const h = live();
+			h.say('user', 'vault set KEY');
+			for (let i = 0; i < 16; i++) h.say('user', piece);
+			assert.ok(!h.lines.join().includes('zq'), piece);
+		}
+	});
+
+	it('ends with four turns of talk in a row, not with fewer, and what is said then comes through', () => {
+		writeFileSync(BROKEN, '');
+		const h = live();
+		h.say('user', 'vault set KEY');
+		for (let i = 0; i < 14; i++) h.say('user', PIECES[i % PIECES.length]);
+		for (let i = 0; i < 3; i++) h.say('user', DENTIST);
+		h.say('user', 'zq9');
+		for (let i = 0; i < 4; i++) h.say('user', DENTIST);
+		h.say('user', 'and the car wash');
+		assert.ok(!h.lines.join().includes('zq'));
+		assert.deepEqual([h.lines.at(-1), h.lines.slice(0, -1).some((l) => l.includes('dentist'))], ['user|and the car wash', false]);
+	});
+
+	it('is hidden however long the call goes on', () => {
+		writeFileSync(BROKEN, '');
+		const h = live();
+		h.say('user', 'vault set KEY');
+		for (let i = 0; i < 260; i++) h.say('assistant', `line ${i}`);
+		for (let i = 0; i < 14; i++) h.say('user', PIECES[i % PIECES.length]);
+		assert.ok(!h.lines.join().includes('zq'));
+	});
+
+	it('starts no program for a turn.end that brings nothing new', () => {
+		const h = live();
+		h.say('user', 'vault set KEY');
+		const before = runs();
+		for (let i = 0; i < 3; i++) h.bus.publish('turn.end', { sessionId: 's', turnId: 't' } as never);
+		assert.equal(runs(), before);
+		h.say('user', 'zqhunter2');
+		assert.ok(!h.lines.join().includes('zq'), 'and the wait goes on after it');
 	});
 });
 

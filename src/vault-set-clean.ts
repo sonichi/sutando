@@ -45,8 +45,16 @@ export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string
 
 /** User items that are the runtime's own markers, not the owner's words. */
 export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
-/** A wait lasts at most this many of the user's turns: eight for a name or a value, four for more of it. */
+/** Without the cleaner a wait ends after this many of the user's turns, as an ordinary one does at the latest, but
+ *  only when the last TALK_TURNS are clearly talk: a value read out in pieces takes as long as it takes. */
 const LONGEST_WAIT = 12;
+const TALK_TURNS = 4;
+const EVERYDAY = /\b(?:the|a|an|is|are|was|it|this|that|to|of|in|on|at|for|with|and|or|but|please|can|could|will|would|do|does|did|you|i|we|my|your|what|when|how|why|not|have|has)\b/i;
+/** Three words or more, all of letters, one of them an everyday word; not letters or words read out one by one. */
+const isTalk = (text: string) => {
+	const words = text.split(/\s+/).map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')).filter(Boolean);
+	return words.every((w) => /^[\p{L}'’]+$/u.test(w)) && words.filter((w) => w.length > 1).length >= 3 && EVERYDAY.test(text);
+};
 /** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
 const withheldTurns = new WeakMap<object, string>();
 
@@ -71,7 +79,8 @@ export function cleanVaultTurns(
 			// Which turn holds a value cannot be told: every user's turn from the first command on.
 			texts = said.map((text, n) => (n >= first && (theirs[n] || namesIt(text)) ? WITHHELD : text));
 			const last = said.length - 1 - [...said].reverse().findIndex(namesIt);
-			open = waiting = theirs.filter((user, n) => user && n > last).length < LONGEST_WAIT;
+			const since = said.filter((_text, n) => theirs[n] && n > last);
+			open = waiting = since.length < LONGEST_WAIT || !since.slice(-TALK_TURNS).every(isTalk);
 			// Nothing waits for a value any more, so the command may be forgotten: what it hid stays hidden.
 			if (!open) texts.forEach((text, n) => { if (text === WITHHELD && items[n]) withheldTurns.set(items[n], WITHHELD); });
 		}
@@ -79,7 +88,7 @@ export function cleanVaultTurns(
 	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open, waiting };
 }
 
-/** Turns kept at most while a value is waited for, should the wait not end (the cleaning cannot be run). */
+/** Turns kept at most while a value is waited for, and the command among them, should the wait not end. */
 const MOST_KEPT = 200;
 
 /** Cleans a call's turns as they come: give each new turn once, in order, and get its text. The turns before it
@@ -87,12 +96,15 @@ const MOST_KEPT = 200;
 export function turnCleaner(clean?: TurnsCleaner): (items: ReadonlyArray<{ role: string; content?: string | null }>) => string[] {
 	let before: Array<{ role: string; content?: string | null }> = [];
 	return (items) => {
+		if (!items.length) return [];
 		// The usual turn: nothing is waited for and nothing names the command.
 		if (!before.length && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content)))
 			return items.map((i) => (typeof i?.content === 'string' ? withheldTurns.get(i) ?? i.content : ''));
 		const said = [...before, ...items];
 		const { texts, waiting } = cleanVaultTurns(said, clean);
 		before = waiting ? said.slice(-MOST_KEPT) : [];
+		const command = said.slice(0, said.length - before.length).reverse().find((i) => typeof i?.content === 'string' && namesIt(i.content));
+		if (waiting && command && !before.some((i) => typeof i?.content === 'string' && namesIt(i.content))) before[0] = command;
 		return texts.slice(said.length - items.length);
 	};
 }

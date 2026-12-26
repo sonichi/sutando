@@ -261,7 +261,7 @@ describe('turns that come one after the other', () => {
 		clean([turn('user', LINES[0])]);
 		for (let i = 0; i < 300; i++) clean([turn('assistant', `line ${i}`)]);
 		assert.equal(most, 201);
-		assert.deepEqual(clean([turn('user', 'hello')]), ['hello'], 'the command is long out of what is kept');
+		assert.ok(clean([turn('user', 'zqone')])[0].startsWith('[vault: '), 'the command is still known');
 	});
 
 	it('hold no value in the conversation log and its database copy', async () => {
