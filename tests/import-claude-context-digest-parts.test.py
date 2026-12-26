@@ -118,8 +118,9 @@ class DigestParts(unittest.TestCase):
             data = Path(td) / "data"
             (data / "staged").mkdir(parents=True)
             (data / "staged" / "review.md").write_text(_big_review(), encoding="utf-8")
+            # -S: no installed packages, so a half-installed detect-secrets on this machine is not met.
             out = subprocess.run(
-                [sys.executable, str(SCRIPTS / "finalize.py"), "--digest-files", "--json",
+                [sys.executable, "-S", str(SCRIPTS / "finalize.py"), "--digest-files", "--json",
                  "--workspace", td, "--data-dir", str(data), "--results-dir", str(Path(td) / "results"),
                  "--memory-dir", str(Path(td) / "mem")],
                 capture_output=True, text=True, check=False)
