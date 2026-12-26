@@ -64,8 +64,9 @@ const WORDS_ONLY_AGAIN = 3
 const QUEUED_LINE_MS = 2_000
 /** How often our line for the person is tried again while something stands in the input box. */
 const GO_ON_AGAIN_MS = 10_000
-// Only into an empty box, and Enter only while it holds exactly this line. $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
-const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while true >/dev/null 2>&1; echo "rc=$?"'
+// Only into an empty box, and Enter only while it holds exactly this line and this very pane is the session's window in
+// front, where the sender types. $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
+const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; w="$(printf \'[ "$(tmux -S %q display-message -p -t %q "#{pane_id}")" = %q ]\' "$2" "$s" "$3")"; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while "$w" >/dev/null 2>&1; echo "rc=$?"'
 // The sender's exits after which the line may stand in the box or have been sent: never typed a second time. After 10 it
 // was taken out again and no Enter went, so that is tried again like text in the box (5) or a question there (11).
 const GO_ON_UNSURE = new Set(['9', '125'])

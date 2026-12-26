@@ -1114,7 +1114,7 @@ class OwnStop(BridgeStop):
     def test_the_line_goes_through_the_shared_sender_and_never_over_text(self):
         asked, ok, _ = self.resume([0])
         self.assertEqual((asked, ok), ([(f"TASK_FILE: {self.CTL}.txt", "sutando-core", "claude",
-                                         {"socket_path": "/s", "refuse_if_pending": True, "runner": si._careful})], True))
+                                         {"socket_path": "/s", "refuse_if_pending": True, "runner": mock.ANY})], True))
         asked, ok, _ = self.resume([5, 11, 75, 0])
         self.assertEqual((len(asked), ok), (4, True), "tried again while something is in the way")
         self.assertEqual(self.cleared, [f"TASK_FILE: {TARGET}.txt"], "asked once, for exactly that line")
@@ -1276,7 +1276,7 @@ class RealPane(BridgeStop):
 
     def test_the_mods_own_line_goes_into_an_empty_box_only(self):
         source = (REPO / "src" / "agent" / "claude" / "task-watch-mod" / "hooks" / "register.ts").read_text()
-        command = re.search(r"const GO_ON_SH = '(.*)'\n", source).group(1)
+        command = re.search(r"const GO_ON_SH = '(.*)'\n", source).group(1).replace("\\'", "'")
         for draft, typed, rc in (("", ["TASK_FILE: task-1.txt"], "rc=0"), ("half a sentence", [], "rc=5")):
             with self.subTest(draft):
                 self.pane(draft=draft)
@@ -1287,6 +1287,53 @@ class RealPane(BridgeStop):
                                       "TASK_FILE: task-1.txt"], capture_output=True, text=True, timeout=60).stdout.strip()
                 time.sleep(0.3)
                 self.assertEqual((self.got("taken"), out), (typed, rc))
+                if not draft:
+                    other = self.another_window()           # now that one stands in front, and would get the keys
+                    out = subprocess.run(["bash", "-c", command, "bash", str(REPO / "scripts" / "tmux-send-line.sh"), self.sock, pane,
+                                          "TASK_FILE: task-2.txt"], capture_output=True, text=True, timeout=60).stdout.strip()
+                    self.assertEqual((self.got("taken"), (other / "taken").exists(), out), (typed, False, "rc=12"))
+
+    def another_window(self, *start):
+        """A second stand-in in a window of its own, in front; `start` begins a new session instead."""
+        d = Path(tempfile.mkdtemp(prefix="os", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "draft").write_text("")
+        subprocess.run(["tmux", "-S", self.sock, *(start or ("new-window", "-t", "=sutando-core:")),
+                        f"exec {shlex.quote(sys.executable)} {self.d}/claude.py {d} {self.sock}"], check=True, capture_output=True)
+        self.until(lambda: (d / "up").exists())
+        subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", "=sutando-core:", "Escape"], check=True)
+        self.until(lambda: (d / "stopped").exists())
+        return d
+
+    def test_while_our_line_waits_no_other_window_and_no_new_session_of_that_name_gets_it(self):
+        for new_session in (False, True):
+            with self.subTest(new_session=new_session):
+                self.pane(draft="half a sentence")          # so our line can't go yet
+                self.start("task_cancelled")
+                self.until(lambda: self.got("stopped"))
+                time.sleep(3)
+                if new_session:
+                    subprocess.run(["tmux", "-S", self.sock, "set-option", "-g", "exit-empty", "off"], check=True)
+                    subprocess.run(["tmux", "-S", self.sock, "kill-session", "-t", "=sutando-core"], check=True)
+                    other = self.another_window("new-session", "-d", "-s", "sutando-core", "-x", "90", "-y", "20")
+                else:
+                    other = self.another_window()
+                time.sleep(14)
+                self.assertEqual((self.got("taken"), (other / "taken").exists()), ([], False))
+                if not new_session:                         # the stopped window is in front again, and its box empty
+                    subprocess.run(["tmux", "-S", self.sock, "kill-window", "-t", "=sutando-core:1"], check=True)
+                    subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", "=sutando-core:0", "-N", "15", "BSpace"], check=True)
+                    self.until(lambda: self.got("taken"))
+                    self.assertEqual(self.got("taken"), [f"TASK_FILE: {self.CTL}.txt"])
+                self.finish()
+
+    def finish(self):
+        """The control task is answered, so the detached half gives up; its marks go for the next case."""
+        done = self.ws / "results" / f"{self.CTL}.txt"
+        done.write_text("[no-send]")
+        time.sleep(11)
+        for f in (done, self.ws / "state" / "stop-interrupts" / TARGET):
+            f.unlink(missing_ok=True)
 
     def test_text_that_stands_in_the_box_after_the_stop_is_left_alone(self):
         self.pane(draft="half a sentence")

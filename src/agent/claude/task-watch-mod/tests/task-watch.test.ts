@@ -114,7 +114,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       }
       if (argv[4] === '/repo/scripts/tmux-send-line.sh') {
         expect(argv.slice(5, 7)).toEqual(['/tmp/t.sock', '%3'])
-        expect(argv[2]).toContain('--refuse-if-pending --only-while true')
+        expect(argv[2]).toContain('--refuse-if-pending --only-while "$w"')
         const rc = exits.length ? exits.shift()! : '0'
         typed.push(argv[7])
         if (rc !== '0') return rc === null ? null : `rc=${rc}\n`
