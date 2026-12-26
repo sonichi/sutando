@@ -85,6 +85,10 @@ def cmd_list(args: list) -> int:
         print(f"- [{it['ask_id']}] {it['title']}" + ("" if it.get("in_room", True) else " (not yet in the room)"))
         if it["snippet"] and it["snippet"] != it["title"]:
             print(f"    {it['snippet']}")
+        if it.get("question_id"):
+            print(f"    room question {it['question_id']}")
+    if g.get("words_rule"):
+        print(g["words_rule"])
     return 0
 
 

@@ -953,7 +953,9 @@ class LauncherProcess(Base):
 
     def launcher(self):
         env = isolated_child_env(PYTHONPATH=str(PKG))
-        proc = subprocess.Popen([sys.executable, "-c", covered_code("import sys; from ag2_sparrow.adapters.codex import connect_cli\n"
+        proc = subprocess.Popen([sys.executable, "-c", covered_code("import sys, own_passwd_home; from ag2_sparrow.adapters.codex import connect_cli\n"
+                                                                    "own = connect_cli.child_env\n"
+                                                                    "connect_cli.child_env = lambda *a: own_passwd_home.add_to(own(*a))\n"
                                                                     "sys.exit(connect_cli.main(['run']))")], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.end, proc)

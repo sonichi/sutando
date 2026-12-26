@@ -610,6 +610,24 @@ def resolve_progress_stream(repo_root: Optional[Path] = None) -> Optional[bool]:
     return None
 
 
+def resolve_agents_room(repo_root: Optional[Path] = None) -> str:
+    """``bridges.agents_room``: the id of the owner's agents room, "" when none is set.
+
+    Anything but a string, or a config that cannot be read, is "" with a stderr note: a notice is never sent to a
+    guessed room.
+    """
+    try:
+        val = (load_config(repo_root).get("bridges") or {}).get("agents_room")
+    except Exception as exc:  # noqa: BLE001 — a notice's address must never raise
+        print(f"sutando config: cannot read bridges.agents_room ({exc}); treated as unset", file=sys.stderr)
+        return ""
+    if val is not None and not isinstance(val, str):
+        print(f"sutando config: bridges.agents_room must be a JSON string, got {type(val).__name__}; treated as unset",
+              file=sys.stderr)
+        return ""
+    return (val or "").strip()
+
+
 def resolve_skills_developer(repo_root: Optional[Path] = None) -> bool:
     """``skills.developer``: whether installers link developer-only skills here.
 

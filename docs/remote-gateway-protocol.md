@@ -633,7 +633,12 @@ part is dropped, and beats without it for the next hour. Examples:
   also stops the core. A stop names the local run it is for, so it never stops a later run. The other
   two, from a beat or an ack, withdraw the task file if the core has not
   taken it up (no turn row newer than the file), and otherwise stop the core; the log names the
-  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. `task_cancelled` is a **cooperative Stop**: the core gets one
+  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. An untaken task that is closed for any reason but the few that lose nothing
+  (`closed_unread.NOT_LOST`) is a lost message: before its file goes it is recorded in this bridge's own
+  `state/closed-unread<suffix>.json` (task id, room, sender, time received, reason, level; never the text), and a
+  local note, `task-closed-<ms>-<hex>.txt` (`source: relay-control`, no room, its result retired like a control
+  task's), names it to the agent, or to the worker that held it, and says what its level allows. A written note is
+  never changed: later losses go into the next one. With no record written the file stays for ten minutes at most. `task_cancelled` is a **cooperative Stop**: the core gets one
   `CANCEL_INSTRUCTION` task (`source: relay-control`, whose result is retired locally and never
   posted), and nothing is fenced. Once the core has handled that control task, a result it wrote
   for the task is posted normally and no cancel-ack is sent; with no result, or one with nothing to
