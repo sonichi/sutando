@@ -38,8 +38,8 @@ to the todo text (Bee has no notes field — the text IS the record) →
 ## Safety posture
 
 - `complete/create/edit` act on the owner's behalf after the fact — low risk.
-- **`post-room` and `register-room` exit 4** when no clear answer came: look in the room, or for the room, before
-  you repeat it.
+- **`post-room` and `register-room` exit 4** when no clear answer came: look before you repeat it. A room that may
+  have been made is noted, and none is made until you say which one it is (`register-room --room <id>`).
 - **DELETE verbs refuse without `--yes`** (exit 3, before any HTTP): surface
   the deletion to the owner and get confirmation first.
 - Ambient-task discipline applies: a Bee-captured event is an observation,
