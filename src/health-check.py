@@ -1436,6 +1436,25 @@ def check_session_cron_registration(
             "detail": f"only {registered}/{expected} session cron(s) registered at last /schedule-crons",
         }
 
+    # By name, because a count can match while one job was paused and another added.
+    stamped_digests = stamp.get("config_digests")
+    still_firing = sorted(
+        e["name"] for e in crons
+        if isinstance(e, dict) and entry_is_paused(e)
+        and isinstance(stamped_digests, dict) and e.get("name") in stamped_digests
+        and session_owned({**e, "disabled": False, "name": ""})
+        and not _cron_can_never_fire(str(e.get("cron", "")))
+    )
+    if still_firing:
+        return {
+            "name": name,
+            "status": "warn",
+            "detail": (
+                f"paused since they were registered: {', '.join(still_firing)} — not confirmed stopped, the "
+                f"old job may still be firing; re-run /schedule-crons, which deletes it"
+            ),
+        }
+
     # OWNERSHIP TRANSITION (@john-the-dev on #2654). The check above runs one
     # way only, and the opposite inequality is a real failure it cannot see:
     # edit a registered entry to `launchd: true` or `execution: codex-task` and
@@ -1497,7 +1516,6 @@ def check_session_cron_registration(
     # entry is not a session-cron problem and must not warn as one. A stamp
     # written before this field existed simply skips the check — an old stamp
     # must not manufacture a warning it has no data for.
-    stamped_digests = stamp.get("config_digests")
     if isinstance(stamped_digests, dict):
         session_names = [
             e.get("name") for e in crons if isinstance(e, dict) and session_owned(e)

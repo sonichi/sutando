@@ -32,6 +32,8 @@ from __future__ import annotations
 import hashlib
 import json
 
+from cron_loop_policy import entry_is_paused
+
 DIGEST_LEN = 12
 
 
@@ -72,6 +74,13 @@ def digest_map(entries) -> dict:
     return out
 
 
+def stamp_map(entries) -> dict:
+    """The digest map to stamp: without paused entries, so that a stamped name was registered."""
+    if not isinstance(entries, list):
+        return {}
+    return digest_map([e for e in entries if isinstance(e, dict) and not entry_is_paused(e)])
+
+
 def drifted(stamped: dict, current: dict, names=None) -> list:
     """Names present in BOTH maps whose digest changed, sorted.
 
@@ -100,7 +109,7 @@ def main() -> int:  # pragma: no cover — thin CLI glue over the pure functions
     args = ap.parse_args()
     with open(args.crons_file, encoding="utf-8") as fh:
         entries = json.load(fh)
-    print(json.dumps(digest_map(entries), sort_keys=True))
+    print(json.dumps(stamp_map(entries), sort_keys=True))
     return 0
 
 

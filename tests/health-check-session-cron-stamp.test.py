@@ -28,6 +28,7 @@ SPEC = importlib.util.spec_from_file_location("health_check", SCRIPT)
 assert SPEC and SPEC.loader
 health = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(health)
+from cron_entry_digest import stamp_map  # noqa: E402
 
 SESSION_ENTRIES = [
     {"name": "main-loop", "cron": "*/5 * * * *", "prompt_skill": "proactive-loop"},
@@ -337,6 +338,25 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
                 (job, 2, "ok", "2 session cron(s)")):
             with tempfile.TemporaryDirectory() as td:
                 res = self._check(self._workspace(Path(td), [live, entry], registered=registered))
+            self.assertEqual((res["status"], says in res["detail"]), (status, True), res["detail"])
+
+    def test_a_pause_is_named_though_another_job_was_added_and_the_counts_match(self):
+        live = {"name": "main-loop", "cron": "*/3 * * * *", "prompt": "x"}
+        job = {"name": "nightly", "cron": "0 4 * * *", "prompt": "y"}
+        new = {"name": "weekly", "cron": "0 5 * * 1", "prompt": "z"}
+        before = {"ts": 100.0, "registered": 2, "config_digests": stamp_map([live, job])}
+        after = [live, {**job, "disabled": True}, new]
+        for entries, stamp, status, says in (
+                (after, before, "warn", "paused since they were registered: nightly"),
+                ([live, {**job, "name": "nightly"}, ], before, "ok", "2 session cron(s)"),
+                (after, {**before, "config_digests": stamp_map(after)}, "ok", "2 session cron(s)"),
+                ([live, new, {**job, "disabled": True, "owner": "w1"}], before, "ok", "2 session cron(s)"),
+                ([live, new, {**job, "disabled": True, "launchd": True}], before, "ok", "2 session cron(s)"),
+                ([live, new, {**job, "disabled": True, "cron": "0 0 31 2 *"}], before, "ok", "2 session cron(s)")):
+            with tempfile.TemporaryDirectory() as td:
+                ws = self._workspace(Path(td), entries, registered=2)
+                (ws / "hosts" / "test-host" / "schedule-crons-stamp.json").write_text(json.dumps(stamp))
+                res = self._check(ws)
             self.assertEqual((res["status"], says in res["detail"]), (status, True), res["detail"])
 
     def test_parked_signal_matrix(self):
