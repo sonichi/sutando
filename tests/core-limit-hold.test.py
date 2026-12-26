@@ -273,6 +273,41 @@ class Decide(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertNotEqual(clh.read_hold(self.ws), before)
 
+    @unittest.skipIf(os.name == "nt", "the pool's account move does not load on Windows")
+    def test_a_seats_continue_record_has_one_lock_with_the_pools_account_move(self):
+        import fcntl
+        import queue
+        import threading
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "skills" / "worker-pool" / "scripts"))
+        import pool_account_move as pam
+        name, flock = clh._seat_file(clh.SEAT_CONTINUE_FILE, "worker-w1"), fcntl.flock
+        for held, wanted in ((clh._state_lock, pam._seat_lock), (pam._seat_lock, clh._state_lock)):
+            with self.subTest(held=held.__name__):
+                asked, entered, main = queue.Queue(), threading.Event(), threading.current_thread()
+
+                def ask(fd, kind):
+                    if threading.current_thread() is main or kind == fcntl.LOCK_UN:
+                        return flock(fd, kind)
+                    try:
+                        flock(fd, kind | fcntl.LOCK_NB)
+                        asked.put((kind, "free"))
+                    except BlockingIOError:
+                        asked.put((kind, "held"))
+                        flock(fd, kind)
+
+                def enter():
+                    with wanted(self.ws, name):
+                        entered.set()
+                with mock.patch.object(fcntl, "flock", ask):
+                    with held(self.ws, name):
+                        other = threading.Thread(target=enter)
+                        other.start()
+                        self.assertEqual(asked.get(timeout=60), (fcntl.LOCK_EX, "held"))
+                        self.assertFalse(entered.is_set())
+                    other.join(60)
+                self.assertTrue(entered.is_set())
+
     def test_a_recorded_action_step_waits_for_the_guard_and_keeps_the_status_it_finds(self):
         import threading
         now = 1_800_000_000.0

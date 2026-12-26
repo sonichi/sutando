@@ -414,6 +414,9 @@ class TestCodexArgs(unittest.TestCase):
         self.assertEqual(tuple(seen), cbs.CODEX_EVENTS)
 
 
+needs_an_app_server = unittest.skipIf(os.name == "nt", "its client waits on a pipe with select, which Windows has for sockets only")
+
+
 class TestSeedCodexTrust(unittest.TestCase):
     """Trust is recorded through Codex's own app-server, for exactly our hooks."""
 
@@ -443,6 +446,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         except OSError:
             return []
 
+    @needs_an_app_server
     def test_first_seed_trusts_all_five_then_is_idempotent(self):
         self.assertEqual(self.seed(), "trusted")
         w = self.writes()
@@ -452,11 +456,13 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertEqual(self.seed(), "already-trusted")
         self.assertEqual(len(self.writes()), 1)
 
+    @needs_an_app_server
     def test_a_foreign_hook_is_never_trusted(self):
         os.environ["FAKE_FOREIGN"] = "1"
         self.assertEqual(self.seed(), "trusted")
         self.assertNotIn("/u/hooks.json:stop:0:0", self.writes()[0]["value"])
 
+    @needs_an_app_server
     def test_a_changed_command_is_trusted_again(self):
         self.seed()
         trust = json.loads(Path(self.home, "fake-trust.json").read_text())
@@ -465,6 +471,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         Path(self.home, "fake-trust.json").write_text(json.dumps(trust))
         self.assertEqual(self.seed(), "trusted")
 
+    @needs_an_app_server
     def test_a_codex_that_never_answers_is_given_up_on_quickly(self):
         with open(self.codex, "w") as f:
             f.write("#!/bin/sh\nexec sleep 60\n")
@@ -474,6 +481,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 5)
         self.assertLessEqual(cbs.SEED_TIMEOUT_S, 5)
 
+    @needs_an_app_server
     def test_failures_raise(self):
         os.environ["FAKE_MODE"] = "exit"
         with self.assertRaises(RuntimeError):
@@ -482,6 +490,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.seed()
 
+    @needs_an_app_server
     def test_an_rpc_error_or_a_short_list_raises(self):
         for mode, needle in (("error", "hooks unavailable"), ("partial", "listed 2 of")):
             os.environ["FAKE_MODE"] = mode
@@ -490,6 +499,7 @@ class TestSeedCodexTrust(unittest.TestCase):
             self.assertIn(needle, str(cm.exception))
         self.assertEqual(self.writes(), [])
 
+    @needs_an_app_server
     def test_close_survives_a_process_that_will_not_die(self):
         srv = cbs._AppServer([self.codex, "app-server"], dict(os.environ, CODEX_HOME=self.home), self.tmp.name, 5)
         real_kill = srv.p.kill
