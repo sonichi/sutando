@@ -45,6 +45,9 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
+The CLI gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
+`STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
+
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
 retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
@@ -63,19 +66,38 @@ __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED"
            "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
            "is_task_result", "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
-           "result_labels_for", "main"]
+           "result_labels_for", "read_stdin", "NoStdin", "main"]
 
 STAGED_SUFFIX = ".tmp"
 EXIT_PUBLISHED_UNCONFIRMED = 3
 EXIT_RESULT_GATE_REFUSED = 4
 EXIT_RESULT_GATE_UNAVAILABLE = 5
 EXIT_TASK_CLOSED = 6
+STDIN_WAIT_S = 600.0
 RESULT_GATE = "result_gate"
 RESULT_GATE_RESULTS = "result_gate_results"
 
 
 class PublishedUnconfirmed(OSError):
     """The rename happened, so the body is published; syncing its directory afterwards failed."""
+
+
+class NoStdin(Exception):
+    """No text can come: stdin is closed, or nothing arrived on it in `STDIN_WAIT_S`."""
+
+
+def read_stdin() -> str:
+    """All of stdin. Only the wait for its first byte, or its end, is limited."""
+    if sys.stdin is None:
+        raise NoStdin("stdin is closed")
+    import select  # noqa: PLC0415 - only the command line reads stdin
+    try:
+        ready = select.select([sys.stdin.fileno()], [], [], STDIN_WAIT_S)[0]
+    except (OSError, ValueError):
+        ready = True  # not something select can watch (a Windows pipe, a stand-in): read it as before
+    if not ready:
+        raise NoStdin(f"nothing arrived on stdin within {STDIN_WAIT_S:.0f} seconds")
+    return sys.stdin.read()
 
 
 def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
@@ -571,7 +593,11 @@ def _main(argv: list[str]) -> int:
         if refusal:
             print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
             return code
-    text = sys.stdin.read()
+    try:
+        text = read_stdin()
+    except NoStdin as exc:
+        print(f"result_publish: {exc}; nothing was published\n{_USAGE}", file=sys.stderr)
+        return 2
     try:
         if is_task_result(path):
             gates = result_gates(gate)

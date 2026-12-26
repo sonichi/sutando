@@ -18,7 +18,7 @@
 # guide -> generic fallback patterns + a stderr note (degrades safely).
 #
 # Exit: 0 = clean; 1 = a check flagged something; 2 = usage error, EMPTY input, no
-#       diff on stdin (a terminal, or nothing within --wait seconds, default 30), or
+#       diff on stdin (a terminal, closed, or nothing within --wait seconds, default 30), or
 #       scanner failure — all fail-closed, no PASS. --allow-empty makes empty = 0.
 set -u
 
@@ -48,11 +48,16 @@ if [[ -n "$DIFF_FILE" ]]; then
     DIFF="$(cat "$DIFF_FILE")"
 else
     # Looks only, so nothing is lost; any other failure (no python3) leaves it to the scanners below.
-    [[ ! -t 0 ]] && python3 -c 'import select, sys
-sys.exit(0 if select.select([0], [], [], float(sys.argv[1]))[0] else 3)' "$WAIT" 2>/dev/null
+    [[ ! -t 0 ]] && python3 -c 'import errno, select, sys
+try:
+    sys.exit(0 if select.select([0], [], [], float(sys.argv[1]))[0] else 3)
+except OSError as e:
+    sys.exit(4 if e.errno == errno.EBADF else 1)' "$WAIT" 2>/dev/null
     waited=$?
-    if [[ -t 0 || $waited -eq 3 ]]; then
-        [[ -t 0 ]] && why="stdin is a terminal" || why="nothing arrived on stdin within ${WAIT}s"
+    if [[ -t 0 || $waited -eq 3 || $waited -eq 4 ]]; then
+        why="nothing arrived on stdin within ${WAIT}s"
+        [[ $waited -eq 4 ]] && why="stdin is closed"
+        [[ -t 0 ]] && why="stdin is a terminal"
         echo "review-checks: ERROR — no diff: $why. Nothing was scanned, so this is NOT a pass." >&2
         usage >&2
         exit 2
