@@ -549,7 +549,11 @@ enum SutandoConfig {
     /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
     /// Only a text that names the command pays for the call; one that cannot be cleaned is withheld.
     static func cleanVaultSet(_ text: String, repoRoot: String, python: String?) -> String {
-        let plain = text.precomposedStringWithCompatibilityMapping
+        // One character at a time, as the grammar does: over the whole text a mark would join a letter.
+        let plain = text.unicodeScalars.map { scalar -> String in
+            let one = String(scalar).precomposedStringWithCompatibilityMapping
+            return one.unicodeScalars.count == 1 ? one : String(scalar)
+        }.joined()
         // Not String.range(of:): it finds nothing where the match ends inside a character, before a joiner.
         let names = try? NSRegularExpression(pattern: "vault[^a-z0-9]*set(?![a-z0-9])", options: .caseInsensitive)
         if let names = names,

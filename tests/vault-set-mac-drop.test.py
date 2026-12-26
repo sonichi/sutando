@@ -18,7 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 from _helpers.os_probes import SWIFTC_SKIP_REASON, swiftc_usable
-from _helpers.vault_shapes import CODE, MARK, SHAPES
+from _helpers.vault_shapes import CODE, MARK, SHAPES, lines_the_grammar_finds
 
 import task_body_guard
 
@@ -73,6 +73,10 @@ class Cleaner(unittest.TestCase):
             self.assertEqual(out, task_body_guard.clean_vault(text), case)
             for mark in (MARK, CODE):
                 self.assertNotIn(mark, out, case)
+
+    def test_it_looks_at_every_line_the_grammar_finds(self):
+        for line in lines_the_grammar_finds(150):
+            self.assertEqual(self.clean(line, "/usr/bin/false"), WITHHELD, repr(line))
 
     def test_what_cannot_be_cleaned_is_withheld(self):
         for python in ("", "/usr/bin/false", "/nowhere/python3"):
