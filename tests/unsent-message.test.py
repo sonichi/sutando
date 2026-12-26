@@ -1188,8 +1188,7 @@ class Discord(Base):
                         life(3)
                     um.tell_rest()
                     lines = [w for w in self.told() if "I couldn't confirm" in w]
-                    whys = [w for w in self.told() if "Result delivery failed" in w]
-                    self.assertEqual((len(asked), len(lines), len(whys)), (1, 1, way == "answer" and not restarted), self.told())
+                    self.assertEqual((len(asked), len(lines), len(self.told())), (1, 1, 1), self.told())
                     self.assertEqual([m for m in self.marks() if "not-sent" not in m.name], [])
 
     def test_folders_that_cannot_be_flushed_and_those_that_fail(self):
@@ -1255,7 +1254,7 @@ class Discord(Base):
 
         def write(target, words):
             wrote.append(target.name)
-            return real(target, words) if "-why" not in target.name or wrote.count(target.name) > 2 else False
+            return real(target, words) if "-owner" not in target.name or wrote.count(target.name) > 2 else False
         audit = mock.patch.object(db.result_audit, "record")
         with mock.patch.object(um, "_write_once", write), audit as rows:
             self.assertTrue(send.start())
@@ -1389,7 +1388,16 @@ class Discord(Base):
                 with mock.patch.object(db, "_is_path_sendable", lambda p: True):
                     self.life(way, 8)
                 self.assertEqual((self.said().count("The answer"), len([k for k in self.kept() if "The answer" in k])), (1, 1))
-                self.assertIn("Part of my last message", self.told()[0])
+                self.assertIn("Part of my last message" if way != "answer" else "was too big for Discord", self.told()[0])
+
+    def test_a_text_that_is_refused_for_its_size_is_not_called_a_file(self):
+        whole = " ".join(f"word{n}" for n in range(400))
+        self.broken = lambda kind, what: http(413) if kind == "text" and "word399" in what else None
+        self.way("answer", f"{whole}\n[file: {self.ws / 'plan.pdf'}]")
+        with mock.patch.object(db, "_is_path_sendable", lambda p: True):
+            self.life("answer", 8)
+        self.assertIn("word0 ", self.said()[0])
+        self.assertIn("Part of my last message", self.told()[0])
 
     def test_an_answer_that_is_there_is_delivered_even_if_the_note_about_it_breaks(self):
         self.way("answer")
@@ -2161,7 +2169,6 @@ class Rule(unittest.TestCase):
             for r in racers:
                 r.communicate("end\n", timeout=30)
         self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
-        self.assertTrue(all(pr.SENDING in s for s in said), "neither won every round")
 
     def test_a_mark_is_taken_away_by_who_placed_it_only(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):

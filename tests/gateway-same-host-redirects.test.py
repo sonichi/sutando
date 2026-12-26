@@ -3,6 +3,7 @@
 Real servers on this computer, with an invented token and a certificate made for the run."""
 from __future__ import annotations
 
+import json
 import sys
 import time
 import unittest
@@ -13,14 +14,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
+from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 from ag2_sparrow import connect_common, event_channel, gateway_instance, human_action  # noqa: E402
-from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
+from ag2_sparrow.delivery_core import provider_ag2space as provider  # noqa: E402
 
 TOKEN = "invented-for-this-test"
 CODES = (301, 302, 303, 307, 308)
-# A redirected post is never followed: urllib would make a read of it.
 FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": ()}
 
 
@@ -80,6 +81,78 @@ class RedirectsTest(unittest.TestCase):
                 came, asked, others = self.ask(method, deadline, 302, "/v1/here")
                 self.assertEqual((came, others), (302, []))
                 self.assertLess(len(asked), 12)
+
+    def everywhere(self):
+        """Each way a redirect of a post can lead, with each code. The target would say that all went well."""
+        for name, to in {"the same host": "/there", "another host": f"https://localhost:{self.other.server_port}/there",
+                         "plain http": f"http://localhost:{self.plain.server_port}/there", "itself": "/v1/results",
+                         "nowhere": ""}.items():
+            for code in CODES:
+                yield name, code, to
+
+    def result(self, tid, body):
+        """A task of this bridge with its written result, and a function that runs one pass of the result lane."""
+        gw._write_task({"id": tid, "task": "hello", "source": "ag2space", "channel_id": "!room:example.org",
+                        "access_tier": "owner", "signal": {"v": 1, "cid": "c", "route_attempt": 1,
+                                                           "source_root": "$r", "source_room": "!room:example.org"}})
+        (gw.RESULTS_DIR / f"{tid}.txt").write_text(body)
+        late, inflight = [0.0], {tid}
+
+        def one_pass():
+            late[0] += 1000         # past every pause between two tries
+            self.gate.asked.clear()
+            self.gate.sent.clear()
+            with mock.patch.object(gw._delivery_core().backend, "clock", lambda: time.time() + late[0]):
+                gw._post_ready_results(inflight)
+            return [json.loads(s) for (method, _path), s in zip(self.gate.asked, self.gate.sent) if method == "POST"]
+        return one_pass
+
+    def test_a_redirected_result_is_sent_again_under_its_id_until_it_is_taken(self):
+        for n, (name, code, to) in enumerate(self.everywhere()):
+            with self.subTest(to=name, code=code):
+                tid = f"task-redirected-{n}"
+                one_pass = self.result(tid, "the answer")
+                self.gate.answer = (code, to)
+                redirected = one_pass() + one_pass()
+                self.assertTrue((gw.RESULTS_DIR / f"{tid}.txt").exists(), "given up, or counted as sent")
+                self.gate.answer = None
+                self.assertEqual([p["id"] for p in redirected + one_pass()], [tid] * 3)
+                self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "taken")
+                self.assertEqual(one_pass(), [], "sent after it was taken")
+        self.assertEqual(self.other.asked + self.plain.asked, [])
+
+    def test_a_result_waits_with_its_file_when_that_is_redirected(self):
+        file = gw.RESULTS_DIR / "a.txt"
+        file.write_text("a file")
+        with mock.patch.object(gw, "is_path_sendable", lambda *_a, **_k: True):
+            for n, (name, code, to) in enumerate(self.everywhere()):
+                with self.subTest(to=name, code=code):
+                    tid = f"task-with-file-{n}"
+                    one_pass = self.result(tid, f"see [file: {file}]")
+                    self.gate.answer = (code, to)
+                    first, = one_pass()
+                    self.assertEqual((first["ordinal"], "body" in first), (0, False), "the answer waits")
+                    self.gate.answer = None
+                    again, answer = one_pass()
+                    self.assertEqual(again, first, "the same file under the same number")
+                    self.assertNotIn("not sent", answer["body"])
+
+    def test_a_redirected_message_is_unclear_and_repeated_only_where_its_key_is_known(self):
+        message = json.dumps({"room_id": "!room:example.org", "body": "hello"}).encode()
+        for name, code, to in self.everywhere():
+            for known in (True, False):
+                with self.subTest(to=name, code=code, key_known=known):
+                    self.gate.answer = (code, to)
+                    lane = provider.AG2SpaceRoomMessageProvider(gw._post_room_message, mock.Mock(), lambda _item: known)
+                    with self.assertRaises(provider.ProviderRefused if known else provider.ProviderIndeterminate):
+                        lane.deliver("item", message, "key")
+
+    def test_a_file_into_a_room_that_is_redirected_may_have_been_sent(self):
+        with mock.patch.object(gw, "_read_attachment", lambda *_a: ("a.txt", "eA==", "")):
+            for name, code, to in self.everywhere():
+                with self.subTest(to=name, code=code):
+                    self.gate.answer = (code, to)
+                    self.assertEqual(gw._upload_attachment("!room:example.org", "a.txt"), (False, gw._MAYBE_SENT))
 
     def test_the_first_sign_in_keeps_to_the_same_rule(self):
         for method, body in (("POST", {"device_code": "invented"}), ("GET", None)):
