@@ -439,17 +439,17 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
 
 def open_request(key: str) -> str:
     """For a plain delete, before it, under the writer lock: the id of a request for `key` nobody settled yet, settled
-    now if it can be; '' when there is none. Nothing here stops the delete."""
+    now if it can be; '' when there is none. Nothing here, no odd record either, stops the delete."""
     try:
         record = Saves().unsettled.get(key)
         if record is None:
             return ""
-    except (Undecided, Damaged):
+    except Exception:  # noqa: BLE001 - as said
         return ""
     try:
         Name(key).settle()
-    except (Undecided, Damaged, RuntimeError, OSError):
-        pass                            # it stays open until the delete has happened
+    except Exception:  # noqa: BLE001 - it stays open until the delete has happened
+        pass
     return record["id"]
 
 
@@ -463,8 +463,8 @@ def close_request(key: str, save_id: str) -> None:
         if (saves.unsettled.get(key) or {}).get("id") == save_id:
             del saves.unsettled[key]
         saves.write()
-    except (Undecided, Damaged):
-        pass                            # the value is gone all the same
+    except Exception:  # noqa: BLE001 - the value is gone all the same
+        pass
 
 
 def check(key: str, save_id: str, expect: str) -> Answer:

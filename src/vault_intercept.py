@@ -595,7 +595,11 @@ def _delete_from_keychain(key: str) -> None:
     import vault_saves                  # it builds on this module
     with writer_lock():
         request = vault_saves.open_request(key)
-        _delete_from_keychain_locked(key)
+        try:
+            _delete_from_keychain_locked(key)
+        except IndexNotWritten:         # the item is gone all the same
+            vault_saves.close_request(key, request)
+            raise
         vault_saves.close_request(key, request)
 
 

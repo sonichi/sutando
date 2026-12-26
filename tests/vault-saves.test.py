@@ -785,14 +785,37 @@ class UsedIds(Requests):
         self.heal("fail-delete")
         self.assertEqual(self.ask("check", A, "none"), (0, "saved"))
 
+    def test_a_plain_delete_whose_index_write_fails_closes_it_too(self):
+        for how in ("before-keychain", "before-index"):
+            with self.subTest(how):
+                vault.set_vault_key(KEY, THIRD)
+                fake_security.item(self.store, "sutando", KEY).unlink()
+                request = "request-index-" + how
+                self.request("set", request, "none", value=OLD, how=how).wait(40)
+                blocked = self.index.parent / "keys.json.tmp"
+                blocked.mkdir()
+                self.assertEqual(self.cli("delete", KEY)[0], 1)
+                self.assertIn("vault_index_not_written", self.said)
+                blocked.rmdir()
+                self.assertEqual(self.cli("delete", KEY)[0], 0)
+                self.assertEqual(self.ask("set", request, "none", value=OLD), (13, "closed"))
+                self.assertEqual((self.held(), self.names()), (None, []))
+
     def test_a_plain_delete_works_whatever_saves_json_holds(self):
         saves = self.index.parent / "saves.json"
-        for text in ("{", '{"unsettled": {"PAGE_KEY": 3}}'):
+        for text in ("{", '{"unsettled": {"PAGE_KEY": 3}}', 3, None):
             with self.subTest(text):
                 vault.set_vault_key(KEY, OLD)
+                odd = not isinstance(text, str)         # a record whose fingerprint is no text
+                if odd:
+                    text = json.dumps({"unsettled": {KEY: {"id": A, "fingerprint": text, "entry": self.entry()}}})
                 saves.write_text(text)
                 self.assertEqual(self.cli("delete", KEY)[0], 0)
-                self.assertEqual((self.held(), saves.read_text()), (None, text))
+                self.assertIsNone(self.held())
+                if odd:
+                    self.assertEqual(self.ask("set", A, "none", value=OLD), (13, "closed"))
+                else:
+                    self.assertEqual(saves.read_text(), text)
             saves.unlink()
         self.request("set", A, "none", value=OLD, how="before-index").wait(40)
         blocked = self.index.parent / "saves.json.tmp"
