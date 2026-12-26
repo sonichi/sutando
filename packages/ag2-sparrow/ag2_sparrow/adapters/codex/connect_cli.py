@@ -240,7 +240,8 @@ def install(args) -> int:
               "the app-server dies can repeat side effects the first attempt already made")
     def installed() -> int:
         rc = cm.install(local, values, root, root_id=getattr(args, "root_identity", None), holder=holder_words,
-                        revise=kept_collaborator(getattr(args, "collaborator", None)))
+                        revise=kept_collaborator(getattr(args, "collaborator", None)),
+                        precheck=cb.report_choice(args, dict(values, ROOT=root), COMMAND))
         if rc != 0 or mode == EXTERNAL:
             return rc
         problem = cb.wire_bridge_bound(dict(values, ROOT=root), COMMAND, bridge, local,
@@ -412,6 +413,7 @@ def verify(args) -> int:
         cm.check(results, not problem, "login", problem or "codex login status: logged in")
     for key in ("INBOX_DIR", "RESULTS_DIR"):
         cm.check(results, Path(cfg[key]).is_dir(), key.lower().replace("_dir", ""), cfg[key])
+    print(cb.report_line(cfg))
     print(f"INFO sandbox: {cfg.get('SANDBOX') or 'read-only'} for owner turns; non-owner turns are always read-only")
     print(f"INFO non-owner: {'refused unless attested collaborator (--no-allow-non-owner)' if cfg.get('ALLOW_NON_OWNER') == '0' else 'served read-only, ephemeral, in an empty temp dir (the default; --no-allow-non-owner opts out)'}")
     print("INFO collaborators: " + ("each on its own ephemeral read-only thread, as a guest "
@@ -454,6 +456,11 @@ def model(args) -> int:
                                   allowed=codex_connector.MODEL_ALLOWLIST)
 
 
+def runtime_report(args) -> int:
+    """Whether the agent's model, sign-in and usage are reported, and the owner's choice (`--set`)."""
+    return cb.report_command(*selected(args), args, COMMAND)
+
+
 def session_options(p) -> None:
     """The connector's options, shared by install and connect."""
     p.add_argument("--codex", default="codex", help="the codex executable (default: codex on PATH)")
@@ -483,6 +490,7 @@ def session_options(p) -> None:
                    "engine/ag2-mcp-proxy.mjs>'), each path quoted when it has a space: the owner-only thread of the "
                    "owner's DM gets the AG2 Space tools as this agent, only with both --no-allow-collaborator and "
                    "--no-allow-non-owner (needs --token-env-file; default: none)")
+    cb.report_options(p)
 
 
 def agent_option(p):
@@ -548,6 +556,7 @@ def main(argv=None) -> int:
                                                   "or pick the one every next turn runs on (--set)"))
     m.add_argument("--set", metavar="ID", help="a model id on the card's allowlist")
     m.set_defaults(func=model)
+    cb.report_verb(sub).set_defaults(func=runtime_report)
     args = ap.parse_args(argv)
     args.argv = list(sys.argv[1:] if argv is None else argv)
     return args.func(args)

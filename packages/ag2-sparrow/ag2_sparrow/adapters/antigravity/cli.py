@@ -228,7 +228,8 @@ def install(args) -> int:
               "BRIDGE_STATE_DIR": str(cb.bridge_home(root) / "state") if mode != EXTERNAL else ""}
 
     def installed() -> int:
-        rc = cm.install(local, values, root, root_id=getattr(args, "root_identity", None), holder=holder_words)
+        rc = cm.install(local, values, root, root_id=getattr(args, "root_identity", None), holder=holder_words,
+                        precheck=cb.report_choice(args, dict(values, ROOT=root), COMMAND))
         if rc != 0 or mode == EXTERNAL:
             return rc
         problem = cb.wire_bridge_bound(dict(values, ROOT=root), COMMAND, bridge, local,
@@ -343,6 +344,7 @@ def verify(args, factory=gc.AcpClient) -> int:
               "directory, agy's own home, the owner's permission policy, the shared session")
     print("INFO guests, plain team and unknown tiers: served, each turn in its own temporary directory and agy "
           "home, deny-all rules, read-only (plan) mode, no file operations")
+    print(cb.report_line(cfg))
     print("INFO owner shell and web: " + ("on (--allow-owner-shell-web): the owner's turns may run commands and "
                                           "fetch or search the web" if cfg.get("ALLOW_OWNER_SHELL_WEB") == "1"
                                           else "off (read and edit under the session cwd only)"))
@@ -399,6 +401,11 @@ def model(args) -> int:
 
 # ── main ─────────────────────────────────────────────────────────────────────
 
+def runtime_report(args) -> int:
+    """Whether the agent's model, sign-in and usage are reported, and the owner's choice (`--set`)."""
+    return cb.report_command(*selected(args), args, COMMAND)
+
+
 def session_options(p) -> None:
     p.add_argument("--acp-command", help="the ACP agent's command line (default: agy acp)")
     p.add_argument("--cwd", help="the Session working directory, where the owner's turns may read and edit "
@@ -420,6 +427,7 @@ def session_options(p) -> None:
                    help="let the owner's turns run shell commands and fetch or search the web, as a local Claude "
                    "Code agent may, and an attested collaborator's turn run as the owner's (never plain Team's or a "
                    "guest's; default: off)")
+    cb.report_options(p)
 
 
 def main(argv=None) -> int:
@@ -461,6 +469,7 @@ def main(argv=None) -> int:
                                                     "or pick the one every next turn runs on (--set)"))
     m.add_argument("--set", metavar="ID", help="a model id agy listed")
     m.set_defaults(func=model)
+    cb.report_verb(sub).set_defaults(func=runtime_report)
     args = ap.parse_args(argv)
     args.argv = list(sys.argv[1:] if argv is None else argv)
     return args.func(args)

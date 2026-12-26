@@ -1982,6 +1982,29 @@ class ConnectCode(UndoSeams, Base):
         self.assertEqual(recorded(*seat, "--allow-collaborator"), "1", "only the explicit flag turns it back on")
         self.assertEqual(recorded("--agent", AGENT), "1")
 
+    def test_the_runtime_report_choice_is_recorded_before_the_session_starts_and_kept_until_turned_back_on(self):
+        from ag2_sparrow import runtime_report as rr
+        seed_seat(cb.bridge_home(self.root), BEARER)
+        seat, fake = ("--token-env-file", cb.seat_file(self.root), "--codex-home", str(self.codex_home)), self.fake()
+        state, start, at_start = cb.bridge_home(self.root) / "state", cm.start_supervisor, []
+
+        def started(shape, *a, **kw):
+            at_start.append(rr.enabled(state))
+            return start(shape, *a, **kw)
+
+        def recorded(*argv):
+            at_start.clear()
+            with mock.patch.object(cm, "start_supervisor", started):
+                rc, out, err = self._main_with(fake, "install", *argv)
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(set(at_start), {rr.enabled(state)}, "the session and the bridge start on the choice")
+            return at_start[0]
+        self.assertTrue(recorded(*seat), "on by default")
+        self.assertFalse(recorded(*seat, "--no-runtime-report"))
+        self.assertFalse(recorded("--agent", AGENT, "--replace-install"), "an update keeps it")
+        self.assertFalse(recorded(*seat), "a reinstall keeps it")
+        self.assertTrue(recorded(*seat, "--runtime-report"))
+
     def test_install_help_lists_the_collaborator_flags(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):

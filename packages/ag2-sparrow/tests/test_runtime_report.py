@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,7 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -34,10 +35,10 @@ for name in ("STATE", "TASK", "RESULT"):
 os.environ.setdefault("REMOTE_TASK_URL", "https://gw.example/relay")
 os.environ.setdefault("REMOTE_TASK_TOKEN", "dummy-secret")
 os.environ["REMOTE_TASK_PROVIDER"] = "remote-gateway"
-from ag2_sparrow import remote_gateway_bridge as rgb, runtime_report as rr  # noqa: E402
+from ag2_sparrow import connect_bridge as cb, connect_common as cm, remote_gateway_bridge as rgb, runtime_report as rr  # noqa: E402
 
-from ag2_sparrow.adapters.antigravity import agy_usage, antigravity_connector as gc, gemini_key as gk  # noqa: E402
-from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
+from ag2_sparrow.adapters.antigravity import agy_usage, antigravity_connector as gc, cli as agy_cli, gemini_key as gk  # noqa: E402
+from ag2_sparrow.adapters.codex import codex_connector as cc, connect_cli as codex_cli  # noqa: E402
 
 CONTRACTS = HERE.parents[3] / "contracts"
 V2 = CONTRACTS / "quota_status.v2"
@@ -238,29 +239,94 @@ class Reading(Base):
         self.assertEqual(profile["identity"], {"email": "owner@example.com"})
         self.assertIsNotNone(quota)
 
-    def test_switched_off_the_connector_writes_no_report_and_the_heartbeat_carries_neither_block(self):
+    def assert_nothing(self, runtime="codex"):
+        """Nothing of the account on this computer, and blocks that replace what a broker holds, naming nobody."""
+        kept = json.loads((self.state / rr.FILE).read_text(encoding="utf-8"))
+        self.assertEqual({k: v for k, v in kept.items() if k != "at"}, {"v": 1, "runtime": runtime, "off": True})
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), sorted({rr.FILE, rr.SETTING} & {
+            p.name for p in self.state.iterdir()}), "no half-written copy")
+        profile, quota = self.blocks()
+        self.assertEqual(profile, {"v": 1, "reported_at": int(self.now), "switch_options": [], "plan": None, "workers": [],
+                                   "model": {"id": "unknown", "display_name": "Not reported", "runtime": runtime}})
+        self.assertEqual(quota, {"v": 2, "provider": runtime, "status": "ok", "checked_at": int(self.now), "windows": []})
+        validate("runtime_profile.v1", profile)
+        validate("quota_status.v2", quota)
+
+    def test_the_variable_turns_it_off_whatever_the_setting_says(self):
+        rr.set_on(self.state, "codex", True)
         for value in ("off", "0", "false", "no", "OFF"):
             with self.subTest(value), self._env(value):
-                (self.state / rr.FILE).unlink(missing_ok=True)
                 self._told()
-                self.assertFalse((self.state / rr.FILE).exists())
-                self.assertEqual(self.blocks(), (None, None))
+                self.assert_nothing()
 
-    def test_switched_off_while_a_report_exists_removes_it_and_the_bridge_reads_none_either_way(self):
-        self._told()
-        self.assertIsNotNone(self.blocks()[0])
-        with self._env("off"):
-            self.assertEqual(self.blocks(), (None, None), "the bridge, restarted with the switch off, before the connector")
-            rr.Report(self.state, "codex")
-            self.assertFalse((self.state / rr.FILE).exists(), "the connector removes what it finds")
-
-    def test_switched_on_again_the_report_is_written_again(self):
-        with self._env("off"):
-            self._told()
-            self.assertEqual(self.blocks(), (None, None))
+    def test_the_variable_turns_it_on_over_the_setting_and_an_unknown_word_leaves_the_setting(self):
+        rr.set_on(self.state, "codex", False)
         with self._env("on"):
             self._told()
             self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+        with self._env("perhaps"):
+            self._told()
+            self.assert_nothing()
+
+    def test_turned_off_while_both_run_takes_the_report_away_at_once_and_needs_no_restart(self):
+        report = rr.Report(self.state, "codex", clock=lambda: self.now)
+        report.tell_model("gpt-5.5")
+        report.tell_signin(rr.OK, email="owner@example.com", windows=[rr.window("5-hour", 40, None)])
+        (self.state / (rr.FILE + ".tmp")).write_text('{"email": "owner@example.com"')
+        self.assertIsNotNone(self.blocks()[0]["identity"])
+        rr.set_on(self.state, "codex", False)
+        self.assert_nothing()
+        self.now += 120
+        report.tell_signin(rr.OK, email="new@example.com", windows=[rr.window("5-hour", 41, None)])
+        self.assert_nothing()
+        rr.set_on(self.state, "codex", True)
+        self.assertNotIn("identity", self.blocks()[0], "on again names nobody before the connector's next word")
+        report.tell_signin(rr.OK, email="new@example.com", windows=[rr.window("5-hour", 41, None)])
+        self.assertEqual(self.blocks()[0]["identity"], {"email": "new@example.com"})
+
+    def test_turned_off_while_the_connector_writes_leaves_nothing(self):
+        from ag2_sparrow import detached_login
+        write = detached_login.write_private
+
+        def late(path, data):
+            rr.set_on(self.state, "codex", False)
+            write(path, data)
+        with mock.patch.object(detached_login, "write_private", late):
+            self._told()
+        self.assert_nothing()
+
+    def test_a_report_left_by_a_connector_that_no_longer_runs_is_taken_away_by_the_bridge(self):
+        self.write(model=self.MODEL, email="owner@example.com")
+        (self.state / rr.SETTING).write_text('{"v": 1, "on": false}')
+        (self.state / rr.SETTING).chmod(0o600)
+        self.assertNotIn("identity", self.blocks()[0])
+        self.assert_nothing()
+
+    def test_a_setting_that_cannot_be_read_counts_as_off(self):
+        path = self.state / rr.SETTING
+        for text, mode in (("", 0o600), ("[]", 0o600), ('{"on": "yes"}', 0o600), ('{"on": true}', 0o644)):
+            with self.subTest(text, mode=mode):
+                path.write_text(text)
+                path.chmod(mode)
+                self._told()
+                self.assert_nothing()
+
+    def test_what_cannot_be_taken_away_is_said_and_never_sent(self):
+        self._told()
+        said, report = [], rr.Report(self.state, "codex", log=lambda *a: said.append(a))
+        with mock.patch.object(rr, "clear", side_effect=OSError):
+            out = []
+            self.assertEqual(rr.command(self.state, "codex", "off", out.append), 1)
+            self.assertIn("could not be recorded, or the old report not removed", json.loads(out[0])["error"])
+            report.tell_model("gpt-6")
+            self.assertNotIn("identity", self.blocks()[0])
+        self.assertEqual(said[-1], ("runtime report not cleared:", "OSError"))
+
+    def test_the_verb_prints_the_choice(self):
+        for wanted, on in ((None, True), ("off", False), (None, False), ("on", True)):
+            out = []
+            self.assertEqual(rr.command(self.state, "codex", wanted, out.append), 0)
+            self.assertEqual(json.loads(out[0]), {"on": on})
 
     def test_a_new_connector_takes_away_what_another_runtime_left_before_its_first_word(self):
         left = {"at": int(self.now), "model": {"id": "gpt-5.5", "name": "GPT-5.5"}, "email": "owner@example.com",
@@ -441,6 +507,175 @@ class Bridge(Base):
         for boom in (mock.Mock(side_effect=OSError), mock.Mock(return_value=({"pad": "x" * 9000},) * 2)):
             with mock.patch.object(rgb, "_RUNTIME_REPORT_READER", mock.Mock(blocks=boom)):
                 self.assertIsNotNone(self.beat())
+
+
+# The connector's module with two seams a temp HOME does not reach: its lock's home, and the Keychain.
+AS_LAUNCHED = ("import runpy, sys; from ag2_sparrow import holder_lock; holder_lock._home = lambda: %r\n"
+               "from ag2_sparrow.adapters.antigravity import gemini_key; gemini_key.SECURITY = '/usr/bin/false'\n"
+               "sys.argv = sys.argv[1:]; runpy.run_module(sys.argv[0], run_name='__main__')")
+ONE_BEAT = """import json
+from ag2_sparrow import remote_gateway_bridge as rgb
+rgb._health_snapshot = lambda *a, **k: None
+rgb._req = lambda method, path, body, timeout=None: print("BEAT " + json.dumps(body)) or {}
+rgb._post_heartbeat(set(), force=True)
+"""
+
+
+class Installed(unittest.TestCase):
+    """The owner's choice in an installed agent: the real connector with the environment and arguments its launcher
+    builds, and the bridge with the environment of the unit, and of the declaration, its install writes."""
+
+    ADDRESS = "owner@example.com"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.home.mkdir()
+        self.shell = isolated_child_env(HOME=str(self.home))
+        p = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        p.start()
+        self.addCleanup(p.stop)
+        self.turns = 0
+
+    def job(self, name):
+        """The adapter `name` installed for an agent of its own: (its cli, its job, its recorded config)."""
+        cli = {"codex": codex_cli, "antigravity": agy_cli}[name]
+        root, stub = self.home / name / "work", self.home / name / "bin"
+        for folder in (root / "tasks", root / "results", root / "state" / "threads", root / "workspace", stub):
+            folder.mkdir(parents=True)
+        token = self.home / name / ".env"
+        token.write_text("REMOTE_TASK_TOKEN=https://gw.example/relay|made-up\nAGENT_MXID=%s\n" % AGENT)
+        token.chmod(0o600)
+        cfg = {"ROOT": str(root), "INBOX_DIR": str(root / "tasks"), "RESULTS_DIR": str(root / "results"), "AGENT_ID": AGENT,
+               "BRIDGE": cb.UNIT, "TOKEN_ENV_FILE": str(token), "BRIDGE_STATE_DIR": str(cb.bridge_home(root) / "state")}
+        exe = stub / "agent"
+        script = Path(cc.__file__).with_name("stub_app_server.py") if name == "codex" else ta.STUB
+        exe.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
+        exe.chmod(0o755)
+        if name == "codex":
+            home = self.home / "codex-home"
+            home.mkdir()
+            (home / "stub-account").write_text(self.ADDRESS)
+            (home / "stub-limits").write_text("ok")
+            (home / "auth.json").write_text('{"tokens": {"account_id": "made-up"}}')
+            cfg.update(CODEX=str(exe), CODEX_HOME=str(home))
+        else:
+            (self.home / "signed-in").write_text("")
+            (self.home / "account").write_text(self.ADDRESS)
+            (self.home / "models").write_text("")       # this agy names its models
+            cfg.update(ACP_COMMAND=str(exe), CWD=str(root / "workspace"))
+        job, why = cm.agent_job(cli.LOCAL, AGENT)
+        self.assertEqual(why, "")
+        path = cm.config_path(job)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(cm.render_config(job, cfg))
+        path.chmod(0o600)
+        self.install(cli, cfg)
+        return cli, job, cfg
+
+    def install(self, cli, cfg, *flags):
+        """What an install, a reinstall or an update does about the choice, then the wiring of the state folder."""
+        ap = cli.argparse.ArgumentParser()
+        cli.session_options(ap)
+        self.assertEqual(cb.report_choice(ap.parse_args(list(flags)), cfg, cli.COMMAND)(cfg["ROOT"]), "")
+        cb.bridge_state(cfg).mkdir(parents=True, exist_ok=True)
+        rr.drop_other_runtimes(cb.bridge_state(cfg), cli.COMMAND)
+
+    def turn(self, cli, job):
+        """One turn of the connector, started as the launcher starts it from a shell where the variable says off."""
+        cfg, why = cm.load_config(job)
+        self.assertEqual(why, "")
+        self.turns += 1
+        name = "task-%d" % self.turns
+        (Path(cfg["INBOX_DIR"]) / (name + ".txt")).write_text(ta.task_text(name, "hello"), encoding="utf-8")
+        argv = cli.connector_argv(cfg, cfg["ROOT"], 9)
+        at = argv.index("--held")
+        argv = [argv[0], "-c", AS_LAUNCHED % str(self.home), *argv[2:at], *argv[at + 3:], "--once", "1", "--poll", "0.05"]
+        env = cli.child_env(cfg, dict(self.shell, SPARROW_RUNTIME_REPORT="off"))
+        self.assertNotIn(rr.SWITCH, env, "the launcher does not pass it on: the setting must do without")
+        r = subprocess.run(argv, env=env, cwd=cfg["ROOT"], capture_output=True, text=True, timeout=120)
+        self.assertTrue((Path(cfg["RESULTS_DIR"]) / (name + ".txt")).exists(), r.stdout + r.stderr)
+
+    def beats(self, job):
+        """One heartbeat of the bridge as its unit runs it, as its launchd agent does, and as a declared one runs."""
+        cfg, _ = cm.load_config(job)
+        launch, why = cb.launch_env(cfg)
+        self.assertEqual(why, "")
+        envs = []
+        for macos in (False, True):
+            with mock.patch.object(cm, "is_macos", return_value=macos), \
+                    mock.patch.object(cm, "console_script", return_value="/bin/ag2-sparrow"):
+                text, why = cm.render_supervisor(cb.bridge_shape(job), launch)
+                self.assertEqual(why, "")
+                envs.append({**self.shell, **cm.unit_environ(text)})
+        envs.append(cb.seat_child_env(launch, dict(self.shell, SPARROW_RUNTIME_REPORT="off")))
+        for env in envs:
+            self.assertNotIn(rr.SWITCH, env)
+            self.assertEqual(env["AGENT_CONNECT_STATE_DIR"], cfg["BRIDGE_STATE_DIR"])
+            env.update(PYTHONPATH=str(HERE.parents[1]), REMOTE_TASK_URL="https://gw.example/relay",
+                       REMOTE_TASK_TOKEN="made-up")
+            r = subprocess.run([sys.executable, "-c", ONE_BEAT], env=env, capture_output=True, text=True, timeout=120)
+            sent = [json.loads(x[5:]) for x in r.stdout.splitlines() if x.startswith("BEAT ")]
+            self.assertEqual(len(sent), 1, r.stdout + r.stderr)
+            yield sent[0]
+
+    def assert_silent(self, name, job):
+        cfg, _ = cm.load_config(job)
+        for path in Path(cfg["BRIDGE_STATE_DIR"]).rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.ADDRESS.encode(), path.read_bytes(), path.name)
+        for body in self.beats(job):
+            self.assertNotIn(self.ADDRESS, json.dumps(body))
+            self.assertEqual(body["runtime_profile"]["model"], {"id": "unknown", "display_name": "Not reported",
+                                                               "runtime": name})
+            self.assertEqual((body["runtime_profile"]["plan"], body["quota_status"]["windows"]), (None, []))
+
+    def set(self, cli, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["runtime-report", "--agent", AGENT, *argv]), 0)
+        return json.loads(out.getvalue())["on"]
+
+    def test_the_owners_choice_reaches_both_processes_and_outlives_a_restart_and_an_update(self):
+        for name in ("codex", "antigravity"):
+            with self.subTest(name):
+                cli, job, cfg = self.job(name)
+                self.assertTrue(self.set(cli), "on by default")
+                self.turn(cli, job)
+                for body in self.beats(job):
+                    self.assertEqual(body["runtime_profile"]["identity"], {"email": self.ADDRESS})
+                self.assertFalse(self.set(cli, "--set", "off"))
+                self.assert_silent(name, job)
+                self.turn(cli, job)                 # both started again
+                self.assert_silent(name, job)
+                self.install(cli, cfg)              # an update, a repair: no flag
+                self.turn(cli, job)
+                self.assert_silent(name, job)
+                self.assertTrue(self.set(cli, "--set", "on"))
+                self.turn(cli, job)
+                self.assertEqual({(b["runtime_profile"].get("identity") or {}).get("email") for b in self.beats(job)},
+                                 {self.ADDRESS})
+
+    def test_an_install_that_turns_it_off_never_writes_the_address(self):
+        for name in ("codex", "antigravity"):
+            with self.subTest(name):
+                cli, job, cfg = self.job(name)
+                self.install(cli, cfg, "--no-runtime-report")
+                self.turn(cli, job)
+                self.assert_silent(name, job)
+                self.assertIn("off: no model", cb.report_line(cfg))
+                self.install(cli, cfg, "--runtime-report")
+                self.assertIn("on: the model", cb.report_line(cfg))
+
+    def test_a_choice_that_cannot_be_recorded_stops_the_install_and_a_missing_job_the_verb(self):
+        cfg = {"ROOT": str(self.home / "work"), "BRIDGE_STATE_DIR": str(self.home / "file" / "state")}
+        (self.home / "file").write_text("")
+        why = cb.report_choice(mock.Mock(runtime_report="off"), cfg, codex_cli.COMMAND)(cfg["ROOT"])
+        self.assertIn("--runtime-report off could not be recorded", why)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(codex_cli.main(["runtime-report", "--agent", AGENT]), cm.EXIT_UNUSABLE)
+        self.assertIn("error: ", err.getvalue())
 
 
 class AccountSwitch(unittest.TestCase):

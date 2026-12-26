@@ -640,6 +640,13 @@ as it was; what the new server says is held until it has named its account, befo
 Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
 computer; without it the windows stay empty.
 
+The report is on by default and the owner can turn it off per agent (`runtime-report --set off` of the adapter's CLI, or
+`install --no-runtime-report`). The choice is `runtime-report-setting.json` in the same state dir, read by the connector
+and by the bridge at every use; `SPARROW_RUNTIME_REPORT` (`on` or `off`) overrides it in a process that has it. While it
+is off the report holds only the runtime's name, and each beat carries both blocks with nothing in them, because a broker
+keeps the last block it was sent: `runtime_profile` with the model `unknown` ("Not reported"), no plan and no `identity`,
+and `quota_status` with empty `windows`.
+
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
 - **Ack** adds `worker_id` (one lease-holder id per install, `state/relay-lease-worker-id`) and

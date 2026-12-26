@@ -2150,7 +2150,7 @@ class InstallVerifyTest(unittest.TestCase):
         seen = {}
 
         def fake_install(shape, values, root, **kw):
-            seen.update(shape=shape, values=values, root=root)
+            seen.update(shape=shape, values=values, root=root, precheck=kw.get("precheck"))
             return 0
         out = io.StringIO()
         with mock.patch.object(cm, "install", fake_install), contextlib.redirect_stdout(out), \
@@ -2277,6 +2277,15 @@ class InstallVerifyTest(unittest.TestCase):
         self.assertEqual(self.install()[1]["values"]["ALLOW_COLLABORATOR"], "1")
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.install("--allow-collaborator", "--no-allow-collaborator")   # one or the other
+
+    def test_install_hands_on_the_runtime_report_choice_to_be_recorded_before_anything_moves(self):
+        from ag2_sparrow import runtime_report as rr
+        for flags, on in (((), True), (("--no-runtime-report",), False), ((), False), (("--runtime-report",), True)):
+            with self.subTest(flags):
+                rc, seen, out = self.install(*flags)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(seen["precheck"](seen["root"]), "")
+                self.assertEqual(rr.setting(Path(seen["root"] + ".bridge") / "state"), on)
 
     def test_an_agents_own_job_keeps_its_opt_out_on_a_token_reinstall(self):
         # The app's update reinstalls with the agent's token file or --token-stdin: both read the job's own config.

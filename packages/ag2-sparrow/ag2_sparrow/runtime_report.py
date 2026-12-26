@@ -18,9 +18,16 @@ with another's usage. What a connector does not know is null and is left out: ne
 `scope` tells whether usage is still this sign-in's: one address can belong to two workspaces, so an address alone
 never does. It is only compared here, by the connector, and no block carries it. The report holds no token, code or key, and a connector never puts one in. The email is the owner's: the broker
 serves it to the agent's owner alone, as it does every profile's `identity`.
+
+The owner turns it off per agent (`set_on`: the adapter CLI's `runtime-report --set off`, or an install with
+`--no-runtime-report`). The choice is kept in the same dir as `runtime-report-setting.json`, which the connector and the
+bridge each read at every use, so no launcher or service file has to pass it on. While it is off the report is only
+{"v": 1, "runtime", "at", "off": true}, and the bridge sends blocks that name no account, model or usage: a broker keeps
+the last block it was sent, so sending none would leave the old one there.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -32,14 +39,15 @@ from typing import Any, Callable, Optional, Tuple
 
 from . import bounded_file_read, claude_signin_rules as rules
 
-VERSION, FILE = 1, "runtime-report.json"
-SWITCH = "SPARROW_RUNTIME_REPORT"       # `off` (or 0, false, no) turns the report off; on by default
+VERSION, FILE, SETTING = 1, "runtime-report.json", "runtime-report-setting.json"
+SWITCH = "SPARROW_RUNTIME_REPORT"       # over the setting, for a process that has it: _ON or _OFF, else no say
+_ON, _OFF = ("on", "1", "true", "yes"), ("off", "0", "false", "no")
 QUOTA_CAPABILITY, QUOTA_FIELD = "quota_status.v2", "quota_status"
 OK, NOT_LOGGED_IN, TOKEN_EXPIRED = "ok", "not_logged_in", "token_expired"
 STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
 MAX_WINDOWS, LABEL_MAX = 12, 64
 MAX_BYTES = 64 * 1024
-UNKNOWN_MODEL = "unknown"
+UNKNOWN_MODEL, NOT_REPORTED = "unknown", "Not reported"
 AHEAD_S = 60.0
 REFRESH_S = 60.0                    # the same facts told again move the report's time no sooner than this
 QUOTA_MAX_AGE_S = 86400.0           # usage, and the address, last confirmed longer ago than this is not reported
@@ -96,17 +104,25 @@ class Report:
 
     def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
         self.path = Path(str(bridge_state)) / FILE if bridge_state else None
-        if self.path and not enabled():
-            _remove(self.path)          # switched off: nothing is written, and what was written is taken away
-            self.path = None
         self.runtime, self._log, self._clock = runtime, log, clock
         self.held = {"model": None, "plan": None, "email": None, "quota": None, "scope": None, "signin_at": None}
+        if self._off():
+            self._clear()
         kept = _load(self.path) if self.path else {}
         if kept.get("runtime") == runtime:
             self.held.update({k: kept[k] for k in self.held if k in kept})
         elif kept:
             _remove(self.path)          # another runtime's: nothing of it is this one's to carry
         self._at = 0.0
+
+    def _off(self) -> bool:
+        return self.path is not None and self.path.parent.is_dir() and not enabled(self.path.parent)
+
+    def _clear(self) -> None:
+        try:
+            clear(self.path.parent, self.runtime, self._clock())
+        except OSError as e:
+            self._log("runtime report not cleared:", type(e).__name__)
 
     def _tell(self, confirm: bool = False, **changes) -> None:
         """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old.
@@ -120,10 +136,16 @@ class Report:
             self.held["signin_at"] = int(now) if changes.get("email") else None
         if not self.path or not self.path.parent.is_dir():
             return
+        if self._off():
+            self._at = 0.0          # switched on again, the next tell writes
+            self._clear()
+            return
         try:
             from .detached_login import write_private       # POSIX only, and the bridge imports this module anywhere
             write_private(self.path, {"v": VERSION, "runtime": self.runtime, "at": int(now), **self.held})
             self._at = now
+            if self._off():         # switched off while it was written
+                self._clear()
         except Exception as e:  # noqa: BLE001 - advisory: the turn goes on without it
             self._at = 0.0          # the file is behind `held`: the next tell writes it, changed or not
             self._log("runtime report not written:", type(e).__name__)
@@ -190,9 +212,64 @@ def _model_id(value: Any) -> Optional[str]:
     return mid if mid and _MODEL_ID.fullmatch(mid) else None
 
 
-def enabled() -> bool:
-    """Whether the report is on: the default, unless SPARROW_RUNTIME_REPORT says off."""
-    return str(os.environ.get(SWITCH) or "").strip().lower() not in ("off", "0", "false", "no")
+def setting(state_dir) -> bool:
+    """The owner's choice for the agent whose bridge keeps its state in `state_dir`: on unless recorded as off. One that
+    is there and cannot be read counts as off."""
+    data, why = bounded_file_read.read_regular_bytes(os.path.join(str(state_dir), SETTING), MAX_BYTES, follow=False,
+                                                     private=True)
+    if data is None:
+        return not why
+    try:
+        return json.loads(data.decode("utf-8")).get("on") is True
+    except (AttributeError, UnicodeDecodeError, ValueError, RecursionError):
+        return False
+
+
+def enabled(state_dir) -> bool:
+    """Whether the report is on for `state_dir`: SPARROW_RUNTIME_REPORT where it says so, else the setting."""
+    said = str(os.environ.get(SWITCH) or "").strip().lower()
+    return said in _ON or said not in _OFF and setting(state_dir)
+
+
+def _put(path: Path, data: dict) -> None:
+    """`data` at `path`, owner-only, in one step; its own name while it is written, since more than one process does."""
+    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, str(path))
+    finally:
+        _remove(tmp)
+
+
+def clear(state_dir, runtime: str, now: float) -> None:
+    """The report of `state_dir` without anything in it but the runtime's name, half-written copies included."""
+    path = Path(str(state_dir)) / FILE
+    _remove(str(path) + ".tmp")
+    old = _load(path)
+    if not old.get("off") or old["runtime"] != runtime:
+        _put(path, {"v": VERSION, "runtime": runtime, "at": int(now), "off": True})
+
+
+def set_on(state_dir, runtime: str, on: bool) -> None:
+    """Record the owner's choice; off also takes away what was written. Raises OSError when it could not."""
+    folder = Path(str(state_dir))
+    folder.mkdir(parents=True, exist_ok=True)
+    _put(folder / SETTING, {"v": VERSION, "on": bool(on)})
+    if not on:
+        clear(folder, runtime, time.time())
+
+
+def command(state_dir, runtime: str, wanted: "Optional[str]", out=print) -> int:
+    """The adapter CLI's `runtime-report [--set on|off]`: one JSON line, exit 0, or 1 with `error` when not recorded."""
+    problem = ""
+    if wanted:
+        try:
+            set_on(state_dir, runtime, wanted == "on")
+        except OSError as e:
+            problem = "the choice could not be recorded, or the old report not removed (%s)" % type(e).__name__
+    out(json.dumps(dict({"on": setting(state_dir)}, **({"error": problem} if problem else {}))))
+    return 1 if problem else 0
 
 
 def _remove(path) -> None:
@@ -214,6 +291,13 @@ def drop_other_runtimes(state_dir, command: str) -> None:
     kept = _load(path)
     if kept and kept.get("runtime") != runtime_of(command):
         _remove(path)
+
+
+def nothing(runtime: str, now: float) -> Tuple[dict, dict]:
+    """(runtime_profile, quota_status) that replace what a broker holds, naming no account, model, plan or usage."""
+    return ({"v": 1, "reported_at": int(now), "switch_options": [], "plan": None, "workers": [],
+             "model": {"id": UNKNOWN_MODEL, "display_name": NOT_REPORTED, "runtime": runtime}},
+            {"v": 2, "provider": runtime, "status": OK, "checked_at": int(now), "windows": []})
 
 
 def profile(report: dict, now: float) -> Optional[dict]:
@@ -252,7 +336,8 @@ def quota(report: dict, now: float) -> Optional[dict]:
 
 
 class Reader:
-    """The bridge's side: the report in its own state dir. Never raises; (None, None) when there is none."""
+    """The bridge's side: the report in its own state dir. Never raises; (None, None) when there is none, and `nothing`
+    while it is off. A report the connector left, not running since it was turned off, is cleared here."""
 
     def __init__(self, bridge_state: Callable[[], Any], clock: Callable[[], float] = time.time):
         self._state, self._clock = bridge_state, clock
@@ -260,11 +345,13 @@ class Reader:
     def blocks(self) -> Tuple[Optional[dict], Optional[dict]]:
         """(the runtime_profile block, the quota_status block) of one and the same report: read once, so a write that
         lands meanwhile is in both or in neither."""
-        if not enabled():
-            return None, None
         try:
-            report = _load(os.path.join(str(self._state()), FILE))
-            now = self._clock()
+            folder, now = str(self._state()), self._clock()
+            report = _load(os.path.join(folder, FILE))
+            if report and (report.get("off") or not enabled(folder)):
+                with contextlib.suppress(OSError):
+                    clear(folder, report["runtime"], now)
+                return nothing(report["runtime"], now)
             return profile(report, now), quota(report, now)
         except Exception:  # noqa: BLE001 -- advisory; the beat goes out without them
             return None, None
