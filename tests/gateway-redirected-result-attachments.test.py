@@ -54,7 +54,7 @@ AGENT = "@agent:server"
 ROOM = "!asked:server"
 OTHER = "!other:server"
 ROOM_UPLOAD = "/v1/rooms/%21asked%3Aserver/media"
-REFUSAL = "a redirected reply carries no files; ask for it in this room"
+NOT_ATTACHED = "I couldn't attach a file to this message."
 SIGNAL = {"v": 1, "cid": "cid-1", "route_attempt": 1,
           "source_root": "$root:server", "source_room": ROOM}
 
@@ -147,7 +147,7 @@ class RedirectedResultAttachments(unittest.TestCase):
         self.assertEqual(
             body,
             f"[channel: {OTHER}]\nhere is the report\n"
-            f"[attachment not sent: {os.path.basename(fpath)} ({REFUSAL})]",
+            f"{NOT_ATTACHED}",
             "the text still goes where it was sent, and says its file did not")
         self.assertNotIn(os.path.dirname(fpath), body,
                          "the note travels to another room: it names the file, never its folder")
@@ -162,8 +162,8 @@ class RedirectedResultAttachments(unittest.TestCase):
         self.assertEqual(
             post["body"],
             f"[channel: {OTHER}]\ntwo files\n"
-            f"[attachment not sent: {os.path.basename(first)} ({REFUSAL})]\n"
-            f"[attachment not sent: {os.path.basename(second)} ({REFUSAL})]")
+            f"{NOT_ATTACHED}\n"
+            f"{NOT_ATTACHED}")
         self.assertNotIn("thread", post, "a redirected reply asks for no thread in the asking room")
 
     def test_a_redirected_reply_that_is_only_a_file_still_says_so(self):
@@ -173,7 +173,7 @@ class RedirectedResultAttachments(unittest.TestCase):
         self.assertEqual(self._uploads(), [])
         self.assertEqual(
             self._one_post()["body"],
-            f"[channel: {OTHER}]\n\n[attachment not sent: {os.path.basename(fpath)} ({REFUSAL})]")
+            f"[channel: {OTHER}]\n\n{NOT_ATTACHED}")
 
     def test_a_failed_post_and_the_pass_after_it_upload_nothing(self):
         fpath = self._file()
@@ -181,7 +181,7 @@ class RedirectedResultAttachments(unittest.TestCase):
         self.fail_results = True
         self._answer("task-redirect-retry", f"[channel: {OTHER}]\nlater [file: {fpath}]\n")
         self.assertEqual(self._uploads(), [], "the failed pass uploaded nothing")
-        self.assertEqual(self._one_post()["body"].count("[attachment not sent:"), 1)
+        self.assertEqual(self._one_post()["body"].count(NOT_ATTACHED), 1)
         self.assertTrue((self.mod.RESULTS_DIR / "task-redirect-retry.txt").exists(),
                         "a failed POST keeps the result for the next pass")
         self.fail_results = False
@@ -194,7 +194,7 @@ class RedirectedResultAttachments(unittest.TestCase):
         self._task("task-redirect-foreign")
         self._answer("task-redirect-foreign", f"[channel: 1234567890]\nfor elsewhere [file: {fpath}]\n")
         self.assertEqual(self._uploads(), [])
-        self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} ({REFUSAL})]",
+        self.assertIn(NOT_ATTACHED,
                       self._one_post()["body"])
 
     # -- unchanged --------------------------------------------------------- #
@@ -252,7 +252,7 @@ class RedirectedResultAttachments(unittest.TestCase):
                 self._task(f"task-roomless-{n}", room="")
                 self._answer(f"task-roomless-{n}", f"{lead}the report [file: {fpath}]\n")
                 self.assertEqual(self._uploads(), [])
-                self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} (origin room unknown)]",
+                self.assertIn(NOT_ATTACHED,
                               self._one_post()["body"])
 
     def test_a_redirected_reply_with_no_recorded_room_names_no_local_path(self):
@@ -266,8 +266,29 @@ class RedirectedResultAttachments(unittest.TestCase):
         self.assertEqual(
             body,
             f"[channel: {OTHER}]\nthe report\n"
-            f"[attachment not sent: {os.path.basename(fpath)} (origin room unknown)]")
+            f"{NOT_ATTACHED}")
         self.assertNotIn(fpath, body, "the redirected text carries no local path")
+
+    def test_the_name_of_a_file_is_for_the_owner_in_their_own_dm(self):
+        fpath = self._file()
+        name = os.path.basename(fpath)
+        for n, (room, owner_dm, body, tier, want) in enumerate((
+                ("!dm:server", "!dm:server", "the report", "owner", f"I couldn't attach {name}: it is too big."),
+                (ROOM, "!dm:server", "the report", "owner", NOT_ATTACHED),
+                ("!theirs:server", "!dm:server", "the report", "team", NOT_ATTACHED),
+                ("!theirs:server", "!dm:server", "the report", "guest", NOT_ATTACHED),
+                ("!dm:server", "", "the report", "owner", NOT_ATTACHED),
+                ("!dm:server", "!dm:server", f"[channel: {OTHER}]\nthe report", "owner", NOT_ATTACHED))):
+            with self.subTest(room=room, owner_dm=owner_dm, body=body, tier=tier):
+                self.calls.clear()
+                self._task(f"task-name-{n}", room=room)
+                with patch.dict(self.mod._ROUTING, {"owner_dm": owner_dm}), \
+                        patch.object(self.mod, "_guarded_result_body", lambda _t, text, **_k: (text, None)), \
+                        patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
+                    self._answer(f"task-name-{n}", f"{body} [file: {fpath}]\n")
+                said = self._one_post()["body"]
+                self.assertTrue(said.endswith(want), said)
+                self.assertEqual(name in said, want is not NOT_ATTACHED)
 
     def test_a_signal_file_that_is_refused_under_a_redirect_names_no_local_path(self):
         fpath = self._file()
@@ -279,7 +300,7 @@ class RedirectedResultAttachments(unittest.TestCase):
                          f"[channel: {OTHER}]\nthe findings [file: {fpath}]\n")
         body = self._one_post()["body"]
         self.assertIn(
-            f"[attachment not sent: {os.path.basename(fpath)} (refused by the server)]", body)
+            f"{NOT_ATTACHED}", body)
         self.assertNotIn(fpath, body, "the redirected text carries no local path")
 
     def test_a_refused_file_with_no_redirect_is_named_without_its_path(self):
@@ -287,7 +308,7 @@ class RedirectedResultAttachments(unittest.TestCase):
         self._task("task-refused-here")
         with patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
             self._answer("task-refused-here", f"the report [file: {fpath}]\n")
-        self.assertIn(f"[attachment not sent: {os.path.basename(fpath)} (HTTP 413)]", self._one_post()["body"])
+        self.assertIn(NOT_ATTACHED, self._one_post()["body"])
 
     def test_a_signal_task_uploads_on_its_own_lease_whatever_the_body_names(self):
         fpath = self._file()

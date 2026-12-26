@@ -25,6 +25,7 @@ from pathlib import Path
 from unittest import mock
 
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+from _helpers.repo_files import repo_files  # noqa: E402
 
 isolate_os_environ()
 
@@ -253,16 +254,12 @@ class OnlyTheSharedFunctionBuildsSocketPaths(unittest.TestCase):
     def test_the_socket_name_is_spelled_only_in_the_shared_module(self):
         owner = PKG / "ag2_sparrow" / "control_socket.py"
         hits = []
-        for scope in self.SCOPES:
-            for f in (REPO / scope).rglob("*"):
-                if f.suffix not in self.SUFFIXES or "node_modules" in f.parts or f == Path(__file__).resolve():
-                    continue
-                try:
-                    text = f.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                if "sparrowd.sock" in text and f.resolve() != owner:
-                    hits.append(str(f.relative_to(REPO)))
+        for f in repo_files(REPO, *self.SCOPES):
+            if f.suffix not in self.SUFFIXES or f == Path(__file__).resolve():
+                continue
+            text = f.read_text(encoding="utf-8", errors="replace")
+            if "sparrowd.sock" in text and f.resolve() != owner:
+                hits.append(str(f.relative_to(REPO)))
         self.assertEqual(hits, [], "build the control socket path with control_socket_path()")
 
     def test_the_daemon_constructs_its_control_server_only_from_the_shared_function(self):
