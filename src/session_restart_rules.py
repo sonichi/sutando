@@ -50,6 +50,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,7 @@ MAX_GAP_S = 150.0
 SILENT_S = 600.0
 UNREAD_WAIT_S = 300.0
 LIMIT_TIMEOUT_S = 20.0
+COPY_MAX = 4 << 20
 MAX_STARTS = 6
 WINDOW_S = 3600.0
 DAY_S = 86400.0
@@ -377,15 +379,90 @@ def plain_folders(workspace) -> None:
             raise Unusable(f"the workspace's {name} folder is a link")
 
 
+_NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+
+@contextlib.contextmanager
+def _opened(workspace, name: str):
+    """The workspace's own `name` folder, opened once; a link in its place is refused by that open."""
+    path = Path(workspace) / name
+    with contextlib.suppress(FileExistsError):
+        path.mkdir(parents=True)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+    except OSError as e:
+        raise Unusable(f"the workspace's {name} folder is a link or cannot be opened ({e.strerror})") from e
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _files_in(folder: int) -> dict:
+    """{name: bytes} of the folder's own small plain files; links and anything else are left out."""
+    found = {}
+    for name in os.listdir(folder):
+        try:
+            fd = os.open(name, os.O_RDONLY | _NOFOLLOW, dir_fd=folder)
+        except OSError:
+            continue
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > COPY_MAX:
+            os.close(fd)
+            continue
+        with open(fd, "rb") as fh:
+            found[name] = fh.read(COPY_MAX)
+    return found
+
+
+def _put_in(folder: int, name: str, body: bytes) -> None:
+    """Write `name` whole in the opened folder; what stood there, a link included, is replaced."""
+    tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=folder)
+    try:
+        with open(fd, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=folder)
+        raise
+
+
+@contextlib.contextmanager
+def _private_copy(workspace, lock: str):
+    """A copy of the workspace's state for code that works by path. The agent can swap a folder for a
+    link at any moment, so its folders are opened once, and read, locked and written through that."""
+    with _opened(workspace, "state") as state, _opened(workspace, "results") as results, \
+            tempfile.TemporaryDirectory() as mine:
+        held = os.open(lock, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=state)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            before = _files_in(state)
+            for name in ("state", "results"):
+                (Path(mine) / name).mkdir()
+            for name, body in before.items():
+                (Path(mine) / "state" / name).write_bytes(body)
+            yield Path(mine)
+            # The notice goes first: the state says it was queued.
+            for folder, name, old in ((results, "results", {}), (state, "state", before)):
+                for f in sorted((Path(mine) / name).iterdir()):
+                    body = f.read_bytes()
+                    if not f.name.endswith(".lock") and old.get(f.name) != body:
+                        _put_in(folder, f.name, body)
+        finally:
+            os.close(held)
+
+
 def _limit_now(workspace, cwd: Optional[str], seat: Optional[str], now: float) -> Optional[dict]:
     """The engine's own decision about the usage limit. For the core it judges the provider's record
     as its launcher does; for a worker `seat` it reads the hold its monitor keeps."""
     import core_limit_hold as clh
-    plain_folders(workspace)
-    if seat:
-        hold = clh.active_hold(Path(workspace), now, seat)
-        return hold and {"until": hold["until"], "reason": hold.get("reason")}
-    got = clh.launch_gate(Path(workspace), cwd=cwd, now=now)
+    with _private_copy(workspace, clh.hold_lock_name(seat)) as mine:
+        if seat:
+            hold = clh.active_hold(mine, now, seat)
+            return hold and {"until": hold["until"], "reason": hold.get("reason")}
+        got = clh.launch_gate(mine, cwd=cwd, now=now)
     return None if got.launch else {"until": (got.hold or {}).get("until"), "reason": got.line}
 
 
@@ -396,8 +473,9 @@ def usage_limit(workspace, *, cwd: Optional[str] = None, seat: Optional[str] = N
         plain_folders(workspace)
         ask = json.dumps({"workspace": str(workspace), "cwd": cwd, "seat": seat, "now": now})
         code = "import json,sys; import session_restart_rules as r; print(json.dumps(r._limit_now(**json.loads(sys.argv[1]))))"
-        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))
-        with tempfile.TemporaryFile() as out:
+        # The scratch folder is this process's, so it goes even when the check is killed.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryDirectory() as scratch:
+            env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)), TMPDIR=scratch)
             p = subprocess.Popen([sys.executable, "-c", code, ask], stdin=subprocess.DEVNULL, stdout=out,
                                  stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             try:

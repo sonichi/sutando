@@ -1267,11 +1267,20 @@ SWITCH_FILE = "core-signin-switches.json"
 SWITCH_FRESH_S = 30 * 60.0
 
 
+def _lock_name(name: str) -> str:
+    return f".{name}.lock"
+
+
+def hold_lock_name(seat: Optional[str] = None) -> str:
+    """The file in the state folder whose lock guards the core's (or `seat`'s) hold record."""
+    return _lock_name(_hold_file(seat))
+
+
 @contextlib.contextmanager
 def _state_lock(workspace: Path, name: str):
     """Exclusive lock for a read-then-write of state record `name` across processes."""
     import fcntl
-    lock = Path(workspace) / "state" / f".{name}.lock"
+    lock = Path(workspace) / "state" / _lock_name(name)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a+b") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)

@@ -265,13 +265,18 @@ class EngineLimit(Base):
     def test_a_held_lock_on_the_engines_record_ends_in_a_wait_and_blocks_no_stop(self):
         self.provider_says_no()
         lock = clh._state_lock(self.ws, clh._hold_file(None))
-        with lock, mock.patch.object(R, "LIMIT_TIMEOUT_S", 2.0), ThreadPoolExecutor(1) as pool:
+        scratch = self.ws / "tmp"
+        scratch.mkdir()
+        with lock, mock.patch.object(R, "LIMIT_TIMEOUT_S", 2.0), ThreadPoolExecutor(1) as pool, \
+                mock.patch.object(tempfile, "tempdir", str(scratch)), \
+                mock.patch.dict(os.environ, {"TMPDIR": str(scratch)}):
             asked = pool.submit(self.unread, T, "no answer")
             time.sleep(1)
             before = time.monotonic()
             R.stopped(self.dir, "a", T)
             self.assertLess(time.monotonic() - before, 0.5, "the owner's stop goes in while it is asked")
             asked.result(timeout=20)
+        self.assertEqual(list(scratch.iterdir()), [], "a killed check leaves nothing")
         self.assertEqual(self.claim(T + 1)["action"], R.STOP)
 
     def test_a_check_that_fails_is_told_once_and_again_after_it_worked(self):
@@ -295,6 +300,55 @@ class EngineLimit(Base):
             with self.assertRaises(R.Unusable):
                 R.usage_limit(ws)(T)
             self.assertEqual([p.name for p in other.iterdir()], ["quota-state.json"], name)
+
+    def test_folders_swapped_for_links_during_the_check_are_not_followed(self):
+        self.provider_says_no()
+        (self.ws / "results").mkdir()
+        (self.ws / "other").mkdir()
+        real = clh.launch_gate
+
+        def swap(*a, **kw):
+            for name in ("state", "results"):
+                (self.ws / name).rename(self.ws / f"hers-{name}")
+                (self.ws / name).symlink_to(self.ws / "other")
+            return real(*a, **kw)
+        with mock.patch.object(clh, "launch_gate", swap):
+            self.assertGreaterEqual(R._limit_now(self.ws, None, None, T)["until"], T + 500)
+        self.assertEqual(list((self.ws / "other").iterdir()), [])
+        hold = json.loads((self.ws / "hers-state" / "core-limit-hold.json").read_text())
+        self.assertEqual((hold["status"], hold["notice_queued"]), ("held", True))
+        self.assertEqual([p.name for p in (self.ws / "hers-results").iterdir()], [hold["notice"]])
+        with self.assertRaises(R.Unusable):
+            R._limit_now(self.ws, None, None, T)
+        self.assertEqual(list((self.ws / "other").iterdir()), [])
+
+    def test_a_link_in_place_of_a_state_file_is_neither_read_nor_written_through(self):
+        self.provider_says_no()
+        away = self.ws / "away.json"
+        away.write_text(json.dumps({"status": "held", "until": T + 9000, "reason": "not hers"}))
+        (self.ws / "state" / "core-limit-hold.json").symlink_to(away)
+        (self.ws / "state" / "a-folder").mkdir()
+        os.mkfifo(self.ws / "state" / "a-pipe")
+        before = away.read_bytes()
+        self.assertLess(R._limit_now(self.ws, None, None, T)["until"], T + 9000)
+        self.assertEqual(away.read_bytes(), before)
+        self.assertFalse((self.ws / "state" / "core-limit-hold.json").is_symlink())
+        lock = self.ws / "state" / clh.hold_lock_name()
+        lock.unlink()
+        lock.symlink_to(away)
+        with self.assertRaises(OSError):
+            R._limit_now(self.ws, None, None, T)
+
+    def test_a_check_leaves_no_copy_and_no_scrap_behind(self):
+        self.provider_says_no()
+        scratch = self.ws / "tmp"
+        scratch.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(scratch)):
+            R._limit_now(self.ws, None, None, T)
+            R._limit_now(self.ws, None, None, T + 1)
+        self.assertEqual(list(scratch.iterdir()), [])
+        self.assertEqual([p.name for p in (self.ws / "state").iterdir() if p.name.endswith(".tmp")], [])
+        self.assertEqual(len(list((self.ws / "results").iterdir())), 1, "one notice")
 
     def test_a_stop_that_lands_during_the_check_wins(self):
         def limit(now):
