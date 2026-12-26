@@ -53,6 +53,12 @@ class SuiteParts(unittest.TestCase):
                 self.assertEqual(sorted(sum(parts, [])), ALL)
                 self.assertTrue(all(parts), parts)
 
+    def test_a_part_does_not_stand_in_for_the_module_its_suite_is_named_after(self):
+        (self.dir / "big.py").write_text("SIZE = 1\n")
+        (self.dir / "big.test.py").write_text("from big import SIZE\n" + BASE)
+        (self.dir / "big-part2.test.py").write_text(PART)
+        self.assertEqual(sorted(sum(self.ran_in_ci(), [])), ALL)
+
     def test_outside_ci_running_every_file_runs_each_test_once(self):
         for last in (2, 3):
             (self.dir / f"big-part{last}.test.py").write_text(PART)
