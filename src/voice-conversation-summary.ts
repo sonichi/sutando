@@ -6,6 +6,7 @@
  */
 import type { ConversationItem } from 'bodhi-realtime-agent';
 import { resolveCredential } from './credential-resolver.js';
+import { cleanVaultSetEach } from './vault-set-clean.js';
 
 /** The part of bodhi's ConversationContext the summarizer uses. */
 export interface SummarizedContext {
@@ -33,12 +34,11 @@ export interface SummarizerOptions {
 export const SUMMARY_THRESHOLD_TOKENS = 6000;
 export const SUMMARY_KEEP_RECENT = 10;
 
-/** A spoken line as the summary and the work task show it. */
+/** The spoken lines as the summary, the work task and the end-of-call task show them, each cleaned on its own. */
 export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>): string {
-	return items
-		.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content)
-		.map((i) => `${i.role}: ${(i.content ?? '').replace(/\s+/g, ' ').trim()}`)
-		.join('\n');
+	const spoken = items.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim());
+	const cleaned = cleanVaultSetEach(spoken.map((i) => i.content ?? ''));
+	return spoken.map((i, n) => `${i.role}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`).join('\n');
 }
 
 export function createConversationSummarizer(opts: SummarizerOptions) {

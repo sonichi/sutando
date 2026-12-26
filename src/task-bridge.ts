@@ -27,7 +27,7 @@ import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
-import { cleanVaultSet } from './vault-set-clean.js';
+import { cleanVaultSet, cleanVaultSetEach } from './vault-set-clean.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
 	emitTaskProcessed,
@@ -1313,7 +1313,7 @@ export const workTool: ToolDefinition = {
 					spokenBlock =
 						`\n\n--- spoken (the owner's last words, verbatim as transcribed, or as typed into the voice session; the task line ` +
 						`above is the voice model's wording of them — if it adds intent these words do not ` +
-						`carry, ask before acting) ---\n${confineUserContent(spoken.map((t) => `user: ${t}`).join('\n'))}\n`;
+						`carry, ask before acting) ---\n${confineUserContent(cleanVaultSetEach(spoken).map((t) => `user: ${t}`).join('\n'))}\n`;
 				}
 			} catch { /* best effort */ }
 			let contextBlock = '';

@@ -223,6 +223,9 @@ class TheOnePlace(unittest.TestCase):
             done = subprocess.run([sys.executable, str(REPO / "src" / "task_body_guard.py"), "clean-vault"],
                                   input=text.encode(), capture_output=True)
             self.assertEqual((done.returncode, done.stdout.decode()), (0, guard.clean_vault(text)), case)
+        done = subprocess.run([sys.executable, str(REPO / "src" / "task_body_guard.py"), "clean-vault-each"],
+                              input=json.dumps(list(SHAPES.values())).encode(), capture_output=True)
+        self.assertEqual(json.loads(done.stdout), [guard.clean_vault(text) for text in SHAPES.values()])
         self.assertNotEqual(subprocess.run([sys.executable, str(REPO / "src" / "task_body_guard.py")], input=b"",
                                            capture_output=True).returncode, 0)
 

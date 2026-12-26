@@ -18,8 +18,10 @@ process.env.SUTANDO_TELEMETRY = '0';
 delete process.env.SUTANDO_CONVERSATION_DB;
 for (const d of ['tasks', 'results', 'logs', 'data', 'state']) mkdirSync(join(TMP, d), { recursive: true });
 
-const { cleanVaultSet } = await import('../src/vault-set-clean.js');
+const { cleanVaultSet, cleanVaultSetEach } = await import('../src/vault-set-clean.js');
 const bridge = await import('../src/task-bridge.js');
+const { renderItems } = await import('../src/voice-conversation-summary.js');
+const { sessionEndTask, SESSION_END_MAX_CHARS } = await import('../src/voice-session-end.js');
 
 after(() => {
 	bridge.setVoiceTurnsProvider(null);
@@ -99,6 +101,57 @@ describe('every copy the voice session keeps', () => {
 	});
 });
 
+describe('turns that are joined or cut', () => {
+	const DENTIST = 'Please book the dentist';
+	const call = (items: Array<{ role: string; content: string }>) =>
+		({ sessionId: 's', reason: 'user_hangup', startedAt: 0, endedAt: 1, durationMs: 1, turnCount: 1, toolCallCount: 0, items }) as never;
+
+	it('are cleaned one by one, in one run, and only those that name the command', () => {
+		const runs: string[][] = [];
+		const out = cleanVaultSetEach(['hello', LINES[0], '', 'open the vault settings', LINES[1]], (texts) => { runs.push(texts); return texts.map(() => 'cleaned'); });
+		assert.deepEqual(out, ['hello', 'cleaned', '', 'open the vault settings', 'cleaned']);
+		assert.deepEqual(runs, [[LINES[0], LINES[1]]]);
+		assert.deepEqual(cleanVaultSetEach(['hello', 'bye'], () => { throw new Error('called'); }), ['hello', 'bye']);
+		assert.deepEqual(cleanVaultSetEach([...LINES, 'x']), [...LINES.map((line) => cleanVaultSet(line)), 'x'], 'the real cleaner agrees');
+	});
+
+	it('are withheld, only those that name the command, when they cannot be cleaned', () => {
+		for (const broken of [() => { throw new Error('zq'); }, () => [], () => ['a', 'b'], () => [3]] as never[]) {
+			const out = cleanVaultSetEach(['hello', LINES[0]], broken);
+			assert.ok(out[0] === 'hello' && out[1].startsWith('[vault: ') && !out[1].includes('zq'), out[1]);
+		}
+	});
+
+	it('keep no value wherever the end-of-call task is cut', () => {
+		const command = 'vault set KEY zqhunter2 zqtail';
+		// The cut falls on every place from before the command to after its last word.
+		for (let after = SESSION_END_MAX_CHARS - 300; after <= SESSION_END_MAX_CHARS + 10; after += after < SESSION_END_MAX_CHARS - 60 ? 60 : 1) {
+			const { transcript } = sessionEndTask(call([{ role: 'user', content: command }, { role: 'assistant', content: 'x'.repeat(after - 12) }]));
+			assert.ok(!transcript.includes('zq'), transcript.slice(0, 120));
+		}
+	});
+
+	it('keep what is said after the command, to the end-of-call task file', async () => {
+		const items = [{ role: 'user', content: LINES[1] }, { role: 'assistant', content: 'I left that out.' }, { role: 'user', content: DENTIST }];
+		const { summary, transcript } = sessionEndTask(call(items));
+		const { result } = await quietly(() => bridge.submitVoiceSessionEndTask(summary, transcript));
+		const task = readFileSync(join(TMP, 'tasks', `${result}.txt`), 'utf8');
+		assert.ok(task.includes(`user: ${DENTIST}`) && task.includes('I left that out.') && task.includes(COMMAND) && !task.includes('zq'), task);
+	});
+
+	it('keep what is said after the command, in the summary\'s lines and a work task\'s', async () => {
+		const items = [{ role: 'user', content: LINES[1] }, { role: 'user', content: DENTIST }];
+		const lines = renderItems(items);
+		assert.ok(lines.endsWith(`\nuser: ${DENTIST}`) && lines.includes(COMMAND) && !lines.includes('zq'), lines);
+		bridge.setVoiceTurnsProvider(() => items);
+		// eslint-disable-next-line @typescript-eslint/no-explicit-any
+		const { result } = await quietly(() => (bridge.workTool.execute as any)({ task: 'do what I asked' }, null));
+		const task = readFileSync(join(TMP, 'tasks', `${(result as { taskId: string }).taskId}.txt`), 'utf8');
+		assert.equal(task.split(`user: ${DENTIST}`).length - 1, 2, `the spoken words and the turns before: ${task}`);
+		assert.ok(!task.includes('zq'), task);
+	});
+});
+
 describe('a dropped context', () => {
 	it('is cleaned before it is logged, written as a task or handed to the voice session', async () => {
 		const handed: string[] = [];
@@ -118,10 +171,10 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ["const said = cleanVaultSet(item.content || '');", 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
-		for (const kept of ["{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
+		for (const kept of ['const said = cleanVaultSet(item.content);', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
 			"'phone-agent', said,", 'Sutando: ${said}\\n', 'const taskDescription = cleanVaultSet(said);']) {
 			assert.ok(phone.includes(kept), kept);
 		}
