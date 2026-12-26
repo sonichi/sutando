@@ -36,11 +36,14 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 export const FAILED_STARTS_MS = 600_000
 export const FAILED_STARTS_AGAIN_MS = 3 * 3_600_000
 /**
- * So many refusals make a run; of submits that stay open or start no turn, FAILED_STARTS_SURE are enough. One dead turn
- * is: its message isn't sent again, so no second failure would follow, and only a task that still waits is ever told.
+ * So many refusals make a run; of submits that stay open or start no turn, and of turns that die, FAILED_STARTS_SURE
+ * are enough: one can be a passing fault of the server.
  */
 export const FAILED_STARTS = 5
 const FAILED_STARTS_SURE = 2
+/** What a dead turn took is sent again after these waits, the last one as often as it dies: an idle session has no
+ *  later turn that would bring it back. The second try falls before the first notice. */
+export const DEAD_TURN_AGAIN_MS = [60_000, 480_000, 1_800_000]
 const STUCK_TICK_MS = 60_000
 // Every so many ticks it is asked whether anything of the run still waits.
 const STUCK_CHECK_TICKS = 5
@@ -239,6 +242,9 @@ interface Stuck {
   why: string
   names: Set<string>
   told: number
+  /** A dead turn's tasks wait to be sent again, and how often they were. */
+  resending: boolean
+  resent: number
   nextTell: number
   notice: Notice
 }
@@ -429,6 +435,7 @@ export class TaskWatch {
   turnIdle(agentId?: string, how: { reason?: unknown; answer?: unknown } = {}): void {
     if (agentId !== undefined) return
     this.turnRunning = false
+    this.toolsRunning = 0       // a call that was interrupted may never come back to its hook
     // Claude Code 2.1.353 ends a turn as 'completed' with the answer, as 'error' with an empty one (sign-in, credit, rate
     // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
@@ -693,14 +700,31 @@ export class TaskWatch {
   private failedStart(how: Failure, names: readonly string[], why = ''): void {
     if (TOLD_ELSEWHERE_RE.test(why)) return this.brokenOff()
     if (this.stopped) return
-    const run = this.stuck ?? { since: 0, waited: 0, refusals: 0, sure: 0, why: '', names: new Set<string>(), told: 0, nextTell: 0, notice: { name: null } }
+    const run = this.stuck ?? { since: 0, waited: 0, refusals: 0, sure: 0, why: '', names: new Set<string>(), told: 0, nextTell: 0, notice: { name: null }, resending: false, resent: 0 }
     if (how === 'refused') run.refusals++
-    else run.sure += how === 'a turn without a tool call' ? FAILED_STARTS_SURE : 1
+    else run.sure++
+    if (how === 'a turn without a tool call' && !run.resending) detach(this.sendAgain(run))
     run.why = why || run.why
     for (const n of names) run.names.add(n)
     if (this.stuck) return
     this.stuck = run
     detach(this.watchStuck(run))
+  }
+
+  /** After a dead turn: what it took is announced again once the wait is over, if it still waits (stillPending). Not at
+   *  a usage limit, which has a restart of its own, and not when a turn or the end of the run has settled it. */
+  private async sendAgain(run: Stuck): Promise<void> {
+    run.resending = true
+    await this.host.sleep(DEAD_TURN_AGAIN_MS[Math.min(run.resent, DEAD_TURN_AGAIN_MS.length - 1)])
+    while (!this.stopped && this.stuck === run && LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')) await this.host.sleep(STUCK_TICK_MS)
+    run.resending = false
+    if (this.stopped || this.stuck !== run || !this.takenInVain.size) return
+    run.resent++
+    this.note(`sending again what a dead turn took (try ${run.resent}): ${[...this.takenInVain].join(' ')}`)
+    this.noticed.push(...this.takenInVain)
+    this.takenInVain.clear()
+    this.requeueNoticed()
+    await this.deliver()
   }
 
   /**
@@ -786,7 +810,7 @@ export class TaskWatch {
   }
 
   toolEnded(agentId?: string): void {
-    if (agentId === undefined) this.toolsRunning--
+    if (agentId === undefined && this.toolsRunning) this.toolsRunning--
   }
 
   private async tellRunningAgain(): Promise<void> {
