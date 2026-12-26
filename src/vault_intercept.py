@@ -602,7 +602,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
 
         if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            return _failed(grammar.EMPTY)
+            return _refused(grammar.EMPTY)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
         # same: the scanner may have missed it.
         if not is_quoted:
@@ -631,7 +631,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # the refusal rides the normal task to core, channel context intact.
                 print(
                     f"vault: detect-secrets not installed in {sys.executable} — refused "
-                    f"unquoted `vault set {key}` (can't validate). Quote the value to "
+                    f"unquoted `vault set {shown}` (can't validate). Quote the value to "
                     f"store immediately; see the task text for the install command.",
                     flush=True,
                 )
