@@ -498,6 +498,7 @@ class ClaudeRemovedByParts(ClaudeBase):
             self.assertEqual(json.loads(self.read_saved(self.KA)), oauth("fresh"), "the fresh sign-in is kept")
         # Signing in to the other one saves it too; nothing is left to hold.
         cs._keep(self.ws, cs._index(self.ws), self.KA2, cs._identity(ACCT_A2), oauth("fresh-2"))
+        self.answer("a2", ACCT_A2)
         self.assertEqual(self.moved(), (False, 0, []))
         self.assertEqual(set(cs._index(self.ws)), {self.KA, self.KA2, kb})
         self.assertEqual(set(cs.forgotten_signins.read(record)), {self.KPART})
@@ -613,61 +614,87 @@ class ClaudeRemovedByParts(ClaudeBase):
 
 
 class ClaudeUnconfirmedOwner(ClaudeBase):
-    """One email in two organisations, and the desktop's kept identity names the other one. With no profile
-    answer that identity is all there is: nothing is remembered from it, it replaces no expired sign-in, and
-    the next run, with the profile answering, files the sign-in under its own organisation."""
+    """One email in two organisations, and the desktop's kept identity names the other one. When the profile
+    does not confirm the owner (no answer, or the token refused, as an expired one is) that identity is all
+    there is: beside a saved account the copy is left for the next start, nothing is remembered, and no
+    expired sign-in is replaced. A later start that confirms the owner files it under its own organisation."""
 
     ORG_A = {"accountUuid": "0a0a0a0a-aaaa-4aaa-8aaa-0a0a0a0a0a0a", "emailAddress": "a@x.co",
              "organizationUuid": "0b0b0b0b-bbbb-4bbb-8bbb-0b0b0b0b0b0b", "organizationName": "Org A"}
     ORG_B = dict(ORG_A, organizationUuid="0c0c0c0c-cccc-4ccc-8ccc-0c0c0c0c0c0c", organizationName="Org B")
     KA, KB = cs.account_digest(ORG_A), cs.account_digest(ORG_B)
     D = "a" * 16
+    TOKEN = oauth("a")["accessToken"]
 
     def setUp(self):
         super().setUp()
+        self.refused = set()
         cs._keep(self.ws, cs._index(self.ws), self.KB, cs._identity(self.ORG_B), oauth("b"))
         # Org A's sign-in, beside details that still say Org B.
         self.desktop(self.D, "a@x.co", oauth("a"), meta=self.ORG_B)
+
+    def profile(self, access):
+        if access in self.refused:
+            self.asked.append(access)
+            return 401, b'{"error": {"type": "authentication_error"}}'
+        return super().profile(access)
 
     def seen(self):
         path = self.ws.joinpath(*cs.DESKTOP_SEEN)
         return json.loads(path.read_text()) if path.exists() else {}
 
-    def corrected(self):
-        """The next start, the profile answering: Org A's sign-in under Org A, Org B's as it was."""
-        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+    def left_for_the_next_start(self, expired, retire=False):
+        """Two starts with the owner not confirmed: the copy is left and said so, and nothing changes."""
+        for _ in range(2):
+            self.asked.clear()
+            got = cs.import_desktop(self.ws, self.store, retire=retire)
+            self.assertEqual(self.asked, [self.TOKEN], "asked each time: nothing was remembered")
+            self.assertEqual((got["imported"], got["duplicates"], got["forgotten"], got["retired"]), ([], 0, 0, 0))
+            self.assertEqual(got["left"], [{"key": self.D, "why": cs.UNCONFIRMED, "retry": True}])
+            self.assertIn("left for the next start", cs.UNCONFIRMED)
+            self.assertEqual(self.seen(), {})
+            self.assertEqual(set(cs._index(self.ws)), {self.KB})
+            self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"), "Org B's sign-in is as it was")
+            self.assertIs(cs._index(self.ws)[self.KB].get("dead") is True, expired)
+            self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {self.D}, "not retired")
+
+    def confirmed_as_org_a(self, expired):
+        """A later start, the owner confirmed: Org A's sign-in under Org A, Org B's as it was."""
+        self.refused.clear()
+        self.answers[self.TOKEN] = self.ORG_A
         self.asked.clear()
         got = cs.import_desktop(self.ws, self.store)
-        self.assertEqual(self.asked, [oauth("a")["accessToken"]], "asked again")
+        self.assertEqual(self.asked, [self.TOKEN])
         self.assertEqual((len(got["imported"]), got["left"]), (1, []))
         self.assertEqual(set(cs._index(self.ws)), {self.KA, self.KB})
         self.assertEqual(json.loads(self.read_saved(self.KA)), oauth("a"))
         self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"))
-        self.assertEqual(self.seen().get(self.D, {}).get("key"), None, "an added copy is found by its fingerprint")
+        self.assertIs(cs._index(self.ws)[self.KB].get("dead") is True, expired)
 
-    def test_with_the_other_saved_and_working_it_is_not_remembered_or_retired_and_is_corrected_next_start(self):
-        got = cs.import_desktop(self.ws, self.store, retire=True)
-        self.assertEqual((got["imported"], got["duplicates"], got["left"], got["retired"]), ([], 1, [], 0))
-        self.assertEqual(self.seen(), {}, "nothing is remembered from an identity the profile did not confirm")
-        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {self.D}, "not retired")
-        self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"))
-        self.corrected()
+    def test_org_b_working_and_no_answer(self):
+        self.left_for_the_next_start(expired=False, retire=True)
+        self.confirmed_as_org_a(expired=False)
 
-    def test_with_the_other_marked_expired_it_does_not_replace_it_and_is_corrected_next_start(self):
+    def test_org_b_working_and_the_token_refused(self):
+        self.refused.add(self.TOKEN)
+        self.left_for_the_next_start(expired=False, retire=True)
+        self.confirmed_as_org_a(expired=False)
+
+    def test_org_b_expired_and_no_answer(self):
         cs._mark_dead(self.ws, self.KB)
-        for _ in range(2):  # still no answer at a later start: the same
-            got = cs.import_desktop(self.ws, self.store)
-            self.assertEqual((got["imported"], [(x["key"], x["retry"]) for x in got["left"]]), ([], [(self.D, True)]))
-            self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"), "the expired sign-in is not replaced")
-            self.assertIs(cs._index(self.ws)[self.KB].get("dead"), True)
-            self.assertEqual(self.seen(), {})
-        self.corrected()
-        self.assertIs(cs._index(self.ws)[self.KB].get("dead"), True, "Org B is still expired")
+        self.left_for_the_next_start(expired=True)
+        self.confirmed_as_org_a(expired=True)
+
+    def test_org_b_expired_and_the_token_refused(self):
+        cs._mark_dead(self.ws, self.KB)
+        self.refused.add(self.TOKEN)
+        self.left_for_the_next_start(expired=True)
+        self.confirmed_as_org_a(expired=True)
 
     def test_a_confirmed_sign_in_still_replaces_an_expired_one_and_is_remembered(self):
         cs._mark_dead(self.ws, self.KB)
         self.desktop("b" * 16, "a@x.co", oauth("b-new"), meta=self.ORG_B, proven=self.ORG_B)
-        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+        self.answers[self.TOKEN] = self.ORG_A
         got = cs.import_desktop(self.ws, self.store)
         self.assertEqual(len(got["imported"]), 2)
         self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b-new"))
@@ -679,7 +706,7 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
         got = cs.import_desktop(self.ws, self.store)
         self.assertEqual((got["imported"], got["forgotten"]), ([], 1))
         self.assertEqual(self.seen(), {})
-        self.answers[oauth("a")["accessToken"]] = self.ORG_A
+        self.answers[self.TOKEN] = self.ORG_A
         got = cs.import_desktop(self.ws, self.store)
         self.assertEqual((len(got["imported"]), got["forgotten"]), (1, 0))
         self.assertEqual(set(cs._index(self.ws)), {self.KA})

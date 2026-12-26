@@ -955,7 +955,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 # ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
 # Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
 
-UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it did not replace an expired one"
+UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it was left for the next start"
 UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
 
 
@@ -1028,9 +1028,10 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
     A copy of an account the owner removed here (forgotten_signins) is not added again, and counted in
     `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
-    Whose a copy is by the desktop's kept identity alone (no profile answer) is never remembered, retires
-    nothing and never replaces a saved sign-in marked expired (that copy is left with `retry`): that identity
-    may be another organisation's on the same email, and the next run asks the profile again.
+    Whose a copy is by the desktop's kept identity alone (the profile gave no answer, or refused the token,
+    as it does an expired one) is never remembered: that identity may be another organisation's on the same
+    email. Beside an account saved here, working or marked expired, such a copy is left with `retry` and
+    changes nothing; the next run asks the profile again.
     A copy that cannot be told from a removed account (either names only part of one, an email alone) is
     neither added nor counted: it is left with `retry` until the profile says whose it is, or, when what was
     removed named only part, until the owner signs in to that account again.
@@ -1074,16 +1075,15 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 left.append({"key": dkey, "why": "whose sign-in it is could not be told", "retry": True})
                 continue
             entry = accounts.get(key)
-            # Whose it is by the desktop's kept identity alone may be wrong (one email in two organisations):
-            # it is not remembered and retires nothing, so the next run asks the profile again.
-            if entry is not None and entry.get("dead") is not True:
-                duplicates += 1
-                if proven is not None:
-                    moved.append((dkey, key, ""))
-                    seen[dkey] = {"fp": fp, "key": key}
-                continue
+            # Whose it is by the desktop's kept identity alone (no answer, or the token refused) may be wrong,
+            # one email in two organisations: beside a saved account it is left for the next run, unremembered.
             if entry is not None and proven is None:
                 left.append({"key": dkey, "why": UNCONFIRMED, "retry": True})
+                continue
+            if entry is not None and entry.get("dead") is not True:
+                duplicates += 1
+                moved.append((dkey, key, ""))
+                seen[dkey] = {"fp": fp, "key": key}
                 continue
             if entry is None and removed is None:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.path_of(ws, "claude")), "retry": True})
