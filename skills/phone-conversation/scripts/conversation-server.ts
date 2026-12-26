@@ -1595,7 +1595,7 @@ const server = createServer(async (req, res) => {
 			const preVerified = VERIFIED_MEETINGS.has(originalId) || VERIFIED_MEETINGS.has(digits);
 			if (!preVerified) {
 				const taskId = `task-approve-${Date.now()}`;
-				const taskContent = `id: ${taskId}\ntimestamp: ${new Date().toISOString()}\ntask: Sutando joined meeting ${confineUserContent(originalId) || digits} (${platform}) — call SID ${sid}. Ask the user on Telegram whether to enable task delegation for this meeting. If approved, POST to http://localhost:3100/meeting-approve with {"callSid":"${sid}"}. If denied or no response within 2 minutes, do nothing (notes-only mode).\n`;
+				const taskContent = `id: ${taskId}\ntimestamp: ${new Date().toISOString()}\ntask: Sutando joined meeting ${originalId || digits} (${platform}) — call SID ${sid}. Ask the user on Telegram whether to enable task delegation for this meeting. If approved, POST to http://localhost:3100/meeting-approve with {"callSid":"${sid}"}. If denied or no response within 2 minutes, do nothing (notes-only mode).\n`;
 				writeFileSync(join(WORKSPACE_DIR, 'tasks', `${taskId}.txt`), taskContent);
 				console.log(`${ts()} [Meeting] Approval requested: ${taskId}`);
 			} else {
