@@ -1065,7 +1065,7 @@ class Hooks(unittest.TestCase):
         self.assertEqual([p["execution_generation"] for p in fake.posted("/v1/results")], [1])
 
     def test_a_newer_generation_gets_its_own_run_whatever_the_earlier_run_was_doing(self):
-        for state in ("queued", "claimed", "running", "answered"):
+        for state in ("queued", "claimed", "running", "rows-gone", "answered"):
             with self.subTest(state=state):
                 tid = f"task-g1-g2-{state}"
                 fake = self.served_acked(tid)
@@ -1076,6 +1076,10 @@ class Hooks(unittest.TestCase):
                 elif state == "running":
                     with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
                         fh.write(json.dumps({"ts": time.time() + 5, "kind": "working", "task": {"id": tid}}) + "\n")
+                elif state == "rows-gone":              # its rows have left the live log for the day's own file
+                    old = gw._STATE / time.strftime("agent-activity.archive.%Y-%m-%d.jsonl", time.gmtime())
+                    old.write_text(json.dumps({"ts": time.time() + 1, "kind": "working", "task": {"id": tid}}) + "\n")
+                    self.addCleanup(old.unlink)
                 elif state == "answered":
                     self.core_writes(tid, "generation 1's answer")
                 self.reserved(tid, inflight)
@@ -1088,7 +1092,7 @@ class Hooks(unittest.TestCase):
                 if state == "queued":
                     self.assertFalse((gw.TASKS_DIR / f"{tid}.txt").exists(), "the untaken run is withdrawn")
                     self.assertEqual(stops, [])
-                elif state in ("claimed", "running"):
+                elif state in ("claimed", "running", "rows-gone"):
                     self.assertEqual(len(stops), 1, "the core is asked to stop the earlier run")
                 else:
                     self.assertEqual(stops, [], "an answered run has nothing to stop")
