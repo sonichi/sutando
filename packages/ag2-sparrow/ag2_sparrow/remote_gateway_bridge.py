@@ -370,7 +370,7 @@ from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, may_not_write, never_connected, room_refused_sender, surely_not_posted,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
-                                              RESULT_THREAD_FIELD)
+                                              RESULT_THREAD_FIELD, redirected)
 from .result_ready import (identity_of, read_ready_result, read_ready_result_with_identity,
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
@@ -1056,11 +1056,11 @@ def _owner_review_dm(owner: str) -> str:
     # Recorded before the request, so a create that raises waits too; a usable room clears it.
     delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
     _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
-    answer = _req("POST", "/v1/room", {
+    answer = _post_room_op({
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    })
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
         raise RuntimeError("gateway did not return a new private review room")
@@ -1255,8 +1255,7 @@ def _route_withheld_review(path: Path) -> bool:
         if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
             raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
         try:
-            answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
-                          deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
+            answer = _post_room_op(payload)
         except Exception as exc:
             if index == 1 and tried is None and (surely_not_posted(exc) or _review_room_upgraded(exc)):
                 del record["maybe_in_room"]
@@ -1435,15 +1434,19 @@ def _stale_review_write(path: Path, step: str) -> None:
 _DEFINITE_PUBLISH_FAILURES = ("permanent-refusal", "max-attempts", "retry-window-exhausted")
 
 
+def _post_room_op(payload: dict, deadline: "float | None" = None) -> dict:
+    """The one way a message, a card or a change of one goes to a room. Always with a deadline, so that a
+    server that stops in the middle holds nothing up."""
+    return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
+                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
+
+
 def _post_room_message(room: str, body: str, dedupe_key: str, thread_root: "str | None" = None,
                        deadline: "float | None" = None) -> dict:
     """The room-message send for an outbox provider: one /v1/room message POST, done by
-    `deadline` (time.monotonic()). Always one: the request that has none follows a redirect."""
-    return _req("POST", "/v1/room", {"op": "message", "room_id": room, "body": body,
-                                     "dedupe_key": dedupe_key,
-                                     **({"thread_root": thread_root} if thread_root else {})},
-                timeout=_ROOM_POST_TIMEOUT_S,
-                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
+    `deadline` (time.monotonic())."""
+    return _post_room_op({"op": "message", "room_id": room, "body": body, "dedupe_key": dedupe_key,
+                          **({"thread_root": thread_root} if thread_root else {})}, deadline)
 
 
 def _record_release_receipt(item_id: str, event_id: str) -> None:
@@ -1684,10 +1687,7 @@ def _edit_review_card(record: dict) -> "dict | None":
     event_id = str(record.get("dm_event_id") or "")
     if not room.startswith("!") or not event_id.startswith("$"):
         return None
-    answer = _req("POST", "/v1/room", {
-        "op": "edit", "room_id": room, "event_id": event_id,
-        "body": _resolved_review_body(record),
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    answer = _post_room_op({"op": "edit", "room_id": room, "event_id": event_id, "body": _resolved_review_body(record)})
     if (not isinstance(answer, dict) or room_response_refused(answer)
             or not (answer.get("ok") or answer.get("event_id"))):
         return None
@@ -2745,7 +2745,7 @@ def _hitl_sender():
             _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
         _clear_private_hold(what)
-        return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        return _post_room_op(payload)
     return send
 
 
@@ -3797,7 +3797,7 @@ def _reenroll_claim() -> None:
                 # The prod edge 403s urllib's default UA — same contract as _req().
                 headers={"Content-Type": "application/json",
                          "User-Agent": "sutando-gateway-client/1.0"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with gateway_instance.urlopen(req, timeout=20) as r:
                 body = json.loads(r.read() or b"{}")
         code = diagnostics.code_field(body.get("approval_code"), URL) or ""
         if body.get("pending") and code:
@@ -3810,6 +3810,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")
@@ -4439,7 +4442,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             try:
-                opened = urllib.request.urlopen(req, timeout=timeout)
+                opened = gateway_instance.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 _log_filter_page(method, path, e)
                 raise
@@ -4461,7 +4464,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https, _NoRedirectedPost).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, gateway_instance.SameHostRedirects).open(
+                    req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -4523,14 +4527,6 @@ def _whole_reply(path: str, resp, read):
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
-
-
-class _NoRedirectedPost(urllib.request.HTTPRedirectHandler):
-    """urllib follows a redirected POST as a GET. The POST was answered, so an error of that GET says nothing
-    about it: the redirect itself is the answer."""
-
-    def redirect_request(self, req, *args):
-        return super().redirect_request(req, *args) if req.get_method() in ("GET", "HEAD") else None
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -4666,13 +4662,13 @@ def _reload_rotated_token() -> bool:
     """Re-read TOKEN_FILE and swap in a rotated SECRET. True only when a
     usable, DIFFERENT secret was found for the SAME gateway: the TOKEN global
     and the shared _AUTH_HEADERS dict are updated in place, so the poll loop,
-    event channel, and card poster resume with the new bearer without a
+    every room post and the event channel resume with the new bearer without a
     process restart.
 
-    A rotation NEVER moves URL. The long-lived consumers (EventChannel,
-    CardPoster) captured the base URL at construction, so honoring a new URL
+    A rotation NEVER moves URL. The long-lived EventChannel captured the
+    base URL at construction, so honoring a new URL
     here would split the process across gateways — the poller on the new
-    base, SSE + card posts still on the old one, now carrying the freshly
+    base, SSE still on the old one, now carrying the freshly
     rotated bearer to the old endpoint (review P1). Changing gateways is a
     reconfiguration, not a key rotation: refuse it loudly and keep waiting —
     a restart picks the new URL up through the normal import-time parse."""
@@ -6277,7 +6273,7 @@ def _mcp_tool(name: str, arguments: dict, timeout: int = 10) -> dict:
                                    ("Accept", "application/json"), ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
                                    ("User-Agent", "sutando-gateway-client/1.0")):
                     req.add_header(key, value)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with gateway_instance.urlopen(req, timeout=timeout) as resp:
                     rpc = json.loads(resp.read(MCP_REPLY_MAX))
         except urllib.error.HTTPError as exc:
             # The safe diagnostic (an error code, never the body) is read here, the one place the
@@ -10477,6 +10473,8 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
         if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
@@ -14848,8 +14846,7 @@ def _maybe_start_event_channel() -> None:
             from .human_action import HandlerChain
             handler = HandlerChain(claimants + [handler])
         if ha_owner and ha_room:
-            poster = CardPoster(store, URL, _AUTH_HEADERS,
-                                ha_room, log=_log,
+            poster = CardPoster(store, _post_room_op, ha_room, log=_log,
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on
@@ -14889,8 +14886,7 @@ def _start_agent_cards() -> None:
     thread of its own: a card that cannot be posted never touches task delivery."""
     try:
         from .connector_cards import Poster
-        poster = Poster(_STATE, lambda payload: _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S),
-                        log=_log)
+        poster = Poster(_STATE, lambda payload: _post_room_op(payload), log=_log)
     except Exception as e:  # noqa: BLE001 - cards are additive
         _log(f"agent-card: sweep not started: {diagnostics.describe(e)}")
         return
