@@ -7,6 +7,7 @@ that only the loops' own sleep moves. Nothing here reaches a network.
 Run: python3 tests/unsent-message.test.py
 """
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.race import Race
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -17,6 +18,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -2138,41 +2140,60 @@ class Rule(unittest.TestCase):
             os.utime(mark, (time.time() - 601,) * 2)
             self.assertEqual((pr.begin(message, "slack"), pr.begun_by_another(message)), (pr.CUT_OFF, pr.CUT_OFF))
 
-    def test_two_processes_race_for_one_mark_without_links(self):
-        rounds = 150
-        racer = ("import os, sys, time\nsys.path[:0] = sys.argv[3:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
+    def race(self, rounds, wait, limit, hurt=lambda moment, children: None):
+        """Two processes begin the same send, `rounds` times; what each of them was told, round by round."""
+        racer = ("import os, sys, time\nsys.path[:0] = sys.argv[4:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
-                 "root, rounds = Path(sys.argv[1]), int(sys.argv[2])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
+                 "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
                  "for n in range(rounds):\n"
                  "    (root / f'here-{n}-{os.getpid()}').touch()\n"
-                 "    end = time.monotonic() + 30\n"
+                 "    end = time.monotonic() + wait\n"
                  "    while len(list(root.glob(f'here-{n}-*'))) < 2:\n"
-                 "        if time.monotonic() > end: sys.exit(print('the other process did not come within 30 s', flush=True))\n"
+                 "        if time.monotonic() > end: sys.exit(print(f'round {n}: the other process did not come within {wait:g} s', flush=True))\n"
                  "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nsys.stdin.readline()\n")
         with tempfile.TemporaryDirectory() as d:
             for n in range(rounds):
                 (Path(d) / f"task-{n}.txt").write_text("The answer")
-            racers = [subprocess.Popen([sys.executable, "-c", racer, d, str(rounds), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")],
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
-            for r in racers:
-                self.addCleanup(lambda r=r: (r.kill(), r.communicate()))
-                self.assertEqual(r.stdout.readline(), "ready\n")
+            race = Race(self, [[sys.executable, "-c", racer, d, str(rounds), str(wait), str(REPO / "src"),
+                                str(REPO / "packages" / "ag2-sparrow")]] * 2, limit)
+            hurt("started", race.children)
+            race.lines(1, {"ready"})
+            hurt("ready", race.children)
+            race.send("go")
+            said = race.lines(rounds, {pr.BUSY, pr.SENDING})
+            race.send("end")
+            for child in race.children:
+                child.wait(timeout=limit)
+        return said
 
-            def turn(r, n):
-                """What it says of this round; anything else ends the test here, not in a wait."""
-                line = r.stdout.readline().strip()
-                if line not in (pr.BUSY, pr.SENDING):
-                    for other in racers:        # neither writes into the folder that goes now
-                        other.kill()
-                        other.wait()
-                    self.fail(f"round {n}: {line or 'one of the two processes has ended'}")
-                return line
-            for r in racers:
-                r.stdin.write("go\n")
-                r.stdin.flush()
-            said = [[turn(r, n) for n in range(rounds)] for r in racers]
-            for r in racers:
-                r.communicate("end\n", timeout=30)
+    def test_a_race_ends_whatever_becomes_of_one_of_the_two(self):
+        """Within the limit, with a message that says what happened, and with no process left."""
+        for case, at, which, how, why in (
+                ("the first stands still", "ready", 0, signal.SIGSTOP, "process 2 said: round 0: the other process did not come within 1 s"),
+                ("the second stands still", "ready", 1, signal.SIGSTOP, "process 1 said: round 0: the other process did not come within 1 s"),
+                ("one stands still before it is ready", "started", 0, signal.SIGSTOP, "nobody said anything for 5 s"),
+                ("the first is killed before it is ready", "started", 0, signal.SIGKILL, "process 1 ended early"),
+                ("the second is killed before it is ready", "started", 1, signal.SIGKILL, "process 2 ended early"),
+                ("both stand still", "ready", None, signal.SIGSTOP, "nobody said anything for 5 s")):
+            with self.subTest(case):
+                seen = []
+
+                def hurt(moment, children, at=at, which=which, how=how, seen=seen):
+                    seen[:] = children
+                    if moment == at:
+                        for child in children if which is None else [children[which]]:
+                            child.send_signal(how)
+                began = time.monotonic()
+                with self.assertRaises(AssertionError) as failed:
+                    self.race(3, 1, 5, hurt)
+                self.assertLess(time.monotonic() - began, 20)
+                self.assertTrue(str(failed.exception).startswith(why), failed.exception)
+                self.assertIn("process 1 (", str(failed.exception))
+                self.assertIn("process 2 (", str(failed.exception))
+                self.assertEqual([c.poll() is None for c in seen], [False, False])
+
+    def test_two_processes_race_for_one_mark_without_links(self):
+        said = self.race(150, 30, 60)
         self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
         self.assertTrue(all(pr.SENDING in s for s in said), "neither won every round")
 
