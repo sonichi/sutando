@@ -12,7 +12,7 @@ import { findRepoRoot } from './sutando_config.js';
 /** Wider than the command on purpose: what it lets through is read by the one grammar. */
 const NAMES_IT = /vault[^a-z0-9]*set/i;
 const WITHHELD = '[vault: this text named the vault command and could not be cleaned, so it was withheld]';
-const SCRIPT = join(findRepoRoot(dirname(fileURLToPath(import.meta.url))), 'src', 'task_body_guard.py');
+const SCRIPT = join(findRepoRoot(dirname(fileURLToPath(import.meta.url))) ?? process.cwd(), 'src', 'task_body_guard.py');
 
 export type Cleaner = (text: string) => string;
 
