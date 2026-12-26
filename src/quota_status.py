@@ -216,7 +216,7 @@ def figures_at(record: Any, at: float) -> dict:
         return {"five": None, "week": None, "fresh": None}
     five, week = _window(record, "5h"), _window(record, "7d")
     fresh = _freshest_week(record, at)
-    return {"five": (five or {}).get("resets_at"),
+    return {"five": (five or {}).get("resets_at"), "five_used": (five or {}).get("used_pct"),
             "week": dict(week, at=_read_at(record, "7d")) if week else None, "fresh": fresh}
 
 
@@ -260,6 +260,12 @@ def hold_end(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_
     resets = [float(w["resets_at"]) for w in (week, fresh) if w and w["used_pct"] > ceiling
               and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L]
     held = bool(resets)
+    # A used-up 5-hour window with its reset ahead explains the refusal: the week holds only when it is itself at 100%.
+    five = figs.get("five")
+    if held and isinstance(five, (int, float)) and five > L and (figs.get("five_used") or 0) >= 100 and not any(
+            w and w["used_pct"] >= 100 and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L
+            for w in (week, fresh)):
+        held, resets = False, []
     try:
         R, used_up, freed = _report_view(L, figs, record, now, ceiling, cap_s, held)
     except Exception:  # noqa: BLE001 - a damaged record is no report: this account's floor and stored week, nothing else

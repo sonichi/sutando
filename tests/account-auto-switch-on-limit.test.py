@@ -792,12 +792,12 @@ class NearestReset(Base):
     # L is the limit's time (T0 here); the expected numbers are written out, not computed from the code.
     L, CAP, A5, WEEK5 = T0, T0 + 5 * 3600, T0 + 7200, T0 + 5 * 86400
 
-    def _stored(self, which, week=96.0, five=None, week_at=T0 - 600, refused=T0 - 300):
+    def _stored(self, which, week=96.0, five=None, week_at=T0 - 600, refused=T0 - 300, five_used=50.0):
         """`which`'s stored week (a reply's, reset in 5 days), maybe a 5-hour reset, and a refusal."""
         import quota_record as qr
         limits = {"seven_day": {"used_percentage": week, "resets_at": self.WEEK5}}
         if five is not None:
-            limits["five_hour"] = {"used_percentage": 50.0, "resets_at": five}
+            limits["five_hour"] = {"used_percentage": five_used, "resets_at": five}
 
         def build(seed):
             rec = qr.record_from_statusline(seed, {"rate_limits": limits}, week_at, by_reply=True)
@@ -1213,6 +1213,39 @@ class NearestReset(Base):
         out = self.run_limit(now=self.L)
         self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("B")))
         self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.CAP, "five hours: no figure of it was readable")
+
+    def test_an_ordinary_five_hour_limit_with_the_week_above_95_is_named_and_held_to_its_five_hour_reset(self):
+        import quota_record as qr
+        import quota_status as qs
+        soon = self.L + 1800
+        for week, want_end in ((96.0, soon), (100.0, self.WEEK5)):
+            with self.subTest(week=week):
+                self.setUp()
+                self.save("A", "B")
+                self._stored("B", week=week, five=soon, five_used=100.0)
+                at = self.L + 120
+                held = ls.quota_resets(self.ws, [key("B")], at)[1][key("B")]
+                rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
+                self.assertEqual((held, qs.project(rec, now=at)["resumes_at"]), (want_end, want_end))
+
+    def test_the_list_holds_an_ordinary_five_hour_limit_to_its_reset_too_with_a_single_account(self):
+        self.save("A")
+        self._stored("A", week=96.0, five=self.L + 1800, five_used=100.0)
+        self.run_limit(now=self.L)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 1800)
+
+    def test_a_limit_the_week_itself_explains_is_still_held_to_the_weeks_end(self):
+        self.save("A", "B")
+        self._stored("A", week=96.0, five=self.L + 1800, five_used=60.0)       # the 5-hour window is not used up
+        self.assertEqual(self.run_limit(now=self.L)["status"], ls.SWITCHED)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.WEEK5)
+
+    def test_a_report_read_exactly_at_the_limit_does_not_free_the_week(self):
+        self._limit(five=self.A5)
+        self._after("A", self.L, week=90.0)
+        self.assertEqual(self._end(), self.WEEK5)
+        self._after("A", self.L + 1, week=90.0)
+        self.assertEqual(self._end(), self.A5)
 
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
