@@ -173,13 +173,13 @@ class OutageTest(unittest.TestCase):
         path.write_text(body)
         os.utime(path, (self.now, self.now))
 
-    def run_for(self, seconds, inflight=(TID,), step=30.0):
+    def run_for(self, seconds, inflight=(TID,), step=30.0, every_pass=False):
         inflight, end = set(inflight), self.now + seconds
         while self.now < end:
             gw._post_ready_results(inflight)
             self.now += step
             # While every reply waits out a longer pause, cross to the first due one: fifteen minutes at most.
-            due = [at for at in map(self.next_try, inflight) if at]
+            due = [] if every_pass else [at for at in map(self.next_try, inflight) if at]
             if due and min(due) > self.now:
                 self.now = max(self.now, min(min(due), end, self.now - step + 15 * MINUTE))
 
@@ -715,7 +715,7 @@ class OutageTest(unittest.TestCase):
     def test_a_waiting_reply_is_not_logged_every_pass(self):
         self.reply()
         self.server.down = 503
-        self.run_for(12 * HOUR)
+        self.run_for(12 * HOUR, every_pass=True)
         self.assertLess(sum("pending retry" in line for line in self.logs), 20)
 
     def test_a_marker_the_broker_reads_first_stays_first(self):
