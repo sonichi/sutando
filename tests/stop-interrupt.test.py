@@ -906,7 +906,7 @@ class OwnStop(BridgeStop):
         except FileNotFoundError:
             return None
 
-    def halves(self, why, tmux, wait=None):
+    def halves(self, why, tmux):
         """Both halves for a bridge stop with this reason: (the second half's arguments, what it typed)."""
         self.typed = []
         (self.ws / "state" / "stop-interrupts" / TARGET).unlink(missing_ok=True)
@@ -914,13 +914,86 @@ class OwnStop(BridgeStop):
         real = si.interrupt
         with mock.patch.object(si, "interrupt", side_effect=lambda *a, **k: real(*a, run=tmux, log=self.logs.append, **k)), \
                 mock.patch.object(si, "confirm"), mock.patch.object(si, "REPLACED_WAIT_S", 0.0), \
-                mock.patch.object(si, "resume", side_effect=lambda control, target, **k: self.typed.append((control, k["where"]))), \
-                mock.patch.object(si, "wait_for_newer_run", side_effect=wait or si.wait_for_newer_run):
+                mock.patch.object(si, "ROUTED_S", 0.0), \
+                mock.patch.object(si, "resume", side_effect=lambda control, target, **k: self.typed.append((control, k["where"]))):
             self.assertEqual(si.main(argv[2:]), 0)
         return argv
 
+    def cancel(self, target, tmux):
+        """A person's cancel for this run, after the replacement: (Escapes sent, the run whose turn it ended)."""
+        ended = []
+        si.interrupt(target, workspace=self.ws, tasks_dir=self.tasks, run=tmux, log=self.logs.append,
+                     then=lambda sock, where, on, pid: ended.append(on))
+        return len(tmux.escapes()), ended
+
+    def test_a_cancel_for_the_newer_run_stops_the_turn_that_went_on_from_the_earlier_one(self):
+        self.turn()
+        (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
+        self.assertEqual(self.cancel(f"{TARGET}~~2", self.Tmux()), (1, [TARGET]))
+        self.assertEqual(self.mark()["task"], TARGET, "the mark names the run the turn began with, as the Mod knows it")
+
+    def test_a_late_cancel_of_the_earlier_run_stops_the_turn_that_went_on_but_not_the_newer_runs_own(self):
+        self.turn()
+        (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
+        self.halves("stale_execution_generation", self.Tmux())
+        self.assertIn("the turn goes on", self.logs[-1])
+        self.assertEqual(self.cancel(TARGET, self.Tmux()), (1, [TARGET]), "the turn is still that run's")
+        self.turn("P2", prompt=notification(f"{TARGET}~~2.txt"))
+        (self.ws / "state" / "stop-interrupts" / TARGET).unlink()
+        self.assertEqual(self.cancel(TARGET, self.Tmux(turn="P2")), (0, []))
+        self.assertEqual(self.cancel(f"{TARGET}~~2", self.Tmux(turn="P2")), (1, [f"{TARGET}~~2"]))
+
+    def test_a_cancel_for_another_task_or_for_a_run_the_turn_is_past_sends_no_key(self):
+        self.turn()
+        self.assertEqual(self.cancel("task-y~~2", self.Tmux()), (0, []))
+        self.turn(prompt=notification(f"{TARGET}~~2.txt"))
+        self.assertEqual(self.cancel(TARGET, self.Tmux()), (0, []))
+        self.assertIn(f"the turn is on {TARGET}~~2", self.logs[-1])
+        self.turn(prompt=notification("task-x~~zz.txt"))        # no run id at all: only the same name is the same work
+        self.assertEqual(self.cancel("task-x~~3", self.Tmux()), (0, []))
+
+    def test_a_persons_escape_between_our_look_and_our_key_stays_theirs(self):
+        self.turn()
+
+        class Stopped(self.Tmux):
+            def __call__(self, argv):
+                out = super().__call__(argv)
+                if "capture-pane" in argv:
+                    self.pane_text = IDLE               # after this look the person ends the turn; its id stays on the pane
+                return out
+        self.assertEqual(self.cancel(TARGET, Stopped()), (0, []))
+        self.assertIsNone(self.mark())
+
+    def test_a_newer_run_in_another_agents_hands_does_not_keep_the_turn(self):
+        self.turn()
+        (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
+        worker = self.ws / "deliveries" / "w1"
+        worker.mkdir(parents=True)
+        for reason in ("a newer generation of this task runs as its own run", "stale_execution_generation"):
+            for theirs in (False, True):
+                with self.subTest(reason, theirs=theirs):
+                    if theirs:
+                        (worker / f"{TARGET}~~2.txt").write_text("")
+                    tmux = self.Tmux()
+                    self.halves(reason, tmux)
+                    self.assertEqual(len(tmux.escapes()), 1 if theirs else 0)
+                    (worker / f"{TARGET}~~2.txt").unlink(missing_ok=True)
+
+    def test_the_router_gets_a_moment_and_a_pool_that_cannot_be_read_keeps_nothing(self):
+        (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
+        worker = self.ws / "deliveries" / "w1"
+        worker.mkdir(parents=True)
+        routed = lambda s: (worker / f"{TARGET}~~2.txt").write_text("")
+        self.assertIsNone(si.wait_for_newer_run(self.tasks, TARGET, sleep=routed))
+        # A worker's own inbox: only what is in it counts, and what it holds is its own.
+        (worker / f"{TARGET}.accepted").write_text("")
+        self.assertEqual(si.wait_for_newer_run(worker, TARGET, sleep=lambda s: None), f"{TARGET}~~2")
+        with mock.patch.object(si, "worker_holds", side_effect=RuntimeError("cannot list")):
+            self.assertIsNone(si.wait_for_newer_run(self.tasks, TARGET, sleep=lambda s: None))
+
     def test_a_run_the_bridge_replaced_here_keeps_its_turn(self):
         self.turn()
+        (self.tasks / f"{TARGET}~~2.txt").write_text("id: x\n")
         # Written as the bridge writes it for the earlier run (_stop_run).
         tmux = self.Tmux()
         argv = self.halves("a newer generation of this task runs as its own run", tmux)
@@ -937,7 +1010,7 @@ class OwnStop(BridgeStop):
 
     def test_a_stale_run_keeps_its_turn_when_its_newer_run_arrives_in_time_and_is_stopped_when_none_does(self):
         self.turn()
-        for name, kept in ((f"{TARGET}~~2.txt", True), (f"{TARGET}~~2.claimed-core1", True), (f"{TARGET}~~12.assigned-w1", True),
+        for name, kept in ((f"{TARGET}~~2.txt", True), (f"{TARGET}~~2.claimed-core1", False), (f"{TARGET}~~12.assigned-w1", False),
                            (f"{TARGET}x~~2.txt", False), (f"{TARGET}~~zz.txt", False), (None, False)):
             with self.subTest(name):
                 file = self.tasks / name if name else None
@@ -981,10 +1054,10 @@ class OwnStop(BridgeStop):
         self.assertEqual((self.typed, self.mark()), ([], None))
         self.assertIn("the key was not sent", self.logs[-1])
 
-    def resume(self, codes, turn_after=None, answered_after=None):
+    def resume(self, codes, turn_after=None, answered_after=None, tmux=None):
         """resume() against a sender that exits with `codes` in turn; what it was asked, and its verdict."""
         asked, now, self.cleared = [], [0.0], []
-        tmux = self.Tmux()
+        tmux = tmux or self.Tmux()
 
         def send(line, session, runtime, **k):
             if k.get("clear_own"):
@@ -999,7 +1072,7 @@ class OwnStop(BridgeStop):
                 tmux.turn = "P2"
             if answered_after == len(asked):
                 (self.ws / "results" / f"{self.CTL}.txt").write_text("[no-send] cancelled\n")
-        ok = si.resume(self.CTL, TARGET, workspace=self.ws, tasks_dir=self.tasks, sock="/s", where=self.WHERE, send=send, run=tmux,
+        ok = si.resume(self.CTL, TARGET, stopped="P1", workspace=self.ws, tasks_dir=self.tasks, sock="/s", where=self.WHERE, send=send, run=tmux,
                        log=self.logs.append, sleep=sleep, clock=lambda: now[0])
         (self.ws / "results" / f"{self.CTL}.txt").unlink(missing_ok=True)
         return asked, ok, now[0]
@@ -1020,9 +1093,23 @@ class OwnStop(BridgeStop):
             asked, ok, _ = self.resume([5], **stop)
             self.assertEqual((len(asked), ok), (2, True), "somebody went on already")
 
+    def test_a_turn_id_that_cannot_be_read_right_after_the_escape_is_no_new_turn(self):
+        for missing in (None, ""):
+            class Blind(self.Tmux):
+                reads = 0
+
+                def __call__(self, argv):
+                    if argv[-1] == "#{%s}" % si.turns.PANE_OPTION:
+                        self.reads += 1
+                        if self.reads == 1:
+                            return missing
+                    return super().__call__(argv)
+            asked, ok, _ = self.resume([5, 0], tmux=Blind())
+            self.assertEqual((len(asked), ok), (2, True), "typed, and tried again")
+
     def test_a_sender_that_cannot_run_is_tried_again_and_given_up(self):
         now = [0.0]
-        ok = si.resume(self.CTL, TARGET, workspace=self.ws, tasks_dir=self.tasks, sock="/s", where=self.WHERE,
+        ok = si.resume(self.CTL, TARGET, stopped="P1", workspace=self.ws, tasks_dir=self.tasks, sock="/s", where=self.WHERE,
                        send=mock.Mock(side_effect=OSError("no bash")), run=self.Tmux(), log=self.logs.append,
                        sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
         self.assertFalse(ok)

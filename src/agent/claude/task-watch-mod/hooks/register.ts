@@ -518,12 +518,19 @@ export class TaskWatch {
     const pane = (await this.host.run(['printenv', 'TMUX_PANE']))?.trim()
     let last: string | null = null
     for (;;) {
-      const held = this.ann.names()
-      const left = held.length ? await this.stillPending(held.map((n) => `TASK_FILE: ${n}`).join('\n')) : null
       if (over()) return
+      // Taken out before the check, as drain does: what arrives meanwhile is never dropped with what was checked.
+      const held = this.ann.take()
+      const left = held === null ? null : await this.stillPending(held)
+      if (left !== null) this.ann.unshift(left)
+      this.showWaiting()
+      if (over()) return detach(this.deliver())
+      if (left === null && this.ann.count()) {
+        await this.host.sleep(QUEUE_WAIT_MS)
+        continue
+      }
       if (left === null) {
         // Nothing to type: they asked to go on, so no hold is left; the next task that is refused comes back here.
-        this.ann.take()
         this.paused = false
         this.started()
         this.stopSeen = this.askedMidTurn = true
@@ -567,7 +574,8 @@ export class TaskWatch {
       if (mark.sent !== true) continue
       if ((await this.host.run(['rm', file])) === null) return
       // The cancelled task is over: it does not come back with what stopped turns left.
-      for (const n of [...this.takenInVain]) if (n.slice(n.lastIndexOf('/') + 1) === `${mark.task}.txt`) this.takenInVain.delete(n)
+      const task = (id: string) => id.slice(id.lastIndexOf('/') + 1).replace(/\.txt$/, '').replace(/~~\d+$/, '')
+      for (const n of [...this.takenInVain]) if (task(n) === task(`${mark.task}`)) this.takenInVain.delete(n)
       if (this.mainTurns !== turns) return
       this.ownStop = true
       this.note('that turn was stopped by our own Escape, for a cancelled task')

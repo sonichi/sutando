@@ -6847,7 +6847,7 @@ def _settle_current(t) -> None:
     if due(owed) and isinstance(owed.get("id"), str):
         ctl = owed["id"]
         written = _ctl_written(ctl)
-        if written or written is False and _queue_cancel_instruction(tid, str(owed.get("reason")), ctl):
+        if written or written is False and _queue_cancel_instruction(str(owed.get("run") or tid), str(owed.get("reason")), ctl):
             t.put(owed_ctl=None)
     lost = rec.get("dispatch_lost")
     body = lost.get("body") if due(lost) else None
@@ -6929,9 +6929,28 @@ def _closed_why(error: dict) -> str:
     return f"closed on the server ({error.get('error_code')}{f', {reason}' if reason else ''})"
 
 
+def _earlier_run_at_work(tid: str) -> "str | bool | None":
+    """The latest earlier run of this task the core took and has not answered: its turn goes on after a newer
+    run replaced it. False when there is none, None when that cannot be told."""
+    try:
+        base, seq = local_task_protocol.split_run_id(tid)
+    except ValueError:
+        return False
+    for n in range(seq - 1, 0, -1):
+        run = base if n == 1 else f"{base}{local_task_protocol.RUN_SEPARATOR}{n}"
+        answered = _on_disk(RESULTS_DIR / f"{run}.txt")
+        if answered is None:
+            return None
+        if answered or _own_copy_exists(run) or _archived_task_file(run) is not None:
+            continue
+        if _task_pending(run) or task_attempts.last_activity(_STATE, run) is not None:
+            return run
+    return False
+
+
 def _withdraw_closed(t, why: str) -> None:
-    """A task the broker closed leaves the inbox if the core has not taken it up; once taken, the
-    core is asked to stop. Its result is settled by the fence either way, never posted. Its
+    """A task the broker closed leaves the inbox if the core has not taken it up; once taken, or while the core
+    is still on an earlier run of it, the core is asked to stop. Its result is settled by the fence either way, never posted. Its
     `owed_close` marker goes only when that is done, or with the cancel it becomes."""
     tid = _run_tid(t.wire, t.rec)
     answered = _on_disk(RESULTS_DIR / f"{tid}.txt")
@@ -6939,6 +6958,9 @@ def _withdraw_closed(t, why: str) -> None:
         return                                  # cannot be told: its marker stays for the next pass
     if answered or _own_copy_exists(tid):
         t.put(owed_close=None)
+        return
+    earlier = _earlier_run_at_work(tid)
+    if earlier is None:
         return
     queued = [TASKS_DIR / f"{tid}.txt", *TASKS_DIR.glob(f"{glob.escape(tid)}.assigned-*")]
     activity = task_attempts.last_activity(_STATE, tid)
@@ -6954,7 +6976,11 @@ def _withdraw_closed(t, why: str) -> None:
             _log(f"task {tid}: {why}, its task file could not be withdrawn ({diagnostics.describe(e)})")
             break
         _log(f"task {tid}: {why} — its untaken task file was withdrawn")
-        t.put(owed_close=None)
+        ctl = _new_ctl_id()
+        if not earlier:
+            t.put(owed_close=None)
+        elif t.put(owed_close=None, owed_ctl={"id": ctl, "reason": why, "run": earlier}, fence_ctl=ctl):
+            _log(f"task {tid}: {why} — the core is still on {earlier} and is asked to stop")
         return
     if t.rec.get("answer_offered"):
         answered = t.answered_here()

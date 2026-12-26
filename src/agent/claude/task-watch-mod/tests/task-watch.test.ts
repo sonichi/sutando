@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; noTmux?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; noTmux?: boolean } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -163,6 +163,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (argv[1] === '/repo/src/task_disposition.py') {
         const name = argv[argv.length - 1]
         checks.push(name)
+        if (opts.checkDelay) await clock.sleep(opts.checkDelay)
         const word = name in dispositions ? dispositions[name] : 'pending'
         return word === null ? null : `${word}\n`
       }
@@ -787,6 +788,42 @@ test('the Stop shows only at the first refusal, after the person typed into the 
   await h.clock.advance(60_000)
   expect(h.attempts.length).toBe(1)
   expect(h.typed).toEqual(['TASK_FILE: task-1.txt'])
+})
+
+test('a task that arrives while the answered ones are being checked is announced, not dropped with them', async () => {
+  for (const line of ['TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n', 'TASK_FILE: task-2.txt\n']) {
+    const h = setup({ dropSubmits: 1, checkDelay: 4_000 })
+    await h.clock.advance(0)
+    h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(6_000)
+    h.w.promptSubmitted('task-notification')
+    h.w.turnStart(undefined, 'a background command ended')
+    h.w.promptSubmitted('composer')
+    h.dispositions['task-1.txt'] = 'answered'
+    h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+    void h.w.flush()
+    await h.clock.advance(5_900)                       // the check of task-1 ends at 6 s
+    h.children[0].out(line)
+    await h.clock.advance(60_000)
+    expect(h.typed).toEqual(['TASK_FILE: task-2.txt'])
+  }
+})
+
+test('the person types again while the check runs: what it held goes out after their turn', async () => {
+  const h = setup({ dropSubmits: 1, checkDelay: 4_000 })
+  await h.clock.advance(0)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(6_000)
+  h.w.promptSubmitted('task-notification')
+  h.w.turnStart(undefined, 'a background command ended')
+  h.w.promptSubmitted('composer')
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'ok' })
+  void h.w.flush()
+  await h.clock.advance(3_000)
+  personResumes(h)
+  await h.clock.advance(60_000)
+  expect(h.typed).toEqual([])
+  expect(taskNames(h.submitted.join('\n'))).toEqual(['task-1.txt'])
 })
 
 test('the refusal arrives while that turn still runs and ends a second later: one line is typed, not two', async () => {

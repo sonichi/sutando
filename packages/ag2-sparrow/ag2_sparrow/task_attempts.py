@@ -88,9 +88,9 @@ RERUN_RULES = {
         "message already answered. The earlier attempt's answer was never delivered (the broker "
         "refused it as late), so nobody has seen it. If you worked on it earlier in this session, use what "
         "you found, check what is already done, do what is missing, and repeat nothing with an effect "
-        "outside (a message, a push, a payment); if not, do the task from the start. Either way write a "
-        "full answer to this task's result file; do not end it with `[no-send]` because it was answered "
-        "before."),
+        "outside (a message, a push, a payment); if not, do the task from the start. If you can't tell, "
+        "first check what is already there. Either way write a full answer to this task's result file; do "
+        "not end it with `[no-send]` because it was answered before."),
     "posted_in_room": (
         "This is a NEW generation of this task, re-issued by the broker; it is NOT a redelivery. The "
         "earlier attempt's result was never delivered, but the messages it sent with "
