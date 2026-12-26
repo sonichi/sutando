@@ -291,16 +291,24 @@ def _provisioned(args, ws: Path, out: dict, wid: str) -> int:
     return 0 if started else 1
 
 
+def _start_flags(args) -> list:
+    """The flags about starting the lane, as they were given, for a command that is run again."""
+    return ([*(["--no-start"] if args.no_start else []), *(["--repo", str(args.repo)] if args.repo else []),
+             *(["--logs-dir", str(args.logs_dir)] if args.logs_dir else [])])
+
+
 def cmd_provision_wait(args, ws: Path) -> int:
     wid = live_worker(ws, args.worker)
     return _provisioned(args, ws, pool_provision.provision(
         wid, args.operation_id, args.name, display_name=args.display_name or "", role=args.role or "",
-        timeout=args.timeout, workspace=ws, lane=args.lane, say=lambda text: print(text, file=sys.stderr, flush=True)), wid)
+        timeout=args.timeout, workspace=ws, lane=args.lane, say=lambda text: print(text, file=sys.stderr, flush=True),
+        flags=_start_flags(args)), wid)
 
 
 def cmd_provision_finish(args, ws: Path) -> int:
     wid = live_worker(ws, args.worker)
-    return _provisioned(args, ws, pool_provision.finish(wid, args.claim_id, args.agent_id, workspace=ws, lane=args.lane), wid)
+    return _provisioned(args, ws, pool_provision.finish(wid, args.claim_id, args.agent_id, workspace=ws, lane=args.lane,
+                                                           flags=_start_flags(args)), wid)
 
 
 def cmd_provision_abort(args, ws: Path) -> int:

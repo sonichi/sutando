@@ -24,6 +24,7 @@ import time
 from . import diagnostics
 from .chat_secret_filter import filter_chat_secrets
 from .local_task_protocol import local_time_value
+from .vault_set_grammar import redact_vault_commands
 
 MEANINGFUL_TYPES = frozenset({
     "message.created", "message.edited", "reaction.added",
@@ -131,7 +132,7 @@ class TaskifyHandler:
             text = str(content.get("body") or content.get("text") or "")
             # Redact BEFORE the 120-char cut: truncating first can split a token
             # so no pattern matches it, persisting a recognisable partial secret.
-            text = filter_chat_secrets(text).text if text else ""
+            text = filter_chat_secrets(redact_vault_commands(text)).text if text else ""
             text = text.splitlines()[0][:120] if text else ""
             summaries.append(f"- [{ev.get('type')}] {ev.get('actor_id') or '?'}"
                              + (f": {text}" if text else ""))
