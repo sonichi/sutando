@@ -144,7 +144,7 @@ if read("claude-exit-on-exit", ""):
         line = line.lstrip("\x1b")
         # The line leaves the box, and the output goes on below its footer.
         print("\x1b[1A\x1b[%dG\x1b[K\x1b[3B" % (len(read("claude-prompt", "\u276f ")) + 1), end="\r", flush=True)
-        if line.strip() == "/exit":
+        if line.strip() == "/exit" and read("claude-exit-on-exit", "") != "deaf":
             break
         if line.startswith("/model ") and read("claude-model-asks", "") and not read("claude-model-asked", ""):
             open(os.path.join(home, "claude-model-asked"), "w").write(line.strip())

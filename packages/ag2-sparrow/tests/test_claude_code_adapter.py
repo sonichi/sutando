@@ -1881,6 +1881,9 @@ class LauncherTmux(ConnectBase):
         self.assertTrue(ok, problem)
         return lc, lc.record()
 
+    def shows_its_box(self, lc, rec):
+        self.assertTrue(wait_for(lambda: lc.box_is_empty(rec["generation"]), 30), "the stand-in never drew its input box")
+
     def witness(self, rec, session_id=SESSION_ID, generation=None):
         records.write_progress(str(self.work), lambda r: dict(r, session_id=session_id,
                                                             generation=generation or rec["consumer"]))
@@ -1923,7 +1926,7 @@ class LauncherTmux(ConnectBase):
             for _ in range(2):
                 lc, rec = self.created()
                 self.assertEqual(lc.tm.tmux, str(link))
-                self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+                self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "this stand-in draws no input box")
                 self.assertIs(lc.tm.has_session(), False)
                 self.assertTrue(wait_for(lambda: task_io.occupancy(str(self.work)) == "free", 15))
         finally:
@@ -1988,7 +1991,9 @@ class LauncherTmux(ConnectBase):
                          "a pane whose title is not the recorded token is not adopted")
 
     def test_stop_sends_exit_then_kills_the_session_through_the_fence_and_frees_the_root(self):
+        (self.home / "claude-exit-on-exit").write_text("deaf")       # it takes /exit, and stays
         lc, rec = self.created()
+        self.shows_its_box(lc, rec)
         seen = []
         real = lc.fenced
 
@@ -1997,7 +2002,7 @@ class LauncherTmux(ConnectBase):
             if "/exit" in action:   # copy-mode -q, then the keys, in the one fenced command
                 seen.append((rc, self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout))
             return rc
-        with mock.patch.object(lc, "fenced", fenced):
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 1.0):
             self.assertEqual(lc.stop_session(rec, "test"), "stopped")
         self.assertEqual(seen[0][0], 0)
         self.assertIn("/exit", seen[0][1], "/exit reached the pane")
@@ -2018,7 +2023,7 @@ class LauncherTmux(ConnectBase):
             return real(gen, title, action)
         started = time.monotonic()
         with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 60):
-            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+            self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN)
         self.assertLess(time.monotonic() - started, 60, "no wait for an /exit that was not sent")
         self.assertNotIn("/exit", seen[0])
         self.assertIs(lc.tm.has_session(), False)
@@ -2073,6 +2078,7 @@ class LauncherTmux(ConnectBase):
         (self.home / "claude-exit-on-exit").write_text("1")
         lc, rec = self.created()
         pane = rec["generation"]["pane_id"]
+        self.shows_its_box(lc, rec)
         self.tmux("copy-mode", "-t", pane)
         self.assertEqual(self.tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}").stdout.strip(), "1")
         self.assertEqual(lc.stop_session(rec, "test"), "stopped")
@@ -2091,7 +2097,7 @@ class LauncherTmux(ConnectBase):
             if action.startswith("kill-session"):
                 kills.append(rc)
             return rc
-        wait_for(lambda: launcher.composer_text(lc.tm.capture(rec["generation"]["pane_id"], styled=True)) == "")
+        self.shows_its_box(lc, rec)
         with mock.patch.object(lc, "fenced", fenced):
             self.assertEqual(lc.stop_session(rec, "test"), "stopped")
         self.assertEqual(len(kills), 1)
@@ -2116,6 +2122,7 @@ class LauncherTmux(ConnectBase):
         card.register_install(store_root, lc.opaque, lc.root, lc.supervisor_lock)
         lc._with_record(lambda r: dict(r, stall=STALL))
         lc.raise_card(lc.record(), card.KIND_STALL, STALL["checks"])
+        self.shows_its_box(lc, rec)
         self.assertEqual(accepter.local_stop(_dirs.state_dir(), lc.opaque, log=lambda *a: None), "applied")
         after = lc.apply_effects(lc.record())
         self.assertEqual((after["effect"]["outcome"], after["generation"]), ("stopped", None),
@@ -2139,7 +2146,8 @@ class LauncherTmux(ConnectBase):
 
     def test_a_same_name_replacement_with_the_same_start_command_survives_both_fenced_actions(self):
         """ABA: the recorded tuple's server dies; a new server answers the same socket with the same
-        session name and the very start command (the nonce too). /exit and kill-session both refuse."""
+        session name and the very start command (the nonce too). No /exit goes where no input box
+        is seen, and kill-session refuses."""
         lc, rec = self.created()
         gen = rec["generation"]
         self.kill_server()
@@ -2154,7 +2162,7 @@ class LauncherTmux(ConnectBase):
         fields = wait_for(lambda: lc.tm.pane_fields(gen["pane_id"]), 5)
         self.assertEqual(fields["start_command"], gen["start_command"], "the replacement carries the same nonce")
         self.tmux("select-pane", "-t", gen["pane_id"], "-T", rec["title_token"])   # and even the recorded title
-        self.assertEqual(lc.stop_session(rec, "test"), "cancelled: the tuple changed before /exit; nothing sent")
+        self.assertEqual(lc.stop_session(rec, "test"), "cancelled: the tuple changed before kill-session; nothing sent")
         self.assertEqual(lc.fenced(gen, rec["title_token"], "kill-session -t %s" % tmux_pane_keys.tmux_quote(gen["session_id"])),
                          tmux_pane_keys.WITHHELD)
         self.assertIs(lc.tm.has_session(), True, "the replacement survives both paths")
@@ -2181,7 +2189,7 @@ class LauncherTmux(ConnectBase):
         lc, rec = self.created()
         self.assertNotIn("#{pane_id}", rec["generation"]["start_command"])
         self.assertEqual(task_io.lock_holder(str(hostile))["pid"], rec["consumer"]["pid"])
-        self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "this stand-in draws no input box")
 
     def test_uninstall_stops_the_session_its_dead_launcher_left_then_removes_the_config_last(self):
         lc, rec = self.created()
