@@ -444,7 +444,7 @@ class Entry(unittest.TestCase):
         once, found = gw._cleaned_served_fields(served)
         self.assertNotEqual(once['sender_name'], 'vault set K V')
         self.assertTrue(once['sender_name'].startswith('vault set K ['), once['sender_name'])
-        self.assertIn('vault-set command', found)
+        self.assertIn('vault command', found)
         self.assertEqual(gw._cleaned_served_fields(once), (once, []), 'a second pass finds and changes nothing')
         saved = gw._cleaned_for_reserve(once)[0]
         self.assertEqual({k: saved[k] for k in ('sender_name', 'room_name', 'made_up_note')},

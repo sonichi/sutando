@@ -272,7 +272,7 @@ class TestSingleVaultSet(unittest.TestCase):
         with _mock_store():
             value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
             result = intercept_vault_commands(
-                f"hey set this: vault set APOLLO_KEY {value} and use it for the integration"
+                f'hey set this: vault set APOLLO_KEY {value}\nand use it for the integration'
             )
         self.assertIn("[STORED-IN-KEYCHAIN]", result.text)
         self.assertNotIn(value, result.text)
@@ -280,7 +280,9 @@ class TestSingleVaultSet(unittest.TestCase):
 
 
 class TestUnrecognizedValueFailsClosed(unittest.TestCase):
-    """#2074: an unquoted value the FP guard doesn't recognize must not leak
+    """A name is said back only when it is all capitals: another may be the value typed in its place.
+
+    #2074: an unquoted value the FP guard doesn't recognize must not leak
     to disk just because scan_secrets() missed it — only genuine prose (a
     key that fullmatches a single plain lowercase word) should still pass
     through untouched.
@@ -378,35 +380,35 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         result = intercept_vault_commands(f"vault set pr_triage_activity_secret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["pr_triage_activity_secret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_pascal_case_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set PrTriageActivitySecret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["PrTriageActivitySecret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_camel_case_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set prTriageActivitySecret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["prTriageActivitySecret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_dash_separated_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set SOME-KEY {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["SOME-KEY"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_lowercase_dash_separated_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set some-key {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["some-key"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_dotted_lowercase_key_not_leaked(self):
         # qingyun-wu round 2 repro: an all-lowercase key with punctuation
@@ -416,35 +418,35 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         result = intercept_vault_commands(f"vault set apikey.vault {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["apikey.vault"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_slash_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set apikey/vault {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["apikey/vault"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_colon_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set user:id {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["user:id"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_plus_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set token+name {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["token+name"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_at_prefixed_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set @token {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["@token"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_does_not_call_subprocess_when_unrecognized(self):
         # Fail-closed must mean "never even attempt to store" — no Keychain
@@ -464,11 +466,11 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         self.assertEqual(result.stored, [])
         self.assertEqual(result.failed, [])
 
-    def test_lowercase_key_bare_word_value_unchanged(self):
-        msg = "vault set thing works"
-        result = intercept_vault_commands(msg)
-        self.assertEqual(result.text, msg)
-        self.assertEqual(result.failed, [])
+    def test_a_line_that_opens_with_the_command_is_never_prose(self):
+        # Only a sentence that mentions the command inside a line is left alone (vault_set_grammar).
+        result = intercept_vault_commands("vault set thing works")
+        self.assertNotIn("works", result.text)
+        self.assertEqual(result.failed, ["[name]"])
 
 
 class TestMultipleVaultSets(unittest.TestCase):
@@ -483,11 +485,11 @@ class TestMultipleVaultSets(unittest.TestCase):
         self.assertEqual(sorted(result.stored), ["KEY1", "KEY2"])
         self.assertEqual(result.text.count("[STORED-IN-KEYCHAIN]"), 2)
 
-    def test_three_commands_inline(self):
+    def test_three_commands_on_their_own_lines(self):
         v1 = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
         v2 = "ghp_" + "x" * 36
         v3 = "AKIA" + "B"*16  # AWS Access Key shape
-        msg = f"vault set A {v1} vault set B {v2} vault set C {v3}"
+        msg = f"vault set A {v1}\nvault set B {v2}\nvault set C {v3}"
         with _mock_store():
             result = intercept_vault_commands(msg)
         self.assertEqual(sorted(result.stored), ["A", "B", "C"])
@@ -577,7 +579,7 @@ class TestRedactVaultCommands(unittest.TestCase):
 
     def test_vault_set_redacted(self):
         result = redact_vault_commands("vault set SECRET mysecret")
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
         self.assertNotIn("mysecret", result)
 
     def test_does_not_call_subprocess(self):
@@ -588,14 +590,14 @@ class TestRedactVaultCommands(unittest.TestCase):
     def test_multiple_commands_redacted(self):
         msg = "vault set A x\nvault set B y"
         result = redact_vault_commands(msg)
-        self.assertEqual(result.count("[vault: non-owner tier — ignored]"), 2)
+        self.assertEqual(result, "vault set A [vault: non-owner tier — ignored, with everything after it]")
         self.assertNotIn(" x", result)
         self.assertNotIn(" y", result)
 
     def test_quoted_value_redacted(self):
         result = redact_vault_commands('vault set KEY "secret value"')
         self.assertNotIn("secret", result)
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
 
 
 class TestErrorHandling(unittest.TestCase):
