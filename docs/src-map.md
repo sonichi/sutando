@@ -175,6 +175,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`install-sutando-app-launchd.sh`** — Install / uninstall / check the launchd-supervised Sutando.app job.
 - **`issued_cards.py`** — The agent panel cards this agent itself posted, so a card click counts only as an answer to one of them.
 - **`keychain_service.py`** — Shared macOS Keychain resolution for Claude Code CLI credentials.
+- **`keychain_status.py`** — Whether the default macOS keychain is locked, asked without waiting and without a dialog.
 - **`keychain_stdin.py`** — One `security -i` line that writes a Keychain item, so the secret travels on stdin and never on an argv.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.

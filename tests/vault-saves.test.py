@@ -30,6 +30,7 @@ _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 Box, vault, fake_security, KEY = _mod.Box, _mod.vault, _mod.fake_security, _mod.KEY
 
+import keychain_status
 import vault_saves
 
 CLI = REPO / "skills" / "secret-vault" / "secret-vault.py"
@@ -585,6 +586,96 @@ class Unread(Requests):
         with mock.patch.object(vault, "_take_writer_locks", side_effect=OSError("x")):
             self.assertEqual(vault_saves.check(KEY, A, "none")[:2], (0, "unknown"))
             self.assertEqual(vault_saves.save(KEY, A, "none", NEW)[:2], (11, ""))
+
+
+class LockedKeychain(Requests):
+    """`locked`: asked before anything is started, so nothing waits and nothing was tried."""
+
+    def asked(self, *answers):
+        """keychain_status.locked with these answers in turn; the last one stays."""
+        left = list(answers)
+        return mock.patch.object(keychain_status, "locked", lambda: left.pop(0) if len(left) > 1 else left[0])
+
+    def runs(self):
+        return (self.store / "argv.log").read_text()
+
+    def test_every_command_says_so_and_starts_nothing(self):
+        self.ask("set", A, "none", value=OLD)
+        before, kept = self.runs(), self.saves()
+        with self.asked(True):
+            for act in (lambda: vault_saves.save(KEY, B, A, NEW), lambda: vault_saves.remove(KEY, B, A),
+                        lambda: vault_saves.check(KEY, B, A), lambda: vault_saves.current(KEY)):
+                self.assertEqual(act(), (15, "locked", "the keychain is locked"))
+        self.assertEqual((self.runs(), self.saves(), self.held()), (before, kept, OLD), "nothing asked, noted or closed")
+        self.assertEqual(self.ask("set", B, A, value=NEW), (0, "saved"), "the same request may be sent again")
+
+    def test_locked_while_it_waited_for_the_writer_lock(self):
+        self.ask("set", A, "none", value=OLD)
+        before = self.runs()
+        for act in (lambda: vault_saves.save(KEY, B, A, NEW), lambda: vault_saves.check(KEY, B, A)):
+            with self.asked(False, True):
+                self.assertEqual(act()[:2], (15, "locked"))
+        self.assertEqual(self.runs(), before)
+
+    def test_locked_just_before_the_write(self):
+        self.ask("set", A, "none", value=OLD)
+        for act in (lambda: vault_saves.save(KEY, B, A, NEW), lambda: vault_saves.remove(KEY, C, A)):
+            with self.asked(False, False, True):
+                self.assertEqual(act()[:2], (15, "locked"))
+            self.assertEqual((self.saves()["unsettled"], self.held()), ({}, OLD))
+        self.assertEqual(self.ask("check", B, A), (0, "unchanged"))
+
+    def test_locked_just_after_the_write_is_unknown(self):
+        self.ask("set", A, "none", value=OLD)
+        with self.asked(False, False, False, True):
+            self.assertEqual(vault_saves.save(KEY, B, A, NEW)[:2], (12, "unknown"))
+            self.assertEqual(vault_saves.check(KEY, B, A)[:2], (15, "locked"))
+        self.assertEqual(self.ask("check", B, A), (0, "saved"))
+
+    def test_the_plain_commands_say_nothing_was_written(self):
+        vault.set_vault_key(KEY, OLD)
+        before, index = self.runs(), self.index.read_bytes()
+        with self.asked(True):
+            for act in (lambda: vault.set_vault_key(KEY, NEW), lambda: vault.delete_vault_key(KEY)):
+                with self.assertRaisesRegex(vault.NotWritten, "^vault_keychain_locked: .*nothing was written$"):
+                    act()
+            told = vault.intercept_vault_commands(f'vault set {KEY} "{NEW}"')
+        self.assertEqual((told.failed, told.stored, told.unsure), ([KEY], [], []))
+        self.assertNotIn(NEW, told.text)
+        self.assertEqual((self.runs(), self.index.read_bytes(), self.held()), (before, index, OLD))
+
+
+class KeychainStatus(unittest.TestCase):
+    """keychain_status over a made-up Security.framework."""
+
+    def says(self, copy=0, get=0, bits=0, wait=0.0, ref=1):
+        def default(out):
+            out._obj.value = ref
+            return copy
+
+        def status(ref, out):
+            time.sleep(wait)
+            out._obj.value = bits
+            return get
+        library = mock.Mock(SecKeychainCopyDefault=default, SecKeychainGetStatus=status)
+        with mock.patch.object(keychain_status.sys, "platform", "darwin"), \
+                mock.patch.object(keychain_status.ctypes, "CDLL", return_value=library), \
+                mock.patch.object(keychain_status, "_WAIT_S", 0.3):
+            return keychain_status.locked()
+
+    def test_only_a_clear_answer_is_a_lock(self):
+        self.assertTrue(self.says(bits=2))
+        self.assertTrue(self.says(bits=0))
+        self.assertFalse(self.says(bits=7))
+        self.assertFalse(self.says(copy=-25307))
+        self.assertFalse(self.says(get=-25294))
+        self.assertFalse(self.says(bits=2, ref=None), "no keychain, though the call says yes")
+        self.assertFalse(self.says(bits=2, wait=1.0), "no answer in time")
+        with mock.patch.object(keychain_status.sys, "platform", "darwin"), \
+                mock.patch.object(keychain_status.ctypes, "CDLL", side_effect=OSError("no such library")):
+            self.assertFalse(keychain_status.locked())
+        with mock.patch.object(keychain_status.sys, "platform", "linux"):
+            self.assertFalse(keychain_status.locked())
 
 
 class UsedIds(Requests):

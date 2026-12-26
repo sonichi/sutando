@@ -48,6 +48,7 @@ import threading
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+import keychain_status
 import keychain_stdin
 import vault_set_grammar as grammar
 from vault_set_grammar import Command, ToTheEnd, replace_commands
@@ -148,6 +149,12 @@ _FINGERPRINT_KEY_RE = re.compile(r"[0-9a-f]{64}")
 
 class NotWritten(RuntimeError):
     """A Keychain write that could not be started, or that reading back shows did not take effect."""
+
+
+class KeychainLocked(NotWritten):
+    """The keychain is locked, so `security` was not started: it would only wait, with a question on the screen."""
+
+    CODE = "vault_keychain_locked"
 
 
 class StateUnknown(RuntimeError):
@@ -291,9 +298,13 @@ def writer_lock(wait_s=None):
 def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT,
                     replaces: bool = False) -> None:
     """Run a `security` write, then read the key back whatever it answered: no exit status is taken as
-    proof either way. Returns only when `landed(read)`; else NotWritten, or StateUnknown when the
+    proof either way. Returns only when `landed(read)`; else NotWritten (KeychainLocked when it was not even
+    started), or StateUnknown when the
     read-back gives no answer, or finds no item where this write `replaces` a listed one."""
     code = NOT_WRITTEN_CODE
+    if keychain_status.locked():
+        raise KeychainLocked(f"{KeychainLocked.CODE}: could not {verb} '{key}': the keychain is locked; nothing was "
+                             "written")
     try:
         # flock belongs to the open file: with a copy in `security`, a killed writer's lock stays until it ends.
         held = {"pass_fds": getattr(_WRITER, "fds", ())} if os.name == "posix" else {}

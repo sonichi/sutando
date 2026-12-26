@@ -26,14 +26,15 @@ import secrets
 import time
 from typing import NamedTuple
 
+import keychain_status
 import vault_intercept as vault
 from keychain_stdin import Refused, add_line
 
 CONTRACT = "1"
 NONE = "none"
 SAVED, UNCHANGED, ABSENT, NEWER = "saved", "unchanged", "absent", "newer"
-UNKNOWN, CLOSED, DAMAGED = "unknown", "closed", "damaged"
-OK, MISUSE, MOVED, NOT_DONE, UNSURE, IS_CLOSED, IS_DAMAGED = 0, 2, 10, 11, 12, 13, 14
+UNKNOWN, CLOSED, DAMAGED, LOCKED = "unknown", "closed", "damaged", "locked"
+OK, MISUSE, MOVED, NOT_DONE, UNSURE, IS_CLOSED, IS_DAMAGED, IS_LOCKED = 0, 2, 10, 11, 12, 13, 14, 15
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,63}")
 LOCK_WAIT_S = 45
@@ -52,6 +53,13 @@ class Answer(NamedTuple):
 
 class Undecided(Exception):
     """What is there cannot be read or compared now."""
+
+
+class Locked(Undecided):
+    """The keychain is locked: nothing was read and nothing tried."""
+
+    def __init__(self):
+        super().__init__("the keychain is locked")
 
 
 class Damaged(Exception):
@@ -158,6 +166,8 @@ class Name:
 
     def look(self) -> None:
         self.entry = _entry(self.key)
+        if keychain_status.locked():
+            raise Locked
         try:
             self.value, self.fp_key = vault.lookup_vault_key(self.key), vault._fingerprint_key(make=False)
         except RuntimeError:
@@ -281,10 +291,14 @@ def _locked(refused: Answer, act) -> Answer:
     """`act()` under the writer lock; `refused`, with the reason, when the lock is not free in time or nothing can
     be told."""
     try:
+        if keychain_status.locked():        # before waiting for the lock, and again in Name.look and at the write
+            raise Locked
         with vault.writer_lock(LOCK_WAIT_S):
             return act()
     except Damaged as e:
         return Answer(IS_DAMAGED, DAMAGED, str(e))
+    except Locked as e:
+        return Answer(IS_LOCKED, LOCKED, str(e))
     except Undecided as e:
         return refused._replace(reason=str(e))
     except vault.VaultBusy:
@@ -368,6 +382,10 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
         why = ""
         try:
             vault._store_in_keychain_locked(key, value, line, save_id)
+        except vault.KeychainLocked:
+            del name.saves.unsettled[key]
+            name.saves.write()
+            raise Locked from None
         except (RuntimeError, OSError) as e:
             why = f" ({str(e).split(':', 1)[0]})"
         try:                            # by what is there now, not by what the write said
@@ -399,6 +417,8 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
             return refused
         try:
             vault._delete_from_keychain_locked(key)
+        except vault.KeychainLocked:
+            raise Locked from None
         except (RuntimeError, OSError):
             pass                        # what is there now says how it came out
         try:
