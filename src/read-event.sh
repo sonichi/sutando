@@ -20,7 +20,7 @@ read_event() {
 # From the second time-out on, so that one on its way is not lost; and not while the core may be on it, or a draft stands.
 ANNOUNCED_DUE=0
 LOST_WAITING="" LOST_LOOKS=0 LOST_LOOKED=0
-LOST_DRAFT="a draft is on the screen"
+LOST_DRAFT="a draft is on the screen" LOST_WINDOW="a question or a menu is on the screen"
 queue_lost_announcements() {
   local due="$ANNOUNCED_DUE" lost line name why wait screen="" asked="" told="" waiting=0
   [ -s "${ANNOUNCED_LOG:-}" ] || return 0
@@ -49,8 +49,9 @@ queue_lost_announcements() {
         why="it is answered"
       elif [ -n "$wait" ] || wait="$(core_has_lost_task "$name")"; then
         waiting=1
-        if [ "$wait" = "$LOST_DRAFT" ] && [ -z "$told" ] && declare -F lost_line_meets_draft >/dev/null; then
+        if [ -z "$told" ] && { [ "$wait" = "$LOST_DRAFT" ] || [ "$wait" = "$LOST_WINDOW" ]; } && declare -F lost_line_meets_draft >/dev/null; then
           told=1      # one a look: the count behind the owner's notice is kept for a single task
+          [ "$wait" = "$LOST_DRAFT" ] && BLOCKED_BY=text || BLOCKED_BY=window
           lost_line_meets_draft "${name##*/}"
         fi
         case $'\n'"$LOST_WAITING" in *$'\n'"$name $wait"$'\n'*) continue ;; esac
@@ -96,13 +97,14 @@ screen_holds_lost_line() {
   text="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" composer-text --runtime "$CORE_RUNTIME" 2>/dev/null)" || text=""
   case "$verdict" in
     *'"reason": "working"'*) echo "a turn is running"; return 0 ;;
-    *'"state": "pending"'*) ;;
+    *'"state": "pending"'*|*'"state": "idle-ready"'*) ;;      # a draft whose first row is empty reads as idle
     *'"state": "abnormal"'*|*'"reason": "usage-limit"'*|*'"reason": "session-limit"'*)
       case "$text" in [0-9]". "*) return 1 ;; esac ;;
     *) return 1 ;;
   esac
   [ -n "$text" ] && ! ask_pane_gate leftover >/dev/null || return 1
-  echo "$LOST_DRAFT"
+  # What reads like typed text outside the input box is a dialog's row.
+  printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" in-box --runtime "$CORE_RUNTIME" && echo "$LOST_DRAFT" || echo "$LOST_WINDOW"
 }
 
 ask_pane_gate() {

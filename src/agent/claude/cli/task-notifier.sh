@@ -63,6 +63,8 @@ COMPOSER_BLOCK_ESCALATE_AFTER="${SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER:
 COMPOSER_BLOCK_FILE="$("$NOTIFIER_PY" "$REPO/src/util_paths.py" composer-block-path "$WORKSPACE_DIR/state" 2>/dev/null)" || COMPOSER_BLOCK_FILE=""
 # "incarnation filename" already alerted by this process when the record cannot be written.
 COMPOSER_BLOCK_ALERTED=""
+# What stands in the way: `text` in the input box, or a `window` that shows something else.
+BLOCKED_BY=text
 watcher_pid=""
 event_dir=""
 # FIFO of announced-but-unresolved filenames, as marker files (oldest mtime =
@@ -152,9 +154,11 @@ clear_composer_block() {
 
 # One line in the owner's DM (src/owner_notice.py), once per task whichever core it waits for; 0 once it is known to have arrived.
 owner_block_notice() {
-  local episode="$1" whose="my input box"; shift
-  [ -z "${SUTANDO_INSTANCE_ID:-}" ] || whose="the input box of worker ${SUTANDO_INSTANCE_ID:0:8}"
-  [ $# -gt 0 ] || set -- --message "There's unsent text in $whose, so a task is waiting. Send or clear the text there and I go on with it."
+  local episode="$1" whose="my" said; shift
+  [ -z "${SUTANDO_INSTANCE_ID:-}" ] || whose="worker ${SUTANDO_INSTANCE_ID:0:8}'s"
+  said="There's text in $whose input box that wasn't sent, so a task is waiting. Look at $whose window and send or clear it."
+  [ "$BLOCKED_BY" = text ] || said="$whose window shows a question or a menu, so a task is waiting. Have a look at it."
+  [ $# -gt 0 ] || set -- --message "$(printf '%s' "${said:0:1}" | tr '[:lower:]' '[:upper:]')${said:1}"
   run_bounded 10 -- "$NOTIFIER_PY" "$REPO/src/owner_notice.py" --workspace "$WORKSPACE_DIR" --key "composer-block-${SUTANDO_INSTANCE_ID:-core}" \
     --episode "$episode" "$@" >/dev/null 2>&1
 }
@@ -166,11 +170,17 @@ settle_owner_block_notice() {
 }
 
 alert_composer_block() {
-  log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  local what="Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Look at it, and clear it to resume."
+  if [ "$BLOCKED_BY" = text ]; then
+    log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  else
+    what="A question or a menu in the Sutando ${SUTANDO_INSTANCE_ID:-core} window is blocking task delivery. Have a look at it."
+    log_notifier "delivery blocked: a question or a menu in the ${SUTANDO_INSTANCE_ID:-core} window has held $1 for $2 consecutive attempts"
+  fi
   command -v osascript >/dev/null 2>&1 || return 0
   # Advisory only: backgrounded, then TERM->KILL so an osascript ignoring TERM cannot outlive it.
   (
-    bash "$REPO/src/macos-notify.sh" "Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Clear it to resume." &
+    bash "$REPO/src/macos-notify.sh" "$what" &
     op=$!
     (
       trap 'kill "$s" 2>/dev/null || true; exit 0' TERM
@@ -638,6 +648,7 @@ deliver_prompt_grown() {
         log_notifier "composer not empty for $filename; leaving it queued (failing closed, not typing over a draft)"
         composer_is_cut_prompt "$baseline_raw" "$prompt" \
           && log_notifier "composer holds only the tail of $filename's prompt (a paste cut short); core may need attention"
+        printf '%s\n' "$baseline_esc" | "$NOTIFIER_PY" "$PANE_GATE_PY" in-box --runtime claude && BLOCKED_BY=text || BLOCKED_BY=window
         note_composer_block "$filename" "$incarnation"
         return 1
       fi

@@ -873,6 +873,18 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     return rows[-1] if rows else None
 
 
+def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
+    (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
+    (`❯ No, exit`) then reads like typed text: only what stands in the box is a person's. Codex draws no box."""
+    if adapter is not CLAUDE:
+        return True
+    rows = [_SGR.sub("", raw).rstrip() for raw in (capture or "").splitlines()]
+    at = prompt_row(capture, adapter)
+    return bool(at and rows[at].startswith(adapter.glyph) and rows[at - 1].endswith("─")
+                and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
+
+
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
     """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
     "unknown" for every other outcome (9: typed, Enter withheld; 10: typed, not submitted, removed;
@@ -1028,7 +1040,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe", "in-box"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
@@ -1149,6 +1161,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_UNSAFE
         print(row)
         return 0
+    if a.cmd == "in-box":
+        return 0 if text_is_in_box(_read_stdin(), adapter) else EXIT_UNSAFE
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.

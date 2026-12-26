@@ -46,6 +46,7 @@ IN_QUEUE, ANSWERED, GONE = REFUSED + "it is in the queue already", REFUSED + "it
 HELD = REFUSED + "somebody else has it, or its name could not be checked"
 TURN, AGENT, WORKING = WAITS + "a turn is running", WAITS + "a background agent has it", WAITS + "the core is working on it"
 BLIND, DRAFT = WAITS + "the core's screen can't be read", WAITS + "a draft is on the screen"
+WINDOW = WAITS + "a question or a menu is on the screen"
 
 # What the watcher does, what else is there, what runs in the end, and what the log says of a line that never came.
 # `looks N` waits for N more time-outs of the notifier, one a second; while the file "hold" is there, it stands still after one.
@@ -71,6 +72,8 @@ CASES = {
     "lost, and a draft is on the screen": (f"{LOSE}; looks 4", "show 'a draft'", [], [DRAFT]),
     "lost, and the draft is gone": (f"{LOSE}; looks 3; show 'nothing typed'; looks 3", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
     "lost, and the draft gives way to a suggestion": (f"{LOSE}; looks 3; show 'a grey suggestion'", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
+    "lost, and a question is on the screen": (f"{LOSE}; looks 4", "show 'the trust question'", [], [WINDOW]),
+    "lost, and the question is answered": (f"{LOSE}; looks 3; show 'nothing typed'", "show 'the trust question'", ["task-1.txt"], [WINDOW, QUEUED]),
     "lost, and the screen can't be read for a while": (f"{LOSE}; looks 3; show 'nothing typed'", "show nothing", ["task-1.txt"], [BLIND, QUEUED]),
     "lost, and a background agent has it": (LOSE, DELEGATE.format("mark"), [], [AGENT]),
     "lost, and nobody can say whether a background agent has it": (
@@ -88,7 +91,8 @@ CASES = {
 
 
 # What each core shows. A suggestion is grey, and nobody typed it.
-FOOT = "\n  ⏵⏵ bypass permissions on (shift+tab to cycle){} · ← for agents\n"
+FOOT = "\n" + "─" * 40 + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle){} · ← for agents\n"
+TOP = "─" * 28 + " sutando-core ─\n"
 DIM = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[2mrun the tests\x1b[22m"
 GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m"
 CODEX = "\n\n\x1b[1m›\x1b[0m {}\n\n  gpt-5 · 90% left\n"
@@ -96,14 +100,27 @@ LIMIT = "  Usage limit reached · resets 5pm\n\n"
 DIALOG = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel · Tab to amend\n"
 BELOW = "────────\n❯ {}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Usage limit reached · Continuing automatically at 5pm\n"
 MENU = "  You've hit your session limit · resets 5pm\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n  Enter to confirm · Esc to cancel\n"
+TRUST = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()      # captured from Claude Code 2.1.303
+# Drafts of more than one row. The box grows with them, so its lower rule stands further down.
+TYPED = {
+    "two lines": "first line\n  second line",
+    "many lines, some empty": "\n".join(["one", "", "  two", "", ""] + [f"  row {n}" for n in range(12)]),
+    "an empty first line": "\n  a second line",
+    "a rule of its own": "above\n  ────────────\n  below",
+    "a pasted block, folded": "[Pasted text #1 +48 lines]",
+    "words before and after a pasted block": "look at this: [Pasted text #1 +48 lines] and\n  tell me what is wrong",
+    "a pasted block, spelled out": "def f(x):\n      return x + 1\n\n  print(f(2))",
+    "yes and no": "Yes\n  No",
+}
+LONG = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n" + "".join(f"    a file it would change: {n}\n" for n in range(20))
 SCREENS = {
-    "claude": {"nothing typed": "❯ " + FOOT.format(""), "a grey suggestion": GREY + FOOT.format(""),
-               "a dim suggestion": DIM + FOOT.format(""), "a hint": DIM.replace("run the tests", "Press up to edit queued messages") + FOOT.format(""),
-               "a draft behind a grey mark": DIM.replace("\x1b[2m", "") + FOOT.format(""), "a draft": "❯ a draft of the owner" + FOOT.format(""),
-               "a limit": LIMIT + "❯ " + FOOT.format(""), "a draft under a limit": LIMIT + "❯ a draft of the owner" + FOOT.format(""), "nothing": "",
+    "claude": {"nothing typed": TOP + "❯ " + FOOT.format(""), "a grey suggestion": TOP + GREY + FOOT.format(""),
+               "a dim suggestion": TOP + DIM + FOOT.format(""), "a hint": TOP + DIM.replace("run the tests", "Press up to edit queued messages") + FOOT.format(""),
+               "a draft behind a grey mark": TOP + DIM.replace("\x1b[2m", "") + FOOT.format(""), "a draft": TOP + "❯ a draft of the owner" + FOOT.format(""),
+               "a limit": LIMIT + TOP + "❯ " + FOOT.format(""), "a draft under a limit": LIMIT + TOP + "❯ a draft of the owner" + FOOT.format(""), "nothing": "",
                "a limit below": BELOW.format(""), "a draft over a limit": BELOW.format("a draft of the owner"), "a limit's menu": MENU, "a dialog": DIALOG,
-               "a page nobody knows": "Loading\n",
-               "a turn": "❯ " + FOOT.format(" · esc to interrupt")},
+               **{f"typed: {what}": TOP + "❯ " + rows + FOOT.format("") for what, rows in TYPED.items()}, "the trust question": TRUST, "a question under a long list": LONG, "a page nobody knows": "Loading\n",
+               "a turn": TOP + "❯ " + FOOT.format(" · esc to interrupt")},
     "codex": {"nothing typed": CODEX.format(""), "a grey suggestion": CODEX.format("\x1b[2mAsk Codex to do anything\x1b[0m"),
               "a draft": CODEX.format("a draft of the owner"), "left by automation": CODEX.format("/startup"), "a page nobody knows": "Loading\n", "nothing": "",
               "a turn": "• Working (3s • esc to interrupt)" + CODEX.format("")},
@@ -111,7 +128,8 @@ SCREENS = {
 # As a real tmux gives them back, which is not as they are written here.
 SCREENS = {name: shown(screens) for name, screens in SCREENS.items()}
 HOLDS = {"a draft behind a grey mark": "a draft is on the screen", "a turn": "a turn is running", "a draft": "a draft is on the screen", "a draft under a limit": "a draft is on the screen", "a draft over a limit": "a draft is on the screen",
-         "nothing": "the core's screen can't be read"}
+         **{f"typed: {what}": "a draft is on the screen" for what in TYPED}, "nothing": "the core's screen can't be read", "the trust question": "a question or a menu is on the screen",
+         "a question under a long list": "a question or a menu is on the screen"}
 
 
 def _function(source: str, name: str) -> str:
@@ -172,7 +190,8 @@ watcher_pid=$!
             re.findall(r"never arrived(; .*)", done.stdout), done.stdout
 
     def test_every_case_for_both_notifiers(self):
-        cases = [(name, case) for name in NOTIFIERS for case in CASES]
+        # Codex draws no box, so there a question of its own is read as before.
+        cases = [(name, case) for name in NOTIFIERS for case in CASES if name == "claude" or WINDOW not in CASES[case][3]]
         with ThreadPoolExecutor(8) as pool:                     # each only waits for time-outs
             done = list(pool.map(lambda c: self.ran(c[0], *CASES[c[1]][:2]), cases))
         for (name, case), (ran, said, out) in zip(cases, done):
