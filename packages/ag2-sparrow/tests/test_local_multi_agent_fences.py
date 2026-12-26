@@ -221,7 +221,7 @@ class Round8(MultiBase):
         backend = fx.Backend(answer={"relay_url": fx.RELAY, "bearer": fx.BEARER, "agent_id": ALPHA})
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "_run", side_effect=self.host), mock.patch.object(cm, "FENCE_WAIT_S", 0), \
-                mock.patch("ag2_sparrow.gateway_instance.urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(sys, "stdin", io.StringIO(fx.CODE + "\n")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = claude_cli.main(["connect", "--base", fx.BASE, "--agent", ALPHA, "--code", "-", "--plugin-dir",
