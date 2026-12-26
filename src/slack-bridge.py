@@ -123,7 +123,7 @@ from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
 from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
-from chat_redaction import clean_chat_copy  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
 from slack_proactive_receipts import mark_delivered as mark_proactive_delivered  # noqa: E402
@@ -1199,7 +1199,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None,
     if access_tier == "owner":
         write_owner_activity(
             "slack",
-            initial_secret_filter.text or safe_attachment.text,
+            redact_chat_body(text) or safe_attachment.text,
             channel_id=event.get("channel"),
         )
 
