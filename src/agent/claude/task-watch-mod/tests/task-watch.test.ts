@@ -74,11 +74,12 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; deadTurns?: boolean; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
   const delays = [...(opts.submitDelays ?? [])]
+  const ws = opts.ws ?? '/ws'
   const engine = { silent: opts.silent ?? false }
   let drops = opts.dropSubmits ?? 0
   const logs: string[] = []
@@ -105,7 +106,10 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
-      if (argv[0] === 'pgrep') return state.screen === undefined || opts.monitorDead ? null : '4242\n'
+      if (argv[0] === 'pgrep') {
+        const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
+        return state.screen === undefined || opts.monitorDead || !new RegExp(argv[2]).test(line) ? null : '4242\n'
+      }
       if (argv[0] === 'cat') {
         expect(argv[1].split('/').slice(-1)).toEqual([`core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`])
         return state.screen === undefined ? null : state.screen
@@ -118,7 +122,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         const [ts, channel, worker] = argv.slice(4)
         return `proactive-${ts}${worker ? `.by-${worker}` : ''}${channel ? `.to-${channel}` : ''}.txt\n`
       }
-      if (argv[2] === 'workspace') return '/ws\n'
+      if (argv[2] === 'workspace') return `${ws}\n`
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
       if (argv[2] === 'role-present') return `${held.length ? held.shift() : 'no'}\n`
       if (argv[1] === '/repo/src/task_watch_owner.py') {
@@ -159,7 +163,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (engine.silent) return
       w.turnStart(undefined, text)
       if (!opts.deadTurns) { w.toolBegan(); w.toolEnded() }
-      w.turnIdle()
+      w.turnIdle(undefined, { reason: opts.reason, answer: opts.answer })
       void w.flush()
     },
     record: async (file, lines) => {
@@ -874,12 +878,56 @@ test('turns that start with our message and die without a tool call are failed s
   expect(bodies(h).slice(1)).toEqual([RUNNING])
   expect(h.submitted.length).toBe(4)
   expect(taskNames(h.submitted[3])).toEqual(['task-1.txt', 'task-2.txt', 'task-3.txt'])
+  // One alone is enough, since nothing is sent again while it waits.
+  const one = setup({ deadTurns: true })
+  await holdOne(one)
+  await one.clock.advance(FAILED_STARTS_MS - 2 * MINUTE)
+  expect(one.publishes).toEqual([])
+  await one.clock.advance(4 * MINUTE)
+  expect(bodies(one).length).toBe(1)
+  expect(bodies(one)[0]).toMatch(/^1 new message has been waiting/)
   // One whose task is answered all the same is no failed start.
   const fine = setup({ deadTurns: true })
   await holdOne(fine)
   fine.dispositions['task-1.txt'] = 'answered'
   await fine.clock.advance(HOURS)
   expect(fine.publishes).toEqual([])
+})
+
+test('a turn that gave an answer without a tool call is no dead one; an error, an empty answer or the refusal itself is', async () => {
+  for (const [opts, notices] of [[{ answer: 'Nothing to do here.', reason: 'completed' }, 0], [{ answer: 'half a wo', reason: 'error' }, 1],
+    [{ answer: '  ', reason: 'completed' }, 1], [{ answer: OTHER_ACCOUNT, reason: 'completed' }, 1], [{}, 1]] as const) {
+    const h = setup({ deadTurns: true, ...opts })
+    await holdOne(h)
+    more(h, 2)
+    await h.clock.advance(HOURS)
+    expect(h.submitted.length).toBe(2)
+    expect(bodies(h).length).toBe(notices)
+  }
+})
+
+test('what dead turns took is announced again after the person\'s next turn, also one that uses no tool', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(12 * MINUTE)
+  expect(bodies(h).length).toBe(1)
+  await turn(h, 'scheduled', false, 'scheduled-trigger')
+  await h.clock.advance(MINUTE)
+  expect(h.submitted.length).toBe(1)
+  await turn(h, 'go on', false, 'composer')
+  await h.clock.advance(MINUTE)
+  expect(h.submitted.length).toBe(2)
+  expect(taskNames(h.submitted[1])).toEqual(['task-1.txt'])
+  expect(bodies(h)).not.toContain(RUNNING)
+})
+
+test('a workspace path with signs a pattern would read finds its monitor too', async () => {
+  for (const [ws, words] of [['/w+s [x] (1).$', 'has to be told once which account to use'], ['/ws', 'has to be told once which account to use']]) {
+    const h = setup({ submitDelays: forEver(50), ws, screen: JSON.stringify({ state: 'blocked-human', kind: 'session-account' }) })
+    await holdOne(h)
+    await h.clock.advance(HOURS)
+    expect(bodies(h)[0]).toContain(words)
+  }
 })
 
 test('two turns with other text and no tool call, each right after a submit, are no sign that it works', async () => {

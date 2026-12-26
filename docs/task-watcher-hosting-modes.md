@@ -155,8 +155,8 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   engine that has the event, and naming it there stops the Mod loading.
 - **A session in which no message starts anything tells its owner.** A failed start is a submit the engine
   refuses, one it takes with no turn after it, one that stays open while the session is idle, and a turn
-  started by our message that ends without a tool call. When starts fail for 10 minutes (at least 5
-  refusals, or 2 of the others) the Mod writes one owner message, the same way as for a hold: which
+  started by our message that ends with neither a tool call nor an answer. When starts fail for 10 minutes (at least 5
+  refusals, 2 submits that stay open or start no turn, or 1 dead turn) the Mod writes one owner message, the same way as for a hold: which
   session, how many messages still wait and since when, and what helps; after 3 hours a second and last
   one. Time behind a running turn, and time the computer sleeps, is not counted. Only a main-loop tool
   call ends the run as working; the owner then hears that it runs again, and tasks that dead turns took

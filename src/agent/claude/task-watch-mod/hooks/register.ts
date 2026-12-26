@@ -35,7 +35,10 @@ const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plug
 /** Failed starts that long, and the owner is told; once more after AGAIN_MS. Time the computer sleeps does not count. */
 export const FAILED_STARTS_MS = 600_000
 export const FAILED_STARTS_AGAIN_MS = 3 * 3_600_000
-/** So many refusals make a run; of the other failed starts, which say more, FAILED_STARTS_SURE are enough. */
+/**
+ * So many refusals make a run; of submits that stay open or start no turn, FAILED_STARTS_SURE are enough. One dead turn
+ * is: its message isn't sent again, so no second failure would follow, and only a task that still waits is ever told.
+ */
 export const FAILED_STARTS = 5
 const FAILED_STARTS_SURE = 2
 const STUCK_TICK_MS = 60_000
@@ -362,6 +365,7 @@ export class TaskWatch {
   private takenInVain = new Set<string>()
   private toolsRunning = 0
   private turnTools = 0
+  private turnBy: string | undefined
   private givenUp = false
   private worker: string | null = null
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
@@ -377,6 +381,7 @@ export class TaskWatch {
   turnStart(agentId?: string, text = ''): void {
     if (agentId !== undefined) return
     if (this.paused) this.lift(this.origin)
+    this.turnBy = this.origin
     this.origin = undefined
     this.turnRunning = true
     this.turnTools = 0
@@ -386,15 +391,20 @@ export class TaskWatch {
     for (const wake of this.startWaiters.splice(0)) wake()
   }
 
-  turnIdle(agentId?: string): void {
+  /** `how`: the end of the turn as the engine tells it, its reason and its final answer. */
+  turnIdle(agentId?: string, how: { reason?: unknown; answer?: unknown } = {}): void {
     if (agentId !== undefined) return
     this.turnRunning = false
-    // One of ours that used no tool can't have handled its task, which ends in a file: refused, or dead at once.
+    // One of ours that used no tool and gave no answer came to nothing: refused, or dead at once. The refusal itself is no answer.
+    const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
-    if (ours.length && !this.turnTools) {
+    if (ours.length && !this.turnTools && !answered) {
       for (const n of ours) this.takenInVain.add(n)
       this.failedStart('a turn without a tool call', ours)
+    } else if (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy)) {
+      this.takeUpAgain()
     }
+    this.turnBy = undefined
     this.turnText = ''
     if (this.paused && this.personSpoke) this.lift('composer')
     this.requeueNoticed()
@@ -539,7 +549,7 @@ export class TaskWatch {
     const worker = await this.workerId()
     const file = `${(this.ws ?? '').replace(/\/+$/, '')}/state/core-supervisor${worker ? `.sutando-worker-${worker}` : ''}.json`
     try {
-      if (!(await this.host.run(['pgrep', '-f', `core-input-watch.py .*${file}`]))?.trim()) return null
+      if (!(await this.host.run(['pgrep', '-f', `core-input-watch.py .*${file.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&')}`]))?.trim()) return null
       const seen = JSON.parse((await this.host.run(['cat', file])) ?? 'null')
       return seen && typeof seen === 'object' ? { state: String(seen.state ?? ''), kind: String(seen.kind ?? '') } : null
     } catch {
@@ -557,7 +567,7 @@ export class TaskWatch {
     if (this.stopped) return
     const run = this.stuck ?? { since: 0, waited: 0, refusals: 0, sure: 0, why: '', names: new Set<string>(), told: 0, nextTell: 0, notice: { name: null } }
     if (how === 'refused') run.refusals++
-    else run.sure++
+    else run.sure += how === 'a turn without a tool call' ? FAILED_STARTS_SURE : 1
     run.why = why || run.why
     for (const n of names) run.names.add(n)
     if (this.stuck) return
@@ -625,13 +635,18 @@ export class TaskWatch {
    * tasks that dead turns took are looked at again when this turn ends: they were delivered, and maybe not handled.
    */
   private works(): void {
-    this.noticed.push(...[...this.takenInVain].filter((n) => !this.turnText.includes(`TASK_FILE: ${n}`)))
-    this.takenInVain.clear()
+    this.takeUpAgain()
     this.stuck = null
     this.givenUp = false
     if (!this.toldStuck) return
     this.toldStuck = false
     detach(this.tellRunningAgain())
+  }
+
+  /** What dead turns took goes back to be checked and announced when this turn ends; not what this very turn is about. */
+  private takeUpAgain(): void {
+    this.noticed.push(...[...this.takenInVain].filter((n) => !this.turnText.includes(`TASK_FILE: ${n}`)))
+    this.takenInVain.clear()
   }
 
   /** A main-loop tool call runs: the session works, also when its turn began before this module was loaded. */
@@ -1285,7 +1300,7 @@ export const register: Register = (on) => {
 
   on('turn.complete', async ($, e, next) => {
     // Cleared before next(e): if anything beneath throws, held announcements must not wait forever.
-    watch?.turnIdle(e.agentId)
+    watch?.turnIdle(e.agentId, { reason: e.reason, answer: e.answer })
     const done = await next(e)
     // Not awaited: this hook must return even when the submit it starts never settles.
     if (watch) detach(watch.flush(e.agentId))
