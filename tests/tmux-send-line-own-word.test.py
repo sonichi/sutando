@@ -3,6 +3,8 @@
 
 Run: python3 tests/tmux-send-line-own-word.test.py
 """
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -114,6 +116,41 @@ class OwnWord(OnTmux):
             pane.assertEqual(pane.while_a_person_types(start), "could you check", pane.said)
             pane.assertIn(pane.got(), ("", "continue\n"))
         self.each(types, (None, 0.2, 0.4, 0.6, 0.8, 1.0))
+
+    def held_at_key(self, nth, *flags):
+        """The sender, stopped after its look, as its `nth` key is on the way to the server; it goes on at `<dir>/go`."""
+        bin_ = self.dir / "bin"
+        bin_.mkdir()
+        (bin_ / "tmux").write_text(f"""#!/bin/bash
+case " $* " in *" if-shell "*) echo x >> {self.dir}/keys
+  if [ "$(wc -l < {self.dir}/keys)" -eq {nth} ]; then touch {self.dir}/held; until [ -e {self.dir}/go ]; do sleep 0.05; done; fi ;; esac
+exec {shutil.which("tmux")} "$@"
+""")
+        (bin_ / "tmux").chmod(0o755)
+        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, *flags], text=True,
+                                  env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"},
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.until((self.dir / "held").exists)
+        return sender
+
+    def person(self, words):
+        """The session takes our word, and a person's `words` stand in the box."""
+        for key in (("Enter",), ("-l", words)):
+            subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", self.SEAT, *key], check=True)
+        self.until(lambda: self.box() == words)
+
+    def test_letters_that_end_where_our_word_ended_are_neither_removed_nor_sent(self):
+        """As many letters as our word has: pane, process and cursor are then as they were at the sender's look."""
+        def types(pane, case):
+            nth, flags, draft = case
+            pane.pane(draft=draft, helpers=True)
+            sender = pane.held_at_key(nth, *flags)
+            pane.person("could yo")
+            (pane.dir / "go").touch()
+            pane.said = sender.communicate(timeout=90)[1]
+            time.sleep(0.5)
+            pane.assertEqual((pane.box(), pane.got()), ("could yo", "continue\n"), pane.said)
+        self.each(types, ((1, ("--clear-own",), "continue"), (2, ("--refuse-if-pending", "--require-stopped"), "")))
 
 
 if __name__ == "__main__":
