@@ -543,12 +543,20 @@ enum SutandoConfig {
         return toolsInstalled() ? systemPython : nil
     }
 
+    /// A file dropped from Finder: its path, and what the notification says. A path that held a vault command is
+    /// not named there: its last part alone may be the value.
+    static func droppedFile(_ path: String, clean: (String) -> String) -> (path: String, notice: String) {
+        let cleaned = clean(path)
+        return (cleaned, cleaned == path ? "File dropped: \(URL(fileURLWithPath: path).lastPathComponent)" : "File dropped")
+    }
+
     static let vaultTextWithheld =
         "[vault: this text named the vault command and could not be cleaned, so it was withheld]"
 
     /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
     /// Only a text that names the command pays for the call; one that cannot be cleaned is withheld.
-    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?) -> String {
+    /// Not for the main thread: it waits up to `patience` seconds for the program.
+    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) -> String {
         // One character at a time, as the grammar does: over the whole text a mark would join a letter.
         let plain = text.unicodeScalars.map { scalar -> String in
             let one = String(scalar).precomposedStringWithCompatibilityMapping
@@ -574,13 +582,19 @@ enum SutandoConfig {
         } catch {
             return vaultTextWithheld
         }
-        let tooLong = DispatchWorkItem { proc.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: tooLong)
-        try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
-        try? input.fileHandleForWriting.close()
-        let cleaned = output.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        tooLong.cancel()
+        var cleaned = Data()
+        let ended = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+            try? input.fileHandleForWriting.close()
+            cleaned = output.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            ended.signal()
+        }
+        guard ended.wait(timeout: .now() + patience) == .success else {
+            kill(proc.processIdentifier, SIGKILL)  // SIGTERM can be ignored
+            return vaultTextWithheld
+        }
         guard proc.terminationReason == .exit, proc.terminationStatus == 0,
               let result = String(data: cleaned, encoding: .utf8) else { return vaultTextWithheld }
         return result

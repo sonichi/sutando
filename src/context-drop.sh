@@ -22,6 +22,14 @@ LOG_FILE="$WORKSPACE/logs/context-drop.log"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
+# A vault command is removed before a word is written anywhere; what cannot be cleaned is withheld.
+. "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
+PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
+clean_vault() {
+  printf '%s' "$1" | ${PY:-false} "$WORKSPACE/src/task_body_guard.py" clean-vault 2>/dev/null \
+    || printf '%s' "[vault: this text could not be checked for a vault command, so it was withheld]"
+}
+
 # --- Check for Finder file selection FIRST (before clipboard) ---
 # Always check Finder selection regardless of frontmost app
 # (Automator may steal focus before script runs).
@@ -48,9 +56,14 @@ while IFS= read -r f; do
     VALID_FILES+=("$f")
   fi
 done <<< "$FINDER_FILES"
+# The paths as they may be written, cleaned as one text: the name of the next file may be the value.
+SHOWN=()
+if [ ${#VALID_FILES[@]} -gt 0 ]; then
+  while IFS= read -r f; do SHOWN+=("$f"); done <<< "$(clean_vault "$(printf '%s\n' "${VALID_FILES[@]}")")"
+fi
 
 if [ ${#VALID_FILES[@]} -eq 1 ]; then
-  FINDER_FILE="${VALID_FILES[0]}"
+  FINDER_FILE="${SHOWN[0]}"
   cat > "$DROP_FILE" << EOF
 timestamp: $TIMESTAMP
 type: file
@@ -59,15 +72,16 @@ path: $FINDER_FILE
 [File selected in Finder: $FINDER_FILE]
 EOF
   echo "[$TIMESTAMP] Dropped: file ($FINDER_FILE)" >> "$LOG_FILE"
-  BASENAME=$(basename "$FINDER_FILE")
-  bash "$(dirname "$0")/macos-notify.sh" "File dropped: $BASENAME"
+  # The last part of a path that held a command may be the value.
+  if [ "$FINDER_FILE" = "${VALID_FILES[0]}" ]; then NOTICE="File dropped: $(basename "$FINDER_FILE")"; else NOTICE="File dropped"; fi
+  bash "$(dirname "$0")/macos-notify.sh" "$NOTICE"
   exit 0
 elif [ ${#VALID_FILES[@]} -gt 1 ]; then
   # Emit JSON-array on the `paths:` line so a path with spaces or colons
   # parses unambiguously (no YAML lib needed downstream).
-  PATHS_JSON=$(printf '%s\n' "${VALID_FILES[@]}" | python3 -c 'import sys,json; print(json.dumps([l.rstrip("\n") for l in sys.stdin]))')
+  PATHS_JSON=$(printf '%s\n' "${SHOWN[@]}" | python3 -c 'import sys,json; print(json.dumps([l.rstrip("\n") for l in sys.stdin]))')
   HUMAN_LIST=""
-  for f in "${VALID_FILES[@]}"; do
+  for f in "${SHOWN[@]}"; do
     HUMAN_LIST+="  - $f"$'\n'
   done
   HUMAN_LIST="${HUMAN_LIST%$'\n'}"
@@ -153,11 +167,7 @@ if [ -z "$SELECTED" ]; then
   exit 0
 fi
 
-# A vault command is removed before the text is written anywhere; what cannot be cleaned is withheld.
-. "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
-PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
-SELECTED=$(printf '%s' "$SELECTED" | ${PY:-false} "$WORKSPACE/src/task_body_guard.py" clean-vault 2>/dev/null) \
-  || SELECTED="[vault: this text could not be checked for a vault command, so it was withheld]"
+SELECTED=$(clean_vault "$SELECTED")
 
 # Write to drop file with timestamp
 cat > "$DROP_FILE" << EOF

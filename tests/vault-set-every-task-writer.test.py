@@ -171,7 +171,7 @@ class RuntimeApi(unittest.TestCase):
 class DropScript(unittest.TestCase):
     """src/context-drop.sh, with stand-ins for the programs that read the screen."""
 
-    def drop(self, text, python=sys.executable):
+    def drop(self, text, python=sys.executable, files=()):
         with tempfile.TemporaryDirectory(prefix="vault-drop-") as tmp:
             box = Path(tmp)
             modules = [f"src/{path.name}" for path in (REPO / "src").glob("*.py")]
@@ -181,14 +181,18 @@ class DropScript(unittest.TestCase):
             for folder in ("bin", "logs", "tasks"):
                 (box / folder).mkdir()
             (box / "selected").write_text(text, encoding="utf-8")
+            for name in files:
+                (box / "finder" / name).parent.mkdir(parents=True, exist_ok=True)
+                (box / "finder" / name).touch()
+            (box / "selection").write_text("".join(f"{box}/finder/{name}\n" for name in files), encoding="utf-8")
             (box / "src" / "macos-notify.sh").write_text(f'echo "$1" >> "{box}/notices"\n')
-            for name, does in (("osascript", f'case "$*" in *AXSelectedText*) cat "{box}/selected";; esac'), ("pbpaste", ":")):
+            for name, does in (("osascript", f'case "$*" in *AXSelectedText*) cat "{box}/selected";; *Finder*) cat "{box}/selection";; esac'), ("pbpaste", ":")):
                 (box / "bin" / name).write_text(f"#!/bin/bash\n{does}\n")
                 (box / "bin" / name).chmod(0o755)
             env = {"PATH": f"{box}/bin:/usr/bin:/bin", "HOME": str(box), "SUTANDO_PY": python}
             done = subprocess.run(["bash", str(box / "src" / "context-drop.sh")], env=env, capture_output=True, text=True, timeout=60)
             kept = "".join(p.read_text(encoding="utf-8") for p in box.rglob("*")
-                           if p.is_file() and p.parent == box and p.name != "selected" or p.suffix == ".log")
+                           if p.is_file() and p.parent == box and p.name not in ("selected", "selection") or p.suffix == ".log")
             return (box / "context-drop.txt").read_text(encoding="utf-8"), kept + done.stdout + done.stderr
 
     def test_the_command_is_gone_before_the_file_is_written(self):
@@ -203,6 +207,25 @@ class DropScript(unittest.TestCase):
 
     def test_any_other_text_is_dropped_as_it_is(self):
         self.assertIn("---\nplain words\n", self.drop("plain words")[0])
+
+    def test_a_file_whose_name_holds_the_command(self):
+        for files in (["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"],
+                      ["a vault set KEY", "zqone.txt"]):
+            for python in (sys.executable, "/usr/bin/false"):
+                with self.subTest(files=files, python=python):
+                    drop, kept = self.drop("", python, files)
+                    self.assertIn("type: file", drop)
+                    self.assertIn("[vault: ", drop)
+                    self.assertNotIn(MARK, drop + kept)
+                    self.assertIn("2 files dropped" if len(files) == 2 else "File dropped\n", kept)
+
+    def test_any_other_file_is_named_as_it_is(self):
+        drop, kept = self.drop("", files=["my notes.txt"])
+        self.assertRegex(drop, r"(?m)^path: /.*/finder/my notes\.txt$")
+        self.assertIn("File dropped: my notes.txt\n", kept)
+        drop, kept = self.drop("", files=["a.txt", "b c.txt"])
+        self.assertRegex(drop, r'(?m)^paths: \["/.*/a\.txt", "/.*/b c\.txt"\]$')
+        self.assertRegex(drop, r"  - /.*/a\.txt\n  - /.*/b c\.txt\n")
 
 
 class TheOnePlace(unittest.TestCase):
