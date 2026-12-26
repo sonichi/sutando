@@ -79,6 +79,7 @@ from task_archive import archive_file as _shared_archive_file  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
 import progress_stream  # noqa: E402  (opt-in owner progress streaming, SUTANDO_PROGRESS_STREAM=1)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 REPO = resolve_workspace()
 TASKS_DIR = REPO / "tasks"
@@ -900,7 +901,7 @@ def main():  # pragma: no cover
                     continue
 
                 # Record owner activity for status-aware-pivot
-                write_owner_activity("telegram", text, channel_id=chat_id)
+                write_owner_activity("telegram", redact_chat_body(text), channel_id=chat_id)
 
                 # Handle attachments (photos, documents, voice)
                 attachment_note = ""
@@ -978,9 +979,8 @@ def main():  # pragma: no cover
                         _rep.get("from", {}).get("username")
                         or _rep.get("from", {}).get("first_name", "?")
                     )
-                    _rep_text = (
-                        _rep.get("text") or _rep.get("caption") or "[non-text message]"
-                    ).replace("\n", " ")[:300]
+                    _rep_clean = clean_chat_copy(_rep.get("text") or _rep.get("caption") or "[non-text message]")
+                    _rep_text = _rep_clean.text.replace("\n", " ")[:300]
                     reply_note = f"\n\n[Replying to @{_rep_user}: {_rep_text}]"
                     _rep_mid = _rep.get("message_id")
                     if _rep_mid is not None:
@@ -1002,13 +1002,15 @@ def main():  # pragma: no cover
 
                 filtered_text = filter_chat_secrets(text)
                 filtered_attachment = filter_chat_secrets(attachment_note)
-                filtered_reply = filter_chat_secrets(reply_note)
+                filtered_reply = clean_chat_copy(reply_note)
                 text = filtered_text.text
                 attachment_note = filtered_attachment.text
                 reply_note = filtered_reply.text
                 detected_secret_types = set(filtered_text.secret_types)
                 detected_secret_types.update(filtered_attachment.secret_types)
                 detected_secret_types.update(filtered_reply.secret_types)
+                if _rep:
+                    detected_secret_types.update(_rep_clean.secret_types)
                 secret_notice = secret_handling_instruction(
                     "Telegram", detected_secret_types
                 )

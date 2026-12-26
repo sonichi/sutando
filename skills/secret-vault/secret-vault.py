@@ -70,7 +70,7 @@ def cmd_delete(key: str) -> None:
     # already-gone key is not an error; only an invalid name raises, as in cmd_set.
     try:
         delete_vault_key(key)
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:
         print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
     print(f"deleted '{key}'")

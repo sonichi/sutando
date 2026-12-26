@@ -33,6 +33,8 @@ def check(cond: bool, name: str, detail: str = "") -> None:
 
 tmp = Path(tempfile.mkdtemp(prefix="claude-setup-token-"))
 atexit.register(shutil.rmtree, tmp, True)
+cst.vault_intercept._manifest_path = lambda: str(tmp / "vault" / "keys.json")
+cst.vault_intercept._LEGACY_MANIFEST_PATH = str(tmp / "vault-user" / "keys.json")
 CORE = tmp / "core-ccd"
 WORKER = tmp / "worker-ccd"
 for d in (CORE, WORKER):
@@ -128,6 +130,18 @@ check(data == {KEY: {"label": "a@example.test · org o", "enrolled_at": 7}} and 
 check(cst.enroll(str(WORKER), index, run=lambda *a, **k: None, exists=lambda s: True) == 1,
       "5 a folder with no signed-in account cannot enroll")
 runs.clear()
+held = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1])\n"
+                         "from file_lock import locked_file\nwith locked_file(sys.argv[2]):\n"
+                         "    print('held', flush=True); time.sleep(60)",
+                         str(REPO / "src"), cst.vault_intercept.user_writer_lock_path()], stdout=subprocess.PIPE, text=True)
+held.stdout.readline()
+cst.vault_intercept._WRITER_LOCK_WAIT_S, waited = 0.3, cst.vault_intercept._WRITER_LOCK_WAIT_S
+before = index.read_text()
+check(cst.remove(str(CORE), index, run=lambda argv, **k: runs.append(argv)) == 1 and not runs and index.read_text() == before,
+      "5 remove waits for the vault's writer lock and changes nothing while another writer holds it", repr(runs))
+held.kill()
+held.wait()
+cst.vault_intercept._WRITER_LOCK_WAIT_S = waited
 check(cst.remove(str(CORE), index, run=lambda argv, **k: runs.append(argv)) == 0 and json.loads(index.read_text()) == {}
       and runs[0][:2] == ["security", "delete-generic-password"], "5 remove deletes the item and the index entry")
 

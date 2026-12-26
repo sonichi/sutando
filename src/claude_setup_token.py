@@ -208,7 +208,8 @@ def enroll(config_dir: str, index: Path, run: Callable = subprocess.run,
         return 1
     service = service_for(key)
     print(f"Paste the setup token for {label or 'this account'} at the prompt (it is not shown).")
-    # `-w` last: security prompts on the terminal, so the token is on no argv and in no file.
+    # `-w` last: security prompts on the terminal, so the token is on no argv and in no file. No
+    # vault_intercept.writer_lock here: held while a person pastes, it would block every other writer.
     run(["security", "add-generic-password", "-U", "-a", "sutando", "-s", service, "-w"])
     if not exists(service):
         print("No token was stored.", file=sys.stderr)
@@ -226,8 +227,13 @@ def remove(config_dir: str, index: Path, run: Callable = subprocess.run) -> int:
     key, label = _account(config_dir)
     service = service_for(key)
     if service:
-        run(["security", "delete-generic-password", "-a", "sutando", "-s", service],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with vault_intercept.writer_lock():
+                run(["security", "delete-generic-password", "-a", "sutando", "-s", service],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except RuntimeError:
+            print("Not removed: another secret is being saved. Try again in a moment.", file=sys.stderr)
+            return 1
     data = read_index(index)
     data.pop(key or "", None)
     write_index(index, data)

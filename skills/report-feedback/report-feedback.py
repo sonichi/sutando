@@ -206,6 +206,8 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
+    # A line that names the vault command goes whole.
+    text = re.sub(r"(?im)^.*\bvault[^\S\n]+set\b.*$", "<line removed: vault command>", text)
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
     # token=... / api_key: "..." / key=... / secret=... / password=... / authorization=...

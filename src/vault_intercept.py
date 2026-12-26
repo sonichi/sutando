@@ -26,7 +26,8 @@ Supported syntax (all case-insensitive):
     vault set KEY `value`         (backtick-quoted — backticks stripped)
     vault set KEY `value with spaces`  (backtick-quoted with spaces)
 
-Multiple commands in one message are all intercepted in a single pass.
+Multiple commands in one message are all intercepted in a single pass. A command in neither accepted
+form is refused, and everything after it is removed (vault_set_grammar).
 
 `redact_vault_commands(text)` is the non-storing variant: it scrubs vault-set
 patterns from text without touching the Keychain.  Use it for non-owner-tier
@@ -48,7 +49,8 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 import keychain_stdin
-from vault_set_grammar import VAULT_SET_RE as _VAULT_SET_RE
+import vault_set_grammar as grammar
+from vault_set_grammar import Command, ToTheEnd, replace_commands
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
 
 _ACCOUNT = "sutando"
@@ -114,41 +116,8 @@ def _read_manifest() -> dict:
 #   - FP: "the vault set command works fine" → key="command" (not env-shaped),
 #     value="works" (not a secret) → skip, left as prose
 #   - FN: "hey vault set APOLLO_KEY sk-..." mid-prose → "sk-..." is OpenAI → store
-# Grammar is canonical in vault_set_grammar.py, imported above as _VAULT_SET_RE — not
+# Grammar is canonical in vault_set_grammar.py, imported above — not
 # redefined here. This file adds the storage half (Keychain, detect-secrets) on top.
-
-# #2074: an unquoted value the FP guard doesn't recognize isn't proof of
-# prose — it can be a real secret the classifier missed (a 32-char Discord
-# client secret, a pa-/al-prefixed API key, ...). Used as a second signal
-# alongside scan_secrets(): only treat the match as prose (leave it alone)
-# when the key is a single plain lowercase-ASCII word; fail closed (redact +
-# report failed) for every other key shape, so ordinary sentences that
-# happen to match the loose regex still pass through untouched while any
-# deliberately-named key gets the fail-closed treatment.
-#
-# This is an EXCLUSION test, not an inclusion list: "prose" = the key
-# fullmatches `[a-z]+` and nothing else. Anything that isn't a single plain
-# lowercase word — digits, underscores, dashes, uppercase letters, or ANY
-# other punctuation (periods, slashes, colons, plus signs, @-signs, ...) —
-# counts as a deliberate key. Enumerating "deliberate" characters instead
-# (as the first version of this fix did) is an allowlist that will always
-# miss some real-world key shape; enumerating "prose" is a much smaller,
-# closed set (english words are just letters) so the exclusion is exhaustive
-# by construction.
-#
-# PR #2052 review history:
-# - qingyun-wu (2026-07-12, round 1): the original version only matched
-#   SCREAMING_SNAKE_CASE (`^[A-Z][A-Z0-9_]{1,}$`), so `pr_triage_activity_secret`,
-#   `PrTriageActivitySecret`, and `SOME-KEY` all still leaked.
-# - qingyun-wu (2026-07-12, round 2): the round-1 fix's own docstring said
-#   "deliberate = anything that isn't a single all-lowercase word," but the
-#   regex (`[A-Z0-9_-]`, an inclusion list) didn't actually implement that —
-#   lowercase keys with OTHER punctuation (`apikey.vault`, `apikey/vault`,
-#   `user:id`, `token+name`, `@token`) still slipped through as "prose" and
-#   leaked. This version finally matches the documented rule exactly: prose
-#   is defined as the narrow case (plain lowercase word), everything else
-#   fails closed.
-_LOOKS_LIKE_PLAIN_LOWERCASE_WORD = re.compile(r"[a-z]+")
 
 
 class InterceptResult(NamedTuple):
@@ -166,15 +135,30 @@ _KEYCHAIN_WRITE_TIMEOUT_S = 15
 # key's read), that key made once (a write, its read-back), three reads.
 _WRITER_LOCK_WAIT_S = 3 * _KEYCHAIN_WRITE_TIMEOUT_S + 8 * _KEYCHAIN_READ_TIMEOUT_S + 10
 KEYCHAIN_TIMEOUT_CODE = "vault_keychain_timeout"
-KEYCHAIN_STATE_UNKNOWN_CODE = "vault_keychain_state_unknown"
 KEYCHAIN_UNREADABLE_CODE = "vault_keychain_unreadable"
-INDEX_NOT_WRITTEN_CODE = "vault_index_not_written"
-OVERTOOK_NOTE = "another write of this key landed just before; this value replaced it"
+NOT_WRITTEN_CODE = "vault_not_written"
+OVERTOOK_NOTE = grammar.OVERTOOK_NOTE
 
 # The index fingerprints' key: an item of its own, under an account no vault key can name.
 _FINGERPRINT_ACCOUNT = "sutando-vault-index"
 _FINGERPRINT_SERVICE = "fingerprint-key"
 _FINGERPRINT_KEY_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class NotWritten(RuntimeError):
+    """A Keychain write that could not be started, or that reading back shows did not take effect."""
+
+
+class StateUnknown(RuntimeError):
+    """A Keychain write whose outcome could not be read back; the index is unchanged."""
+
+    CODE = "vault_keychain_state_unknown"
+
+
+class IndexNotWritten(RuntimeError):
+    """The Keychain holds the value, but the names index could not record it."""
+
+    CODE = "vault_index_not_written"
 
 
 class VaultBusy(RuntimeError):
@@ -265,9 +249,10 @@ def _release(fds: "list[int]") -> None:
 def writer_lock(wait_s=None):
     """The one writer transaction every vault write runs under (set, delete, chat interception, the
     CLI): a cross-process lock per workspace and one per Mac user, re-entrant within a thread, so a
-    caller can hold it across a read, a write and a compare. Lock order:
-    a caller holding connections.lock may take this; code holding this never takes connections.lock. A lock that cannot be taken is a RuntimeError, so the write
-    fails; one still held by another writer after `wait_s` (default _WRITER_LOCK_WAIT_S) is VaultBusy."""
+    caller can hold it across a read, a write and a compare. Lock order: a caller holding
+    connections.lock may take this; code holding this never takes connections.lock. A lock that cannot
+    be taken is a RuntimeError, so the write fails; one still held by another writer after `wait_s`
+    (default _WRITER_LOCK_WAIT_S) is VaultBusy."""
     if getattr(_WRITER, "depth", 0):
         _WRITER.depth += 1
         try:
@@ -287,27 +272,28 @@ def writer_lock(wait_s=None):
         _release(fds)
 
 
-def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT):
-    """Run a `security` write; on a timeout, read the key back: `landed(read)` True means the write
-    took effect (the result is None), False means it did not (vault_keychain_timeout)."""
+def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT) -> None:
+    """Run a `security` write, then read the key back whatever it answered: no exit status is taken as
+    proof either way. Returns only when `landed(read)`; else NotWritten, or StateUnknown when the
+    read-back gives no answer."""
+    code = NOT_WRITTEN_CODE
     try:
-        return subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True,
-                              timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        answer = f"security exited {done.returncode}"
     except subprocess.TimeoutExpired:
-        pass
+        code, answer = KEYCHAIN_TIMEOUT_CODE, f"security gave no answer within {_KEYCHAIN_WRITE_TIMEOUT_S}s"
+    except (OSError, ValueError) as e:
+        raise NotWritten(f"{code}: could not {verb} '{key}': security could not be run ({type(e).__name__}); "
+                         "nothing was written") from None
     try:
         took = landed(_lookup(account, key))
     except RuntimeError:
-        took = None
-    if took:
-        return None
-    if took is None:
-        raise RuntimeError(f"{KEYCHAIN_STATE_UNKNOWN_CODE}: could not {verb} '{key}' — security gave no answer "
-                           f"within {_KEYCHAIN_WRITE_TIMEOUT_S}s and reading it back failed; the manifest is "
-                           "unchanged and the Keychain item may or may not hold the write") from None
-    raise RuntimeError(f"{KEYCHAIN_TIMEOUT_CODE}: could not {verb} '{key}' — security gave no answer "
-                       f"within {_KEYCHAIN_WRITE_TIMEOUT_S}s and reading it back shows it did not take "
-                       "effect; nothing was changed") from None
+        raise StateUnknown(f"{StateUnknown.CODE}: could not {verb} '{key}' for certain: {answer} and reading it "
+                           "back failed; the manifest is unchanged and the Keychain item may or may not hold "
+                           "the write") from None
+    if not took:
+        raise NotWritten(f"{code}: could not {verb} '{key}': {answer} and reading it back shows it did not take "
+                         "effect; nothing was changed")
 
 
 def _entry(key: str) -> "dict | None":
@@ -331,6 +317,11 @@ def _as_read(value: str) -> str:
     return value.strip() if keychain_stdin.QUOTABLE.fullmatch(value) else value.encode("utf-8").hex()
 
 
+def _same(read: str, value: str) -> bool:
+    """A reader that got `read` got `value`."""
+    return read == _as_read(value) or read == value
+
+
 def _add_line(account: str, key: str, value: str) -> str:
     try:
         return keychain_stdin.add_line(key, account, value)
@@ -339,22 +330,26 @@ def _add_line(account: str, key: str, value: str) -> str:
 
 
 def _fingerprint_key(make: bool) -> "str | None":
-    """The key of the index's fingerprints, kept in the Keychain beside the secrets it fingerprints and
-    made when absent if `make`. None when there is no usable one; RuntimeError when it cannot be read."""
+    """The key of the index's fingerprints, kept in the Keychain beside the secrets it fingerprints. With
+    `make`, one that is absent or damaged is made anew. None when there is no usable one; RuntimeError
+    when it cannot be read."""
     held = _lookup(_FINGERPRINT_ACCOUNT, _FINGERPRINT_SERVICE)
-    if held is None and make:
-        new = secrets.token_hex(32)
-        result = _keychain_write(["security", "-i"], _FINGERPRINT_SERVICE, "store", lambda read: read == new,
-                                 stdin=_add_line(_FINGERPRINT_ACCOUNT, _FINGERPRINT_SERVICE, new),
-                                 account=_FINGERPRINT_ACCOUNT)
-        held = new if result is None or result.returncode == 0 else None
-    return held if held and _FINGERPRINT_KEY_RE.fullmatch(held) else None
+    if held and _FINGERPRINT_KEY_RE.fullmatch(held):
+        return held
+    if not make:
+        return None
+    new = secrets.token_hex(32)
+    _keychain_write(["security", "-i"], _FINGERPRINT_SERVICE, "store", lambda read: read == new,
+                    stdin=_add_line(_FINGERPRINT_ACCOUNT, _FINGERPRINT_SERVICE, new), account=_FINGERPRINT_ACCOUNT)
+    return new
 
 
 def _fingerprint(fp_key: str, key: str, save_id: str, value: str) -> str:
-    """Keyed, and bound to one save, so the index neither helps guess a value nor shows two are equal."""
-    message = json.dumps([key, save_id, _as_read(value)]).encode("utf-8")
-    return hmac.new(bytes.fromhex(fp_key), message, hashlib.sha256).hexdigest()
+    """"<which key>.<keyed digest>", bound to one save, so the index neither helps guess a value nor shows two
+    are equal, and a fingerprint made with another key is told from a changed value."""
+    def keyed(message: str) -> str:
+        return hmac.new(bytes.fromhex(fp_key), message.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{keyed('which key')[:12]}.{keyed(json.dumps([key, save_id, _as_read(value)]))}"
 
 
 def _store_in_keychain(key: str, value: str) -> Saved:
@@ -366,24 +361,20 @@ def _store_in_keychain(key: str, value: str) -> Saved:
 
 
 def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
-    result = _keychain_write(["security", "-i"], key, "store",
-                             lambda read: read is not None and _as_read(read) == _as_read(value), stdin=line)
-    if result is not None and result.returncode != 0:
-        raise RuntimeError(
-            f"vault: failed to store '{key}': "
-            f"{result.stderr.decode(errors='replace').replace(value, '[value]').strip()}"
-        )
+    _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line)
     save_id = secrets.token_hex(16)
     try:
         fp_key = _fingerprint_key(make=True)
-    except (RuntimeError, OSError):
+    except RuntimeError:
         fp_key = None  # the save stands; without a fingerprint replace_if refuses it
     try:
         _register_key(key, save_id, _fingerprint(fp_key, key, save_id, value) if fp_key else None)
-    except OSError as e:
-        raise RuntimeError(f"{INDEX_NOT_WRITTEN_CODE}: the Keychain holds the new value of '{key}', but the "
-                           f"index could not be written ({type(e).__name__})") from None
+    except (OSError, ValueError, TypeError) as e:
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: the Keychain holds the new value of '{key}', but the names "
+                              f"index could not be written ({type(e).__name__})") from None
     return save_id
+
+
 
 
 def replace_if(name: str, expected_id: str, new_value: str) -> str:
@@ -391,9 +382,9 @@ def replace_if(name: str, expected_id: str, new_value: str) -> str:
     entry has that id and the Keychain holds what that save wrote. Returns the new save's id.
 
     Nothing was written on ValueError, VaultBusy, ValueRefused, vault_keychain_unreadable, and
-    VaultChanged (also raised when the entry has no id or no fingerprint to tell by). The store's own
-    failures are set_vault_key's, vault_keychain_state_unknown among them. vault_index_not_written
-    means the Keychain DOES hold the new value but its id was not recorded.
+    VaultChanged (also raised when the entry has no id or no fingerprint to tell by), nor on
+    NotWritten. StateUnknown means the write may or may not have landed; IndexNotWritten that the
+    Keychain DOES hold the new value but its id was not recorded.
     """
     _check_set(name, new_value)
     line = _add_line(_ACCOUNT, name, new_value)
@@ -413,14 +404,16 @@ def _require_save(name: str, expected_id: str) -> None:
         raise changed("was saved again since")
     try:
         held, fp_key = lookup_vault_key(name), _fingerprint_key(make=False)
-    except (RuntimeError, OSError):
+    except RuntimeError:
         raise RuntimeError(f"{KEYCHAIN_UNREADABLE_CODE}: the Keychain could not be read to check '{name}'; "
                            "nothing was written") from None
-    if not (isinstance(fingerprint, str) and fp_key):
-        raise changed("cannot be compared with what its last save wrote")
-    if held is None or not hmac.compare_digest(_fingerprint(fp_key, name, save_id, held).encode(),
-                                               fingerprint.encode("utf-8", "replace")):
-        raise changed("was changed by a writer this index does not know of")
+    if held is None:
+        raise changed("is no longer in the Keychain")
+    now = _fingerprint(fp_key, name, save_id, held) if fp_key else ""
+    if not (isinstance(fingerprint, str) and fp_key) or fingerprint.partition(".")[0] != now.partition(".")[0]:
+        raise changed("cannot be compared with what its last save wrote, until it is saved once more")
+    if not hmac.compare_digest(now.encode(), fingerprint.encode("utf-8", "replace")):
+        raise changed("no longer holds what its last save here wrote")
 
 
 def _register_key(key: str, save_id: "str | None" = None, fingerprint: "str | None" = None) -> None:
@@ -483,6 +476,8 @@ def _lookup(account: str, key: str) -> "str | None":
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"vault: key '{key}' not read — security gave no answer "
                            f"within {_KEYCHAIN_READ_TIMEOUT_S}s") from None
+    except OSError as e:
+        raise RuntimeError(f"vault: key '{key}' not read — security could not be run ({type(e).__name__})") from None
     if result.returncode == _ERRSEC_ITEM_NOT_FOUND:
         return None
     if result.returncode != 0:
@@ -525,8 +520,9 @@ def set_vault_key(key: str, value: str) -> Saved:
     registration), for callers that already hold the value programmatically (CLI
     `set` verb, desktop Settings' BYO-key entry). It replaces whatever is there;
     the returned `overtook` says another write landed while this one waited.
-    Raises ValueError on an invalid key or empty value; RuntimeError when the
-    Keychain write fails or the value cannot be handed over (ValueRefused).
+    Raises ValueError on an invalid key or empty value, else RuntimeError:
+    nothing written (VaultBusy, ValueRefused, NotWritten), StateUnknown, or
+    IndexNotWritten when the Keychain holds the value but the index does not.
     """
     _check_set(key, value)
     return _store_in_keychain(key, value)
@@ -556,15 +552,9 @@ def _delete_from_keychain(key: str) -> None:
 
 
 def _delete_from_keychain_locked(key: str) -> None:
-    # rc 44 is errSecItemNotFound — already gone, so the manifest drop proceeds.
-    # Any other non-zero may leave the item LIVE; dropping it then strands a secret.
-    result = _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", key],
-                             key, "delete", lambda read: read is None)
-    if result is not None and result.returncode not in (0, _ERRSEC_ITEM_NOT_FOUND):
-        raise RuntimeError(
-            f"vault: failed to delete '{key}' from Keychain "
-            f"(rc={result.returncode}); manifest entry kept so the secret is not stranded"
-        )
+    # The entry goes only once the item reads back as absent; dropping it earlier strands a live secret.
+    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", key],
+                    key, "delete", lambda read: read is None)
     _deregister_key(key)
 
 
@@ -596,24 +586,20 @@ def intercept_vault_commands(text: str) -> InterceptResult:
     stored: list[str] = []
     failed: list[str] = []
 
-    def _replacer(m: re.Match) -> str:
-        key = m.group(1)
-        # Groups 2/3/4/5: double-quoted / single-quoted / backtick / bare token.
-        value = next(
-            (g for g in (m.group(2), m.group(3), m.group(4), m.group(5)) if g is not None),
-            "",
-        )
-        if not value:
+    def _replacer(command: Command) -> str:
+        key, value, is_quoted, shown = command.key, command.value, command.quoted, command.shown
+
+        def _refused(answer: str) -> str:
+            failed.append(shown)
+            return ToTheEnd(f"vault set {shown} {answer}")
+
+        if value is None:
+            return _refused(grammar.UNREADABLE)
+        if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            failed.append(key)
-            return f"vault set {key} [VAULT-EMPTY-VALUE]"
-        # FP guard: validate the VALUE field is actually a known secret pattern
-        # via detect-secrets. Genuine prose matches like "the vault set command
-        # works fine" (key="command", value="works") are left alone — see the
-        # _LOOKS_LIKE_PLAIN_LOWERCASE_WORD check below for why "not a known
-        # secret" alone no longer means "assume prose" (#2074). Quoted values bypass the guard
-        # entirely (user explicitly delimited the value).
-        is_quoted = m.group(2) is not None or m.group(3) is not None or m.group(4) is not None
+            return _refused(grammar.EMPTY)
+        # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
+        # same: the scanner may have missed it.
         if not is_quoted:
             try:
                 from secret_scanner import DETECT_SECRETS_ACTIVE, install_hint, scan_secrets
@@ -644,7 +630,6 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                     f"store immediately; see the task text for the install command.",
                     flush=True,
                 )
-                failed.append(key)
                 # The install hint must name THIS interpreter (sys.executable),
                 # not a bare `python3`: the bridges are launched with whichever
                 # interpreter had their client library (see the probes in
@@ -657,63 +642,34 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # `pip install --user` are refused by PEP 668, so the previous
                 # bare `python3 -m pip install detect-secrets` could not succeed
                 # on the most common Sutando host. Verified 2026-07-20.
-                return (
-                    f"vault set {key} [vault: REFUSED — detect-secrets not installed, "
-                    f"can't validate an unquoted value. AGENT: {install_hint(sys.executable)}. "
-                    f"Then tell the owner to re-send this vault set (or quote the value next "
-                    f"time). Never echo or ask for the value.]"
-                )
+                return _refused(f"{grammar.NO_SCANNER}{install_hint(sys.executable)}. Then tell the owner to send "
+                                f"this command again (or quote the value next time). Never echo or ask for the value.]")
             if not scan_secrets(value):
-                if _LOOKS_LIKE_PLAIN_LOWERCASE_WORD.fullmatch(key):
-                    # Key is nothing but a plain lowercase word (no digits,
-                    # underscores, dashes, uppercase, or other punctuation) —
-                    # this is almost certainly prose ("the vault set command
-                    # works fine" → key="command"), not a real command. Leave
-                    # it alone; redacting it would mangle ordinary sentences.
-                    # NOTE: this is a .fullmatch() exclusion test ("is the
-                    # WHOLE key just a lowercase word?"), not a .search() for
-                    # qualifying characters — the earlier version enumerated
-                    # "deliberate" characters (digit/underscore/dash/upper)
-                    # and missed lowercase-with-other-punctuation keys like
-                    # "apikey.vault" or "user:id", which still leaked.
-                    return m.group(0)
-                # Key is NOT a plain lowercase word (SCREAMING_SNAKE_CASE,
-                # lowercase snake_case, camelCase, PascalCase, dash-separated,
-                # or any other punctuation-containing shape) but the value
-                # wasn't recognized as a known secret shape. That's a classifier
-                # miss, not proof of prose — issue #2074: a real Discord
-                # client secret and pa-/al-prefixed API keys both slipped
-                # through here as unrecognized-therefore-untouched, leaking
-                # plaintext to disk (same root cause #2052 hit for bare
-                # UUIDs, fixed by widening recognition — but recognition can
-                # never be exhaustive, so THIS branch must fail closed too).
-                # Never store an unvalidated value; redact and surface it so
-                # the owner can resend quoted (which bypasses the guard
-                # entirely) to store it for real.
-                failed.append(key)
-                return (
-                    f"vault set {key} [vault: value not recognized as a secret, so it was "
-                    f"NOT STORED **and the text you sent has been discarded** — nothing was "
-                    f"kept anywhere, so you will need the value again. Resend it QUOTED: "
-                    f"vault set {key} \"value\" — quoting skips this classifier and "
-                    f"ATTEMPTS storage; you are stored only if the reply says "
-                    f"[STORED-IN-KEYCHAIN].]"
-                )
+                # A classifier miss is no proof of prose (#2074), so this fails closed.
+                return _refused(grammar.UNRECOGNISED)
         try:
             saved = _store_in_keychain(key, value)
             stored.append(key)
-            overtook = f" [vault: {OVERTOOK_NOTE}]" if saved.overtook else ""
-            return f"vault set {key} [STORED-IN-KEYCHAIN]{overtook}"
+            overtook = f" {grammar.OVERTOOK}" if saved.overtook else ""
+            return f"vault set {key} {grammar.STORED}{overtook}"
+        except IndexNotWritten:
+            stored.append(key)
+            return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
         except ValueRefused as e:
-            failed.append(key)
-            return f"vault set {key} [VAULT-STORE-FAILED] [vault: not stored, {e.reason}]"
-        except RuntimeError:
-            # Store failed — redact anyway so plaintext never reaches disk.
-            failed.append(key)
-            return f"vault set {key} [VAULT-STORE-FAILED]"
+            return _refused(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
+        except (NotWritten, VaultBusy):
+            return _refused(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
+        except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
+            return _refused(grammar.FAILED)
 
-    sanitized = _VAULT_SET_RE.sub(_replacer, text)
-    return InterceptResult(text=sanitized, stored=stored, failed=failed)
+    def _handled(command: Command) -> str:
+        try:
+            return _replacer(command)
+        except Exception:  # noqa: BLE001 - as above
+            failed.append(command.shown)
+            return ToTheEnd(f"vault set {command.shown} {grammar.FAILED}")
+
+    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
 
 
 def redact_vault_commands(text: str) -> str:
@@ -721,7 +677,6 @@ def redact_vault_commands(text: str) -> str:
 
     Use for non-owner-tier messages: prevents secrets from landing in task files
     while ensuring the Keychain is never written by an untrusted sender. Delegates
-    to the canonical vault_set_grammar implementation (single source, see the
-    module-level note above _VAULT_SET_RE) rather than reimplementing it here.
+    to the canonical vault_set_grammar implementation (single source) rather than reimplementing it here.
     """
-    return _grammar_redact_vault_commands(text, placeholder="[vault: non-owner tier — ignored]")
+    return _grammar_redact_vault_commands(text, placeholder=grammar.NOT_OWNER)
