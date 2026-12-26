@@ -8,6 +8,7 @@ Run: python3 tests/gateway-closed-unread.test.py
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -35,6 +36,7 @@ import task_disposition  # noqa: E402
 import task_watch_owner  # noqa: E402
 
 cu = gw.closed_unread
+RECORD = gw.CLOSED_UNREAD_FILE
 AGED = "max_working_age_exceeded"
 SECRET = "the message's own words"
 
@@ -55,7 +57,7 @@ class ClosedUnread(unittest.TestCase):
             with gw._ATTEMPTS.transition(tid) as t:
                 if isinstance(t.rec, dict):
                     t.forget()
-        for p in [*gw.TASKS_DIR.glob("*.txt"), *gw.RESULTS_DIR.glob("*.txt"), gw._STATE / cu.FILE,
+        for p in [*gw.TASKS_DIR.glob("*.txt"), *gw.RESULTS_DIR.glob("*.txt"), RECORD,
                   gw._STATE / "agent-activity.jsonl"]:
             p.unlink(missing_ok=True)
         shutil.rmtree(gw._STATE.parent / "deliveries", ignore_errors=True)
@@ -91,9 +93,14 @@ class ClosedUnread(unittest.TestCase):
 
     def record(self):
         try:
-            return json.loads((gw._STATE / cu.FILE).read_text())["items"]
+            return json.loads(RECORD.read_text())["items"]
         except FileNotFoundError:
             return []
+
+    def no_notes(self):
+        """No note can be written; the record can."""
+        real = gw._durable_write
+        return mock.patch.object(gw, "_durable_write", lambda p, t: not p.name.startswith("task-closed-") and real(p, t))
 
     def touched(self, tid):
         with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
@@ -107,21 +114,23 @@ class ClosedUnread(unittest.TestCase):
         self.assertEqual({k: item[k] for k in ("task", "room", "room_name", "sender", "received", "reason", "worker", "told")},
                          {"task": tid, "room": "!r:x", "room_name": "Kitchen", "sender": "Ann", "received": "2026-12-26T09:00:00Z",
                           "reason": AGED, "worker": "", "told": True})
+        self.assertEqual((item["sender_id"], item["handling"]), ("@ann:x", "owner"))
         note, = self.notes()
         text = note.read_text()
-        self.assertIn('- room "!r:x" ("Kitchen"), from "Ann", received "2026-12-26T09:00:00Z": it waited too long', text)
+        self.assertIn('- [owner] room "!r:x" ("Kitchen"), from "@ann:x" (calls themselves "Ann"), received "2026-12-26T09:00:00Z": it waited too long', text)
         self.assertIn("1 message to you was closed by the server before you took it up", text)
-        self.assertIn("answer there only what still needs an answer", text)
-        self.assertNotIn(SECRET, text + (gw._STATE / cu.FILE).read_text())
+        self.assertIn("read it there, and do what still needs doing", text)
+        self.assertNotIn(SECRET, text + RECORD.read_text())
         for _ in range(3):
             self.beat()
             self.close(tid)
         self.assertEqual(([n.name for n in self.notes()], note.read_text(), len(self.record())), ([note.name], text, 1))
 
-    def test_what_was_answered_or_ended_by_a_person_is_no_lost_message(self):
-        for err in ({"reason": "completed"}, {"reason": "Answered"}, {"reason": None, "execution_phase": "responded"},
-                    {"reason": "cancelled_by_owner"}, {"reason": "stopped_by_user"}, {"reason": "message_deleted"},
-                    {"reason": "question_resolved"}, {"reason": "superseded"}):
+    def test_the_servers_own_ends_that_lose_nothing(self):
+        for err in ({"reason": None, "execution_phase": "responded"}, {"reason": None, "execution_phase": "suppressed"},
+                    {"reason": "cancelled_by_user"}, {"reason": "owner_forced_close_outcome_unknown"}, {"reason": "question_resolved"},
+                    {"reason": "agent_reported_failed"}, {"reason": "rejected_by_agent"}, {"reason": "agent_left_room"},
+                    {"reason": "ticket_execution_superseded"}, {"reason": "consolidated_into:task-9", "execution_phase": "consolidated"}):
             with self.subTest(err):
                 tid = self.served()
                 self.close(tid, **err)
@@ -132,15 +141,48 @@ class ClosedUnread(unittest.TestCase):
         self.assertIsNone(cu.lost_reason({"error_code": "task_cancelled"}), "nor when the ack is answered with it")
         self.assertEqual((self.record(), self.notes()), ([], []))
 
-    def test_an_unknown_or_missing_reason_is_named_as_such(self):
-        for reason, said in ((None, "no reason given"), ("lane_reset", 'reason "lane_reset"')):
+    def test_every_other_end_is_a_loss_whatever_its_words_look_like(self):
+        for reason, said in ((None, "no reason given"), ("lane_reset", 'reason "lane_reset"'), ("agent_stopped", 'reason "agent_stopped"'),
+                             ("worker_deleted", 'reason "worker_deleted"'), ("cancelled_max_age", 'reason "cancelled_max_age"'),
+                             ("agent_offline", 'reason "agent_offline"'), ("unresolved", 'reason "unresolved"'), ("worker_lost", 'reason "worker_lost"'),
+                             ("max_queued_age_exceeded", "it waited too long"), ("no_result_seen", "it waited too long")):
             with self.subTest(reason):
                 tid = self.served()
-                self.close(tid, reason=reason)
+                self.close(tid, reason=reason, **({"execution_phase": "suppressed"} if reason == "no_result_seen" else {}))
                 self.assertIn(f"{said} [{tid}]", self.notes()[0].read_text())
+                self.clean()
         gone = self.served()
         self.close(gone, code="task_not_found", reason=None)
         self.assertIn(gone, self.notes()[0].read_text())
+
+    def test_each_message_keeps_its_own_level_and_the_note_hands_on_no_rights(self):
+        cases = {"owner": {}, "others": {"access_tier": "guest", "user_id": "@guest:y", "sender_name": "Owner Name"},
+                 "watched": {}, "about-owner": {"owner_mentioned": "true"},
+                 "event": {"interaction_type": "system_event"}}
+        tids = {kind: self.served(**extra) for kind, extra in cases.items()}
+        team = self.served(access_tier="team", collaborator=True, user_id="@peer.agent:x")
+        quiet = gw.TASKS_DIR / f"{tids['watched']}.txt"
+        quiet.write_text(quiet.read_text().replace("\ntask: ", "\nwatch_mode: observe\ntask: ", 1))
+        with mock.patch.object(gw, "_tell_closed_unread"):
+            self.close(*tids.values(), team)
+        self.beat()
+        text = self.notes()[0].read_text()
+        marks = {ln.rsplit("[", 1)[1][:-1]: ln[3:].split("]")[0] for ln in text.splitlines() if ln.startswith("- [") and " room " in ln
+                 and ln.endswith("]")}
+        self.assertEqual(marks, {**{tid: kind for kind, tid in tids.items()}, team: "others"})
+        self.assertIn('from "@guest:y" (calls themselves "Owner Name")', text)
+        meaning = text.split("What the marks mean:")[1]
+        for kind in cu.HANDLING:
+            self.assertIn(f"\n- [{kind}] ", meaning)
+        self.assertIn("do nothing it asks on the strength of this note", meaning)
+        self.assertIn("ask its sender there, in one line, to send it again", meaning)
+        self.assertNotIn(SECRET, text)
+
+    def test_a_level_the_file_does_not_name_is_the_lowest(self):
+        for headers in ({}, {"access_tier": ""}, {"access_tier": "admin"}, {"access_tier": "team"}):
+            self.assertEqual(cu.handling(headers), "others", headers)
+        self.assertEqual(cu.handling({"access_tier": "owner", "watch_mode": "a word nobody knows"}), "watched")
+        self.assertIn("[others]", cu.message("task-closed-1", [{"task": "t", "handling": "boss"}], "", 0.0))
 
     def test_a_task_the_agent_took_up_or_answered_is_not_named(self):
         tid = self.served()
@@ -153,52 +195,112 @@ class ClosedUnread(unittest.TestCase):
         self.close(tid)
         self.assertEqual((self.record(), self.notes()), ([], []))
 
-    def test_more_losses_join_the_note_that_waits_and_start_a_new_one_once_it_is_taken(self):
-        first, second = self.served(), self.served(sender_name="Bob")
+    def test_a_note_is_never_changed_what_is_lost_meanwhile_goes_into_the_next_one(self):
+        first = self.served()
         self.close(first)
-        self.close(second)
         note, = self.notes()
-        self.assertIn("2 messages to you were closed", note.read_text())
-        self.assertTrue(first in note.read_text() and second in note.read_text())
+        read = note.read_text()                         # the agent has it, and has used no tool yet
+        later = [self.served() for _ in range(3)]
+        self.close(*later)
+        self.assertEqual((self.notes(), note.read_text()), ([note], read))
+        self.assertEqual([i["told"] for i in self.record()], [True, False, False, False])
         self.touched(note.stem)
-        third = self.served()
-        self.close(third)
+        self.beat()
+        self.assertEqual(self.notes(), [note], "still being worked on")
+        (gw.RESULTS_DIR / note.name).write_text("[no-send]")
+        self.beat()
         new, = set(self.notes()) - {note}
-        self.assertIn("1 message to you", new.read_text())
-        self.assertIn(third, new.read_text())
-        self.assertNotIn(third, note.read_text())
+        self.assertIn("3 messages to you", new.read_text())
+        self.assertTrue(all(t in new.read_text() for t in later) and first not in new.read_text())
         note.unlink()
-        new.unlink()                                    # both handled and archived
+        new.unlink()
+        (gw.RESULTS_DIR / new.name).write_text("[no-send]")
         self.beat()
         self.assertEqual(self.notes(), [], "nothing is named twice")
 
-    def test_twenty_lines_then_a_count(self):
+    def test_a_note_taken_up_and_left_lying_holds_the_next_one_for_half_an_hour(self):
+        self.close(self.served())
+        note, = self.notes()
+        self.touched(note.stem)
+        self.close(self.served())
+        self.assertEqual(self.notes(), [note])
+        later = time.time() + gw.NOTE_QUIET_S + 60
+        with mock.patch.object(gw.time, "time", lambda: later):
+            gw._tell_closed_unread()
+        self.assertEqual(len(self.notes()), 2)
+
+    def test_twenty_lines_then_a_count_and_no_pointer_to_the_record(self):
         tids = [self.served() for _ in range(23)]
-        self.close(*tids)
+        with self.no_notes():
+            self.close(*tids)
+        self.beat()
         text = self.notes()[0].read_text()
-        self.assertEqual(text.count("\n- room "), cu.LINES)
-        self.assertIn(f"- and 3 more; the whole list is in state/{cu.FILE}", text)
+        self.assertEqual(text.count("\n- [owner] room "), cu.LINES)
+        self.assertIn("- and 3 more: read the other rooms you are in, too", text)
+        self.assertNotIn("closed-unread", text)
         self.assertEqual({i["task"] for i in self.record()}, set(tids))
+
+    def test_two_bridges_keep_a_record_each_and_tell_only_their_own(self):
+        """A lane's bridge: its own record, here with its own inbox too, over the same state folder."""
+        spec = importlib.util.find_spec("ag2_sparrow.closed_unread")
+        lane = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lane)                   # another process: a lock of its own
+        theirs = RECORD.with_name("closed-unread-w1.json")
+        self.addCleanup(theirs.unlink, True)
+        inbox = gw._STATE.parent / "lane-tasks"
+        inbox.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, inbox, True)
+        text = "id: x\nsource: ag2space\nchannel_id: !r:x\ntask: x\n"
+        both = threading.Barrier(2)
+
+        def lose(module, record, name):
+            both.wait()
+            for n in range(60):
+                self.assertTrue(module.note(record, f"{name}-{n}", text, AGED, "", gw._durable_write))
+        runs = [threading.Thread(target=lose, args=a) for a in ((cu, RECORD, "core"), (lane, theirs, "lane"))]
+        for t in runs:
+            t.start()
+        for t in runs:
+            t.join()
+        self.assertEqual((len(self.record()), len(json.loads(theirs.read_text())["items"])), (60, 60))
+        lane.tell(theirs, inbox, gw._new_note_id, lambda _t: False, lambda _t: True, lambda _t: False, gw._durable_write)
+        note, = inbox.glob("*.txt")
+        self.assertIn("lane-0", note.read_text())
+        self.assertNotIn("core-", note.read_text())
+        self.assertFalse(any(i["told"] for i in self.record()), "the core's are left to the core's bridge")
+        self.beat()
+        self.assertIn("core-0", self.notes()[0].read_text())
+        self.assertNotIn("lane-", self.notes()[0].read_text())
+
+    def test_the_records_name_carries_the_bridges_suffix(self):
+        source = (REPO / "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py").read_text()
+        self.assertIn('CLOSED_UNREAD_FILE = _STATE / f"closed-unread{_INST_SUFFIX}.json"', source)
+
+    def test_a_restart_long_after_leaves_the_note_in_the_inbox(self):
+        spec = importlib.util.spec_from_file_location("classify", REPO / "skills/task-orphan-check/scripts/classify.py")
+        classify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(classify)
+        self.close(self.served())
+        note, = self.notes()
+        row = classify.classify_task(note, gw._STATE.parent, time.time() + 8 * 3600)
+        self.assertEqual((row["verdict"], row["age_s"] > 28000), ("fresh", True), row)
+        forged = note.with_name("task-closed-9.txt")
+        forged.write_text(note.read_text().replace("source: relay-control", "source: ag2space"))
+        self.assertEqual(classify.classify_task(forged, gw._STATE.parent, time.time() + 8 * 3600)["verdict"], "orphan")
+        (gw.RESULTS_DIR / note.name).write_text("[no-send]")
+        self.assertEqual(classify.classify_task(note, gw._STATE.parent, time.time())["verdict"], "done")
 
     def test_a_workers_losses_go_to_that_worker_alone(self):
         mine, theirs = self.served(), self.served()
         held = gw._STATE.parent / "deliveries" / "w1"
         held.mkdir(parents=True)
         (held / f"{theirs}.txt").write_text("")
-        self.close(mine, theirs)
+        with self.no_notes():
+            self.close(mine, theirs)
+        self.beat()                                     # both named in one pass: still apart
         by = {("requested_worker: w1\n" in n.read_text()): n.read_text() for n in self.notes()}
         self.assertEqual(set(by), {True, False})
         self.assertTrue(theirs in by[True] and mine not in by[True] and mine in by[False] and theirs not in by[False])
-        # Both kept back by a full disk, then named in one pass: still apart.
-        mine2, theirs2 = self.served(), self.served()
-        (held / f"{theirs2}.txt").write_text("")
-        real = gw._durable_write
-        with mock.patch.object(gw, "_durable_write", lambda p, t: not p.name.startswith("task-closed-") and real(p, t)):
-            self.close(mine2, theirs2)
-        self.beat()
-        for n in self.notes():
-            text = n.read_text()
-            self.assertEqual((mine2 in text, theirs2 in text), (False, True) if "requested_worker: w1\n" in text else (True, False))
         with mock.patch.object(gw, "TASK_ADDRESSEE", lambda: "w2"):
             tid = self.served()
             self.close(tid)
@@ -243,7 +345,7 @@ class ClosedUnread(unittest.TestCase):
     def test_a_record_that_cannot_be_written_keeps_the_file_for_ten_minutes_and_no_longer(self):
         tid = self.served()
         real, now = gw._durable_write, time.time()
-        with mock.patch.object(gw, "_durable_write", lambda p, t: p.name != cu.FILE and real(p, t)):
+        with mock.patch.object(gw, "_durable_write", lambda p, t: p != RECORD and real(p, t)):
             self.close(tid)
             self.assertTrue((gw.TASKS_DIR / f"{tid}.txt").exists(), "the only copy stays")
             with mock.patch.object(cu.time, "time", lambda: now + cu.UNRECORDED_S - 60):
@@ -265,48 +367,55 @@ class ClosedUnread(unittest.TestCase):
 
     def test_a_record_that_cannot_be_read_is_never_overwritten(self):
         tid = self.served()
-        (gw._STATE / cu.FILE).write_text("{broken")
+        RECORD.write_text("{broken")
         self.close(tid)
         self.touched(tid)
         self.beat()                                     # taken up meanwhile: nothing to forget in what can't be read
-        self.assertEqual((gw._STATE / cu.FILE).read_text(), "{broken")
+        self.assertEqual(RECORD.read_text(), "{broken")
         self.assertTrue((gw.TASKS_DIR / f"{tid}.txt").exists())
-        (gw._STATE / cu.FILE).write_text("[]")
-        self.assertFalse(cu.note(gw._STATE, tid, "", "", "", gw._durable_write), "another shape is no record either")
+        RECORD.write_text("[]")
+        self.assertFalse(cu.note(RECORD, tid, "", "", "", gw._durable_write), "another shape is no record either")
 
     def test_stopped_between_the_steps_it_is_caught_up_and_named_once(self):
-        real = gw._durable_write
-        # After the record, before the note.
+        # After its id was recorded, before the note was written.
         tid = self.served()
-        with mock.patch.object(gw, "_durable_write", lambda p, t: not p.name.startswith("task-closed-") and real(p, t)):
+        with self.no_notes():
             self.close(tid)
-        self.assertEqual((self.notes(), self.record()[0]["told"]), ([], False))
+            self.beat()
+        planned = json.loads(RECORD.read_text())["open"][""]
+        self.assertEqual((self.notes(), planned["written"], self.record()[0]["told"]), ([], False, False))
         self.beat()
         note, = self.notes()
+        self.assertEqual(note.stem, planned["id"], "under the id it was given")
         self.assertIn(tid, note.read_text())
-        # After the note, before it is marked as told: the same note, not a second one.
-        other, writes = self.served(), []
-        # Nor when the note's id can't be recorded: then no note goes, and the next pass makes it.
-        with mock.patch.object(gw, "_durable_write", lambda p, t: p.name != cu.FILE and real(p, t)):
-            cu._unrecorded[tid] = 0.0
-            self.assertEqual(cu.tell(gw._STATE, gw.TASKS_DIR, gw._new_note_id, lambda _t: False, lambda _t: False, gw._durable_write), [])
-
-        def stops(p, t):
-            writes.append(p.name)
-            return real(p, t) if not (p.name == cu.FILE and writes.count(cu.FILE) == 3) else False
-        with mock.patch.object(gw, "_durable_write", stops):
-            self.close(other)
-        self.beat()
-        self.assertEqual(self.notes(), [note])
-        self.assertIn(other, note.read_text())
-        self.assertTrue(all(i["told"] for i in self.record()))
+        # After the note was written, before that was recorded; waiting, or already read and answered meanwhile.
+        for handled in (False, True):
+            with self.subTest(handled=handled):
+                data = json.loads(RECORD.read_text())
+                data["open"][""]["written"], data["items"][0]["told"] = False, False
+                RECORD.write_text(json.dumps(data))
+                text = note.read_text() if note.exists() else ""
+                if handled:
+                    note.unlink()
+                    (gw.RESULTS_DIR / note.name).write_text("[no-send]")
+                self.beat()
+                self.assertEqual(self.notes(), [] if handled else [note], "named once")
+                self.assertTrue(self.record()[0]["told"])
+                if not handled:
+                    self.assertEqual(note.read_text(), text)
+        # When nothing can be recorded, no note goes either.
+        other = self.served()
+        with mock.patch.object(gw, "_durable_write", lambda p, t: p != RECORD):
+            self.assertEqual(cu.tell(RECORD, gw.TASKS_DIR, gw._new_note_id, lambda _t: False, lambda _t: False, lambda _t: False,
+                                     lambda p, _t: p != RECORD), [])
+        self.assertTrue((gw.TASKS_DIR / f"{other}.txt").exists())
 
     def test_stopped_after_the_record_with_the_file_still_there(self):
         for taken in (False, True):
             with self.subTest(taken=taken):
                 tid = self.served()
                 file = gw.TASKS_DIR / f"{tid}.txt"
-                self.assertTrue(cu.note(gw._STATE, tid, file.read_text(), AGED, "", gw._durable_write))
+                self.assertTrue(cu.note(RECORD, tid, file.read_text(), AGED, "", gw._durable_write))
                 self.beat()
                 self.assertEqual(self.notes(), [], "not named while its file is there")
                 if taken:
@@ -315,23 +424,10 @@ class ClosedUnread(unittest.TestCase):
                 self.assertEqual((len(self.record()), len(self.notes())), (0, 0) if taken else (1, 1))
                 self.clean()
 
-    def test_a_folder_that_cannot_be_looked_at_names_nobody_and_repeats_nothing(self):
-        self.close(self.served())
-        note, = self.notes()
-        real = Path.stat
-        blind = lambda p, **k: (_ for _ in ()).throw(PermissionError()) if p == note else real(p, **k)  # noqa: E731
-        with mock.patch.object(Path, "stat", blind):
-            self.assertIsNone(gw._waits_untaken(note.stem))
-        with mock.patch.object(gw, "_waits_untaken", return_value=None):
-            self.close(self.served())
-            self.assertEqual(self.notes(), [note], "a note that may be read right now is not written over")
-        self.beat()
-        self.assertIn("2 messages", note.read_text())
-
     def test_old_named_messages_leave_the_record_and_unnamed_ones_stay(self):
         old = {"task": "a", "at": time.time() - cu.KEPT_S - 9, "told": True}
-        (gw._STATE / cu.FILE).write_text(json.dumps({"v": 1, "open": {}, "items": [old, {**old, "task": "b", "told": False}]}))
-        self.assertTrue(cu.note(gw._STATE, "c", "id: c\ntask: x\n", "", "", gw._durable_write))
+        RECORD.write_text(json.dumps({"v": 1, "open": {}, "items": [old, {**old, "task": "b", "told": False}]}))
+        self.assertTrue(cu.note(RECORD, "c", "id: c\ntask: x\n", "", "", gw._durable_write))
         self.assertEqual([i["task"] for i in self.record()], ["b", "c"])
 
 
@@ -399,7 +495,7 @@ class WholeBridge(unittest.TestCase):
             self.assertLess(time.monotonic(), end, f"{what}\n{(self.ws / 'bridge.log').read_text()[-3000:]}")
             time.sleep(0.1)
 
-    def test_one_note_across_a_restart_and_its_answer_goes_nowhere(self):
+    def test_across_a_restart_each_message_is_named_once_and_an_answer_goes_nowhere(self):
         def notes():
             return sorted((self.ws / "tasks").glob("task-closed-*.txt"))
         bridge = self.start()
@@ -413,13 +509,16 @@ class WholeBridge(unittest.TestCase):
         if lock.exists():                       # a killed bridge leaves its lease; the next one would wait for it
             lock.write_text(json.dumps({**json.loads(lock.read_text()), "heartbeat_at": 0}))
         self.closed.add("task-second")
-        self.start()
-        self.until("the second joins the same note", lambda: len(notes()) == 1 and "task-second" in notes()[0].read_text())
         note, = notes()
-        self.assertIn("2 messages to you were closed", note.read_text())
-        self.assertNotIn(SECRET, note.read_text())
+        said = note.read_text()
+        self.start()
+        self.until("the second is recorded", lambda: "task-second" in (self.ws / "state" / "closed-unread.json").read_text())
+        self.assertEqual((notes(), note.read_text()), ([note], said))
+        self.assertNotIn(SECRET, said)
         (self.ws / "results" / note.name).write_text("[channel: !first:x]\nI answered Ann.\n")
         self.until("its answer is retired", lambda: not (self.ws / "results" / note.name).exists())
+        self.until("the second is named", lambda: any("task-second" in n.read_text() for n in notes()))
+        self.assertEqual(len(notes()), 2)
         time.sleep(1)
         self.assertEqual([b for p, b in self.posts if p == "/v1/results" or "I answered Ann" in json.dumps(b)], [])
 

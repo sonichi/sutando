@@ -545,6 +545,8 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
 # Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
+# Messages the server closed before the agent took them up; this bridge's own alone.
+CLOSED_UNREAD_FILE = _STATE / f"closed-unread{_INST_SUFFIX}.json"
 # Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
 BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
@@ -6938,20 +6940,27 @@ def _holder_of(tid: str) -> str:
     return next((p.parent.name for p in (_STATE.parent / "deliveries").glob(f"*/{glob.escape(tid)}.txt")), "")
 
 
-def _waits_untaken(tid: str) -> "bool | None":
-    """Whether this task's file is in the inbox and no turn has touched it; None when that can't be told."""
-    try:
-        mtime = (TASKS_DIR / f"{tid}.txt").stat().st_mtime
-    except FileNotFoundError:
+# A note the agent took up and gave no result to is done with this long after its last activity.
+NOTE_QUIET_S = 1800
+
+
+def _note_open(tid: str) -> bool:
+    """Whether the agent still has this note before it: in the inbox, without a result, and not left lying."""
+    if not _task_pending(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") or _delivered_copy_exists(tid):
         return False
-    except OSError:
-        return None
     activity = task_attempts.last_activity(_STATE, tid)
-    return not ((activity is not None and activity >= mtime) or _seat_took(tid, mtime))
+    return activity is None or time.time() - activity < NOTE_QUIET_S
+
+
+def _note_known(tid: str) -> bool:
+    """Whether this note was ever written: it is in the inbox or an archive, or there is a result for it."""
+    return (_task_pending(tid) or _task_archived(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") is not False
+            or _delivered_copy_exists(tid))
 
 
 def _tell_closed_unread() -> None:
-    for note in closed_unread.tell(_STATE, TASKS_DIR, _new_note_id, _task_pending, _waits_untaken, _durable_write):
+    for note in closed_unread.tell(CLOSED_UNREAD_FILE, TASKS_DIR, _new_note_id, _task_pending, _note_open, _note_known,
+                                   _durable_write):
         _log(f"note {note}: names the messages the server closed before they were taken up")
 
 
@@ -6968,7 +6977,7 @@ def _withdraw_closed(t, why: str) -> None:
     if answered is None:
         return                                  # cannot be told: its marker stays for the next pass
     if answered or _own_copy_exists(tid):
-        closed_unread.forget(_STATE, tid, _durable_write)
+        closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
         t.put(owed_close=None)
         return
     lost = (t.rec.get("owed_close") or {}).get("lost")
@@ -6981,7 +6990,7 @@ def _withdraw_closed(t, why: str) -> None:
                 break                           # the core's turn has touched it: taken
             # The record first: once the file is gone, nothing else here names the room and the sender.
             if isinstance(lost, str) and not closed_unread.note(
-                    _STATE, tid, path.read_text(encoding="utf-8", errors="replace"), lost, _holder_of(tid), _durable_write):
+                    CLOSED_UNREAD_FILE, tid, path.read_text(encoding="utf-8", errors="replace"), lost, _holder_of(tid), _durable_write):
                 if not closed_unread.may_go_unrecorded(tid):
                     _log_backoff((tid, "closed-unrecorded"), f"task {tid}: {why}, and could not be recorded as lost — "
                                  "its task file stays for now")
@@ -6997,7 +7006,7 @@ def _withdraw_closed(t, why: str) -> None:
         t.put(owed_close=None)
         _tell_closed_unread()
         return
-    closed_unread.forget(_STATE, tid, _durable_write)
+    closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
     if t.rec.get("answer_offered"):
         answered = t.answered_here()
         if answered is None:
