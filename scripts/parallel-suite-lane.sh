@@ -222,20 +222,29 @@ _lane_reset() (
     _lane_identity "$1" || return 1
     GIT_COMMON_DIR="$LANE_COMMON_DIR" GIT_INDEX_FILE="$admin/index" \
         git --git-dir="$admin" --work-tree=. -c core.worktree=. \
-        -c core.fsmonitor=false clean -fdq -e node_modules || return 1
+        -c core.fsmonitor=false clean -fdq -e node_modules -e '.lane-removed-*' || return 1
     _lane_identity "$1"
 )
 
-# What a suite leaves in its checkout when it runs an import without a home and a workspace of its own.
-# Printed, and removed so the next suite on this worker is not blamed; git ignores both, so the reset keeps them.
+# What a suite leaves in its checkout when it runs an import without a home and a workspace of its own: printed,
+# and renamed away so the next suite on this worker is not blamed (git ignores both, so the reset keeps them).
+# Nothing is deleted here. A rename of one name in the worker's folder moves a link itself, never what it points
+# to, whatever is swapped in meanwhile; `git worktree remove` deletes it later and follows no link either.
 _lane_home_copies() (
     cd "${worker_dirs[$1]}" && _lane_identity "$1" || exit 1
     [ "$(_lane_inode .)" = "${worker_inodes[$1]}" ] || exit 1
-    for copy in workspace/.claude-sutando .env; do
-        [ -e "./$copy" ] || [ -L "./$copy" ] || continue
-        echo "$copy"
-        rm -rf "./$copy" || exit 1
-    done
+    names=()
+    if [ -L workspace ]; then
+        echo "workspace, a link,"; names+=(workspace)
+    elif [ -d workspace ] && ! { [ -r workspace ] && [ -x workspace ]; }; then
+        echo "workspace, without access,"; names+=(workspace)
+    elif [ -e workspace/.claude-sutando ] || [ -L workspace/.claude-sutando ]; then
+        echo "workspace/.claude-sutando"; names+=(workspace)
+    fi
+    if [ -e .env ] || [ -L .env ]; then echo ".env"; names+=(.env); fi
+    [ "${#names[@]}" = 0 ] || python3 -c 'import os, sys
+for name in sys.argv[1:]:
+    os.rename(name, ".lane-removed-" + os.urandom(6).hex() + "-" + name.lstrip("."))' "${names[@]}"
 )
 
 # A CI runner's home has neither, so there such an import would find nothing and pass.
@@ -295,7 +304,7 @@ for _w in $(seq 1 "$WORKERS"); do
             printf "%s\n" "$rc" > "$rec.rc"
             printf "%s\n" "$(( SECONDS - _t0 ))" > "$rec.time"
             _lane_stop_group "$suite_pid" && stopped=0 || stopped=1
-            copies="$(_lane_home_copies "$_w")" || true  # a worker it could not look at is stopped by the reset below
+            copies="$(_lane_home_copies "$_w")" || { stopped=1; copies="${copies:+$copies }something that could not be moved away"; }
             if [ -n "$copies" ]; then
                 echo "FAIL: $f put ${copies//$'\n'/ and } into its checkout. Give it a HOME and a workspace of its own." >> "$RECDIR/.suite-$_w.out"
                 [ "$rc" != 0 ] || printf "1\n" > "$rec.rc"
