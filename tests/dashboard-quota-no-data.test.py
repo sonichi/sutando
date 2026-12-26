@@ -23,6 +23,10 @@ default cannot come back.
 Plain-python self-runner (no pytest — CI runs these files directly).
 """
 
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import importlib.util
 import re
 import sys

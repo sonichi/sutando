@@ -11,6 +11,7 @@ update was claimed by nobody and stayed queued.
   c) bare proactive, ag2space last-active                        -> delivered (positive control)
   d) [channel: room on another homeserver], discord last-active  -> not claimed
   e) [channel: discord snowflake]                                -> not claimed
+  g) a name whose time is over                                   -> not claimed; the same with time left -> one post
   f) the peer bridges' own body gates leave the matrix-room file alone
 
 Loads src/remote-gateway-bridge.py in-process (its real PROACTIVE_CLAIM_GATE),
@@ -63,7 +64,7 @@ def load(ws: Path, cfg: Path):
     return mod
 
 
-def run(body: str, last_active: str, passes: int = 2):
+def run(body: str, last_active: str, passes: int = 2, name: str = "proactive-1.txt"):
     """Drive the real drain `passes` times; returns (posts, file still queued)."""
     ws = Path(tempfile.mkdtemp(prefix="gw-body-target-ws-"))
     cfg = Path(tempfile.mkdtemp(prefix="gw-body-target-cfg-"))
@@ -92,7 +93,7 @@ def run(body: str, last_active: str, passes: int = 2):
     mod._log = lambda *_a, **_k: None
     mod._reenroll_identity = lambda: AGENT
     mod._ROUTING.update(owner_dm=OWNER_DM, loaded=True, next=time.time() + 3600)
-    queued = ws / "results" / "proactive-1.txt"
+    queued = ws / "results" / name
     queued.write_text(body, encoding="utf-8")
     gate_is_production = mod.PROACTIVE_CLAIM_GATE is mod._ag2space_proactive_claim_gate
     for _ in range(passes):
@@ -122,6 +123,16 @@ def main() -> int:
 
     posts, queued, _ = run("[channel: 1530802402603700415]\nfor discord\n", "ag2space")
     check(posts == [] and queued, f"e) a discord target is not claimed: posts={posts} queued={queued}")
+
+    for left, sent in ((-60, 0), (600, 1)):
+        name = f"proactive-expires-at-{int(time.time()) + left}-x.to-ag2space.txt"
+        posts, queued, _ = run(f"[channel: {ROOM}]\nasks\n", "ag2space", name=name)
+        check(len(posts) == sent and queued is not bool(sent), f"g) {left}s left: posts={posts} queued={queued}")
+
+    # Names people and agents choose themselves: a date or a time in one is no end.
+    for name in ("proactive-until-2026-review.txt", "proactive-until-17-00-reminder.txt", "proactive-expires-at-2026-x.txt"):
+        posts, queued, _ = run(f"[channel: {ROOM}]\nhello\n", "ag2space", name=name)
+        check(len(posts) == 1 and not queued, f"g) {name}: posts={posts} queued={queued}")
 
     sys.path.insert(0, str(REPO / "src"))
     from proactive_routing import body_claimable_by, redirect_target_is_foreign  # noqa: E402

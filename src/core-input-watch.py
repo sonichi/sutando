@@ -71,6 +71,7 @@ import sys as _sys
 _sys.path.insert(0, _osp.dirname(_osp.abspath(__file__)))
 from gateway_serving import read_verdict as read_gateway_verdict, status_path as gateway_status_path  # noqa: E402
 from worker_auth_state import authenticated_turn, idle_since_sign_in, login_expired, refusal_answered  # noqa: E402
+import agents_room_notice  # noqa: E402
 import cli_wedge  # noqa: E402
 import pane_composer  # noqa: E402
 import core_block_signal  # noqa: E402
@@ -2432,6 +2433,12 @@ def main():
                                     workspace=workspace)
                 if not a.seat:
                     core_gate_notice.end_outage(workspace)
+            # A question that is being answered right now is neither: only one that stays goes to the agents room.
+            stands = verdict == "escalate" and kind == sag.KIND
+            agents_room_notice.account_question(workspace, a.seat, asked=(
+                (True if account_card and not account_acted and not account_card.get("retrying") else None) if stands
+                else False if verdict == "resolve" and state in ("running", "idle-ready") else None),
+                serving=gateway_alive(a.app_data, state_dir) is not False)
         if a.once:
             return
         _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)

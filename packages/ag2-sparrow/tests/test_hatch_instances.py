@@ -338,7 +338,11 @@ class Instances(ha.Base):
         primary = self.cli("verify")
         self.assertEqual(primary.returncode, 1)
         self.assertIn("FAIL hook definition:", primary.stdout, "the primary's hook is not registered")
-        self.assertNotIn("dev", primary.stdout.split("Manual test")[0])
+        # Without the temp folder's path, whose random name may hold a "dev".
+        said = primary.stdout.split("Manual test")[0]
+        for folder in {str(self.home), str(self.home.resolve())}:
+            said = said.replace(folder, "~")
+        self.assertNotIn("dev", said)
 
     def test_keepalive_and_uninstall_with_an_instance_touch_only_that_instance(self):
         self.install("install", "--mxid", AGENT, "--no-service")

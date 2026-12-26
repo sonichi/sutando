@@ -28,6 +28,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.passwd_home import own_passwd_home  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -1849,7 +1850,7 @@ class LauncherTmux(ConnectBase):
     def setUp(self):
         super().setUp()
         script = self.bin / cli.COMMAND
-        script.write_text(CONSOLE_SH % {"py": sys.executable, "pkg": PKG, "cov": covered_code("")})
+        script.write_text(CONSOLE_SH % {"py": sys.executable, "pkg": PKG, "cov": own_passwd_home.child_code(covered_code("")).replace("'", '"')})
         script.chmod(0o755)
         os.environ[CANARY[0]] = CANARY[1]
         os.environ["PATH"] = "%s:%s:/usr/bin:/bin" % (self.bin, TMUX_DIR)
