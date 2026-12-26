@@ -760,12 +760,12 @@ class AfterTheYes(World):
                  "rename": {"act": {"do": "rename", "room": ROOM, "page": PAGE, "new_name": "Else", "why": WHY}},
                  "send": {"act": {"do": "send", "to": "room", "name": TEAM, "text": "Something else.", "why": WHY}}}
         for do in act.ACTIONS:
-            for change in (other[do], {"asker": "You asked:"}, {"until": None}):
+            for change in (other[do], {"asker": "You asked:"}, {"until": None}, {"asker": None}):
                 with self.subTest(do, change=change):
                     self.ask(block(do))
                     record = self.record()
                     self.assertTrue(req.as_shown(record))
-                    task_hold.write_ask(self.results, TID, {**record, **change})
+                    task_hold.write_ask(self.results, TID, {k: v for k, v in {**record, **change}.items() if v is not None})
                     self.yes()
                     self.passes(2)
                     self.assertEqual(self.sent_calls, [])
@@ -1390,6 +1390,19 @@ class TheCard(World):
                         self.assertIn(req.NOT_SHOWN, got.line)
                 self.doCleanups()
                 self.setUp()
+
+    def test_a_namesake_that_can_not_be_read_gets_no_card_yet(self):
+        for code, line, asked in (("FORBIDDEN", req.NOT_FOUND, False), ("UPSTREAM_UNAVAILABLE", req.LATER, True)):
+            with self.subTest(code):
+                self.rooms[ROOM]["topic"] = "Launch"
+                self.rooms[OTHER] = {"name": "Design", "topic": "Sales", "members": {AGENT: "Blue"}}
+                real = self.space.tool
+                self.space.tool = lambda n, a, code=code, real=real: (False, {"code": code}) if n == "room.inspect" and a["room_id"] == OTHER else real(n, a)
+                got = self.ask()
+                self.assertEqual((got.asked, self.cards()), (asked, []))
+                self.assertIn(line, got.line)
+            self.doCleanups()
+            self.setUp()
 
     def test_a_room_of_the_same_name_that_comes_after_the_yes_is_asked_about_again(self):
         self.rooms[ROOM]["topic"] = "Launch"
