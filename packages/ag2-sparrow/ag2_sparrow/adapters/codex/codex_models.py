@@ -55,7 +55,8 @@ class CodexModels(model_switch.ModelSwitch):
 
     def seen(self, offered, default=""):
         if not self.current_list():
-            self.save(**{"available": [], LISTED_FOR: self.account()})
+            self.save(**{"available": [], LISTED_FOR: self.account()},
+                      **({"turned_down": ""} if self.state().get("turned_down") else {}))     # another account's refusal
         super().seen(offered, self.observed())
         if str(self.state().get("default") or "") != str(default or ""):
             self.save(default=str(default or ""))

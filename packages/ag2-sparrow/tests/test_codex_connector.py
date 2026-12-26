@@ -1244,6 +1244,18 @@ class PickGoneTest(CardWorld, unittest.TestCase):
             if not expected:
                 self.assertEqual(c.models.in_use(c.models.state(), {}), cc.codex_models.NOT_SEEN)
 
+    def test_a_refusal_counts_only_for_the_account_that_refused(self):
+        listed = [{"id": "gpt-6-sol", "displayName": "Two"}, {"id": "gpt-5.6-sol", "displayName": "One", "isDefault": True}]
+        c, _ = self.served([listed] * 3, {"model": "gpt-6-sol"})
+        (self.work / "state" / "model.json").write_text("{}")
+        c.thread_id, c.thread_models = "th", {"th": "gpt-6-sol"}
+        c.list_models()
+        c.models.save(turned_down="gpt-6-sol")
+        for account, named, expected in (("a", "gpt-5.6-sol", "gpt-5.6-sol"), ("b", None, "gpt-6-sol")):
+            c.signin_account = account
+            c.list_models()
+            self.assertEqual((c.turn_model(None), self.page()["expected"]), (named, expected), account)
+
     def test_a_notice_already_owed_is_kept_when_the_pick_goes(self):
         c, _ = self.served([[{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]], {})
         c.models.save(untold=[{"picked": "x", "key": "k", "at": 1}], asked_in=self.DM)
