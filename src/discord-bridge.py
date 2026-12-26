@@ -3920,7 +3920,7 @@ async def _handle_discord_message(message, force=False):
                 print(f"  [tier-map] WARNING: grandfather seed unavailable; @{username} resolved read-only (team), not owner", flush=True)
         if access_tier == "owner":
             # Record owner activity for status-aware-pivot in proactive loop
-            write_owner_activity("discord", filter_chat_secrets(text).text,
+            write_owner_activity("discord", redact_chat_body(text),
                                  channel_id=getattr(message.channel, "id", None))
     else:
         # Check if team member (from channel allowlists)

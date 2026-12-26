@@ -68,8 +68,8 @@ class EveryBridge(unittest.TestCase):
         for name in chat.BRIDGES:
             for case, text in REFUSED.items():
                 with self.subTest(bridge=name, case=case):
-                    task = self.nothing_left(name, Message(f"first line\n{text}\nzqlast line"), ["first line", grammar.COMPUTER])
-                    self.assertTrue("VAULT-NOT-STORED" in task or "NOT STORED" in task, task)
+                    task = self.nothing_left(name, Message(f"first line\n{text}\nzqlast line"), ["first line"])
+                    self.assertTrue(grammar.UNREADABLE in task or grammar.UNRECOGNISED in task, task)
         self.assertEqual([p.name for p in chat.STORE.glob("item.*")], [])
 
     def test_the_same_from_someone_who_is_not_the_owner(self):
