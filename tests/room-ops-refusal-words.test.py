@@ -82,7 +82,7 @@ class Refused(unittest.TestCase):
             for name, call in calls():
                 for how, body, headers, want in ANSWERS:
                     with self.subTest(name, answer=how), \
-                            mock.patch.object(_gateway.urllib.request, "urlopen", side_effect=refusal(403, body, headers)):
+                            mock.patch.object(_gateway.same_host_open, "urlopen", side_effect=refusal(403, body, headers)):
                         self.assertEqual(call(), want + unsure if want == BLOCKED else want)
 
     def test_a_write_that_went_through_behind_a_page_is_never_called_unsent(self):
@@ -92,7 +92,7 @@ class Refused(unittest.TestCase):
             def accepted(req, timeout=None):
                 done.append(req.full_url)
                 raise refusal(403, PAGE, RAY)
-            with self.subTest(name), mock.patch.object(_gateway.urllib.request, "urlopen", accepted):
+            with self.subTest(name), mock.patch.object(_gateway.same_host_open, "urlopen", accepted):
                 why = call()
                 self.assertEqual((len(done), why), (1, BLOCKED + UNSURE))
                 for word in ("before", "nothing was", "again", "reword"):
@@ -150,7 +150,7 @@ class Refused(unittest.TestCase):
 
     def test_a_proxys_404_is_no_proof_that_the_server_lacks_the_op(self):
         for body, headers, lacks in ((PAGE, RAY, False), ("<html>nginx</html>", {}, False), ("404: Not Found", {}, True), ("", {}, True)):
-            with self.subTest(body[:20]), mock.patch.object(_gateway.urllib.request, "urlopen", side_effect=refusal(404, body, headers)):
+            with self.subTest(body[:20]), mock.patch.object(_gateway.same_host_open, "urlopen", side_effect=refusal(404, body, headers)):
                 self.assertEqual(resolve.resolve_in_room("peer", ROOM)["unsupported"], lacks)
 
     def test_a_grant_says_at_which_step_it_was_refused(self):
@@ -202,7 +202,7 @@ class ReadThenWrite(unittest.TestCase):
             return resp
         env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
         out = io.StringIO()
-        with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
+        with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", server), \
                 contextlib.redirect_stdout(out):
             code = display.main([ROOM, "--stripe", "on", *flags])
         return code, json.loads(out.getvalue()), wrote
@@ -260,7 +260,7 @@ class ReadThenWrite(unittest.TestCase):
                 resp.read.side_effect = broken
                 return resp
             env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
-            with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
+            with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", server), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
 
@@ -278,7 +278,7 @@ class ReadThenWrite(unittest.TestCase):
             told = [(answer[:2], self.display(answer, *flags)) for answer in passing]
             for why in broken:
                 out = io.StringIO()
-                with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", side_effect=why), \
+                with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", side_effect=why), \
                         contextlib.redirect_stdout(out):
                     code = display.main([ROOM, "--stripe", "on", *flags])
                 told.append((repr(why), (code, json.loads(out.getvalue()), [])))

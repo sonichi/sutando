@@ -22,6 +22,7 @@ from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
+sys.path.append(str(REPO / "skills" / "agent-room-ops"))
 TOKEN = "invented-for-this-test"
 ROOM = "!room:example.org"
 REFUSES = "follows no redirect"
@@ -38,9 +39,6 @@ DIRECT = {
     "scripts/posthog-usage-report.py": (1, ELSEWHERE),
     "skills/account-switch/scripts/claude_signins.py": (2, ELSEWHERE),
     "skills/agent-activity/scripts/phase_line.py": (1, ELSEWHERE),
-    "skills/agent-room-ops/_gateway.py": (1, "has a change of its own"),
-    "skills/agent-room-ops/display.py": (1, "has a change of its own"),
-    "skills/agent-room-ops/events.py": (2, "has a change of its own"),
     "skills/report-feedback/report-feedback.py": (1, REFUSES),
     "skills/skill-usage-report/scripts/report-usage.py": (1, REFUSES),
     "skills/worker-pool/scripts/pool_provision.py": (1, REFUSES),
@@ -130,7 +128,27 @@ def feedback(url):
         return client.post_feedback(url + "/v1/feedback", {}, TOKEN)
 
 
-CALLERS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api, feedback)
+def room_ops(url):
+    client = load("skills/agent-room-ops/_gateway.py")
+    return client.http_json("POST", url + "/v1/room", {"Authorization": f"Bearer {TOKEN}"}, {})[0] == 200
+
+
+def room_events(url):
+    return load("skills/agent-room-ops/events.py")._http_get_json(url + "/v1/events", {"Authorization": f"Bearer {TOKEN}"}, 5)
+
+
+def room_stream(url):
+    client = load("skills/agent-room-ops/events.py")
+    with client._open_stream(url + "/v1/events/stream", {"Authorization": f"Bearer {TOKEN}"}) as answer:
+        return answer.status == 200
+
+
+def room_display(url):
+    return load("skills/agent-room-ops/display.py")._req(url + "/v1/room", TOKEN)[0] == 200
+
+
+CALLERS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api, feedback,
+           room_ops, room_events, room_stream, room_display)
 
 
 @needs_openssl

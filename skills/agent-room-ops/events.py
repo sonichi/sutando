@@ -36,6 +36,7 @@ import urllib.request
 from _gateway import (HTTP_TIMEOUT, gate_allows, load_gate, gateway, http_json,
                       degrade_reason_from, server_words, urlencode, HTTPError, URLError)
 import receipt as _receipt
+import same_host_open
 
 DEFAULT_WAIT = 30
 
@@ -156,7 +157,7 @@ def _http_get_json(url, headers, timeout):
     OWN socket timeout — _gateway.http_request pins HTTP_TIMEOUT (15s), which
     would kill a wait=30 poll mid-hold."""
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with same_host_open.urlopen(req, timeout=timeout) as resp:
         body = resp.read()
     return json.loads(body.decode("utf-8") or "{}")
 
@@ -238,7 +239,7 @@ def _iter_lines(resp):
 def _open_stream(url, headers):
     """Seam for tests; returns the live response object (iterable by line)."""
     req = urllib.request.Request(url, headers=headers, method="GET")
-    return urllib.request.urlopen(req, timeout=STREAM_READ_TIMEOUT)
+    return same_host_open.urlopen(req, timeout=STREAM_READ_TIMEOUT)
 
 
 def _cursor_of(sse_id, envelope):

@@ -166,13 +166,13 @@ class ReqTransport(unittest.TestCase):
             def read(self): return b'{"ok": true}'
             def __enter__(self): return self
             def __exit__(self, *a): return False
-        real = display.urllib.request.urlopen
-        display.urllib.request.urlopen = lambda *a, **k: Resp()
+        real = display.same_host_open.urlopen
+        display.same_host_open.urlopen = lambda *a, **k: Resp()
         try:
             self.assertEqual(display._req("http://x", "t", "PUT", {"a": 1}),
                              (200, {"ok": True}))
         finally:
-            display.urllib.request.urlopen = real
+            display.same_host_open.urlopen = real
 
     def test_req_http_error_yields_code_and_body(self):
         import urllib.error
@@ -180,13 +180,13 @@ class ReqTransport(unittest.TestCase):
         def boom(*a, **k):
             raise urllib.error.HTTPError("http://x", 403, "forbidden", {},
                                          io.BytesIO(b'{"errcode": "M_FORBIDDEN"}'))
-        real = display.urllib.request.urlopen
-        display.urllib.request.urlopen = boom
+        real = display.same_host_open.urlopen
+        display.same_host_open.urlopen = boom
         try:
             self.assertEqual(display._req("http://x", "t"),
                              (403, {"errcode": "M_FORBIDDEN"}))
         finally:
-            display.urllib.request.urlopen = real
+            display.same_host_open.urlopen = real
 
 
 if __name__ == "__main__":

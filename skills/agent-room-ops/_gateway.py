@@ -26,6 +26,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import same_host_open  # noqa: E402
+
 HTTP_TIMEOUT = 15
 
 
@@ -345,7 +349,7 @@ def http_request(method, url, headers=None, data=None, max_bytes=None):
     whole (possibly multi-GB) response.
     """
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+    with same_host_open.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         if max_bytes is not None:
             # Content-Length up-front: if the peer DECLARES an oversize body,
             # don't allocate it at all. Otherwise read at most max_bytes+1 so an

@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import same_host_open  # noqa: E402
 from _gateway import MAY_HAVE_ARRIVED, error_answer, gate_allows, load_gate, server_words  # noqa: E402
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -47,7 +48,7 @@ def _req(url: str, token: str, method: str = "GET", body=None):
     r = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(r, timeout=15) as resp:
+        with same_host_open.urlopen(r, timeout=15) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         parsed, page = error_answer(e)
