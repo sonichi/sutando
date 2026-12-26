@@ -63,20 +63,25 @@ def find_room_ops(explicit: str = "", skill_dir: Optional[Path] = None) -> Optio
     return cand if cand.is_file() else None
 
 
+class MaybePosted(RuntimeError):
+    """A post that may stand in the room."""
+
+
 def room_ops_call(runner, room_ops, *args, timeout: float = ROOM_OPS_TIMEOUT) -> dict:
     """One room_ops.py call; it exits 0 even on ok:false, so the JSON decides."""
     try:
         out = runner([sys.executable, str(room_ops), *args], capture_output=True, text=True,
                      timeout=max(1.0, min(ROOM_OPS_TIMEOUT, timeout)))
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"room_ops {args[0]} timed out after {exc.timeout:.0f}s") from None
+        raise MaybePosted(f"room_ops {args[0]} timed out after {exc.timeout:.0f}s") from None
     try:
         res = json.loads(out.stdout or "{}")
     except ValueError:
         res = {}
     if not isinstance(res, dict) or not res.get("ok"):
         why = (res.get("reason") if isinstance(res, dict) else None) or (out.stderr or out.stdout or "")[-200:]
-        raise RuntimeError(f"room_ops {args[0]} failed: {why}")
+        unsure = isinstance(res, dict) and res.get("state") == "unknown"
+        raise (MaybePosted if unsure else RuntimeError)(f"room_ops {args[0]} failed: {why}")
     return res
 
 
@@ -110,6 +115,14 @@ def find_image(messages: list, asks: dict, code: str = "") -> tuple:
     return None, text, untied
 
 
+def own_ask(messages: list, who: str, code: str) -> str:
+    """The event id of this request's ask to `who` in a newest-first read: the oldest that starts as it does and
+    carries the code, which nobody knew before it."""
+    return next((m["event_id"] for m in reversed(messages)
+                 if m.get("event_id") and str(m.get("body") or "").startswith(f"{who} please generate")
+                 and carries_code(m, code)), "")
+
+
 def fallback_list(fallback) -> list:
     """An ordered, de-duplicated list from a comma-separated string or a list."""
     items = fallback.split(",") if isinstance(fallback, str) else list(fallback or [])
@@ -128,7 +141,7 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
     runner = runner or subprocess.run
     code = code or new_code()
     end = clock() + float(deadline_s)
-    asks, errors = {}, []
+    asks, errors = {}, []       # an ask whose event id isn't known yet stands under its agent's own id
 
     def post(who: str) -> bool:
         body = ASK.format(mxid=who, prompt=prompt, code=code)
@@ -139,18 +152,18 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
             with os.fdopen(fd, "w", encoding="utf-8") as h:
                 h.write(body)
             ev = room_ops_call(runner, room_ops, "say", room, "--body-file", body_file,
-                               timeout=end - clock()).get("event_id")
+                               timeout=end - clock()).get("event_id") or who
+        except MaybePosted as exc:
+            log(f"{exc}; it may be in the room, so it counts as asked")
+            ev = who
         except RuntimeError as exc:
             errors.append(f"{who}: {exc}")
             return False
         finally:
             os.unlink(body_file)
-        if ev:
-            asks[ev] = who
-            log(f"Asked {who} ({ev})")
-            return True
-        errors.append(f"{who}: the post returned no event id")
-        return False
+        asks[ev] = who
+        log(f"Asked {who} ({ev})")
+        return True
 
     queue = [who for who in fallback_list(fallback) if who != agent]
     post(agent)
@@ -167,6 +180,9 @@ def ask_image(prompt: str, room: str, agent: str, fallback="", primary_wait: flo
         try:
             msgs = room_ops_call(runner, room_ops, "read", room, "--limit", "50",
                                  timeout=end - clock()).get("messages") or []
+            for who in [w for w in asks if w == asks[w]]:
+                if ev := own_ask(msgs, who, code):
+                    asks[ev] = asks.pop(who)
             got, latest, loose = find_image(msgs, asks, code)
             text, read_error, untied = latest or text, None, untied or loose
         except RuntimeError as exc:

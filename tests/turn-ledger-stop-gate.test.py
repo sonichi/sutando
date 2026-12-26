@@ -840,8 +840,9 @@ def test_record_say_contract_in_process() -> None:
                                   "event_id": "$evt"})
             room_ops._record_say({"ok": True, "room_id": "!unconfirmed:ag2.space",
                                   "event_id": None})
-            room_ops._record_say({"ok": False, "room_id": "!refused:ag2.space",
-                                  "event_id": None})
+            room_ops._record_say({"ok": False, "room_id": "!unknown:ag2.space", "state": "unknown"})
+            for state in ("refused", "not_sent"):
+                room_ops._record_say({"ok": False, "room_id": "!refused:ag2.space", "state": state})
             room_ops._record_say(None)
             room_ops._record_say("not a dict")
         finally:
@@ -873,7 +874,9 @@ def test_record_say_contract_in_process() -> None:
         targets = [e.get("target") for e in turn_ledger.read_entries(ws)]
         check("the dispatch path records", "!dispatch:ag2.space" in targets, repr(targets))
         check("a confirmed say is recorded", "!confirmed:ag2.space" in targets, repr(targets))
-        check("an unconfirmed say is recorded too (fail-open, matching receipt.py)",
+        check("one that may have arrived is recorded: told to reply, the turn would post it twice",
+              "!unknown:ag2.space" in targets, repr(targets))
+        check("a say without an event id is recorded too",
               "!unconfirmed:ag2.space" in targets, repr(targets))
         check("a refused say records nothing", "!refused:ag2.space" not in targets, repr(targets))
         check("a non-dict result is ignored rather than raising", True, "")

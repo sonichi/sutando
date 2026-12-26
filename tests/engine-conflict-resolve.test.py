@@ -452,19 +452,17 @@ class TestProposalDelivery(unittest.TestCase):
         (self.ws / "results").mkdir(parents=True)
         self.outbox = self.ws / "state" / "pending-questions-outbox"
 
-    def stub_room_ops(self, status=200, explode=False):
+    def stub_room_ops(self, state="done", explode=False):
+        """A room-ops folder whose `say` writes down what it was given and ends in `state`."""
         d = self.root / "stub room-ops"
         d.mkdir(exist_ok=True)
-        body = "raise RuntimeError('gateway down')" if explode else (
-            "with open(%r, 'w') as f:\n"
-            "        json.dump({'url': url, 'payload': payload}, f)\n"
-            "    return (%d, {})" % (str(self.record), status))
-        (d / "_gateway.py").write_text(
+        (d / "say.py").write_text(
             "import json\n"
-            "def gateway(room_id=None):\n"
-            "    return ('http://stub.local', {'Authorization': 'Bearer x'})\n"
-            "def http_json(method, url, headers, payload):\n"
-            "    %s\n" % body)
+            "def say(message, room_id):\n"
+            + ("    raise RuntimeError('gateway down')\n" if explode else
+               "    with open(%r, 'w') as f:\n"
+               "        json.dump({'room': room_id, 'body': message}, f)\n"
+               "    return {'ok': %r, 'state': %r, 'reason': 'why-%s'}\n" % (str(self.record), state == "done", state, state)))
         return d
 
     def deliver(self, *args, env_room=None):
@@ -508,28 +506,34 @@ class TestProposalDelivery(unittest.TestCase):
         self.assertIn("skills/flaky-to-author/scripts/flaky-to-author.py", held["question"]["context"])
 
     def test_post_failure_always_reaches_the_fallback(self):
-        for n, (kwargs, want_reason) in enumerate((({"status": 500}, "http-500"),
+        maybe = "You may have this already: "
+        for n, (kwargs, want_reason) in enumerate((({"state": "refused"}, "why-refused"), ({"state": "unknown"}, "why-unknown"),
                                                    ({"explode": True}, "post-failed")), 1):
-            d = self.deliver("--room", "!owner-room:stub.local",
+            d = self.deliver("--room", "!owner-room:stub.local", "--title", f"Conflict {n}",
                              "--room-ops-dir", str(self.stub_room_ops(**kwargs)))
             self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
             out = out_json(d)
             self.assertEqual(out["status"], "fallback")
             self.assertIn(want_reason, out["reason"])
-            self.assertEqual(len(self.held()), n, "failed send must still reach the owner")
+            asked = [h["question"]["question"] for h in self.held()]
+            self.assertEqual(len(asked), n, "failed send must still reach the owner")
+            self.assertEqual([q.startswith(maybe) for q in asked if f"Conflict {n}" in q], [want_reason == "why-unknown"])
 
-    def test_declared_room_posts_via_gateway(self):
-        d = self.deliver("--room-ops-dir", str(self.stub_room_ops(status=200)),
-                         env_room="!owner-room:stub.local")
+    def test_declared_room_posts_through_say(self):
+        d = self.deliver("--room-ops-dir", str(self.stub_room_ops()), env_room="!owner-room:stub.local")
         self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
         out = out_json(d)
-        self.assertEqual(out["status"], "posted")
-        self.assertEqual(out["room"], "!owner-room:stub.local")
+        self.assertEqual((out["status"], out["room"]), ("posted", "!owner-room:stub.local"))
         rec = json.loads(self.record.read_text())
-        self.assertEqual(rec["payload"]["op"], "message")
-        self.assertEqual(rec["payload"]["room_id"], "!owner-room:stub.local")
-        self.assertIn("merged_sha abc123", rec["payload"]["body"])
+        self.assertEqual(rec["room"], "!owner-room:stub.local")
+        self.assertIn("merged_sha abc123", rec["body"])
         self.assertEqual(self.held(), [], "successful post needs no fallback")
+
+    def test_the_real_say_is_called_as_it_is(self):
+        """No gateway is configured here, so it refuses before any request and the owner is asked."""
+        d = self.deliver("--room", "!owner-room:stub.local")
+        self.assertEqual(out_json(d)["status"], "fallback", d.stdout + d.stderr)
+        self.assertNotIn("post-failed", out_json(d)["reason"])
 
 
 if __name__ == "__main__":

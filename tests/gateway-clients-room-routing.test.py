@@ -279,6 +279,18 @@ class TestCronRoom(Base):
     def test_ensure_cron_room_creates_on_the_primary(self):
         self.assertEqual(self.ensure.resolve_token(str(ROOT)), (gateway(PRIMARY), secret(PRIMARY)))
 
+    def test_a_cron_room_that_may_have_been_made_is_not_made_again(self):
+        entry, asked = {"name": "digest", "room": "auto"}, []
+
+        def urlopen(req, timeout=None):
+            asked.append(json.loads(req.data)["op"])
+            raise TimeoutError("no answer")
+        with mock.patch("same_host_open.urlopen", urlopen):
+            said = [self.ensure.ensure_one(gateway(PRIMARY), "t", "@o:s.space", entry, False) for _ in range(2)]
+        self.assertEqual([s for s, _ in said], ["CREATE_UNSURE", "CHECK"])
+        self.assertEqual((asked, entry["room"]), (["create"], "auto"))
+        self.assertIn("a room may have been made", said[1][1])
+
     def test_ensure_cron_room_main_skips_when_the_primary_has_no_token(self):
         crons = self.three.root / "crons.json"
         crons.write_text(json.dumps([{"name": "c", "room": "auto"}]))
@@ -308,7 +320,7 @@ class TestCronRoom(Base):
             sent.append((req.full_url, req.get_header("Authorization")))
             return io.BytesIO(b'{"event_id": "$e"}')
         with mock.patch("same_host_open.urlopen", urlopen):
-            self.assertEqual(self.notify._post_to_room(ROOMS["dev.s.space"], "hi", str(ROOT)), "$e")
+            self.assertEqual(self.notify._post_to_room(ROOMS["dev.s.space"], "hi", str(ROOT)).answer, {"event_id": "$e"})
         self.assertEqual(sent, [(gateway("dev.s.space") + "/v1/room", "Bearer " + secret("dev.s.space"))])
 
     def test_cron_notify_refuses_an_unserved_room(self):
@@ -364,7 +376,7 @@ class TestHealthCheck(Base):
 
         def urlopen(req, timeout=None):
             sent.append((req.full_url, req.get_header("Authorization"), json.loads(req.data)["room_id"]))
-            return Resp(b"{}")
+            return Resp(b'{"ok": true}')
         with mock.patch("same_host_open.urlopen", urlopen):
             self.assertTrue(self.hc._default_gateway_sender("alert"))
         self.assertEqual(sent, [(gateway(PRIMARY) + "/v1/room", "Bearer " + secret(PRIMARY), ROOMS[PRIMARY])])

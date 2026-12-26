@@ -253,10 +253,10 @@ class Shared(_Base):
         self.assertEqual(self.overdue, ["late"])
         self.h.notify_lead.assert_not_called()
 
-    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
+    def test_a_refused_lead_notice_goes_to_the_owner_in_the_same_pass(self):
         self.h.lead_agent = lambda: "@lead:example.invalid"
         tries, asked = [], []
-        self.h.notify_lead = lambda rec, room, who: tries.append(rec["room_row"]) or cli.NOT_SENT
+        self.h.notify_lead = lambda rec, room, who: tries.append(rec["room_row"]) or cli.REFUSED
         self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
@@ -275,7 +275,7 @@ class Shared(_Base):
         def lead_fails(rec, room, who):
             tries.append(rec["room_row"])
             inner.append(self.due())  # an overlapping scan while the lead send is in flight
-            return cli.NOT_SENT
+            return cli.REFUSED
 
         def surface(rec, room):
             inner.append(self.due())  # an overlapping scan while the owner fallback is in flight
@@ -297,7 +297,7 @@ class Shared(_Base):
     def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
         self.h.lead_agent = lambda: "@lead:example.invalid"
         tries, asked = [], []
-        self.h.notify_lead = lambda rec, room, who: tries.append(1) or cli.NOT_SENT
+        self.h.notify_lead = lambda rec, room, who: tries.append(1) or cli.REFUSED
         self.h.surface_owner = lambda rec, room: cli.NOT_SENT
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()

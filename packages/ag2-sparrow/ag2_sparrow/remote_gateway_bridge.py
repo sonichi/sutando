@@ -3584,6 +3584,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")
@@ -10230,7 +10233,9 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
-        if e.code >= 500 or redirected(e.code):
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
+        if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:
@@ -15083,7 +15088,10 @@ def main() -> int | None:
             time.sleep(SEAT_FATAL_BACKOFF_S)
         sys.exit(f"FATAL: {_FOUND.fatal}")
     if not TOKEN:
-        sys.exit("FATAL: set REMOTE_TASK_TOKEN (the onboarding string, or a bare secret with REMOTE_TASK_URL).")
+        sys.exit("FATAL: set REMOTE_TASK_TOKEN (the onboarding string, or a bare secret with REMOTE_TASK_URL). "
+                 "It is this agent's listener token from s.space: the agent's setup steps there issue it "
+                 "(relay.token.issue on the agent's linked connection), or its owner gets one from the agent's "
+                 "settings in s.space. Enter it in this listener's private environment, never in a chat.")
     if not URL and gateway_credential_sources.credentials_injected(os.environ) \
             and gateway_credential_sources.token_url_shaped(_RAW):
         sys.exit("FATAL: no gateway URL for this declared bridge — its vault token starts with a URL scheme but "

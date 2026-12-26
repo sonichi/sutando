@@ -13,7 +13,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py send   <room> <path> [--caption c] [--agent mxid]  # media out
     python3 room_ops.py react  <room> <event_id> (--ack received|working|done|fail | --key 🎉) [--agent mxid]
     python3 room_ops.py unreact <room> <event_id> (--ack … | --key …) [--agent mxid]
-    python3 room_ops.py join   <room> [--agent mxid]                 # accept own invite
+    python3 room_ops.py join   <room> [--agent mxid]                 # refused: an agent has to be invited
     python3 room_ops.py rooms  [--agent mxid]                        # joined-rooms list
     python3 room_ops.py members <room_id> [--agent mxid]             # room member list
     python3 room_ops.py events emit <room> --type space.ag2.app.x --content '{"k":1}'
@@ -32,7 +32,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
 Every subcommand prints a structured JSON result and **exits 0** for any
 structured result (a graceful `ok:false` "no context / no-op" is not a failed
 task); usage errors exit 2. `--strict`, placed BEFORE the subcommand, is the
-opt-in exception: it exits 1 on `ok:false`, for shell callers that gate on the
+opt-in exception: it exits 1 on `ok:false` (3 when the end is unknown), for shell callers that gate on the
 exit code. The default is unchanged. See SKILL.md for the boundary + the parity epic.
 `events stream` is the one JSONL surface: one compact JSON line per delivered
 event (journal-friendly), then a one-line summary.
@@ -59,6 +59,10 @@ import events as _events   # noqa: E402
 import history as _history # noqa: E402
 import action as _action   # noqa: E402
 import _gateway            # noqa: E402
+import write_outcome       # noqa: E402
+
+
+KEY_HELP = "send an earlier one again, under the key its `again` named: the server posts it only once"
 
 
 def _record_say(res):
@@ -67,19 +71,14 @@ def _record_say(res):
     `say` writes nothing to disk, so a turn that replies this way left no record
     anywhere and read as silence to `src/check-pending-tasks.sh`.
 
-    RECORDS ON `ok`, NOT ON AN EVENT ID. `receipt.classify` returns CONFIRMED (an
-    id came back) and UNCONFIRMED (HTTP 200, no id) — both `ok: true` — and the
-    repo already chose fail-open for the missing id there, on the grounds that the
-    message probably landed. Requiring an id here would adopt the opposite policy
-    two files apart, and its failure lands on a Stop GATE: the agent would be
-    refused a turn ending it had already earned, with no action left that clears
-    it. `ok: false` (refused, gated, transport error) never records.
+    An unknown end is recorded as well: the message may stand in the room, and a turn told to reply would post it
+    twice. Refused and not sent never are.
 
     Never raises: this is bookkeeping after a message that already went out, and
     the whole skill must keep working on an install where `src/` is not reachable.
     """
     try:
-        if not (isinstance(res, dict) and res.get("ok")):
+        if not (res.get("ok") or res.get("state") == write_outcome.UNKNOWN):
             return
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         sys.path.insert(0, os.path.join(repo, "src"))
@@ -91,14 +90,16 @@ def _record_say(res):
 
 def _strict_rc(res, strict):
     """Default stays 0 on a failed op: callers batch these and read `ok`.
-    --strict is for shell callers, where exit 0 reads as delivered."""
-    return 1 if strict and isinstance(res, dict) and res.get("ok") is False else 0
+    --strict is for shell callers, where exit 0 reads as delivered: 3 when nobody knows whether it was, else 1."""
+    if not strict or not isinstance(res, dict) or res.get("ok") is not False:
+        return 0
+    return 3 if res.get("state") == write_outcome.UNKNOWN else 1
 
 
 def _events_stream(a):
     """`events stream`: one compact JSON line per event (journal-friendly), a
     one-line JSON summary last. Exits 0 for any structured outcome unless
-    --strict, which exits 1 on ok:false — a
+    --strict, which exits 1 on ok:false: a
     disconnect without --cursor-file is a structured ok:false, not a crash.
     With --cursor-file the durable-cursor wrapper reconnects forever (#184);
     without it, one connection is made and its end is reported."""
@@ -134,7 +135,7 @@ def _dispatch_events(a):
         # rejected server-side, so name it here rather than spend a round trip.
         if not isinstance(content, dict):
             return {"ok": False, "reason": "--content must be a JSON object"}
-        return _events.emit(a.room_id, a.type, content, agent_mxid=a.agent_mxid)
+        return _events.emit(a.room_id, a.type, content, agent_mxid=a.agent_mxid, **({"key": a.key} if a.key else {}))
     if a.events_cmd == "subscribe":
         types = [t.strip() for t in (a.types or "").split(",") if t.strip()]
         filters = None
@@ -157,7 +158,7 @@ def _main(argv):
     try:
         return _run(argv)
     except _gateway.RoomConnectionError as e:
-        print(json.dumps({"ok": False, "reason": str(e)}, indent=2))
+        print(json.dumps({"ok": False, "state": write_outcome.NOT_SENT, "reason": str(e)}, indent=2))
         return 1
 
 
@@ -193,7 +194,7 @@ def _run(argv):
                    help="the room.media.upload operation id; re-send an unanswered upload with the "
                         "id it printed so it is not posted twice.")
 
-    p = sub.add_parser("join", help="accept this agent's own pending room invite")
+    p = sub.add_parser("join", help="says that an agent can't join by itself and has to be invited")
     p.add_argument("room_id")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
@@ -219,6 +220,7 @@ def _run(argv):
     e.add_argument("room_id")
     e.add_argument("--type", required=True, help="event type (e.g. space.ag2.app.card)")
     e.add_argument("--content", required=True, help="JSON object body")
+    e.add_argument("--key", help=KEY_HELP)
     e.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
     e = esub.add_parser("subscribe", help="subscribe this agent to a room's events")
     e.add_argument("room_id")
@@ -251,6 +253,7 @@ def _run(argv):
     p.add_argument("handle")
     p.add_argument("message")
     p.add_argument("room_id")
+    p.add_argument("--key", help=KEY_HELP)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
     p.add_argument("--reply-to", dest="reply_to", default=None,
                    help="event id ($abc) to cite as the message replied to. This is a "
@@ -264,6 +267,7 @@ def _run(argv):
     p.add_argument("room_id")
     p.add_argument("message", nargs="?")
     p.add_argument("--body-file", help="UTF-8 message file; exclusive with positional message")
+    p.add_argument("--key", help=KEY_HELP)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
     p.add_argument("--worker", default=None,
                    help="worker id to stamp on the event (space.ag2.worker) so the "
@@ -336,7 +340,7 @@ def _run(argv):
                  "the task was addressed to (its own, or the core's)")
 
     ap.add_argument("--strict", action="store_true",
-                    help="exit 1 on ok:false; must precede the subcommand (default: always 0)")
+                    help="exit 1 on ok:false, 3 when its state is unknown; must precede the subcommand (default: always 0)")
     a = ap.parse_args(argv)
     if getattr(a, "task_file", None) is not None:
         _gateway.set_task_file(a.task_file)
@@ -378,7 +382,8 @@ def _run(argv):
         res = _resolve.resolve_user(a.handle)
     elif a.cmd == "mention":
         res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to,
-                               **({"thread_root": a.thread_root} if a.thread_root else {}))
+                               **({"thread_root": a.thread_root} if a.thread_root else {}),
+                               **({"key": a.key} if a.key else {}))
     elif a.cmd == "history":
         try:
             start = datetime.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
@@ -415,6 +420,8 @@ def _run(argv):
             _kw["extra_content"] = _extra
         if a.thread_root:
             _kw["thread_root"] = a.thread_root
+        if a.key:
+            _kw["key"] = a.key
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
     elif a.cmd == "skills":
@@ -449,6 +456,8 @@ def _run(argv):
         key = a.key or _react.ACK[a.ack]
         fn = _react.react if a.cmd == "react" else _react.unreact
         res = fn(a.room_id, a.event_id, key, a.agent_mxid)
+    if a.cmd in ("send", "grant") and res.get("ok") is False and not res.get("state"):
+        res["state"] = write_outcome.NOT_SENT   # refused here, before any request
     print(json.dumps(res, indent=2))
     return _strict_rc(res, a.strict)
 

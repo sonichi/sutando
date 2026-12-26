@@ -677,7 +677,7 @@ def _open(req, timeout: float):
 
 def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
                   receipt: dict | None = None) -> int:
-    """POST the report, following up to two redirects itself; `receipt` gets the report's `id`.
+    """POST the report, following one redirect itself; `receipt` gets the report's `id`.
 
     urllib raises on a POST's 307/308 and repeats its 301/302/303 as a GET without the report, so a cloud
     host that redirects would file nothing. Here the report is posted again, to a trusted host over https
@@ -699,7 +699,7 @@ def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
                 receipt["id"] = reference_id(r)
             return r.status
     except urllib.error.HTTPError as e:
-        if e.code not in (301, 302, 307, 308) or _hops >= 2:
+        if e.code not in (301, 302, 307, 308) or _hops >= 1:
             raise
         loc = e.headers.get("Location")
         if not loc:
@@ -936,18 +936,28 @@ def _main() -> None:
         "body": body_with_versions(a.body.strip() or a.title.strip(), ctx["versions"]),
         "context": ctx,
     }
+    # Kept as a draft in flight until the answer is here, so that an unknown end is never filed again on a guess.
+    draft_id = write_draft(ws, {"kind": a.kind, "severity": a.severity, "title": payload["title"],
+                                "body": a.body.strip() or a.title.strip(), "auto": bool(a.auto), "no_logs": bool(a.no_logs)})
+    mark_posting(ws, draft_id)
+    ctx["idempotency_key"] = draft_id
     receipt: dict = {}
     try:
         status = post_feedback(f"{base.rstrip('/')}/api/feedback", payload, token, receipt=receipt)
-        if a.auto:
-            record_auto_report(ws, a.title)
-        print(f"OK: filed {a.kind} report ({status}).{reference_note(receipt)}")
-    except urllib.error.HTTPError as e:
-        print(f"ERROR: feedback API {e.code}: {e.read().decode(errors='replace')[:300]}")
-        sys.exit(1)
-    except Exception as e:  # noqa: BLE001
-        print(f"ERROR: {e}")
-        sys.exit(1)
+    except Exception as e:  # noqa: BLE001 - whatever broke, the outcome says what is known
+        import write_outcome
+        got = write_outcome.of_error(e)
+        if got.state != write_outcome.UNKNOWN:
+            posting_marker(ws, draft_id).unlink(missing_ok=True)
+            print(f"ERROR: feedback API {got.why}")
+            sys.exit(1)
+        print(f"ERROR: {got.why}. The report may have been filed; it is held as draft {draft_id}. Don't file it again: "
+              f"--decide {draft_id} file (the same key, so it can't be filed twice) or skip.")
+        sys.exit(4)
+    posting_marker(ws, draft_id).unlink(missing_ok=True)
+    if a.auto:
+        record_auto_report(ws, a.title)
+    print(f"OK: filed {a.kind} report ({status}).{reference_note(receipt)}")
 
 
 def main() -> None:

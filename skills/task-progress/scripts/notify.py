@@ -118,7 +118,14 @@ def _token(source: str, var: str) -> str:
 
 
 def _post(url: str, payload: dict, headers: dict, timeout: float = 10) -> bool:
-    """POST JSON payload. Returns True on 2xx."""
+    """POST JSON payload. Returns True on 2xx; a room message (`/v1/room`) as write_outcome decides."""
+    if url.endswith("/v1/room"):
+        import write_outcome
+        got = write_outcome.post_message(url[:-len("/v1/room")], payload, headers, timeout=timeout)
+        if not got.done:
+            print(f"[task-progress] send {'not certain' if got.state == write_outcome.UNKNOWN else 'failed'}: "
+                  f"{got.words('Look in the room before you send it again')}", file=sys.stderr)
+        return got.done
     try:
         data = json.dumps(payload).encode()
         req = urllib.request.Request(url, data=data, headers={

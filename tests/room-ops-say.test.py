@@ -16,6 +16,7 @@ import os
 import pathlib
 import sys
 import unittest
+import urllib.error
 from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
@@ -195,44 +196,53 @@ class SayCliRefusalTests(unittest.TestCase):
 
 class SayNetworkFailureTests(unittest.TestCase):
     def test_http_error_degrades_and_does_not_raise(self):
-        ctx, _calls = _capture(raises=sy.HTTPError("u", 403, "forbidden", None, None))
+        ctx, _calls = _capture(raises=urllib.error.HTTPError("u", 403, "forbidden", None, None))
         with ctx:
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertTrue(res["reason"])
-        self.assertEqual(res["state"], "failed", "an HTTP error may follow a delivered post")
+        self.assertEqual(res["state"], "unknown", "it may have arrived")
 
     def test_url_error_is_reported_not_raised(self):
-        ctx, _calls = _capture(raises=sy.URLError("boom"))
+        ctx, _calls = _capture(raises=urllib.error.URLError("boom"))
         with ctx:
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertIn("network error", res["reason"])
-        self.assertEqual(res["state"], "failed")
+        self.assertEqual(res["state"], "unknown")
 
-    def test_confirmed_only_when_an_event_id_comes_back(self):
+    def test_done_when_an_event_id_comes_back(self):
         ctx, _calls = _capture(parsed={"event_id": "$evt"})
         with ctx:
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
-        self.assertEqual(res["state"], "confirmed")
+        self.assertEqual(res["state"], "done")
         self.assertEqual(res["event_id"], "$evt")
 
-    def test_200_without_proof_is_unconfirmed_not_confirmed(self):
-        """The gateway can answer 200 having swallowed a send failure. Reporting
-        that as confirmed lets a caller drop its fallback and lose the reply."""
-        for body in ({}, {"ok": True}, ["not", "a", "dict"], None):
+    def test_200_without_proof(self):
+        """An answer that doesn't say it was taken is unknown; `ok` without an id is the server's own word for it."""
+        for body, want in (({}, ("unknown", False)), (["not", "a", "dict"], ("unknown", False)),
+                           ({"ok": False}, ("unknown", False)), ({"ok": True}, ("done", True))):
             with self.subTest(body=body):
-                ctx, _calls = _capture(parsed=body if body is not None else {})
+                ctx, _calls = _capture(parsed=body)
                 with ctx:
                     res = sy.say("hello", ROOM, agent_mxid="@me:hs")
-                self.assertEqual(res["state"], "unconfirmed")
-                self.assertIsNone(res["event_id"])
-                self.assertIn("not confirmed", res["reason"])
-                # ok stays true: flipping it would make callers re-send a
-                # delivered message, which cron-notify deliberately avoids.
-                self.assertTrue(res["ok"])
+                self.assertEqual((res["state"], res["ok"], res["event_id"]), (*want, None))
+                self.assertIn("named no event" if want[1] else "not certain whether it arrived", res["reason"])
 
-
+    def test_an_unknown_one_is_sent_again_under_its_key_only_where_the_server_knows_keys(self):
+        for known, tries, again in ((True, 3, "same key: "), (False, 1, "look first: ")):
+            ctx, calls = _capture(raises=TimeoutError("slow"))
+            with self.subTest(known=known), ctx, mock.patch("time.sleep"), \
+                    mock.patch.object(sy.write_outcome, "knows_keys", lambda _url: known):
+                res = sy.say("hello", ROOM, agent_mxid="@me:hs")
+                keys = {c["payload"]["dedupe_key"] for c in calls}
+                self.assertEqual((len(calls), len(keys)), (tries, 1))
+                self.assertTrue(res["again"].startswith(again), res)
+                if known:
+                    self.assertEqual(res["again"], again + keys.pop())
+                    self.assertIn("--key", res["reason"])
+                    sy.say("hello", ROOM, agent_mxid="@me:hs", key=res["again"].removeprefix(again))
+                    self.assertEqual({c["payload"]["dedupe_key"] for c in calls}, {res["again"].removeprefix(again)})
 
 
 class A2uiCardEnvTests(unittest.TestCase):

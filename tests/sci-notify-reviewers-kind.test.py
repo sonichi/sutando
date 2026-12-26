@@ -162,15 +162,17 @@ class OutcomeJson(Kind):
     def test_outcomes(self):
         import subprocess
         rc, lines = self._outcomes(self._sent(json.dumps({"ok": True, "event_id": "$e", "posted": True})))
-        self.assertEqual((rc, lines), (0, [{"reviewer": "alice", "ok": True, "event_id": "$e", "posted": True}]))
+        self.assertEqual((rc, lines), (0, [{"reviewer": "alice", "ok": True, "event_id": "$e", "posted": True, "state": "done"}]))
         rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "gate", "posted": False})))
-        self.assertEqual((rc, lines[0]["posted"]), (1, False))
-        rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "HTTP 502"})))
-        self.assertIsNone(lines[0]["posted"])
+        self.assertEqual((rc, lines[0]["posted"], lines[0]["state"]), (1, False, "not_sent"))
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "no", "state": "refused"})))
+        self.assertEqual((rc, lines[0]["posted"], lines[0]["state"]), (1, None, "refused"))
+        rc, lines = self._outcomes(self._sent(json.dumps({"ok": False, "reason": "HTTP 502", "state": "unknown"})))
+        self.assertEqual((rc, lines[0]["posted"], lines[0]["state"]), (10, None, "unknown"))
         rc, lines = self._outcomes(self._sent("not json"))
         self.assertEqual((lines[0]["ok"], lines[0]["posted"]), (False, None))
         rc, lines = self._outcomes(subprocess.TimeoutExpired("x", 60))
-        self.assertEqual((rc, lines[0]["posted"]), (1, None))
+        self.assertEqual((rc, lines[0]["posted"], lines[0]["state"]), (10, None, "unknown"))
         rc, lines = self._outcomes(OSError("no"))
         self.assertEqual((rc, lines[0]["posted"]), (1, False))
 

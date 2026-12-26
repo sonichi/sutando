@@ -2674,6 +2674,9 @@ def redeem_code(base: str, code: str, opener=None, sleep=None) -> "tuple[dict | 
         if status == 404:
             reason = next((answer[k] for k in ("error", "reason", "state") if isinstance(answer.get(k), str)), "")
             return None, GONE.get(reason, "the code was already used or has expired; make a new one in s.space")
+        if 300 <= status < 400:
+            return None, (f"{base} redirected the request (HTTP {status}), so it is not certain whether the code was "
+                          "used; check the address and try the same code again")
         if status != 200:
             return None, f"s.space refused the code (HTTP {status})"
         fields = {k: answer.get(k) for k in ("relay_url", "bearer", "agent_id")}
@@ -2730,6 +2733,9 @@ def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[di
     if status in (401, 404, 405):
         return None, (f"{base} does not offer a browser-approved token (HTTP {status}); nothing was changed: "
                       "connect with a code from s.space instead (--code)")
+    if 300 <= status < 400:
+        return None, (f"{base} redirected the request (HTTP {status}), so it is not certain whether an approval was "
+                      "started; nothing was changed here: check the address and try again")
     if status != 200:
         reason = _reason(answer)
         return None, f"s.space did not start the approval (HTTP {status}{', ' + reason if reason else ''})"

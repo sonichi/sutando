@@ -12,9 +12,8 @@ Two load-bearing assertions:
      the client — a copy would drift silently. `test_server_refusal_verbatim`
      fails if someone adds a client-side namespace check that shortcuts the
      round trip, because the server's wording would stop reaching the caller.
-  2. `emit` reads its receipt through `receipt.classify`, the same three-state
-     reading `say` and `mention` share. UNCONFIRMED must stay `ok:true` so a
-     caller cannot re-send an event the gateway already landed.
+  2. `emit` says what became of it in the same four words as `say` and `mention`
+     (`write_outcome`), and an `ok` without an event id is still done.
 
 Run: python3 tests/room-ops-events-emit.test.py
 """
@@ -71,9 +70,9 @@ class EmitTests(_EnvCase):
         self.assertFalse(res["ok"])
         self.assertIn("gate denied", res["reason"])
         self.assertIsNone(res["event_id"])
-        self.assertIsNone(res["state"])
+        self.assertEqual(res["state"], "not_sent")
 
-    def test_envelope_and_confirmed_receipt(self):
+    def test_envelope_and_receipt(self):
         cap = {}
         with mock.patch.object(
             ev, "http_json",
@@ -82,24 +81,24 @@ class EmitTests(_EnvCase):
             res = ev.emit(ROOM, ETYPE, {"k": 1}, agent_mxid=AGENT, gate=None)
         self.assertTrue(res["ok"])
         self.assertEqual(res["event_id"], "$e1")
-        self.assertEqual(res["state"], "confirmed")
+        self.assertEqual(res["state"], "done")
+        self.assertTrue(cap["payload"].pop("dedupe_key"))
         self.assertTrue(cap["url"].endswith("/v1/room"))
         self.assertEqual(cap["payload"],
                          {"op": "event", "room_id": ROOM, "type": ETYPE, "content": {"k": 1}})
 
-    def test_unconfirmed_stays_ok(self):
+    def test_an_ok_without_an_event_id_is_done_with_a_remark(self):
         with mock.patch.object(ev, "http_json", side_effect=lambda m, u, h, p: (200, {"ok": True})):
             res = ev.emit(ROOM, ETYPE, {"k": 1}, agent_mxid=AGENT, gate=None)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["state"], "unconfirmed")
-        self.assertIsNone(res["event_id"])
+        self.assertEqual((res["state"], res["event_id"], res["reason"]), ("done", None, ev.NO_ID))
 
     def test_server_refusal_verbatim(self):
         refusal = {"error": "event type must be under space.ag2.*"}
         with mock.patch.object(ev, "http_json", side_effect=lambda m, u, h, p: (200, refusal)):
             res = ev.emit(ROOM, "not.ag2.thing", {"k": 1}, agent_mxid=AGENT, gate=None)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["reason"], refusal["error"])
+        self.assertTrue(res["reason"].startswith(refusal["error"]), res["reason"])
 
 
 class _Args:
@@ -109,6 +108,7 @@ class _Args:
         self.type = ETYPE
         self.content = json.dumps({"k": 1})
         self.agent_mxid = AGENT
+        self.key = None
         self.__dict__.update(kw)
 
 
@@ -127,7 +127,9 @@ class DispatchTests(_EnvCase):
     def test_delegates_to_events_emit(self):
         with mock.patch.object(ro._events, "emit", return_value={"ok": True}) as m:
             ro._dispatch_events(_Args())
-        m.assert_called_once_with(ROOM, ETYPE, {"k": 1}, agent_mxid=AGENT)
+            ro._dispatch_events(_Args(key="emit:1"))
+        self.assertEqual(m.call_args_list, [mock.call(ROOM, ETYPE, {"k": 1}, agent_mxid=AGENT),
+                                            mock.call(ROOM, ETYPE, {"k": 1}, agent_mxid=AGENT, key="emit:1")])
 
 
 if __name__ == "__main__":

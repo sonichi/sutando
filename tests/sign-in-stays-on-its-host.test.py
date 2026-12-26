@@ -9,6 +9,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,13 +103,16 @@ def task_progress(url):
 def cron_notify(url):
     client = load("skills/schedule-crons/cron-notify.py")
     with mock.patch.object(client, "_load_gateway", lambda *_a: (url, TOKEN)):
-        return client._post_to_room(ROOM, "hello")
+        got = client._post_to_room(ROOM, "hello")
+    print(got.words())
+    return got.done
 
 
 def cron_room(url):
-    status, answer = load("skills/schedule-crons/ensure-cron-room.py").call(url, TOKEN, {})
-    print(status, answer)
-    return status == 200
+    entry = {"name": "digest", "room": "auto"}
+    status, detail = load("skills/schedule-crons/ensure-cron-room.py").ensure_one(url, TOKEN, "@o:example.org", entry, False)
+    print(status, detail)
+    return status == "created"
 
 
 def bee(url):
@@ -149,7 +153,7 @@ def load_room_ops(name):
     """The skill's own files, which open with its own copy: it also runs without `src/`."""
     folder = REPO / "skills" / "agent-room-ops"
     with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", [str(folder), *sys.path]):
-        for module in ("same_host_open", "_gateway"):
+        for module in ("same_host_open", "_gateway", "write_outcome", "say", "resolve"):
             sys.modules.pop(module, None)
         load("skills/agent-room-ops/_gateway.py")
         opener = Path(sys.modules["same_host_open"].__file__)
@@ -168,14 +172,10 @@ def room_verb(name, url, call):
     """`call` of the skill's file `name`, whose gateway is `url`: whether it is surely done. Its result is printed as
     room_ops prints it."""
     client = load_room_ops(name)
-    with mock.patch.object(client, "gateway", lambda *_a: (url, {"Authorization": f"Bearer {TOKEN}"})):
+    with mock.patch("time.sleep"), mock.patch.object(client, "gateway", lambda *_a: (url, {"Authorization": f"Bearer {TOKEN}"})):
         result = call(client)
     print(result)
-    return result["ok"] and not result.get("reason")
-
-
-def room_join(url):
-    return room_verb("join", url, lambda join: join.join_room(ROOM, AGENT, gate=GATE))
+    return result["ok"]
 
 
 def room_react(url):
@@ -187,11 +187,11 @@ def room_grant(url):
 
 
 def room_say(url):
-    return room_verb("say", url, lambda say: say.say(ROOM, "hello", AGENT, gate=GATE))
+    return room_verb("say", url, lambda say: say.say("hello", ROOM, AGENT, gate=GATE))
 
 
 def room_mention(url):
-    return room_verb("mention", url, lambda mention: mention.mention(AGENT, ROOM, "hello", AGENT, gate=GATE))
+    return room_verb("mention", url, lambda mention: mention.mention(AGENT, "hello", ROOM, AGENT, gate=GATE))
 
 
 def room_emit(url):
@@ -223,9 +223,8 @@ def room_grant_write(url):
 
 
 def room_display_change(url):
-    status, answer = load_room_ops("display")._req(url + "/v1/room", TOKEN, "PUT", {})
-    print(answer)
-    return status == 200
+    with mock.patch("time.sleep"):
+        return load_room_ops("display")._write(url + "/v1/room", TOKEN, {}) == 0
 
 
 def room_events(url):
@@ -242,10 +241,12 @@ def room_display(url):
     return load_room_ops("display")._req(url + "/v1/room", TOKEN)[0] == 200
 
 
-# Something of theirs may have arrived: not done, not failed either, or an agent sends it a second time.
-UNCLEAR = (room_say, room_mention, room_emit, room_subscribe, room_file, room_join, room_react, room_grant_write)
+# Something of theirs may have arrived: not done, not failed either, or an agent sends it a second time. The same
+# subscription, reaction or setting again changes nothing, so those are made twice.
+TWICE = (room_subscribe, room_react, room_grant_write, room_display_change)
+UNCLEAR = (room_say, room_mention, room_emit, room_file, *TWICE)
 POSTS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api,
-         room_ops, room_grant, room_display_change, *UNCLEAR)
+         room_ops, room_grant, *UNCLEAR)
 READS = (a_read, room_events, room_stream, room_display)
 CALLERS = (*POSTS, *READS, feedback)
 
@@ -278,13 +279,13 @@ class CallersTest(unittest.TestCase):
             for to in (f"https://127.0.0.1:{self.other.server_port}/there", f"http://localhost:{self.plain.server_port}/there"):
                 for code in (301, 302, 303, 307, 308):
                     with self.subTest(caller=caller.__name__, to=to, code=code):
-                        self.assertEqual(self.ask(caller, code, to), (False, 1, []))
+                        self.assertEqual(self.ask(caller, code, to), (False, 1 + (caller in TWICE), []))
 
     def test_a_post_redirected_on_its_own_host_is_a_failure_and_said_to_be_one(self):
         for caller in POSTS:
             for code in (301, 302, 303, 307, 308):
                 with self.subTest(caller=caller.__name__, code=code):
-                    self.assertEqual(self.ask(caller, code, "/there"), (False, 1, []))
+                    self.assertEqual(self.ask(caller, code, "/there"), (False, 1 + (caller in TWICE), []))
                     self.assertIn("it was not repeated; it is not certain whether it arrived", self.said)
                     self.assertNotIn("https://", self.said)
 
@@ -293,8 +294,9 @@ class CallersTest(unittest.TestCase):
             for to in ("/there", f"https://127.0.0.1:{self.other.server_port}/there", ""):
                 with self.subTest(caller=caller.__name__, to=to):
                     self.ask(caller, 302, to)
-                    self.assertIn("'ok': True", self.said)
-                    self.assertRegex(self.said, "it is not certain whether it arrived; (look|`read`|do not)")
+                    self.assertRegex(self.said, """['"]ok['"]: [Ff]alse""")
+                    self.assertRegex(self.said, """['"]state['"]: ['"]unknown""")
+                    self.assertRegex(self.said, "it is not certain whether it arrived. Look ")
         self.ask(room_grant, 302, "/there")
         self.assertIn("'ok': False", self.said, "nothing was written")
 
@@ -303,6 +305,16 @@ class CallersTest(unittest.TestCase):
             with self.subTest(caller=caller.__name__):
                 self.assertEqual(self.ask(caller, 302, "/there"), (True, 2, []))
 
+    def test_a_stream_sent_to_another_host_ends_with_the_reason(self):
+        """Not one more reconnect after another, without a word."""
+        def follow(url):
+            client = load_room_ops("events")
+            with mock.patch.object(client, "gateway", lambda *_a: (url, {"Authorization": f"Bearer {TOKEN}"})), \
+                    tempfile.TemporaryDirectory() as folder:
+                client.stream_with_resume(Path(folder, "cursor"), lambda *_a: None, max_events=1)
+        self.assertEqual(self.ask(follow, 302, f"https://127.0.0.1:{self.other.server_port}/there"), (False, 1, []))
+        self.assertIn("another address (HTTP 302)", self.said)
+
     def test_an_address_with_http_is_told_to_use_https(self):
         self.addCleanup(setattr, self, "url", self.url)
         self.gate, self.plain = self.plain, self.gate
@@ -310,10 +322,10 @@ class CallersTest(unittest.TestCase):
         self.url = f"http://localhost:{self.gate.server_port}"
         for caller in POSTS:
             with self.subTest(caller=caller.__name__):
-                self.assertEqual(self.ask(caller, 301, "https://localhost/v1/room"), (False, 1, []))
+                self.assertEqual(self.ask(caller, 301, "https://localhost/v1/room"), (False, 1 + (caller in TWICE), []))
                 self.assertIn("starts with http://, set it to https://", self.said)
 
-    def test_a_health_alert_that_was_redirected_is_tried_again(self):
+    def test_a_health_alert_that_was_redirected_is_sent_once_more_and_then_not_again(self):
         client = load("src/health-check.py")
         checks = [{"name": "core", "status": "down", "detail": "not running"}]
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(client, "_gateway_owner_room", lambda: ROOM), \
@@ -321,9 +333,9 @@ class CallersTest(unittest.TestCase):
             def run(_url):
                 return client.notify_gateway_for_failures(checks, state_file=Path(folder, "last.json"))
             self.assertEqual(self.ask(run, 302, "/there"), (False, 1, []))
-            self.assertIn("was not sent, the next run tries again", self.said)
-            self.assertEqual(self.ask(run, 200, "")[:2], (True, 1))
-            self.assertEqual(self.ask(run, 200, "")[:2], (True, 0), "it arrived: not sent again")
+            self.assertIn("not certain whether it arrived", self.said)
+            self.assertEqual(self.ask(run, 302, "/there")[:2], (True, 1))
+            self.assertEqual(self.ask(run, 302, "/there")[:2], (True, 0), "a redirect that stays never makes it endless")
 
     def test_a_redirected_report_is_posted_again_never_read(self):
         for code, asked in ((301, 2), (302, 2), (303, 1), (307, 2), (308, 2)):
@@ -332,7 +344,30 @@ class CallersTest(unittest.TestCase):
                 self.assertEqual({method for method, _path in self.gate.asked}, {"POST"})
 
 
+# Programs that post with room_ops and act on its answer: what they go by. `ok` alone never says that nothing arrived.
+READERS = {
+    "skills/collaboration-intelligence/scripts/notify_reviewers": "state",
+    "skills/collaboration-intelligence/scripts/pr_opener": "state",
+    "skills/commitments/scripts/commitments": "state",
+    "skills/engine-conflict-resolve/scripts/deliver": "state",
+    "skills/image-generation/scripts/room_agent": "state",
+    "skills/owner-agent-consult/scripts/consult": "posted, in consult_policy",
+    "skills/worker-pool/scripts/pool_handoff": "posted",
+}
+
+
 class ListTest(unittest.TestCase):
+    def test_every_program_that_posts_with_room_ops_is_known_by_what_it_reads(self):
+        names = subprocess.run(["git", "ls-files", "skills/*.py", "src/*.py", "scripts/*.py"], cwd=REPO, capture_output=True,
+                               text=True, check=True).stdout.splitlines()
+        found = set()
+        for name in names:
+            source = (REPO / name).read_text(encoding="utf-8")
+            if "test" not in Path(name).name and "agent-room-ops/" not in name and re.search(r"room.ops|room CLI", source, re.I) \
+                    and re.search(r"""["'](say|mention)["'],|mod\.say\(""", source):
+                found.add(name.removesuffix(".py"))
+        self.assertEqual(found, set(READERS))
+
     def test_no_client_opens_its_own_connection_unless_listed_with_a_reason(self):
         self.assertEqual(clients(), {name: count for name, (count, _why) in DIRECT.items()},
                          "open it with same_host_open.urlopen, or give the reason in DIRECT")

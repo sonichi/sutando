@@ -11,9 +11,11 @@ One source, two generated artifacts (owner ruling 2026-08-05):
 comparing each copy to freshly-generated output (not copies to each other,
 which would miss both drifting together). Any difference exits 1 for CI.
 
-A second pair goes the same way: the opener the room ops client signs in with, which also runs without `src/`.
+Two more go the same way, for the room ops client, which also runs without `src/`: its opener, and what
+became of a write.
 
     src/same_host_open.py  ->  skills/agent-room-ops/same_host_open.py
+    src/write_outcome.py   ->  skills/agent-room-ops/write_outcome.py
 
 Usage:  python3 tools/sync_gateway_credentials.py          # (re)write copies
         python3 tools/sync_gateway_credentials.py --check  # CI guard
@@ -39,7 +41,8 @@ TARGETS = (
     REPO / "skills" / "agent-room-ops" / "gateway_credentials.py",
 )
 COPIES = {target: CANONICAL for target in TARGETS}
-COPIES[REPO / "skills" / "agent-room-ops" / "same_host_open.py"] = REPO / "src" / "same_host_open.py"
+COPIES.update({REPO / "skills" / "agent-room-ops" / name: REPO / "src" / name
+               for name in ("same_host_open.py", "write_outcome.py")})
 
 
 def generated_content(source: Path = CANONICAL) -> str:

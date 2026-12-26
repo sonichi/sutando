@@ -43,6 +43,10 @@ def _log(msg: str) -> None:
     print(f"[runtime-api] {msg}", flush=True)
 
 
+class EffectUnknown(RuntimeError):
+    """The effect was started, and nothing says whether it happened."""
+
+
 def _exec_message_send(params: dict) -> dict:
     """Governed room send through the gateway. Fails closed: only a response
     carrying the posted message's event_id counts as delivered (the #2324
@@ -50,8 +54,7 @@ def _exec_message_send(params: dict) -> dict:
     Credentials are daemon-resolved from the environment (REMOTE_TASK_URL /
     REMOTE_TASK_TOKEN, same names the gateway bridge documents); the CLI can
     never supply them."""
-    import same_host_open
-    import urllib.request
+    import write_outcome
     url = (os.environ.get("REMOTE_TASK_URL") or "").rstrip("/")
     token = os.environ.get("REMOTE_TASK_TOKEN") or ""
     if not url or not token:
@@ -61,20 +64,14 @@ def _exec_message_send(params: dict) -> dict:
     body = (params.get("input") or {}).get("body")
     if not room or not body:
         raise RuntimeError("message.send needs resource.roomId and input.body")
-    req = urllib.request.Request(
-        url + "/v1/room",
-        data=json.dumps({"op": "message", "room_id": room,
-                         "body": str(body)}).encode("utf-8"),
-        headers={"Authorization": f"Bearer {token}",
-                 "Content-Type": "application/json",
-                 "Accept": "application/json",
-                 "User-Agent": "sutando-gateway-client/1.0"},
-        method="POST")
-    with same_host_open.urlopen(req, timeout=20) as resp:
-        reply = json.loads(resp.read().decode("utf-8") or "{}")
-    event_id = reply.get("event_id") or (reply.get("result") or {}).get("event_id")
-    if not event_id:
-        raise RuntimeError(f"send not confirmed (no event_id in {str(reply)[:120]!r})")
+    got = write_outcome.post_message(url, {"op": "message", "room_id": room, "body": str(body)}, {
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"})
+    event_id = got.answer.get("event_id") or (got.answer.get("result") or {}).get("event_id")
+    if got.state == write_outcome.UNKNOWN or got.done and not event_id:
+        why = got.words() if not got.done else f"no event_id in {str(got.answer)[:120]!r}"
+        raise EffectUnknown(f"send not confirmed: {why}. Look in the room before you retry")
+    if not got.done:
+        raise RuntimeError(got.why)
     return {"executed": True, "eventId": event_id, "roomId": room}
 
 
@@ -576,6 +573,9 @@ class RuntimeDispatcher:
             # measured: a 1.5s executor delayed asyncio.sleep(0) by 1.5s).
             result = await asyncio.to_thread(executor, params)
             status = "completed"
+        except EffectUnknown as e:      # no `executed` flag, as after a restart in the middle: see recover()
+            result = {"outcome": "unknown", "error": str(e)}
+            status = "failed"
         except Exception as e:  # noqa: BLE001 — executor failure = failed request
             result = {"executed": False, "error": str(e)}
             status = "failed"

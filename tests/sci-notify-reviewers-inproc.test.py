@@ -436,7 +436,27 @@ class FailurePaths(unittest.TestCase):
         rc, sends = self._run(self.ARGS + self.M,
                               send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
         self.assertEqual(sends, 2)     # the second target was still attempted
-        self.assertNotEqual(rc, 0)     # and the failure is not swallowed
+        self.assertEqual(rc, 10)       # and it is not called a failure: it may have arrived
+
+    def test_an_ask_nobody_knows_about_is_not_recorded_as_asked_until_it_is_found_in_the_room(self):
+        self._run(self.ARGS + self.M, send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
+        ledger = lambda: [json.loads(x)["reviewer"] for x in self.led.read_text().splitlines()]  # noqa: E731
+        with patch.object(self.mod, "ledger_path", return_value=self.led):
+            self.assertEqual(ledger(), ["mark"])
+            (row,) = self.mod._maybe_asks()
+            self.assertEqual((row["reviewer"], row["refs"]), ("rui", [["o/r", 7]]))
+            for read, asked, left in ((None, ["mark"], 1),
+                                      ({"messages": [{"event_id": "$e", "body": "x\n\nInteraction-Id: other"}]}, ["mark"], 0)):
+                with patch.object(self.mod, "_room_ops_json", return_value=(read, "")):
+                    self.mod.settle_maybe()
+                self.assertEqual((ledger(), len(self.mod._maybe_asks())), (asked, left))
+            self.mod._save_maybe([row, {**row, "reviewer": "old", "ts": "2020-01-01T00:00:00Z"}])
+            found = {"messages": [{"event_id": "$e", "body": f"x\n\nInteraction-Id: {row['interaction_id']}"}]}
+            with patch.object(self.mod, "_room_ops_json", side_effect=[(found, ""), (None, "unread")]):
+                self.mod.settle_maybe()
+            rows = [json.loads(x) for x in self.led.read_text().splitlines()]
+            self.assertEqual([(r["reviewer"], r["ts"]) for r in rows[1:]], [("rui", row["ts"])])
+            self.assertEqual(self.mod._maybe_asks(), [])
 
     def test_an_OSError_on_one_target_still_sends_the_other(self):
         rc, sends = self._run(self.ARGS + self.M, send_effect=OSError("no exec"))

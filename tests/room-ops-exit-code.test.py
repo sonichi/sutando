@@ -49,6 +49,11 @@ class StrictIsOptIn(unittest.TestCase):
         self.assertEqual(self._rc(bad, True), 1)
         self.assertEqual(self._rc(bad, False), 0, "the default contract must not change")
 
+    def test_one_nobody_knows_about_exits_3_under_strict(self):
+        for state, rc in (("unknown", 3), ("refused", 1), ("not_sent", 1)):
+            res = {"ok": False, "state": state}
+            self.assertEqual((self._rc(res, True), self._rc(res, False)), (rc, 0), state)
+
     def test_a_TRUE_ok_exits_0_even_under_strict(self):
         """The mutation that survived: `is not None` would return 1 here."""
         self.assertEqual(self._rc({"ok": True, "event_id": "$x"}, True), 0)

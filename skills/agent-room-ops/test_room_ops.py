@@ -414,17 +414,17 @@ class MediaTests(EnvCase):
         kw = calls[0][4]
         self.assertEqual((kw["no_task"], kw.get("task_file"), kw["operation_id"]), (True, None, "op-7"))
 
-    def test_send_into_a_thread_the_action_does_not_confirm_is_not_ok(self):
-        for placed, answered, state, placement in ((None, True, "placement_mismatch", "top_level"),
-                                                   (None, False, "uncertain", "unknown")):
+    def test_send_into_a_thread_the_action_does_not_confirm_is_done_with_a_remark(self):
+        for placed, answered, state, placement in ((None, True, "done", "top_level"),
+                                                   (None, False, "done", "unknown")):
             calls, patched = self._action_upload(placed=placed, answered=answered)
             out = io.StringIO()
-            with self.subTest(state=state), patched, contextlib.redirect_stdout(out):
+            with self.subTest(placement=placement), patched, contextlib.redirect_stdout(out):
                 rc = room_ops._main(["--strict", "send", ROOM, self.f, "--agent", HS, "--thread-root", EV])
             printed = json.loads(out.getvalue())
             self.assertEqual(len(calls), 1)   # posted once, never retried
             self.assertEqual((rc, printed["ok"], printed["state"], printed["placement"]),
-                             (1, False, state, placement))
+                             (0, True, state, placement))
             self.assertIn("do NOT send it again", printed["reason"])
 
     def test_send_reports_a_held_or_refused_upload_as_not_ok(self):
@@ -437,7 +437,7 @@ class MediaTests(EnvCase):
 
     def test_send_over_the_action_cap_without_the_flag_leaves_the_payload_unthreaded(self):
         os.environ["RELAY_URL"] = "https://r"
-        for body in (b"", b"ok"):
+        for body, ok in ((b'{"ok": true}', True), (b"", False), (b"ok", False)):
             cap = {}
 
             def fake(method, url, headers=None, data=None):
@@ -452,9 +452,9 @@ class MediaTests(EnvCase):
             sent = json.loads(cap["data"])
             self.assertEqual(base64.b64decode(sent["content_b64"]), b"IMG")
             self.assertNotIn("thread_root", sent)
-            # The answer names no placement: the upload is ok, where it landed is not claimed.
             self.assertEqual((res["ok"], res["via"], res["thread_root"], res["placement"]),
-                             (True, "media_route", None, "unknown"))
+                             (ok, "media_route", None, "unknown"))
+            self.assertEqual(res["state"], "done" if ok else "unknown")
 
     def test_send_over_the_action_cap_refuses_a_thread_or_operation_id_before_any_upload(self):
         os.environ["RELAY_URL"] = "https://r"
@@ -511,7 +511,7 @@ class ReactTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         cap = {}
         with mock.patch.object(rc, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(url=u, payload=p), (200, {}))[1]):
+                               side_effect=lambda m, u, h, p: (cap.update(url=u, payload=p), (200, {"ok": True}))[1]):
             res = rc.react(ROOM, EV, "✅", HS, gate=None)
         self.assertTrue(res["ok"] and cap["url"].endswith("/react"))
         self.assertEqual(cap["payload"], {"event_id": EV, "key": "✅"})
@@ -524,6 +524,13 @@ class ReactTests(EnvCase):
             rc.unreact(ROOM, EV, "👀", HS, gate=None)
         self.assertTrue(cap["url"].endswith("/unreact"))
 
+    def test_an_unreact_that_finds_none_left_is_done(self):
+        os.environ["RELAY_URL"] = "https://r"
+        err = urllib.error.HTTPError("u", 502, "x", {}, io.BytesIO(b'{"error": "no matching reaction by this agent"}'))
+        with mock.patch.object(rc, "http_json", side_effect=[TimeoutError("slow"), err]), mock.patch("time.sleep"):
+            res = rc.unreact(ROOM, EV, "+", HS, gate=None)
+        self.assertEqual((res["ok"], res["state"]), (True, "done"))
+
     def test_403_degrades(self):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
@@ -533,32 +540,12 @@ class ReactTests(EnvCase):
 
 # ----- join ----- #
 class JoinTests(EnvCase):
-    def test_missing_room(self):
-        self.assertFalse(jn.join_room("", HS)["ok"])
-
-    def test_gate_deny(self):
+    def test_an_agent_is_told_that_it_has_to_be_invited_and_nothing_is_asked(self):
         os.environ["RELAY_URL"] = "https://r"
-        self.assertIn("gate denied", jn.join_room(ROOM, HS, gate={})["reason"])
-
-    def test_no_relay(self):
-        self.assertIn("no gateway", jn.join_room(ROOM, HS, gate=None)["reason"])
-
-    def test_join_endpoint(self):
-        os.environ["RELAY_URL"] = "https://r"
-        cap = {}
-        with mock.patch.object(jn, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(url=u, payload=p), (200, {}))[1]):
-            res = jn.join_room(ROOM, HS, gate=None)
-        self.assertTrue(res["ok"] and cap["url"].endswith("/join"))
-        self.assertEqual(cap["payload"], {})
-
-    def test_403_degrades(self):
-        # No standing invite for an invite-only room → the gateway 403 degrades
-        # to the structured membership reason, not an exception.
-        os.environ["RELAY_URL"] = "https://r"
-        err = urllib.error.HTTPError("u", 403, "no", {}, None)
-        with mock.patch.object(jn, "http_json", side_effect=err):
-            self.assertIn("refused (403); the server gave no reason", jn.join_room(ROOM, HS, gate=None)["reason"])
+        with mock.patch.object(_gateway.same_host_open, "urlopen", side_effect=AssertionError("asked")):
+            res = jn.join_room(ROOM, HS)
+        self.assertEqual((res["ok"], res["state"]), (False, "refused"))
+        self.assertIn("invite", res["reason"])
 
 
 # ----- unified CLI ----- #
@@ -573,7 +560,7 @@ class CliTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         cap = {}
         with mock.patch.object(rc, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(p), (200, {}))[1]):
+                               side_effect=lambda m, u, h, p: (cap.update(p), (200, {"ok": True}))[1]):
             rc_ = room_ops._main(["react", ROOM, EV, "--ack", "done", "--agent", HS])
         self.assertEqual(rc_, 0)
         self.assertEqual(cap["key"], rc.ACK["done"])
@@ -1100,21 +1087,20 @@ class EventsEmitTests(EnvCase):
             res = ev.emit(ROOM, "space.ag2.app.card", {"k": 1}, agent_mxid=HS, gate=None)
         self.assertTrue(res["ok"])
         self.assertEqual(res["event_id"], "$abc")
-        self.assertEqual(res["state"], "confirmed")
+        self.assertEqual(res["state"], "done")
+        self.assertTrue(cap["payload"].pop("dedupe_key"))
         self.assertTrue(cap["url"].endswith("/v1/room"))
         self.assertEqual(cap["payload"], {"op": "event", "room_id": ROOM,
                                           "type": "space.ag2.app.card",
                                           "content": {"k": 1}})
 
-    def test_missing_event_id_is_unconfirmed_but_ok(self):
-        # Same fail-open receipt as say/mention — a caller must not re-send an
-        # event the gateway may already have landed.
+    def test_an_ok_without_an_event_id_is_done(self):
         os.environ["RELAY_URL"] = "https://r"
         with mock.patch.object(ev, "http_json",
                                side_effect=lambda m, u, h, p: (200, {"ok": True})):
             res = ev.emit(ROOM, "space.ag2.app.card", {"k": 1}, agent_mxid=HS, gate=None)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["state"], "unconfirmed")
+        self.assertEqual(res["state"], "done")
         self.assertIsNone(res["event_id"])
 
     def test_server_type_refusal_surfaces_verbatim(self):
@@ -1125,7 +1111,7 @@ class EventsEmitTests(EnvCase):
         with mock.patch.object(ev, "http_json", side_effect=lambda m, u, h, p: (200, err)):
             res = ev.emit(ROOM, "not.ag2.thing", {"k": 1}, agent_mxid=HS, gate=None)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["reason"], "event type must be under space.ag2.*")
+        self.assertTrue(res["reason"].startswith("event type must be under space.ag2.*"))
 
 
 # ----- events: long-poll pull ----- #
@@ -1654,7 +1640,7 @@ class SayCitationTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         cap = {}
         with mock.patch.object(sy, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {}))[1]):
+                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {"ok": True}))[1]):
             res = sy.say("hi", ROOM, HS, gate=None, **kwargs)
         return res, cap
 
@@ -1725,7 +1711,7 @@ class MentionCitationTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         cap = {}
         with mock.patch.object(mn, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {}))[1]):
+                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {"ok": True}))[1]):
             res = mn.mention("peer", "ping", ROOM, HS, gate=None, agents=self.AGENTS,
                              reply_to=OTHER)
         self.assertTrue(res["ok"])

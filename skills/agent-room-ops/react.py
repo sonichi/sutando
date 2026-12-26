@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import os
 
-from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason_from, redirected,
-                    quote, HTTPError, URLError)
+from _gateway import gate_allows, load_gate, gateway, http_json, quote, write
+import write_outcome
 
 ACK = {"received": "🫡", "working": "⏳", "done": "✅", "fail": "⚠️"}
 
 
 def _result(ok, *, room_id=None, event_id=None, key=None, reason=None):
-    return {"ok": bool(ok), "room_id": room_id, "event_id": event_id, "key": key, "reason": reason}
+    return {"ok": bool(ok), "room_id": room_id, "event_id": event_id, "key": key, "reason": reason,
+            "state": write_outcome.DONE if ok else write_outcome.NOT_SENT}
 
 
 def _op(verb, room_id, event_id, key, agent_mxid, gate):
@@ -40,16 +41,12 @@ def _op(verb, room_id, event_id, key, agent_mxid, gate):
         return _result(False, room_id=room_id, event_id=event_id, key=key,
                        reason="no gateway configured")
     url = f"{base}/v1/rooms/{quote(room_id)}/{verb}"
-    try:
-        http_json("POST", url, headers, {"event_id": event_id, "key": key})
-    except HTTPError as e:
-        unclear = redirected(e, "`read` shows a message's reactions; look there before you repeat it")
-        if unclear:
-            return _result(True, room_id=room_id, event_id=event_id, key=key, reason=unclear)
-        return _result(False, room_id=room_id, event_id=event_id, key=key, reason=degrade_reason_from(e, write=True))
-    except (URLError, TimeoutError) as e:
-        return _result(False, room_id=room_id, event_id=event_id, key=key, reason=f"network error: {e}")
-    return _result(True, room_id=room_id, event_id=event_id, key=key)
+    got, told = write(lambda: http_json("POST", url, headers, {"event_id": event_id, "key": key}),
+                      "`read` shows a message's reactions", harmless=True, proof=bool)
+    # What `unreact` was for: the first try took it, or there was none. The server says so with a 502.
+    if verb == "unreact" and "no matching reaction" in got.why.lower():
+        return _result(True, room_id=room_id, event_id=event_id, key=key, reason=got.why)
+    return {**_result(got.done, room_id=room_id, event_id=event_id, key=key), **told}
 
 
 def react(room_id, event_id, key, agent_mxid=None, *, gate=None):

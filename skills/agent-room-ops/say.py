@@ -18,14 +18,18 @@ from __future__ import annotations
 import json
 import os
 
-from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, redirected, HTTPError, URLError
-import receipt as _receipt
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, write
+import write_outcome
 from relations import RelationError, relation_fields
+
+
+LOOK = "`read` the room"
+NO_ID = "the server took it, but named no event"
 
 
 def _result(ok, *, room_id=None, event_id=None, reason=None, state=None):
     return {"ok": bool(ok), "room_id": room_id, "event_id": event_id,
-            "reason": reason, "state": state or (_receipt.CONFIRMED if ok else _receipt.FAILED)}
+            "reason": reason, "state": state or (write_outcome.DONE if ok else write_outcome.NOT_SENT)}
 
 
 # Fields of the message itself: in extra_content they mean a whole wrapper was passed.
@@ -103,7 +107,7 @@ def _a2ui_card(raw):
 
 def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
         *, reply_to: str | None = None, worker: str | None = None,
-        extra_content: dict | None = None, thread_root: str | None = None) -> dict:
+        extra_content: dict | None = None, thread_root: str | None = None, key: str = "") -> dict:
     """Post `message` into `room_id` verbatim, mentioning no one.
 
     `reply_to` cites the message being replied to; the post stays in the main
@@ -116,83 +120,76 @@ def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
     A wrapper-shaped or nested payload is refused here (extra_content_problem):
     the gateway would drop it silently and the post would land as plain prose.
 
-    Returns {ok, room_id, event_id, reason, state}. Refuses before any network call, with state
-    `not_sent`, when the room is missing, the body is empty, or the client gate denies the room.
+    `key` is the key an earlier try was sent with (its `again`): the server then posts it once.
+
+    Returns {ok, room_id, event_id, reason, state, again}. `state` is write_outcome's: done, not_sent (also when it is
+    refused here, before any network call), refused, or unknown, with `again` saying how to go on.
     """
     if not room_id:
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="room_id required")
+        return _result(False, room_id=room_id, reason="room_id required")
     # An empty body is a no-op post that still lands as a room event; refusing is
     # cheaper than asking a reader to interpret a blank line.
     if not message or not message.strip():
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="message required")
+        return _result(False, room_id=room_id, reason="message required")
 
     if extra_content is not None:
         problem = extra_content_problem(extra_content)
         if problem:
-            return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=problem)
+            return _result(False, room_id=room_id, reason=problem)
 
     # Before the gate and the network: a bad event id is the caller's typo, and
     # posting it unrelated would cite the wrong message silently.
     try:
         rel = relation_fields(reply_to=reply_to, thread_root=thread_root)
     except RelationError as e:
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=str(e))
+        return _result(False, room_id=room_id, reason=str(e))
 
     if agent_mxid is None:
         agent_mxid = os.environ.get("AGENT_MXID")
 
     gate = load_gate() if gate is None else gate
     if not gate_allows(agent_mxid, room_id, gate):
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=f"client gate denied for {agent_mxid}")
+        return _result(False, room_id=room_id, reason=f"client gate denied for {agent_mxid}")
 
     refused = account_refusal(room_id, message, extra_content, _a2ui_card(os.environ.get("SUTANDO_WORKER_A2UI")))
     if refused:
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=refused)
+        return _result(False, room_id=room_id, reason=refused)
 
     base, headers = gateway(room_id)
     if not base:
-        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="no gateway configured")
+        return _result(False, room_id=room_id, reason="no gateway configured")
 
-    try:
-        # No `mentions` key: `say` must not ping. A body carrying an mxid the
-        # caller wrote is theirs; this function never prepends one.
-        if worker is None:
-            worker = os.environ.get("SUTANDO_WORKER_ID") or (
-                f"worker-{os.environ.get('SUTANDO_WORKER_SEAT') or os.environ['SUTANDO_CORE_ID']}"
-                if os.environ.get("SUTANDO_WORKER_SEAT") or os.environ.get("SUTANDO_CORE_ID") else None)
-        # The client renders attribution from this per-event stamp; a direct
-        # post self-declares its worker, and optionally its color.
-        _color = (os.environ.get("SUTANDO_WORKER_ACCENT")
-                  or os.environ.get("SUTANDO_WORKER_COLOR"))  # COLOR: one-release alias
-        _stripe = os.environ.get("SUTANDO_WORKER_STRIPE")
-        _attn = os.environ.get("SUTANDO_WORKER_ATTENTION") == "1"
-        _style = os.environ.get("SUTANDO_WORKER_STYLE")
-        _styles = ("stripe", "highlight", "none")
-        _w = ({"id": worker,
-               **({"color": _color} if _color else {}),
-               **({"stripe": _stripe != "0"} if _stripe in ("0", "1") else {}),
-               **({"style": _style} if _style in _styles else {}),
-               **({"attention": True} if _attn else {})}
-              if worker else None)
-        _extra = {"space.ag2.worker": _w} if _w else {}
-        _card = _a2ui_card(os.environ.get("SUTANDO_WORKER_A2UI"))
-        if _card:
-            _extra["space.ag2.a2ui"] = _card
-        if extra_content:
-            _extra.update(extra_content)
-        stamp = {"extra_content": _extra} if _extra else {}
-        _status, parsed = http_json(
-            "POST", f"{base}/v1/room", headers,
-            {"op": "message", "room_id": room_id, "body": message, **rel, **stamp},
-        )
-    except HTTPError as e:
-        unclear = redirected(e, "look in the room (`read`) before you send it again")
-        if unclear:
-            return _result(True, room_id=room_id, reason=unclear, state=_receipt.UNCONFIRMED)
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=True))
-    except (URLError, TimeoutError) as e:
-        return _result(False, room_id=room_id, reason=f"network error: {e}")
-    # Shared with mention via receipt.classify — one reading of the envelope.
-    # UNCONFIRMED stays ok:true so a caller does not re-send a delivered message.
-    state, event_id, reason = _receipt.classify(parsed)
-    return _result(True, room_id=room_id, event_id=event_id, reason=reason, state=state)
+    # No `mentions` key: `say` must not ping. A body carrying an mxid the
+    # caller wrote is theirs; this function never prepends one.
+    if worker is None:
+        worker = os.environ.get("SUTANDO_WORKER_ID") or (
+            f"worker-{os.environ.get('SUTANDO_WORKER_SEAT') or os.environ['SUTANDO_CORE_ID']}"
+            if os.environ.get("SUTANDO_WORKER_SEAT") or os.environ.get("SUTANDO_CORE_ID") else None)
+    # The client renders attribution from this per-event stamp; a direct
+    # post self-declares its worker, and optionally its color.
+    _color = (os.environ.get("SUTANDO_WORKER_ACCENT")
+              or os.environ.get("SUTANDO_WORKER_COLOR"))  # COLOR: one-release alias
+    _stripe = os.environ.get("SUTANDO_WORKER_STRIPE")
+    _attn = os.environ.get("SUTANDO_WORKER_ATTENTION") == "1"
+    _style = os.environ.get("SUTANDO_WORKER_STYLE")
+    _styles = ("stripe", "highlight", "none")
+    _w = ({"id": worker,
+           **({"color": _color} if _color else {}),
+           **({"stripe": _stripe != "0"} if _stripe in ("0", "1") else {}),
+           **({"style": _style} if _style in _styles else {}),
+           **({"attention": True} if _attn else {})}
+          if worker else None)
+    _extra = {"space.ag2.worker": _w} if _w else {}
+    _card = _a2ui_card(os.environ.get("SUTANDO_WORKER_A2UI"))
+    if _card:
+        _extra["space.ag2.a2ui"] = _card
+    if extra_content:
+        _extra.update(extra_content)
+    stamp = {"extra_content": _extra} if _extra else {}
+    key = key or write_outcome.new_key("say")
+    payload = {"op": "message", "room_id": room_id, "body": message, "dedupe_key": key, **rel, **stamp}
+    got, told = write(lambda: http_json("POST", f"{base}/v1/room", headers, payload), LOOK, base=base, key=key)
+    event_id = got.answer.get("event_id") if got.done else None
+    if got.done and not event_id:
+        told["reason"] = NO_ID
+    return {**_result(got.done, room_id=room_id, event_id=event_id), **told}

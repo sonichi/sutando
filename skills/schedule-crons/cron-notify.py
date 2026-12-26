@@ -32,7 +32,7 @@ from pathlib import Path
 _SRC = str(Path(__file__).resolve().parents[2] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
-import same_host_open  # noqa: E402
+import write_outcome  # noqa: E402
 from ag2space_links import room_link  # noqa: E402
 
 # Update kinds a cron can emit. Only a subset is worth pulling the owner's attention
@@ -217,10 +217,7 @@ def _load_gateway(repo=None, room=None):
 
 
 def _post_to_room(room_id, body, repo=None):
-    """Send `body` to `room_id` via gateway op:message. Returns event_id or None."""
-    import json
-    import urllib.error
-    import urllib.request
+    """Send `body` to `room_id` via gateway op:message: its write_outcome.Outcome, None without a gateway."""
     try:
         base, secret = _load_gateway(repo, room_id)
     except RuntimeError as e:
@@ -228,20 +225,8 @@ def _post_to_room(room_id, body, repo=None):
         return None
     if not base:
         return None
-    req = urllib.request.Request(
-        base.rstrip("/") + "/v1/room",
-        data=json.dumps({"op": "message", "room_id": room_id, "body": body}).encode(),
-        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json",
-                 "User-Agent": "sutando-core/1.0"})
-    try:
-        r = same_host_open.urlopen(req, timeout=30)
-        body_json = json.loads(r.read().decode() or "{}")
-    except (urllib.error.URLError, urllib.error.HTTPError) as e:
-        print(f"cron-notify: {e}", file=sys.stderr)
-        return None
-    # A 2xx IS delivery: the gateway may answer {"ok": true} with no event_id,
-    # so keying the return on that field reports every success as a failure.
-    return body_json.get("event_id") or body_json.get("ok") or True
+    return write_outcome.post_message(base, {"op": "message", "room_id": room_id, "body": body},
+                                      {"Authorization": f"Bearer {secret}", "User-Agent": "sutando-core/1.0"})
 
 
 def _default_state_file():
@@ -441,8 +426,12 @@ def main(argv=None):
         )
         return 2
 
-    eid = _post_to_room(args.room, body)
-    if not eid:
+    got = _post_to_room(args.room, body)
+    if got is not None and got.state == write_outcome.UNKNOWN:
+        # The reservation stays: a second post now could be a second message.
+        print(f"error: {got.words('Look in the room; the next slot posts again')}")
+        return 2
+    if got is None or not got.done:
         # Delivery failed, so the reservation is a lie — release it, or a
         # transient send error would silently mute this cron for the whole
         # cooldown window. Re-acquire the lock and roll back ONLY if the stamp is
@@ -464,10 +453,10 @@ def main(argv=None):
             # suppresses this cron's next fire (self-heals), never duplicates, so
             # a lost rollback is the safe failure here (unlike the reserve path).
             pass
-        print("error: post failed (no gateway / send error)")
+        print(f"error: post failed ({got.why if got else 'no gateway'})")
         return 2
 
-    print(f"posted: {eid}")
+    print(f"posted: {got.answer.get('event_id') or True}")
     return 0
 
 

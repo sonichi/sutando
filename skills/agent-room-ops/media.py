@@ -16,10 +16,11 @@ import os
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason_from, redirected,
-                    quote, HTTPError, URLError)
+from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason_from,
+                    quote, write, HTTPError, URLError)
 from relations import RelationError, relation_fields
 import action as _action
+from say import LOOK
 
 MAX_BYTES = 25 * 1024 * 1024
 # The hosted MCP's request-body limit in production, less room for the JSON-RPC envelope;
@@ -158,17 +159,12 @@ def _placed(res, answer, via):
 
 
 def _threaded(res, rel):
-    """A post asked into a thread is ok only when the server places it in one; it was posted
-    either way, so the refusal says not to resend."""
-    if not (rel and res["ok"]) or res["placement"] == "thread":
-        return res
-    if res["placement"] == "top_level":
-        res.update(ok=False, state="placement_mismatch",
-                   reason="posted, but the server placed it outside the thread; do NOT send it again")
-    else:
-        res.update(ok=False, state="uncertain",
-                   reason="posted, but the server did not confirm the thread, so the file may be in "
-                          "the main timeline; do NOT send it again")
+    """What was asked into a thread and landed elsewhere, or nobody knows where, was posted all the same: done, with a
+    remark that says so."""
+    if rel and res["ok"] and res["placement"] != "thread":
+        res["reason"] = ("posted, but the server placed it outside the thread" if res["placement"] == "top_level" else
+                         "posted, but the server did not confirm the thread, so the file may be in the main timeline"
+                         ) + "; do NOT send it again"
     return res
 
 
@@ -242,17 +238,10 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     headers = {**headers, "Content-Type": "application/json"}
     payload = json.dumps({"filename": name, "content_b64": b64, "caption": caption}).encode()
     url = f"{base}/v1/rooms/{quote(room_id)}/media"
-    try:
-        _, body, _ = http_request("POST", url, headers, data=payload)
-    except HTTPError as e:
-        unclear = redirected(e, "look in the room (`read`) before you send it again")
-        if unclear:
-            return _result(True, room_id=room_id, path=path, reason=unclear)
-        return _result(False, room_id=room_id, path=path, reason=degrade_reason_from(e, write=True))
-    except (URLError, TimeoutError) as e:
-        return _result(False, room_id=room_id, path=path, reason=f"network error: {e}")
-    try:
-        answer = json.loads(body or b"{}")
-    except ValueError:
-        answer = {}
-    return _placed(_result(True, room_id=room_id, path=path, bytes_=size), answer, "media_route")
+
+    def post():
+        status, body, _ = http_request("POST", url, headers, data=payload)
+        return status, json.loads(body or b"{}")
+    got, told = write(post, LOOK)
+    return {**_placed(_result(got.done, room_id=room_id, path=path, bytes_=size if got.done else None),
+                      got.answer, "media_route"), **told}

@@ -44,29 +44,21 @@ def resolve_room(cli_room: Optional[str]) -> Optional[str]:
     return cli_room or os.environ.get(ROOM_CONFIG_KEY) or manifest_config(ROOM_CONFIG_KEY) or None
 
 
-def post_via_room_ops(room_ops_dir: Path, room_id: str, body: str) -> Tuple[bool, Optional[str]]:
-    """Room posting delegates to the agent-room-ops gateway module (it owns the
-    /v1 credential + HTTP contract). Absent or failing → (False, reason)."""
-    gw = room_ops_dir / "_gateway.py"
-    if not gw.is_file():
-        return False, "room-ops-unavailable"
+def post_via_room_ops(room_ops_dir: Path, room_id: str, body: str) -> Tuple[str, Optional[str]]:
+    """Posted by the agent-room-ops skill's `say`, which owns the sign-in and says what became of it: (its state,
+    why it isn't done). Any failure reaches the fallback, never a crash."""
+    if not (room_ops_dir / "say.py").is_file():
+        return "not_sent", "room-ops-unavailable"
     try:
-        spec = importlib.util.spec_from_file_location("ecr_gateway", gw)
+        spec = importlib.util.spec_from_file_location("ecr_say", room_ops_dir / "say.py")
         mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
         if str(room_ops_dir) not in sys.path:
             sys.path.insert(0, str(room_ops_dir))
         spec.loader.exec_module(mod)  # type: ignore[union-attr]
-        base, headers = mod.gateway(room_id)
-        if not base:
-            return False, "no-gateway-configured"
-        status, _parsed = mod.http_json(
-            "POST", f"{base}/v1/room", headers,
-            {"op": "message", "room_id": room_id, "body": body})
-        if 200 <= int(status) < 300:
-            return True, None
-        return False, f"http-{status}"
-    except Exception as e:  # any failure MUST reach the fallback, never crash
-        return False, f"post-failed: {e.__class__.__name__}: {e}"
+        res = mod.say(body, room_id)
+        return res["state"], None if res["ok"] else str(res.get("reason") or res["state"])
+    except Exception as e:  # noqa: BLE001 - `say` itself reports what broke on the way
+        return "not_sent", f"post-failed: {e.__class__.__name__}: {e}"
 
 
 def ask_owner(title: str, body: str, workspace: Optional[Path]) -> dict:
@@ -107,15 +99,17 @@ def main() -> None:
         die(f"cannot read --message-file: {e}", reason="message-unreadable")
 
     room = resolve_room(args.room)
-    reason = "no-room"
+    reason, title = "no-room", args.title
     if room:
-        ok, fail = post_via_room_ops(args.room_ops_dir, room, body)
-        if ok:
+        state, fail = post_via_room_ops(args.room_ops_dir, room, body)
+        if state == "done":
             emit({"status": "posted", "room": room, "via": "agent-room-ops gateway"})
         reason = fail or "post-failed"
+        if state == "unknown":
+            title = f"You may have this already: {title}"
 
     try:
-        asked = ask_owner(args.title, body, args.workspace)
+        asked = ask_owner(title, body, args.workspace)
     except OSError as e:
         die(f"fallback failed too — {e}", reason="fallback-failed")
     emit({"status": "fallback", "reason": reason, **asked})

@@ -223,11 +223,11 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                     rec.update(notified_at=marker.get("notified_at"),
                                notified_at_uncertain=marker.get("notified_at_uncertain"))
                     if via_lead and not marker.get("lead_notified_at"):
-                        # Releasing a NOT_SENT lead claim stamps lead_unreached_at under the same lock,
+                        # Releasing a refused lead claim stamps lead_unreached_at under the same lock,
                         # so a row is either retried with the lead or handed to the owner, never both.
                         send(rec, "lead_notified_at", tell_lead, "lead_notified", "shared overdue report to the lead",
                              lambda m: ready(m) and not m.get("lead_unreached_at") and not m.get("surfaced_at"),
-                             self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()})
+                             self_bucket="lead_self", refused={"lead_unreached_at": store.now_iso()})
                         rec.update(lead=lead, lead_unreached=True)
                         send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder",
                              lambda m: ready(m) and not m.get("escalated_at") and store.lead_unreached(m))

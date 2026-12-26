@@ -533,6 +533,7 @@ class TestSendRemoteGateway(unittest.TestCase):
             result = self.mod.send_remote_gateway("someprovider", "!room:server", "hello")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")
+        self.assertTrue(captured["payload"].pop("dedupe_key"))
         self.assertEqual(captured["payload"],
                          {"op": "message", "room_id": "!room:server", "body": "hello"})
 
@@ -720,6 +721,7 @@ class TestSendRemoteGateway(unittest.TestCase):
             result = self.mod.send_remote_gateway("ag2space", "!room:ag2.space", "hi")
         self.assertTrue(result)
         self.assertEqual(captured["url"], "https://gw.example/relay/v1/room")
+        self.assertTrue(captured["payload"].pop("dedupe_key"))
         self.assertEqual(captured["payload"],
                          {"op": "message", "room_id": "!room:ag2.space", "body": "hi"})
         self.assertEqual(captured["auth"], "Bearer sekret")

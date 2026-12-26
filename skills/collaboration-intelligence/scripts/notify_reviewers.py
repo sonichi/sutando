@@ -39,6 +39,9 @@ posted as that agent, in a room it and the reviewer's agent are both members of
 (--room if given, else the recorded room, else any room the worker's agent has
 joined). No such room refuses that reviewer (exit 5); it never falls back to the
 core's agent. Anywhere else the core's agent posts, as before.
+
+Exit 10: at least one ask may or may not have arrived; it wins over exit 1. Don't ask
+everybody again: the next run looks in the room for it and records it if it is there.
 """
 from __future__ import annotations
 
@@ -718,8 +721,12 @@ def ledger_path() -> Path:
     return Path(resolve_workspace()) / "state" / "review-asks.jsonl"
 
 
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "",
-                refs=None, map_cached_at: str = "") -> int:
+                refs=None, map_cached_at: str = "", ts: str = "") -> int:
     """Log a room ask so pr-unattended can see it. GitHub's timeline records only
     review_requested events, and the owner's rule is to ask in the room and never
     via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED.
@@ -730,7 +737,7 @@ def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction
     refs = {(_repo_key(r), n) for r, n in refs}
     if not refs:
         return 0
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = ts or _utc_now()
     p = ledger_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as fh:
@@ -747,6 +754,62 @@ def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction
         fh.flush()
         os.fsync(fh.fileno())
     return len(refs)
+
+
+MAYBE_HOURS = 24
+EXIT_UNSURE = 10
+
+
+def maybe_path() -> Path:
+    """Asks nobody knows arrived. A file of its own: every reader of the ledger takes a row there for an ask."""
+    return ledger_path().with_name("review-asks-unsure.json")
+
+
+def _save_maybe(rows: list) -> None:
+    p = maybe_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}")
+    tmp.write_text(json.dumps(rows, indent=1))
+    os.replace(tmp, p)
+
+
+def _maybe_asks() -> list:
+    try:
+        rows = json.loads(maybe_path().read_text())
+    except (OSError, ValueError):
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def record_maybe(target: dict, interaction_id: str, refs) -> None:
+    """Keep an ask whose end is unknown until `settle_maybe` finds it in its room, or doesn't."""
+    row = {"reviewer": target["name"], "stand": target["stand"], "room": target["room"], "ts": _utc_now(),
+           "interaction_id": interaction_id, "refs": sorted([_repo_key(r), n] for r, n in refs or ())}
+    _save_maybe([*_maybe_asks(), row])
+
+
+def settle_maybe() -> None:
+    """Look for each such ask in its room by its interaction id: found, it is recorded as asked at the time it was
+    sent; not found, it was not asked. A room that can't be read leaves it open, for a day."""
+    rows, left = _maybe_asks(), []
+    for row in rows:
+        ix, ts = str(row.get("interaction_id") or ""), str(row.get("ts") or "")
+        payload, _why = _room_ops_json("read", str(row.get("room")), "--limit", "100") if ix else ({}, "")
+        if payload is None and ts > (datetime.datetime.now(datetime.timezone.utc)
+                                     - datetime.timedelta(hours=MAYBE_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ"):
+            left.append(row)
+            continue
+        event = next((str(m.get("event_id") or "") for m in (payload or {}).get("messages") or []
+                      if isinstance(m, dict) and f"Interaction-Id: {ix}" in str(m.get("body"))), None)
+        if event is not None:
+            refs = {(str(r), int(n)) for r, n in row.get("refs") or ()}
+            record_asks("", str(row["reviewer"]), "", ix, refs=refs, ts=ts)
+            record_interactions("", row, ix, "", event, refs=refs)
+        print(f"{row.get('reviewer')}: the ask of {ts} that got no clear answer "
+              + ("is in the room; recorded" if event is not None else "is not in the room; not recorded as asked"),
+              file=sys.stderr)
+    if rows:
+        _save_maybe(left)
 
 
 def _correlation():
@@ -957,8 +1020,9 @@ def main() -> int:
     ap.add_argument("--no-repo", dest="no_repo", metavar="REASON", default="",
                     help="deliberately send an ask that is about no repository")
     ap.add_argument("--outcome-json", dest="outcome_json", action="store_true",
-                    help="also print one `OUTCOME {json}` line per send: reviewer, ok, event_id, and "
-                         "posted (false = refused before sending, null = may have posted)")
+                    help="also print one `OUTCOME {json}` line per send: reviewer, ok, event_id, "
+                         "posted (false = refused before sending, null = may have posted), and state "
+                         "(done, not_sent, refused, unknown)")
     a = ap.parse_args()
     if a.repo is not None and not _REPO_SLUG.fullmatch(a.repo):
         print("REFUSED: --repo is not OWNER/NAME (one slash, GitHub-legal "
@@ -1140,6 +1204,8 @@ def main() -> int:
         return refusal_rc if refusal_rc > 0 else 5
     if a.allow_single and len(targets) < 2:
         print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
+    if a.send and a.kind == "ask":
+        settle_maybe()      # before the repeat check, which counts what it finds
     stale, why = (_stale_repeat_ask(a.message, targets, bound.roster, subjects=subjects)
                   if a.kind == "ask" else (False, ""))
     if stale and not a.widen_override:
@@ -1174,9 +1240,19 @@ def main() -> int:
               file=sys.stderr)
         a.message += (f"\n\n(Routed from a cached collaboration-map read of {bound.cached_at}; "
                       "the live map could not be read.)")
-    def outcome(t, ok, event, posted):
+    unsure = []
+
+    def outcome(t, ok, event, posted, state):
         if a.outcome_json:
-            print("OUTCOME " + json.dumps({"reviewer": t["name"], "ok": ok, "event_id": event, "posted": posted}))
+            print("OUTCOME " + json.dumps({"reviewer": t["name"], "ok": ok, "event_id": event, "posted": posted,
+                                           "state": state}))
+
+    def unknown(t, ix, why):
+        unsure.append(t["name"])
+        print(f"{t['name']}: not certain whether the ask arrived ({why}). Don't ask again: look in {t['room']}"
+              + (f" for {ix}" if ix else "") + ".", file=sys.stderr)
+        if ix:
+            record_maybe(t, ix, subjects)
 
     for t in targets:
         log = _correlation()
@@ -1194,15 +1270,13 @@ def main() -> int:
         try:
             p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired:
-            print(f"{t['name']}: ok=False reason=room_ops exceeded the 60s timeout",
-                  file=sys.stderr)
-            outcome(t, False, "", None)
-            failures += 1
+            outcome(t, False, "", None, "unknown")
+            unknown(t, ix, "room_ops exceeded the 60s timeout")
             continue
         except OSError as e:
             print(f"{t['name']}: ok=False reason=could not run room_ops ({e})",
                   file=sys.stderr)
-            outcome(t, False, "", False)
+            outcome(t, False, "", False, "not_sent")
             failures += 1
             continue
         ok, event, reason = False, "", ""
@@ -1212,16 +1286,17 @@ def main() -> int:
             payload = None
         # A non-object payload has no .get and a non-string event_id breaks
         # the slice; an unusable one must not occupy `reason` and hide stderr.
-        posted = None
+        posted, state = None, "unknown"
         if isinstance(payload, dict):
             ok = bool(payload.get("ok"))
             event = str(payload.get("event_id") or "")
             reason = str(payload.get("reason") or "")
             posted = payload.get("posted") if payload.get("posted") in (True, False) else None
             fallback = "no reason reported"
+            state = "done" if ok else str(payload.get("state") or ("not_sent" if posted is False else "unknown"))
         else:
             fallback = "unparseable room_ops output"
-        outcome(t, ok, event, posted)
+        outcome(t, ok, event, posted, state)
         # room_ops reports refusals in-band: rc 0, empty stderr, ok:false + reason.
         # Printing stderr alone renders every such refusal as a blank line.
         if ok:
@@ -1251,6 +1326,8 @@ def main() -> int:
                     print(f"  note: nothing recorded for {t['name']} — the message "
                           f"names no github.com/<owner>/<repo>/pull/<n> URL, so any "
                           f"PR it refers to will read as unasked", file=sys.stderr)
+        elif state == "unknown":
+            unknown(t, ix, reason or p.stderr.strip()[:120] or fallback)
         else:
             detail = reason or p.stderr.strip()[:120] or fallback
             print(f"{t['name']}: ok=False reason={detail}", file=sys.stderr)
@@ -1259,6 +1336,8 @@ def main() -> int:
         print(f"{unlogged} ask(s) were delivered but not recorded — the ledger "
               "under-reports and pr-unattended will read this PR as unasked",
               file=sys.stderr)
+    if unsure:
+        return EXIT_UNSURE      # wins over a failure, or everybody is asked again
     if failures or unlogged:
         return 1
     return refusal_rc

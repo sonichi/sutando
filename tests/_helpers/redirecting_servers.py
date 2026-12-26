@@ -38,7 +38,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, cert=None):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.asked, self.sent, self.answer = [], [], None
+        self.asked, self.sent, self.answer, self.only = [], [], None, ""
         if cert:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert)
@@ -51,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.server.asked.append((self.command, self.path))
         self.server.sent.append(sent)
-        away = self.server.answer if self.path != "/there" else None
+        away = self.server.answer if self.path != "/there" and self.path.endswith(self.server.only) else None
         body = b'{"ok": true, "event_id": "$event"}'
         self.send_response(away[0] if away else 200)
         if away and away[1]:

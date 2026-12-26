@@ -527,8 +527,8 @@ def _notice(argv: list) -> "tuple[str, str]":
             return NOT_SENT, f"notify_reviewers refused (exit {p.returncode})"
         return UNKNOWN, f"notify_reviewers reported no outcome (exit {p.returncode})"
     last = outcomes[-1] if isinstance(outcomes[-1], dict) else {}
-    if last.get("posted") is False:
-        return NOT_SENT, "room_ops refused before sending"
+    if last.get("posted") is False or last.get("state") in (NOT_SENT, "refused"):
+        return NOT_SENT, "nothing was sent"
     event = str(last.get("event_id") or "")
     if last.get("ok") is True and event:
         return CONFIRMED, event
@@ -569,8 +569,7 @@ def _post(argv: list) -> "tuple[str, str]":
             return CONFIRMED, event
         return UNCONFIRMED, str(payload.get("reason") or "room_ops returned no event id")[:200]
     why = str(payload.get("reason") or "no reason")[:200]
-    # Only `not_sent` is a refusal before any network call; an HTTP or transport error may have posted.
-    return (NOT_SENT, why) if payload.get("state") == NOT_SENT else (UNKNOWN, why)
+    return (NOT_SENT, why) if payload.get("state") in (NOT_SENT, "refused") else (UNKNOWN, why)
 
 
 def notice_command(key: str, repo: str, message: str) -> list:

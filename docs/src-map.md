@@ -413,6 +413,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`workspace_lock.py`** — Atomic per-workspace role lock for sutando singleton enforcement (MC1).
 - **`workspace_resolve.sh`** — Shared workspace resolution for bash scripts.
 - **`write_calendar_cache.py`** — Producer for the morning-briefing Google-calendar cache (PR #2256).
+- **`write_outcome.py`** — What became of a write sent over HTTP: done, not_sent, refused or unknown.
 
 ## `src/Sutando/`
 
