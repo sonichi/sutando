@@ -30,6 +30,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -48,6 +49,7 @@ import pending_questions_room_db as room_db
 import pending_questions_room_question as room_q
 import result_publish
 import pending_questions_store as pqs
+import pq as pq_cli
 from ag2_sparrow import task_attempts
 
 _spec = importlib.util.spec_from_file_location("ask_owner_cli_rq", REPO / "scripts" / "ask-owner.py")
@@ -80,7 +82,7 @@ class Platform:
         a = call["arguments"]
         self.questions[qid] = {"room_id": call["room_id"], "event_id": "$question", "can_answer": False, "question": {
             "scope": "room", "version": 1, "question_id": qid, "prompt": a["prompt"], "options": a["options"],
-            "target_members": a["target_members"], "allow_free_text": True, "status": "pending",
+            "target_members": a["target_members"], "allow_free_text": a.get("allow_free_text", True), "status": "pending",
             "response_mode": "first", "answerable_by": "targets", "revision": 1, "created_by": AGENT,
             "created_at": created_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "expires_at": "2026-12-14T00:00:00Z", "accepted_answer": None}}
         op = op or call["operation_id"]
@@ -88,6 +90,14 @@ class Platform:
             self.operations[op] = {"operation_id": op, "action": "room.question.ask", "room_id": call["room_id"],
                                    "status": "succeeded", "result": {"question_id": qid},
                                    "binding": {"actor": AGENT}}
+
+    def close(self, qid, reason="answered_in_chat"):
+        """room.question.close as the server does it: only an open question closes, and only once."""
+        q = self.questions[qid]["question"]
+        if q["status"] != "pending":
+            return {"closed": False, "status": q["status"]}
+        q.update(status="cancelled", cancel_reason=reason)
+        return {"closed": True, "status": "cancelled"}
 
     def answer(self, qid, option="approve", by=OWNER, status="answered", when=None):
         q = self.questions[qid]["question"]
@@ -291,6 +301,18 @@ class TheCall(_Ws):
         self.assertEqual([(o["id"], o["label"]) for o in call["arguments"]["options"]],
                          [(f"option-0.{self.mark()}", "Yes: go"), (f"option-1.{self.mark()}", "No: stop")])
 
+    def test_the_card_takes_its_choices_only(self):
+        """Left out, the server takes it as true and the owner sees a field for an answer nobody asked for."""
+        for given in ({}, {"default_action": None, "reason": None, "options": [("Yes", "go"), ("No", "stop")]}):
+            with self.subTest(given=given):
+                self.assertIs(self.ask(self.task(), **given)["room_question"]["arguments"]["allow_free_text"], False)
+
+    def test_the_report_names_the_one_command_for_an_answer_in_words(self):
+        text = "\n".join(room_db.report_lines(self.ask(self.task())))
+        for part in ("pending_questions_reader.py words --question-id", "Before it acts on them",
+                     "that task does what the words ask", "does not repeat the work"):
+            self.assertIn(part, text)
+
     def test_the_report_gives_the_call_and_both_follow_ups(self):
         out = self.ask(self.task())
         text = "\n".join(room_db.report_lines(out))
@@ -410,11 +432,297 @@ class Answered(_Ws):
         self.assertEqual(self.store.status_of(out["ask_id"]), "Open")
         self.assertEqual(room_db.RoomAnswers(self.ws).entries(), [], "nothing unconfirmed is ever held as an answer")
 
+    def cli(self, *argv):
+        buf = io.StringIO()
+        with mock.patch.object(reader, "_adapter", return_value=(room_db, "fixture")), \
+                contextlib.redirect_stdout(buf):
+            rc = reader.main([*argv, "--workspace", str(self.ws)])
+        return rc, buf.getvalue()
+
+    def answered(self):
+        tf = self.ws / "tasks" / "woken.txt"
+        tf.write_text(self.wake([{"question_id": "rq_words", "outcome": "answered_in_chat", "answered_by": None,
+                                  "answer": None}]))
+        return self.cli("answered", "--task-file", str(tf))[1]
+
+    def test_words_close_the_row_only_after_the_card_was_closed(self):
+        """The server lets the close or a tap win; the row follows what the server says."""
+        out = self.posted("rq_words")
+        chat = ("resolve", out["ask_id"], "--answered", "--how", "chat")
+        rc, said = self.cli(*chat)
+        self.assertEqual((rc, self.store.status_of(out["ask_id"])), (1, "Open"), said)
+        self.assertIn("pending_questions_reader.py words --question-id rq_words", said)
+        self.assertTrue(self.platform.close("rq_words")["closed"])
+        rc, said = self.cli(*chat)
+        self.assertEqual((rc, self.store.status_of(out["ask_id"])), (0, "Answered"), said)
+
+    def test_a_tap_that_came_first_wins_over_the_words(self):
+        out = self.posted("rq_words", answered=OWNER)
+        self.assertFalse(self.platform.close("rq_words")["closed"])
+        rc, said = self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")
+        self.assertEqual((rc, self.store.status_of(out["ask_id"])), (1, "Open"), said)
+        self.assertIn("a tap answered question rq_words first", said)
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertEqual((got["closed"], got["receipt"]["option_id"]), (True, "approve"), "the waiting task has the tap")
+
+    def test_a_card_that_cannot_be_read_or_expired_does_not_hold_the_words_back(self):
+        for i, state in enumerate(("expired", "offline")):
+            with self.subTest(state):
+                self.db.data.clear()
+                out = self.posted(f"rq_w{i}")
+                self.platform.answer(f"rq_w{i}", by=None, status="expired" if state == "expired" else "pending")
+                self.platform.down = state == "offline"
+                self.assertEqual(self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")[0], 0)
+
+    def test_the_woken_task_is_told_a_closed_row_is_closed(self):
+        out = self.posted("rq_words")
+        self.platform.close("rq_words")
+        before = self.answered()
+        self.assertIn("left open for the task that got the owner's answer in words", before)
+        self.assertNotIn("the reminder re-raises it", before)
+        self.assertEqual(self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")[0], 0)
+        room_db.reconcile_room_asks(self.ws, min_age=0)
+        self.assertEqual(self.proactive(), [], "nothing is asked again")
+        said = self.answered()
+        self.assertIn("closed already: answered in chat, no button pressed", said)
+        self.assertNotIn("left open", said)
+        self.assertNotIn("expired", said)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(out["ask_id"]), "the closed ask's record is gone")
+
+    def test_a_closed_row_never_reads_as_left_open_whatever_its_card_says(self):
+        for i, state in enumerate(("pending", "expired", "offline")):
+            with self.subTest(card=state):
+                self.db.data.clear()
+                for ask_id, _ in pqa.RoomAsks(self.ws).entries():
+                    pqa.RoomAsks(self.ws).delete(ask_id)
+                self.platform.down = False
+                out = self.posted(f"rq_c{i}")
+                self.assertTrue(room_db.resolve(self.ws, out["ask_id"], "Resolved", how="superseded")[0])
+                self.platform.answer(f"rq_c{i}", by=None, status="expired" if state == "expired" else "pending")
+                self.platform.down = state == "offline"
+                [got] = room_db.room_question_answered(self.ws, WAKE)
+                self.assertEqual(got["message"], "closed already: superseded, no answer given")
+                self.assertEqual(pqa.RoomAsks(self.ws).get(out["ask_id"]) is None, state == "expired",
+                                 "kept while its card may still be tapped")
+
+    def test_a_close_recorded_here_while_the_room_is_down_is_closed_too(self):
+        out = self.posted("rq_words")
+        self.platform.close("rq_words")
+        room_db.HeldRecords(self.ws).close(out["ask_id"], "Answered", answer="answered in chat, no button pressed")
+        self.assertIn("closed already: answered in chat, no button pressed", self.answered())
+        with mock.patch.object(room_db, "_closed_already", return_value="Resolved"), \
+                mock.patch.object(self.store, "entries", side_effect=OSError("down")), \
+                mock.patch.object(room_db.HeldRecords, "closes", return_value={}):
+            self.assertEqual(room_db._closed_how(self.ws, out["ask_id"]), "Resolved", "its status, when no more can be read")
+
+    def test_list_gives_a_session_that_never_saw_the_ask_both_ids_and_the_steps(self):
+        out = self.posted("rq_words")
+        said = self.cli("list")[1]
+        for part in (out["ask_id"], "room question rq_words", "pending_questions_reader.py words --question-id",
+                     "ask the owner which one they meant"):
+            self.assertIn(part, said)
+        self.assertEqual(json.loads(self.cli("list", "--json")[1])[0]["question_id"], "rq_words")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(pq_cli.main(["list", "--workspace", str(self.ws)]), 0)
+        self.assertIn("room question rq_words", buf.getvalue())
+        self.assertIn("pending_questions_reader.py words", buf.getvalue())
+
+    def test_list_keeps_the_steps_to_itself_when_no_card_is_open(self):
+        self.ask(self.task(), default_action=None, reason=None, options=[])
+        self.assertNotIn("reader.py words", self.cli("list")[1])
+
+    def words(self, name="msg-1", qid="rq_words", **kw):
+        tf = self.ws / "tasks" / f"{name}.txt"
+        tf.write_text(task_text(tid=f"task-{name}", body="hold it", **kw))
+        return self.cli("words", "--question-id", qid, "--task-file", str(tf))
+
+    def test_words_first_ask_for_the_close_and_then_count(self):
+        out = self.posted("rq_words")
+        rc, said = self.words()
+        self.assertEqual(rc, 0, said)
+        self.assertTrue(said.startswith("words: close the card first:"), said)
+        self.assertIn(f"room_id {DM}, arguments question_id rq_words and reason `answered_in_chat`", said)
+        self.assertNotIn("resolve", said, "nothing to do yet but the close")
+        self.assertIn("If the close is refused or not available, do not act on the words: tell the owner to tap the "
+                      "card", said)
+        self.platform.close("rq_words")
+        for run in ("first", "the same task started again"):
+            with self.subTest(run):
+                said = self.words()[1]
+                self.assertIn("the words count, this task closed the card: act on them", said)
+                self.assertIn(f"resolve {out['ask_id']} --answered --how chat", said)
+        self.assertEqual(self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")[0], 0)
+        self.assertIn("look first whether the work was done", self.words()[1])
+
+    def test_a_second_message_is_never_dropped(self):
+        """The owner writes "yes" and right after it "no, wait"."""
+        self.posted("rq_words")
+        self.words("yes")
+        self.platform.close("rq_words")
+        said = self.words("no-wait")[1]
+        self.assertIn("closed by somebody else for yes (answered_in_chat)", said)
+        self.assertIn("Treat them as an ordinary new message and act on them as one", said)
+        self.assertIn("this task closed the card", self.words("yes")[1], "the first one still knows its close")
+
+    def test_a_task_that_never_closed_the_card_leaves_it_to_the_next(self):
+        self.posted("rq_words")
+        self.words("ended-early")
+        said = self.words("next")[1]
+        self.assertIn("another task (ended-early) is closing this card", said)
+        self.assertIn("treat these words as an ordinary new message", said)
+        self.assertIn("run this again after 180 seconds", said)
+        self.assertIn("close the card first", self.words("ended-early")[1], "started again, its note is its own")
+        late = time.time() + room_db.RoomClosers.HOLD_SEC + 1
+        self.assertEqual(room_db.RoomClosers(self.ws).claim("rq_words", "next", late), "next", "it never blocks for good")
+        self.platform.close("rq_words")
+        self.assertIn("this task closed the card", self.words("next")[1])
+
+    def test_of_two_tasks_at_once_one_closes_and_the_other_has_a_new_message(self):
+        for i in range(20):
+            qid, said, start = f"rq_two{i}", {}, threading.Barrier(2)
+            call = self.ask(self.task())["room_question"]
+            self.platform.post(call, qid, op=f"op-two{i}")
+
+            def run(name):
+                start.wait()
+                said[name] = room_db.room_question_words(self.ws, qid, {"name": name, "room": DM})["message"]
+            both = [threading.Thread(target=run, args=(n,)) for n in ("a", "b")]
+            for t in both:
+                t.start()
+            for t in both:
+                t.join()
+            closers = [n for n, m in said.items() if m.startswith("close the card first")]
+            self.assertEqual(len(closers), 1, said)
+            [other] = {"a", "b"} - set(closers)
+            self.assertIn(f"another task ({closers[0]}) is closing this card", said[other])
+            self.platform.close(qid)
+            for name, says in ((closers[0], "this task closed the card"), (other, "closed by somebody else")):
+                again = room_db.room_question_words(self.ws, qid, {"name": name, "room": DM})["message"]
+                self.assertIn(says, again)
+
+    def test_words_after_a_tap_or_another_end_of_the_card(self):
+        self.posted("rq_words", answered=OWNER)
+        said = self.words()[1]
+        self.assertIn('a tap came first ("Approve: merge it")', said)
+        self.assertIn("If the words ask for something else than that choice, treat them as an ordinary new message", said)
+        self.platform.answer("rq_words", by=None, status="expired")
+        said = self.words()[1]
+        self.assertIn(f"Look first what the task that asked ({TID}) did after it expired, then act on the words", said)
+        self.platform.answer("rq_words", by=None, status="pending")
+        self.words()
+        self.platform.close("rq_words", reason="no_longer_needed")
+        self.assertIn("closed by somebody else (no_longer_needed)", self.words()[1], "its own note does not make it so")
+
+    def test_words_for_a_question_without_a_row(self):
+        """One a task asked by the rule in its own file: the room is the message's own."""
+        call = self.ask(self.task())["room_question"]
+        self.platform.post(call, "rq:free", op="op-free")
+        self.assertIn("close the card first", self.words(qid="rq:free")[1])
+        self.platform.close("rq:free")
+        said = self.words(qid="rq:free")[1]
+        self.assertIn("this task closed the card: act on them", said)
+        self.assertNotIn("resolve", said)
+
+    def test_words_for_a_question_in_a_chat_this_agent_cannot_see(self):
+        """The server says NOT_FOUND for a room the caller is not in, as for a question that does not exist."""
+        out = self.posted("rq_words")
+        hidden = self.platform.questions.pop("rq_words")
+        for given in ({}, {"channel": WORKER_DM}):
+            rc, said = self.words(**given)
+            self.assertEqual(rc, 1)
+            self.assertIn("do not act on the words: this agent cannot see the chat that question was asked in", said)
+            self.assertIn("Ask the owner to tap the card, or to answer in that chat", said)
+        self.assertEqual(room_db.RoomClosers(self.ws).entries(), [], "nobody here closes it")
+        rc, said = self.cli("resolve", out["ask_id"], "--answered", "--how", "chat")
+        self.assertEqual((rc, self.store.status_of(out["ask_id"])), (1, "Open"), said)
+        self.assertIn("its card may still be open", said)
+        self.platform.questions["rq_words"] = hidden
+        self.platform.answer("rq_words")
+        [got] = room_db.room_question_answered(self.ws, WAKE)
+        self.assertTrue(got["closed"], "the tap alone counts")
+
+    def test_words_for_a_question_nobody_here_knows(self):
+        """Asked on another computer, or a wrong id."""
+        rc, said = self.words(qid="rq_elsewhere")
+        self.assertEqual(rc, 1)
+        self.assertIn("do not act on the words as its answer: this agent sees no such question", said)
+        self.assertIn("ask the owner to tap the card", said)
+        self.assertNotIn("ordinary message", said)
+
+    def typed(self, session, qid="rq_words"):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+            return self.cli("words", "--question-id", qid)
+
+    def test_words_typed_in_a_session(self):
+        out = self.posted("rq_words")
+        chat = ("resolve", out["ask_id"], "--answered", "--how", "chat")
+        self.assertIn("words --question-id rq_words` (with `--task-file <file>` when", self.cli(*chat)[1])
+        rc, said = self.typed("s-1")
+        self.assertEqual(rc, 0, said)
+        self.assertTrue(said.startswith("words: close the card first:"), said)
+        self.assertIn("so a restart does not lose them", said)
+        self.assertIn("another task (session-s-1) is closing this card", self.typed("s-2")[1])
+        self.assertIn("another task (session-s-1) is closing this card", self.words()[1])
+        self.platform.close("rq_words")
+        for run in ("again", "resumed after a restart"):
+            with self.subTest(run):
+                self.assertIn("this session closed the card: act on the owner's latest words", self.typed("s-1")[1])
+        self.assertIn("closed by somebody else for session-s-1", self.typed("s-2")[1], "a session started anew")
+        self.assertEqual(self.cli(*chat)[0], 0)
+        self.assertEqual(self.store.status_of(out["ask_id"]), "Answered")
+
+    def test_typed_words_kept_in_a_chat_task_file_outlive_the_session(self):
+        self.posted("rq_words")
+        tf = self.ws / "tasks" / "task-chat-1.txt"
+        tf.write_text("id: task-chat-1\nsource: chat\naccess_tier: owner\ntask: hold it\n")
+        for says in ("close the card first", "this task closed the card: act on them"):
+            self.assertIn(says, self.cli("words", "--question-id", "rq_words", "--task-file", str(tf))[1])
+            self.platform.close("rq_words")
+
+    def test_typed_words_without_a_session_id_or_a_record(self):
+        out = self.posted("rq_words")
+        rc, said = self.typed("")
+        self.assertEqual(rc, 1)
+        self.assertIn("this session has no id. Write them as a task file", said)
+        self.platform.post(out["room_question"], "rq_free", op="op-free")
+        with mock.patch.object(room_db, "owner_dm", return_value=DM):
+            self.assertIn("close the card first", self.typed("s-1", "rq_free")[1], "the owner's own DM")
+        with mock.patch.object(room_db, "owner_dm", return_value=None):
+            self.assertIn("names a room", self.typed("s-1", "rq_free")[1])
+
+    def test_words_that_cannot_be_looked_up_say_so(self):
+        out = self.posted("rq_words")
+        for qid, says in ((out["ask_id"], "that is not a room question's id"),):
+            with self.subTest(qid):
+                rc, said = self.words(qid=qid)
+                self.assertEqual(rc, 1)
+                self.assertIn(says, said)
+        self.platform.down = True
+        rc, said = self.words()
+        self.assertEqual(rc, 1)
+        self.assertIn("run this again before you act on the words", said)
+        self.assertIn("task file unreadable", self.cli("words", "--question-id", "rq_words", "--task-file", "/nonexistent/x")[1])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.cli("words")
+        task = {"name": "x", "room": DM}
+        self.assertIn("adapter failed", reader.room_question_words(self.ws, None, task, mock.Mock(
+            gather=1, room_question_words=mock.Mock(side_effect=RuntimeError("x"))))["message"])
+        self.assertIn("no store", reader.room_question_words(self.ws, "rq", task, None)["message"])
+
+    def test_the_note_of_who_closes_goes_with_the_other_room_records(self):
+        self.posted("rq_words")
+        self.words()
+        self.assertEqual([q for q, _ in room_db.RoomClosers(self.ws).entries()], ["rq_words"])
+        room_db.reconcile_room_asks(self.ws, now=time.time() + room_db.ROOM_ASK_KEEP_SEC + 60)
+        self.assertEqual(room_db.RoomClosers(self.ws).entries(), [])
+
     def test_an_expired_or_unreadable_question_leaves_the_row_open(self):
         out = self.posted("rq_10")
         self.platform.answer("rq_10", by=None, status="expired")
         [got] = room_db.room_question_answered(self.ws, WAKE)
         self.assertIn("left open: the question is expired; the reminder re-raises it", got["message"])
+        self.assertIn("No answer is not a yes: do not do what it asked about", got["message"])
         self.platform.down = True
         [got] = room_db.room_question_answered(self.ws, WAKE)
         self.assertIn("its record could not be read (offline); run this again", got["message"])

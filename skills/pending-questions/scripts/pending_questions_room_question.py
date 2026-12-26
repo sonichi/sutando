@@ -87,7 +87,7 @@ def receipt(result) -> Optional[dict]:
                                                              for o in options],
         "respondent": answer.get("respondent"), "answer_kind": answer.get("kind"),
         "option_id": option_id, "option_label": label, "text": answer.get("text"),
-        "accepted_at": answer.get("accepted_at"), "missing": missing,
+        "accepted_at": answer.get("accepted_at"), "cancel_reason": q.get("cancel_reason"), "missing": missing,
     }
 
 

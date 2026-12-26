@@ -69,17 +69,46 @@ ASK_IN_ROOM_RULE = (
     "from a shared room; then end this task with a result file starting `[no-send]` and a one-line "
     "note that you asked the owner directly. To ask in the room: call `room.action.execute` "
     "with action `room.question.ask`, top-level `task_id` `{task_id}`, and `arguments` `prompt` "
-    "(plus `options` when the answer is a choice). Anything the room should read besides the "
-    "question, send first with `room.message.send`. Then write this task's result file with a "
-    "one-line note of what you asked; it is never posted while the question is open, and the task "
-    "waits for the answer. Use "
+    "(plus `options` when the answer is a choice; in the owner's own DM also `allow_free_text` `false` "
+    "then, unless words of their own help). Anything the room "
+    "should read besides the question, send first with `room.message.send`. Then write this task's result file with a one-line note of what you asked and its `question_id`; "
+    "it is never posted while the question is open, and the task waits for the answer. When a message in the "
+    "owner's DM answers an open question in words, run `python3 src/pending_questions_reader.py words "
+    "--question-id <id> --task-file <that message's task file>` before you act on it, and do what it says; the "
+    "`question_id` is in `python3 src/pending_questions_reader.py list`, or else in the note of the task that "
+    "asked (`results/`, later `results/archive/`). Use "
     "`ask-owner.py` for every other question (no task, another channel, or the MCP is unreachable).")
 # A wake reuses the task's id and filename, so its file says it is a new turn.
 WAKE_TURN_RULE = (
     "This is a NEW turn of this task (question episode {episode}), not a repeat of an earlier "
-    "notification: your question in the room was answered, as quoted above. Your earlier result "
-    "closed only the earlier turn. Continue from the answer, then write this task's result file "
+    "notification: your question in the room {what}, as quoted above. Your earlier result "
+    "closed only the earlier turn. {then}, then write this task's result file "
     "again, starting it with `[no-send]` when there is nothing to post.")
+IN_CHAT = "answered_in_chat"
+REPLACED_ANSWERED = "replaced_question_answered"
+# (what became of the question, what the woken task does), by the wake's own record.
+WAKE_ANSWERED = ("was answered", "Continue from the answer")
+WAKE_IN_CHAT = (
+    "was answered in words in the chat, not on its card",
+    "Another task got those words and does what they ask. Do not do it here too, do not ask again and do not "
+    "take a default answer: finish only what is left of this task without it")
+WAKE_REPLACED = (
+    "closed because the question it replaced was answered",
+    "There is an answer, on that other question: read it there and go by it")
+WAKE_NO_ANSWER = (
+    "closed without an answer",
+    "No answer is not a yes: do not do what you asked about. Finish what does not depend on it, and say in the "
+    "result what still waits")
+WAKE_SEVERAL = "is one of several that closed"
+# What a closed question says when no answer came with it; the outcomes are the server's own words.
+NO_ANSWER = {
+    "expired": "no answer: the question expired unanswered",
+    IN_CHAT: "no answer on the card: it was answered in words in the chat, and the task that got those words "
+             "does what they ask",
+    "no_longer_needed": "no answer: the question was closed because no answer is needed any more",
+    "superseded": "no answer: a newer question replaced this one",
+    REPLACED_ANSWERED: "no answer: the question this one replaced was answered",
+}
 
 # A newer generation's run is not a redelivery: its file says what became of the earlier attempt.
 RERUN_RULES = {
@@ -1491,9 +1520,13 @@ def _quoted(value) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def _said(answer) -> str:
-    if not isinstance(answer, dict):
-        return "no answer: the question expired unanswered"
+def _answers(blocker: dict) -> list:
+    """The answers a resolved blocker carries; none for a question that expired."""
+    given = blocker.get("answers") if isinstance(blocker.get("answers"), list) else [blocker.get("answer")]
+    return [] if blocker.get("outcome") == "expired" else [a for a in given if isinstance(a, dict)]
+
+
+def _said(answer: dict) -> str:
     if answer.get("kind") == "choice":
         note = answer.get("note")
         with_note = f", with note {_quoted(note)}" if isinstance(note, str) and note else ""
@@ -1509,11 +1542,8 @@ def render_wake(text: str, wake: dict) -> str:
     for b in wake.get("resolved_blockers") or []:
         if not isinstance(b, dict):
             continue
-        answers = b.get("answers") if isinstance(b.get("answers"), list) else [b.get("answer")]
-        if b.get("outcome") == "expired" or not any(isinstance(a, dict) for a in answers):
-            said = _said(None)
-        else:
-            said = "; ".join(_said(a) for a in answers if isinstance(a, dict))
+        said = "; ".join(_said(a) for a in _answers(b)) or NO_ANSWER.get(
+            str(b.get("outcome")), "no answer: the question closed without one")
         parts.append(f"question_id {_quoted(b.get('question_id'))}, outcome {_quoted(b.get('outcome'))}, "
                      f"answered_by {_quoted(b.get('answered_by'))}: {said}")
     if not parts:
@@ -1522,8 +1552,20 @@ def render_wake(text: str, wake: dict) -> str:
             f"in the room: {'; '.join(parts)}.]")
 
 
-def wake_turn_rule(episode: str) -> str:
-    return WAKE_TURN_RULE.format(episode=episode)
+def _wake_kind(blocker: dict) -> tuple:
+    if _answers(blocker):
+        return WAKE_ANSWERED
+    return {IN_CHAT: WAKE_IN_CHAT, REPLACED_ANSWERED: WAKE_REPLACED}.get(str(blocker.get("outcome")), WAKE_NO_ANSWER)
+
+
+def wake_turn_rule(episode: str, wake: "dict | None" = None) -> str:
+    """The new turn's rule, by what became of its questions: each kind of end says what to do about it."""
+    kinds = list(dict.fromkeys(_wake_kind(b) for b in (wake or {}).get("resolved_blockers") or []
+                               if isinstance(b, dict))) or [WAKE_ANSWERED]
+    what, then = kinds[0]
+    if len(kinds) > 1:
+        what, then = WAKE_SEVERAL, " ".join(f"If it {w}: {t}." for w, t in kinds).rstrip(".")
+    return WAKE_TURN_RULE.format(episode=episode, what=what, then=then)
 
 
 def rerun_rule(verdict: str) -> str:

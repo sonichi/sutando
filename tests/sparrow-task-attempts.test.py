@@ -584,6 +584,26 @@ class Attempts(unittest.TestCase):
         self.assertIn("result file starting `[no-send]`", rule, "the DM route says what this task's result is")
         self.assertNotIn("~", rule)
 
+    def test_the_ask_in_room_rule_says_when_a_typed_answer_is_offered(self):
+        rule = task_attempts.ask_in_room_rule("tsk_A")
+        self.assertIn("`options` when the answer is a choice", rule)
+        self.assertIn("`allow_free_text` `false`", rule)
+        self.assertIn("unless words of their own help", rule)
+        self.assertIn("in the owner's own DM also `allow_free_text`", rule, "elsewhere typed answers stay on")
+        self.assertIn("pending_questions_reader.py words --question-id <id>", rule)
+        self.assertIn("what you asked and its `question_id`", rule, "a question without a row is found by that note")
+        self.assertIn("in the note of the task that asked", rule)
+
+    def test_render_wake_names_why_a_question_closed_without_an_answer(self):
+        def said(outcome):
+            return task_attempts.render_wake("x", {"resolved_blockers": [
+                {"question_id": "q1", "outcome": outcome, "answered_by": None, "answer": None}]})
+        self.assertIn("the question expired unanswered", said("expired"))
+        for outcome in ("answered_in_chat", "no_longer_needed", "superseded", "replaced_question_answered", "newer"):
+            with self.subTest(outcome):
+                self.assertNotIn("expired", said(outcome))
+        self.assertIn("answered in words in the chat", said("answered_in_chat"))
+
     def test_the_ask_in_room_rule_sends_visible_text_before_asking(self):
         rule = task_attempts.ask_in_room_rule("tsk_A")
         self.assertLess(rule.index("`room.message.send`"), rule.index("Then write this task's result file"))
