@@ -174,22 +174,29 @@ def removed_whole(who: Optional[dict], key: str) -> bool:
     return bool(who) and all(who.get(key) or [""])
 
 
-def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> bool:
-    """Whether a copy naming `acct`, whose own key is not a removed whole account, cannot be told from a
-    removed one: it is then held, neither added nor counted as removed. Two whole accounts that differ are
-    two accounts (False). Held: a copy and a removed account that agree on every part both name, when
-    either names only part; a part copy while a removed key has no parts on record (one from before they
-    were kept); a whole copy one of whose part forms (`part_keys`) is a removed key."""
+SAME, HELD = "same", "held"
+
+
+def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> str:
+    """What a copy naming `acct`, whose own key is not a removed whole account, is to the removed ones.
+    SAME: its account id and organisation id are both those of a removed account, whatever its email says
+    (another spelling, a changed address). HELD: it cannot be told from one, so it is neither added nor
+    counted as removed. "": neither. The ids decide whenever both sides name both: two accounts whose ids
+    differ are two accounts, on the same email too. The email is compared only when a side names part.
+    HELD: a copy and a removed account that agree on every part both name, when either names only part;
+    a part copy while a removed key has no parts on record (one from before they were kept); a whole copy
+    one of whose part forms (`part_keys`) is a removed key."""
     mine = who_of(acct)
-    if not all(mine) and any(key not in who for key in removed):
-        return True
-    if all(mine) and any(key in removed for key in part_keys):
-        return True
+    held = (not all(mine) and any(key not in who for key in removed)) or \
+        (all(mine) and any(key in removed for key in part_keys))
     for key in removed:
         theirs = who.get(key)
         if not theirs:
             continue
+        if mine[0] and mine[1] and theirs[0] and theirs[1]:
+            if mine[:2] == theirs[:2]:
+                return SAME
+            continue
         both = [(a, b) for a, b in zip(mine, theirs) if a and b]
-        if both and all(a == b for a, b in both) and not (all(mine) and all(theirs)):
-            return True
-    return False
+        held = held or (bool(both) and all(a == b for a, b in both))
+    return HELD if held else ""

@@ -124,8 +124,11 @@ therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read w
 record), a short hash each of the removed account's id, organisation id and email; it names no account.
 `import-desktop` compares a copy by those parts when its key is not a removed whole account:
 
-- Two whole accounts that differ (the same email in another organisation) are two accounts: the other one is
-  added, and a saved one is never touched.
+- When both name an account id and an organisation id, those decide and the email does not. The same two ids
+  under another email (another spelling, a changed address) are the removed account: counted in `forgotten`
+  when Anthropic's profile names them, held when only the desktop's kept identity does. Ids that differ (the
+  same email in another organisation) are two accounts: the other one is added, and a saved one is never
+  touched. The store key itself is unchanged.
 - A copy that cannot be told from a removed account is **held**: not added, not counted in `forgotten`, and
   reported in `left` with `retry: true`, so the import is not settled. That is a part copy that agrees with a
   removed account on every part both name, and any copy, whole ones included, on the email of an account that

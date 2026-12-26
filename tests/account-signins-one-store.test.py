@@ -531,6 +531,39 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual(self.moved(), (True, 0, [(self.D, True)]))
         self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_B)})
 
+    def test_the_ids_decide_not_the_email_when_both_sides_name_a_whole_account(self):
+        self.removed(ACCT_A, "gone")
+        spelled = dict(ACCT_A, emailAddress="Alice@Example.COM")
+        renamed = dict(ACCT_A, emailAddress="alice@new.example")
+        self.assertEqual(len({self.KA, cs.account_digest(spelled), cs.account_digest(renamed)}), 3,
+                         "each spelling has a key of its own")
+        B, C, E = "b" * 16, "c" * 16, "e" * 16
+        # Verified by the profile: the same account id and organisation id are the removed account.
+        self.desktop(self.D, "Alice@Example.COM", oauth("a1"), meta=spelled, proven=spelled)
+        self.desktop(B, "alice@new.example", oauth("a2"), meta=renamed, proven=renamed)
+        for _ in range(2):  # each start
+            self.assertEqual(self.moved(), (False, 2, []))
+            self.assertEqual(cs._index(self.ws), {})
+        # The desktop's kept identity alone, no profile answer: held until the profile says so.
+        self.desktop(C, "alice@new.example", oauth("a3"), meta=renamed)
+        for _ in range(2):
+            self.assertEqual(self.moved(), (False, 2, [(C, True)]))
+        self.answer("a3", renamed)
+        for _ in range(2):
+            self.assertEqual(self.moved(), (False, 3, []))
+            self.assertEqual(cs._index(self.ws), {})
+        # The same email in another organisation is another account: added, never held as the removed one.
+        self.desktop(E, "alice@example.com", oauth("a4"), meta=ACCT_A2, proven=ACCT_A2)
+        self.assertEqual(self.moved(), (True, 3, []))
+        self.assertEqual(self.moved(), (False, 3, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA2})
+        gone = cs.forgotten_signins
+        who = {self.KA: gone.who_of(ACCT_A)}
+        self.assertEqual(gone.could_be(who, {self.KA: 1}, spelled), gone.SAME)
+        self.assertEqual(gone.could_be(who, {self.KA: 1}, renamed), gone.SAME)
+        self.assertEqual(gone.could_be(who, {self.KA: 1}, ACCT_A2), "")
+        self.assertEqual(gone.could_be(who, {self.KA: 1}, self.PART), gone.HELD)
+
     def test_another_organisation_on_the_email_never_removed_is_untouched_throughout(self):
         cs._keep(self.ws, cs._index(self.ws), self.KA2, cs._identity(ACCT_A2), oauth("kept-a2"))
         self.removed(ACCT_A, "gone")

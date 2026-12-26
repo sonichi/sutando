@@ -1087,8 +1087,13 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.who_path(
                     forgotten_signins.path_of(ws, "claude"))), "retry": True})
                 continue
-            if entry is None and removed and (key in removed or forgotten_signins.could_be(
-                    who, removed, acct, _part_keys(acct))):
+            what = "" if entry is not None or not removed else forgotten_signins.HELD if key in removed \
+                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct))
+            # The removed account under another spelling of its email: so only when the profile says so.
+            if what == forgotten_signins.SAME and proven is not None:
+                forgotten += 1
+                continue
+            if what:
                 left.append({"key": dkey, "why": UNRESOLVED, "retry": True})
                 continue
             try:
