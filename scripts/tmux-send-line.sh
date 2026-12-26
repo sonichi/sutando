@@ -259,7 +259,7 @@ enter_withheld() {
   echo "tmux-send-line: '$LINE' may still be in the composer: $WHY" >&2; exit 9
 }
 if [ "$RUNTIME" = codex ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
+  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
   RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
