@@ -56,6 +56,8 @@ STATES = ("running", "idle", "paused_limit", "out_of_credits", "signed_out",
           "blocked_prompt", "crash_loop", "starting", "disconnected", "unknown")
 #: Which prompt it is, beside `state`: a server drops a whole record whose `state` it does not know.
 REASONS = (SESSION_ACCOUNT,)
+#: The states a record with a reason can have. The screen is Claude Code's, so never on a Codex record.
+REASON_STATES = ("blocked_prompt", "paused_limit", "out_of_credits")
 #: The core runtimes the launcher runs (src/agent/start-cli.sh), each with the CLI it is named for.
 RUNTIMES = ("claude", "codex")
 ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escape_prompt", "refresh_options")
@@ -151,7 +153,7 @@ def coerce(record: Any) -> Optional[dict]:
             out[key] = value
     if record.get("runtime") in RUNTIMES:
         out["runtime"] = record["runtime"]
-    if record.get("reason") in REASONS:
+    if record.get("reason") in REASONS and out["state"] in REASON_STATES and out.get("runtime") != "codex":
         out["reason"] = record["reason"]
     for key in ("since", "reset_at", "waiting_tasks", "restarts_10m"):
         value = _int(record.get(key))
@@ -315,7 +317,7 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
     record: dict = {"v": VERSION, "incident": _incident(state, since, hold, hold_active),
                     "state": state, "since": since}
     # Read from this tick's screen only, so it goes when the screen does.
-    if runtime != "codex" and supervisor.get("state") == "blocked-human" and supervisor.get("kind") == SESSION_ACCOUNT:
+    if supervisor.get("state") == "blocked-human" and supervisor.get("kind") == SESSION_ACCOUNT:
         record["reason"] = SESSION_ACCOUNT
     if limited and hold_active:
         reset = _int(hold.get("reset_at"))

@@ -584,6 +584,26 @@ class AccountQuestion(unittest.TestCase):
         for bad in ("Logged in as someone@example.com", "other", 3, None, ["session-account"]):
             self.assertNotIn("reason", crs.coerce(dict(base, reason=bad)), repr(bad))
 
+    def test_a_reason_stays_only_with_a_state_and_runtime_that_can_show_the_screen(self):
+        held = ("blocked_prompt", "paused_limit", "out_of_credits")
+        for state in crs.STATES:
+            for runtime in (None, "claude", "codex"):
+                with self.subTest(state=state, runtime=runtime):
+                    rec = {"v": 1, "state": state, "reason": "session-account"}
+                    got = crs.coerce(dict(rec, runtime=runtime) if runtime else rec)
+                    self.assertEqual(got["state"], state, "the record itself is kept")
+                    self.assertEqual("reason" in got, state in held and runtime != "codex")
+
+    def test_the_writer_and_the_reader_both_strip_a_reason_that_disagrees(self):
+        good = {"v": 1, "state": "blocked_prompt", "reason": "session-account", "runtime": "claude"}
+        for bad in (dict(good, runtime="codex"), dict(good, state="running")):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "state" / crs.RECORD_FILE
+                crs.publish(Path(tmp), bad)
+                self.assertNotIn("reason", json.loads(path.read_text()))
+                path.write_text(json.dumps(bad))
+                self.assertNotIn("reason", crs.read(Path(tmp)))
+
 
 class Contract(unittest.TestCase):
     """contracts/core_recovery.v1/ is copied byte-identical into the backend and clients."""

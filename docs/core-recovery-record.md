@@ -64,6 +64,9 @@ screen on every tick and never carried over, so the first record after the scree
 `since` and `incident` still follow `state`, not `reason`. A Codex core never carries it. A
 worker seat or an extra agent lane sends no recovery record, so this does not cover them.
 
+The writer and the reader both drop a `reason` on any other `state`, or on a Codex record, and
+keep the rest of the record.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
