@@ -100,6 +100,16 @@ One reader decides: `resolve_launch_route()` in `src/sutando_config.py`, `bash s
 launch-route` from a shell, and `Resolve-SutandoLaunchRoute` in `src/workspace_default.ps1`. Each startup
 script asks it and stops with one line naming the other script when it is not the selected route.
 
+## The owner's agents room (`bridges.agents_room`)
+
+The room where you and your agents talk, by its id. Set it once on each computer:
+
+```json
+{ "bridges": { "agents_room": "!your-room:example.org" } }
+```
+
+Empty by default. While a session stands at Claude Code's question which account to go on with, and I can't answer it, you get a card as before; with a room set, one plain line there says so too, for all sessions of the computer together, and one more when the last of them is through. The line names no account and no address, and says that only you can choose. No bridge posts it later than 15 minutes after it was written; it is tried once more when the bridge is back and the question still stands. The one reader is `resolve_agents_room()` in `src/sutando_config.py`.
+
 ## Verified digests in Team results (`SUTANDO_VERIFIED_DIGEST_SOURCES`)
 
 A Team result that carries a 64-hex digest (for example a review package's SHA-256) is held, because the secret filters cannot tell a digest from a hex credential. The result is released only when the digest's provenance is verified by the guard itself, against an allowlist of GitHub check runs.
