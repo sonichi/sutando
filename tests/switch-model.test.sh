@@ -248,10 +248,10 @@ rc=$(LAUNCH_HOLD=1 TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/laun
 [ "$rc" = 10 ] && grep -q "usage limit on claude-sonnet-5" "$T/err" && ok "56 a launch the gate still holds is reported (rc=10, with its reason), not as started" || fail "56" "rc=$rc $(cat "$T/err")"
 printf '{"model":"opus"}\n' > "$T/cfg/settings.json"; rm -f "$LCALLS" "$T/state/core-limit-hold.json"
 rc=$(TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/launcher.sh"); R=$(python3 -c "import json;print(json.load(open('$T/cfg/settings.json'))['model'])")
-[ "$rc" = 5 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "57 no hold: a down core is not started and its settings are untouched (rc=5 as before)" || fail "57" "rc=$rc R=$R"
+[ "$rc" = 7 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "57 no hold: a down core is not started and its settings are untouched (rc=7: no input box is seen)" || fail "57" "rc=$rc R=$R"
 hold; rm -f "$LCALLS"
 rc=$(PGREP_CORE=1 TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/launcher.sh"); R=$(python3 -c "import json;print(json.load(open('$T/cfg/settings.json'))['model'])")
-[ "$rc" = 5 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "58 held but a core process runs: no settings write, no launch" || fail "58" "rc=$rc R=$R"
+[ "$rc" = 7 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "58 held but a core process runs: no settings write, no launch" || fail "58" "rc=$rc R=$R"
 rm -f "$T/state/core-limit-hold.json"
 
 # --- a sibling session's core (`<session>-worker`) is not this session's, in either name form
@@ -324,6 +324,7 @@ rc=$(TMUX_FAIL_CAPTURE_N=3 run opus); [ "$rc" = 7 ] && ok "77 ...and without it 
 rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "78 a switch typed and not accepted keeps its exit" || fail "78" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
 rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n' run opus --tell-unsent); [ "$rc" = 19 ] && ! grep -q send-keys "$TMUX_LOG" && grep -q "question or a menu" "$T/err" && ok "80b a question on the screen: exit 19, never told as unsent text, nothing typed into it" || fail "80b" "rc=$rc $(cat "$T/err")"
 
 # --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
 O=""; for v in off on 0; do O="$O$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done; want="off on off "

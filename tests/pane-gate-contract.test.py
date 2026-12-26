@@ -1181,7 +1181,7 @@ class EndToEndThroughTheRealScript(unittest.TestCase):
 
     def test_picker_row_refuses(self):
         out = self._run(CODEX_PICKER.replace("\n", "\\n"))
-        self.assertEqual((out.status, out.code), ("pending", 5), out.message)
+        self.assertEqual((out.status, out.code), ("not-clear-below", 11), out.message)
 
 
 # Codex rejects /startup and leaves it in the composer above an idle footer.
@@ -2087,7 +2087,7 @@ class DialogBelow(unittest.TestCase):
         with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + "  Password:\n"), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(pg.main(["unknown-below", "--runtime", "claude", "--staged", "continue"]), pg.EXIT_UNSAFE)
         self.assertEqual(out.getvalue(), "an unknown line stands below its input box: 'Password:'\n")
-        self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "unknown"))
+        self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "refused"))
 
 
 if __name__ == "__main__":
