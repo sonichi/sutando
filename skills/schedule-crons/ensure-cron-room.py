@@ -152,13 +152,14 @@ def ensure_one(url, secret, owner, entry, dry_run, write=lambda: None):
 
 def write_whole(path, data):
     """All of it or nothing: a run that is stopped here must not cost the crons."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".crons-")
+    path = os.path.realpath(path)       # a linked file: the copy goes beside the real one, on its disk
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".crons-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2)
         if os.path.exists(path):
             shutil.copymode(path, tmp)
-        os.replace(tmp, os.path.realpath(path))
+        os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
         raise

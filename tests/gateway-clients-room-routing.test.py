@@ -308,6 +308,18 @@ class TestCronRoom(Base):
         self.assertEqual(asked, ["create"])
         self.assertEqual(json.loads(crons.read_text()), [{"name": "digest", "room": "auto", "room_unsure": True}])
 
+    def test_a_linked_crons_file_is_written_beside_the_real_one(self):
+        real, linked = self.three.root / "elsewhere", self.three.root / "crons-link.json"
+        real.mkdir()
+        (real / "crons.json").write_text("[]")
+        linked.symlink_to(real / "crons.json")
+        folders, make = [], self.ensure.tempfile.mkstemp
+        with mock.patch.object(self.ensure.tempfile, "mkstemp", lambda **kw: folders.append(kw["dir"]) or make(**kw)):
+            self.ensure.write_whole(str(linked), [{"name": "c"}])
+        self.assertEqual(folders, [os.path.realpath(real)])
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual(json.loads((real / "crons.json").read_text()), [{"name": "c"}])
+
     def test_what_became_of_a_cron_room_is_said_and_written_down(self):
         refusal = lambda: urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "no room for you"}'))  # noqa: E731
         for name, answers, says, room in (

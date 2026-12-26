@@ -300,6 +300,15 @@ check("fingerprint ignores key order",
                     "action": "message.send"}) == fp_a)
 
 print("── executor results ──")
+import io  # noqa: E402
+import dispatcher as dispatcher_module  # noqa: E402
+with mock.patch.dict(os.environ, {"REMOTE_TASK_URL": "https://gateway.example.org", "REMOTE_TASK_TOKEN": "invented"}), \
+        mock.patch("same_host_open.urlopen", lambda req, timeout: io.BytesIO(b'{"result": {"event_id": "$nested"}}')):
+    try:
+        nested = dispatcher_module._exec_message_send({"resource": {"roomId": "!r:x"}, "input": {"body": "hi"}})
+    except RuntimeError as e:
+        nested = {"eventId": str(e)}
+check("an event id inside `result` alone counts as sent", nested["eventId"] == "$nested", str(nested))
 
 
 def unsure_exec(params):

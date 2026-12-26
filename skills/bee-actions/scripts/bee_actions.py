@@ -147,11 +147,12 @@ def _persist_room(room_id: str, unsure: bool = False) -> None:
     os.replace(tmp, p)
 
 
-def _maybe_made() -> bool:
+def _stored() -> dict:
     try:
-        return json.loads(_room_state_path().read_text()).get("unsure") is True
+        got = json.loads(_room_state_path().read_text())
     except Exception:
-        return False
+        return {}
+    return got if isinstance(got, dict) else {}
 
 
 LOOK_FOR_ROOM = ("Look for a room \"Sutando · Bee\": record it with `register-room --room <id>`, or if there is none, delete "
@@ -165,13 +166,14 @@ class _RoomNotMade(Exception):
 def _register_room(gbase: str, gheaders: dict, invite: str) -> str:
     """Create the Bee room (private, owner invited — a DM thread in practice),
     persist its id, and return it. Raises HTTPError on gateway failure."""
-    if _maybe_made():
+    kept = _stored()
+    if kept.get("unsure") is True:
         raise _RoomNotMade(write_outcome.Outcome(write_outcome.UNKNOWN, "an earlier try got no clear answer"))
     payload = {"op": "create", "name": "Sutando · Bee"}
     if invite:
         payload["invite"] = [invite]
     got = write_outcome.create_room(gbase, payload, {**gheaders, "User-Agent": "sutando-bee-actions/1.0"},
-                                    save=_persist_room)
+                                    save=lambda room, unsure: _persist_room(room or str(kept.get("room_id") or ""), unsure))
     if not got.done:
         raise _RoomNotMade(got)
     return str(got.answer["room_id"]).strip()
