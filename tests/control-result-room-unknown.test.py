@@ -160,6 +160,22 @@ class ControlResultRefusals(unittest.TestCase):
         self.assertEqual([p["body"] for p in self.posts], ["the owner's words, to be posted"])
         self.assertFalse(self.path.exists() or kept.exists(), "the mark and the kept text are settled")
 
+    def test_a_kept_file_that_cannot_be_read_stays_where_it_is(self):
+        self.answer = refusal(503, {"error": "x"})
+        record = json.loads(self.path.read_text())
+        record["failing"] = {"first": 1, "last": time.time(), "tried_s": rgb.REPLY_RETRY.window_s + 1}
+        self.path.write_text(json.dumps(record))
+        rgb._post_control_result(self.path)
+        [kept] = self.undelivered()
+        kept.write_text("{ not json")
+        self.posts.clear()
+        self.answer = None
+        with mock.patch.object(rgb, "_handle_hitl_action", lambda t: "click"), \
+                mock.patch.object(rgb, "_hitl_control_body", lambda out: "ignored"):
+            self.serve()
+        self.assertEqual([p["body"] for p in self.posts], ["[no-send]"])
+        self.assertEqual(kept.read_text(), "{ not json", "never deleted with its text unseen")
+
     def test_marks_and_held_records_do_not_use_up_the_rounds_cut(self):
         folder = rgb._WITHHELD_CONTROL_DIR
         for n in range(rgb.CONTROL_ROUND_MAX + 5):

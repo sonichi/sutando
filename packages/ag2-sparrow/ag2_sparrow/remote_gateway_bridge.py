@@ -1918,8 +1918,7 @@ def _retry_review_control_results() -> None:
         if not record or not record.get("id"):
             continue
         if record.get("settled"):
-            if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
-                path.unlink(missing_ok=True)
+            _post_control_result(path, own=False)       # removes the mark once it is old
             continue
         if isinstance(record.get("held_at"), (int, float)):
             if _held_expired(path, record):
@@ -1992,15 +1991,19 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
     if not record or not record.get("id") \
             or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
-    if not own and (record.get("settled") or isinstance(record.get("held_at"), (int, float))):
+    if not own and record.get("settled"):
+        if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
+            path.unlink(missing_ok=True)
+        return True
+    if not own and isinstance(record.get("held_at"), (int, float)):
         return True
     kept = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
-    said = record.get("body") or "[no-send]"
+    said, from_kept = record.get("body") or "[no-send]", False
     if record.get("settled"):
         # The text set aside when it ended goes out with the second serve; the mark's [no-send] only without it.
         aside = _read_private_json(kept)
         if aside and str(aside.get("body") or "").strip() not in ("", "[no-send]"):
-            said = aside["body"]
+            said, from_kept = aside["body"], True
     try:
         answer = _req("POST", "/v1/results", {
             "id": record["id"], "body": said, **_result_contract(False)})
@@ -2036,8 +2039,8 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
         _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
-    if record.get("settled"):
-        kept.unlink(missing_ok=True)
+    if from_kept:
+        kept.unlink(missing_ok=True)        # only a text that was read and posted; an unreadable one stays
     return True
 
 
