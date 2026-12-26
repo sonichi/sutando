@@ -291,7 +291,7 @@ class EngineLimit(Base):
 
     def test_a_linked_state_or_results_folder_is_never_written_through(self):
         self.provider_says_no()
-        for name in ("state", "results"):
+        for name in ("state", "results", "tasks"):
             ws, other = self.ws / f"ws-{name}", self.ws / f"other-{name}"
             ws.mkdir()
             other.mkdir()
@@ -308,7 +308,7 @@ class EngineLimit(Base):
         real = clh.launch_gate
 
         def swap(*a, **kw):
-            for name in ("state", "results"):
+            for name in ("state", "results", "tasks"):
                 (self.ws / name).rename(self.ws / f"hers-{name}")
                 (self.ws / name).symlink_to(self.ws / "other")
             return real(*a, **kw)
@@ -321,6 +321,38 @@ class EngineLimit(Base):
         with self.assertRaises(R.Unusable):
             R._limit_now(self.ws, None, None, T)
         self.assertEqual(list((self.ws / "other").iterdir()), [])
+
+    def test_a_whole_limit_leaves_the_same_records_as_the_launchers_own_gate(self):
+        (self.ws / "state").mkdir()
+        hers, plain = self.ws / "hers", self.ws / "plain"
+        task = "source: ag2space\naccess_tier: owner\ntask: hello\n"
+        for ws in (hers, plain):
+            for name in ("state", "tasks"):
+                (ws / name).mkdir(parents=True)
+            (ws / "tasks" / "task-before.txt").write_text(task)
+        self.provider_says_no()
+        limited = (self.ws / "state" / "quota-state.json").read_bytes()
+
+        def both(at):
+            R._limit_now(hers, None, None, at)
+            clh.launch_gate(plain, now=at)
+            seen = []
+            for ws in (hers, plain):
+                hold = json.loads((ws / "state" / "core-limit-hold.json").read_text())
+                seen.append((hold, sorted(p.name for p in (ws / "results").glob("*")),
+                             sorted(p.name for p in (ws / "tasks").iterdir()), clh.held_task_ids(ws)))
+            self.assertEqual(*seen)
+            return seen[0]
+        for ws in (hers, plain):
+            (ws / "state" / "quota-state.json").write_bytes(limited)
+        self.assertEqual(both(T)[0]["present_at_hold"], ["task-before"])
+        for ws in (hers, plain):
+            (ws / "tasks" / "task-during.txt").write_text(task)
+        self.assertEqual(both(T + 60)[3], {"task-during"})
+        hold, _, waiting, kept = both(T + 9 * 3600)
+        self.assertNotEqual(hold["status"], "held")
+        self.assertEqual((kept, waiting), ({"task-during"}, ["task-before.txt", "task-during.txt"]))
+        self.assertEqual((hers / "tasks" / "task-during.txt").read_text(), task)
 
     def test_a_link_in_place_of_a_state_file_is_neither_read_nor_written_through(self):
         self.provider_says_no()

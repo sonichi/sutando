@@ -372,9 +372,9 @@ def told(folder, seat: str, notice: str, now: Optional[float] = None) -> None:
 
 
 def plain_folders(workspace) -> None:
-    """Refuse a workspace whose state or results folder is a link: what is written there would land
-    in another install."""
-    for name in ("state", "results"):
+    """Refuse a workspace whose own folder is a link: what is written there would land in another
+    install."""
+    for name in ("state", "results", "tasks"):
         if (Path(workspace) / name).is_symlink():
             raise Unusable(f"the workspace's {name} folder is a link")
 
@@ -431,16 +431,21 @@ def _put_in(folder: int, name: str, body: bytes) -> None:
 
 @contextlib.contextmanager
 def _private_copy(workspace, lock: str):
-    """A copy of the workspace's state for code that works by path. The agent can swap a folder for a
-    link at any moment, so its folders are opened once, and read, locked and written through that."""
+    """A copy of the workspace's state, and the names of its waiting tasks, for code that works by
+    path. The agent can swap a folder for a link at any moment, so its folders are opened once, and
+    read, locked and written through that."""
     with _opened(workspace, "state") as state, _opened(workspace, "results") as results, \
-            tempfile.TemporaryDirectory() as mine:
+            _opened(workspace, "tasks") as tasks, tempfile.TemporaryDirectory() as mine:
         held = os.open(lock, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600, dir_fd=state)
         try:
             fcntl.flock(held, fcntl.LOCK_EX)
             before = _files_in(state)
-            for name in ("state", "results"):
+            for name in ("state", "results", "tasks"):
                 (Path(mine) / name).mkdir()
+            for name in os.listdir(tasks):
+                with contextlib.suppress(OSError):
+                    if stat.S_ISREG(os.stat(name, dir_fd=tasks, follow_symlinks=False).st_mode):
+                        (Path(mine) / "tasks" / name).touch()
             for name, body in before.items():
                 (Path(mine) / "state" / name).write_bytes(body)
             yield Path(mine)
