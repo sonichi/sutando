@@ -55,7 +55,7 @@ run `python3 scripts/coverage_unmeasured.py origin/main coverage.json`.
 
 Mechanically this is one suite run and two jobs in `ci.yml`, then a second
 workflow. `python-standalone-tests` runs the suite once under `coverage run`,
-as fifteen matrix legs: legs 1-12 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, six at a time (three per two cores: suites wait more than they compute); legs 13-14 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 15 the ones tagged `serial`, alone, and then the real-tmux suites without coverage. They
+as fifteen matrix legs: legs 1-12 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/measure-suite-costs.sh`), heaviest suite first, six at a time (three per two cores: suites wait more than they compute); legs 13-14 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 15 the ones tagged `serial`, alone, and then the real-tmux suites without coverage. They
 upload their combined data as `coverage-data-<shard>`; the `coverage-gate`
 job (`needs:` that job, `pull_request` only — where fork PRs get a read-only
 token) downloads every leg, combines the fragments into one `.coverage` +
