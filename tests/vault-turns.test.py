@@ -181,11 +181,21 @@ class Parts(unittest.TestCase):
                     self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
 
     def test_digits_in_groups_are_withheld_with_the_agent_in_between(self):
-        for start in (["vault set KEY"], ["vault set KEY 48213"]):
-            for groups in (["48213", "77145", "90"], ["48", "29", "17", "33", "90", "12"], ["482 917", "336", "128 904"]):
+        for start in (["vault set KEY"], ["vault set KEY 48213"], ["vault set KEY 4821-9317"]):
+            for groups in (["48213", "77145", "90"], ["48", "29", "17", "33", "90", "12"], ["482 917", "336", "128 904"],
+                           ["4821-9317", "5520-1188"], ["48,213", "77,145"], ["48.21", "93.17"], ["4821/9317", "5520", "11-88"]):
                 said = turns([*start, *[line for group in groups for line in ("> Go on.", group)], "> Done.", DENTIST])
                 texts, withheld, _still = vault_turns.clean_turns(said)
                 self.assertEqual((withheld.count(True), texts[-1]), (len(groups), DENTIST), (start, groups))
+
+    def test_a_date_or_a_phone_number_in_talk_starts_no_wait(self):
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "12/28", "555-0100", "the price is 48.21", "2026년 12월 28일에 봐요", "电话是555-0100"):
+            for between in ([], ["> Sure."]):
+                self.assertEqual(vault_turns._clean(turns([text, *between, "555-0111", DENTIST]))[1:], ([False] * (3 + len(between)), False, False), text)
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "the price is 48.21", "2026년 12월 28일에 봐요"):
+            for start in (["vault set KEY zqhunter2"], ["vault set KEY 4821-9317"], ["vault set KEY", "4821-9317"]):
+                for between in ([], ["> Sure."]):
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
 
     def test_ordinary_talk_ends_the_watch_for_more_of_a_value(self):
         said = turns(["vault set KEY zqa1", "zqb2", "zqc3", *[DENTIST] * vault_turns.LATER_TURNS, "release-v2", "4"])

@@ -32,6 +32,7 @@ _SIGNS = ("underscore", "dash", "hyphen", "dot", "slash")
 _QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
 # Digits said in Chinese or Japanese, four or more in a row, as a number read out is; fewer stand in ordinary words.
 _DIGITS_READ_OUT = re.compile("[零〇一二两兩三四五六七八九]{4,}")
+_DIGITS = re.compile(r"\d+(?:[-.,/]\d+)*")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -57,7 +58,7 @@ def _odd(word: str) -> bool:
         return bool(re.search(r"[^\W\d_]", word) and not _LETTERS.fullmatch(word)
                     and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", word, re.IGNORECASE))
     between = [t for part in grammar._EAST_ASIAN.split(word) for t in _tokens(part)]
-    return bool(_DIGITS_READ_OUT.search(word) or re.search(r"\d{3}", re.sub(r"\d{4}年", "", word)) or any(map(_odd, between)))
+    return bool(_DIGITS_READ_OUT.search(word) or re.search(r"\d{3}", re.sub(r"\d{4}[年년]", "", word)) or any(map(_odd, between)))
 
 
 def _ordinary(word: str) -> bool:
@@ -74,8 +75,8 @@ def _on_its_own(tokens: "list[str]") -> bool:
 
 
 def _spelled(tokens: "list[str]") -> bool:
-    """Letters said one by one, or digits, one by one or in groups."""
-    return bool(tokens) and all(t.isdigit() or t.lower() in _SIGNS or len(t) == 1 and not _ordinary(t) for t in tokens)
+    """Letters said one by one, or digits, one by one or in groups, with a sign in between or not."""
+    return bool(tokens) and all(_DIGITS.fullmatch(t) or t.lower() in _SIGNS or len(t) == 1 and not _ordinary(t) for t in tokens)
 
 
 def _a_name(token: str) -> bool:
@@ -167,7 +168,7 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
             waiting, left, ran_out = LATER if ended else still, LATER_TURNS, ended and not spelled
         if then and role == "user":
             waiting, waited, passed, left, ran_out = then, 0, 0, LATER_TURNS, False
-            spelled = then == REST and _tokens(grammar._seen(text))[-1].isdigit()
+            spelled = then == REST and _spelled(_tokens(grammar._seen(text))[-1:])
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
     return cleaned, withheld, waiting is not None and not ran_out, waiting is not None
