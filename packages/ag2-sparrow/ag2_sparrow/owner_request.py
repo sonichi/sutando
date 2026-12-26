@@ -51,8 +51,9 @@ _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
 # Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one (a mail address
 # is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
 _NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@:]|\.[\w\-])", re.IGNORECASE)
-# Links a client shows as other words than their address: Markdown's, and those that lead to a person, a room or a message.
-_OTHER_WORDS = re.compile(r"\][(:]|matrix\.to|(?<![\w.-])to\.(?:space|s\.space|ag2\.space)(?![\w-]|\.\w)", re.IGNORECASE)
+# Links a client shows as other words than their address: Markdown's, matrix.to, and the link pages of the spaces, each
+# named `to.` before its server, whichever server that is.
+_OTHER_WORDS = re.compile(r"\][(:]|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 

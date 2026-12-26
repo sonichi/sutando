@@ -1184,7 +1184,7 @@ class TheCard(World):
             self.setUp()
 
     def test_a_link_that_a_client_shows_as_other_words_gets_no_card(self):
-        for host in ("to.s.space", "to.ag2.space", "to.space", "TO.S.SPACE", "matrix.to"):
+        for host in ("to.s.space", "to.ag2.space", "to.space", "to.dev.s.space", "TO.S.SPACE", "matrix.to"):
             for text in (f"https://{host}/#/!r:x/$e", f"see {host}/#/!r:x", f"https://{host}", f"https://a@{host}:443/#/x", f"https://{host}./#/x"):
                 with self.subTest(text):
                     got = self.ask(block("send", text=text))
