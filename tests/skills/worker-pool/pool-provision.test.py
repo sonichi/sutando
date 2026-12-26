@@ -219,7 +219,9 @@ class Finish(Base):
                 raise e
             return request
         for request, why in ((lambda *a, **k: (502, {}, {}), "http 502"), (lambda *a, **k: (302, {}, {}), "http 302"),
-                             (lambda *a, **k: (403, {}, {}), "http 403"), (lambda *a, **k: (200, {}, {}), "http 200"),
+                             (lambda *a, **k: (403, {}, {}), "http 403"),
+                             (lambda *a, **k: (200, {}, {}), "the redeem answer lacks relay_url, bearer or agent_id"),
+                             (lambda *a, **k: (200, {}, {"agent_id": WORKER_AGENT}), "the redeem answer lacks relay_url, bearer or agent_id"),
                              (lambda *a, **k: (429, {}, {"code": "slow"}), "http 429 slow"),
                              (raises(pp.TransportError("TimeoutError")), "no answer (TimeoutError)")):
             with self.subTest(why):
@@ -243,6 +245,29 @@ class Finish(Base):
         args = pool_identity.build_parser().parse_args(argv[1:])
         self.assertEqual(self.finish(args.claim_id, agent=args.agent_id)["agent_id"], agent)
         self.assertNotIn(CLAIM_KEY, self.vault.store)
+
+    def test_a_refusal_after_an_unclear_try_keeps_the_secret_unless_the_claim_is_dead(self):
+        for status, code, kept in ((403, "wrong_secret", True), (404, "claim_unknown", True), (410, "claim_burned", False)):
+            with self.subTest(code):
+                self.begin()
+                answers = [pp.TransportError("TimeoutError"), (status, {}, {"code": code})]
+
+                def request(*a, **k):
+                    got = answers.pop(0)
+                    if isinstance(got, Exception):
+                        raise got
+                    return got
+                text = self.failure("apc_X", request=request)
+                self.assertIn(f"http {status} {code}", text)
+                self.assertEqual(CLAIM_KEY in self.vault.store, kept)
+                self.assertEqual("provision-finish" in text, kept)
+
+    def test_a_token_that_could_not_be_saved_is_saved_by_the_printed_command(self):
+        agent, claim, _ = self.claim()
+        with unittest.mock.patch.object(C, "add_worker_identity", side_effect=C.VaultUnavailable("the vault is locked")):
+            text = self.failure(claim)
+        self.assertIn("the claim was redeemed, but its token could not be saved: the vault is locked", text)
+        self.assertEqual(self.finish(claim)["agent_id"], agent)
 
     def test_a_flaky_answer_is_asked_again(self):
         _, claim, _ = self.claim()
@@ -271,10 +296,9 @@ class Finish(Base):
         self.assertIn(f"answered for another agent than {WORKER_AGENT}", text)
         self.assertNotIn("b" * 48, text)
 
-    def test_an_answer_that_is_incomplete_or_names_another_gateway_stores_nothing(self):
-        for answer, said in (({"bearer": "b" * 48, "agent_id": WORKER_AGENT}, "lacks relay_url, bearer or agent_id"),
-                             ({"relay_url": "https://evil.example.com", "bearer": "b" * 48,
-                               "agent_id": WORKER_AGENT}, "a gateway that is not the core's")):
+    def test_an_answer_that_names_another_gateway_stores_nothing(self):
+        for answer, said in (({"relay_url": "https://evil.example.com", "bearer": "b" * 48,
+                               "agent_id": WORKER_AGENT}, "a gateway that is not the core's"),):
             self.begin()
             text = self.failure("apc_X", request=lambda *a, **k: (200, {}, answer))
             self.assertIn(said, text)
@@ -788,7 +812,7 @@ class Verbs(Base):
 class Collected(unittest.TestCase):
     def test_every_test_in_this_file_is_above_the_runner(self):
         source = Path(__file__).read_text()
-        self.assertEqual(len(re.findall(r"^    def test_", source, re.M)), 53)
+        self.assertEqual(len(re.findall(r"^    def test_", source, re.M)), 55)
         self.assertTrue(source.rstrip().endswith("unittest.main()"))
 
 

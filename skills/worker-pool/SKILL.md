@@ -398,7 +398,8 @@ python3 skills/worker-pool/scripts/pool_identity.py retire-remote <worker> [--lo
 - The redeemed token is saved only when the redeem answer and the gateway both name the agent `agent.create`
   returned. The secret is deleted when the redeem worked or was refused. A failure names what failed (the HTTP
   status and the server's reason) and never echoes a secret.
-- "It is not certain whether the claim was redeemed" (no clear answer, or an interrupt): the secret is kept, and the
+- "It is not certain whether the claim was redeemed" (no clear answer, or an interrupt), or "redeemed, but its token
+  could not be saved": the secret is kept, and the
   message prints a `provision-finish` command. Run it as it stands, within five minutes of the approval; the server
   gives the same answer again. Don't run `provision-begin` before it, that replaces the secret. To give up, run
   `provision-abort`.

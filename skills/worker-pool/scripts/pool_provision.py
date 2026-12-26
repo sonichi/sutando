@@ -61,6 +61,10 @@ RETRY_REASONS = ("mint_failed", "soft_delete_incomplete")
 HTTP_TIMEOUT_S = 15
 REPLY_MAX = 64 * 1024
 REDEEM_ATTEMPTS = 3
+REDEEMED = ("relay_url", "bearer", "agent_id")
+# What asking again can't change: the token is for another agent, gateway or owner, or the worker has one already.
+MISMATCH = (connections.WorkerOwnerMismatch, connections.WorkerIdentityShared, connections.WorkerIdentityUnverified,
+            connections.WorkerIdentityExists, connections.TokenRejected, connections.InvalidToken)
 REDACTED = "[redacted]"
 _CODE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _MXID_RE = re.compile(r"@[A-Za-z0-9._=/+-]{1,200}:[A-Za-z0-9.-]{1,200}(:[0-9]{1,5})?")
@@ -280,9 +284,10 @@ def abort(worker: str, *, vault=None) -> None:
 
 def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
            request: Optional[Callable[..., Reply]] = None, sleep: Callable[[float], None] = time.sleep) -> dict:
-    """POST the claim's redeem route as the bearer's agent and return the 200 body. An answer that doesn't say what
-    became of the claim is asked for again (the server re-delivers to the same caller and secret), then NotCertain;
-    a refusal in the server's own words, or a 410, is final."""
+    """POST the claim's redeem route as the bearer's agent and return the 200 body with its three parts. An answer
+    that doesn't say what became of the claim is asked for again (the server re-delivers to the same caller and
+    secret), then NotCertain. A 410 is final; a refusal in the server's own words too, unless an earlier try got no
+    clear answer and may have redeemed it."""
     if not CLAIM_ID_RE.fullmatch(claim_id or ""):
         raise ProvisionError("the claim id is not one a server issues (letters, digits, _ and - only)")
     url = origin_of(gateway_url) + REDEEM_PATH.format(claim_id=claim_id)
@@ -295,13 +300,19 @@ def redeem(gateway_url: str, bearer: str, claim_id: str, secret: str, *,
         except TransportError as e:
             why = f"no answer ({e})"
             continue
-        if status == 200 and body:
-            return body
+        if status == 200:
+            if all(isinstance(body.get(k), str) and body[k] for k in REDEEMED):
+                return body
+            why = f"the redeem answer lacks {', '.join(REDEEMED[:2])} or {REDEEMED[2]}"
+            continue
         code = error_code(body)
         why = f"http {status}" + (f" {code}" if code else "")
         if status == 410:
             why += " (the claim is dead: retire the agent and create it again)"
         if status == 410 or code and 400 <= status < 500 and status not in (408, 425, 429):
+            if attempt and status != 410:
+                why += ", after a try that got no clear answer"
+                break
             raise ProvisionError(f"the claim was not redeemed: {why}")
     raise NotCertain(f"it is not certain whether the claim was redeemed: {why}")
 
@@ -324,9 +335,7 @@ def _redeem_and_save(worker: str, claim_id: str, expected: str, known: list, *, 
     gateway, token = connections.connection_credential(row, vault=vault)
     known.append(bearer_of(token))
     body = redeem(gateway, bearer_of(token), claim_id, secret, request=request, sleep=sleep)
-    relay_url, bearer, agent_id = (body.get(k) for k in ("relay_url", "bearer", "agent_id"))
-    if not all(isinstance(v, str) and v for v in (relay_url, bearer, agent_id)):
-        raise ProvisionError("the redeem answer lacks relay_url, bearer or agent_id; nothing stored")
+    relay_url, bearer, agent_id = (body[k] for k in REDEEMED)
     known.append(bearer)
     try:
         if agent_id != expected:
@@ -335,9 +344,11 @@ def _redeem_and_save(worker: str, claim_id: str, expected: str, known: list, *, 
                      preview=preview)
     except NotCertain:
         raise
-    except (ProvisionError, connections.ConnectionsError) as e:
+    except (ProvisionError, *MISMATCH) as e:
         raise ProvisionError(f"{_said(e)}. The claim's agent now has a token nobody holds: retire {expected} "
                              "and provision again") from None
+    except connections.ConnectionsError as e:
+        raise NotCertain(f"the claim was redeemed, but its token could not be saved: {_said(e)}") from None
 
 
 def _save(worker: str, token: str, expected: str, gateway: str, *, workspace, vault, preview) -> dict:
