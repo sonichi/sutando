@@ -65,24 +65,34 @@ class ControlResultRefusals(unittest.TestCase):
         folder = rgb.UNDELIVERABLE_RESULTS_DIR
         return sorted(folder.glob("control-*.json")) if folder.is_dir() else []
 
-    def test_a_409_naming_no_room_keeps_the_text_aside_and_a_mark_in_its_place(self):
+    def test_a_409_naming_no_room_holds_the_record_for_a_second_serve(self):
         self.answer = refusal(409, {"error": "no room is known", "error_code": "result_room_unknown"})
         self.assertTrue(rgb._post_control_result(self.path))
         self.assertEqual(len([line for line in self.logs if "task-C1" in line]), 1, self.logs)
-        self.assertEqual(len(self.posts), 1)
-        [kept] = self.undelivered()
-        self.assertIn("the owner's words", kept.read_text())
-        self.assertTrue(self.path.is_file(), "the record stays as the mark that the task was handled")
-        self.assertNotIn("the owner's words", self.path.read_text())
-        self.assertTrue(rgb._post_control_result(self.path), "nothing left to post")
-        self.assertEqual(len(self.posts), 1)
+        record = json.loads(self.path.read_text())
+        self.assertIn("the owner's words", record["body"])
+        self.assertTrue(record["held_at"] > 0)
+        self.assertEqual(self.undelivered(), [])
+        rgb._retry_review_control_results()
+        self.assertEqual(len(self.posts), 1, "the periodic round does not post it again")
+        self.answer = None
+        self.assertTrue(rgb._post_control_result(self.path))
+        self.assertEqual(self.posts[-1]["body"], "the owner's words, to be posted",
+                         "the task served again posts the held text, not [no-send]")
 
-    def test_the_same_task_served_again_finds_its_mark_and_queues_nothing(self):
+    def test_a_held_record_nobody_asks_for_in_a_day_keeps_its_text_aside_and_a_mark(self):
         self.answer = refusal(409, {"error": "x", "error_code": "result_room_unknown"})
         rgb._post_control_result(self.path)
-        before = self.path.read_text()
+        record = json.loads(self.path.read_text())
+        record["held_at"] -= rgb.REPLY_RETRY.window_s + 1
+        self.path.write_text(json.dumps(record))
+        rgb._retry_review_control_results()
+        [kept] = self.undelivered()
+        self.assertIn("the owner's words", kept.read_text())
+        self.assertNotIn("the owner's words", self.path.read_text())
+        self.assertEqual(len(self.posts), 1)
         rgb._queue_review_control_result({"id": "task-C1"}, body="a second answer")
-        self.assertEqual(self.path.read_text(), before)
+        self.assertNotIn("a second answer", self.path.read_text())
 
     def test_another_409_is_kept_for_the_next_poll(self):
         self.answer = refusal(409, {"error": "conflict", "error_code": "worker_mismatch"})

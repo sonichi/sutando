@@ -1890,7 +1890,7 @@ def _retry_review_control_results() -> None:
     except OSError:
         return
     for path in paths:
-        if not _post_control_result(path):
+        if not _post_control_result(path, own=False):
             return
 
 
@@ -1931,15 +1931,24 @@ def _note_control_failure(path: Path, record: dict) -> bool:
     return True
 
 
-def _post_control_result(path: Path) -> bool:
+def _post_control_result(path: Path, own: bool = True) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
-    A 409 result_room_unknown, or a 5xx tried for a day, ends it through `_settle_control_result`.
-    False when the gateway took nothing at all (a 5xx stops the round), so the others wait for the next poll."""
+    A 409 result_room_unknown holds the record, text and all, for the task to be served again (the gateway
+    leaves no done mark): that serve posts it (`own`), the periodic round does not, and after a day it ends
+    through `_settle_control_result`, as does a 5xx tried for a day. False when the gateway took nothing at
+    all (a 5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
     if not record or not record.get("id") or record.get("settled") \
             or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
+    held = record.get("held_at")
+    if isinstance(held, (int, float)):
+        if time.time() - held > REPLY_RETRY.window_s:
+            _settle_control_result(path, record, "given up: its task was not served again within a day")
+            return True
+        if not own:
+            return True
     try:
         answer = _req("POST", "/v1/results", {
             "id": record["id"], "body": record.get("body") or "[no-send]",
@@ -1953,7 +1962,14 @@ def _post_control_result(path: Path) -> bool:
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
         if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
-            _settle_control_result(path, record, "set aside: the gateway knows no room for its task")
+            if not isinstance(record.get("held_at"), (int, float)):
+                record["held_at"] = time.time()
+                try:
+                    _atomic_private_json(path, record)
+                except OSError as err:
+                    _log(f"review control result {record.get('id')} hold not saved: {diagnostics.describe(err)}")
+                _log(f"review control result {record.get('id')} held: the gateway knows no room for its task; "
+                     "it is posted if the task is served again, and kept as text for a day")
             return True
         if isinstance(code, int) and 500 <= code <= 599:
             if _note_control_failure(path, record):
