@@ -45,6 +45,7 @@ GONE = {
     "a question back, a value of plain words": ["vault set KEY", "> What is the value?", "What do you need?", "> The value", "zqcorrect zqhorse"],
     "API key, a value of plain words": ["vault set API key", "> What is the value?", "zqcorrect zqhorse zqbattery"],
     "DB password, a value read out in pieces": ["vault set", "> Which name?", "DB password", "> And the value?", "zq dash abc 123 xyz"],
+    "API key, a number": ["vault set API key", "> What is the value?", "zq4821", "> Right?", "yes"],
     "API key for a product": ["vault set API key for GitHub", "> What is the value?", "zqcorrect zqhorse"],
     "three capitals and two secret words": ["vault set", "> Which name?", "SSH key passphrase", "> And the value?", "zqcorrect zqhorse"],
     "an access key": ["vault set GitHub access token", "> What is the value?", "zqcorrect zqhorse"],
@@ -67,7 +68,7 @@ class Parts(unittest.TestCase):
             with self.subTest(case=case):
                 texts, _withheld, still = vault_turns.clean_turns(turns([*lines, "> Done.", DENTIST]))
                 self.assertNotIn(MARK, "".join(texts))
-                self.assertEqual((texts[-1], still), (DENTIST, False))
+                self.assertEqual((texts[-1], still), (DENTIST, True), "one just given may still be corrected")
                 joined = clean_vault("\n".join(f"user: {text}" for text in texts))
                 self.assertIn(DENTIST, joined, "read once more as one text, the later turn still stays")
 
@@ -84,21 +85,41 @@ class Parts(unittest.TestCase):
         for asked in ("is it zqcorrect zqhorse?", "what about zqcorrect?", "what do you say, zqcorrect zqhorse?", "zqcorrect, right?"):
             self.assertNotIn(MARK, "".join(vault_turns.clean_turns(turns(["vault set KEY", asked]))[0]), asked)
 
-    def test_the_wait_has_a_longest_length(self):
-        asked = [f"could you say more about number {i}?" for i in range(vault_turns.WAIT_TURNS + 1)]
-        texts, withheld, still = vault_turns.clean_turns(turns(["vault set KEY", *asked, DENTIST]))
-        self.assertEqual((texts[-2:], still), ([asked[-1], DENTIST], False))
-        self.assertEqual(withheld.count(True), vault_turns.WAIT_TURNS)
-        for value in ("zqhunter2", "zq#hunter"):
-            texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY", *asked[:-1], value, DENTIST]))
-            self.assertEqual(texts[-2:], [vault_turns.WITHHELD, DENTIST], "one that looks like a value goes after the limit too")
+    def test_a_number_after_a_name_of_two_words_is_withheld(self):
+        for name in ("API key", "DB password"):
+            for value in ("4821", "blue river seven stones"):
+                for lines in ([f"vault set {name}", "> What is the value?"], ["vault set", "> Which name?", name, "> And the value?"]):
+                    texts, _withheld, _still = vault_turns.clean_turns(turns([*lines, value, "> Done.", DENTIST]))
+                    self.assertEqual(texts[-3:], [vault_turns.WITHHELD, "Done.", DENTIST], (lines, value))
+
+    def test_the_wait_ends_after_four_withheld_turns_and_the_summary_may_run_again(self):
+        self.assertEqual(vault_turns.WAIT_TURNS, 4)
+        for start in ("vault set KEY", "add a test for vault set"):
+            asked = [f"could you say more about number {i}?" for i in range(60)]
+            texts, withheld, still = vault_turns.clean_turns(turns([start, *asked, DENTIST]))
+            self.assertEqual((withheld.count(True), texts[5:], still), (4, [*asked[4:], DENTIST], False), start)
+            self.assertEqual([vault_turns.clean_turns(turns([start, *asked[:n]]))[2] for n in (3, 4)], [True, False])
+            for value in ("zqhunter2", "zq#hunter"):
+                texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY", *asked[:4], value, DENTIST]))
+                self.assertEqual(texts[-2:], [vault_turns.WITHHELD, DENTIST], "one that looks like a value goes after the end too")
+
+    def test_turns_that_stay_do_not_use_up_the_four_but_the_wait_ends_with_them_too(self):
+        talk = ["hold on a second", "ok", "What do you need?", "ok"]
+        self.assertNotIn(MARK, vault_turns.clean_turns(turns(["vault set KEY", *talk, "zqcorrect zqhorse"]))[0][-1])
+        self.assertEqual([vault_turns.clean_turns(turns(["vault set KEY", *(talk * 3)[:n]]))[2] for n in (7, 8, 12)], [True, False, False])
+
+    def test_the_command_must_be_known_while_a_value_may_be_corrected(self):
+        """Else the summary could drop it, and a value given next would show."""
+        for lines in (["vault set KEY zqabc1"], ["vault set KEY", "> The value?", "zqabc1"], ["vault set KEY", "> The value?", "let me ask my wife"]):
+            opens = [vault_turns.clean_turns(turns([*lines, "> Done.", *[DENTIST] * n]))[2] for n in range(5)]
+            self.assertEqual(opens, [True, True, True, True, False], lines)
 
     def test_a_complete_command_withholds_nothing_more(self):
         for case, text in {"one word": "vault set KEY zqhunter2", "quoted": 'vault set KEY "zqmy pass"', "quoted, with a colon": "vault set KEY: 'zqmy key'", "several words": "vault set KEY zqtwo zqwords",
                            "a lowercase name": "please vault set wifi zqhunter2"}.items():
             texts, withheld, still = vault_turns.clean_turns(turns([text, DENTIST, "and the car wash"]))
             self.assertNotIn(MARK, texts[0], case)
-            self.assertEqual((texts[1:], any(withheld), still), ([DENTIST, "and the car wash"], False, False), case)
+            self.assertEqual((texts[1:], any(withheld), still), ([DENTIST, "and the car wash"], False, True), case)
 
     def test_every_shape_is_cleaned_in_its_turn_and_the_talk_before_it_stays(self):
         for case, text in SHAPES.items():
@@ -111,7 +132,7 @@ class Parts(unittest.TestCase):
         for text in ("the vault set command works fine, thanks", "what does vault set do?", "what is vault set?", "I think vault set is broken again",
                      "open the vault settings", "vault set KEY [STORED-IN-KEYCHAIN]"):
             texts, withheld, _still = vault_turns.clean_turns(turns([text, "> It stores something.", "call Bob on 5550100", DENTIST]))
-            self.assertEqual((texts[2:], any(withheld)), (["call Bob on 5550100", DENTIST], False), text)
+            self.assertEqual((texts[2:], any(withheld), _still), (["call Bob on 5550100", DENTIST], False, False), text)
 
     def test_only_the_users_turns_are_withheld_and_a_call_may_end_while_waiting(self):
         said = turns(["vault set KEY", "> What is the value?"])
