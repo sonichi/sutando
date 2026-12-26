@@ -1112,6 +1112,37 @@ class TheCard(World):
             self.assertEqual(owner_target.seen(fine), fine)
         self.assertEqual(owner_target.seen("\u0301a" + "\u0301" * 40), "a" + "\u0301" * owner_target.MARKS_MAX)
 
+    def test_the_emoji_sign_stands_only_right_after_a_character_unicode_lists_with_it(self):
+        sign, heart, sun = "\ufe0f", "\u2764", "\u2600"
+        self.assertEqual(len(owner_target._TWO_LOOKS), 359, "Unicode 16.0 lists 371; the ten digits, # and * are left out")
+        for text, fine in ((f"{heart}{sign} Lunch {sun}{sign}", True), (f"{heart}{sign}{heart}{sign}", True), (f"{heart}{sign}\u0301", False), (f"a{sign}", False),
+                           (f"1{sign}", False), (f"#{sign}", False), (f"{heart}{sign}{sign}", False), (sign, False), (f"{sign}{heart}", False), (f"{heart} {sign}", False),
+                           (f"{heart}\u0301{sign}", False), (f"Lunch{sign * 40}", False), (f"{heart}\ufe0e", False), ("\U0001f468\u200d\U0001f469", False)):
+            with self.subTest(ascii(text)):
+                self.assertEqual(owner_target.seen(text) == text, fine)
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, len(self.cards())), (fine, int(fine)))
+                if fine:
+                    self.yes()
+                    self.passes()
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_page_with_a_heart_in_its_name_gets_its_card(self):
+        name = "\u2764\ufe0f Weekly notes"
+        self.pages[ROOM][0]["title"] = name
+        self.ask()
+        self.assertEqual(self.card()[0][1], f"Remove the page “{name}” in “Design”.")
+        self.yes()
+        self.passes()
+        self.one()
+        self.doCleanups()
+        self.setUp()
+        self.pages[ROOM] = [{"kind": PAGE2, "title": "\u2764 Weekly notes", "text": "c"}, {"kind": PAGE, "title": name, "text": "a"}]
+        self.ask()
+        self.assertEqual(self.card()[0][1], f"Remove the Doc page “{name}” in “Design”, the 2nd of 2 with this name.", "the two look alike")
+
     def test_a_message_hidden_in_the_text_never_goes_out(self):
         for name, char in (("tags", lambda c: chr(0xE0000 + ord(c))), ("selectors", lambda c: chr(0xE0100 + ord(c))), ("old ones", lambda c: chr(0xFE00 + ord(c) % 16))):
             with self.subTest(name):
