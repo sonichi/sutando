@@ -26,8 +26,8 @@ sign-in) and `drop_staging` deletes that folder's item and the folder. Neither r
 
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
-`security -i`, the command and the secret on its stdin, never on any argv: a printable-ASCII secret (every
-Claude Code sign-in, compact JSON) quoted as `-w "…"`, anything else as hex (`-X`), which takes twice the room. A secret is never
+`security -i`, the command and the secret on its stdin, never on any argv (src/keychain_stdin.py); a Claude
+Code sign-in is compact JSON in printable ASCII, which takes half the room anything else does. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
 The access token travels only as the bearer of the profile request, to Anthropic's own API over HTTPS.
 
@@ -52,6 +52,7 @@ from typing import Optional
 _REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [] if str(_REPO / "src") in sys.path else [str(_REPO / "src")]
 
+import keychain_stdin  # noqa: E402
 from claude_account import account_digest, account_identity, keychain_service, oauth_account  # noqa: E402
 from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  # noqa: E402
 
@@ -67,12 +68,7 @@ CREDENTIALS_FILE = ".credentials.json"
 KEY_RE = re.compile(r"[0-9a-f]{16}")
 NOT_FOUND = 44  # security's exit code for errSecItemNotFound
 TIMEOUT_S = 20
-# `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
-LINE_MAX = 4000
-# What `security -i` takes inside double quotes as itself, with `\` and `"` escaped: printable ASCII.
-# Anything else (a tab, a non-ASCII letter) goes as hex.
-_QUOTABLE = re.compile(r"[\x20-\x7e]*")
-_SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
+LINE_MAX = keychain_stdin.LINE_MAX
 ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
 CREDENTIALS_BLOCK = ("This core's folder keeps its sign-in in a plain file, which stops its sessions from picking "
@@ -131,32 +127,13 @@ def _account_attr(service: str) -> str:
 
 def _write(service: str, account: str, secret: str) -> None:
     """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`."""
-    if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
-        raise Unwritable("an item name it cannot quote")
-    line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
-    over = len(line.encode("utf-8")) - LINE_MAX
-    if over > 0:
-        # Sizes only, never content, so whoever meets this can say by how much it missed. What fits
-        # is an estimate: it assumes each byte cut saves one, and a cut quote or backslash saves two.
-        size = len(secret.encode("utf-8"))
-        fits = size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2))
-        raise Unwritable(f"too large to write safely (it is {_kb(size)}; about {_kb(fits)} fits)")
+    try:
+        line = keychain_stdin.add_line(service, account, secret)
+    except keychain_stdin.Refused as e:
+        raise Unwritable(str(e)) from None
     _security(["-i"], stdin=line)
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
-
-
-def _kb(n: int) -> str:
-    """A byte count as people read it: "4.6 KB"."""
-    return f"{n / 1000:.1f} KB"
-
-
-def _secret_arg(secret: str) -> str:
-    """The secret as `security -i` reads it on one line: quoted as itself when it is printable ASCII
-    (a Claude Code sign-in), which takes half the room hex does; else as hex. Neither is ever an argv."""
-    if _QUOTABLE.fullmatch(secret):
-        return '-w "' + secret.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    return f"-X {secret.encode('utf-8').hex()}"
 
 
 def _delete(service: str, account: str) -> None:

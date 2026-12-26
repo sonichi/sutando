@@ -3,8 +3,9 @@
 In process, `run(items)` replaces `subprocess.run` over a dict. As a program, `install(bindir, store)`
 writes a `security` for PATH. Both read the `security -i` line as the real one does and refuse one longer
 than its 4096-byte buffer. As a program, a file in the store switches a fault on: `hang-add`, `hang-find`,
-`hang-find-key` (the fingerprint key only), `fail-add`; with `commits` a hanging add lands first. Every argv
-is appended to `argv.log`.
+`hang-find-key` (the fingerprint key only), `fail-add`, `exit-0` (a failed add still exits 0), `hang-find-after-add`,
+`hang-delete`, `fail-delete`;
+with `commits` a hanging or failing add lands first. Every argv is appended to `argv.log`.
 """
 from __future__ import annotations
 
@@ -100,21 +101,28 @@ def main(argv: list, store: str) -> int:
     words = command(argv, sys.stdin.buffer.read() if argv[1:] == ["-i"] else None)
     path = item(store, opt(words, "-a"), opt(words, "-s"))
     if words[0] == "add-generic-password":
-        if "fail-add" in fault:
-            sys.stderr.write("add-generic-password: returned 51\n")
-            return 1
-        if "hang-add" not in fault or "commits" in fault:
+        if "hang-find-after-add" in fault:
+            (box / "hang-find").write_text("")
+        if not fault & {"hang-add", "fail-add"} or "commits" in fault:
             part = path.with_name(f"part.{os.getpid()}")
             part.write_bytes(secret_of(words))
             os.replace(part, path)
+        if "fail-add" in fault:
+            sys.stderr.write("add-generic-password: returned 51\n")
+            return 0 if "exit-0" in fault else 1
         if "hang-add" in fault:
             time.sleep(60)
         return 0
-    if "hang-find" in fault or ("hang-find-key" in fault and "fingerprint" in path.name):
+    finds = words[0] == "find-generic-password"
+    if finds and "hang-find" in fault or ("hang-find-key" in fault and "fingerprint" in path.name):
         time.sleep(60)
     if not path.exists():
         return NOT_FOUND
     if words[0] == "delete-generic-password":
+        if "hang-delete" in fault:
+            time.sleep(60)
+        if "fail-delete" in fault:
+            return 1
         path.unlink()
     elif "-w" in words:
         sys.stdout.buffer.write(printed(path.read_bytes()))

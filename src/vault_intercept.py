@@ -36,15 +36,19 @@ must not write to the owner's Keychain.
 """
 
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+import keychain_stdin
 import vault_set_grammar as grammar
 from vault_set_grammar import Command, ToTheEnd, replace_commands
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
@@ -120,6 +124,7 @@ class InterceptResult(NamedTuple):
     text: str          # sanitized message text, safe to write to disk
     stored: list[str]  # keys successfully stored to Keychain
     failed: list[str]  # keys that could NOT be stored (secret still redacted)
+    unsure: "list[str]" = []  # keys whose value may or may not be in the Keychain
 
 
 _WRITER = threading.local()
@@ -127,20 +132,32 @@ _WRITER = threading.local()
 _KEYCHAIN_READ_TIMEOUT_S = 5
 # `security` can block on a Keychain unlock prompt; a write gives up after this, lock released.
 _KEYCHAIN_WRITE_TIMEOUT_S = 15
-# Above update_token's worst legitimate hold: two writes each with a read-back, three reads.
-_WRITER_LOCK_WAIT_S = 2 * (_KEYCHAIN_WRITE_TIMEOUT_S + _KEYCHAIN_READ_TIMEOUT_S) + 3 * _KEYCHAIN_READ_TIMEOUT_S + 10
+# Above update_token's worst legitimate hold: two stores (a write, its read-back, the fingerprint
+# key's read), that key made once (a write, its read-back), three reads.
+_WRITER_LOCK_WAIT_S = 3 * _KEYCHAIN_WRITE_TIMEOUT_S + 8 * _KEYCHAIN_READ_TIMEOUT_S + 10
 KEYCHAIN_TIMEOUT_CODE = "vault_keychain_timeout"
-KEYCHAIN_STATE_UNKNOWN_CODE = "vault_keychain_state_unknown"
+KEYCHAIN_UNREADABLE_CODE = "vault_keychain_unreadable"
+NOT_WRITTEN_CODE = "vault_not_written"
+OVERTOOK_NOTE = grammar.OVERTOOK_NOTE
+
+# The index fingerprints' key: an item of its own, under an account no vault key can name.
+_FINGERPRINT_ACCOUNT = "sutando-vault-index"
+_FINGERPRINT_SERVICE = "fingerprint-key"
+_FINGERPRINT_KEY_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class NotWritten(RuntimeError):
-    """`security` could not be run: nothing was written."""
+    """A Keychain write that could not be started, or that reading back shows did not take effect."""
 
-    CODE = "vault_not_written"
+
+class StateUnknown(RuntimeError):
+    """A Keychain write whose outcome could not be read back; the index is unchanged."""
+
+    CODE = "vault_keychain_state_unknown"
 
 
 class IndexNotWritten(RuntimeError):
-    """The Keychain holds the value, but the names index could not record it."""
+    """The Keychain took the change, but the names index could not record it."""
 
     CODE = "vault_index_not_written"
 
@@ -151,19 +168,64 @@ class VaultBusy(RuntimeError):
     CODE = "vault_busy"
 
 
+class VaultChanged(RuntimeError):
+    """replace_if: the entry is not, or cannot be shown to be, the save the caller saw; nothing was written."""
+
+    CODE = "vault_changed"
+
+
+class ValueRefused(RuntimeError):
+    """The value cannot be handed to Keychain safely; nothing was written. The reason names no secret."""
+
+    CODE = "vault_value_refused"
+
+    def __init__(self, reason: str):
+        super().__init__(f"{self.CODE}: not stored, {reason}")
+        self.reason = reason
+
+
+class Saved(NamedTuple):
+    save_id: str
+    overtook: bool  # another write of this key landed after this one was asked for and before it was made
+
+
 def writer_lock_path() -> str:
-    """The vault's writer lock, beside the manifest it guards."""
+    """The workspace's writer lock, beside the manifest it guards; the only one older versions take."""
     return os.path.join(os.path.dirname(_manifest_path()), "writer.lock")
 
 
-def _take_writer_lock(path: str, wait_s) -> int:
+def user_writer_lock_path() -> str:
+    """The Mac user's writer lock: the Keychain is per user, a workspace is not."""
+    return os.path.join(os.path.dirname(_LEGACY_MANIFEST_PATH), "writer.lock")
+
+
+def _take_writer_locks(wait_s) -> "list[int]":
+    """Every writer lock, taken in one fixed order (workspace, then user) within one deadline."""
+    import time
+    wait_s = _WRITER_LOCK_WAIT_S if wait_s is None else wait_s
+    deadline = time.monotonic() + wait_s
+    fds: "list[int]" = []
+    try:
+        for path in (writer_lock_path(), user_writer_lock_path()):
+            fd = _lock_file(path, fds, deadline, wait_s)
+            if fd is not None:
+                fds.append(fd)
+    except BaseException:
+        _release(fds)
+        raise
+    return fds
+
+
+def _lock_file(path: str, held: "list[int]", deadline: float, wait_s) -> "int | None":
+    """The locked fd of `path`; None when it is a file already held (a second lock would wait on us)."""
     import time
     from file_lock import try_lock_fd
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    wait_s = _WRITER_LOCK_WAIT_S if wait_s is None else wait_s
-    deadline = time.monotonic() + wait_s
     try:
+        if any(os.path.sameopenfile(fd, other) for other in held):
+            os.close(fd)
+            return None
         while not try_lock_fd(fd):
             if time.monotonic() >= deadline:
                 raise VaultBusy(f"{VaultBusy.CODE}: another vault writer held the writer lock for "
@@ -175,13 +237,23 @@ def _take_writer_lock(path: str, wait_s) -> int:
     return fd
 
 
+def _release(fds: "list[int]") -> None:
+    from file_lock import unlock_fd
+    for fd in reversed(fds):
+        try:
+            unlock_fd(fd)
+        finally:
+            os.close(fd)
+
+
 @contextlib.contextmanager
 def writer_lock(wait_s=None):
     """The one writer transaction every vault write runs under (set, delete, chat interception, the
-    CLI): a cross-process lock, re-entrant within a thread, so a caller can hold it across a read,
-    a write and a compare. Lock order: a caller holding connections.lock may take this; code holding
-    this never takes connections.lock. A lock that cannot be taken is a RuntimeError, so the write
-    fails; one still held by another writer after `wait_s` (default _WRITER_LOCK_WAIT_S) is VaultBusy."""
+    CLI): a cross-process lock per workspace and one per Mac user, re-entrant within a thread, so a
+    caller can hold it across a read, a write and a compare. Lock order: a caller holding
+    connections.lock may take this; code holding this never takes connections.lock. A lock that cannot
+    be taken is a RuntimeError, so the write fails; one still held by another writer after `wait_s`
+    (default _WRITER_LOCK_WAIT_S) is VaultBusy."""
     if getattr(_WRITER, "depth", 0):
         _WRITER.depth += 1
         try:
@@ -189,9 +261,8 @@ def writer_lock(wait_s=None):
         finally:
             _WRITER.depth -= 1
         return
-    from file_lock import unlock_fd
     try:
-        fd = _take_writer_lock(writer_lock_path(), wait_s)
+        fds = _take_writer_locks(wait_s)
     except OSError as e:
         raise RuntimeError(f"vault: writer lock unavailable ({type(e).__name__})") from None
     _WRITER.depth = 1
@@ -199,74 +270,163 @@ def writer_lock(wait_s=None):
         yield
     finally:
         _WRITER.depth = 0
-        try:
-            unlock_fd(fd)
-        finally:
-            os.close(fd)
+        _release(fds)
 
 
-def _keychain_write(argv: list, key: str, verb: str, landed):
-    """Run a `security` write; on a timeout, read the key back: `landed(read)` True means the write
-    took effect (the result is None), False means it did not (vault_keychain_timeout)."""
+def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT) -> None:
+    """Run a `security` write, then read the key back whatever it answered: no exit status is taken as
+    proof either way. Returns only when `landed(read)`; else NotWritten, or StateUnknown when the
+    read-back gives no answer."""
+    code = NOT_WRITTEN_CODE
     try:
-        return subprocess.run(argv, capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        answer = f"security exited {done.returncode}"
     except subprocess.TimeoutExpired:
-        pass
+        code, answer = KEYCHAIN_TIMEOUT_CODE, f"security gave no answer within {_KEYCHAIN_WRITE_TIMEOUT_S}s"
     except (OSError, ValueError) as e:
-        raise NotWritten(f"{NotWritten.CODE}: could not {verb} '{key}' — security could not be run "
-                         f"({type(e).__name__}); nothing was written") from None
+        raise NotWritten(f"{code}: could not {verb} '{key}': security could not be run ({type(e).__name__}); "
+                         "nothing was written") from None
     try:
-        took = landed(lookup_vault_key(key))
-    except (RuntimeError, OSError):
-        took = None
-    if took:
+        took = landed(_lookup(account, key))
+    except RuntimeError:
+        raise StateUnknown(f"{StateUnknown.CODE}: could not {verb} '{key}' for certain: {answer} and reading it "
+                           "back failed; the manifest is unchanged and the Keychain item may or may not hold "
+                           "the write") from None
+    if not took:
+        raise NotWritten(f"{code}: could not {verb} '{key}': {answer} and reading it back shows it did not take "
+                         "effect; nothing was changed")
+
+
+def _entry(key: str) -> "dict | None":
+    """The index entry of `key`, {} for one of an unexpected shape, None when there is none."""
+    manifest = _read_manifest()
+    if not isinstance(manifest, dict) or key not in manifest:
         return None
-    if took is None:
-        raise RuntimeError(f"{KEYCHAIN_STATE_UNKNOWN_CODE}: could not {verb} '{key}' — security gave no answer "
-                           f"within {_KEYCHAIN_WRITE_TIMEOUT_S}s and reading it back failed; the manifest is "
-                           "unchanged and the Keychain item may or may not hold the write") from None
-    raise RuntimeError(f"{KEYCHAIN_TIMEOUT_CODE}: could not {verb} '{key}' — security gave no answer "
-                       f"within {_KEYCHAIN_WRITE_TIMEOUT_S}s and reading it back shows it did not take "
-                       "effect; nothing was changed") from None
+    return manifest[key] if isinstance(manifest[key], dict) else {}
 
 
-def _store_in_keychain(key: str, value: str) -> None:
-    with writer_lock():
-        _store_in_keychain_locked(key, value)
+def vault_save_id(key: str) -> "str | None":
+    """The id of the save the index holds for `key`: what replace_if is given to replace exactly that
+    save. None when there is no entry, or one written by a version that gave none."""
+    save_id = (_entry(key) or {}).get("save_id")
+    return save_id if isinstance(save_id, str) and save_id else None
 
 
-def _store_in_keychain_locked(key: str, value: str) -> None:
-    # Note: value is passed as an argv element — briefly visible in `ps` to
-    # the same user. Acceptable on a single-user Mac; not a multi-user safe API.
-    result = _keychain_write(
-        [
-            "security", "add-generic-password",
-            "-a", _ACCOUNT,
-            "-s", key,
-            "-w", value,
-            "-U",   # update if already exists
-        ],
-        key, "store", lambda read: read == value,
-    )
-    if result is not None and result.returncode != 0:
-        raise RuntimeError(
-            f"vault: failed to store '{key}': "
-            f"{result.stderr.decode(errors='replace').strip()}"
-        )
+def _as_read(value: str) -> str:
+    """`value` as a reader gets it back: `security -w` prints what is not printable ASCII as hex, and
+    the readers strip."""
+    return value.strip() if keychain_stdin.QUOTABLE.fullmatch(value) else value.encode("utf-8").hex()
+
+
+def _same(read: str, value: str) -> bool:
+    """A reader that got `read` got `value`."""
+    return read == _as_read(value) or read == value
+
+
+def _add_line(account: str, key: str, value: str) -> str:
     try:
-        _register_key(key)
+        return keychain_stdin.add_line(key, account, value)
+    except keychain_stdin.Refused as e:
+        raise ValueRefused(str(e)) from None
+
+
+def _fingerprint_key(make: bool) -> "str | None":
+    """The key of the index's fingerprints, kept in the Keychain beside the secrets it fingerprints. With
+    `make`, one that is absent or damaged is made anew. None when there is no usable one; RuntimeError
+    when it cannot be read."""
+    held = _lookup(_FINGERPRINT_ACCOUNT, _FINGERPRINT_SERVICE)
+    if held and _FINGERPRINT_KEY_RE.fullmatch(held):
+        return held
+    if not make:
+        return None
+    new = secrets.token_hex(32)
+    _keychain_write(["security", "-i"], _FINGERPRINT_SERVICE, "store", lambda read: read == new,
+                    stdin=_add_line(_FINGERPRINT_ACCOUNT, _FINGERPRINT_SERVICE, new), account=_FINGERPRINT_ACCOUNT)
+    return new
+
+
+def _fingerprint(fp_key: str, key: str, save_id: str, value: str) -> str:
+    """"<which key>.<keyed digest>", bound to one save, so the index neither helps guess a value nor shows two
+    are equal, and a fingerprint made with another key is told from a changed value."""
+    def keyed(message: str) -> str:
+        return hmac.new(bytes.fromhex(fp_key), message.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{keyed('which key')[:12]}.{keyed(json.dumps([key, save_id, _as_read(value)]))}"
+
+
+def _store_in_keychain(key: str, value: str) -> Saved:
+    line = _add_line(_ACCOUNT, key, value)
+    asked = _entry(key)
+    with writer_lock():
+        overtook = _entry(key) != asked
+        return Saved(_store_in_keychain_locked(key, value, line), overtook)
+
+
+def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
+    _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line)
+    save_id = secrets.token_hex(16)
+    try:
+        fp_key = _fingerprint_key(make=True)
+    except RuntimeError:
+        fp_key = None  # the save stands; without a fingerprint replace_if refuses it
+    try:
+        _register_key(key, save_id, _fingerprint(fp_key, key, save_id, value) if fp_key else None)
     except (OSError, ValueError, TypeError) as e:
-        raise IndexNotWritten(f"{IndexNotWritten.CODE}: the Keychain holds '{key}', but the names index "
-                              f"could not be written ({type(e).__name__})") from None
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: the Keychain holds the new value of '{key}', but the names "
+                              f"index could not be written ({type(e).__name__})") from None
+    return save_id
 
 
-def _register_key(key: str) -> None:
+
+
+def replace_if(name: str, expected_id: str, new_value: str) -> str:
+    """Replace the secret under `name` only while it is still the save `expected_id` names: the index
+    entry has that id and the Keychain holds what that save wrote. Returns the new save's id.
+
+    Nothing was written on ValueError, VaultBusy, ValueRefused, vault_keychain_unreadable, and
+    VaultChanged (also raised when the entry has no id or no fingerprint to tell by), nor on
+    NotWritten. StateUnknown means the write may or may not have landed; IndexNotWritten that the
+    Keychain DOES hold the new value but its id was not recorded.
+    """
+    _check_set(name, new_value)
+    line = _add_line(_ACCOUNT, name, new_value)
+    with writer_lock():
+        _require_save(name, expected_id)
+        return _store_in_keychain_locked(name, new_value, line)
+
+
+def _require_save(name: str, expected_id: str) -> None:
+    """Under writer_lock: VaultChanged unless `name` is still the save `expected_id` names."""
+    def changed(why: str) -> VaultChanged:
+        return VaultChanged(f"{VaultChanged.CODE}: '{name}' {why}; nothing was written")
+    save_id, fingerprint = vault_save_id(name), (_entry(name) or {}).get("fingerprint")
+    if not save_id:
+        raise changed("has no recorded save to compare with")
+    if save_id != expected_id:
+        raise changed("was saved again since")
+    try:
+        held, fp_key = lookup_vault_key(name), _fingerprint_key(make=False)
+    except RuntimeError:
+        raise RuntimeError(f"{KEYCHAIN_UNREADABLE_CODE}: the Keychain could not be read to check '{name}'; "
+                           "nothing was written") from None
+    if held is None:
+        raise changed("is no longer in the Keychain")
+    now = _fingerprint(fp_key, name, save_id, held) if fp_key else ""
+    if not (isinstance(fingerprint, str) and fp_key) or fingerprint.partition(".")[0] != now.partition(".")[0]:
+        raise changed("cannot be compared with what its last save wrote, until it is saved once more")
+    if not hmac.compare_digest(now.encode(), fingerprint.encode("utf-8", "replace")):
+        raise changed("no longer holds what its last save here wrote")
+
+
+def _register_key(key: str, save_id: "str | None" = None, fingerprint: "str | None" = None) -> None:
     path = _manifest_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Read via _read_manifest so the first write after the move inherits any
     # legacy keys (self-migration) rather than starting an empty index.
     manifest = _read_manifest()
-    manifest[key] = {"stored_at": datetime.now(timezone.utc).isoformat()}
+    manifest[key] = {"stored_at": datetime.now(timezone.utc).isoformat(),
+                     "save_id": save_id or secrets.token_hex(16)}
+    if fingerprint:
+        manifest[key]["fingerprint"] = fingerprint
     # Atomic write — concurrent bridge processes won't corrupt keys.json.
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
@@ -305,14 +465,20 @@ def lookup_vault_key(key: str) -> str | None:
     """The secret under `key`, or None only when Keychain reports the item absent. A read that
     times out or fails any other way raises RuntimeError: a caller replacing a secret must not
     take an unreadable one for an absent one."""
+    return _lookup(_ACCOUNT, key)
+
+
+def _lookup(account: str, key: str) -> "str | None":
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-a", _ACCOUNT, "-s", key, "-w"],
+            ["security", "find-generic-password", "-a", account, "-s", key, "-w"],
             capture_output=True, timeout=_KEYCHAIN_READ_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"vault: key '{key}' not read — security gave no answer "
                            f"within {_KEYCHAIN_READ_TIMEOUT_S}s") from None
+    except OSError as e:
+        raise RuntimeError(f"vault: key '{key}' not read — security could not be run ({type(e).__name__})") from None
     if result.returncode == _ERRSEC_ITEM_NOT_FOUND:
         return None
     if result.returncode != 0:
@@ -340,20 +506,27 @@ def vault_key_exists(key: str) -> bool:
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def set_vault_key(key: str, value: str) -> None:
-    """Store a secret in Keychain + manifest — the public, non-chat write path.
-
-    Same storage as the `vault set` chat interception (`security
-    add-generic-password -a sutando -s KEY -U` + manifest registration), for
-    callers that already hold the value programmatically (CLI `set` verb,
-    desktop Settings' BYO-key entry). Raises ValueError on an invalid key or
-    empty value; RuntimeError when the Keychain write fails.
-    """
+def _check_set(key: str, value: str) -> None:
     if not _ENV_KEY_RE.match(key or ""):
         raise ValueError(f"vault: invalid key name '{key}' (want [A-Za-z_][A-Za-z0-9_]*)")
     if not value:
         raise ValueError("vault: refusing to store an empty value")
-    _store_in_keychain(key, value)
+
+
+def set_vault_key(key: str, value: str) -> Saved:
+    """Store a secret in Keychain + manifest — the public, non-chat write path.
+
+    Same storage as the `vault set` chat interception (`security
+    add-generic-password -a sutando -s KEY -U`, given on stdin, + manifest
+    registration), for callers that already hold the value programmatically (CLI
+    `set` verb, desktop Settings' BYO-key entry). It replaces whatever is there;
+    the returned `overtook` says another write landed while this one waited.
+    Raises ValueError on an invalid key or empty value, else RuntimeError:
+    nothing written (VaultBusy, ValueRefused, NotWritten), StateUnknown, or
+    IndexNotWritten when the Keychain holds the value but the index does not.
+    """
+    _check_set(key, value)
+    return _store_in_keychain(key, value)
 
 
 def _deregister_key(key: str) -> None:
@@ -379,17 +552,26 @@ def _delete_from_keychain(key: str) -> None:
         _delete_from_keychain_locked(key)
 
 
+def delete_unlisted_item(service: str) -> None:
+    """Delete an item the names index does not list (a setup token), under the writer lock and read back. An
+    absent one is success; NotWritten or StateUnknown when it may still be there."""
+    with writer_lock():
+        _delete_item(service)
+
+
+def _delete_item(service: str) -> None:
+    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", service],
+                    service, "delete", lambda read: read is None)
+
+
 def _delete_from_keychain_locked(key: str) -> None:
-    # rc 44 is errSecItemNotFound — already gone, so the manifest drop proceeds.
-    # Any other non-zero may leave the item LIVE; dropping it then strands a secret.
-    result = _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", key],
-                             key, "delete", lambda read: read is None)
-    if result is not None and result.returncode not in (0, _ERRSEC_ITEM_NOT_FOUND):
-        raise RuntimeError(
-            f"vault: failed to delete '{key}' from Keychain "
-            f"(rc={result.returncode}); manifest entry kept so the secret is not stranded"
-        )
-    _deregister_key(key)
+    # The entry goes only once the item reads back as absent; dropping it earlier strands a live secret.
+    _delete_item(key)
+    try:
+        _deregister_key(key)
+    except (OSError, ValueError, TypeError) as e:
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: '{key}' is gone from the Keychain, but the names index could not "
+                              f"be written ({type(e).__name__}); deleting it again repairs that") from None
 
 
 def delete_vault_key(key: str) -> None:
@@ -419,6 +601,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
 
     stored: list[str] = []
     failed: list[str] = []
+    unsure: list[str] = []
 
     def _replacer(command: Command) -> str:
         key, value, is_quoted, shown = command.key, command.value, command.quoted, command.shown
@@ -487,12 +670,19 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # A classifier miss is no proof of prose (#2074), so this fails closed.
                 return _refused(grammar.UNRECOGNISED)
         try:
-            _store_in_keychain(key, value)
+            saved = _store_in_keychain(key, value)
             stored.append(key)
-            return f"vault set {key} {grammar.STORED}"
+            overtook = f" {grammar.OVERTOOK}" if saved.overtook else ""
+            return f"vault set {key} {grammar.STORED}{overtook}"
         except IndexNotWritten:
             stored.append(key)
             return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
+        except StateUnknown:
+            unsure.append(shown)
+            print(f"  [vault] not certain whether stored: {shown}", flush=True)
+            return f"vault set {shown} {grammar.UNCERTAIN}"
+        except ValueRefused as e:
+            return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
         except (NotWritten, VaultBusy):
             return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
@@ -505,7 +695,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             failed.append(command.shown)
             return ToTheEnd(f"vault set {command.shown} {grammar.UNREADABLE}")
 
-    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
+    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed, unsure=unsure)
 
 
 def redact_vault_commands(text: str) -> str:

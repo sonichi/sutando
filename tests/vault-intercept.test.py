@@ -55,6 +55,7 @@ if importlib.util.find_spec("detect_secrets") is None and not os.environ.get("CI
     raise SystemExit(0)
 
 import vault_intercept
+from _helpers import fake_security
 from vault_intercept import InterceptResult, intercept_vault_commands, redact_vault_commands
 
 
@@ -91,8 +92,17 @@ def tearDownModule():
 
 
 def _mock_store(monkeypatch=None):
-    """Return a patcher for subprocess.run that always succeeds."""
-    return patch("vault_intercept.subprocess.run", return_value=MagicMock(returncode=0))
+    """Return a patcher for subprocess.run over an empty in-memory Keychain."""
+    return patch("vault_intercept.subprocess.run", side_effect=fake_security.run({}))
+
+
+def _stored(text):
+    """What `text`'s vault commands leave in an in-memory Keychain, and the `security` commands run."""
+    items, calls = {}, []
+    with patch("vault_intercept.subprocess.run", side_effect=fake_security.run(items, calls)):
+        intercept_vault_commands(text)
+    items.pop("fingerprint-key", None)
+    return items, [c for c in calls if c[0] == "add-generic-password" and "fingerprint-key" not in c]
 
 
 class TestHermeticManifest(unittest.TestCase):
@@ -203,16 +213,7 @@ class TestSingleVaultSet(unittest.TestCase):
         self.assertEqual(result.stored, ["TOKEN"])
 
     def test_backtick_value_stored_without_backticks(self):
-        stored_value = []
-        def _capture_run(cmd, **kw):
-            if "add-generic-password" in cmd:
-                w_idx = cmd.index("-w")
-                stored_value.append(cmd[w_idx + 1])
-            return MagicMock(returncode=0)
-        with patch("vault_intercept.subprocess.run", side_effect=_capture_run), \
-             patch.object(vault_intercept, "_register_key"):
-            intercept_vault_commands("vault set K `secret`")
-        self.assertEqual(stored_value, ["secret"])  # no backticks in stored value
+        self.assertEqual(_stored("vault set K `secret`")[0], {"K": "secret"})  # no backticks in stored value
 
     def test_empty_value_rejected(self):
         result = intercept_vault_commands('vault set FOO ""')
@@ -251,15 +252,7 @@ class TestSingleVaultSet(unittest.TestCase):
 
     def test_equals_first_only_value_keeps_rest(self):
         # Only the FIRST `=` is the separator; `=` inside the value is kept.
-        stored_value = []
-        def _capture_run(cmd, **kw):
-            if "add-generic-password" in cmd:
-                stored_value.append(cmd[cmd.index("-w") + 1])
-            return MagicMock(returncode=0)
-        with patch("vault_intercept.subprocess.run", side_effect=_capture_run), \
-             patch.object(vault_intercept, "_register_key"):
-            intercept_vault_commands('vault set TOK="ab=cd=="')
-        self.assertEqual(stored_value, ["ab=cd=="])
+        self.assertEqual(_stored('vault set TOK="ab=cd=="')[0], {"TOK": "ab=cd=="})
 
     def test_space_form_still_intercepts(self):
         # Regression: the original space-separated form is unaffected.
@@ -499,46 +492,33 @@ class TestMultipleVaultSets(unittest.TestCase):
 
 
 class TestKeychainInteraction(unittest.TestCase):
-    def test_calls_security_add_generic_password(self):
-        with patch("vault_intercept.subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
-            value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
-            intercept_vault_commands(f"vault set MYKEY {value}")
-        mock_run.assert_called_once()
-        args = mock_run.call_args[0][0]
-        self.assertIn("security", args)
-        self.assertIn("add-generic-password", args)
-        self.assertIn("MYKEY", args)
-        self.assertIn(value, args)
-        self.assertIn("-U", args)   # update flag must be present
+    VALUE = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
 
-    def test_account_is_sutando(self):
-        with patch("vault_intercept.subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
-            value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
-            intercept_vault_commands(f"vault set K {value}")
-        args = mock_run.call_args[0][0]
-        idx = args.index("-a")
-        self.assertEqual(args[idx + 1], "sutando")
+    def test_writes_one_item_updating_in_place(self):
+        items, adds = _stored(f"vault set MYKEY {self.VALUE}")
+        self.assertEqual(items, {"MYKEY": self.VALUE})
+        self.assertEqual(len(adds), 1)
+        self.assertIn("-U", adds[0])   # update flag must be present
+        self.assertEqual(fake_security.opt(adds[0], "-a"), "sutando")
 
-    def test_key_and_value_passed_separately(self):
-        with patch("vault_intercept.subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
+    def test_the_value_is_on_stdin_and_never_an_argument(self):
+        seen = []
+        run = fake_security.run({})
+
+        def record(argv, **kw):
+            seen.append((argv, kw.get("input")))
+            return run(argv, **kw)
+        with patch("vault_intercept.subprocess.run", side_effect=record):
             intercept_vault_commands('vault set MY_SECRET "pa$$word"')
-        args = mock_run.call_args[0][0]
-        # -s KEY  and  -w VALUE  must be separate arguments (not concatenated)
-        self.assertIn("-s", args)
-        self.assertIn("-w", args)
-        s_idx = args.index("-s")
-        w_idx = args.index("-w")
-        self.assertEqual(args[s_idx + 1], "MY_SECRET")
-        self.assertEqual(args[w_idx + 1], "pa$$word")
+        self.assertFalse([argv for argv, _ in seen if "pa$$word" in " ".join(argv)])
+        self.assertEqual([argv for argv, stdin in seen if b"pa$$word" in (stdin or b"")], [["security", "-i"]])
+
+    def test_value_reaches_the_keychain_as_typed(self):
+        self.assertEqual(_stored('vault set MY_SECRET "pa$$word"')[0], {"MY_SECRET": "pa$$word"})
 
     def test_bare_value_trailing_sentence_punctuation_not_stored(self):
         # Bare sentence punctuation after an unquoted value must not become part of the stored secret.
-        value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
-        with patch("vault_intercept.subprocess.run", return_value=MagicMock(returncode=0)) as mock_run:
-            intercept_vault_commands(f"vault set MY_KEY {value}.")
-        args = mock_run.call_args[0][0]
-        w_idx = args.index("-w")
-        self.assertEqual(args[w_idx + 1], value)
+        self.assertEqual(_stored(f"vault set MY_KEY {self.VALUE}.")[0], {"MY_KEY": self.VALUE})
 
 
 class TestKeychainReadDeadline(unittest.TestCase):
@@ -608,18 +588,18 @@ class TestErrorHandling(unittest.TestCase):
         with patch("vault_intercept.subprocess.run", return_value=failed_proc):
             result = intercept_vault_commands(f"vault set K {value}")
         self.assertNotIn(value, result.text)
-        self.assertIn("[VAULT-STORE-FAILED]", result.text)
-        self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["K"])
+        # The read-back fails too, so nobody can say whether it was stored.
+        self.assertIn("[VAULT-STATE-UNKNOWN]", result.text)
+        self.assertEqual((result.stored, result.failed, result.unsure), ([], [], ["K"]))
 
     def test_partial_failure_redacts_all(self):
         """With N vault commands, a failure on command M must not expose 1..M-1 secrets."""
-        call_count = [0]
+        run = fake_security.run({})
+
         def _side_effect(cmd, **kw):
-            call_count[0] += 1
-            if call_count[0] == 2:
+            if b'-s "B"' in (kw.get("input") or b""):
                 return MagicMock(returncode=1, stderr=b"fail")
-            return MagicMock(returncode=0, stdout=b"", stderr=b"")
+            return run(cmd, **kw)
 
         v1 = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
         v2 = "ghp_" + "x" * 36
@@ -691,16 +671,18 @@ class TestWriterLock(unittest.TestCase):
         cli = importlib.util.module_from_spec(cli_spec)
         cli_spec.loader.exec_module(cli)
         seen = []
+        keychain = fake_security.run({})
         real_register, real_deregister = vault_intercept._register_key, vault_intercept._deregister_key
 
         def run(argv, **kw):
-            if argv[1] != "find-generic-password":
-                seen.append((argv[1], getattr(vault_intercept._WRITER, "depth", 0)))
-            return MagicMock(returncode=0, stdout=b"")
+            verb = fake_security.command(argv, kw.get("input"))[0]
+            if verb != "find-generic-password":
+                seen.append((verb, getattr(vault_intercept._WRITER, "depth", 0)))
+            return keychain(argv, **kw)
 
-        def register(key):
+        def register(key, *save):
             seen.append(("manifest", getattr(vault_intercept._WRITER, "depth", 0)))
-            real_register(key)
+            real_register(key, *save)
 
         def deregister(key):
             seen.append(("manifest", getattr(vault_intercept._WRITER, "depth", 0)))
@@ -850,6 +832,7 @@ class TestWriterDeadlines(unittest.TestCase):
         stub = os.path.join(bindir, "security")
         with open(stub, "w") as f:
             f.write(f"""#!/bin/sh
+[ "$1" = -i ] && {{ IFS= read -r line; eval "set -- $line"; }}
 D='{bindir}'; verb="$1"; shift; v=""
 while [ $# -gt 0 ]; do [ "$1" = "-w" ] && [ "$verb" = add-generic-password ] && v="$2"; shift; done
 case "$verb" in
@@ -927,7 +910,7 @@ exec sleep 30
             with self.assertRaises(RuntimeError) as gone:
                 vault_intercept.delete_vault_key("UNKNOWN_DEL")
         for e in (ctx.exception, gone.exception):
-            self.assertTrue(str(e).startswith(vault_intercept.KEYCHAIN_STATE_UNKNOWN_CODE), str(e))
+            self.assertTrue(str(e).startswith(vault_intercept.StateUnknown.CODE), str(e))
             self.assertNotIn("v-unknown", str(e))
         self.assertNotIn("UNKNOWN_SET", self._keys())
         self.assertIn("UNKNOWN_DEL", self._keys(), "an unknown delete keeps the entry, so no secret is stranded")
@@ -935,9 +918,10 @@ exec sleep 30
         self.assertTrue(self._lock_is_free())
 
     def test_the_lock_wait_outlasts_the_worst_legitimate_hold(self):
-        # update_token's hold: snapshot read, store + read-back, restore read, restore + read-back, final read.
-        worst = 2 * (vault_intercept._KEYCHAIN_WRITE_TIMEOUT_S + vault_intercept._KEYCHAIN_READ_TIMEOUT_S) \
-            + 3 * vault_intercept._KEYCHAIN_READ_TIMEOUT_S
+        # update_token's hold: snapshot read, store, restore read, restore, final read. A store is a write,
+        # its read-back and the fingerprint key's read; that key is made once, a write and its read-back.
+        write, read = vault_intercept._KEYCHAIN_WRITE_TIMEOUT_S, vault_intercept._KEYCHAIN_READ_TIMEOUT_S
+        worst = 2 * (write + read + read) + (write + read) + 3 * read
         self.assertGreater(vault_intercept._WRITER_LOCK_WAIT_S, worst)
 
 

@@ -21,7 +21,12 @@ NOT_LISTED = ("[vault: it is stored, but the list of names could not be written,
 EMPTY = ("[VAULT-EMPTY-VALUE] [vault: no value was given, so nothing was stored, and everything after the command was "
          "removed. AGENT: tell the owner both]")
 FAILED = "[VAULT-STORE-FAILED]"
+OVERTOOK_NOTE = "another write of this key landed just before; this value replaced it"
+OVERTOOK = f"[vault: {OVERTOOK_NOTE}]"
+NOT_TAKEN = "[vault: not stored, "  # and why: a value `security` cannot be handed safely
 NOTHING_WRITTEN = "[vault: nothing was written. AGENT: tell the owner so]"
+UNCERTAIN = ("[VAULT-STATE-UNKNOWN] [vault: the value may or may not be stored: the store gave no answer that tells. AGENT: say "
+             "exactly that, not that it failed, and that sending the same command again makes it sure]")
 UNREADABLE = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything after the command was removed, because it "
               "is not a name and then one word or one quoted text, alone on its line. AGENT: ask the owner to send it "
               "again with a name and the value in quotes. For a value over several lines, such as a JSON key file, name "
@@ -38,8 +43,8 @@ RESENT = ("[vault: not stored from this re-sent copy, and everything after the c
           "key is not stored]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
-_OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
-                                   UNAVAILABLE, NO_FILTER, RESENT)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
+_OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, UNCERTAIN, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
+                                   UNAVAILABLE, NO_FILTER, RESENT)), *(re.escape(text) + r"[^\]\n]*\]" for text in (NO_SCANNER, NOT_TAKEN))])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")
 
