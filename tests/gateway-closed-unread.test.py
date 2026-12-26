@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO / "src"))
 import activity_bus  # noqa: E402
 import task_disposition  # noqa: E402
 
+import activity_rows  # noqa: E402
 import task_watch_owner  # noqa: E402
 
 cu = gw.closed_unread
@@ -58,7 +59,7 @@ class ClosedUnread(unittest.TestCase):
                 if isinstance(t.rec, dict):
                     t.forget()
         for p in [*gw.TASKS_DIR.glob("*.txt"), *gw.RESULTS_DIR.glob("*.txt"), RECORD,
-                  gw._STATE / "agent-activity.jsonl"]:
+                  *gw._STATE.glob("agent-activity*")]:
             p.unlink(missing_ok=True)
         shutil.rmtree(gw._STATE.parent / "deliveries", ignore_errors=True)
 
@@ -194,6 +195,66 @@ class ClosedUnread(unittest.TestCase):
         (gw.RESULTS_DIR / f"{tid}.txt").write_text("done")
         self.close(tid)
         self.assertEqual((self.record(), self.notes()), ([], []))
+
+    def crowded_out(self, tid):
+        """The task's row leaves the log, as the row writer moves it, because other sessions filled it."""
+        log = gw._STATE / "agent-activity.jsonl"
+        with open(log, "a") as fh:
+            fh.write("".join(json.dumps({"ts": time.time() + 6, "kind": "working", "task": {"id": f"task-other-{n}"}}) + "\n"
+                             for n in range(activity_rows.LIVE_ROWS)))
+        activity_rows.rotate(log)
+        self.assertNotIn(f'"{tid}"', log.read_text())
+
+    def test_work_already_begun_is_stopped_and_not_named_when_its_rows_have_left_the_log(self):
+        tid = self.served()
+        self.touched(tid)
+        self.crowded_out(tid)
+        self.close(tid)
+        self.assertEqual((self.record(), self.notes()), ([], []))
+        self.assertTrue([p for p in gw.TASKS_DIR.glob("task-ctl-*.txt") if tid in p.read_text()], "asked to stop")
+
+    def test_older_rows_that_are_no_turn_on_this_task_leave_it_unread(self):
+        rows = [lambda t, at: {"ts": at + 5, "kind": "working", "projection": "TASK_STATUS", "task": {"id": t}},     # it was announced
+                lambda t, at: {"ts": at + 5, "kind": "notice", "audience": "owner", "task": {"id": t}},
+                lambda t, at: {"ts": at - 60, "kind": "working", "task": {"id": t}},                                  # an earlier file of that name
+                lambda t, at: {"ts": at + 5, "kind": "working", "task": {"id": t + "0"}},
+                lambda t, at: {"ts": at + 5, "kind": "working", "task": {"id": "task-z"}, "line": f"about {t}"}]
+        for row in rows:
+            tid = self.served()
+            at = (gw.TASKS_DIR / f"{tid}.txt").stat().st_mtime
+            day = activity_rows.day_of(at)
+            (gw._STATE / f"agent-activity.archive.{day}.jsonl").write_text(json.dumps(row(tid, at)) + "\nnot a row " + tid + "\n")
+            self.close(tid)
+            self.assertIn(tid, [i["task"] for i in self.record()])
+
+    def test_older_rows_that_cannot_be_read_call_nothing_unread(self):
+        tid = self.served()
+        (gw._STATE / f"agent-activity.archive.{activity_rows.day_of(time.time())}.jsonl").mkdir()
+        self.addCleanup(lambda: [shutil.rmtree(p) for p in gw._STATE.glob("agent-activity.archive.*") if p.is_dir()])
+        self.close(tid)
+        self.assertEqual((self.record(), (gw.TASKS_DIR / f"{tid}.txt").exists()), ([], True))
+        for p in gw._STATE.glob("agent-activity.archive.*"):
+            p.rmdir()
+
+    def test_a_row_is_found_on_any_day_since_and_never_one_from_long_before(self):
+        now = time.time()
+        for days, found in ((0, True), (3, True), (31, True), (40, False)):
+            at = now - days * 86400
+            f = gw._STATE / f"agent-activity.archive.{activity_rows.day_of(at)}.jsonl"
+            f.write_text(json.dumps({"ts": at, "kind": "working", "task": {"id": "task-old"}}) + "\n")
+            self.assertEqual(gw.task_attempts.last_touched(gw._STATE, "task-old", 0.0, now), at if found else None)
+            f.unlink()
+
+    def test_a_note_whose_rows_have_left_the_log_is_still_done_with_after_half_an_hour(self):
+        self.close(self.served())
+        note, = self.notes()
+        self.touched(note.stem)
+        self.crowded_out(note.stem)
+        self.close(self.served())
+        self.assertEqual(self.notes(), [note], "being worked on")
+        with mock.patch.object(gw.time, "time", lambda later=time.time() + gw.NOTE_QUIET_S + 60: later):
+            gw._tell_closed_unread()
+        self.assertEqual(len(self.notes()), 2)
 
     def test_a_note_is_never_changed_what_is_lost_meanwhile_goes_into_the_next_one(self):
         first = self.served()

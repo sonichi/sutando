@@ -6604,6 +6604,13 @@ def _seat_lock_held(path: Path) -> bool:
         os.close(fd)
 
 
+def _core_took(tid: str, activity: "float | None", since: float) -> bool:
+    """Whether a turn has worked on this task since `since`, its file's mtime. `activity` is the live log's answer; a
+    turn's rows are gone from there within hours on a busy machine, so without one the older rows are asked too."""
+    return (activity is not None and activity >= since or _seat_took(tid, since)
+            or task_attempts.last_touched(_STATE, tid, since) is not None)
+
+
 def _stop_run(t, run: "str | None", why: str) -> bool:
     """Stop a run a newer generation replaces: its untaken task file is withdrawn; once the core has
     taken it, a cancel naming that run asks the core to stop it. Its result, whenever it comes, has no
@@ -6617,7 +6624,7 @@ def _stop_run(t, run: "str | None", why: str) -> bool:
     for path in [TASKS_DIR / f"{run}.txt", *TASKS_DIR.glob(f"{glob.escape(run)}.assigned-*")]:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(run, mtime):
+            if _core_took(run, activity, mtime):
                 break                           # the core's turn has touched it: taken
             path.unlink()
         except FileNotFoundError:
@@ -6963,7 +6970,7 @@ def _note_open(tid: str) -> bool:
     """Whether the agent still has this note before it: in the inbox, without a result, and not left lying."""
     if not _task_pending(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") or _delivered_copy_exists(tid):
         return False
-    activity = task_attempts.last_activity(_STATE, tid)
+    activity = task_attempts.last_activity(_STATE, tid) or task_attempts.last_touched(_STATE, tid, _queued_at(tid) or 0.0)
     return activity is None or time.time() - activity < NOTE_QUIET_S
 
 
@@ -7001,7 +7008,7 @@ def _withdraw_closed(t, why: str) -> None:
     for path in queued:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(tid, mtime):
+            if _core_took(tid, activity, mtime):
                 break                           # the core's turn has touched it: taken
             # The record first: once the file is gone, nothing else here names the room and the sender.
             text = path.read_text(encoding="utf-8", errors="replace") if isinstance(lost, str) else ""
