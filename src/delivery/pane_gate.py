@@ -863,7 +863,7 @@ EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pend
 
 # The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
 # key. What is found after the write has exits of its own (9, 10, 125), on either runtime.
-REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 5, 6, 7, 8})}
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 5, 6, 7, 8, 11})}
 
 
 def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
@@ -871,6 +871,38 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     the row tmux's cursor_y counts; None when there is none."""
     rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
     return rows[-1] if rows else None
+
+
+def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
+    (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
+    (`❯ No, exit`) then reads like typed text: only what stands in the box is a person's. Codex draws no box."""
+    if adapter is not CLAUDE:
+        return True
+    rows = [_SGR.sub("", raw).rstrip() for raw in (capture or "").splitlines()]
+    at = prompt_row(capture, adapter)
+    return bool(at and rows[at].startswith(adapter.glyph) and rows[at - 1].endswith("─")
+                and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
+
+
+def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
+    """What a line would meet at the last prompt row: "empty", "text" (somebody's, in the box), "dialog" (a question or a
+    menu in the box's place, whose caret row only reads like text) or "unseen" (no input box can be read)."""
+    line = prompt_line(capture or "", adapter, width)
+    if line is not None and not line.text:
+        return "empty"
+    gate = classify_pane(capture, adapter)
+    if line is not None and adapter is CLAUDE and text_is_in_box(capture, adapter):
+        return "text"
+    if gate.state == "busy" and gate.reason != "working":
+        return "dialog"
+    if line is None:
+        return "unseen"
+    if adapter is not CLAUDE:
+        return "text"
+    # A dialog without numbers indents its caret; a box cut by the screen keeps its glyph in the first column.
+    row = _SGR.sub("", capture.splitlines()[prompt_row(capture, adapter)])
+    return "unseen" if row.startswith(adapter.glyph) else "dialog"
 
 
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
@@ -1034,7 +1066,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
@@ -1154,6 +1186,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE
         print(row)
+        return 0
+    if a.cmd == "in-box":
+        return 0 if text_is_in_box(_read_stdin(), adapter) else EXIT_UNSAFE
+    if a.cmd == "what-stands":
+        print(what_stands(_read_stdin(), adapter, a.width))
         return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser

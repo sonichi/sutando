@@ -84,7 +84,7 @@ class Unobserved(unittest.TestCase):
         t = ts.TerminalSession("/s", "core", runner=refused)
         self.assertIsNone(t.status())
         self.assertIsNone(t.read())
-        self.assertEqual((t.start(["true"]), t.stop(), t.send_line("x")), (ts.UNKNOWN, ts.UNKNOWN, 125))
+        self.assertEqual((t.start(["true"]), t.stop(), t.send_line("x")), (ts.UNKNOWN, ts.UNKNOWN, 126))
 
     def test_when_the_server_refuses_the_client(self):
         t = ts.TerminalSession("/s", "core", runner=runner(1, "server exited unexpectedly"))

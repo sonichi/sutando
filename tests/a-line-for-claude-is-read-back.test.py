@@ -8,6 +8,7 @@ Run: python3 tests/a-line-for-claude-is-read-back.test.py
 """
 import importlib.util
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -64,6 +65,30 @@ class ReadBack(OnTmux):
                 else:
                     self.assertFalse(sends(self))
                     self.assertEqual((self.got("enters"), self.box()), ("", "half a sentence"))
+
+    def test_a_question_is_not_taken_for_text_and_no_box_is_said_as_such(self):
+        """What stands there decides what the owner is told; whoever "sends" a question's marked row answers it unseen."""
+        rule = "─" * 60
+        permission = (REPO / "tests/fixtures/permission_card/claude-rm-prompt-start-scrolled-off.txt").read_text()
+        trust = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()
+        box = f"{rule}\n❯ {{}}\n{rule}\n  ⏵⏵ bypass permissions on\n"
+        for what, screen, code, told in (
+                ("a permission question", permission, 11, "A question is open"), ("the trust question, no numbers", trust, 11, "A question is open"),
+                ("one row typed", box.format("half a sentence"), 5, "unsent text"),
+                ("three rows typed", box.format("one\n  two\n  three"), 5, "unsent text"), ("a numbered list typed", box.format("1. one\n  2. two"), 5, "unsent text"),
+                ("no box at all", "Loading\n", 7, "couldn't type"), ("a box cut by the screen", "❯ the end of a long draft\n  its last row\n", 7, "couldn't type")):
+            with self.subTest(what):
+                self.shows(screen)
+                self.assertEqual(self.send("--refuse-if-pending"), code, self.said)
+                self.assertIn(told, hc._default_cron_nudge(tmux_bin=shutil.which("tmux"), sock=self.sock, session=self.SEAT))
+                self.assertNotIn("continue", self.screen())
+                self.assertNotIn("/schedule-crons", self.screen())
+
+    def shows(self, screen):
+        self.pane()
+        (self.dir / "still").write_text(screen)
+        subprocess.run(["tmux", "-S", self.sock, "respawn-pane", "-k", "-t", self.SEAT, f"cat {self.dir}/still; exec cat > /dev/null"], check=True)
+        self.until(lambda: screen.rstrip().splitlines()[-1].strip()[:20] in self.screen() and "done." not in self.screen())
 
 
 if __name__ == "__main__":

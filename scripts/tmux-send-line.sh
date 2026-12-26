@@ -5,12 +5,12 @@
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # 5 and 7 always mean that nothing was typed.
-# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
+# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed, or no input box seen (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld, and it may still stand there: after the write the composer does not hold exactly it, or
 #   the pane no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
 # · 10 line typed, Enter withheld or not seen taken, the line removed again
-# · 11 nothing typed: a dialog stands below the composer, or the cursor is not in it (claude), or with the same flags or
+# · 11 nothing typed: a question or a menu stands in the composer's place or below it, or the cursor is not in it (claude), or with the same flags or
 #   --only-while a line that Claude Code is not known to draw there · 12 --only-while failed, and nothing of the line stands there
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0, also when it is empty), else leaves
 #   all and says why (5).
@@ -60,11 +60,15 @@ CAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed — prompt unkn
 # pane_gate owns the parse for both runtimes, including rejoining wrapped continuation rows;
 # --width 0 simply disables the rejoin, so a missing width still fails closed below.
 PENDING="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")"; PRC=$?
+# A question or a menu takes the input box's place, and its caret row reads like typed text: never told as such.
+stands() { printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" what-stands --runtime "$RUNTIME" --width "${WIDTH:-0}"; }
+a_question() { echo "tmux-send-line: a question or a menu is open on the screen — not sent" >&2; exit 11; }
 # Exit 3 = no prompt line for this runtime: UNKNOWN, not "empty composer". Only a caller
 # that asked for the composer guard is refused; a plain delivery to a pane that never had
 # a CLI prompt (a shell, a pager) is unaffected and still sends.
 if [ "$PRC" = 3 ]; then
-  [ -n "$REFUSE" ] && { echo "tmux-send-line: no $RUNTIME prompt line in the pane — composer unknown, not sent" >&2; exit 5; }
+  [ -n "$REFUSE" ] && [ "$(stands)" = dialog ] && a_question
+  [ -n "$REFUSE" ] && { echo "tmux-send-line: no $RUNTIME prompt line in the pane — composer unknown, not sent" >&2; exit 7; }
   PENDING=""
 elif [ "$PRC" != 0 ]; then
   echo "tmux-send-line: prompt unknown or unparseable — not sending" >&2; exit 7
@@ -73,7 +77,10 @@ AFTER_BASELINE="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py"
 if [ -n "$SKIPWORD" ] && [ "$PENDING" = "$SKIPWORD" ]; then echo "tmux-send-line: '$SKIPWORD' already queued at the prompt — not sent" >&2; exit 6; fi
 if [ -n "$CLEAROWN" ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ]; then echo "the composer of $SESSION is empty"; exit 0; fi
 if [ -n "$CLEAROWN" ] && [ "$PENDING" != "$LINE" ]; then echo "tmux-send-line: the composer does not hold exactly '$LINE' — nothing removed" >&2; exit 5; fi
-if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5; fi
+if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then
+  case "$(stands)" in dialog) a_question ;; text) ;; *) echo "tmux-send-line: no input box can be read — not sent" >&2; exit 7 ;; esac
+  echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5
+fi
 # Under the lock, from the same capture: the pane must still wait on the limit alone.
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8

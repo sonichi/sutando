@@ -15744,7 +15744,7 @@ def _resolve_tmux_bin(candidates: "Optional[tuple[str, ...]]" = None) -> str:
     return "tmux"
 
 
-NUDGE_BUSY = "busy"
+NUDGE_BUSY, NUDGE_BUSY_LONG_SEC = "busy", 2 * 3600
 _NUDGE_HELP = "or type `/schedule-crons` there"
 #: What the owner reads for each of the shared sender's refusals (scripts/tmux-send-line.sh). Busy passes by itself.
 _NUDGE_REFUSED = {
@@ -15755,9 +15755,15 @@ _NUDGE_REFUSED = {
     75: NUDGE_BUSY, 124: NUDGE_BUSY,
 }
 _NUDGE_REFUSED[125] = _NUDGE_REFUSED[9]
+_NUDGE_STILL_BUSY = ("Somebody or something has been typing into the core's input for two hours, so I can't restart its schedule. "
+                     "Have a look at the core's window.")
+_NUDGE_NO_HELP = ("The core's schedule has stopped, and restarting it twice didn't help. The core itself is running. Have a look at its "
+                  "window. I try again tomorrow.")
 _NUDGE_FAILED = f"I couldn't type into the core's input, so its schedule isn't restarted. Please open the core's terminal {_NUDGE_HELP}."
-#: One reason is told again after this long, and only between these hours of this computer's clock.
+#: One reason is told again after this long, and the owner hears anything only between these hours of this computer's clock.
 NUDGE_TELL_SEC, NUDGE_TELL_HOURS = 24 * 3600, range(8, 22)
+#: `/schedule-crons` is a turn of its own and stamps the status too; only a later stamp shows a scheduled pass.
+NUDGE_PROVEN_SEC, NUDGE_TRIES = 900, 2
 
 
 def _default_cron_nudge(
@@ -15765,11 +15771,13 @@ def _default_cron_nudge(
     sock: Optional[str] = None,
     session: Optional[str] = None,
     runner=subprocess.run,
+    clear_own: bool = False,
 ) -> str:
     """Re-arm the live core's in-session crons by typing `/schedule-crons`
     into its tmux pane through the one shared sender, which types only into an
     empty composer and presses Enter only while that holds exactly the line.
     "" when it was sent, else why not, in the owner's words (or NUDGE_BUSY).
+    `clear_own`: an earlier try may still stand there, so take exactly that out first.
     The arguments are injectable for tests."""
     from terminal_session import TerminalSession
     if sock is None:
@@ -15778,6 +15786,8 @@ def _default_cron_nudge(
         session = os.environ.get("SUTANDO_TMUX_SESSION", "sutando-core")
     try:
         core = TerminalSession(sock, session, tmux=tmux_bin or _resolve_tmux_bin(), runner=runner)
+        if clear_own:
+            core.send_line("/schedule-crons", clear_own=True)
         code = core.send_line("/schedule-crons", refuse_if_pending=True)
     except Exception:
         code = None
@@ -15868,10 +15878,24 @@ def recover_cron_if_dead(
             # in-progress observation; last_nudge / history survive (cooldown
             # + give-up persist across episodes within the hour).
             runs = stale_for is not None and stale_for <= CRON_STALE_SEC
-            if state.get("cron_first_seen") or state.get("cron_status_ts") is not None or (runs and "refused_told" in state):
+            tried = state.get("tried") if isinstance(state.get("tried"), dict) else None
+            if tried and just_booted_fn():      # a new session has its schedule from its start, not from a nudge
+                tried = state.pop("tried") and None
+            proven = tried and runs and status_ts - tried["last"] >= NUDGE_PROVEN_SEC
+            if state.get("cron_first_seen") or state.get("cron_status_ts") is not None or proven \
+                    or (runs and ("refused_told" in state or "busy_since" in state)):
                 _reset_observation()
                 if runs:
                     state.pop("refused_told", None)
+                    state.pop("busy_since", None)
+                # A later pass has run: a success, told by day, and the next failure counts from one again.
+                if proven:
+                    tried["times"] = 0
+                if proven and hour_fn(now) in NUDGE_TELL_HOURS and send(
+                        ":alarm_clock: *The core's schedule had stopped, and it runs again.* No scheduled pass had run for "
+                        f"{tried['minutes']} min, though the core itself was alive (session crons expire after ~7 days). "
+                        "I typed `/schedule-crons` in its terminal; no restart, nothing to do for you."):
+                    state.pop("tried", None)
                 _save()
             return None
 
@@ -15914,38 +15938,48 @@ def recover_cron_if_dead(
                     print("[recover-cron] WARNING: give-up DM to owner failed", flush=True)
             return {"action": "gave_up", "nudges_last_hour": len(history)}
 
-        # First the attempt, then the word on what came of it.
-        refused = nudge_fn()
+        def _tell_once_a_day(why) -> "bool | None":
+            """None when it is not the time for it, else whether it went."""
+            told = state.get("refused_told") if isinstance(state.get("refused_told"), dict) else {}
+            if now - (told.get(why) or 0) < NUDGE_TELL_SEC or hour_fn(now) not in NUDGE_TELL_HOURS:
+                return None
+            if not send(f":alarm_clock: {why}"):
+                print("[recover-cron] WARNING: DM about the core's schedule failed", flush=True)
+                return False
+            state["refused_told"] = {**told, why: now}
+            _save()
+            return True
+
+        tried = state.get("tried") if isinstance(state.get("tried"), dict) else {}
+        if tried.get("times", 0) >= NUDGE_TRIES and now - tried["last"] < NUDGE_TELL_SEC:
+            return {"action": "no_help", "dm_sent": bool(_tell_once_a_day(_NUDGE_NO_HELP))}
+
+        # First the attempt; the word on a success waits until a scheduled pass has run.
+        refused = nudge_fn(clear_own=True) if state.get("own_line") else nudge_fn()
+        if refused != NUDGE_BUSY:
+            state.pop("busy_since", None)
+            state["own_line"] = refused == _NUDGE_REFUSED[9]
+            _save()
         if refused:
             # It didn't land: no cooldown and no history slot, and the observation stays, so the next pass tries again.
-            told = state.get("refused_told") if isinstance(state.get("refused_told"), dict) else {}
-            due = refused != NUDGE_BUSY and now - (told.get(refused) or 0) >= NUDGE_TELL_SEC and hour_fn(now) in NUDGE_TELL_HOURS
-            dm_ok = send(f":alarm_clock: {refused}") if due else None
-            if dm_ok:
-                state["refused_told"] = {**told, refused: now}
+            why = refused
+            if refused == NUDGE_BUSY:
+                since = state.setdefault("busy_since", now)
                 _save()
-            elif due:
-                print("[recover-cron] WARNING: DM about the refused nudge failed", flush=True)
-            return {"action": "nudge_failed", "why": refused, "dm_sent": bool(dm_ok)}
+                why = _NUDGE_STILL_BUSY if now - since >= NUDGE_BUSY_LONG_SEC else ""
+            return {"action": "nudge_failed", "why": refused, "dm_sent": bool(why and _tell_once_a_day(why))}
         # The CRON LAYER died, not the core (the core is alive and keeps its session).
-        dm_ok = send(
-            ":alarm_clock: *The core's schedule had stopped* and I restarted it — no scheduled pass had run for "
-            f"{stale_for // 60} min, though the core itself was alive (session crons expire after ~7 days). "
-            "I typed `/schedule-crons` in its terminal; no restart, nothing to do for you."
-        )
-        if not dm_ok:
-            print("[recover-cron] WARNING: cron-nudge DM failed", flush=True)
-
+        state["tried"] = {"times": 1 if tried.get("times", 0) >= NUDGE_TRIES else tried.get("times", 0) + 1, "last": now,
+                          "minutes": tried.get("minutes") or stale_for // 60}
         history.append(now)
         state["nudge_history"] = history
         state["last_nudge"] = now
-        state["last_nudge_dm_sent"] = dm_ok
         _reset_observation()  # re-observe after the nudge settles
         state.pop("gave_up_at", None)
         _save()
         return {
             "action": "nudged", "stale_for": stale_for,
-            "nudges_last_hour": len(history), "dm_sent": dm_ok,
+            "nudges_last_hour": len(history),
         }
     finally:
         if lock_fh is not None:

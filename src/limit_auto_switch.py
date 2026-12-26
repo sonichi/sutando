@@ -58,7 +58,7 @@ SETTING_TIMEOUT_S = 20
 #: (17 is --tell-unsent's), so only they may be tried again.
 ACCOUNT_RC = 18             # switch-model.sh: the account changed before the key that makes the switch, and none went
 UNAVAILABLE_RC, OURS_RC = 16, {ACCOUNT_RC: "the account it is signed in to could not be confirmed", 3: "its session was not found", 5: "its input box held unsent text",
-                               14: "its session could not be told", 17: "its screen could not be read"}
+                               14: "its session could not be told", 17: "its screen could not be read", 19: "a question is open on its screen"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
 FRESH_S, READS = 15.0, 8     # how long the look at the chosen row holds before the menu is read again, and how often that
@@ -407,7 +407,7 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     return HELD
 
 
-QUESTION, BUSY = "a question is open on its screen", "something else was being typed there"
+QUESTION, BUSY = OURS_RC[19], "something else was being typed there"
 #: tmux-send-line.sh's exits after which nothing of the line stands there, and why nothing went.
 _UNSENT = {3: OURS_RC[3], 4: OURS_RC[3], 5: OURS_RC[5], 6: OURS_RC[5], 7: OURS_RC[17], 10: "its input box did not take the line",
            11: QUESTION, 75: BUSY, 124: BUSY}

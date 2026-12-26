@@ -122,10 +122,10 @@ rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='────\n❯ co\n────
 [ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U4 text already in the composer is never cleared, even a prefix of the line" || fail "U4" "rc=$rc bs=$(bspaces)"
 rc=$(fk PANEKEYS_LITERAL_RC=1 TMUX_PANE_TEXT='some build output\n' TMUX_PANE_TEXT_AFTER='some build output\n❯ cont\n' --)
 [ "$rc" = 1 ] && [ "$(bspaces)" = 0 ] && ok "U5 a pane with no prompt line before the write is never cleared" || fail "U5" "rc=$rc bs=$(bspaces)"
-rc=$(TMUX_PANE_TEXT="$LIMIT_MENU" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS3 Claude Code's limit menu → refused, nothing typed into it" || fail "RS3" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT="$LIMIT_MENU" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 11 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS3 Claude Code's limit menu → refused, nothing typed into it" || fail "RS3" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 8 ] && ! grep -q send-keys "$TMUX_LOG" && ok "RS4 an idle prompt is not stopped → 8" || fail "RS4" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-limit); [ "$rc" = 8 ] && ok "RS5 --require-limit alone still refuses the stopped line" || fail "RS5" "rc=$rc"
-rc=$(TMUX_PANE_TEXT='❯ half typed\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S2 shim: pending text → 5, nothing sent" || fail "S2" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='────\n❯ half typed\n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S2 shim: pending text → 5, nothing sent" || fail "S2" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='❯ watcher\n' run probe watcher --socket "$T/s.sock" --skip-if-queued watcher); [ "$rc" = 6 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S3 shim: queued word → 6" || fail "S3" "rc=$rc"
 rc=$(TMUX_NO_SESSION=1 run probe x --socket "$T/s.sock"); [ "$rc" = 3 ] && ok "S4 shim: no session → 3" || fail "S4" "rc=$rc"
 rc=$(TMUX_CAP_FAIL=1 run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 7 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S5 capture-pane fails → 7, NOT sent (fail-closed)" || fail "S5 capture fail" "rc=$rc $(cat "$T/err")"
@@ -133,7 +133,7 @@ rc=$(TMUX_CAP_FAIL=1 run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$
 # "" for this exactly as it does for an empty composer, so `[ -n "$PENDING" ]` was false
 # and --refuse-if-pending sent into a pane nobody could parse. Measured before the fix:
 # rc=0 with send-keys present. An unreadable pane may hold an unsent draft.
-rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S8 --refuse-if-pending + NO prompt line → 5, NOT sent (unknown ≠ empty)" || fail "S8 unknown pane fail-open" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 7 ] && ! grep -q send-keys "$TMUX_LOG" && ok "S8 --refuse-if-pending + NO prompt line → 7, NOT sent (unknown ≠ empty)" || fail "S8 unknown pane fail-open" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='────\n❯ \n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q send-keys "$TMUX_LOG" && ok "S9 control: a genuinely EMPTY composer still sends (S8 is not a blanket refusal)" || fail "S9 empty composer regressed" "rc=$rc $(cat "$T/err")"
 # S10: the guard is opt-in. WITHOUT --refuse-if-pending an unreadable pane still delivers --
 # a shell or pager pane never has a CLI prompt, and R1 below delivers to exactly that.
@@ -141,17 +141,17 @@ rc=$(TMUX_PANE_TEXT='some build output\nno prompt glyph anywhere\n' run probe x 
 # --- per-runtime prompt glyph: Codex draws › and a DIM placeholder on the empty composer
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m \033[2mImprove documentation in @filename\033[0m\n' TMUX_PANE_TEXT_AFTER='› hello\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "capture-pane -e -p" "$TMUX_LOG" && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C1 codex: dim placeholder is NOT pending → sent (pane read with -e)" || fail "C1 codex placeholder" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m half typed\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && grep -q "half typed" "$T/err" && ok "C2 codex: typed text after › → 5, quoted, nothing sent" || fail "C2 codex pending" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT='  Select Model and Effort\n› 4. gpt-5.5 (current)  Proven previous-generation model\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "C3 codex: an open picker's selected › row reads as pending → 5" || fail "C3 codex picker" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='  Select Model and Effort\n› 4. gpt-5.5 (current)  Proven previous-generation model\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 11 ] && ! grep -q send-keys "$TMUX_LOG" && ok "C3 codex: an open picker's selected › row reads as pending → 11" || fail "C3 codex picker" "rc=$rc"
 # C4 RETARGETED (was: rc=0, "a Claude ❯ line is not the Codex prompt → send"). That asserted
 # exactly the fail-open keweichen blocked: under --refuse-if-pending, a pane where THIS runtime's
 # prompt cannot be found is unknown, and a wrong-runtime glyph carrying text is more suspicious,
 # not less. The glyph IS still per-runtime -- C4b pins that without the flag.
-rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "C4 codex: --refuse-if-pending + no Codex prompt line → 5, NOT sent" || fail "C4 glyph is per-runtime" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 7 ] && ! grep -q send-keys "$TMUX_LOG" && ok "C4 codex: --refuse-if-pending + no Codex prompt line → 7, NOT sent" || fail "C4 glyph is per-runtime" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex); [ "$rc" = 0 ] && ok "C4b codex: a Claude ❯ line is still not the Codex prompt (runtime picks the glyph)" || fail "C4b glyph is per-runtime" "rc=$rc"
 rc=$(run probe hello --socket "$T/s.sock"); grep -q -- "capture-pane -e -p -t probe" "$TMUX_LOG" && ok "C5 claude: pane is read WITH escapes too (ghost text is styled)" || fail "C5" "$(cat "$TMUX_LOG")"
 
 rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;246mmerge 4269\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9 claude: a grey ghost suggestion is not pending text (the 02:22Z model-switch refusal)" || fail "C9" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39mmerge\033[38;5;246m 4269\033[39m\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (merge)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C10 claude: typed text survives, only the ghost completion is dropped" || fail "C10" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39mmerge\033[38;5;246m 4269\033[39m\n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (merge)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C10 claude: typed text survives, only the ghost completion is dropped" || fail "C10" "rc=$rc $(cat "$T/err")"
 # the delay between the literal line and Enter: a PATH-shimmed `sleep` logs its argument in sequence with the
 # tmux calls instead of sleeping, so the check reads the script's own pause, not process-launch latency
 cat > "$T/bin/sleep" <<'SH'
@@ -172,7 +172,7 @@ rc=$(run probe hello --socket "$T/s.sock"); SEQ="$(seq)"
 [ "$rc" = 0 ] && case "$SEQ" in *"send-keys -t probe -l hello|sleep 0.25|send-keys -t probe Enter|"*) false;; "send-keys -t probe -l hello|"*"send-keys -t probe Enter|") true;; esac && ok "C8 claude: the line, a look, then Enter, with no wait for a paste burst" || fail "C8 claude no delay" "rc=$rc seq=$SEQ"
 rm -f "$T/bin/sleep"
 rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9b claude: the live idle prompt (grey glyph + nbsp + reset, captured 2026-09-17) is empty" || fail "C9b" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39m\033[38;5;208mdeploy\033[39m\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (deploy)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C15 claude: a 256-colour-CUBE draft (208) is real input, not ghost — only 232-255 is grey" || fail "C15" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;208mdeploy\033[39m\n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (deploy)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C15 claude: a 256-colour-CUBE draft (208) is real input, not ghost — only 232-255 is grey" || fail "C15" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;255mghost tail\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C16 claude: 255 is still the grey ramp → ghost (upper-edge control for C15)" || fail "C16" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_WIDTH=24 TMUX_PANE_TEXT='\033[1m\342\200\272\033[0m \033[2mAsk Codex to do anythi\ning in @filename\033[0m\n' TMUX_PANE_TEXT_AFTER='\342\200\272 hello\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C17 codex: a dim placeholder WRAPPED on a narrow pane is still ghost (empty composer, not pending)" || fail "C17" "rc=$rc $(cat "$T/err")"
 W1="abcdefghijklmnopqrstuvwxyz"
@@ -181,8 +181,8 @@ rc=$(TMUX_PANE_WIDTH=24 TMUX_PANE_TEXT='\342\200\272 \n' TMUX_PANE_TEXT_AFTER='\
 rc=$(run probe x --socket "$T/s.sock" --runtime bogus); [ "$rc" = 2 ] && ! grep -q -- "capture-pane\|send-keys" "$TMUX_LOG" && ok "C6 unknown --runtime → 2 before any tmux call" || fail "C6 bogus runtime" "rc=$rc"
 # the runtime is chosen by --runtime only: an ambient RUNTIME variable (callers that pass no flag inherit whatever
 # the environment holds) must not switch the glyph, or a Claude draft reads as empty and gets written into
-rc=$(RUNTIME=codex TMUX_PANE_TEXT='❯ half typed\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "A1 ambient RUNTIME=codex is ignored: Claude ❯ pending text → 5, nothing sent" || fail "A1 ambient RUNTIME=codex" "rc=$rc $(cat "$T/err")"
-rc=$(RUNTIME=bogus TMUX_PANE_TEXT='❯ half typed\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "A2 ambient RUNTIME=bogus is ignored: still the Claude default → 5, not 2" || fail "A2 ambient RUNTIME=bogus" "rc=$rc $(cat "$T/err")"
+rc=$(RUNTIME=codex TMUX_PANE_TEXT='────\n❯ half typed\n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "A1 ambient RUNTIME=codex is ignored: Claude ❯ pending text → 5, nothing sent" || fail "A1 ambient RUNTIME=codex" "rc=$rc $(cat "$T/err")"
+rc=$(RUNTIME=bogus TMUX_PANE_TEXT='────\n❯ half typed\n────\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && ! grep -q send-keys "$TMUX_LOG" && ok "A2 ambient RUNTIME=bogus is ignored: still the Claude default → 5, not 2" || fail "A2 ambient RUNTIME=bogus" "rc=$rc $(cat "$T/err")"
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/python3"; chmod +x "$T/bin/python3"
 rc=$(PATH="$T/bin:$PATH" SUTANDO_PY="$T/bin/python3" bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$T/s.sock" --refuse-if-pending > "$T/out" 2> "$T/err"; echo $?)
 rm -f "$T/bin/python3"
@@ -208,7 +208,7 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" nosuch x --socket "$SOCKW" > /dev/null 2> "$T/err"; echo $?)
   [ "$rc" = 3 ] && ok "R2 real tmux: missing session → exit 3" || fail "R2 no session" "rc=$rc"
   stop_server
-  tmux -S "$SOCKW" new-session -d -s probe 'printf "\xe2\x9d\xaf half typed"; sleep 30'; sleep 0.5
+  tmux -S "$SOCKW" new-session -d -s probe 'printf "────\n\xe2\x9d\xaf half typed\n────\n"; sleep 30'; sleep 0.5
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --refuse-if-pending > /dev/null 2> "$T/err"; echo $?)
   [ "$rc" = 5 ] && grep -q "half typed" "$T/err" && ok "R3 real pane with text after ❯: --refuse-if-pending exits 5 quoting it" || fail "R3 refuse" "rc=$rc $(cat "$T/err")"
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --skip-if-queued "half typed" > /dev/null 2>&1; echo $?)
@@ -226,7 +226,7 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   # proceeded under --refuse-if-pending. That is the fail-open, on a REAL pane with REAL
   # unsent text. It now refuses; R7b keeps the runtime-contrast this was really pinning.
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --refuse-if-pending --dry-run > "$T/out" 2>&1; echo $?)
-  [ "$rc" = 5 ] && ok "R7 real pane with unsent text, read as the WRONG runtime: --refuse-if-pending now exits 5 (was 0 — the fail-open)" || fail "R7 default-runtime contrast" "rc=$rc $(cat "$T/out")"
+  [ "$rc" = 7 ] && ok "R7 real pane with unsent text, read as the WRONG runtime: --refuse-if-pending now exits 7 (was 0 — the fail-open)" || fail "R7 default-runtime contrast" "rc=$rc $(cat "$T/out")"
   rc=$(bash "$HERE/scripts/tmux-send-line.sh" probe x --socket "$SOCKW" --dry-run > "$T/out" 2>&1; echo $?)
   [ "$rc" = 0 ] && grep -q "pending: ''" "$T/out" && ok "R7b without the guard, the same pane still reads as no-prompt for claude (glyph is per-runtime)" || fail "R7b runtime contrast" "rc=$rc $(cat "$T/out")"
   stop_server

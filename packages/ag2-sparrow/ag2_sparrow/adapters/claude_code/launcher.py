@@ -37,6 +37,7 @@ PROBE_TIMEOUT_S = 10
 UNKNOWN_WAIT_S = 90.0      # three throttles
 CLAUDE_GRACE_S = 30.0
 TYPED_S = 10.0   # how long Claude Code may take to draw what was typed
+ENDING_S = 3.0     # from the end of claude to the end of its session
 TAKE_BACK_S = 5.0   # how long a typed line of ours is tried to be taken out again
 MAY_STAND = "; %s may still stand in its input box"
 STOPPED, UNCLEAN = "stopped", "stopped, ended without a clean exit"
@@ -697,19 +698,22 @@ class Launcher:
         elif not went:
             self.log("pane %s shows no empty input box, or /exit did not show in it: ending the session without /exit" % gen["pane_id"])
         deadline = time.monotonic() + (CLAUDE_GRACE_S if went else 0)
-        consumer = task_io.holder_consumer(self.root)
-        while consumer and consumer.get("live") is not False and time.monotonic() < deadline:
-            self.sleep(0.5)
+        ending = False
+        while self.tm.has_session() is not False and time.monotonic() < deadline:
             consumer = task_io.holder_consumer(self.root)
+            if not ending and not (consumer and consumer.get("live") is not False):
+                ending, deadline = True, min(deadline, time.monotonic() + ENDING_S)
+            self.sleep(0.5)
+        clean = went and self.tm.has_session() is False      # what kill-session ends was still running
         rc = self.fenced(gen, title, "kill-session -t %s" % tmux_pane_keys.tmux_quote(gen["session_id"]))
         if rc != 0:
-            return self.unsent(gen, title, rc, "kill-session") or self.stopped(started)
+            return self.unsent(gen, title, rc, "kill-session") or self.stopped(started, clean=clean)
         deadline = time.monotonic() + SERVER_EXIT_S
         while self.tm.has_session() is True and time.monotonic() < deadline:
             self.sleep(0.5)
         if self.tm.has_session() is True:
             return "kill-session sent but the session still answers after %d s" % SERVER_EXIT_S
-        return self.stopped(started, clean=went)
+        return self.stopped(started, clean=clean)
 
     def box_is_empty(self, gen: dict) -> bool:
         """An empty input box stands in its frame: only there does typed text become a line."""

@@ -2003,7 +2003,7 @@ class LauncherTmux(ConnectBase):
                 seen.append((rc, self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout))
             return rc
         with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 1.0):
-            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+            self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "/exit was taken, but the session was still there")
         self.assertEqual(seen[0][0], 0)
         self.assertIn("/exit", seen[0][1], "/exit reached the pane")
         self.assertIs(lc.tm.has_session(), False)
@@ -3064,7 +3064,7 @@ class LauncherBranches(ConnectBase):
         self.assertEqual([a.split()[0] for a in done], ["copy-mode", "kill-session"])
         self.assertFalse(any("Enter" in a for a in done), done)
 
-    def stopping(self, enter=0, person=False, screen=None, takes=True):
+    def stopping(self, enter=0, person=False, screen=None, takes=True, exits=True):
         """A stop on a pane whose box holds what is typed. (the outcome, the fenced actions, the box, seconds asked to wait)"""
         lc, done, slept = self.launcher(), [], []
         lc.tm, typed = StubTm(present=True), [""]
@@ -3086,7 +3086,8 @@ class LauncherBranches(ConnectBase):
                 mock.patch.object(tmux_pane_keys, "person_typing", return_value=person), \
                 mock.patch.object(task_io, "holder_consumer", return_value={"live": True}), \
                 mock.patch.object(launcher.time, "monotonic", lambda: float(next(clock))):
-            lc.tm.has_session = lambda name=None: not any(a.startswith("kill-session") for a in done)
+            lc.tm.has_session = lambda name=None: not (any(a.startswith("kill-session") for a in done)
+                                                       or exits and any(a.endswith("Enter") for a in done) and enter == 0 and len(slept) > 7)
             out = lc.stop_session({"generation": GEN, "title_token": None}, "test")
         return out, [a.split()[0 if a.startswith(("copy", "kill")) else -1] for a in done], typed[0], len(slept)
 
@@ -3094,6 +3095,7 @@ class LauncherBranches(ConnectBase):
         dialog = "  Do you want to proceed?\n  \u276f 1. Yes\n    2. No\n"
         for what, kw, outcome, actions, box, waits in (
                 ("a clean end", {}, launcher.STOPPED, ["copy-mode", "Enter", "kill-session"], "/exit", True),
+                ("/exit is taken, but its turn goes on", {"exits": False}, launcher.UNCLEAN, ["copy-mode", "Enter", "kill-session"], "/exit", True),
                 ("a dialog is open: no letter goes into it", {"screen": dialog}, launcher.UNCLEAN, ["kill-session"], "", False),
                 ("it is still starting", {"screen": ""}, launcher.UNCLEAN, ["kill-session"], "", False),
                 ("a person types right after /exit landed", {"enter": tmux_pane_keys.BUSY, "person": True}, launcher.UNCLEAN,
@@ -3105,6 +3107,7 @@ class LauncherBranches(ConnectBase):
                 self.assertEqual((done, left), (actions, box), out)
                 if waits is not None:
                     self.assertEqual(slept > 5, waits, "the wait for a clean end hangs on the Enter")
+                self.assertEqual(out == launcher.STOPPED, outcome == launcher.STOPPED, out)
                 self.assertEqual((out.startswith(outcome), "/exit may still stand" in out), (True, kw.get("takes") is False), out)
 
     def test_an_unconfirmed_send_fences_creation_and_is_never_stopped(self):
