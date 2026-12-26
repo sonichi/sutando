@@ -67,6 +67,26 @@ class RedirectsTest(unittest.TestCase):
                             else (code, ["/v1/here"], []))
                     self.assertEqual(self.ask(method, deadline, code, to), want)
 
+    def test_a_redirected_cancel_ack_is_sent_again_under_its_operation_id(self):
+        attempt = mock.MagicMock()
+        turn = attempt.transition.return_value.__enter__.return_value
+        turn.claims.return_value = [{"op": "op_1", "body": {}}]
+        self.gate.asked.clear()
+        self.gate.answer, asked, real = (302, "/there"), [], gw._req
+
+        def req(*args, **kw):
+            asked.append(kw["operation_id"])
+            return real(*args, **kw)
+        with mock.patch.object(gw, "_ATTEMPTS", attempt), mock.patch.object(gw, "_req", req), \
+                mock.patch.dict(gw._PASS, deadline=time.monotonic() + 20):
+            gw._drive_cancel_acks("tsk_1")
+            self.assertFalse(turn.release_claim.called or turn.cancel_acked.called, "the claim waits for the next pass")
+            self.gate.answer = None
+            gw._drive_cancel_acks("tsk_1")
+        self.assertEqual(asked, ["op_1", "op_1"])
+        self.assertEqual([path for _m, path in self.gate.asked], ["/v1/tasks/tsk_1/cancel-ack"] * 2)
+        self.assertEqual(turn.cancel_acked.call_count, 1)
+
     def test_a_redirect_to_anywhere_else_is_a_failed_answer_and_nobody_is_asked(self):
         for to in (f"https://localhost:{self.other.server_port}/there", f"https://127.0.0.1:{self.port}/there",
                    f"//127.0.0.1:{self.other.server_port}/there", f"http://localhost:{self.plain.server_port}/there",
