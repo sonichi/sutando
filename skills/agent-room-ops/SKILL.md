@@ -389,6 +389,9 @@ layer (its CLAUDE.md equivalent) at connect time.
   between" means a web page came in place of the server's answer. After a write, check
   in the room whether it arrived before anything else; whoever runs Cloudflare finds
   the event by the Ray ID.
+- "The server redirected this request" on a write: neither done nor failed (`ok: true` with a
+  `reason`, `unconfirmed` where there is a `state`). The reason says how to look. Look before you
+  send it again; never repeat a message blindly.
 - `502`/timeouts **on a read or other zero-effect op** are transient
   broker/gateway conditions: retry with backoff (~3 tries over ~10s), then
   report the outage instead of spinning. Task intake (`/v1/tasks`) and room ops

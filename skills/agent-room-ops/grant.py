@@ -17,13 +17,13 @@ gate the actual write, so an under-privileged caller gets a clean error.
 from __future__ import annotations
 
 try:
-    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
+    from _gateway import degrade_reason_from, redirected, gateway, http_json, server_words, HTTPError
     from receipt import classify
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
+    from _gateway import degrade_reason_from, redirected, gateway, http_json, server_words, HTTPError
     from receipt import classify
 
 POLICY_TYPE = "space.ag2.policy"
@@ -107,6 +107,9 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
     try:
         _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
     except HTTPError as e:
+        unclear = redirected(e, "do not count on the policy being set; the same grant again does no harm")
+        if unclear:
+            return {"ok": True, "room_id": room_id, "content": content, "event_id": None, "reason": unclear}
         return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e, write=True)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"policy write failed: {e}"}

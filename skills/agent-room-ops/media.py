@@ -16,7 +16,7 @@ import os
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason_from,
+from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason_from, redirected,
                     quote, HTTPError, URLError)
 from relations import RelationError, relation_fields
 import action as _action
@@ -245,6 +245,9 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     try:
         _, body, _ = http_request("POST", url, headers, data=payload)
     except HTTPError as e:
+        unclear = redirected(e, "look in the room (`read`) before you send it again")
+        if unclear:
+            return _result(True, room_id=room_id, path=path, reason=unclear)
         return _result(False, room_id=room_id, path=path, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, path=path, reason=f"network error: {e}")

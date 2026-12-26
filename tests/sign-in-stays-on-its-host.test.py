@@ -148,7 +148,7 @@ def a_read(url):
 def load_room_ops(name):
     """The skill's own files, which open with its own copy: it also runs without `src/`."""
     folder = REPO / "skills" / "agent-room-ops"
-    with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", sys.path[:]):
+    with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", [str(folder), *sys.path]):
         for module in ("same_host_open", "_gateway"):
             sys.modules.pop(module, None)
         load("skills/agent-room-ops/_gateway.py")
@@ -165,12 +165,13 @@ def room_ops(url):
 
 
 def room_verb(name, url, call):
-    """`call` of the skill's file `name`, whose gateway is `url`; its result is printed as room_ops prints it."""
+    """`call` of the skill's file `name`, whose gateway is `url`: whether it is surely done. Its result is printed as
+    room_ops prints it."""
     client = load_room_ops(name)
     with mock.patch.object(client, "gateway", lambda *_a: (url, {"Authorization": f"Bearer {TOKEN}"})):
         result = call(client)
     print(result)
-    return result["ok"]
+    return result["ok"] and not result.get("reason")
 
 
 def room_join(url):
@@ -183,6 +184,33 @@ def room_react(url):
 
 def room_grant(url):
     return room_verb("grant", url, lambda grant: grant.grant_room(ROOM, tiers={"@one:example.org": "team"}))
+
+
+def room_say(url):
+    return room_verb("say", url, lambda say: say.say(ROOM, "hello", AGENT, gate=GATE))
+
+
+def room_mention(url):
+    return room_verb("mention", url, lambda mention: mention.mention(AGENT, ROOM, "hello", AGENT, gate=GATE))
+
+
+def room_emit(url):
+    return room_verb("events", url, lambda events: events.emit(ROOM, "space.ag2.note", {}, AGENT, gate=GATE))
+
+
+def room_subscribe(url):
+    return room_verb("events", url, lambda events: events.subscribe(ROOM, ["message.created"], None, AGENT, gate=GATE))
+
+
+def room_file(url):
+    def call(media):
+        with tempfile.NamedTemporaryFile(suffix=".txt") as file, \
+                mock.patch.object(media, "_path_allowed", lambda _path: True), \
+                mock.patch.object(media, "ACTION_BODY_MAX", 0):
+            file.write(b"x")
+            file.flush()
+            return media.send_media(ROOM, file.name, AGENT, gate=GATE)
+    return room_verb("media", url, call)
 
 
 def room_grant_write(url):
@@ -214,8 +242,10 @@ def room_display(url):
     return load_room_ops("display")._req(url + "/v1/room", TOKEN)[0] == 200
 
 
+# Something of theirs may have arrived: not done, not failed either, or an agent sends it a second time.
+UNCLEAR = (room_say, room_mention, room_emit, room_subscribe, room_file, room_join, room_react, room_grant_write)
 POSTS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api,
-         room_ops, room_join, room_react, room_grant, room_grant_write, room_display_change)
+         room_ops, room_grant, room_display_change, *UNCLEAR)
 READS = (a_read, room_events, room_stream, room_display)
 CALLERS = (*POSTS, *READS, feedback)
 
@@ -255,8 +285,18 @@ class CallersTest(unittest.TestCase):
             for code in (301, 302, 303, 307, 308):
                 with self.subTest(caller=caller.__name__, code=code):
                     self.assertEqual(self.ask(caller, code, "/there"), (False, 1, []))
-                    self.assertIn("the server redirected this request, and it was not repeated", self.said)
+                    self.assertIn("it was not repeated; it is not certain whether it arrived", self.said)
                     self.assertNotIn("https://", self.said)
+
+    def test_what_a_room_verb_sent_is_neither_done_nor_failed_and_it_says_how_to_look(self):
+        for caller in UNCLEAR:
+            for to in ("/there", f"https://127.0.0.1:{self.other.server_port}/there", ""):
+                with self.subTest(caller=caller.__name__, to=to):
+                    self.ask(caller, 302, to)
+                    self.assertIn("'ok': True", self.said)
+                    self.assertRegex(self.said, "it is not certain whether it arrived; (look|`read`|do not)")
+        self.ask(room_grant, 302, "/there")
+        self.assertIn("'ok': False", self.said, "nothing was written")
 
     def test_a_read_redirected_on_its_own_host_still_works(self):
         for caller in READS:

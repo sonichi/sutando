@@ -34,7 +34,7 @@ import time
 import urllib.request
 
 from _gateway import (HTTP_TIMEOUT, gate_allows, load_gate, gateway, http_json,
-                      degrade_reason_from, server_words, urlencode, HTTPError, URLError)
+                      degrade_reason_from, redirected, server_words, urlencode, HTTPError, URLError)
 import receipt as _receipt
 import same_host_open
 
@@ -84,7 +84,12 @@ def _op_call(op, room_id, agent_mxid, gate, extra=None, *, gated=True):
     try:
         _status, res = http_json("POST", f"{base}/v1/room", headers, payload)
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=op != "events_subscriptions"))
+        write = op != "events_subscriptions"
+        unclear = redirected(e, "look in the room (`read`) before you send it again" if op == "event"
+                             else "look at `events list`; the same again does no harm") if write else None
+        if unclear:
+            return _result(True, room_id=room_id, reason=unclear, state=_receipt.UNCONFIRMED)
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=write))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     if not isinstance(res, dict):
@@ -102,7 +107,7 @@ def subscribe(room_id, event_types, filters=None, agent_mxid=None, *, gate=None)
     if filters is not None:
         extra["filters"] = filters
     res = _op_call("events_subscribe", room_id, agent_mxid, gate, extra)
-    if res.get("ok") is False:
+    if res.get("ok") is False or res.get("state") == _receipt.UNCONFIRMED:
         return res
     # #184 contract: the op answers {"subscription": {subscription_id, ...}} —
     # the id is nested, NOT top-level. Read it from that object; fall back to a
@@ -117,7 +122,7 @@ def subscribe(room_id, event_types, filters=None, agent_mxid=None, *, gate=None)
 def unsubscribe(room_id, agent_mxid=None, *, gate=None):
     """op `events_unsubscribe` → {ok, room_id, reason} (#184)."""
     res = _op_call("events_unsubscribe", room_id, agent_mxid, gate)
-    if res.get("ok") is False:
+    if res.get("ok") is False or res.get("state") == _receipt.UNCONFIRMED:
         return res
     return _result(True, room_id=room_id)
 
@@ -127,7 +132,7 @@ def subscriptions(agent_mxid=None):
     No room target, so the per-room client gate does not apply (gated=False) —
     which subscriptions exist is the gateway's own record for this bearer."""
     res = _op_call("events_subscriptions", None, agent_mxid, None, gated=False)
-    if res.get("ok") is False:
+    if res.get("ok") is False or res.get("state") == _receipt.UNCONFIRMED:
         return res
     return _result(True, subscriptions=res.get("subscriptions") or [])
 
@@ -141,7 +146,7 @@ def emit(room_id, event_type, content, agent_mxid=None, *, gate=None):
     """
     res = _op_call("event", room_id, agent_mxid, gate,
                    {"type": event_type, "content": content})
-    if res.get("ok") is False:
+    if res.get("ok") is False or res.get("state") == _receipt.UNCONFIRMED:
         return res
     # Same three-state receipt as say/mention: UNCONFIRMED stays ok:true so a
     # caller cannot re-send an event that already landed.

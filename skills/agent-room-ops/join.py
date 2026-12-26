@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 
-from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason_from,
+from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason_from, redirected,
                     quote, HTTPError, URLError)
 
 
@@ -38,6 +38,9 @@ def join_room(room_id, agent_mxid=None, *, gate=None):
     try:
         http_json("POST", url, headers, {})
     except HTTPError as e:
+        unclear = redirected(e, "look whether the room is in `rooms`; joining again does no harm")
+        if unclear:
+            return _result(True, room_id=room_id, reason=unclear)
         return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")

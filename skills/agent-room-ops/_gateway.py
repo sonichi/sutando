@@ -497,6 +497,17 @@ def degrade_reason_from(err, write=False):
     return degrade_reason_parsed(err.code, parsed, page + MAY_HAVE_ARRIVED if page and write else page)
 
 
+def redirected(err, look):
+    """The reason to give when something sent was redirected: it may have arrived, so it is neither done nor failed,
+    and `look` says how to see. None for any other answer."""
+    if not 300 <= err.code < 400:
+        return None
+    said = str(err.reason)
+    if MAY_HAVE_ARRIVED not in said:        # a redirect that named no address
+        said = f"the server answered with a redirect (HTTP {err.code}){MAY_HAVE_ARRIVED}"
+    return f"{said}; {look}"
+
+
 def quote(s):
     return urllib.parse.quote(s, safe="")
 

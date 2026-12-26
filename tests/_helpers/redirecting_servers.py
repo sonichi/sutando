@@ -53,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         away = self.server.answer if self.path != "/there" else None
         body = b'{"ok": true, "event_id": "$event"}'
         self.send_response(away[0] if away else 200)
-        if away:
+        if away and away[1]:
             self.send_header("Location", away[1])
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

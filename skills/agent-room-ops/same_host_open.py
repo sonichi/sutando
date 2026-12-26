@@ -34,7 +34,7 @@ class SameHostRedirects(urllib.request.HTTPRedirectHandler):
 def _not_repeated(req, fp, code, headers, newurl) -> urllib.error.HTTPError:
     """urllib would repeat a post as a read, without its body, and that answer would pass for the post's."""
     fp.close()
-    why = "the server redirected this request, and it was not repeated"
+    why = "the server redirected this request, and it was not repeated; it is not certain whether it arrived"
     if req.full_url.lower().startswith("http://") and newurl.lower().startswith("https://"):
         why += "; the address set here starts with http://, set it to https://"
     headers = copy.copy(headers)
