@@ -328,6 +328,7 @@ class TelegramIngress(unittest.TestCase):
         fresh = h.message(601)
         same_text = h.message(602)
         other_chat = h.message(601, chat=-h.chat, sender=102)
+        other_chat["message"]["from"]["is_bot"] = True
         denied = h.message(603, sender=999)
         h.tick(proc, events, updates + [fresh, same_text, other_chat, denied])
         for path, snapshot in fixtures.items():
@@ -341,6 +342,9 @@ class TelegramIngress(unittest.TestCase):
             self.assertIn(f"chat_id: {update['message']['chat']['id']}\n", body)
             self.assertIn(f"source_message_id: {update['message']['message_id']}\n", body)
             self.assertIn("priority: normal\n", body)
+            head = body.split("\ntask:")[0].split("\n")
+            self.assertIn(f"user_id: {update['message']['from']['id']}", head)
+            self.assertEqual("sender_kind: agent" in head, update is other_chat, "Telegram says who is a bot")
             self.assertIn(update["message"]["text"], body)
         self.assertFalse((h.tasks / f"{h.task_id(denied)}.txt").exists())
         self.assertEqual(len(h.calls(events, "sendChatAction")), 3)

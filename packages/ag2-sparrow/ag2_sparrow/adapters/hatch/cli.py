@@ -74,6 +74,7 @@ REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
 HOLD_NOTICE = "I've asked my owner."
 HOLD_UNCONFIRMED = ("I tried to ask my owner, but I can't confirm that the question arrived. "
                     "Please ask them directly too.")
+HOLD_LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
 NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
@@ -1652,6 +1653,7 @@ def hold(args) -> int:
         return 2
     try:
         task_hold.prune(result_dir, task_dir)
+        task_hold.settle_clock(result_dir)
         held = task_hold.read(result_dir, tid)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -1688,8 +1690,9 @@ def hold(args) -> int:
     refused = _ask_owner(cfg, result_dir, task_dir, tid, instance, fields, proposal)
     if refused is not None:
         return refused
-    if (task_hold.read_ask(result_dir, tid) or {}).get("state") in owner_ask.UNCONFIRMED:
-        body = prefix + HOLD_UNCONFIRMED + "\n"
+    asked = task_hold.read_ask(result_dir, tid) or {}
+    if asked.get("state") in owner_ask.UNCONFIRMED:
+        body = prefix + (HOLD_UNCONFIRMED if owner_ask.may_stand(asked) else HOLD_LATER) + "\n"
     try:
         with delivery_destination.send_lock(result_dir):
             code = _hold_under_lock(result_dir, tid, body,
@@ -1716,8 +1719,7 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
         record = owner_ask.ensure(cfg, result_dir, tid, fields, dm, proposal)
     except owner_ask.NotAsked as e:
         sender = fields.get("sender") or ""
-        answer_now(result_dir, task_dir, tid, instance, (f"{sender} " if valid_mxid(sender) else "")
-                   + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+        answer_now(result_dir, task_dir, tid, instance, owner_ask.not_asked_line(sender, e))
         print(f"NOT held: your owner could not be asked ({e}); the asker was told and the item is closed. "
               "Do nothing more for it", file=sys.stderr)
         return REPLY_NOT_POSTED
@@ -1726,6 +1728,11 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
             print(f"NOT confirmed: your owner was not asked yet ({diagnostics.describe(e)}); no hold recorded. Run "
                   "hold again", file=sys.stderr)
             return REPLY_UNCONFIRMED
+        if e.code == owner_ask.NO_PLACE:
+            print("NOTE: no card was sent yet: your owner has as many unanswered cards from you as the server allows. "
+                  "The room hears only that you can't ask right now; don't say why there. Sparrow sends this card once "
+                  "there is room", file=sys.stderr)
+            return None
         print(f"NOTE: whether your owner got the card is unknown ({diagnostics.describe(e)}). The room is told so, and "
               "Sparrow sends the same card again, never a second one", file=sys.stderr)
         return None
