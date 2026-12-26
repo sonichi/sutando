@@ -16,8 +16,16 @@ from typing import Callable, NamedTuple, Optional
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
 NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
 STORED = "[STORED-IN-KEYCHAIN]"
-NOT_LISTED = ("[vault: it is stored, but the list of names could not be written, so it is not listed. "
-              "AGENT: tell the owner both]")
+CHECK = "`python3 skills/secret-vault/secret-vault.py check KEY`"
+NOT_LISTED = ("[vault: it is stored, but the list of names could not be written, so it is not listed. AGENT: tell the owner "
+              f"both, and that at the computer {CHECK} says whether it is there, without showing it]")
+UNCERTAIN = ("[VAULT-STATE-UNKNOWN] [vault: the value may be in the Keychain: the store gave no answer that tells. AGENT: say "
+             f"exactly that, not that it failed, and that at the computer {CHECK} says whether it is there, without showing it]")
+_LEFT = f"AGENT: say so in one plain sentence, and that a secret is replaced at the computer with {COMPUTER}; never ask for the value here]"
+EXISTS = f"[VAULT-NOT-STORED] [vault: a secret of this name exists already and was left as it was. {_LEFT}"
+RESERVED = f"[VAULT-NOT-STORED] [vault: this name is reserved for a secret Sutando itself keeps. {_LEFT}"
+NOT_A_NAME = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything after the command was removed, because a name is made of the letters A to Z, digits and "
+              "underscores, and does not start with a digit. AGENT: tell the owner both]")
 EMPTY = ("[VAULT-EMPTY-VALUE] [vault: no value was given, so nothing was stored, and everything after the command was "
          "removed. AGENT: tell the owner both]")
 FAILED = "[VAULT-STORE-FAILED]"
@@ -25,8 +33,6 @@ OVERTOOK_NOTE = "another write of this key landed just before; this value replac
 OVERTOOK = f"[vault: {OVERTOOK_NOTE}]"
 NOT_TAKEN = "[vault: not stored, "  # and why: a value `security` cannot be handed safely
 NOTHING_WRITTEN = "[vault: nothing was written. AGENT: tell the owner so]"
-UNCERTAIN = ("[VAULT-STATE-UNKNOWN] [vault: the value may or may not be stored: the store gave no answer that tells. AGENT: say "
-             "exactly that, not that it failed, and that sending the same command again makes it sure]")
 UNREADABLE = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything after the command was removed, because it "
               "is not a name and then one word or one quoted text, alone on its line. AGENT: ask the owner to send it "
               "again with a name and the value in quotes. For a value over several lines, such as a JSON key file, name "
@@ -43,7 +49,7 @@ RESENT = ("[vault: not stored from this re-sent copy, and everything after the c
           "key is not stored]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
-_OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, UNCERTAIN, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
+_OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, UNCERTAIN, EXISTS, RESERVED, NOT_A_NAME, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
                                    UNAVAILABLE, NO_FILTER, RESENT)), *(re.escape(text) + r"[^\]\n]*\]" for text in (NO_SCANNER, NOT_TAKEN))])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 _CLEANED_COMMAND = re.compile(rf"vault set [^ \n]+ (?:{_OURS})")

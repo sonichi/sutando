@@ -5,7 +5,7 @@ writes a `security` for PATH. Both read the `security -i` line as the real one d
 than its 4096-byte buffer. As a program, a file in the store switches a fault on: `hang-add`, `hang-find`,
 `hang-find-key` (the fingerprint key only), `fail-add`, `exit-0` (a failed add still exits 0), `hang-find-after-add`,
 `hang-delete`, `fail-delete`;
-with `commits` a hanging or failing add lands first. Every argv is appended to `argv.log`.
+`another-writer` (an item of that name appears just before an add); with `commits` a hanging or failing add lands first. Every argv is appended to `argv.log`.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-NOT_FOUND = 44
+NOT_FOUND, EXISTS = 44, 45
 
 
 def split_line(line: str) -> list:
@@ -69,6 +69,8 @@ def run(items: dict, calls=None):
             calls.append(words)
         key = opt(words, "-s")
         if words[0] == "add-generic-password":
+            if key in items and "-U" not in words:
+                return subprocess.CompletedProcess(argv, EXISTS, b"", b"already exists")
             items[key] = secret_of(words).decode("utf-8")
         elif key not in items:
             return subprocess.CompletedProcess(argv, NOT_FOUND, b"", b"not found")
@@ -101,6 +103,10 @@ def main(argv: list, store: str) -> int:
     words = command(argv, sys.stdin.buffer.read() if argv[1:] == ["-i"] else None)
     path = item(store, opt(words, "-a"), opt(words, "-s"))
     if words[0] == "add-generic-password":
+        if "another-writer" in fault and not path.exists() and "fingerprint" not in path.name:
+            path.write_text("theirs")
+        if path.exists() and "-U" not in words:
+            return EXISTS
         if "hang-find-after-add" in fault:
             (box / "hang-find").write_text("")
         if not fault & {"hang-add", "fail-add"} or "commits" in fault:

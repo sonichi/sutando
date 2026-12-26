@@ -465,6 +465,15 @@ with `vault_changed` and writes nothing. An entry with no id or no fingerprint i
 again. `set_vault_key` still replaces whatever is there; its result's `overtook` (and the chat and CLI
 replies) say when another write of the key in this workspace landed while it waited.
 
+**A `vault set` typed in a chat only creates.** Every bridge calls the one `intercept_vault_commands`. It
+refuses a name the Keychain already holds, a name a service writes (`src/vault_reserved.py`: fixed names,
+families, and every `token_ref` in this record) and a name the local command could not change or delete
+(both use one rule: letters, digits and underscores, not starting with a digit). The item is written
+without the replace flag, so the Keychain itself refuses one that appeared after the check. Nothing is
+changed, and the answer names the local command (`skills/secret-vault/secret-vault.py set KEY`); that
+command, settings and the services still replace. An outcome that is not certain is said as that, with
+`secret-vault.py check KEY`, which says whether an item is there and never shows it.
+
 **The value travels on stdin**, as one `security -i` line (`src/keychain_stdin.py`), never as an argument.
 That line holds 4,000 bytes: about 3.9 KB of printable ASCII, or about 1.9 KB of anything with a newline,
 tab or non-ASCII character, which goes as hex. A longer value is refused with `vault_value_refused` and its

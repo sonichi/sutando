@@ -29,6 +29,9 @@ Supported syntax (all case-insensitive):
 Multiple commands in one message are all intercepted in a single pass. A command in neither accepted
 form is refused, and everything after it is removed (vault_set_grammar).
 
+A chat command only creates. A name that exists, or that one of Sutando's own services writes
+(vault_reserved), is refused, and the text names the local command that replaces it.
+
 `redact_vault_commands(text)` is the non-storing variant: it scrubs vault-set
 patterns from text without touching the Keychain.  Use it for non-owner-tier
 messages where we want to prevent accidental secret exposure in task files but
@@ -50,6 +53,7 @@ from typing import NamedTuple
 
 import keychain_stdin
 import vault_set_grammar as grammar
+from vault_reserved import is_reserved
 from vault_set_grammar import Command, ToTheEnd, replace_commands
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
 
@@ -182,6 +186,16 @@ class ValueRefused(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(f"{self.CODE}: not stored, {reason}")
         self.reason = reason
+
+
+class NotCreated(RuntimeError):
+    """A chat command's name may not be created; nothing was written. `answer` is the grammar's text for it."""
+
+    CODE = "vault_not_created"
+
+    def __init__(self, answer: str):
+        super().__init__(f"{self.CODE}: {answer}")
+        self.answer = answer
 
 
 class Saved(NamedTuple):
@@ -323,9 +337,9 @@ def _same(read: str, value: str) -> bool:
     return read == _as_read(value) or read == value
 
 
-def _add_line(account: str, key: str, value: str) -> str:
+def _add_line(account: str, key: str, value: str, update: bool = True) -> str:
     try:
-        return keychain_stdin.add_line(key, account, value)
+        return keychain_stdin.add_line(key, account, value, update=update)
     except keychain_stdin.Refused as e:
         raise ValueRefused(str(e)) from None
 
@@ -359,6 +373,48 @@ def _store_in_keychain(key: str, value: str) -> Saved:
     with writer_lock():
         overtook = _entry(key) != asked
         return Saved(_store_in_keychain_locked(key, value, line), overtook)
+
+
+def _create_in_keychain(key: str, value: str) -> None:
+    """Store `key` only while the Keychain holds no such item: NotCreated when it does, when the name is not
+    one the local command can change and delete, or when it is reserved."""
+    if not _ENV_KEY_RE.fullmatch(key):
+        raise NotCreated(grammar.NOT_A_NAME)
+    if is_reserved(key):
+        raise NotCreated(grammar.RESERVED)
+    line = _add_line(_ACCOUNT, key, value, update=False)
+    with writer_lock():
+        _refuse_existing(key)
+        try:
+            _store_in_keychain_locked(key, value, line)
+        except NotWritten:
+            # A writer outside the lock may have made the item since: the Keychain then refused this one.
+            _refuse_existing(key)
+            raise
+
+
+def _refuse_existing(key: str) -> None:
+    """NotCreated when the Keychain holds `key`; NotWritten when it cannot say, since nothing was written."""
+    try:
+        present = vault_key_present(key)
+    except RuntimeError as e:
+        raise NotWritten(str(e)) from None
+    if present:
+        raise NotCreated(grammar.EXISTS) from None
+
+
+def vault_key_present(key: str) -> bool:
+    """Whether the Keychain holds an item under `key`, its secret not read; RuntimeError when it cannot say."""
+    unread = f"{KEYCHAIN_UNREADABLE_CODE}: no answer on whether '{key}' exists"
+    try:
+        result = subprocess.run(["security", "find-generic-password", "-a", _ACCOUNT, "-s", key],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=_KEYCHAIN_READ_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError(unread) from None
+    if result.returncode not in (0, _ERRSEC_ITEM_NOT_FOUND):
+        raise RuntimeError(unread)
+    return result.returncode == 0
 
 
 def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
@@ -501,13 +557,12 @@ def vault_key_exists(key: str) -> bool:
 
 
 # Keys double as env-var names via the `env` verb / get_vault_key consumers, so
-# the public setter holds them to env-var-safe naming (the chat-interception
-# path has its own, looser matching + FP guards above).
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# every setter, the chat one too, holds them to env-var-safe naming.
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _check_set(key: str, value: str) -> None:
-    if not _ENV_KEY_RE.match(key or ""):
+    if not _ENV_KEY_RE.fullmatch(key or ""):
         raise ValueError(f"vault: invalid key name '{key}' (want [A-Za-z_][A-Za-z0-9_]*)")
     if not value:
         raise ValueError("vault: refusing to store an empty value")
@@ -584,7 +639,7 @@ def delete_vault_key(key: str) -> None:
     enforces — not loosened here), and RuntimeError when the Keychain delete
     fails for any reason other than the item already being absent.
     """
-    if not _ENV_KEY_RE.match(key or ""):
+    if not _ENV_KEY_RE.fullmatch(key or ""):
         raise ValueError(f"vault: invalid key name '{key}' (want [A-Za-z_][A-Za-z0-9_]*)")
     _delete_from_keychain(key)
 
@@ -620,6 +675,8 @@ def intercept_vault_commands(text: str) -> InterceptResult:
         if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
             return _refused(grammar.EMPTY)
+        if not _ENV_KEY_RE.fullmatch(key):
+            return _refused(grammar.NOT_A_NAME)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
         # same: the scanner may have missed it.
         if not is_quoted:
@@ -670,17 +727,18 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # A classifier miss is no proof of prose (#2074), so this fails closed.
                 return _refused(grammar.UNRECOGNISED)
         try:
-            saved = _store_in_keychain(key, value)
+            _create_in_keychain(key, value)
             stored.append(key)
-            overtook = f" {grammar.OVERTOOK}" if saved.overtook else ""
-            return f"vault set {key} {grammar.STORED}{overtook}"
-        except IndexNotWritten:
-            stored.append(key)
-            return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
+            return f"vault set {key} {grammar.STORED}"
+        except NotCreated as e:
+            return _failed(e.answer)
         except StateUnknown:
             unsure.append(shown)
             print(f"  [vault] not certain whether stored: {shown}", flush=True)
             return f"vault set {shown} {grammar.UNCERTAIN}"
+        except IndexNotWritten:
+            stored.append(key)
+            return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
         except ValueRefused as e:
             return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
         except (NotWritten, VaultBusy):

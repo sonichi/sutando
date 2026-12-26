@@ -163,7 +163,7 @@ class EveryBridge(unittest.TestCase):
             for case, text in REFUSED.items():
                 with self.subTest(bridge=name, case=case):
                     task = self.nothing_left(name, Message(f"first line\n{text}\nzqlast line"), ["first line"])
-                    self.assertTrue(grammar.UNREADABLE in task or grammar.UNRECOGNISED in task, task)
+                    self.assertTrue(any(said in task for said in (grammar.UNREADABLE, grammar.UNRECOGNISED, grammar.NOT_A_NAME)), task)
         self.assertEqual([p.name for p in chat.STORE.glob("item.*")], [])
 
     def test_the_same_from_someone_who_is_not_the_owner(self):
@@ -219,7 +219,7 @@ class EveryBridge(unittest.TestCase):
 
     def test_a_busy_store_loses_only_the_value(self):
         import vault_intercept
-        with patch.object(vault_intercept, "_store_in_keychain", side_effect=vault_intercept.VaultBusy("zq")):
+        with patch.object(vault_intercept, "_create_in_keychain", side_effect=vault_intercept.VaultBusy("zq")):
             for name in chat.BRIDGES:
                 self.nothing_left(name, Message('vault set KEY "zqmy pass"\nAlso call Bob at 3'),
                                   ["nothing was written", "Also call Bob at 3"])
@@ -259,7 +259,7 @@ class EveryBridge(unittest.TestCase):
     def test_any_other_failure_leaves_nothing_either(self):
         import vault_intercept
         for error in (UnicodeError("zq"), KeyError("zq"), RuntimeError("zq")):
-            with patch.object(vault_intercept, "_store_in_keychain", side_effect=error):
+            with patch.object(vault_intercept, "_create_in_keychain", side_effect=error):
                 for name in chat.BRIDGES:
                     self.nothing_left(name, Message('vault set KEY "zqmy pass"'), ["VAULT-STORE-FAILED"])
 
@@ -285,7 +285,7 @@ class Grammar(unittest.TestCase):
     def test_cleaning_a_cleaned_text_changes_nothing(self):
         import vault_intercept
         for text in [*REFUSED.values(), 'vault set K "a b"\nand more', "vault set KEY unknownvalue1", 'vault set K ""']:
-            with patch.object(vault_intercept, "_store_in_keychain"):
+            with patch.object(vault_intercept, "_create_in_keychain"):
                 handled = vault_intercept.intercept_vault_commands(text)
                 again = vault_intercept.intercept_vault_commands(handled.text)
             self.assertEqual((again.text, again.stored, again.failed), (handled.text, [], []), text)

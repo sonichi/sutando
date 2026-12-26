@@ -6,6 +6,8 @@ Subcommands:
   get KEY                 Print the value for KEY
   set KEY                 Store a value for KEY, read from stdin (not argv —
                           keeps the secret out of `ps`/shell history)
+  check KEY               Say whether the Keychain holds KEY, never its value (exit 0
+                          when it does, 1 when it does not, 2 when it cannot say)
   delete KEY              Remove KEY (Keychain item + manifest entry). Idempotent:
                           deleting an absent key is success (exit 0)
   env KEY [KEY...] -- CMD Run CMD with vault keys injected as environment variables
@@ -27,7 +29,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from quiet_args import unsaid, why
-from vault_intercept import OVERTOOK_NOTE, delete_vault_key, get_vault_key, list_vault_keys, set_vault_key
+from vault_intercept import OVERTOOK_NOTE, delete_vault_key, get_vault_key, list_vault_keys, set_vault_key, vault_key_present
 
 
 def cmd_list() -> None:
@@ -63,6 +65,16 @@ def cmd_set(key: str) -> None:
     print(f"stored '{key}'")
     if getattr(saved, "overtook", False) is True:
         print(f"note: {OVERTOOK_NOTE}", file=sys.stderr)
+
+
+def cmd_check(key: str) -> None:
+    try:
+        there = vault_key_present(key)
+    except RuntimeError:
+        print("the Keychain gave no answer", file=sys.stderr)
+        sys.exit(2)
+    print("it is in the Keychain" if there else "it is not in the Keychain")
+    sys.exit(0 if there else 1)
 
 
 def cmd_delete(key: str) -> None:
@@ -139,6 +151,12 @@ def main() -> None:
             sys.exit(1)
         cmd_set(args[1])
 
+    elif sub == "check":
+        if len(args) < 2:
+            print("vault check: missing KEY", file=sys.stderr)
+            sys.exit(2)
+        cmd_check(args[1])
+
     elif sub == "delete":
         if len(args) < 2:
             print("vault delete: missing KEY", file=sys.stderr)
@@ -156,7 +174,7 @@ def main() -> None:
 
     else:
         print("vault: unknown subcommand", file=sys.stderr)      # not the word: it may be the secret
-        print("Usage: vault.py list | get KEY | set KEY | delete KEY | env KEY... -- CMD", file=sys.stderr)
+        print("Usage: vault.py list | get KEY | set KEY | check KEY | delete KEY | env KEY... -- CMD", file=sys.stderr)
         sys.exit(1)
 
 
