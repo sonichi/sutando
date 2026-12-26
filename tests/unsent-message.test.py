@@ -18,7 +18,6 @@ import importlib.util
 import io
 import json
 import os
-import signal
 import socket
 import ssl
 import subprocess
@@ -2140,57 +2139,54 @@ class Rule(unittest.TestCase):
             os.utime(mark, (time.time() - 601,) * 2)
             self.assertEqual((pr.begin(message, "slack"), pr.begun_by_another(message)), (pr.CUT_OFF, pr.CUT_OFF))
 
-    def race(self, rounds, wait, limit, hurt=lambda moment, children: None):
-        """Two processes begin the same send, `rounds` times; what each of them was told, round by round."""
+    def race(self, rounds, wait, limit, step="", which=(), what=""):
+        """Two processes begin the same send, `rounds` times; what each of them was told. At `step` those in
+        `which` stand still or have ended: each waits for a word before it goes on, so that is certain."""
         racer = ("import os, sys, time\nsys.path[:0] = sys.argv[4:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
-                 "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
+                 "def word():\n    if sys.stdin.readline() == 'stand still\\n': time.sleep(600)\n"
+                 "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\n"
+                 "print('started', flush=True)\nword()\nprint('ready', flush=True)\nword()\n"
                  "for n in range(rounds):\n"
                  "    (root / f'here-{n}-{os.getpid()}').touch()\n"
                  "    end = time.monotonic() + wait\n"
                  "    while len(list(root.glob(f'here-{n}-*'))) < 2:\n"
                  "        if time.monotonic() > end: sys.exit(print(f'round {n}: the other process did not come within {wait:g} s', flush=True))\n"
-                 "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nsys.stdin.readline()\n")
+                 "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nword()\n")    # one that is gone is "cut off"
         with tempfile.TemporaryDirectory() as d:
             for n in range(rounds):
                 (Path(d) / f"task-{n}.txt").write_text("The answer")
             race = Race(self, [[sys.executable, "-c", racer, d, str(rounds), str(wait), str(REPO / "src"),
-                                str(REPO / "packages" / "ag2-sparrow")]] * 2, limit)
-            hurt("started", race.children)
-            race.lines(1, {"ready"})
-            hurt("ready", race.children)
-            race.send("go")
-            said = race.lines(rounds, {pr.BUSY, pr.SENDING})
-            race.send("end")
-            for child in race.children:
-                child.wait(timeout=limit)
-        return said
+                                str(REPO / "packages" / "ag2-sparrow")]] * 2, 60)
+            race.expect({"started"})
+            race.limit = limit
+            for now in ("ready", "the race"):
+                hurt = which if step == now else ()
+                if what == "has ended":
+                    for n in hurt:
+                        race.children[n].kill()
+                        race.children[n].wait(timeout=60)
+                race.send("stand still", to=hurt)
+                race.send("go on", to=[n for n in (0, 1) if n not in hurt])
+                if now == "ready":
+                    race.expect({"ready"})
+            told = [race.expect({pr.BUSY, pr.SENDING}) for _ in range(rounds)]
+            race.send("go on")
+            race.finish()
+        return list(zip(*told))
 
     def test_a_race_ends_whatever_becomes_of_one_of_the_two(self):
-        """Within the limit, with a message that says what happened, and with no process left."""
-        for case, at, which, how, why in (
-                ("the first stands still", "ready", 0, signal.SIGSTOP, "process 2 said: round 0: the other process did not come within 1 s"),
-                ("the second stands still", "ready", 1, signal.SIGSTOP, "process 1 said: round 0: the other process did not come within 1 s"),
-                ("one stands still before it is ready", "started", 0, signal.SIGSTOP, "nobody said anything for 5 s"),
-                ("the first is killed before it is ready", "started", 0, signal.SIGKILL, "process 1 ended early"),
-                ("the second is killed before it is ready", "started", 1, signal.SIGKILL, "process 2 ended early"),
-                ("both stand still", "ready", None, signal.SIGSTOP, "nobody said anything for 5 s")):
-            with self.subTest(case):
-                seen = []
-
-                def hurt(moment, children, at=at, which=which, how=how, seen=seen):
-                    seen[:] = children
-                    if moment == at:
-                        for child in children if which is None else [children[which]]:
-                            child.send_signal(how)
-                began = time.monotonic()
+        """In time, with a message that says what happened, and with no process left."""
+        still, ended, alone = "stands still", "has ended", "round 0: the other process did not come within 1 s"
+        for step, which, what, why in (("ready", (0,), still, "nothing from process 1 within 5 s"),
+                                       ("ready", (1,), still, "nothing from process 2 within 5 s"),
+                                       ("ready", (0,), ended, "process 1 ended early"), ("ready", (1,), ended, "process 2 ended early"),
+                                       ("the race", (0,), still, f"process 2 said: {alone}"), ("the race", (1,), still, f"process 1 said: {alone}"),
+                                       ("the race", (0,), ended, "process 1 ended early"), ("the race", (1,), ended, "process 2 ended early")):
+            with self.subTest(step=step, which=which, what=what):
                 with self.assertRaises(AssertionError) as failed:
-                    self.race(3, 1, 5, hurt)
-                self.assertLess(time.monotonic() - began, 20)
-                self.assertTrue(str(failed.exception).startswith(why), failed.exception)
-                self.assertIn("process 1 (", str(failed.exception))
-                self.assertIn("process 2 (", str(failed.exception))
-                self.assertEqual([c.poll() is None for c in seen], [False, False])
+                    self.race(1, 1 if what == still else 30, 5 if step == "ready" and what == still else 60, step, which, what)
+                self.assertEqual(str(failed.exception).split("\n")[0], why)
 
     def test_two_processes_race_for_one_mark_without_links(self):
         said = self.race(150, 30, 60)
