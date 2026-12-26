@@ -23,6 +23,7 @@ from typing import Callable, Optional
 
 from . import agent_triggers, local_task_protocol
 from .task_attempts import CONTROL_SOURCE
+from .vault_set_grammar import redact_vault_commands
 
 KEPT, KEPT_S = 500, 14 * 24 * 3600
 LINES = 20
@@ -73,7 +74,8 @@ def handling(headers: dict) -> str:
 
 
 def _clean(value, most: int) -> str:
-    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value or "")).split())[:most]
+    """One line of a header; a name can be anybody's words, so a `vault set` in it goes too."""
+    return redact_vault_commands(" ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value or "")).split()))[:most]
 
 
 def _load(record: Path) -> dict:

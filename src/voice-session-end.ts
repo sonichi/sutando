@@ -7,6 +7,7 @@
  */
 import type { ConversationItem, VoiceSessionConfig } from 'bodhi-realtime-agent';
 import type { VoiceSessionOrigin } from './task-bridge.js';
+import { renderItems } from './voice-conversation-summary.js';
 
 type Pipeline = NonNullable<VoiceSessionConfig['postSessionPipeline']>;
 type DispatchInput = Parameters<Pipeline['dispatch']>[0];
@@ -55,10 +56,7 @@ export function sessionEndTask(s: EndedSession, instruction: string = DEFAULT_CA
 		`${new Date(s.startedAt).toISOString()} to ${new Date(s.endedAt).toISOString()}, about ${mins} min, ` +
 		`${s.turnCount} turns, ${s.toolCallCount} tool calls. Read the spoken lines below. ` +
 		instruction;
-	let transcript = s.items
-		.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim())
-		.map((i) => `${i.role}: ${i.content.replace(/\s+/g, ' ').trim()}`)
-		.join('\n');
+	let transcript = renderItems(s.items);
 	if (transcript.length > SESSION_END_MAX_CHARS)
 		transcript = `[… ${transcript.length - SESSION_END_MAX_CHARS} earlier characters]\n${transcript.slice(-SESSION_END_MAX_CHARS)}`;
 	return { summary, transcript };
