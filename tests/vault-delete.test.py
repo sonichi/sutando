@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 # src/ on path for vault_intercept.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import vault_intercept
+from _helpers import fake_security
 
 # secret-vault.py is hyphenated — load via importlib and register as "vault"
 # so patch("vault.*") strings resolve (same trick as vault-skill.test.py).
@@ -32,34 +33,6 @@ _spec = importlib.util.spec_from_file_location("vault", _SV_PATH)
 vault_cli = importlib.util.module_from_spec(_spec)
 sys.modules["vault"] = vault_cli
 _spec.loader.exec_module(vault_cli)
-
-
-def _fake_security(keychain: dict):
-    """A stand-in for `subprocess.run(["security", ...])` backed by `keychain`.
-
-    Implements the three verbs the vault touches — add/find/delete
-    generic-password — so a set→delete round trip is observable end-to-end
-    without a real Keychain. `delete` of an absent item returns non-zero
-    (errSecItemNotFound, 44), exactly as the real `security` does; that is the
-    case delete_vault_key must treat as idempotent success.
-    """
-    def _run(cmd, **kw):
-        verb = cmd[1] if len(cmd) > 1 else ""
-        key = cmd[cmd.index("-s") + 1] if "-s" in cmd else None
-        if verb == "add-generic-password":
-            keychain[key] = cmd[cmd.index("-w") + 1]
-            return MagicMock(returncode=0, stdout=b"", stderr=b"")
-        if verb == "find-generic-password":
-            if key in keychain:
-                return MagicMock(returncode=0, stdout=(keychain[key] + "\n").encode(), stderr=b"")
-            return MagicMock(returncode=44, stdout=b"", stderr=b"not found")
-        if verb == "delete-generic-password":
-            if key in keychain:
-                del keychain[key]
-                return MagicMock(returncode=0, stdout=b"", stderr=b"")
-            return MagicMock(returncode=44, stdout=b"", stderr=b"not found")
-        return MagicMock(returncode=0, stdout=b"", stderr=b"")
-    return _run
 
 
 class _FakeVaultBase(unittest.TestCase):
@@ -74,7 +47,7 @@ class _FakeVaultBase(unittest.TestCase):
             patch.object(vault_intercept, "_manifest_path", return_value=fake_manifest),
             # _read_manifest consults the legacy path directly, so redirect it too.
             patch.object(vault_intercept, "_LEGACY_MANIFEST_PATH", fake_manifest),
-            patch("vault_intercept.subprocess.run", side_effect=_fake_security(self.keychain)),
+            patch("vault_intercept.subprocess.run", side_effect=fake_security.run(self.keychain)),
         ]
         for p in self._patches:
             p.start()

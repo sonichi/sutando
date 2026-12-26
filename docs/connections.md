@@ -417,9 +417,11 @@ failure (the Keychain write landed but the vault manifest did not, or the record
 is reconciled by **reading the key back** while the same hold of the record lock is kept (a writer
 that would commit meanwhile waits), compared by digest and never logged.
 
-The vault has **one writer transaction**, `vault_intercept.writer_lock`: a cross-process lock on
-`writer.lock` beside the canonical manifest (`state/secret-vault/`), re-entrant within the thread
-that holds it. Every vault write runs inside it, Keychain and manifest alike: `set_vault_key`,
+The vault has **one writer transaction**, `vault_intercept.writer_lock`: two cross-process locks,
+re-entrant within the thread that holds them and always taken in this order: `writer.lock` beside the
+canonical manifest (`state/secret-vault/`), the only one older versions take, then the Mac user's
+`~/.sutando-secret-vault/writer.lock`, because the Keychain is one per user and a workspace is not. An
+older version is kept out in its own workspace only, until it is updated. Every vault write runs inside it, Keychain and manifest alike: `set_vault_key`,
 `delete_vault_key`, chat interception (`vault set` in a message) and the secret-vault CLI all reach
 the same locked writer. Before it stops the bridge, `update_token` probes the lock, waiting at
 most 2 s so a chat interception's brief write is absorbed: a lock still held after that refuses the
@@ -441,12 +443,27 @@ the manifest follows what the Keychain holds: a write that took effect anyway is
 registered, a delete dropped) and succeeds; one that did not fails with `vault_keychain_timeout`,
 nothing changed; a read-back that also fails is `vault_keychain_state_unknown`, the manifest
 unchanged (a delete's entry is kept, so no secret is stranded; an `add` that saw it also deletes
-the key it may have stored). The lock is released either way. `_WRITER_LOCK_WAIT_S` (65 s) is
+the key it may have stored). The lock is released either way. `_WRITER_LOCK_WAIT_S` (95 s) is
 derived from those bounds to exceed the longest legitimate hold, an `update_token` that stores,
-fails and restores: two writes each with a read-back plus three reads (55 s), plus 10 s margin.
+fails and restores: two stores (each a write, its read-back and a read of the fingerprint key), that
+key made once, plus three reads (85 s), plus 10 s margin.
 The bridge stop is outside the lock, so it does not count. Through `connections` both surface as `vault_unavailable` (HTTP 503), the
 message naming the code; only a leading `vault_*` code is passed through from the vault's error,
 never its free text, so no Keychain output or secret reaches the message.
+
+**Replacing one save.** Each save writes a random `save_id` into its index entry (`vault_save_id(name)`
+reads it; an entry from an older version has none) and a fingerprint of the value: an HMAC bound to that
+name and id, whose key is a Keychain item of its own (account `sutando-vault-index`), so the index alone
+helps nobody guess a value. `replace_if(name, expected_id, new_value)` replaces only while the entry has
+that id **and** the Keychain still holds what that save wrote, in one hold of the lock; otherwise it fails
+with `vault_changed` and writes nothing. An entry with no id or no fingerprint is refused until it is saved
+again. `set_vault_key` still replaces whatever is there; its result's `overtook` (and the chat and CLI
+replies) say when another write of the key in this workspace landed while it waited.
+
+**The value travels on stdin**, as one `security -i` line (`src/keychain_stdin.py`), never as an argument.
+That line holds 4,000 bytes: about 3.9 KB of printable ASCII, or about 1.9 KB of anything with a newline,
+tab or non-ASCII character, which goes as hex. A longer value is refused with `vault_value_refused` and its
+sizes; there is no fallback to an argument.
 
 The lock lives beside the manifest of the **configured** workspace (`resolve_workspace`), not
 the `workspace=` a `connections` call is given: the record and the vault lock can sit in different

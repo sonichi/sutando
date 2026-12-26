@@ -27,7 +27,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from quiet_args import unsaid, why
-from vault_intercept import delete_vault_key, get_vault_key, list_vault_keys, set_vault_key
+from vault_intercept import OVERTOOK_NOTE, delete_vault_key, get_vault_key, list_vault_keys, set_vault_key
 
 
 def cmd_list() -> None:
@@ -56,11 +56,13 @@ def cmd_set(key: str) -> None:
     if value.endswith("\n"):
         value = value[:-1]
     try:
-        set_vault_key(key, value)
+        saved = set_vault_key(key, value)
     except (ValueError, RuntimeError) as e:
         print(unsaid(e, key), file=sys.stderr)
         sys.exit(1)
     print(f"stored '{key}'")
+    if getattr(saved, "overtook", False) is True:
+        print(f"note: {OVERTOOK_NOTE}", file=sys.stderr)
 
 
 def cmd_delete(key: str) -> None:

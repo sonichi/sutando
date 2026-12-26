@@ -10,6 +10,7 @@ The vault, the gateway probe and the process spawn are fakes handed in.
 
 Run: python3 tests/connections.test.py
 """
+from _helpers import fake_security
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 # Before anything reads the environment: no outer credential selector survives.
@@ -4528,13 +4529,14 @@ class Keychain:
         self.items, self.fail_add_after, self.fail_find = dict(items), None, False
         self.adds = 0
 
-    def __call__(self, argv, capture_output=True, timeout=None, **kw):
-        verb, key = argv[1], argv[argv.index("-s") + 1]
+    def __call__(self, argv, capture_output=True, timeout=None, input=None, **kw):
+        words = fake_security.command(argv, input)
+        verb, key = words[0], fake_security.opt(words, "-s")
         if verb == "add-generic-password":
             self.adds += 1
             if self.fail_add_after is not None and self.adds > self.fail_add_after:
                 return subprocess.CompletedProcess(argv, 1, b"", b"locked")
-            self.items[key] = argv[argv.index("-w") + 1]
+            self.items[key] = fake_security.secret_of(words).decode()
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if verb == "find-generic-password":
             if self.fail_find:
@@ -5055,6 +5057,7 @@ class ZombieProbeFailures(unittest.TestCase):
 
 
 FAKE_SECURITY = r"""#!/usr/bin/env bash
+[ "$1" = -i ] && { IFS= read -r line; eval "set -- $line"; }
 verb="$1"; shift; key=""; value=""
 while [ $# -gt 0 ]; do case "$1" in -s) key="$2"; shift 2;; -w) if [ "$verb" = add-generic-password ]; then value="$2"; shift 2; else shift; fi;; *) shift;; esac; done
 case "$verb" in
@@ -5328,6 +5331,7 @@ class VaultWriterBusy(Base):
             (bindir / flag).write_text("")
         stub = bindir / "security"
         stub.write_text(f"""#!/bin/sh
+[ "$1" = -i ] && {{ IFS= read -r line; eval "set -- $line"; }}
 D='{bindir}'; verb="$1"; shift; v=""
 while [ $# -gt 0 ]; do [ "$1" = "-w" ] && [ "$verb" = add-generic-password ] && v="$2"; shift; done
 case "$verb" in

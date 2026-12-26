@@ -25,6 +25,7 @@ STUB
 # Stub Keychain so import-env's vault copy never reaches the host's.
 cat > "$TMP/bin/security" <<'SEC'
 #!/usr/bin/env bash
+[ "$1" = -i ] && { IFS= read -r line; eval "set -- $line"; }
 verb="$1"; shift; key=""; value=""
 while [ $# -gt 0 ]; do case "$1" in -s) key="$2"; shift 2;; -w) [ "$verb" = add-generic-password ] && { value="$2"; shift 2; } || shift;; *) shift;; esac; done
 case "$verb" in
