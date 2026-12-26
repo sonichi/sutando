@@ -170,6 +170,16 @@ RESET_WINDOWS = ("seven_day", "five_hour")
 
 
 
+def _project_or_none(rec, now: float):
+    """quota_status.project of one account's record; None for a record it cannot read, so that one damaged record
+    leaves every other account's answer as it is."""
+    import quota_status
+    try:
+        return quota_status.project(rec, now)
+    except Exception:  # noqa: BLE001 - one damaged record
+        return None
+
+
 def quota_resets(ws: Path, keys: list, now: float, guessed=None) -> tuple:
     """({key: its next reset}, {key: refused or used up until}) for the saved sign-ins `keys`, from the
     entry the quota record keeps for each login (the key is that login's digest). A refusal the record holds,
@@ -180,7 +190,7 @@ def quota_resets(ws: Path, keys: list, now: float, guessed=None) -> tuple:
         from workspace_default import status_read_path
         payload = quota_record.read(status_read_path(quota_record.QUOTA_FILE, ws))
         seats = {k: quota_status.record_for_seat(payload, k) for k in keys}
-        blocks = {k: quota_status.project(r, now) for k, r in seats.items()}
+        blocks = {k: _project_or_none(r, now) for k, r in seats.items()}
     except Exception:  # noqa: BLE001 - no reading: the order without it
         return {}, {}
     soonest, full = {}, {}

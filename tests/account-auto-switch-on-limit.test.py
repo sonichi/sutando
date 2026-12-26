@@ -1144,6 +1144,47 @@ class NearestReset(Base):
         with mock.patch.object(self, "run_limit", lambda now=T0: real(now=now, reset_at=now - 60)):
             self.assertEqual(self._simulate("AB", (20, 3 * 3600), False, {"B"}, True), 1)
 
+    def test_an_unreadable_quota_file_leaves_the_floor_from_the_limit_and_the_switch_still_runs(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self._stored("A", week=96.0, five=self.A5)
+        with mock.patch.object(qr, "read", side_effect=OSError("unreadable")):
+            out = self.run_limit(now=self.L)
+        self.assertEqual(out["status"], ls.SWITCHED)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.CAP, "five hours: no figure was readable")
+
+    def test_a_hand_switch_succeeds_and_reports_success_when_dropping_the_hold_fails(self):
+        self._limit(five=self.A5)                                  # A is held; the core is on B
+        with mock.patch.object(signins, "_switch", return_value=(True, "Switched.")), \
+                mock.patch.object(ls, "release", side_effect=OSError("ledger unwritable")):
+            ok, words = signins.switch(self.ws, self.cfg, key("A"), key("B"), by=signins.signin_moves.TAP)
+        self.assertEqual((ok, words), (True, "Switched."))
+        self.assertIn(key("A"), ls.limited(self.ws, self.L + 120), "the hold simply ends by itself")
+
+    def test_one_damaged_record_in_quota_resets_leaves_the_other_accounts_holds_as_they_are(self):
+        import quota_status as qs
+        self.save("A", "B", "C")
+        self._stored("B", week=96.0, five=self.A5, refused=self.L - 200)
+        self._stored("C", week=96.0, five=self.A5, refused=self.L - 300)
+        real = qs.hold_end
+
+        def damaged_for_b(at, *args):                    # B's refusal is the one at L - 200
+            if at == self.L - 200:
+                raise TypeError("damaged")
+            return real(at, *args)
+        with mock.patch.object(qs, "hold_end", side_effect=damaged_for_b):
+            full = ls.quota_resets(self.ws, [key("B"), key("C")], self.L + 120)[1]
+        self.assertEqual(full[key("C")], self.WEEK5, "C as it was")
+        self.assertEqual(full[key("B")], self.L - 200 + 18000, "B: the floor from its own refusal")
+    def test_a_record_that_makes_the_report_view_raise_ends_as_the_floor_and_the_stored_week(self):
+        import quota_status as qs
+        L, WK = T0, T0 + 5 * 86400
+        figs = {"five": None, "week": {"used_pct": 96.0, "resets_at": WK, "at": L - 600}, "fresh": None}
+        with mock.patch.object(qs, "_report_view", side_effect=TypeError("damaged")):
+            self.assertEqual(qs.hold_end(L, figs, {"anything": 1}, L + 60, 95.0, 18000.0), (WK, False))
+            room = dict(figs, week={"used_pct": 60.0, "resets_at": WK, "at": L - 600})
+            self.assertEqual(qs.hold_end(L, room, {"anything": 1}, L + 60, 95.0, 18000.0), (L + 18000, True))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
