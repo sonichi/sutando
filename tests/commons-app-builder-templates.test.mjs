@@ -1950,7 +1950,7 @@ for (const tpl of ['research-desk', 'task-board']) {
 
 // Allowed, but the list cannot be read: the page says so, never "no agent", and opening the list asks again.
 for (const [tpl, list, help] of [['task-board', 'who', 'who-help'], ['research-desk', 'agent', 'ask-help']]) {
-  for (const [how, bad] of [['rejects', () => { throw new Error('your agents could not be read'); }],
+  for (const [how, bad] of [['rejects', () => { throw new Error('asking an agent is not available here'); }],
     ['answers-a-refusal', () => ({ ok: false, reason: 'your agents could not be read' })]]) {
     let answer = bad;
     const b = fakeMulti({ dbs: tpl === 'research-desk' ? deskDbs() : boardDbs(), primary: 'd1', agents: (c) => answer(c) });
@@ -1968,13 +1968,13 @@ for (const [tpl, list, help] of [['task-board', 'who', 'who-help'], ['research-d
     await settle(20);
     const read = words();
     check(`${tpl}/agents-unread-${how}`, () => {
-      assert.match(failed, /Your agents could not be read.*Open the list to try again/);
+      assert.match(failed, /Your agents could not be listed.*may not be available here yet; open the list to try again/);
       assert.doesNotMatch(failed, /You have no agent/);
-      assert.doesNotMatch(none, /could not be read/);
-      assert.doesNotMatch(read, /could not be read|You have no agent/);
+      assert.doesNotMatch(none, /could not be listed/);
+      assert.doesNotMatch(read, /could not be listed|You have no agent/);
       assert.equal(r.byId.get(list).options.length, tpl === 'task-board' ? 3 : 2);
       if (tpl === 'research-desk') {
-        assert.deepEqual(picked, ['Your agents could not be read']);
+        assert.deepEqual(picked, ['Your agents could not be listed']);
         assert.match(none, /You have no agent of your own/);
       }
     });
