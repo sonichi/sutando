@@ -579,7 +579,7 @@ class TestRedactVaultCommands(unittest.TestCase):
 
     def test_vault_set_redacted(self):
         result = redact_vault_commands("vault set SECRET mysecret")
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
         self.assertNotIn("mysecret", result)
 
     def test_does_not_call_subprocess(self):
@@ -590,14 +590,14 @@ class TestRedactVaultCommands(unittest.TestCase):
     def test_multiple_commands_redacted(self):
         msg = "vault set A x\nvault set B y"
         result = redact_vault_commands(msg)
-        self.assertEqual(result, "vault set A [vault: non-owner tier — ignored]")
+        self.assertEqual(result, "vault set A [vault: non-owner tier — ignored, with everything after it]")
         self.assertNotIn(" x", result)
         self.assertNotIn(" y", result)
 
     def test_quoted_value_redacted(self):
         result = redact_vault_commands('vault set KEY "secret value"')
         self.assertNotIn("secret", result)
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
 
 
 class TestErrorHandling(unittest.TestCase):
