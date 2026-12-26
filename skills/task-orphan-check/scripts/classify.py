@@ -50,7 +50,8 @@ Verdicts (first match wins):
                   Fail toward recovery: a spurious DM line is cheap, a wrong
                   archive loses the owner's import.
   fresh           younger than the age line — 300 s for any task, 1800 s for
-                  an import task whose run has not started.
+                  an import task whose run has not started. Also the message
+                  bridge's own note on closed messages, at any age.
   orphan          no marker and past the age line: step 3 applies.
 
 Identity rule (review of #4177, qingyun-wu + john-the-dev): status.json is one
@@ -259,6 +260,13 @@ def request_preview(text: str, limit: int = 100) -> str:
     return neutralize_markers(first)[:limit]
 
 
+def is_bridge_note(headers, task_id: str) -> bool:
+    """The bridge's own note naming the messages the server closed (ag2-sparrow closed_unread.py). It is written for the
+    session that starts after a long outage, so its age says nothing about it."""
+    return (task_id.startswith("task-closed-") and (headers.get("source") or "").strip() == "relay-control"
+            and (headers.get("interaction_type") or "").strip() == "system_event")
+
+
 def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
     text = path.read_text(errors="replace")
     # Shape-union parser: this pass classifies files from every writer and
@@ -309,6 +317,11 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
                    reason=f"router sentinel held by worker {holder} (deliveries/{holder}/); the "
                           "task is that worker's to answer — left in tasks/, never archived, "
                           "never listed in the recovery DM")
+        return row
+
+    if is_bridge_note(headers, task_id):
+        row.update(verdict="fresh",
+                   reason="the message bridge's note on closed messages: it waits for the core to run again, whatever its age")
         return row
 
     intent = import_intent(headers, parsed.body)

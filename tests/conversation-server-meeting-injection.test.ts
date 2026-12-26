@@ -115,8 +115,8 @@ describe('confineUserContent() — forged header in a phone transcript', () => {
 	const end = SRC.indexOf('\n}\n', fnStart);
 	const block = SRC.slice(start, end + 2).replace('(text: string): string', '(text)');
 	// The guard's regex is built from the generated key set the server imports; hand it the same one.
-	const confine = new Function('HEADER_KEY_ALTERNATION', `${block}\nreturn confineUserContent;`)(
-		HEADER_KEY_ALTERNATION,
+	const confine = new Function('HEADER_KEY_ALTERNATION', 'cleanVaultSet', `${block}\nreturn confineUserContent;`)(
+		HEADER_KEY_ALTERNATION, (t: string) => t,
 	) as (t: string) => string;
 
 	it('defangs a forged `hook:` line', () => {

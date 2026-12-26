@@ -69,6 +69,12 @@ Gateway task results retain the existing recovery, suppression, and retry behavi
 - All requests carry `Authorization: Bearer <REMOTE_TASK_TOKEN>`.
 - Request/response bodies are JSON.
 - The protocol is versioned under the `/v1` path prefix.
+- **The bridge's requests stay on the relay's host.** A redirect is followed only for a read, and only to the same host
+  (name and port; the scheme's own port may be left out) over https. Any other one is the answer itself, and its target
+  is never asked. A relay that moves to another host needs a new `REMOTE_TASK_URL`.
+- **A redirect of something sent is unclear, never a refusal.** Whoever is in front of the relay may have answered, so
+  it does not say whether the relay has it. A result is sent again under its task id, like after a 5xx; a file of it
+  is sent once, and the result says that it may have been sent; a message goes on as after any unclear answer.
 
 ## Endpoints
 
@@ -627,7 +633,12 @@ part is dropped, and beats without it for the next hour. Examples:
   also stops the core. A stop names the local run it is for, so it never stops a later run. The other
   two, from a beat or an ack, withdraw the task file if the core has not
   taken it up (no turn row newer than the file), and otherwise stop the core; the log names the
-  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. `task_cancelled` is a **cooperative Stop**: the core gets one
+  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. An untaken task that is closed for any reason but the few that lose nothing
+  (`closed_unread.NOT_LOST`) is a lost message: before its file goes it is recorded in this bridge's own
+  `state/closed-unread<suffix>.json` (task id, room, sender, time received, reason, level; never the text), and a
+  local note, `task-closed-<ms>-<hex>.txt` (`source: relay-control`, no room, its result retired like a control
+  task's), names it to the agent, or to the worker that held it, and says what its level allows. A written note is
+  never changed: later losses go into the next one. With no record written the file stays for ten minutes at most. `task_cancelled` is a **cooperative Stop**: the core gets one
   `CANCEL_INSTRUCTION` task (`source: relay-control`, whose result is retired locally and never
   posted), and nothing is fenced. Once the core has handled that control task, a result it wrote
   for the task is posted normally and no cancel-ack is sent; with no result, or one with nothing to
@@ -1180,10 +1191,17 @@ again, and no read the bridge may use returns a mark it could put into the event
   - the 403 `{"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": false,
     "reason": "send_not_allowed"}`: given up as not delivered at once, since a join changes nothing;
   - the 400 with `reason: room_upgraded`, given before the send.
-- **The five minutes hold for every repeat of a send without an outcome.** A still-open line, whose loss would leave
+- **The five minutes hold for every repeat of a message without an outcome.** A still-open line, whose loss would leave
   somebody waiting, is repeated after any uncertain answer, but only so long. They are checked when the item is claimed
   and again right before the request, so a sleep in between counts. An item that an older version already tried
   (it has no `refusals`) counts from its first try, since what those tries met is not known.
+  Cards don't keep to them: a decision card is repeated under its key until it is posted, a question from the
+  human-action bridge until it is posted or no longer open, an agent card for up to ten minutes. If the homeserver has forgotten the key
+  by then (after about 30 minutes, or its restart) and the first one had landed, a second card appears.
+- **A redirect answers the post, and its target is never asked.** That holds for messages, private reviews, decision
+  cards, questions from the human-action bridge and agent cards, and for changes of them (`_post_room_op`). What a target answers says nothing about the post.
+  A redirected card is sent again under its own key like one whose connection was cut: a new decision card or a change
+  of one with the bridge's own backoff, a question with the next pass, an agent card with growing pauses until it ends as `unsure`.
 - **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
   reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
   would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)
