@@ -1493,7 +1493,7 @@ export function startContextDropWatcher(onContextDrop: (content: string) => void
 	setInterval(() => {
 		if (existsSync(CONTEXT_DROP_FILE)) {
 			try {
-				const content = readFileSync(CONTEXT_DROP_FILE, 'utf-8').trim();
+				const content = cleanVaultSet(readFileSync(CONTEXT_DROP_FILE, 'utf-8').trim());
 				if (content) {
 					console.log(`${ts()} [TaskBridge] Context drop detected: ${content.slice(0, 100)}`);
 					// Always write a task for sutando-core (reliable path)

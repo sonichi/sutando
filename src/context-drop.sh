@@ -153,6 +153,12 @@ if [ -z "$SELECTED" ]; then
   exit 0
 fi
 
+# A vault command is removed before the text is written anywhere; what cannot be cleaned is withheld.
+. "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
+PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
+SELECTED=$(printf '%s' "$SELECTED" | ${PY:-false} "$WORKSPACE/src/task_body_guard.py" clean-vault 2>/dev/null) \
+  || SELECTED="[vault: this text could not be checked for a vault command, so it was withheld]"
+
 # Write to drop file with timestamp
 cat > "$DROP_FILE" << EOF
 timestamp: $TIMESTAMP

@@ -42,6 +42,47 @@ api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
 COMMAND = "python3 skills/secret-vault/secret-vault.py set KEY"
 
+# What a source holds when it puts a task together: the `task:` line itself, or the shared serializer.
+_WRITES = re.compile(r"""(?:["'`]|\\n|`n)task:(?: ?[$\\{]| [\w\[(%])|^[ \t]*task: ?(?:\{\w|\$)|\b(?:serialize_task_last|write_task_file)\(""", re.MULTILINE)
+# Shell, PowerShell and Swift have no `task: Type`, so there a line that opens so is the task's own.
+_WRITES_PLAIN = re.compile(_WRITES.pattern + r"|^[ \t]*task: ?[\w\\]", re.MULTILINE)
+_NOTE = re.compile(r"^[ \t]*(?:#|//|\*|/\*).*$|\"\"\"(?!\n[ \t]+id: )(?s:.*?)\"\"\"|\bdef \w+\(", re.MULTILINE)
+_CLEANS = re.compile(r"\b(?:confine_user_content|confineUserContent|clean_vault|cleanVaultSet|redact_vault_commands|confine)\(")
+NO_ONES_WORDS = {
+    "packages/ag2-sparrow/adapters/claude-code/drop-task.sh": "a developer's own test message, typed as an argument",
+    "packages/ag2-sparrow/ag2_sparrow/local_task_protocol.py": "the serializer; its callers are found by its name",
+    "src/local_task_protocol.py": "the serializer; its callers are found by its name",
+    "packages/ag2-sparrow/ag2_sparrow/task_attempts.py": "a fixed sentence with a task id",
+    "scripts/sutando_bench.py": "the benchmark's own prompts",
+    "scripts/task-watch-mod-witness.sh": "a fixed test sentence",
+    "src/Sutando/main.swift": "the menu-bar app's drop: cleaned in the change that follows this one",
+    "src/agent/graceful-restart.sh": "a fixed sentence with the reason the restart command was given",
+    "src/health-check.py": "the names and details of failed checks",
+    "src/inline-tools.ts": "a fixed sentence with a task id",
+    "src/task_workstreams.py": "a fixed sentence with a hash",
+    "src/web-client.ts": "a fixed sentence",
+}
+
+
+def task_writers(root):
+    """The source files under `root` that put a task file together, tests left out."""
+    found = set()
+    for folder in ("src", "skills", "packages", "scripts", "hooks"):
+        for path in (root / folder).rglob("*"):
+            name = path.relative_to(root).as_posix()
+            if path.suffix not in (".py", ".ts", ".mjs", ".js", ".sh", ".ps1", ".swift") or not path.is_file():
+                continue
+            if re.search(r"(?:^|/)(?:tests?|node_modules|dist|build)/|\.test\.|(?:^|/)test_", name):
+                continue
+            writes = _WRITES if path.suffix in (".py", ".ts", ".mjs", ".js") else _WRITES_PLAIN
+            if writes.search(_NOTE.sub("", path.read_text(encoding="utf-8", errors="replace"))):
+                found.add(name)
+    return found
+
+
+def cleans(source):
+    return bool(_CLEANS.search(_NOTE.sub("", source)))
+
 
 class EveryWriter(unittest.TestCase):
     @classmethod
@@ -115,14 +156,39 @@ class TheOnePlace(unittest.TestCase):
                                            capture_output=True).returncode, 0)
 
     def test_every_writer_of_a_task_goes_through_it(self):
-        """A new writer that takes someone's words must confine them, as these do."""
-        bridges = [f"src/{name}-bridge.py" for name in ("slack", "discord", "telegram")]
-        for path in ("src/agent-api.py", "src/github-webhook.py", *bridges):
-            self.assertIn("confine_user_content(", (REPO / path).read_text(), path)
+        """A file that writes a task is found by its source: it cleans the words, or is named above with a reason."""
+        found = task_writers(REPO)
+        for path in found - set(NO_ONES_WORDS):
+            self.assertTrue(cleans((REPO / path).read_text(encoding="utf-8")),
+                            f"{path} writes a task: pass the words through confine_user_content, or name it in NO_ONES_WORDS")
+        self.assertEqual(set(NO_ONES_WORDS) - found, set(), "named, but writes no task any more")
+        for path in ("src/runtime-api/tasks_view.py", "src/agent-api.py", "src/task-bridge.ts", "src/cron-runner.py",
+                     "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py"):
+            self.assertIn(path, found - set(NO_ONES_WORDS))
         for path in ("src/task-bridge.ts", "skills/phone-conversation/scripts/conversation-server.ts"):
             source = (REPO / path).read_text()
             body = source[source.index("function confineUserContent("):]
             self.assertIn("cleanVaultSet(", body[:body.index("\n}")], path)
+
+    def test_a_new_writer_that_does_not_clean_is_found(self):
+        writers = {
+            "src/new.py": 'path.write_text(f"id: {tid}\\ntask: {words}\\n")\n',
+            "src/new.ts": "writeFileSync(path, `id: ${id}\\ntask: ${words}\\n`);\n",
+            "src/block.py": 'BODY = f"""\\nid: {tid}\ntask: {words}\n"""\n',
+            "src/new.sh": 'cat > "$TASKS/$id.txt" <<EOF\nid: $id\ntask: $words\nEOF\n',
+            "src/New.swift": 'let body = """\n        id: task-1\n        task: \\(words)\n        """\n',
+            "skills/new/scripts/new.py": 'ltp.write_task_file(tasks, tid, headers, words)\n',
+            "packages/new/new.py": 'body = serialize_task_last(headers, words)\n',
+            "scripts/new.ps1": 'Set-Content $path "id: $id`ntask: $words"\n',
+        }
+        with tempfile.TemporaryDirectory() as box:
+            for path, source in {**writers, "src/reader.py": 'if line.startswith("task:"):\n    pass  # a `task: x` line\n'
+                                 "def f(task: dict):\n    task: dict = {}\n",
+                                 "tests/new.test.py": writers["src/new.py"]}.items():
+                (Path(box) / path).parent.mkdir(parents=True, exist_ok=True)
+                (Path(box) / path).write_text(source)
+            self.assertEqual(task_writers(Path(box)), set(writers))
+        self.assertFalse(any(map(cleans, writers.values())))
 
     def test_no_second_pattern_reads_a_value(self):
         for path in (REPO / "src").glob("*.ts"):

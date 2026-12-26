@@ -23,6 +23,7 @@ sys.path.insert(0, str(PKG))
 
 from ag2_sparrow.chat_secret_filter import filter_chat_secrets  # noqa: E402
 from ag2_sparrow.event_consumer import TaskifyHandler  # noqa: E402
+from ag2_sparrow.vault_set_grammar import redact_vault_commands  # noqa: E402
 
 fails = []
 
@@ -56,7 +57,9 @@ check("the line is still promoted (not dropped)", "message.created" in out, True
 # 2. PARITY: assert against the filter's own runtime output, never a literal, so
 #    a change to the redaction vocabulary cannot let the two routes diverge.
 check("the taskify route matches what the delivery route would write",
-      filter_chat_secrets(SECRET).text in out, True)
+      filter_chat_secrets(redact_vault_commands(SECRET)).text in out, True)
+check("a quoted value no pattern knows is not persisted either",
+      "zqcorrect" in promote('vault set KEY "zqcorrect zqhorse"\nzqlast'), False)
 
 # 3. ORDERING: redact BEFORE the 120-char cut — truncating first can split a
 #    token so no pattern matches, persisting a recognisable partial.
