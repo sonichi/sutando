@@ -231,9 +231,10 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     return out
 
 
-def wake(workspace, to: str, question: str, *, task_id: str) -> dict:
+def wake(workspace, to: str, question: str, *, task_id: str, admit=None) -> dict:
     """A target-only ask for supervision: the task reaches worker `to` and no one else, the core included.
-    Returns {task_id, to, from, folders, reached, why?, task_file?}; `reached` is decided under the lock."""
+    Returns {task_id, to, from, folders, reached, why?, task_file?}; `reached` is decided under the lock.
+    `admit(folders)` runs under that lock before anything is written: a dict it returns ends the wake."""
     import connections
     ws = Path(workspace)
     roster = pr.load_roster(ws)
@@ -252,6 +253,9 @@ def wake(workspace, to: str, question: str, *, task_id: str) -> dict:
         dirs = connections.worker_dirs(rid, ws) if state == "own" else None
         if state == "own" and dirs is None:
             return {**out, "why": "own-folders-unreadable"}
+        refused = admit(state) if admit else None
+        if refused is not None:
+            return {**out, **refused}
         tasks = Path(dirs[0]) if dirs else ws / "tasks"
         tasks.mkdir(parents=True, exist_ok=True)
         tmp, final = tasks / f".{task_id}.txt.tmp", tasks / f"{task_id}.txt"

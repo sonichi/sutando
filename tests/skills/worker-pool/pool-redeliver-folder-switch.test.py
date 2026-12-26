@@ -229,6 +229,90 @@ class SwitchRace(unittest.TestCase):
         self.assert_core_never_got_it()
         self.assertTrue((C.worker_dirs(self.wid, self.ws)[0] / f"{tid}.txt").is_file())
 
+    def inbox(self, state):
+        """(tasks, results) the seat works from: its own folders or the shared ones."""
+        dirs = C.worker_dirs(self.wid, self.ws) if state == "own" else (self.ws / "tasks", self.ws / "results")
+        for d in dirs:
+            (Path(d) / "archive").mkdir(parents=True, exist_ok=True)
+        return Path(dirs[0]), Path(dirs[1])
+
+    def published(self):
+        """Counts every wake task written, by wrapping the one place that composes it."""
+        wrote, real = [], pa.compose
+        p = mock.patch.object(pa, "compose", side_effect=lambda *a, **k: wrote.append(a[0]) or real(*a, **k))
+        p.start()
+        self.addCleanup(p.stop)
+        return wrote
+
+    def finish(self, state):
+        """The seat answers the wake and its files are archived, as after a normal turn."""
+        tasks, results = self.inbox(state)
+        name = f"{self.wake()}.txt"
+        (results / "archive" / name).write_text("[no-send]\n")
+        os.replace(tasks / name, tasks / "archive" / name)
+
+    def test_overlapping_sweeps_publish_one_wake(self):
+        import threading
+        for state in ("", "own"):
+            with self.subTest(folders=state or "shared"):
+                self.setUp()
+                self.record(state)
+                self.inbox(state)
+                wrote, both, outs = self.published(), threading.Barrier(2, timeout=10), []
+
+                def meet(*a, **k):
+                    both.wait()              # each sweep has passed its first checks; neither has written
+                    return ps.PANE_IDLE
+
+                with mock.patch.object(sup, "classify_pane_text", side_effect=meet):
+                    sweeps = [threading.Thread(target=lambda: outs.append(rem.redeliver(self.ws, REPO, self.wid)))
+                              for _ in range(2)]
+                    for t in sweeps:
+                        t.start()
+                    for t in sweeps:
+                        t.join(20)
+                self.assertEqual([o["outcome"] for o in outs], ["redelivered"] * 2)
+                self.assertEqual(sorted(bool(o.get("already")) for o in outs), [False, True])
+                self.assertEqual(wrote, [self.wake()])
+
+    def test_a_wake_already_handled_is_not_written_again(self):
+        for state in ("", "own"):
+            for when in ("after a restart", "between the checks and the write"):
+                with self.subTest(folders=state or "shared", when=when):
+                    self.setUp()
+                    self.record(state)
+                    self.inbox(state)
+                    wrote = self.published()
+                    if when == "after a restart":        # the release was never recorded as served
+                        self.assertEqual(self.tick()["outcome"], "redelivered")
+                        self.finish(state)
+                        out = self.tick()
+                    else:
+                        def other_sweep(*a, **k):
+                            sup.classify_pane_text.side_effect = lambda *a, **k: ps.PANE_IDLE
+                            self.assertEqual(self.tick()["outcome"], "redelivered")
+                            self.finish(state)
+                            return ps.PANE_IDLE
+                        with mock.patch.object(sup, "classify_pane_text", side_effect=other_sweep):
+                            out = self.tick()
+                    self.assertEqual((out["outcome"], out.get("already")), ("redelivered", True))
+                    self.assertEqual(wrote, [self.wake()])
+                    self.assertFalse((self.inbox(state)[0] / f"{self.wake()}.txt").exists())
+
+    def test_work_finished_before_the_write_sends_no_wake(self):
+        wrote, owed = self.published(), iter((True, False))
+        with mock.patch.object(sup, "work_outstanding", side_effect=lambda ws, w: next(owed)):
+            self.assertEqual(self.tick()["outcome"], "no-work-or-paused")
+        self.assertEqual(wrote, [])
+        self.assertEqual(rt.holders(self.ws, self.wake()), [])
+
+    def test_a_wake_that_died_before_publication_is_published_by_the_retry(self):
+        with mock.patch.object(pa.os, "replace", side_effect=OSError("killed")):
+            self.assertEqual(self.tick()["outcome"], "delivery-failed")
+        self.assertFalse((self.ws / "tasks" / f"{self.wake()}.txt").exists())
+        self.assertEqual(self.tick()["outcome"], "redelivered")
+        self.assertTrue((self.ws / "tasks" / f"{self.wake()}.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -641,13 +641,27 @@ def _seat_got(workspace, worker_id, task_id, folders: str) -> bool:
             or pd.is_done_flag(pd.pending_flag(ws, worker_id, task_id)))
 
 
+def _wake_exists(workspace, worker_id, task_id, folders: str) -> bool:
+    """Whether this wake was already published, whatever became of it: queued, taken, answered or archived,
+    in the shared folders or the seat's own. A sentinel alone is a wake that died before it was published."""
+    import task_disposition as tdisp
+    return (tdisp.task_disposition(workspace, task_id) != tdisp.MISSING
+            or pd.is_done_flag(pd.done_flag(Path(workspace), worker_id, task_id))
+            or (folders == "own" and _seat_got(workspace, worker_id, task_id, folders)))
+
+
+def _owes_wake(workspace, worker_id) -> bool:
+    return (not sup.is_paused(workspace, worker_id) and worker_id in sup.supervised_workers(workspace)
+            and sup.work_outstanding(workspace, worker_id) is True)
+
+
 def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
     """Re-offer a seat's owed work after its limit hold lifted: one fresh task through pool_ask,
     which whichever watcher holds the inbox announces. Types nothing into the pane. Through
     `pool_ask.wake`: target-only, and never interleaved with a folder switch of this seat, so the core
-    never gets it and the release stays owed until this seat holds it."""
+    never gets it and the release stays owed until this seat holds it. Whether the wake exists and whether
+    work is still owed are read again under that lock, with the write, so overlapping sweeps publish one."""
     import connections
-    import task_disposition as tdisp
     released = sup.limit_released_at(workspace, worker_id)
     if released is None:
         return {"worker_id": worker_id, "outcome": "no-release"}
@@ -657,11 +671,9 @@ def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
         return {"worker_id": worker_id, "outcome": "folders-switching", "task_id": task_id}
     served = {"worker_id": worker_id, "outcome": "redelivered", "task_id": task_id, "released_at": released}
     not_reached = {"worker_id": worker_id, "outcome": "not-reached", "task_id": task_id}
-    if tdisp.task_disposition(workspace, task_id) != tdisp.MISSING:
+    if _wake_exists(workspace, worker_id, task_id, folders):
         return {**served, "already": True} if _seat_got(workspace, worker_id, task_id, folders) else not_reached
-    if (sup.is_paused(workspace, worker_id)
-            or worker_id not in sup.supervised_workers(workspace)
-            or sup.work_outstanding(workspace, worker_id) is not True):
+    if not _owes_wake(workspace, worker_id):
         return {"worker_id": worker_id, "outcome": "no-work-or-paused"}
     socket, session = sup._open_tmux(workspace, worker_id)
     runtime = wc.worker_runtime(workspace, worker_id)
@@ -672,13 +684,23 @@ def redeliver(workspace, repo, worker_id, *, runner=None) -> dict:
                                               session=session) != ps.PANE_IDLE:
         return {"worker_id": worker_id, "outcome": "pane-not-idle"}
     ask = _sibling("pool_ask")
+
+    def admit(now_in: str) -> "dict | None":
+        if _wake_exists(workspace, worker_id, task_id, now_in):
+            return {"already": True, "reached": _seat_got(workspace, worker_id, task_id, now_in)}
+        return None if _owes_wake(workspace, worker_id) else {"why": "no-work-or-paused"}
+
     try:
-        woke = ask.wake(workspace, worker_id, REDELIVER_ASK, task_id=task_id)
+        woke = ask.wake(workspace, worker_id, REDELIVER_ASK, task_id=task_id, admit=admit)
     except (OSError, ValueError, ask.rt.RouterRefused) as exc:
         return {"worker_id": worker_id, "outcome": "delivery-failed", "why": str(exc)}
     if woke.get("why") == "folders-switching":
         return {"worker_id": worker_id, "outcome": "folders-switching", "task_id": task_id}
-    return served if woke.get("reached") else not_reached
+    if woke.get("why") == "no-work-or-paused":
+        return {"worker_id": worker_id, "outcome": "no-work-or-paused"}
+    if not woke.get("reached"):
+        return not_reached
+    return {**served, "already": True} if woke.get("already") else served
 
 
 def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None, redeliveries=()) -> dict:
