@@ -187,9 +187,13 @@ ALLOWLIST = {
     # agent_card: flagged tokens are card/row "state" schema fields; the module
     # does no file I/O and names no workspace path.
     "src/agent_card.py",
+    # The Mod's own tests resolve nothing: they spell out made-up workspaces for a stand-in host.
+    "src/agent/claude/task-watch-mod/tests/task-watch.test.ts",
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",
+    # agents_room_notice, likewise: the monitor passes the workspace it writes its own signal under.
+    "src/agents_room_notice.py",
     # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
     "src/card_tap_outcome.py",
     # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
