@@ -100,6 +100,7 @@ class FileListIsReadFromTheMonitor(unittest.TestCase):
                              cwd=tempfile.gettempdir())
         self.assertEqual(run.returncode, 0, run.stderr)
         loaded = {line.replace(os.sep, "/") for line in run.stdout.split("\n") if line}
+        loaded = {f for f in loaded if not f.startswith("tests/_helpers/")}     # this probe's own isolation
         self.assertGreater(len(loaded), 10, loaded)
         self.assertEqual(sorted(loaded - self.files), [])
 

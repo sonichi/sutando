@@ -588,6 +588,7 @@ jobs:
           # hold two suites — and the regression drives this same script. Under
           # coverage.py, one fragment per file; parallel-suite-lane.sh brings the
           # worktrees' fragments home for the combine below.
+          python3 scripts/real_home_guard.py before "$RECDIR/home-names"
           bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" \
             env SUTANDO_TEST_SUBPROCESS_COVERAGE=1 PYTHONFAULTHANDLER=1 \
             timeout -k 5 -s ABRT "$FILE_TIMEOUT" python3 -m coverage run --rcfile=.coveragerc
@@ -614,6 +615,8 @@ jobs:
               failed=1
             fi
           done < "$RECDIR/files"
+          python3 scripts/real_home_guard.py after "$RECDIR/home-names" || {
+            failed_files+=("scripts/real_home_guard.py"); failed=1; }
           if [ "$failed" -ne 0 ]; then
             # `::notice::`, not `::error::` — the per-file lines above are the real
             # annotations. Making the summary an error too would double every failure
