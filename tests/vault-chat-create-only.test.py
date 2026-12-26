@@ -12,9 +12,9 @@ isolate_os_environ()
 
 import contextlib
 import io
+import importlib.util
 import json
 import re
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -136,8 +136,17 @@ class CreateOnly(unittest.TestCase):
         self.assertEqual(vault.intercept_vault_commands('vault set AGAIN "b"').stored, ["AGAIN"])
 
     def cli(self, *args, value=""):
-        done = subprocess.run([sys.executable, str(CLI), *args], input=value, capture_output=True, text=True)
-        return done.returncode, done.stdout + done.stderr
+        spec = importlib.util.spec_from_file_location("secret_vault_cli", CLI)
+        program = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(program)
+        said, code = io.StringIO(), 0
+        with patch.object(sys, "argv", [str(CLI), *args]), patch.object(sys, "stdin", io.StringIO(value)), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            try:
+                program.main()
+            except SystemExit as e:
+                code = e.code or 0
+        return code, said.getvalue()
 
     def test_the_local_command_still_replaces_and_writes_a_reserved_name(self):
         for key in ("LOCAL_KEY", "GATEWAY_TOKEN"):
@@ -149,9 +158,16 @@ class CreateOnly(unittest.TestCase):
         self.assertEqual(self.cli("check", "CHECKED"), (1, "it is not in the Keychain\n"))
         self.cli("set", "CHECKED", value="zqvalue")
         self.assertEqual(self.cli("check", "CHECKED"), (0, "it is in the Keychain\n"))
-        with patch.object(vault, "_KEYCHAIN_READ_TIMEOUT_S", 0.5), fault("hang-find"), self.assertRaises(RuntimeError):
-            vault.vault_key_present("CHECKED")
+        with patch.object(vault, "_KEYCHAIN_READ_TIMEOUT_S", 0.5), fault("hang-find"):
+            self.assertEqual(self.cli("check", "CHECKED"), (2, "the Keychain gave no answer\n"))
         self.assertEqual(self.cli("check")[0], 2)
+
+
+    def test_the_name_rule_holds_for_any_caller(self):
+        with self.assertRaises(vault.NotCreated) as refused:
+            vault._create_in_keychain("not-a-name", "zqvalue")
+        self.assertEqual(refused.exception.answer, grammar.NOT_A_NAME)
+        self.assertIsNone(held("not-a-name"))
 
 
 class Reserved(unittest.TestCase):
