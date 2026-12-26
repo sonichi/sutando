@@ -1,0 +1,54 @@
+name: Sparrow XLoop
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/sparrow-xloop.yml'
+      - 'scripts/sparrow-xloop.py'
+      - 'tests/sparrow-xloop.test.py'
+      - 'packages/ag2-sparrow/**'
+      - 'src/remote-gateway-bridge.py'
+      - 'src/gateway_*.py'
+      - 'src/local_task_protocol.py'
+      - 'src/task_*.py'
+      - 'src/watch-tasks-stream.sh'
+      - 'src/result_*.py'
+      - 'src/delivery/**'
+      - 'src/agent/codex/app-server/**'
+      - 'src/runtime-api/**'
+      - 'tests/codex-app-server-seat.test.py'
+      - 'tests/task-dispatch-contract.test.py'
+      - 'tests/result-publish.test.py'
+      - 'tests/gateway-*.test.py'
+      - 'tests/_helpers/hermetic*.py'
+
+permissions:
+  contents: read
+
+env:
+  SUTANDO_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+concurrency:
+  group: sparrow-xloop-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Check out the base at the PR event
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Check out the proposed merge
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Compare the same Sparrow cases on both revisions
+        run: python3 -IB candidate/scripts/sparrow-xloop.py baseline candidate >> "$GITHUB_STEP_SUMMARY"
