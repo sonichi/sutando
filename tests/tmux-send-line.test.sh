@@ -245,7 +245,7 @@ if command -v tmux >/dev/null 2>&1 && [ "$(command -v tmux)" != "$T/bin/tmux" ];
   stop_server
   # Real tmux, real timing: the composer keeps showing the SAME typed line (stale, matching
   # the staged payload) but a gate appears BELOW it 300ms in -- must still withhold Enter.
-  run_toctou "\r\033[2K\xe2\x80\xba hello\r\nLogin successful. Press Enter to continueâ¦"
+  run_toctou "\r\033[2K\xe2\x80\xba hello\r\nLogin successful. Press Enter to continue…"
   [ "$STAGED" = 1 ] && [ "$RC" = 5 ] && grep -q "pane state changed below the prompt" "$T/err" && ok "R9 real tmux: payload staged FIRST (observed), then a gate appears below -> Enter withheld" || fail "R9 real stale-gate" "staged=$STAGED rc=$RC $(cat "$T/err")"
   stop_server
   stop_server
