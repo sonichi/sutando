@@ -27,6 +27,10 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 # Before the imports below: codex_connector reaches the agent's token file (the room tools' exchange).
 isolate_os_environ()
+from _helpers.temp_cleanup import CALLER_TEMP  # noqa: E402
+
+# The recorded prompt lengths include the path of a temp folder: the caller's, not the longer one of a test process.
+tempfile.tempdir = os.environ["TMPDIR"] = CALLER_TEMP
 # The isolation drops PYTHONPATH, so the routine-cap child finds this package by its own path, never an installed one.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
