@@ -140,7 +140,7 @@ describe('turns that are joined or cut', () => {
 		});
 		assert.deepEqual([texts[0], texts[3], runs], ['HELLO', 'DONE.', 1]);
 		const plain = [turn('user', 'hello'), turn('user', 'open the vault settings')];
-		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false });
+		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false, ran: true });
 	});
 
 	it('are withheld from the first command on when they cannot be cleaned, the agent\'s words kept', () => {

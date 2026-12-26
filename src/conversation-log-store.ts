@@ -7,7 +7,7 @@
  * marker never lands after it.
  */
 import type { ConversationHistoryStore, ConversationItem, SessionRecord, SessionReport, SessionSummary } from 'bodhi-realtime-agent';
-import { turnCleaner } from './vault-set-clean.js';
+import { turnCleaner, type Conversation } from './vault-set-clean.js';
 
 export interface ConversationLogStoreDeps {
 	/** Appends one spoken line (conversation.log + sqlite) without blocking. */
@@ -46,9 +46,10 @@ export class ConversationLogStore implements ConversationHistoryStore {
 		});
 	}
 
-	/** The user hung up and did not come back: what the next call says is no part of a command given in this one. */
-	callOver(): void {
-		void this.chain(() => { this.cleaned = turnCleaner(); });
+	/** The user hung up and did not come back; `conversation` is what the next call goes on with. */
+	callOver(conversation: Conversation): void {
+		const left = { items: conversation.items.slice(), summary: conversation.summary };
+		void this.chain(() => this.cleaned.callOver(left));
 	}
 
 	/** The session ended at this moment: the marker goes after every item said before it. */
