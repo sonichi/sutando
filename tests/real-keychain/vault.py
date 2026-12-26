@@ -15,7 +15,9 @@ Run: .github/workflows/real-keychain-vault.yml
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,9 @@ if verb == "add":
         command(["delete-generic-password", "-a", words[words.index("-a") + 1], "-s", words[words.index("-s") + 1]],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         sys.exit(0)
+    if "lock-before-add" in fault:
+        command(["lock-keychain", DB])
+        note("locked")
     if "hang-find-after-add" in fault:
         note("hang-find")
     if fault & {{"hang-add", "fail-add", "lock-after-add"}}:
@@ -90,6 +95,46 @@ if verb == "delete":
         sys.exit(1)
 os.execve(SECURITY, [SECURITY, *args], env)
 """
+
+
+# What Security.framework says of the default keychain, in a process of its own: status bits 1 unlocked, 2 readable,
+# 4 writable. Printed as JSON with the time it took and the kind of session it was asked in.
+STATUS = """
+import ctypes, json, subprocess, sys, time
+sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+started, ref, status = time.monotonic(), ctypes.c_void_p(), ctypes.c_uint32()
+found = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+said = sec.SecKeychainGetStatus(ref, ctypes.byref(status)) if found == 0 else None
+took = round(time.monotonic() - started, 4)
+session = subprocess.run(["/bin/launchctl", "managername"], capture_output=True, text=True).stdout.strip()
+out = json.dumps({"copy": found, "get": said, "status": status.value, "seconds": took, "session": session})
+print(out) if len(sys.argv) < 2 else open(sys.argv[1], "w").write(out)
+"""
+MACHINE_ENV = {**os.environ, "HOME": machine.HOME}
+
+
+def status_here() -> dict:
+    r = subprocess.run([sys.executable, "-c", STATUS], capture_output=True, text=True, timeout=30, env=MACHINE_ENV)
+    return json.loads(r.stdout)
+
+
+def status_without_a_screen(folder: Path) -> dict:
+    """The same, asked by a job of the user's background session, which has no window server."""
+    out, label = folder / f"status-{time.monotonic_ns()}", f"net.sutando.test.{time.monotonic_ns()}"
+    job = folder / f"{label}.plist"
+    job.write_bytes(plistlib.dumps({
+        "Label": label, "ProgramArguments": [sys.executable, "-c", STATUS, str(out)], "RunAtLoad": True,
+        "LimitLoadToSessionType": "Background", "EnvironmentVariables": {"HOME": machine.HOME}}))
+    domain = f"user/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootstrap", domain, str(job)], capture_output=True, timeout=30)
+    try:
+        for _ in range(100):
+            if out.exists() and out.read_text():
+                return json.loads(out.read_text())
+            time.sleep(0.1)
+        return {"session": "the job gave no answer"}
+    finally:
+        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=30)
 
 
 class Current:
@@ -297,6 +342,91 @@ def suites():
             unlock()
             self.assertEqual(self.raw(), NEW)
             self.assertEqual(self.ask("check", B, A), (0, "saved"))
+
+        def test_whether_it_is_locked_can_be_asked_without_waiting(self):
+            """SecKeychainGetStatus tells at once and asks nobody, in a session with a screen and in one without."""
+            for locked in (False, True, False):
+                real("lock-keychain", Current.db) if locked else unlock()
+                for where, said in (("here", status_here()), ("no screen", status_without_a_screen(self.box))):
+                    print(f"[locked={locked}, asked {where}: {json.dumps(said)}]", flush=True)
+                    with self.subTest(locked=locked, where=where):
+                        self.assertEqual((said.get("copy"), said.get("get")), (0, 0))
+                        self.assertEqual(bool(said["status"] & 1), not locked)
+                        self.assertLess(said["seconds"], 1)
+
+        def test_what_show_keychain_info_does(self):
+            """Told, not judged: on a locked keychain it may ask the person."""
+            for locked in (False, True):
+                real("lock-keychain", Current.db) if locked else unlock()
+                started = time.monotonic()
+                try:
+                    r = subprocess.run([SECURITY, "show-keychain-info", Current.db], capture_output=True, text=True,
+                                       timeout=8, env=MACHINE_ENV)
+                    said = f"exit {r.returncode}, {r.stderr.strip().replace(Current.db, 'KEYCHAIN')!r}"
+                except subprocess.TimeoutExpired:
+                    said = "no answer, stopped"
+                print(f"[show-keychain-info, locked={locked}: {said}, {time.monotonic() - started:.2f} s]", flush=True)
+            unlock()
+
+        def agents(self) -> str:
+            """The programs that could still be waiting for an answer."""
+            r = subprocess.run(["/bin/ps", "-axo", "comm"], capture_output=True, text=True)
+            return ", ".join(sorted({os.path.basename(c) for c in r.stdout.splitlines()
+                                     if os.path.basename(c) in ("security", "SecurityAgent")})) or "none"
+
+        def test_a_save_stopped_at_a_locked_keychain_does_not_go_through_after_the_unlock(self):
+            seen = "none"
+            for n in range(3):
+                old, new, first, second = f"made-up-old {n}", f"made-up-new {n}", f"request-first-{n:04d}", f"request-late-{n:04d}"
+                self.assertEqual(self.ask("set", first, seen, value=old), (0, "saved"))
+                line = keychain_stdin.add_line(KEY, "sutando", new)
+                real("lock-keychain", Current.db)
+                started = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):      # as the vault stops it, but the lock came first
+                    subprocess.run([SECURITY, "-i"], input=line.encode(), capture_output=True, timeout=15, env=MACHINE_ENV)
+                print(f"[round {n}: stopped after {time.monotonic() - started:.1f} s; still running: {self.agents()}]", flush=True)
+                self.assertEqual(self.ask("check", second, first), (0, "unknown"))
+                unlock()
+                there = []
+                for wait in (0, 3, 12):
+                    time.sleep(wait)
+                    there.append("old" if self.raw() == old else "new")
+                print(f"[round {n}: after the unlock, at once, 3 s and 15 s later: {there}]", flush=True)
+                self.assertEqual(there, ["old"] * 3)
+                self.assertEqual(self.ask("check", second, first), (0, "unchanged"))
+                seen = first
+
+        def test_a_save_locked_between_the_look_and_the_write(self):
+            """The whole way through the vault: the keychain locks just before `security` writes."""
+            self.ask("set", A, "none", value=OLD)
+            self.fault("lock-before-add")
+            started = time.monotonic()
+            self.assertEqual(self.ask("set", B, A, value=NEW), (12, "unknown"))
+            print(f"[a save that met the lock answered after {time.monotonic() - started:.1f} s]", flush=True)
+            self.assertEqual(self.ask("check", B, A), (0, "unknown"))
+            self.heal("lock-before-add")
+            unlock()
+            time.sleep(5)
+            self.assertEqual(self.raw(), OLD)
+            self.assertEqual(self.ask("check", B, A), (0, "unchanged"))
+
+        def test_a_save_whose_engine_is_gone_waits_with_the_keychain(self):
+            """Nobody stops this `security`: it goes on after the unlock, and `check` waits for it."""
+            self.ask("set", A, "none", value=OLD)
+            self.fault("lock-before-add")
+            p = self.request("set", B, A, value=NEW)
+            while not (self.store / "locked").exists():
+                time.sleep(0.05)
+            time.sleep(1)
+            p.kill()
+            p.wait()
+            self.heal("lock-before-add")
+            asked = self.request("check", B, A)
+            time.sleep(2)
+            self.assertIsNone(asked.poll())
+            unlock()
+            self.assertEqual(self.end(asked)[1].strip(), "saved")
+            self.assertEqual(self.raw(), NEW)
 
         def test_the_items_have_the_names_the_code_says(self):
             self.ask("set", A, "none", value=OLD)
