@@ -2875,6 +2875,57 @@ def check_memory_index_integrity() -> "dict | None":
             "detail": "; ".join(parts) + _corpus_note()}
 
 
+VAULT_FETCH_STALE_H = 48
+VAULT_UNPUSHED_WARN_H = 24
+# A peer quiet for longer than the upper bound is taken as retired, so it stops warning.
+VAULT_PEER_QUIET_DAYS = (7, 30)
+
+
+def _vault_push_problem() -> "str | None":
+    """What is wrong with backups LEAVING this workspace, or a peer's arriving; None when fine.
+
+    Read from local git state only, and only while the sync demonstrably runs here (a recent
+    fetch), whatever `vault.enabled` says: the sync also runs on a remote it recovers itself."""
+    git_dir = WORKSPACE_DIR / ".git"
+    try:
+        fetched = (git_dir / "FETCH_HEAD").stat().st_mtime
+        if time.time() - fetched > VAULT_FETCH_STALE_H * 3600 or not (git_dir / "HEAD").exists():
+            return None
+    except OSError:
+        return None
+
+    def _git(*args) -> "list[str] | None":
+        try:
+            out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), *args], capture_output=True, text=True,
+                                 timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout.splitlines() if out.returncode == 0 else None
+
+    problems = []
+    unpushed = _git("log", "--format=%ct", "HEAD", "--not", "--remotes=origin")
+    if unpushed is None:
+        return "could not read whether the workspace backup reached the vault (git failed)"
+    if unpushed:
+        age_h = (time.time() - min(map(int, unpushed))) / 3600
+        if age_h > VAULT_UNPUSHED_WARN_H:
+            problems.append(f"workspace backup is not reaching the vault: {len(unpushed)} commit(s) unpushed, "
+                            f"oldest {age_h / 24:.0f}d ago; run bash scripts/sync-workspace.sh --push-only to see why")
+    try:
+        ws_id = (WORKSPACE_DIR / ".sutando-vault" / "ws-id").read_text().strip()
+    except OSError:
+        ws_id = ""
+    own = f"{_host_label()}/{ws_id}"
+    low, high = VAULT_PEER_QUIET_DAYS
+    for line in _git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
+                     "refs/remotes/origin/host/") or []:
+        stamp, _, peer = line.partition(" ")
+        days = (time.time() - int(stamp)) / 86400
+        if peer != own and low < days < high:
+            problems.append(f"no backup from {peer.split('/')[0]} for {days:.0f}d")
+    return "; ".join(problems) or None
+
+
 def check_memory_sync() -> dict:
     """Verify memory sync is configured and has run recently.
 
@@ -2889,6 +2940,9 @@ def check_memory_sync() -> dict:
     .env kept as a backward-compat fallback (#1446 window).
     """
     name = "memory-sync"
+    problem = _vault_push_problem()
+    if problem:
+        return {"name": name, "status": "warn", "detail": problem}
     vault = _resolved_vault()
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
@@ -2909,7 +2963,7 @@ def check_memory_sync() -> dict:
     if (WORKSPACE_DIR / ".git").exists():
         if ws_git_fetch.exists():
             age_h = (time.time() - ws_git_fetch.stat().st_mtime) / 3600
-            if age_h > 48:
+            if age_h > VAULT_FETCH_STALE_H:
                 return {"name": name, "status": "warn",
                         "detail": f"workspace vault last fetched {age_h:.0f}h ago (stale)"}
             return {"name": name, "status": "ok",

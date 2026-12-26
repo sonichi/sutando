@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""check_memory_sync() warns when backups stop leaving this workspace, or stop arriving
+from a peer, while the sync itself keeps running. Real git repos, a local bare vault.
+
+Run: python3 tests/health-check-vault-push-lag.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("health_check", REPO / "src" / "health-check.py")
+hc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hc)
+
+OFF = {"enabled": False, "remote_url": "", "_explicit_disable": True}
+ON = {"enabled": True, "remote_url": "https://vault.example/v.git", "_explicit_disable": False}
+
+
+class VaultPushLag(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hc-push-lag-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ws = self.tmp / "ws"
+        self.git("init", "-q", "--bare", str(self.tmp / "vault.git"), cwd=self.tmp)
+        self.git("init", "-q", str(self.ws), cwd=self.tmp)
+        self.git("remote", "add", "origin", str(self.tmp / "vault.git"))
+        (self.ws / ".sutando-vault").mkdir()
+        (self.ws / ".sutando-vault" / "ws-id").write_text("abc123\n")
+        self.commit(hours=24 * 60)
+        self.push("me/abc123")
+        self.fetched(hours=0.5)
+
+    def git(self, *args, cwd=None, **env):
+        ids = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))}
+        subprocess.run(["git", *args], cwd=cwd or self.ws, check=True, capture_output=True,
+                       env={**os.environ, **ids, **env})
+
+    def commit(self, hours):
+        when = f"{int(time.time() - hours * 3600)} +0000"
+        self.git("commit", "-q", "--allow-empty", "-m", "c", GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+
+    def push(self, segment):
+        self.git("push", "-q", "origin", f"HEAD:refs/heads/host/{segment}")
+
+    def fetched(self, hours):
+        head = self.ws / ".git" / "FETCH_HEAD"
+        head.write_text("")
+        os.utime(head, (time.time() - hours * 3600,) * 2)
+
+    def run_check(self, vault=ON):
+        with patch.object(hc, "WORKSPACE_DIR", self.ws), patch.object(hc, "_host_label", lambda: "me"), \
+             patch.object(hc, "_resolved_vault", return_value=vault):
+            return hc.check_memory_sync()
+
+    def peer(self, name, days):
+        self.git("checkout", "-q", "-b", name)
+        self.commit(hours=24 * days)
+        self.push(f"{name}/ffffff")
+        self.git("checkout", "-q", "-")
+
+    def test_everything_pushed_is_ok_however_old(self):
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_old_unpushed_commits_warn_though_the_fetch_is_fresh(self):
+        self.commit(hours=24 * 57)
+        self.commit(hours=1)
+        got = self.run_check()
+        self.assertEqual(got["status"], "warn")
+        self.assertIn("2 commit(s) unpushed, oldest 57d ago", got["detail"])
+
+    def test_warns_when_the_config_says_off_but_the_sync_runs(self):
+        self.commit(hours=72)
+        self.assertEqual(self.run_check(OFF)["status"], "warn")
+
+    def test_a_commit_waiting_for_the_next_run_is_ok(self):
+        self.commit(hours=2)
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_pushing_clears_it(self):
+        self.commit(hours=72)
+        self.push("me/abc123")
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_a_peer_commit_pulled_in_is_not_ours_to_push(self):
+        self.commit(hours=72)
+        self.push("other/ffffff")
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_switched_off_and_not_running_stays_quiet(self):
+        self.commit(hours=72)
+        self.fetched(hours=72)
+        got = self.run_check(OFF)
+        self.assertEqual((got["status"], "opt-out" in got["detail"]), ("ok", True))
+
+    def test_a_peer_gone_quiet_is_named(self):
+        self.peer("mini", days=14)
+        got = self.run_check()
+        self.assertEqual((got["status"], got["detail"]), ("warn", "no backup from mini for 14d"))
+
+    def test_an_active_or_long_retired_peer_is_not(self):
+        self.peer("laptop", days=2)
+        self.peer("retired", days=180)
+        self.assertEqual(self.run_check()["status"], "ok")
+
+    def test_unreadable_git_state_is_not_ok(self):
+        (self.ws / ".git" / "HEAD").write_text("broken")
+        self.assertEqual(self.run_check()["status"], "warn")
+
+
+if __name__ == "__main__":
+    unittest.main()
