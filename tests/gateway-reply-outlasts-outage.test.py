@@ -17,6 +17,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+from _helpers.cheap_passes import cheap_passes  # noqa: E402
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
@@ -118,7 +119,7 @@ class OutageTest(unittest.TestCase):
         stack.enter_context(patch.dict(gw._ROUTING, {"owner_dm": OWNER_DM, "checked_owner": OWNER}))
         stack.enter_context(patch.object(outbox, "_activity_completed", return_value=None))
         stack.enter_context(patch.object(time, "time", lambda: self.now))
-        self.stack = stack
+        stack.enter_context(cheap_passes(gw))
         self.restart()
 
     def restart(self):
@@ -177,6 +178,14 @@ class OutageTest(unittest.TestCase):
         while self.now < end:
             gw._post_ready_results(inflight)
             self.now += step
+            # While every reply waits out a longer pause, cross to the first due one: fifteen minutes at most.
+            due = [at for at in map(self.next_try, inflight) if at]
+            if due and min(due) > self.now:
+                self.now = max(self.now, min(min(due), end, self.now - step + 15 * MINUTE))
+
+    def next_try(self, tid):
+        item = outbox.read_item(self.results / ".outbox", tid)
+        return item["retry"]["next_attempt_at"] if item and item.get("status") == "READY" and "retry" in item else 0
 
     def polled(self):
         gw.GATEWAY_STATUS_FILE.write_text(json.dumps({"last_ok_ts": self.now}))
