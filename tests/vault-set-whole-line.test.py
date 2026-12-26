@@ -27,6 +27,7 @@ import vault_set_grammar as grammar
 
 REPO = Path(__file__).resolve().parent.parent
 MARK = "zq"
+CODE = "ZQSWY3DPEHPK3PXP"  # looks like a two-step sign-in key
 OWNER_ONLY = {"telegram"}  # everyone Telegram lets in is the owner
 
 # In neither accepted form (one word, or one quoted text, alone on the line): refused, and all after it goes.
@@ -70,6 +71,13 @@ REFUSED = {
     "a password in a sentence": "please vault set password zqcorrect zqhorse",
     "my password in a sentence": "please vault set my password zqcorrect zqhorse",
     "no name, one word": "vault set zqhunter2",
+    "a code in capitals where the name belongs": f"vault set {CODE}",
+    "such a code in a sentence": f"please vault set {CODE}",
+    "a password named late in a sentence": "please vault set the zqhome wifi password zqcorrect",
+    "a second command in a sentence": "the vault set command is vault set zqthing zqword",
+    "two lines": "vault\nset KEY zqone zqtwo",
+    "a comma after set": "vault set, KEY zqone zqtwo",
+    "an equals sign after set": "vault set=KEY zqone zqtwo",
     "no name, an equals sign": "vault set = zqhunter2",
     "behind an answer of ours": "vault set KEY [STORED-IN-KEYCHAIN] zqnew",
     "behind something like one": "vault set KEY [vault: ] zqnew",
@@ -107,8 +115,9 @@ class EveryBridge(unittest.TestCase):
     def nothing_left(self, name, message, words=()):
         task, rest = deliver(name, message)
         self.assertTrue(task, f"{name}: the message is still answered")
-        self.assertNotIn(MARK, task, f"{name}: the task file")
-        self.assertNotIn(MARK, rest, f"{name}: a log, a reply or another file")
+        for mark in (MARK, CODE):
+            self.assertNotIn(mark, task, f"{name}: the task file")
+            self.assertNotIn(mark, rest, f"{name}: a log, a reply or another file")
         for word in words:
             self.assertIn(word, task, name)
         return task
@@ -169,7 +178,21 @@ class EveryBridge(unittest.TestCase):
     def test_a_store_that_cannot_be_started_is_answered_and_leaves_nothing(self):
         for name in chat.BRIDGES:
             with self.subTest(bridge=name), no_security():
-                self.nothing_left(name, Message('vault set KEY "zqmy pass"'), ["VAULT-STORE-FAILED", "nothing was written"])
+                self.nothing_left(name, Message('vault set KEY "zqmy pass"\nAlso call Bob at 3'),
+                                  ["VAULT-STORE-FAILED", "nothing was written", "Also call Bob at 3"])
+
+    def test_a_busy_store_loses_only_the_value(self):
+        import vault_intercept
+        with patch.object(vault_intercept, "_store_in_keychain", side_effect=vault_intercept.VaultBusy("zq")):
+            for name in chat.BRIDGES:
+                self.nothing_left(name, Message('vault set KEY "zqmy pass"\nAlso call Bob at 3'),
+                                  ["nothing was written", "Also call Bob at 3"])
+
+    def test_a_request_that_goes_with_the_value_is_said_to_be_gone(self):
+        for name in chat.BRIDGES:
+            task = self.nothing_left(name, Message("vault set KEY zqword1\nAlso call Bob at 3"),
+                                     ["Everything after the command was removed too: say so"])
+            self.assertNotIn("Bob", task)
 
     def test_a_names_list_that_cannot_be_written_says_stored_but_not_listed(self):
         blocked = chat.INDEX.with_name(chat.INDEX.name + ".tmp")
@@ -207,7 +230,8 @@ class Grammar(unittest.TestCase):
 
     def test_only_a_sentence_of_plain_words_that_names_no_secret_is_a_mention(self):
         for text in (MENTION, f"{MENTION}\nmy number is 5550100", "can the vault set command replace one?", "how do I use vault set KEY",
-                     "how does vault set work?\nThanks", "I ran vault_set_grammar.py", "is that a vault set", "read \U0001f468\u200d\U0001f4bb the vault set docs"):
+                     "how does vault set work?\nThanks", "I ran vault_set_grammar.py", "Is that a vault set?\nMy number is 5550100",
+                     "I opened the vault\nset the table and sat down", 'use "vault set" to store it', "how do I use vault set API_KEY_2", "is that a vault set", "read \U0001f468\u200d\U0001f4bb the vault set docs"):
             self.assertEqual(grammar.redact_vault_commands(text), text)
         for text in ("vault set thing zqworks", "@bot vault set thing zqworks", "- vault set thing zqworks", "user: vault set my zqwords",
                      "try vault set thing zqhunter2", "try vault set thing zqHuNtEr", "try vault set KEY zqword", "try vault set thing\nzqhunter2",
@@ -222,8 +246,11 @@ class Grammar(unittest.TestCase):
             self.assertEqual([(c.key, c.value) for c in seen], [("KEY", value)], text)
 
     def test_a_name_that_may_be_the_value_is_not_said_back(self):
-        for text in ("vault set zqhunter2", "vault set zqhunter2 again", "vault set sk-zq1 now", "vault set \u201czqa b\u201d"):
+        for text in ("vault set zqhunter2", "vault set zqhunter2 again", "vault set sk-zq1 now", "vault set \u201czqa b\u201d",
+                     "vault set KEY1 x", f"vault set {CODE}", "vault set ABCDEFGHIJKLM"):
             self.assertIn("vault set [name] ", grammar.redact_vault_commands(text))
+        for name in ("KEY", "API_KEY", "OPENAI_KEY_2", "A_1"):
+            self.assertIn(f"vault set {name} [", grammar.redact_vault_commands(f"vault set {name} zqword"))
 
     def test_an_attached_file_on_the_line_stays_and_is_no_part_of_the_value(self):
         for file in ("[File attached: /tmp/a b.pdf]", "[Photo attached: /tmp/a.png]", "[remote-media: https://example.org/m/1 mime=image/png]"):
@@ -249,7 +276,7 @@ class Grammar(unittest.TestCase):
         with patch.object(bridge, "_VAULT_INTERCEPT_FNS", (None, None)):
             for owner in ("owner", "guest"):
                 for case, text in REFUSED.items():
-                    self.assertNotIn(MARK, bridge._vault_handled(text, owner), case)
+                    self.assertNotRegex(bridge._vault_handled(text, owner), f"{MARK}|{CODE}", case)
 
 
 class OwnerActivity(unittest.TestCase):

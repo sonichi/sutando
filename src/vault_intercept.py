@@ -595,9 +595,14 @@ def intercept_vault_commands(text: str) -> InterceptResult:
 
         if value is None:
             return _refused(grammar.UNREADABLE)
+        def _failed(answer: str) -> str:
+            # The form was accepted, so where the value ends is known: what follows stays.
+            failed.append(shown)
+            return f"vault set {shown} {answer}"
+
         if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            return _refused(grammar.EMPTY)
+            return _failed(grammar.EMPTY)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
         # same: the scanner may have missed it.
         if not is_quoted:
@@ -658,16 +663,16 @@ def intercept_vault_commands(text: str) -> InterceptResult:
         except ValueRefused as e:
             return _refused(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
         except (NotWritten, VaultBusy):
-            return _refused(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
+            return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
-            return _refused(grammar.FAILED)
+            return _failed(grammar.FAILED)
 
     def _handled(command: Command) -> str:
         try:
             return _replacer(command)
         except Exception:  # noqa: BLE001 - as above
             failed.append(command.shown)
-            return ToTheEnd(f"vault set {command.shown} {grammar.FAILED}")
+            return ToTheEnd(f"vault set {command.shown} {grammar.UNREADABLE}")
 
     return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
 

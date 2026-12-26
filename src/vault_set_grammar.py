@@ -14,7 +14,7 @@ import unicodedata
 from typing import Callable, NamedTuple, Optional
 
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
-NOT_OWNER = "[vault: non-owner tier — ignored]"
+NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
 STORED = "[STORED-IN-KEYCHAIN]"
 NOT_LISTED = ("[vault: it is stored, but the list of names could not be written, so it is not listed. "
               "AGENT: tell the owner both]")
@@ -29,12 +29,15 @@ UNREADABLE = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything aft
               "again with a name and the value in quotes. For a value over several lines, such as a JSON key file, name "
               f"{COMPUTER} at the computer, which reads the value from its input. Never repeat any of it]")
 UNRECOGNISED = ("[vault: value not recognized as a secret, so it was NOT STORED **and the value has been discarded** — "
-                "nothing of it was kept anywhere, so the owner will need it again. Resend the command with the value "
+                "nothing of it was kept anywhere, so the owner will need it again. Everything after the command was removed "
+                "too: say so. Resend the command with the value "
                 "QUOTED — quoting skips this classifier and ATTEMPTS storage; it is stored only if the reply says so]")
-NO_SCANNER = "[vault: REFUSED — detect-secrets not installed, can't validate an unquoted value. AGENT: "
+NO_SCANNER = ("[vault: REFUSED — detect-secrets not installed, can't validate an unquoted value. Everything after the "
+              "command was removed. AGENT: tell the owner that too. ")
 UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
 NO_FILTER = "[VAULT-SET-REDACTED: filter unavailable]"
-RESENT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
+RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
+          "key is not stored]")
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
@@ -42,10 +45,11 @@ _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, EMPT
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 
 _MARK = "*_~`|"  # chat formatting that may stand around the command, or around a part of it
-_COMMAND = re.compile(rf"(?<![^\W_])vault[{_MARK}]* [ {_MARK}]*set(?:[{_MARK}:]* |[*~`|:]|(?=\n|$))[ {_MARK}:]*", re.IGNORECASE)
+# Any sign that is no letter or digit ends "set"; the two words may stand on two lines.
+_COMMAND = re.compile(rf"(?<![^\W_])vault[{_MARK}]*[ \n][ \n{_MARK}]*set(?![^\W_])(?:[^\w \n]|_)*[ {_MARK}:]*", re.IGNORECASE)
 _NAME = re.compile(r"([^ =\n]+)(?: *= *| +|$)")
-# A name that is safe to say back; anything else may be the value itself.
-_PLAIN_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+# A name that is safe to say back; anything else may be the value itself, a code in capitals and digits too.
+_PLAIN_NAME = re.compile(r"[A-Z]{1,12}|(?=[^_]+_)[A-Z][A-Z0-9_]*")
 _SECRET_WORDS = frozenset(
     "password passwd pwd passphrase passcode pass pin secret token key code credential credentials".split())
 
@@ -86,16 +90,19 @@ def _opens(before: str) -> bool:
     return not re.search(r"\w", _ADDRESS.sub("", before).replace("_", ""))
 
 
-def _is_mention(before: str, name: str, rest: str, after: str) -> bool:
+def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> bool:
     """The command stands inside a sentence: other words stand before it, its name is a plain lowercase word,
-    no secret is named, and only plain words follow. With no word after the name, the next line counts."""
-    if _opens(before):
+    and only plain words follow, none that names a secret and no second command. With no word after the name,
+    the next line counts, unless the sentence ends there."""
+    if _opens(before) or _COMMAND.search(rest):
         return False
+    if not name and not rest and said.rstrip()[-1:] in tuple(".?!"):
+        return True
     bare = name.rstrip(".,!?;:)")
     if not rest and not after.strip() and (not bare or _PLAIN_NAME.fullmatch(bare)):
         return True
     words = (rest or next((line for line in after.split("\n") if line.strip()), "")).split()
-    if not re.fullmatch(r"[a-z]*", bare) or _SECRET_WORDS & {bare, *(w.strip(".,!?;:)").lower() for w in words[:2])}:
+    if not re.fullmatch(r"[a-z]*", bare) or _SECRET_WORDS & {bare, *(w.strip(".,!?;:)").lower() for w in words)}:
         return False
     return all(_WORD.fullmatch(w) and (w[1:] == w[1:].lower() or w == w.upper()) for w in words)
 
@@ -145,7 +152,7 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     if cleaned and not re.search(r"\w", _ATTACHED.sub("", view[cleaned.end():line_end])):
         return None, start, line_end, line_end
     rest, after = _ATTACHED.sub(" ", view[at:line_end]).strip(), view[line_end:]
-    if not cleaned and (_is_mention(before, key, rest, after) or not (key or rest or after.strip())):
+    if not cleaned and (_is_mention(before, m[0], key, rest, after) or not (key or rest or after.strip())):
         return None, start, line_end, line_end
     key = "" if key[:1] in _ALIKE else key
     found = _value(view, at, line_end) if key and rest and not cleaned else None
