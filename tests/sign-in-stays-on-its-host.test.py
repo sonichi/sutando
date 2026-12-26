@@ -186,7 +186,7 @@ class CallersTest(unittest.TestCase):
             for code in (301, 302, 303, 307, 308):
                 with self.subTest(caller=caller.__name__, code=code):
                     self.assertEqual(self.ask(caller, code, "/there"), (False, 1, []))
-                    self.assertIn("the server redirected this request, and it was not repeated", self.said)
+                    self.assertIn("it was not repeated; it is not certain whether it arrived", self.said)
                     self.assertNotIn("https://", self.said)
 
     def test_a_read_redirected_on_its_own_host_still_works(self):
