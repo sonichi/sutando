@@ -2243,8 +2243,10 @@ class SelfRunClaudeEdges(SelfRunBase):
         with self.assertRaises(ValueError):
             self.sg._put_identity(self.cdir, ACCT_A)
         self.assertEqual(self.item(self.service), before)
+        wrote = json.dumps({"claudeAiOauth": OAUTH_A})
+        self.put_raw(wrote)
         with mock.patch.object(self.sg, "_write", side_effect=self.sg.KeychainError("x")):
-            self.assertIn("could not be put back", self.sg._undo(self.service, "me", before, "W."))
+            self.assertIn("could not be put back", self.sg._undo(self.service, "me", before, "W.", wrote))
 
     def test_a_folder_with_no_claude_code_item_is_refused_and_none_is_created(self):
         self.both_saved()

@@ -124,6 +124,7 @@ STILL_UNKEPT = ("I couldn't save the sign-in in use here as {label}'s, so I left
 UNNAMED = ("I can't save the sign-in in use here: it names no account, or it is one that can't be renewed. "
            "Nothing changed.")
 UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It is still saved."
+LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask me for the account card to check."
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -723,22 +724,17 @@ def _unsaved(ws: Path, cdir: Path, before: Optional[str], answer: str, ask: str)
 
 def _let_go(ws: Path, cdir: Path, before: Optional[str], answer: str) -> dict:
     """_settle for a worker's own folder that is to let go of the sign-in in `before`; one that fails is a sign-in not kept. On the
-    `answer` "save", one that nothing proves is saved by its name, unless the profile says it is another account's."""
+    `answer` "save", an account not saved yet joins by its name unless the profile says the sign-in is another's. A copy saved
+    before is replaced only by a proven one, whatever the answer: a session may have put another account's back under this name."""
     acct = _identity(oauth_account(str(cdir)))
     key, oauth = account_digest(acct) or "", _oauth_of(before)
     try:
-        was = _settle(ws, cdir, before, add=answer == "save")
+        add, accounts = answer == "save", _index(ws)
+        if add and key and oauth and key not in accounts and _owner(accounts, _fp(oauth)) is None:
+            add = _proven(oauth) in ("", key)
+        return _settle(ws, cdir, before, add=add)
     except (KeychainError, OSError):
-        was = {"current": key, "kept": False, "label": label_for(ws, key, acct) if acct else "", "fp": _fp(oauth) if oauth else ""}
-    if was["kept"] or answer != "save" or not (oauth and key) or _proven(oauth) not in ("", key):
-        return was
-    try:
-        if _live_blob(cdir) == before:
-            _keep(ws, _index(ws), key, acct, oauth)
-            return dict(was, kept=True)
-    except (KeychainError, OSError):
-        pass
-    return was
+        return {"current": key, "kept": False, "label": label_for(ws, key, acct) if acct else "", "fp": _fp(oauth) if oauth else ""}
 
 
 def _unkept(before: Optional[str], was: dict, answer: str) -> str:
@@ -956,7 +952,8 @@ def _reconcile(cdir: Path, service: str, account: str, before: Optional[str], to
     if words.endswith(" Nothing changed.") and not _is_back(service, before):
         words = words.replace(" Nothing changed.", "") + (" I couldn't confirm the previous sign-in is back in the "
                                                           "Keychain; ask me for the account card to check.")
-    if now != was and (was is not None or before is None):
+    # A sign-in made meanwhile came with its own name in the settings.
+    if now != was and (was is not None or before is None) and not words.endswith(LEFT_ANOTHER):
         try:
             _put_identity(cdir, was)
         except (OSError, ValueError):
@@ -978,16 +975,17 @@ def _is_back(service: str, before: Optional[str]) -> bool:
 
 
 def _undo(service: str, account: str, before: Optional[str], words: str, wrote: object = None) -> str:
-    """The folder's item put back to `before`. Where there was none, only what is known to be the sign-in just
-    written (`wrote`) is taken out: anything else there is a login made meanwhile."""
+    """The folder's item put back to `before`, over nothing but the sign-in just written (`wrote`) or an item that holds
+    none: any other sign-in there was made or refreshed meanwhile, and stays."""
     try:
+        there = _read(service)
+        live, was, mine = _oauth_of(there), _oauth_of(before), wrote if isinstance(wrote, dict) else _oauth_of(wrote)
+        if there == before or (live and was and _fp(live) == _fp(was)):
+            return words + " Nothing changed."
+        ours = there == wrote or bool(live and mine and _fp(live) == _fp(mine))
+        if not ours and (live or before is None):
+            return words + LEFT_ANOTHER
         if before is None:
-            there = _read(service)
-            if there is None:
-                return words + " Nothing changed."
-            live, mine = _oauth_of(there), wrote if isinstance(wrote, dict) else _oauth_of(wrote)
-            if there != wrote and not (live and mine and _fp(live) == _fp(mine)):
-                return words + " Another sign-in is there now, so I left that one in place."
             _delete(service, account)
         else:
             _write(service, account, before)
