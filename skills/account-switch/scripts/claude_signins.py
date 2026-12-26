@@ -125,6 +125,8 @@ UNNAMED = ("I can't save the sign-in in use here: it names no account, or it is 
            "Nothing changed.")
 UNKNOWN_FOLDER = "I can't tell which accounts are in use here, so I kept it. It is still saved."
 LEFT_ANOTHER = " Another sign-in is there now, so I left that one in place; ask me for the account card to check."
+MAY_BE_LOCKED = ("The Mac's Keychain didn't answer and may be locked. Look for a password window on that Mac, "
+                 "then try again.")
 KEY_IN_USE = " This folder is set to use an API key, so its sessions keep using that until the key is taken out."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), " + KEPT + ". "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
@@ -132,6 +134,10 @@ UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}),
 
 class KeychainError(Exception):
     """`security` could not answer, or refused; the words name no secret."""
+
+
+class Unanswered(KeychainError):
+    """`security` was still waiting when its time ran out, as it does while the Keychain is locked."""
 
 
 class Unwritable(KeychainError):
@@ -143,8 +149,15 @@ class Unwritable(KeychainError):
 def _security(args: list, stdin: Optional[str] = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(["security", *args], input=stdin, capture_output=True, text=True, timeout=TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise Unanswered("no answer in time") from None
     except (OSError, subprocess.SubprocessError) as e:
         raise KeychainError(type(e).__name__) from None
+
+
+def _locked_hint(e: Optional[BaseException]) -> str:
+    """What to add to a failure's words when the Keychain gave no answer in time."""
+    return f" {MAY_BE_LOCKED}" if isinstance(e, Unanswered) else ""
 
 
 def _read(service: str, account: str = "") -> Optional[str]:
@@ -520,8 +533,8 @@ def save_current(ws: Path, cdir: Optional[Path]) -> dict:
     try:
         with _locked(ws):
             got = _settle(ws, cdir, _live_blob(cdir))
-    except (KeychainError, OSError):
-        return out
+    except (KeychainError, OSError) as e:
+        return dict(out, note=(out["note"] + _locked_hint(e)).strip())
     out["current"] = got["current"]
     if not got["kept"] and got["current"] in _index(ws):
         out.update(note=" ".join(w for w in (out["note"], unsaved_note()) if w), replace=got["current"],
@@ -611,13 +624,15 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if other and _key_in(_index(ws), cdir) != key:
         return False, HELD.format(label=label, who=_named(other))
     service = keychain_service(str(cdir))
+    unread = f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed."
     try:
         want = _usable(_parsed(_read(SAVED_SERVICE, key)))
+    except Unanswered as e:
+        return False, unread + _locked_hint(e)       # another read would only wait as long again
     except KeychainError:
         want = None
     if want is None:
-        return _in_use(ws, cdir, key, entry) or (
-            False, f"Couldn't switch to {label}: its saved sign-in could not be read. Nothing changed.")
+        return _in_use(ws, cdir, key, entry) or (False, unread)
     try:
         before = _live_blob(cdir)
         # A signed-out core names no account. One that does, with no item, may have its sign-in elsewhere.
@@ -635,7 +650,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         was = _let_go(ws, cdir, before, unsaved) if own else _settle(ws, cdir, before, add=True)
         account = _account_attr(service)
     except KeychainError as e:
-        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed."
+        return False, f"Couldn't switch to {label}: the current sign-in could not be kept ({e}). Nothing changed.{_locked_hint(e)}"
     if was["kept"] and not was.get("newer") and was["current"] == key and current_key(cdir) == key:
         return None, f"Already using {label} — nothing to change."
     # The folder already holds a sign-in for `key` that no saved copy knows: only Replace may save it, and only
@@ -669,6 +684,9 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
     try:
         still = _live_blob(cdir) == before
+    except Unanswered as e:
+        return False, (f"Couldn't switch to {label}: the sign-in in use could not be checked again. Nothing changed."
+                       f"{_locked_hint(e)}")
     except KeychainError:
         still = False
     # The checks above may have waited on the network: a sign-in Claude Code refreshed meanwhile is not replaced.
@@ -684,7 +702,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
     except KeychainError as e:
         return False, _undo(service, account, before, f"Couldn't switch to {label}: the sign-in could not be written ({e}).",
-                            after)
+                            after) + _locked_hint(e)
     was_acct = _identity(oauth_account(str(cdir)))
     try:
         _put_identity(cdir, entry["account"])
@@ -827,6 +845,11 @@ def said_left_unsaved(words: str) -> str:
 def said_unsaved(words: str) -> bool:
     """Whether a `switch` or `sign_out` answer asks what to do with the unsaved account being left."""
     return any(str(words).startswith(w.split("{")[0]) for w in (UNSAVED, OUT_UNSAVED, UNKEPT))
+
+
+def said_locked(words: str) -> bool:
+    """Whether a `switch` answer says the Keychain gave no answer in time."""
+    return MAY_BE_LOCKED in str(words)
 
 
 def said_moved(words: str) -> bool:

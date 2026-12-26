@@ -809,6 +809,74 @@ class ClaudeRetire(ClaudeBase):
         self.assertEqual((again["imported"], again["retired"], again["left"]), (["alice@example.com · Acme"], 2, []))
 
 
+class ClaudeLockedKeychain(ClaudeBase):
+    """A locked Keychain is not refused: `security` waits until our limit. From call `n` on, none is answered."""
+
+    def folder(self):
+        cdir = self.ws / "claude"
+        cdir.mkdir()
+        (cdir / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT_A}))
+        self.service = cs.keychain_service(str(cdir))
+        self.put_item(self.service, json.dumps({"claudeAiOauth": oauth("a1")}))
+        for acct, token in ((ACCT_A, "a1"), (ACCT_B, "b1")):
+            cs._keep(self.ws, cs._index(self.ws), cs.account_digest(acct), cs._identity(acct), oauth(token))
+        return cdir
+
+    def locks_at(self, n, act):
+        real, calls, hung = cs.subprocess.run, [], []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if n and len(calls) >= n:
+                hung.append(argv)
+                raise cs.subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return real(argv, **kw)
+        with mock.patch.object(cs.subprocess, "run", run), \
+                mock.patch.object(cs, "_healthy", side_effect=lambda want, now: want):
+            return act(), len(calls), len(hung)
+
+    def every_step(self, act, check):
+        """`act` with the Keychain locked from each of its calls on, each time from a fresh start."""
+        _got, calls, _hung = self.locks_at(0, lambda c=self.folder(): act(c))
+        self.assertGreater(calls, 1)
+        for n in range(1, calls + 1):
+            with self.subTest(locks_at=n):
+                self.doCleanups()
+                self.setUp()
+                cdir = self.folder()
+                got, _calls, hung = self.locks_at(n, lambda: act(cdir))
+                check(n, cdir, got, hung)
+                self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_A))), oauth("a1"))
+                self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_B))), oauth("b1"))
+
+    def test_a_switch_names_the_lock_at_every_step_and_loses_no_sign_in(self):
+        def check(n, cdir, got, hung):
+            ok, words = got
+            self.assertIs(ok, False)
+            self.assertTrue(words.endswith(cs.MAY_BE_LOCKED), words)
+            self.assertFalse(cs.said_moved(words), words)
+            self.assertLessEqual(hung, 2, "each unanswered call is a wait of its own")
+            item = json.loads(next(i["p"] for i in self.items() if i["s"] == self.service))["claudeAiOauth"]
+            if cs.left_unchanged(ok, words):
+                self.assertEqual((item, hung), (oauth("a1"), 1))
+            self.assertIn(cs.save_current(self.ws, cdir)["current"],
+                          [cs.account_digest(ACCT_A if item == oauth("a1") else ACCT_B)], "the next card has it right")
+        self.every_step(lambda c: cs.switch(self.ws, c, cs.account_digest(ACCT_B)), check)
+
+    def test_a_card_names_the_lock_and_keeps_the_account(self):
+        def check(_n, _cdir, got, hung):
+            self.assertEqual((got["note"], got["current"], hung), (cs.MAY_BE_LOCKED, cs.account_digest(ACCT_A), 1))
+        self.every_step(lambda c: cs.save_current(self.ws, c), check)
+
+    def test_a_refusal_that_is_no_wait_does_not_speak_of_a_lock(self):
+        cdir = self.folder()
+        with mock.patch.object(cs, "_read", side_effect=cs.KeychainError("security exited 1")):
+            ok, words = cs.switch(self.ws, cdir, cs.account_digest(ACCT_B))
+            note = cs.save_current(self.ws, cdir)["note"]
+        self.assertEqual((ok, note), (False, ""))
+        self.assertNotIn("locked", words)
+
+
 class CardRetries(Keychain):
     def test_a_folder_is_marked_done_only_when_nothing_left_can_be_taken_later(self):
         acc = suite.acc
