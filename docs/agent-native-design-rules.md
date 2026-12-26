@@ -357,6 +357,10 @@ Lines 23 and 24 are for the web client.
   still answered through its result file, starting with `[no-send]` or `[REPLIED]` when the
   updated card already shows the outcome.
 - Open-ended questions stay chat. This rule is about actions the agent already knows.
+- In-chat UI follows the s.space platform rule "In-chat UI: one protocol", kept in the platform's
+  MCP tools and Actions reference for every agent type: interactive UI in a conversation is an MCP
+  App view (a `ui://` resource), not a new card payload, and the engine's existing cards move to
+  views when next changed.
 
 ## Mechanical checks worth adding later
 
