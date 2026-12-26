@@ -36,6 +36,8 @@ UNCONFIRMED = ("sending", "unknown")
 NEVER_SENT, NO_ROOM, MAY_STAND = "never_sent", "no_room", "may_stand"
 # The server refused a new question before storing anything: the owner has as many open cards from this agent as it allows.
 NO_PLACE = "open_question_limit"
+# The same for a card that is word for word one of this agent's that still waits for the owner.
+SAME_OPEN = "open_question_exists"
 # The server says when the next place opens; an answer may open one sooner, so a try waits no longer than this.
 NO_PLACE_WAIT_S = 15 * 60.0
 SWEEP_BUDGET_S = 45.0
@@ -58,6 +60,7 @@ ENDED = {"declined": "My owner said no to this.",
          "unused": "My owner said yes, but it wasn't done within 7 days, so that yes no longer counts. Ask again if you still "
                    "need it."}
 NEVER_ASKED = "I wasn't able to ask my owner within 7 days, so I haven't done this. Ask again if you still need it."
+ALREADY_ASKED = "I'm already asking my owner exactly this for another message of yours. The answer to that one will say how it went."
 
 
 class Host:
@@ -131,6 +134,13 @@ class OtherInstall(NotAsked):
 
     def __init__(self, detail: str):
         super().__init__("I couldn't look up our direct chat just now", detail)
+
+
+class AlreadyAsked(NotAsked):
+    """The very same question waits for the owner as another task's, which tells its outcome."""
+
+    def __init__(self, tid: str = "another task"):
+        super().__init__("the same question is already with them", f"{tid} asks the same", ALREADY_ASKED)
 
 
 class NoSignIn(NotAsked):
@@ -390,6 +400,9 @@ def _send(host: Host, call: agent_actions.Client, record: dict, sleep, tries: in
                 record.update(card=NO_ROOM, not_before=_next_place(e))
                 record.pop("unclear_from", None), record.pop("unclear_at", None)
                 raise
+            if e.code == SAME_OPEN:
+                record["card"] = NEVER_SENT
+                raise
             if e.transient and not isinstance(e, _DmHeld) and e.sent:
                 record.update(_unclear(record))
             taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
@@ -456,6 +469,11 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
         task_hold.drop_ask(host.result_dir, tid)
         raise
     except agent_actions.ActionError as e:
+        if e.code == SAME_OPEN:
+            task_hold.drop_ask(host.result_dir, tid)
+            if first_one := _asks_the_same(host, tid, record, e.details):
+                raise AlreadyAsked(first_one) from None
+            raise NotAsked("the same question is already with them", str(e)) from None
         if e.transient:  # whether it was sent is unknown: a repeat asks the same
             if record is not None:
                 task_hold.write_ask(host.result_dir, tid, record)
@@ -468,6 +486,24 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
               "question_id": question_id or ""}
     task_hold.write_ask(host.result_dir, tid, record)
     return record if question_id or record.get("told") else _tell_owner(host, call, tid, record)
+
+
+def _shown(record: dict) -> list:
+    """What makes two cards equal to the server, whatever else is sent beside it."""
+    return [_arguments(record)[k] for k in ("prompt", "options", "target_members")]
+
+
+def _asks_the_same(host: Host, tid: str, record: dict, said: dict) -> str:
+    """The earlier task of the same person that waits for the card the server means, "" when none does: only that one's
+    answer will tell them how it went. A card whose answer got lost is known by its words, since we have no id of it."""
+    named, sender = (said.get("same_question_id"), said.get("operation_id")), (host.fields(tid) or {}).get("sender")
+    for other, r in task_hold.asks(host.result_dir).items():
+        if other != tid and r["state"] in ("open", *UNCONFIRMED) and not host.settled(other) and (
+                r["question_id"] in named if r.get("question_id") else r["operation_id"] in named or (
+                    may_stand(r) and r["room"] == record["room"] and _shown(r) == _shown(record))
+        ) and sender and (host.fields(other) or {}).get("sender") == sender:
+            return other
+    return ""
 
 
 def _waits(record: dict) -> bool:

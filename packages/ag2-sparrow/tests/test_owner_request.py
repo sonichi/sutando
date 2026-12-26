@@ -1091,7 +1091,7 @@ class TheCard(World):
         second = "task-1784700000002"
         self.ask()
         self.pass_time(600)
-        self.assertEqual(self.ask(tid=second, access_tier="owner").line, req.ALREADY, "the limit on guests is not what stops it")
+        self.assertEqual(self.ask(tid=second, access_tier="owner").line, owner_question.ALREADY_ASKED, "the limit on guests is not what stops it")
         self.assertEqual(len(self.cards()), 1)
         self.ask(tid=second, user_id=PAT)
         self.assertEqual(len(self.cards()), 2, "another asker's own")
@@ -1103,7 +1103,7 @@ class TheCard(World):
         self.assertEqual(len(self.cards()), 2)
         self.space.answer("approve", qid="q_1")
         self.passes(2)
-        self.assertEqual(self.own.lines, [f"{LIN} {req.ALREADY}\n"])
+        self.assertEqual(self.own.lines, [f"{LIN} {owner_question.ALREADY_ASKED}\n"])
         self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
 
     def test_4_12_30_everything_else_gets_no_card_and_no_turn(self):
