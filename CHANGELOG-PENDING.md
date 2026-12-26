@@ -95,6 +95,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- worker-pool: a claim for a worker's own agent that got no clear answer keeps its secret, and the message prints the command that finishes it; before, the claim could be lost although the owner had approved it. A redirect no longer ends the wait for the owner's approval while their link still works. When an approval card may have been posted, the text that replaces it says "You may have this already".
 - commons-app-builder: research desks and task boards built from the templates notice when the viewer allows the page late, and fill in names and the list of agents, instead of showing "?" until the page is opened again. Apps already built keep the old behavior until rebuilt. ([#7684])
 - commons-app-builder: polls and trackers built from the templates notice when the viewer allows the page late, instead of showing "your vote: ?" or "Added by ?" until it is opened again. Apps already built keep the old behavior until rebuilt. ([#7664])
 - Slack, Telegram, Discord: a message is no longer posted twice when a file or a later part of it cannot be sent, when the answer to a send is lost, or when the bridge ends in the middle of a send. It is kept in `results/undelivered/`, and one line says so. A message the service refuses is tried again for ten minutes, one without a connection for a day; time asleep does not count, and a restart does not start it again. After that it is kept and you are told once. A voice or phone answer that Discord could not deliver for a day is no longer deleted.
