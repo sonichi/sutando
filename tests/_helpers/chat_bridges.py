@@ -34,14 +34,15 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
 
 
-def new_box() -> Path:
-    """A temp folder without MARK in its random name: logs and tasks name the folder, and the tests look for MARK there."""
-    while MARK in (box := Path(tempfile.mkdtemp(prefix="chat-bridges-"))).name:
-        box.rmdir()
-    return box
+def without_mark(folder: str) -> Path:
+    """`folder`, or a new one while its random name holds MARK: logs and tasks name it, and the tests look for MARK there."""
+    while MARK in Path(folder).name:
+        os.rmdir(folder)
+        folder = tempfile.mkdtemp(prefix="chat-bridges-")
+    return Path(folder)
 
 
-BOX = new_box()
+BOX = without_mark(tempfile.mkdtemp(prefix="chat-bridges-"))
 WS, STORE = BOX / "ws", BOX / "keychain"
 INDEX = WS / "state" / "secret-vault" / "keys.json"
 SENT: list = []
