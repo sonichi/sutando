@@ -1,6 +1,6 @@
 # seconds  path — measured on ubuntu-latest: per-file median of the per-suite seconds CI
 # printed in 36 leg log(s) of run(s) 51927297217 51928790031 51931457485 51931936185 51933523309 51936752669 51939088693 51939099752 51939438070 (2026-12-26).
-# Regenerate: scripts/gen-suite-costs.sh -r '<run-ids>' <leg-logs>... > tests/<python|shell|sparrow>-suite-costs.txt
+# Regenerate: bash scripts/measure-suite-costs.sh
 # A missing file counts as 60s; the table only steers balance, never which files run.
 22 tests/accessibility-probe-bounded.test.sh
 0 tests/app-model-submenu.test.sh

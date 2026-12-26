@@ -12,7 +12,7 @@ awk -v shards="$SHARDS" -v want="$SHARD" -v unlisted="$UNLISTED_S" -v table="$TA
   { n++; file[n] = $0; if ($0 in cost) c[n] = cost[$0] + 0; else { c[n] = unlisted; m++; if (m <= 10) names = names " " $0 }
     if (c[n] < 1) c[n] = 1 }
   END {
-    if (m && want == 1) printf "::notice::%d file(s) not in %s, counted as %d s each:%s%s. Measure again with scripts/gen-suite-costs.sh\n", \
+    if (m && want == 1) printf "::notice::%d file(s) not in %s, counted as %d s each:%s%s. To measure again: bash scripts/measure-suite-costs.sh\n", \
       m, table, unlisted, names, (m > 10 ? " ..." : "") > "/dev/stderr"
     # Ties break on the sorted input order, so the assignment is deterministic.
     for (i = 1; i <= n; i++) order[i] = i
