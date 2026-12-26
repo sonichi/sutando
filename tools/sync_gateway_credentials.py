@@ -11,6 +11,12 @@ One source, two generated artifacts (owner ruling 2026-08-05):
 comparing each copy to freshly-generated output (not copies to each other,
 which would miss both drifting together). Any difference exits 1 for CI.
 
+Two more go the same way, for the room ops client, which also runs without `src/`: its opener, and what
+became of a write.
+
+    src/same_host_open.py  ->  skills/agent-room-ops/same_host_open.py
+    src/write_outcome.py   ->  skills/agent-room-ops/write_outcome.py
+
 Usage:  python3 tools/sync_gateway_credentials.py          # (re)write copies
         python3 tools/sync_gateway_credentials.py --check  # CI guard
 """
@@ -34,25 +40,30 @@ TARGETS = (
     REPO / "packages" / "ag2-sparrow" / "ag2_sparrow" / "gateway_credentials.py",
     REPO / "skills" / "agent-room-ops" / "gateway_credentials.py",
 )
+COPIES = {target: CANONICAL for target in TARGETS}
+COPIES.update({REPO / "skills" / "agent-room-ops" / name: REPO / "src" / name
+               for name in ("same_host_open.py", "write_outcome.py")})
 
 
-def generated_content() -> str:
-    return HEADER + CANONICAL.read_text()
+def generated_content(source: Path = CANONICAL) -> str:
+    if source == CANONICAL:
+        return HEADER + source.read_text()
+    return (f"# GENERATED FROM {source.relative_to(REPO)}: edit that file, then\n"
+            "# run: python3 tools/sync_gateway_credentials.py\n") + source.read_text()
 
 
 def main() -> int:
-    want = generated_content()
     if "--check" in sys.argv:
-        bad = [str(t.relative_to(REPO)) for t in TARGETS
-               if not t.exists() or t.read_text() != want]
+        bad = [str(t.relative_to(REPO)) for t, source in COPIES.items()
+               if not t.exists() or t.read_text() != generated_content(source)]
         if bad:
             print("credential-contract drift — regenerate with "
                   "tools/sync_gateway_credentials.py:\n  " + "\n  ".join(bad))
             return 1
-        print(f"ok: {len(TARGETS)} generated copies match canonical")
+        print(f"ok: {len(COPIES)} generated copies match canonical")
         return 0
-    for t in TARGETS:
-        t.write_text(want)
+    for t, source in COPIES.items():
+        t.write_text(generated_content(source))
         print(f"wrote {t.relative_to(REPO)}")
     return 0
 

@@ -36,7 +36,7 @@ class ExtraContentTests(unittest.TestCase):
     def _post(self, **kwargs):
         cap = {}
         with mock.patch.object(sy, "http_json",
-                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {}))[1]):
+                               side_effect=lambda m, u, h, p: (cap.update(payload=p), (200, {"ok": True}))[1]):
             res = sy.say("hi", ROOM, HS, gate=None, **kwargs)
         return res, cap
 

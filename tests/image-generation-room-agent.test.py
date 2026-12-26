@@ -613,15 +613,31 @@ class Units(Base):
         with self.assertRaisesRegex(RuntimeError, "read failed: boom"):
             RA.room_ops_call(lambda cmd, **kw: done("boom"), "/x/room_ops.py", "read", ROOM)
 
-    def test_an_oversized_request_and_a_post_without_an_event_id_are_room_errors(self):
+    def test_an_oversized_request_is_a_room_error(self):
         with self.assertRaises(RA.RoomImageError) as ctx:
             RA.ask_image("x" * RA.MAX_POST_BYTES, ROOM, AGENT, runner=FakeRoom(lambda n, a: [], self.ws),
                          room_ops="/x/room_ops.py")
         self.assertEqual(ctx.exception.kind, "room_error")
-        no_id = lambda cmd, **kw: done(json.dumps({"ok": True}))
-        with self.assertRaises(RA.RoomImageError) as ctx:
-            RA.ask_image("x", ROOM, AGENT, runner=no_id, room_ops="/x/room_ops.py")
-        self.assertIn("no event id", str(ctx.exception))
+
+    def test_an_ask_that_may_have_arrived_counts_as_asked_and_is_found_by_its_code(self):
+        """A timeout, an unknown end or no event id: nobody else is asked, and a picture sent as a reply is taken."""
+        def timed_out(_ev):
+            raise subprocess.TimeoutExpired("say", 5)
+        for name, answer in (("timeout", timed_out), ("unknown", lambda _ev: {"ok": False, "state": "unknown", "reason": "HTTP 502"}),
+                             ("no id", lambda _ev: {"ok": True, "state": "done"})):
+            class Unsure(FakeRoom):
+                def __call__(self, cmd, **kw):
+                    done_ = super().__call__(cmd, **kw)
+                    return self._out(answer("$ask1")) if cmd[2] == "say" else done_
+
+            def script(n, asks):
+                quoted = text(OTHER, room.bodies[0], ev="$copy")
+                mine = {"sender": "@me:example.org", "event_id": "$ask1", "body": room.bodies[0]}
+                return [image(AGENT, thread="$ask1"), quoted, mine] if n >= 2 else [mine]
+            room = Unsure(script, self.ws)
+            with self.subTest(name):
+                rc, line = self.run_main(room)
+                self.assertEqual((rc, line["model"], room.verbs().count("say")), (0, f"room-agent:{AGENT}", 1))
 
     def test_a_failed_read_is_retried_on_the_next_poll(self):
         def script(n, asks):

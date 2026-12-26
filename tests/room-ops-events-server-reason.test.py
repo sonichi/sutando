@@ -73,7 +73,8 @@ class SubscribeTests(_EnvCase):
     def test_bodiless_403_is_the_plain_status_text(self):
         with mock.patch.object(ev, "http_json", side_effect=_http_error(403, b"")):
             res = ev.subscribe(ROOM, ["message.created"], agent_mxid=AGENT, gate=None)
-        self.assertEqual(res["reason"], "refused (403); the server gave no reason")
+        self.assertTrue(res["reason"].startswith("refused (403); the server gave no reason; it is not certain"))
+        self.assertEqual((res["state"], res["again"]), ("unknown", "look first: `events list`"))
 
 
 class PullTests(_EnvCase):

@@ -17,14 +17,14 @@ gate the actual write, so an under-privileged caller gets a clean error.
 from __future__ import annotations
 
 try:
-    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
-    from receipt import classify
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, write, HTTPError
+    import write_outcome
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import degrade_reason_from, gateway, http_json, server_words, HTTPError
-    from receipt import classify
+    from _gateway import degrade_reason_from, gateway, http_json, server_words, write, HTTPError
+    import write_outcome
 
 POLICY_TYPE = "space.ag2.policy"
 VALID_TIERS = ("owner", "guest")
@@ -104,20 +104,11 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
                      "state_key": "", "content": content}
     if agent_mxid:
         write_payload["agent_mxid"] = agent_mxid
-    try:
-        _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
-    except HTTPError as e:
-        return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e, write=True)}"}
-    except Exception as e:  # noqa: BLE001 - degrade, don't raise
-        return {"ok": False, "reason": f"policy write failed: {e}"}
-    if isinstance(res, dict) and res.get("error"):
-        return {"ok": False, "reason": server_words(res), "content": content}
-    if isinstance(res, dict) and (res.get("ok") is False or res.get("errcode")):
-        return {"ok": False, "reason": f"policy write failed: {res.get('errcode') or 'the server declined it'}",
-                "content": content}
-    _state, event_id, unconfirmed = classify(res)
-    return {"ok": True, "room_id": room_id, "content": content, "event_id": event_id,
-            **({"reason": unconfirmed} if unconfirmed else {})}
+    done, told = write(lambda: http_json("POST", f"{base}/v1/room", headers, write_payload),
+                       "`members` and the room's settings show who may do what", harmless=True)
+    if not done.done:
+        told["reason"] = f"policy write{'' if done.state == write_outcome.UNKNOWN else ' failed'}: {told['reason']}"
+    return {"ok": done.done, "room_id": room_id, "content": content, "event_id": done.answer.get("event_id"), **told}
 
 
 def parse_tier_pairs(pairs: "list | None") -> dict:

@@ -188,7 +188,8 @@ class GrantRoomTests(unittest.TestCase):
              mock.patch.object(gr, "http_json", fake):
             res = gr.grant_room(ROOM, tiers={"@u:hs": "owner"})
         self.assertFalse(res["ok"])
-        self.assertIn("policy write failed", res["reason"])
+        self.assertIn("policy write: no whole answer came", res["reason"])
+        self.assertEqual(res["state"], "unknown")
 
 
 class CliDispatchTests(unittest.TestCase):

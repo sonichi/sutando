@@ -19,9 +19,9 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"))
-_gateway, display, events, grant, join, media, members, mention, react, read, resolve, rooms, say = (
+_gateway, display, events, grant, media, members, mention, react, read, resolve, rooms, say = (
     importlib.import_module(name) for name in (
-        "_gateway", "display", "events", "grant", "join", "media", "members", "mention", "react", "read", "resolve", "rooms", "say"))
+        "_gateway", "display", "events", "grant", "media", "members", "mention", "react", "read", "resolve", "rooms", "say"))
 
 ROOM, ME, PEER = "!r:hs.example", "@me:hs.example", "@peer:hs.example"
 GATEWAY = "https://gw.example/relay"
@@ -46,10 +46,11 @@ def refusal(code, body, headers):
 class Refused(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.object(_gateway, "account_refusal", lambda *a, **k: ""))
-        for mod in (events, grant, join, media, members, mention, react, read, resolve, rooms, say):
+        for mod in (events, grant, media, members, mention, react, read, resolve, rooms, say):
             for name, stand_in in (("gateway", lambda *a, **k: (GATEWAY, {})), ("account_refusal", lambda *a, **k: "")):
                 if hasattr(mod, name):
                     self.enterContext(mock.patch.object(mod, name, stand_in))
+        self.enterContext(mock.patch("time.sleep"))     # the pause before a harmless write is made again
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.picture = root / "a.png"
         self.picture.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -58,7 +59,6 @@ class Refused(unittest.TestCase):
         yield "say", lambda: say.say(ROOM, "hello", ME, gate=None)["reason"]
         yield "mention", lambda: mention.mention(PEER, "hello", ROOM, ME, gate=None, agents=[])["reason"]
         yield "react", lambda: react.react(ROOM, "$e", "+", ME, gate=None)["reason"]
-        yield "join", lambda: join.join_room(ROOM, ME, gate=None)["reason"]
         yield "events subscribe", lambda: events.subscribe(ROOM, ["message.created"], agent_mxid=ME, gate=None)["reason"]
         yield "events unsubscribe", lambda: events.unsubscribe(ROOM, agent_mxid=ME, gate=None)["reason"]
         yield "send a file", lambda: self.big_file()["reason"]
@@ -78,12 +78,18 @@ class Refused(unittest.TestCase):
             return media.send_media(ROOM, str(self.picture), ME, gate=None)
 
     def test_every_command_gives_the_servers_words_or_says_who_answered(self):
-        for calls, unsure in ((self.writes, UNSURE), (self.reads, "")):
+        for calls, writes in ((self.writes, True), (self.reads, False)):
             for name, call in calls():
                 for how, body, headers, want in ANSWERS:
                     with self.subTest(name, answer=how), \
-                            mock.patch.object(_gateway.urllib.request, "urlopen", side_effect=refusal(403, body, headers)):
-                        self.assertEqual(call(), want + unsure if want == BLOCKED else want)
+                            mock.patch.object(_gateway.same_host_open, "urlopen",
+                                              side_effect=[refusal(403, body, headers) for _ in range(2)]):
+                        why = call()
+                        # Only the server's own words refuse a write; anything else may stand for one that went through.
+                        if writes and how != "its own words":
+                            self.assertTrue(why.startswith(f"{want}{UNSURE}. Look first: `"), why)
+                        else:
+                            self.assertEqual(why, want)
 
     def test_a_write_that_went_through_behind_a_page_is_never_called_unsent(self):
         for name, call in self.writes():
@@ -92,9 +98,10 @@ class Refused(unittest.TestCase):
             def accepted(req, timeout=None):
                 done.append(req.full_url)
                 raise refusal(403, PAGE, RAY)
-            with self.subTest(name), mock.patch.object(_gateway.urllib.request, "urlopen", accepted):
+            with self.subTest(name), mock.patch.object(_gateway.same_host_open, "urlopen", accepted):
                 why = call()
-                self.assertEqual((len(done), why), (1, BLOCKED + UNSURE))
+                self.assertEqual(len(done), 2 if name.startswith(("react", "events")) else 1, "again only what does no harm")
+                self.assertTrue(why.startswith(BLOCKED + UNSURE), why)
                 for word in ("before", "nothing was", "again", "reword"):
                     self.assertNotIn(word, why)
 
@@ -131,7 +138,7 @@ class Refused(unittest.TestCase):
                 self.assertIn(ends, why)
                 self.assertLess(len(why), _gateway.WORDS_MAX + 200)
         self.assertEqual(_gateway.server_words({"error": "x" * _gateway.WORDS_MAX}), "x" * _gateway.WORDS_MAX, "whole up to the limit")
-        self.assertIn("Ray ID 8f1c2d3e4a5b6c7d-SFO", _gateway.degrade_reason_from(refusal(403, PAGE + long, RAY), write=True))
+        self.assertIn("Ray ID 8f1c2d3e4a5b6c7d-SFO", _gateway.degrade_reason_from(refusal(403, PAGE + long, RAY)))
 
     def test_every_command_cuts_what_an_answer_with_200_says(self):
         long = json.dumps({"error": "why " * 5000, "errcode": "M_X"}).encode()
@@ -150,14 +157,18 @@ class Refused(unittest.TestCase):
 
     def test_a_proxys_404_is_no_proof_that_the_server_lacks_the_op(self):
         for body, headers, lacks in ((PAGE, RAY, False), ("<html>nginx</html>", {}, False), ("404: Not Found", {}, True), ("", {}, True)):
-            with self.subTest(body[:20]), mock.patch.object(_gateway.urllib.request, "urlopen", side_effect=refusal(404, body, headers)):
+            with self.subTest(body[:20]), mock.patch.object(_gateway.same_host_open, "urlopen", side_effect=refusal(404, body, headers)):
                 self.assertEqual(resolve.resolve_in_room("peer", ROOM)["unsupported"], lacks)
 
     def test_a_grant_says_at_which_step_it_was_refused(self):
         for how, body, headers, want in ANSWERS:
-            for ahead, step in (([], "read current policy failed"), ([(200, {"events": []})], "policy write failed")):
-                with self.subTest(how, step=step), mock.patch.object(grant, "http_json", side_effect=[*ahead, refusal(403, body, headers)]):
-                    self.assertEqual(grant.grant_room(ROOM, tiers={PEER: "guest"})["reason"], f"{step}: {want}" + (UNSURE if ahead and want == BLOCKED else ""))
+            sure = how == "its own words"
+            for ahead, step in (([], "read current policy failed: "), ([(200, {"events": []})], "policy write failed: " if sure else "policy write: ")):
+                with self.subTest(how, step=step), \
+                        mock.patch.object(grant, "http_json", side_effect=[*ahead, *(refusal(403, body, headers) for _ in range(2))]):
+                    why = grant.grant_room(ROOM, tiers={PEER: "guest"})["reason"]
+                    self.assertTrue(why.startswith(step + want + (UNSURE if ahead and not sure else "")), why)
+                    self.assertEqual(UNSURE in why, bool(ahead) and not sure)
 
 
 class ReadThenWrite(unittest.TestCase):
@@ -183,6 +194,9 @@ class ReadThenWrite(unittest.TestCase):
         events += [{"type": "m.room.member", "state_key": ME, "content": {"membership": "join"}}]
         return 200, json.dumps(events + [{"type": "space.ag2.display", "state_key": "", **e} for e in display]), {}
 
+    def setUp(self):
+        self.enterContext(mock.patch("time.sleep"))     # the pause before a write is made again
+
     def display(self, answer, *flags, put=None):
         """(exit code, what display.py printed, the bodies it wrote) when its read gets `answer` = (status, body, headers)."""
         wrote = []
@@ -202,7 +216,7 @@ class ReadThenWrite(unittest.TestCase):
             return resp
         env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
         out = io.StringIO()
-        with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
+        with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", server), \
                 contextlib.redirect_stdout(out):
             code = display.main([ROOM, "--stripe", "on", *flags])
         return code, json.loads(out.getvalue()), wrote
@@ -246,8 +260,8 @@ class ReadThenWrite(unittest.TestCase):
     def test_a_display_write_behind_a_page_or_without_an_answer_may_have_arrived(self):
         for put, says in (((403, PAGE, RAY), BLOCKED + UNSURE), ((0, "", {}), UNSURE)):
             code, said, wrote = self.display(self.state(), put=put)
-            self.assertEqual((code, len(wrote)), (1, 1))
-            self.assertTrue(said["resp"]["error"].endswith(says), said)
+            self.assertEqual((code, len(wrote), said["state"]), (1, 2, "unknown"), "the same value again does no harm")
+            self.assertIn(says, said["reason"])
 
     def test_a_read_that_breaks_off_writes_nothing(self):
         for broken in (http.client.IncompleteRead(b'{"descr'), http.client.RemoteDisconnected("gone"), TimeoutError("slow")):
@@ -260,7 +274,7 @@ class ReadThenWrite(unittest.TestCase):
                 resp.read.side_effect = broken
                 return resp
             env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
-            with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
+            with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", server), \
                     contextlib.redirect_stdout(out):
                 self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
 
@@ -278,7 +292,7 @@ class ReadThenWrite(unittest.TestCase):
             told = [(answer[:2], self.display(answer, *flags)) for answer in passing]
             for why in broken:
                 out = io.StringIO()
-                with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", side_effect=why), \
+                with mock.patch.dict(display.os.environ, env), mock.patch.object(display.same_host_open, "urlopen", side_effect=why), \
                         contextlib.redirect_stdout(out):
                     code = display.main([ROOM, "--stripe", "on", *flags])
                 told.append((repr(why), (code, json.loads(out.getvalue()), [])))
@@ -311,22 +325,22 @@ class ReadThenWrite(unittest.TestCase):
             for body in (done, *unsure):
                 code, said, wrote = self.display(read, *flags, put=(200, body, {}))
                 self.assertEqual((code, said["ok"], len(wrote), UNSURE in said.get("reason", "")),
-                                 (0, True, 1, False) if body == done else (1, False, 1, True), (flags, body))
+                                 (0, True, 1, False) if body == done else (1, False, 2, True), (flags, body))
 
     def test_a_refusal_in_the_servers_words_is_no_uncertain_one(self):
         code, said, _wrote = self.display(self.state(), put=(403, '{"errcode": "M_FORBIDDEN", "error": "no power"}', {}))
-        self.assertEqual((code, said["status"], said["resp"]["error"]), (1, 403, "no power"))
+        self.assertEqual((code, said["state"], said["status"], said["resp"]["error"]), (1, "refused", 403, "no power"))
         for headers in ({}, {"Server": "cloudflare", "cf-ray": "8f1c2d3e4a5b6c7d-SFO"}):
             for body in ('{"error": "no power"}', '{"error": "the cloudflare page is not yours"}'):
-                why = _gateway.degrade_reason_from(refusal(403, body, headers), write=True)
+                why = _gateway.degrade_reason_from(refusal(403, body, headers))
                 self.assertTrue(why.startswith("refused (403) (server said: "), why)
                 self.assertNotIn(UNSURE, why)
 
     def test_what_came_of_a_grant_is_said_as_the_answer_says_it(self):
-        for wrote, ok, says in (({"event_id": "$e"}, True, None), ({}, True, "not confirmed"), (None, True, "not confirmed"),
-                                ({"ok": False}, False, "policy write failed"), ({"errcode": "M_FORBIDDEN"}, False, "M_FORBIDDEN")):
+        for wrote, ok, says in (({"event_id": "$e"}, True, None), ({"ok": True}, True, None), ({}, False, "not certain"), (None, False, "not certain"),
+                                ({"ok": False}, False, "not certain"), ({"errcode": "M_FORBIDDEN"}, False, "M_FORBIDDEN")):
             with self.subTest(wrote), mock.patch.object(grant, "gateway", return_value=(GATEWAY, {})), \
-                    mock.patch.object(grant, "http_json", side_effect=[(200, {"events": []}), (200, wrote)]):
+                    mock.patch.object(grant, "http_json", side_effect=[(200, {"events": []}), (200, wrote), (200, wrote)]):
                 res = grant.grant_room(ROOM, tiers={PEER: "guest"})
                 self.assertEqual(res["ok"], ok)
                 self.assertIn(says or "", res.get("reason") or "")

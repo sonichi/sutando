@@ -34,8 +34,10 @@ import time
 import urllib.request
 
 from _gateway import (HTTP_TIMEOUT, gate_allows, load_gate, gateway, http_json,
-                      degrade_reason_from, server_words, urlencode, HTTPError, URLError)
-import receipt as _receipt
+                      degrade_reason_from, server_words, urlencode, write, HTTPError, URLError)
+import write_outcome
+from say import LOOK, NO_ID
+import same_host_open
 
 DEFAULT_WAIT = 30
 
@@ -71,19 +73,28 @@ def _op_call(op, room_id, agent_mxid, gate, extra=None, *, gated=True):
     agent_mxid = agent_mxid or os.environ.get("AGENT_MXID")
     if gated:
         if not room_id:
-            return _result(False, room_id=room_id, reason="room_id is required")
+            return _result(False, room_id=room_id, reason="room_id is required", state=write_outcome.NOT_SENT)
         gate = load_gate() if gate is None else gate
         if not gate_allows(agent_mxid, room_id, gate):
             return _result(False, room_id=room_id,
-                           reason=f"client gate denied for {agent_mxid}")
+                           reason=f"client gate denied for {agent_mxid}", state=write_outcome.NOT_SENT)
     base, headers = gateway(room_id)
     if not base:
-        return _result(False, room_id=room_id, reason="no gateway configured")
+        return _result(False, room_id=room_id, reason="no gateway configured",
+                       state=write_outcome.NOT_SENT)
     payload = {"op": op, **({"room_id": room_id} if room_id else {}), **(extra or {})}
+
+    def post():
+        return http_json("POST", f"{base}/v1/room", headers, payload)
+    if op != "events_subscriptions":
+        emits = op == "event"
+        got, told = write(post, LOOK if emits else "`events list`", base=base, key=payload.get("dedupe_key", ""),
+                          harmless=not emits, **({} if emits else {"proof": bool}))
+        return got.answer if got.done else {**_result(False, room_id=room_id), **told}
     try:
-        _status, res = http_json("POST", f"{base}/v1/room", headers, payload)
+        _status, res = post()
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=op != "events_subscriptions"))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     if not isinstance(res, dict):
@@ -110,7 +121,7 @@ def subscribe(room_id, event_types, filters=None, agent_mxid=None, *, gate=None)
     sub_id = sub_obj.get("subscription_id") if isinstance(sub_obj, dict) else None
     if sub_id is None:
         sub_id = res.get("subscription_id")
-    return _result(True, room_id=room_id, subscription_id=sub_id)
+    return _result(True, room_id=room_id, subscription_id=sub_id, state=write_outcome.DONE)
 
 
 def unsubscribe(room_id, agent_mxid=None, *, gate=None):
@@ -118,7 +129,7 @@ def unsubscribe(room_id, agent_mxid=None, *, gate=None):
     res = _op_call("events_unsubscribe", room_id, agent_mxid, gate)
     if res.get("ok") is False:
         return res
-    return _result(True, room_id=room_id)
+    return _result(True, room_id=room_id, state=write_outcome.DONE)
 
 
 def subscriptions(agent_mxid=None):
@@ -131,7 +142,7 @@ def subscriptions(agent_mxid=None):
     return _result(True, subscriptions=res.get("subscriptions") or [])
 
 
-def emit(room_id, event_type, content, agent_mxid=None, *, gate=None):
+def emit(room_id, event_type, content, agent_mxid=None, *, gate=None, key=""):
     """op `event` → one typed TIMELINE event sent as this agent.
 
     The accepted type namespace is the SERVER's rule, not re-encoded here — a
@@ -139,13 +150,11 @@ def emit(room_id, event_type, content, agent_mxid=None, *, gate=None):
     type may return a bare HTTP 502 with no `reason` rather than refuse legibly.
     """
     res = _op_call("event", room_id, agent_mxid, gate,
-                   {"type": event_type, "content": content})
+                   {"type": event_type, "content": content, "dedupe_key": key or write_outcome.new_key("emit")})
     if res.get("ok") is False:
         return res
-    # Same three-state receipt as say/mention: UNCONFIRMED stays ok:true so a
-    # caller cannot re-send an event that already landed.
-    state, event_id, reason = _receipt.classify(res)
-    return _result(True, room_id=room_id, event_id=event_id, reason=reason, state=state)
+    event_id = res.get("event_id")
+    return _result(True, room_id=room_id, event_id=event_id, reason=None if event_id else NO_ID, state=write_outcome.DONE)
 
 
 # --------------------------------------------------------------------------- #
@@ -156,7 +165,7 @@ def _http_get_json(url, headers, timeout):
     OWN socket timeout — _gateway.http_request pins HTTP_TIMEOUT (15s), which
     would kill a wait=30 poll mid-hold."""
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with same_host_open.urlopen(req, timeout=timeout) as resp:
         body = resp.read()
     return json.loads(body.decode("utf-8") or "{}")
 
@@ -238,7 +247,7 @@ def _iter_lines(resp):
 def _open_stream(url, headers):
     """Seam for tests; returns the live response object (iterable by line)."""
     req = urllib.request.Request(url, headers=headers, method="GET")
-    return urllib.request.urlopen(req, timeout=STREAM_READ_TIMEOUT)
+    return same_host_open.urlopen(req, timeout=STREAM_READ_TIMEOUT)
 
 
 def _cursor_of(sse_id, envelope):
@@ -273,6 +282,8 @@ def stream(cursor=None, on_event=None, keepalive_cb=None, *, stop=None, max_even
     try:
         resp = _open_stream(f"{base}/v1/events/stream", h)
     except HTTPError as e:
+        if 300 <= e.code < 400:
+            raise RuntimeError(f"the server sent the stream to another address (HTTP {e.code}); it isn't followed") from e
         if e.code in (401, 403, 404):
             raise RuntimeError(degrade_reason_from(e)) from e
         raise StreamDisconnected(f"HTTP {e.code} opening stream") from e

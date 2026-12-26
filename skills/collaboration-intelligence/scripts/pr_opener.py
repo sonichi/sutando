@@ -82,6 +82,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 _HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+from room_time import message_time  # noqa: E402
 _REPO = _HERE.parents[2]
 NOTIFY = _HERE / "notify_reviewers.py"
 ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
@@ -346,30 +348,13 @@ def acting_agent(room: str) -> str:
     return mxid.strip() if isinstance(mxid, str) else ""
 
 
-def _when(ts) -> Optional[datetime.datetime]:
-    """A message timestamp (epoch seconds or ms, or ISO 8601 with a zone); None when unreadable."""
-    if isinstance(ts, bool):
-        return None
-    if isinstance(ts, (int, float)):
-        seconds = ts / 1000 if ts > 1e11 else ts
-        try:
-            return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None
-    try:
-        when = datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return when if when.tzinfo is not None else None
-
-
 def receipt_in(messages, digest: str, actor: str, since) -> "tuple[str, str]":
     """(event id, "") of `actor`'s post of the text at or after `since`; ("", why) otherwise."""
     if not digest:
         return "", "the earlier attempt kept no copy of its text to look for"
     if not actor:
         return "", "the earlier attempt recorded no posting agent"
-    attempted = _when(since)
+    attempted = message_time(since)
     if attempted is None:
         return "", "the attempt's time is unreadable"
     seen = []
@@ -380,7 +365,7 @@ def receipt_in(messages, digest: str, actor: str, since) -> "tuple[str, str]":
         if m.get("sender") != actor or not isinstance(event, str) or not event.strip():
             seen.append("a match not posted by the recorded actor or without an event id")
             continue
-        when = _when(m.get("ts"))
+        when = message_time(m.get("ts"))
         if when is not None and when >= attempted:
             return event, ""
         seen.append("a match with no readable timestamp or older than the attempt")
@@ -527,8 +512,8 @@ def _notice(argv: list) -> "tuple[str, str]":
             return NOT_SENT, f"notify_reviewers refused (exit {p.returncode})"
         return UNKNOWN, f"notify_reviewers reported no outcome (exit {p.returncode})"
     last = outcomes[-1] if isinstance(outcomes[-1], dict) else {}
-    if last.get("posted") is False:
-        return NOT_SENT, "room_ops refused before sending"
+    if last.get("posted") is False or last.get("state") in (NOT_SENT, "refused"):
+        return NOT_SENT, "nothing was sent"
     event = str(last.get("event_id") or "")
     if last.get("ok") is True and event:
         return CONFIRMED, event
@@ -569,8 +554,7 @@ def _post(argv: list) -> "tuple[str, str]":
             return CONFIRMED, event
         return UNCONFIRMED, str(payload.get("reason") or "room_ops returned no event id")[:200]
     why = str(payload.get("reason") or "no reason")[:200]
-    # Only `not_sent` is a refusal before any network call; an HTTP or transport error may have posted.
-    return (NOT_SENT, why) if payload.get("state") == NOT_SENT else (UNKNOWN, why)
+    return (NOT_SENT, why) if payload.get("state") in (NOT_SENT, "refused") else (UNKNOWN, why)
 
 
 def notice_command(key: str, repo: str, message: str) -> list:

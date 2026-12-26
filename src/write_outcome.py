@@ -92,7 +92,12 @@ def of_error(e: Exception) -> Outcome:
         answer = _json_object(e.read(BODY_MAX) or b"")
     except Exception:  # noqa: BLE001 - an error body cut on its way says nothing
         answer = None
-    code, said = e.code, _said(answer or {})
+    return of_status(e.code, answer, e.headers.get("Retry-After") if e.headers else None)
+
+
+def of_status(code: int, answer: "dict | None", retry_after=None) -> Outcome:
+    """The outcome of an answer that is no 2xx; `answer` is its JSON, None when it carried none."""
+    said = _said(answer or {})
     why = f"HTTP {code}: {said}" if said else f"HTTP {code}"
     posted = (answer or {}).get("posted")       # the server's own word goes before the status
     if answer is None or answer.get("cloudflare_error") or posted not in (None, False):
@@ -101,7 +106,7 @@ def of_error(e: Exception) -> Outcome:
         return Outcome(UNKNOWN, why, answer, code)
     if code == 429:
         try:
-            wait = min(max(float(e.headers.get("Retry-After")), 1.0), 3600.0)
+            wait = min(max(float(retry_after), 1.0), 3600.0)
         except (TypeError, ValueError):
             wait = WAIT_S
         return Outcome(NOT_SENT, why, answer, code, wait)
@@ -113,10 +118,11 @@ def of_error(e: Exception) -> Outcome:
     return Outcome(UNKNOWN if unclear else REFUSED, why, answer, code)
 
 
-def of_answer(status: int, raw: bytes, proof: "Callable[[dict], object]") -> Outcome:
-    """The outcome of a 2xx: done when it carries `proof`, or says ok itself."""
-    answer = _json_object(raw)
-    if answer is None:
+def of_answer(status: int, raw, proof: "Callable[[dict], object]") -> Outcome:
+    """The outcome of a 2xx, given as its bytes or as the JSON read from them: done when it carries `proof`, or says
+    ok itself."""
+    answer = _json_object(raw) if isinstance(raw, bytes) else raw
+    if not isinstance(answer, dict):
         return Outcome(UNKNOWN, "the answer was empty or no JSON", {}, status)
     if answer.get("ok") is False or answer.get("error") or answer.get("errcode"):
         state = REFUSED if answer.get("posted") is False else UNKNOWN

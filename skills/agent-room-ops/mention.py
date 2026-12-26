@@ -27,9 +27,10 @@ import os
 import re
 from urllib.parse import unquote
 
-from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, HTTPError, URLError
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, write
 from resolve import resolve_user, match_member, resolve_in_room, slug_handle, is_ambiguous
-import receipt as _receipt
+import write_outcome
+from say import LOOK, NO_ID
 from relations import RelationError, relation_fields
 
 
@@ -40,7 +41,7 @@ def _result(ok, *, room_id=None, mxid=None, event_id=None, candidates=None, reas
     # `posted`: False = refused before any send, True = sent, None = sent with unknown outcome.
     return {"ok": bool(ok), "room_id": room_id, "mxid": mxid, "event_id": event_id,
             "candidates": candidates or [], "reason": reason, "resolved_by": resolved_by,
-            "posted": posted}
+            "posted": posted, "state": write_outcome.DONE if ok else write_outcome.NOT_SENT}
 
 
 # One address at the start of a text, plain or as a Markdown link to it, with the colon, comma or dash after it.
@@ -162,7 +163,7 @@ def _resolve_from_room(handle: str, room_id: str, agent_mxid: str | None,
 
 def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = None,
             *, gate=None, agents: list | None = None,
-            reply_to: str | None = None, thread_root: str | None = None) -> dict:
+            reply_to: str | None = None, thread_root: str | None = None, key: str = "") -> dict:
     """Resolve `handle` → mxid and post a triggering @-mention into `room_id`
     (inside the thread rooted at `thread_root` when given).
 
@@ -221,34 +222,28 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
                        reason="no gateway configured", posted=False)
 
     body = build_body(mxid, message)
-    try:
-        # `mentions` → m.mentions (broker, 2026-07-21); the mxid LEADING `body` is
-        # the routing token AND the literal pilled for humans. Both stay — never move it.
-        cid = os.environ.get("SUTANDO_WORKER_SEAT") or os.environ.get("SUTANDO_CORE_ID")
-        worker = os.environ.get("SUTANDO_WORKER_ID") or (f"worker-{cid}" if cid else None)
-        _color = (os.environ.get("SUTANDO_WORKER_ACCENT")
-                  or os.environ.get("SUTANDO_WORKER_COLOR"))  # COLOR: one-release alias
-        _stripe = os.environ.get("SUTANDO_WORKER_STRIPE")
-        _attn = os.environ.get("SUTANDO_WORKER_ATTENTION") == "1"
-        _style = os.environ.get("SUTANDO_WORKER_STYLE")
-        _styles = ("stripe", "highlight", "none")
-        _w = ({"id": worker,
-               **({"color": _color} if _color else {}),
-               **({"stripe": _stripe != "0"} if _stripe in ("0", "1") else {}),
-               **({"style": _style} if _style in _styles else {}),
-               **({"attention": True} if _attn else {})}
-              if worker else None)
-        stamp = {"extra_content": {"space.ag2.worker": _w}} if _w else {}
-        _status, parsed = http_json(
-            "POST", f"{base}/v1/room", headers,
-            {"op": "message", "room_id": room_id, "body": body, "mentions": [mxid], **rel, **stamp},
-        )
-    except HTTPError as e:
-        return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
-                       reason=degrade_reason_from(e, write=True))
-    except (URLError, TimeoutError) as e:
-        return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
-                       reason=f"network error: {e}")
-    # Same envelope as `say`, so the same reading — see receipt.py.
-    _state, event_id, _reason = _receipt.classify(parsed)
-    return _result(True, room_id=room_id, mxid=mxid, event_id=event_id, resolved_by=source, posted=True)
+    # `mentions` → m.mentions (broker, 2026-07-21); the mxid LEADING `body` is
+    # the routing token AND the literal pilled for humans. Both stay — never move it.
+    cid = os.environ.get("SUTANDO_WORKER_SEAT") or os.environ.get("SUTANDO_CORE_ID")
+    worker = os.environ.get("SUTANDO_WORKER_ID") or (f"worker-{cid}" if cid else None)
+    _color = (os.environ.get("SUTANDO_WORKER_ACCENT")
+              or os.environ.get("SUTANDO_WORKER_COLOR"))  # COLOR: one-release alias
+    _stripe = os.environ.get("SUTANDO_WORKER_STRIPE")
+    _attn = os.environ.get("SUTANDO_WORKER_ATTENTION") == "1"
+    _style = os.environ.get("SUTANDO_WORKER_STYLE")
+    _styles = ("stripe", "highlight", "none")
+    _w = ({"id": worker,
+           **({"color": _color} if _color else {}),
+           **({"stripe": _stripe != "0"} if _stripe in ("0", "1") else {}),
+           **({"style": _style} if _style in _styles else {}),
+           **({"attention": True} if _attn else {})}
+          if worker else None)
+    stamp = {"extra_content": {"space.ag2.worker": _w}} if _w else {}
+    key = key or write_outcome.new_key("mention")
+    payload = {"op": "message", "room_id": room_id, "body": body, "mentions": [mxid], "dedupe_key": key, **rel, **stamp}
+    got, told = write(lambda: http_json("POST", f"{base}/v1/room", headers, payload), LOOK, base=base, key=key)
+    event_id = got.answer.get("event_id") if got.done else None
+    if got.done and not event_id:
+        told["reason"] = NO_ID
+    return {**_result(got.done, room_id=room_id, mxid=mxid, event_id=event_id, resolved_by=source,
+                      posted=True if got.done else None), **told}

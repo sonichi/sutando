@@ -65,7 +65,9 @@ REMINDER = ("This skill only reminds. Before doing a due action, the holder chec
             "the usual approvals still apply. If an earlier attempt may have succeeded and there is no "
             "receipt, check the actual outcome before repeating the action.")
 LEASE_SEC = 900
-SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
+# not_sent: not now (no connection, or the server asked to wait). refused: not until something changes.
+SENT, NOT_SENT, REFUSED, UNCERTAIN = "sent", "not_sent", "refused", "uncertain"
+REFUSED_REST_SEC = 24 * 3600.0
 SELF = "self"  # the holder is this agent: nothing is posted, the row is only surfaced here
 MANIFEST = HERE.parent / "manifest.json"
 DEFAULT_GRACE_MIN = 60
@@ -193,13 +195,20 @@ def _is_self(mxid: str, room: Optional[str]) -> bool:
 
 
 def _mention(mxid: str, room: str, text: str) -> str:
-    rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
+    _rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", mxid, text, room])
     try:
         res = json.loads(out)
     except ValueError:
         return UNCERTAIN
-    return SENT if res.get("ok") or res.get("state") == "held" else (NOT_SENT if rc == 0 else UNCERTAIN)
+    if not isinstance(res, dict):
+        return UNCERTAIN
+    if res.get("ok") or res.get("state") == "held":
+        return SENT
+    # `posted: false` is a refusal of our own, before any request: the next pass meets the same one.
+    if res.get("state") == "refused" or res.get("posted") is False:
+        return REFUSED
+    return NOT_SENT if res.get("state") == "not_sent" else UNCERTAIN
 
 
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
@@ -335,6 +344,8 @@ def on_click(ws: Path, hooks: Hooks, label: str, context: str) -> str:
         return f"{target}: left open; nothing sent"
     if label == ESCALATE:
         out = escalate(ws, hooks, cid.group(1) if cid else None, None if cid else row.group(1))
+        if out["unsure"]:
+            return f"{target}: the escalation may have gone out, but nothing confirms it; it is not sent again"
         if not (out["escalated"] or out["self_due"]):
             raise ValueError(f"{target}: not escalated ({'; '.join(out['errors']) or 'already escalated'})")
         return f"{target}: escalated" + ("; held by this agent itself, act on it now" if out["self_due"] else "")
@@ -428,15 +439,19 @@ def expire_claims(ws: Path, done: str, now: float, mutate=store.mutate) -> List[
 
 
 def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool], mutate=store.mutate,
-           stamp: Optional[dict] = None) -> Optional[str]:
+           stamp: Optional[dict] = None, asked: bool = False) -> Optional[str]:
     """A claim token when this pass may send `done`'s message and the row, as it stands under the
-    lock, still `still` holds for; "stale" when an old claim was closed."""
+    lock, still `still` holds for; "stale" when an old claim was closed. A refused one rests for a day,
+    unless the owner `asked` for it just now."""
     key, token = done + "_claim", secrets.token_hex(8)
 
     def _apply(records):
         for r in records:
             if r.get("id") != cid or r.get(done) or not still(r):
                 continue
+            refused = r.get(done + "_refused")
+            if refused is not None and not asked and now - float(refused) < REFUSED_REST_SEC:
+                return None
             held = r.get(key)
             if held and now - float(held.get("at") or 0) < LEASE_SEC:
                 return None
@@ -450,8 +465,9 @@ def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bo
 
 
 def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=store.mutate,
-            unsent: Optional[dict] = None, sent: Optional[dict] = None) -> None:
-    """Record the outcome under the claim's lock; `sent` is stamped with a sent outcome, `unsent` with a NOT_SENT."""
+            refused: Optional[dict] = None, sent: Optional[dict] = None, now: float = 0.0) -> None:
+    """Record the outcome under the claim's lock; `sent` is stamped with a sent outcome, `refused` with a refused one.
+    One that did not go out just now leaves no mark."""
     key = done + "_claim"
 
     def _apply(records):
@@ -462,30 +478,34 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
                 elif outcome == SENT:
                     store.touch(r, **{done: store.now_iso(), key: None, **(sent or {})})
                 elif outcome == NOT_SENT:
-                    store.touch(r, **{key: None, **(unsent or {})})
+                    store.touch(r, **{key: None})
+                elif outcome == REFUSED:
+                    store.touch(r, **{key: None, done + "_refused": now, **(refused or {})})
     mutate(ws, _apply)
 
 
 def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
                what: str, still: Callable[[dict], bool], mutate=store.mutate,
-               self_bucket: str = "self_due", unsent: Optional[dict] = None,
-               sent: Optional[dict] = None) -> Optional[str]:
+               self_bucket: str = "self_due", refused: Optional[dict] = None,
+               sent: Optional[dict] = None, asked: bool = False) -> Optional[str]:
     """The send's outcome; None when this pass did not send (claimed elsewhere, or an old claim closed)."""
-    token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate, sent)
+    token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate, sent, asked)
     if token is None:
         return None
     if token == "stale":
         out["errors"].append(f"{rec['id']}: an earlier {what} may or may not have gone out; not repeated")
         return None
     outcome = send()
-    _settle(ws, rec["id"], done, token, outcome, mutate, unsent, sent)
+    _settle(ws, rec["id"], done, token, outcome, mutate, refused, sent, hooks.wall())
     if outcome == SELF:
         out[self_bucket].append(rec["id"])
     elif outcome == SENT:
         out[ok].append(rec["id"])
     else:
-        out["errors"].append(f"{rec['id']}: {what} {outcome}"
-                             + ("; retried next pass" if outcome == NOT_SENT else "; held, not repeated"))
+        then = {NOT_SENT: "nothing went out; ask for it again" if asked else "retried next pass",
+                REFUSED: "nothing went out" if asked or refused else "tried again in a day"}
+        out["errors"].append(f"{rec['id']}: {what} {outcome}; "
+                             + then.get(outcome, "it may not have reached them, and it is not repeated"))
     return outcome
 
 
@@ -576,12 +596,12 @@ def due(ws: Path, hooks: Hooks) -> dict:
                 and (not via_lead(r) or store.lead_window_over(r, now, hooks.lead_window())))
     for rec in [r for r in store.read(ws) if escalate(r) and not r.get("surfaced_at") and r["id"] not in reminded_now]:
         if via_lead(rec) and not rec.get("lead_notified_at"):
-            # Releasing a NOT_SENT lead claim stamps lead_unreached_at under the same lock, so a
+            # Releasing a refused lead claim stamps lead_unreached_at under the same lock, so a
             # row is either retried with the lead or handed to the owner, never both.
             _send_once(ws, rec, "lead_notified_at",
                        lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
                        hooks, out, "lead_notified", f"overdue report to the lead {lead}", lead_open,
-                       self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()})
+                       self_bucket="lead_self", refused={"lead_unreached_at": store.now_iso()})
             _send_once(ws, rec, "surfaced_at",
                        lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
                                         if can_notice(rec) else NOT_SENT),
@@ -595,9 +615,9 @@ def due(ws: Path, hooks: Hooks) -> dict:
                    lambda rec=rec: hooks.surface_owner({**rec, "lead": lead}, room) if can_notice(rec) else NOT_SENT,
                    hooks, out, "surfaced", "unanswered escalation notice to the owner", unanswered)
     if pilot and rows is not None and scan_here:
-        def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due", unsent=None):
+        def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due", refused=None):
             return _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared,
-                              self_bucket, unsent)
+                              self_bucket, refused)
         for rid in expire_claims(ws, "escalated_at", hooks.wall(), store.mutate_shared):
             out["errors"].append(f"{rid}: an earlier escalation may or may not have gone out; not repeated")
         shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
@@ -623,7 +643,7 @@ def _pilot_client(ws: Path, hooks: Hooks) -> tuple:
 def escalate(ws: Path, hooks: Hooks, cid: Optional[str] = None, room_row: Optional[str] = None) -> dict:
     """The owner's Escalate: ask the holder's lead to find a solution (with no separate lead, ping the
     holder again), marked urgent, and stamp `escalated_at` and `escalated_to` with the send."""
-    out = {"escalated": [], "self_due": [], "errors": []}
+    out = {"escalated": [], "self_due": [], "unsure": [], "errors": []}
     lead = hooks.lead_agent()
 
     def send(rec, room, mutate, marker=None):
@@ -633,9 +653,10 @@ def escalate(ws: Path, hooks: Hooks, cid: Optional[str] = None, room_row: Option
         def still(r):
             return (r.get("status", "open") in store.OPEN and not r.get("escalated_at")
                     and escalation_target({**rec, **r}, lead) == to)
-        _send_once(ws, rec, "escalated_at", attempt, hooks, out, "escalated",
-                   f"escalation to {'the lead' if to else 'the holder'}", still, mutate,
-                   sent={"escalated_to": to})
+        if _send_once(ws, rec, "escalated_at", attempt, hooks, out, "escalated",
+                      f"escalation to {'the lead' if to else 'the holder'}", still, mutate,
+                      sent={"escalated_to": to}, asked=True) == UNCERTAIN:
+            out["unsure"].append(rec["id"])
     if room_row:
         pilot, client = _pilot_client(ws, hooks)
         rec = shared.open_row(ws, client, pilot, room_row)
@@ -737,7 +758,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
             for e in out["errors"]:
                 print(f"commitments: {e}", file=sys.stderr)
             if not (out["escalated"] or out["self_due"]):
-                print("commitments: not escalated (already escalated, or the send failed)", file=sys.stderr)
+                if not out["unsure"]:
+                    print("commitments: not escalated (already escalated, or the send failed)", file=sys.stderr)
                 return 1
         else:
             if not store.ID_RE.match(a.id):

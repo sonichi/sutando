@@ -28,6 +28,7 @@ ENTIRE existing document, not just this run's keys). With --profile the
 room_id is ignored for the write but still required positionally.
 """
 import argparse
+import dataclasses
 import http.client
 import json
 import os
@@ -37,7 +38,8 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _gateway import MAY_HAVE_ARRIVED, error_answer, gate_allows, load_gate, server_words  # noqa: E402
+import same_host_open  # noqa: E402
+from _gateway import error_answer, gate_allows, load_gate, server_words, write_outcome  # noqa: E402
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -47,13 +49,13 @@ def _req(url: str, token: str, method: str = "GET", body=None):
     r = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(r, timeout=15) as resp:
+        with same_host_open.urlopen(r, timeout=15) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         parsed, page = error_answer(e)
-        return e.code, {"error": page + (MAY_HAVE_ARRIVED if method != "GET" else "")} if page else parsed or {}
+        return e.code, {"error": page, "page": True} if page else parsed or {}
     except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
-        return 0, {"error": f"network error: {e}" + (MAY_HAVE_ARRIVED if method != "GET" else "")}
+        return 0, {"error": f"network error: {e}"}
     try:
         return status, json.loads(raw.decode())
     except ValueError:  # no JSON, a body of zero bytes included: it says nothing
@@ -112,18 +114,36 @@ def _shown(answer):
     return {**answer, "error": server_words(answer)} if isinstance(answer, dict) and answer.get("error") else answer
 
 
-def _wrote(status, answer, profile=False, **more) -> int:
-    """Print what came of a write and return its exit code. Done is only what the homeserver's own receipt says: the
-    id of the new event, or for the profile, which has none, an empty object."""
+def _write(url, token, body, profile=False, **more) -> int:
+    """Write `body` whole, print what came of it and return the exit code. Written once more when its end is unknown:
+    the same value again changes nothing."""
+    last = []
+
+    def once(_left):
+        last[:] = _req(url, token, "PUT", body)
+        return _outcome(*last, profile)
+    got = write_outcome.tries(once, pauses=(1.0,))
+    out = {"ok": got.done, "state": got.state, "status": last[0], **more, "resp": _shown(last[1])}
+    if got.state == write_outcome.UNKNOWN:
+        out.update(reason=got.words("Look at the display, or write it again: that does no harm"),
+                   again="look first: the display")
+    print(json.dumps(out))
+    return 0 if got.done else 1
+
+
+def _outcome(status, answer, profile=False):
+    """What came of a write. Done is only what the homeserver's own receipt says: the id of the new event, or for the
+    profile, which has none, an empty object."""
+    if status != 200:
+        page = not isinstance(answer, dict) or answer.get("page") or status == 0
+        got = write_outcome.of_status(status, None if page else answer)
+        return got if not page else dataclasses.replace(got, why=(answer or {}).get("error") or got.why)
     receipt = answer.get("event_id") if isinstance(answer, dict) else None
     # Nothing beside the id: an answer that also carries an error, of whatever shape, contradicts itself.
-    ok = status == 200 and (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt))
-                            and answer == {"event_id": receipt})
-    out = {"ok": ok, "status": status, **more, "resp": _shown(answer)}
-    if status == 200 and not ok:
-        out["reason"] = "the answer does not confirm the write" + MAY_HAVE_ARRIVED
-    print(json.dumps(out))
-    return 0 if ok else 1
+    ok = (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt))
+          and answer == {"event_id": receipt})
+    return write_outcome.Outcome(write_outcome.DONE if ok else write_outcome.UNKNOWN,
+                                 "" if ok else "the answer does not confirm the write")
 
 
 def main(argv=None) -> int:
@@ -170,10 +190,8 @@ def main(argv=None) -> int:
         if not a.room_avatar.startswith("mxc://"):
             print("display.py: --room-avatar takes an mxc:// URI", file=sys.stderr)
             return 2
-        st, out = _req(
-            f"{hs}/_matrix/client/v3/rooms/{room}/state/m.room.avatar/?user_id={uid}",
-            token, "PUT", {"url": a.room_avatar})
-        return _wrote(st, out)
+        return _write(f"{hs}/_matrix/client/v3/rooms/{room}/state/m.room.avatar/?user_id={uid}", token,
+                      {"url": a.room_avatar})
 
     if a.profile:
         base = read = f"{hs}/_matrix/client/v3/profile/{uid}/{IDENTITY}"
@@ -224,8 +242,7 @@ def main(argv=None) -> int:
         content["highlightWeight"] = a.highlight_weight
 
     body = {IDENTITY: content} if a.profile else content
-    st, out = _req(f"{base}?user_id={uid}", token, "PUT", body)
-    return _wrote(st, out, a.profile, content=content)
+    return _write(f"{base}?user_id={uid}", token, body, a.profile, content=content)
 
 
 if __name__ == "__main__":

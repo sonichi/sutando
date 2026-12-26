@@ -272,6 +272,17 @@ class Due(_Ws):
         commitments.due(self.ws, hooks(env=self.env(), notified=notified))
         self.assertEqual(notified, [a])
 
+    def test_a_refused_message_is_said_once_and_tried_again_after_a_day(self):
+        self.add(FIRE)
+        self.fire_flag()
+        tries, h = [], hooks(env=self.env())
+        h.notify_holder = lambda rec, room: tries.append(rec["id"]) or "refused"
+        said = []
+        for at in (1000.0, 2000.0, 1000.0 + commitments.REFUSED_REST_SEC):
+            h.wall = lambda at=at: at
+            said.append(len(commitments.due(self.ws, h)["errors"]))
+        self.assertEqual((len(tries), said), (2, [1, 0, 1]))
+
     def test_two_overlapping_passes_send_once(self):
         a = self.add(FIRE)
         self.fire_flag()
@@ -581,8 +592,8 @@ class LeadFirst(_Clocked):
         self.due_at(120)
         self.assertEqual(len(self.asked), 1)
 
-    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
-        self.h.notify_lead = lambda rec, room, lead: "not_sent"
+    def test_a_refused_lead_notice_goes_to_the_owner_in_the_same_pass(self):
+        self.h.notify_lead = lambda rec, room, lead: "refused"
         a = self.late_row()
         self.due_at(0)
         out = self.due_at(60)
@@ -592,13 +603,23 @@ class LeadFirst(_Clocked):
         self.due_at(200)
         self.assertEqual(len(self.asked), 1)
 
+    def test_a_lead_notice_the_server_had_no_time_for_is_tried_in_the_next_pass_and_the_owner_is_not_asked(self):
+        a = self.late_row()
+        self.due_at(0)
+        with mock.patch.object(commitments, "_mention", lambda *_a: commitments.NOT_SENT):
+            out = self.due_at(60)
+        self.assertEqual((out["lead_notified"], out["surfaced"], self.asked), ([], [], []))
+        self.assertIn("retried next pass", out["errors"][0])
+        self.assertFalse(self.rec(a).get("lead_unreached_at"))
+        self.assertEqual(self.due_at(61)["lead_notified"], [a])
+
     def test_lead_retry_and_owner_fallback_exclude_each_other_across_passes(self):
         tries, inner = [], []
 
         def lead_fails(rec, room, who):
             tries.append(rec["id"])
             inner.append(self.due_at(60))  # an overlapping pass while the lead send is in flight
-            return "not_sent"
+            return "refused"
         self.h.notify_lead = lead_fails
         real_surface = self.h.surface_owner
 
@@ -619,7 +640,7 @@ class LeadFirst(_Clocked):
 
     def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
         tries = []
-        self.h.notify_lead = lambda rec, room, who: tries.append(rec["id"]) or "not_sent"
+        self.h.notify_lead = lambda rec, room, who: tries.append(rec["id"]) or "refused"
         self.h.surface_owner = lambda rec, room: "not_sent"
         a = self.late_row()
         self.due_at(0)
@@ -724,7 +745,7 @@ class LeadFirst(_Clocked):
         self.assertIsNone(self.rec(a)["escalated_to"])
 
     def test_an_unreached_lead_turns_escalate_into_a_holder_ping(self):
-        self.h.notify_lead = lambda rec, room, who: "not_sent"
+        self.h.notify_lead = lambda rec, room, who: "refused"
         a = self.late_row()
         self.due_at(0)
         self.due_at(60)
@@ -884,6 +905,22 @@ class Escalate(_Clocked):
         self.h.escalate_holder = lambda rec, room: "self"
         rc, out = self.escalate(a)
         self.assertIn("held by this agent itself", out)
+
+    def test_an_escalation_that_did_not_go_out_says_so_and_one_nobody_knows_about_is_not_called_unsent(self):
+        a, err = self.late_row(), io.StringIO()
+        for outcome, says in (("not_sent", "nothing went out; ask for it again"), ("refused", "nothing went out")):
+            self.h.escalate_holder = lambda rec, room, o=outcome: o
+            with self.assertRaisesRegex(ValueError, f"not escalated .*{says}"):
+                commitments.on_click(self.ws, self.h, commitments.ESCALATE, commitments.owner_question(self.rec(a))[1])
+        self.h.escalate_holder = lambda rec, room: "uncertain"
+        with redirect_stderr(err):
+            self.assertEqual(self.escalate(a)[0], 1)
+        self.assertIn("may not have reached them", err.getvalue())
+        self.assertNotIn("not escalated", err.getvalue())
+        b = self.late_row()
+        got = commitments.on_click(self.ws, self.h, commitments.ESCALATE, commitments.owner_question(self.rec(b))[1])
+        self.assertIn("may have gone out", got)
+        self.assertNotIn("not escalated", got)
 
     def test_the_wait_is_read_from_the_manifest_config(self):
         self.assertEqual(commitments._escalation_wait_sec(), 1800)
@@ -1359,7 +1396,12 @@ class Paths(_Ws):
         rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "deadline": "2027-01-01T00:00:00+00:00"}
         self.assertEqual(commitments._notify_holder(rec, None), commitments.NOT_SENT)
         for reply, want in (((0, '{"ok": true}'), commitments.SENT), ((0, '{"ok": false, "state": "held"}'), commitments.SENT),
-                            ((0, '{"ok": false}'), commitments.NOT_SENT), ((1, '{"ok": false}'), commitments.UNCERTAIN),
+                            ((0, '{"ok": false}'), commitments.UNCERTAIN), ((0, "[]"), commitments.UNCERTAIN),
+                            ((0, '{"ok": false, "state": "unknown"}'), commitments.UNCERTAIN),
+                            ((3, '{"ok": false, "state": "unknown", "posted": null}'), commitments.UNCERTAIN),
+                            ((0, '{"ok": false, "state": "not_sent", "posted": null}'), commitments.NOT_SENT),
+                            ((0, '{"ok": false, "state": "not_sent", "posted": false}'), commitments.REFUSED),
+                            ((0, '{"ok": false, "state": "refused", "posted": null}'), commitments.REFUSED),
                             ((0, "not json"), commitments.UNCERTAIN)):
             with mock.patch.object(triggers, "_run", return_value=reply) as run:
                 self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), want)

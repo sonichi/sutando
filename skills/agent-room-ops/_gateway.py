@@ -18,6 +18,8 @@ No platform literals live here.
 """
 from __future__ import annotations
 
+import dataclasses
+import io
 import json
 import os
 import re
@@ -25,6 +27,11 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import same_host_open  # noqa: E402
+import write_outcome  # noqa: E402
 
 HTTP_TIMEOUT = 15
 
@@ -344,8 +351,12 @@ def http_request(method, url, headers=None, data=None, max_bytes=None):
     reading one extra byte lets the caller detect overflow without buffering the
     whole (possibly multi-GB) response.
     """
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+    try:
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    except ValueError as e:     # an address without a scheme, say: nothing was asked
+        raise write_outcome.NotDone(write_outcome.Outcome(
+            write_outcome.NOT_SENT, f"no request could be made to the gateway's address ({type(e).__name__})")) from None
+    with same_host_open.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         if max_bytes is not None:
             # Content-Length up-front: if the peer DECLARES an oversize body,
             # don't allocate it at all. Otherwise read at most max_bytes+1 so an
@@ -476,21 +487,60 @@ def error_answer(err):
         return None, ""
 
 
-# A page says who answered, never whether the server had already done the work: also a filter's own
-# block page can stand in for the answer to a write that went through.
-MAY_HAVE_ARRIVED = "; it is not certain whether it arrived"
-
-
-def degrade_reason_from(err, write=False):
-    """degrade_reason() plus what the server actually said (`{"error": ...}`); for a `write`, a page in the
-    answer's place says that the outcome is unknown.
+def degrade_reason_from(err):
+    """degrade_reason() plus what the server actually said (`{"error": ...}`).
 
     CONSUMES the response body: `err.read()` is single-shot, so a caller that
     also wants the parsed body must read it first and use degrade_reason_parsed.
     Measured 2026-09-02: a 403 that read "not a joined member" was really
     "platform grant events.subscribe missing" — a different subsystem entirely."""
     parsed, page = error_answer(err)
-    return degrade_reason_parsed(err.code, parsed, page + MAY_HAVE_ARRIVED if page and write else page)
+    return degrade_reason_parsed(err.code, parsed, page)
+
+
+def write(post, look, *, base="", key="", harmless=False, proof=lambda answer: answer.get("event_id")):
+    """Send one write and say what became of it: (its write_outcome.Outcome, the fields that tell the caller).
+
+    `post()` sends it and returns http_json's (status, answer). `look` says how to see whether it arrived. It is
+    sent again only when its end is unknown: under `key`, the dedupe key it carries, where the server at `base`
+    recognises one, or once when it is `harmless` (the same write again changes nothing)."""
+    _core_src_on_path()     # where the list of servers that know keys is; without it none does
+    known = bool(key) and write_outcome.knows_keys(base)
+
+    def once(_left):
+        try:
+            return write_outcome.of_answer(*post(), proof)
+        except HTTPError as e:
+            return _refusal(e)
+        except (URLError, OSError) as e:
+            got = write_outcome.of_error(e)
+            return dataclasses.replace(got, why=f"network error: {e}")
+        except Exception as e:  # noqa: BLE001 - whatever broke, the request had started
+            return write_outcome.of_error(e)
+    # A second try has as long as the first one, or it isn't made.
+    got = write_outcome.tries(once, pauses=write_outcome.PAUSES_S if known else (1.0,) if harmless else (),
+                              total_s=2 * HTTP_TIMEOUT + 2, needs_s=HTTP_TIMEOUT)
+    told = {"state": got.state, "reason": got.why or None}
+    if got.state == write_outcome.UNKNOWN:
+        again = f", or send it again with --key {key}" if known else ""
+        told.update(reason=got.words(f"Look first: {look}{again}"),
+                    again=f"same key: {key}" if known else f"look first: {look}")
+    return got, told
+
+
+def _refusal(err):
+    """write_outcome's reading of an HTTPError, in degrade_reason_from's words."""
+    try:
+        raw = err.read(_ERROR_BODY_MAX) or b""
+    except Exception:  # noqa: BLE001 - a body that cannot be read says nothing
+        raw = b""
+    err.read = io.BytesIO(raw).read
+    got = write_outcome.of_error(err)
+    err.read = io.BytesIO(raw).read
+    if 300 <= err.code < 400:
+        return got if write_outcome.NOT_CERTAIN in got.why else dataclasses.replace(
+            got, why=f"the server answered with a redirect (HTTP {err.code})")
+    return dataclasses.replace(got, why=degrade_reason_from(err))
 
 
 def quote(s):

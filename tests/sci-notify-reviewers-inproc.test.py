@@ -436,7 +436,102 @@ class FailurePaths(unittest.TestCase):
         rc, sends = self._run(self.ARGS + self.M,
                               send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
         self.assertEqual(sends, 2)     # the second target was still attempted
-        self.assertNotEqual(rc, 0)     # and the failure is not swallowed
+        self.assertEqual(rc, 10)       # and it is not called a failure: it may have arrived
+
+    def _rooms(self, *payloads):
+        """room_ops read, one payload after the other (the last stays); None is a room that can't be read."""
+        answers = list(payloads)
+        return patch.object(self.mod, "_room_ops_json",
+                            side_effect=lambda *a: ((answers.pop(0) if len(answers) > 1 else answers[0]), ""))
+
+    @staticmethod
+    def _messages(*rows):
+        return {"messages": [{"event_id": f"$e{i}", "ts": _iso(ago), "body": body} for i, (ago, body) in enumerate(rows)]}
+
+    def _asked(self):
+        return [json.loads(x)["reviewer"] for x in self.led.read_text().splitlines()] if self.led.exists() else []
+
+    def _unsure(self):
+        self._run(self.ARGS + self.M, send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
+        with patch.object(self.mod, "ledger_path", return_value=self.led):
+            return self.mod._maybe_asks()
+
+    def test_an_unsure_ask_is_settled_only_by_a_read_that_reaches_past_it(self):
+        (row,) = self._unsure()
+        self.assertEqual((row["reviewer"], row["refs"], self._asked()), ("rui", [["o/r", 7]], ["mark"]))
+        body = f"x\n\nInteraction-Id: {row['interaction_id']}"
+        newer, older = [(-1, "newer")] * 3, (30, "older")
+        for name, reads, asked, left in (("only newer messages", [self._messages(*newer)], False, 1), ("unread", [None], False, 1),
+                                         ("not there", [self._messages(*newer, older)], False, 0),
+                                         ("further back", [self._messages(*newer), self._messages(*newer, (0, body), older)], True, 0)):
+            with self.subTest(name), patch.object(self.mod, "ledger_path", return_value=self.led), self._rooms(*reads):
+                self.led.unlink(missing_ok=True)
+                self.mod._save_maybe([row])
+                self.mod.settle_maybe()
+                self.assertEqual((self._asked(), len(self.mod._maybe_asks())), (["rui"] * asked, left))
+                if asked:
+                    self.assertEqual(json.loads(self.led.read_text())["ts"], row["ts"])
+
+    def test_after_a_day_without_a_look_it_is_not_called_absent(self):
+        (row,) = self._unsure()
+        err = io.StringIO()
+        with patch.object(self.mod, "ledger_path", return_value=self.led), self._rooms(None), contextlib.redirect_stderr(err):
+            self.mod._save_maybe([{**row, "ts": "2020-01-01T00:00:00Z"}])
+            self.mod.settle_maybe()
+            self.assertEqual(self.mod._maybe_asks(), [])
+        self.assertIn("could not be checked", err.getvalue())
+        self.assertNotIn("is not in the room", err.getvalue())
+
+    def test_a_reviewer_with_an_open_ask_is_not_asked_again_about_the_same_pr(self):
+        self._unsure()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self._rooms(None):
+            rc, sends = self._run(["--reviewers", "rui", "--allow-single", "x", "--send"] + self.M)
+            self.assertEqual((rc, sends), (10, 0), err.getvalue())
+            self.assertIn("rui: not asked again: the ask of ", err.getvalue())
+            other = ["--message", "review https://github.com/o/r/pull/8"]
+            self.assertEqual(self._run(["--reviewers", "rui", "--allow-single", "x", "--send"] + other)[1], 1, "another PR")
+            again = ["--reviewers", "rui", "--allow-single", "x", "--send", "--widen-override", "he said nothing came"]
+            self.assertEqual(self._run(again + self.M)[1], 1, "asked for on purpose")
+
+    def test_a_row_another_run_settled_meanwhile_is_left_alone(self):
+        (row,) = self._unsure()
+        self.led.unlink()
+
+        def other_run_first(_row):
+            self.mod._save_maybe([])
+            return "$e", True
+        with patch.object(self.mod, "ledger_path", return_value=self.led), patch.object(self.mod, "_ask_in_room", other_run_first):
+            self.mod.settle_maybe()
+        self.assertEqual(self._asked(), [])
+
+    def test_a_list_of_unsure_asks_that_cannot_be_used_is_said_and_stops_nothing(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), patch.object(self.mod, "settle_maybe", side_effect=OSError("x")), \
+                patch.object(self.mod, "_maybe_asks", side_effect=ImportError("x")), \
+                patch.object(self.mod, "record_maybe", side_effect=OSError("disk full")):
+            rc, sends = self._run(self.ARGS + self.M, send_effect=self.mod.subprocess.TimeoutExpired("x", 60))
+        self.assertEqual((rc, sends), (10, 2))
+        self.assertIn("were not looked up (OSError)", err.getvalue())
+        self.assertIn("that is not recorded (OSError)", err.getvalue())
+
+    def test_a_row_that_was_recorded_is_gone_even_if_the_next_one_breaks(self):
+        (row,) = self._unsure()
+        self.led.unlink()
+        rows = [row, {**row, "reviewer": "ann", "interaction_id": "ix-2"}]
+        found = self._messages(*((0, f"Interaction-Id: {r['interaction_id']}") for r in rows))
+        real = self.mod.record_asks
+
+        def breaks(message, reviewer, *a, **k):
+            if reviewer == "ann":
+                raise OSError("disk full")
+            return real(message, reviewer, *a, **k)
+        with patch.object(self.mod, "ledger_path", return_value=self.led), self._rooms(found):
+            self.mod._save_maybe(rows)
+            with patch.object(self.mod, "record_asks", breaks), self.assertRaises(OSError):
+                self.mod.settle_maybe()
+            self.mod.settle_maybe()
+        self.assertEqual(self._asked(), ["rui", "ann"])
 
     def test_an_OSError_on_one_target_still_sends_the_other(self):
         rc, sends = self._run(self.ARGS + self.M, send_effect=OSError("no exec"))

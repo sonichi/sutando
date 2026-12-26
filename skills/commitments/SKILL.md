@@ -64,8 +64,10 @@ keep waiting, escalate, or take it over / reassign it), recorded as `lead_notifi
 asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
 says when the lead was told. A row the lead escalated reaches the owner through the escalation
 instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
-above. A lead notice that surely was not sent sends the owner's question in the same pass (it says
-the lead could not be reached); one whose outcome is unknown counts as sent once its 15-minute claim
+above. A lead notice that is refused sends the owner's question in the same pass (it says the lead
+could not be reached); one that did not go out just now (no connection, or the server asked to wait)
+is tried in the next pass and leaves no mark. A refused reminder is said once and tried again after a
+day. A lead notice whose outcome is unknown counts as sent once its 15-minute claim
 closes, and the owner is asked a window later. When this agent is the lead, `due` prints the row for
 it to decide instead of mentioning it.
 Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
