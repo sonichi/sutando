@@ -41,8 +41,8 @@ A MESSAGE THAT MAY HAVE ARRIVED. `room_ops` records a send that got no clear ans
 command and how to send it again under the same key. Such an entry is this session's alone, whatever its age. A
 message is settled by the same session's later message into the same room, or by `arrived <room>`, once the agent has
 seen it there. A CHANGE (a page edit, a redaction: kind "action") is no message: it neither counts as the turn's nor
-settles one, and is settled by its own operation id alone. A no-send settles the one that is open; with several, it
-doesn't say which. A result file or a room action carries no session, so neither settles anything. Until then the
+settles one, and is settled by its own operation id alone. A no-send settles the one message that is open; with several, it
+doesn't say which, and it never settles a change. A result file or a room action carries no session, so neither settles anything. Until then the
 turn is reminded in the entry's own words, never told to reply on top of a message: that would post the answer twice.
 A program that posts through `room_ops` for its own purpose sets `ROOM_OPS_NO_LEDGER`, so its posts are never taken
 for the turn's answer.
@@ -553,8 +553,9 @@ def open_unknowns(workspace: Path | str | None = None, session: str | None = Non
         if float(e["ts"]) <= since or (e.get("session") or None) != session:
             continue
         if e.get("kind") == "no-send":
-            if len(found) == 1:
-                found.clear()
+            messages = [k for k in found if k[0] == "message"]
+            if len(messages) == 1:
+                del found[messages[0]]
             continue
         what = (CHANGE, _operation(e)) if e.get("kind") == CHANGE else ("message", e.get("target"))
         if e.get("state") == "unknown":

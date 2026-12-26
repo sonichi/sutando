@@ -984,6 +984,15 @@ def test_a_change_is_no_message() -> None:
         check("without a message, the one reminder says both", "Your change of" in why and "Reply" in why, why)
         check("and says once that it is the only one", why.count("only reminder") == 1, why)
         check("then the turn ends", turn_ledger.stop_gate(ws, "S1") is None)
+    with _turn("S1") as ws:
+        change(ws, age=1.0)
+        _unsure(ws, age=0.5)
+        turn_ledger.record_no_send("nothing to say", ws, "S1")
+        why = turn_ledger.stop_gate(ws, "S1") or ""
+        check("a no-send settles the message, not the change", "Your change of" in why and "Your message" not in why, why)
+        check("and with a no-send nothing says reply", "Reply" not in why, why)
+        ends = [turn_ledger.stop_gate(ws, "S1") for _ in range(3)]
+        check("after that one reminder the turn ends, and stays ended", ends == [None] * 3, repr(ends))
     for name, act, settled in (("the same operation again", lambda ws: change(ws, unknown=False), True),
                                ("another operation", lambda ws: change(ws, unknown=False, op="ro-6"), False),
                                ("`arrived` with its id", lambda ws: turn_ledger.main(["--workspace", str(ws), "--session", "S1", "arrived", "ro-5"]), True),
