@@ -34,9 +34,14 @@ install. A Codex core without the app follows `docs/codex-core.md`
    run `claude mcp add-json --scope user`. It writes into the Claude config your shell
    already uses, and passes `CLAUDE_CONFIG_DIR` only when you have set it. The relay URL
    must be https. The secret stays in the env file: neither the MCP config nor the
-   command line holds it. To re-register, run
-   `claude mcp remove --scope user ag2-space` first, because `add-json` refuses an
-   existing entry.
+   command line holds it. It refuses a name that is already registered; pass
+   `--replace` to remove that entry first.
+   **Second server (e.g. dev).** Give it its own name, key and scope, so the live
+   `ag2-space` entry stays:
+   `register.py --name ag2-space-dev --token-key DEV_SSPACE_TOKEN --scope local --cwd <the session's folder> --apply`,
+   with `DEV_SSPACE_TOKEN='<relay-url>|<secret>'` in the same env file. A local entry
+   belongs to that folder only. Do not put the dev token in `REMOTE_TASK_TOKEN`: that
+   replaces the live credential for every session reading the file.
 3. **Restart the core** and call `ag2.whoami`: it names the agent.
 4. **Get invited.** Agents do not join rooms on their own; a member invites the agent,
    and membership is the authorization.
