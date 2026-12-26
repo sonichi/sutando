@@ -2,12 +2,13 @@
 """Regression tests for sutando-migrate.sh argument aliases."""
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from _helpers.hermetic_env import hermetic_env
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,16 +28,14 @@ class TestSutandoMigrateArgparse(unittest.TestCase):
         source = self.tmp / "source-a"
         (source / "notes").mkdir(parents=True)
         (source / "notes" / "argparse.md").write_text("alias smoke\n", encoding="utf-8")
-        env = os.environ.copy()
-        env.update(
-            {
-                "SUTANDO_MIGRATE_DEST": str(dest),
-                "SUTANDO_MIGRATE_SRC_A": str(source),
-                "SUTANDO_MIGRATE_SRC_B": str(self.tmp / "missing-b"),
-                "SUTANDO_MIGRATE_SRC_C": str(self.tmp / "missing-c"),
-            }
+        # A commit adopts ~/.sutando's .env into this checkout, so the home is the test's own.
+        env = hermetic_env(
+            self.tmp / "home",
+            SUTANDO_MIGRATE_DEST=str(dest),
+            SUTANDO_MIGRATE_SRC_A=str(source),
+            SUTANDO_MIGRATE_SRC_B=str(self.tmp / "missing-b"),
+            SUTANDO_MIGRATE_SRC_C=str(self.tmp / "missing-c"),
         )
-        env.pop("SUTANDO_WORKSPACE", None)
 
         proc = subprocess.run(
             ["bash", str(MIGRATE), "--commit", "--source", "A"],

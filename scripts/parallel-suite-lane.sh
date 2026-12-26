@@ -226,6 +226,25 @@ _lane_reset() (
     _lane_identity "$1"
 )
 
+# What a suite leaves in its checkout when it runs an import without a home and a workspace of its own.
+# Printed, and removed so the next suite on this worker is not blamed; git ignores both, so the reset keeps them.
+_lane_home_copies() (
+    cd "${worker_dirs[$1]}" && _lane_identity "$1" || exit 1
+    [ "$(_lane_inode .)" = "${worker_inodes[$1]}" ] || exit 1
+    for copy in workspace/.claude-sutando .env; do
+        [ -e "./$copy" ] || [ -L "./$copy" ] || continue
+        echo "$copy"
+        rm -rf "./$copy" || exit 1
+    done
+)
+
+# A CI runner's home has neither, so there such an import would find nothing and pass.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ ! -e "$HOME/.claude" ] && [ ! -e "$HOME/.sutando" ]; then
+    mkdir -p "$HOME/.claude" "$HOME/.sutando"
+    echo '{}' > "$HOME/.claude/settings.json"
+    echo 'GEMINI_API_KEY=not-a-key-only-a-marker' > "$HOME/.sutando/.env"
+fi
+
 _lane_worker_cleanup() {
     local status="$?"
     trap '' INT TERM HUP
@@ -274,6 +293,11 @@ for _w in $(seq 1 "$WORKERS"); do
             printf "%s\n" "$rc" > "$rec.rc"
             printf "%s\n" "$(( SECONDS - _t0 ))" > "$rec.time"
             _lane_stop_group "$suite_pid" && stopped=0 || stopped=1
+            copies="$(_lane_home_copies "$_w")" || true  # a worker it could not look at is stopped by the reset below
+            if [ -n "$copies" ]; then
+                echo "FAIL: $f put ${copies//$'\n'/ and } into its checkout. Give it a HOME and a workspace of its own." >> "$RECDIR/.suite-$_w.out"
+                [ "$rc" != 0 ] || printf "1\n" > "$rec.rc"
+            fi
             out="$(cat "$RECDIR/.suite-$_w.out")"
             printf "%s" "$out" > "$rec.out"
             [ "$stopped" = 0 ] || exit 1
