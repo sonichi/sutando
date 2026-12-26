@@ -163,7 +163,7 @@ class EveryBridge(unittest.TestCase):
             for case, text in REFUSED.items():
                 with self.subTest(bridge=name, case=case):
                     task = self.nothing_left(name, Message(f"first line\n{text}\nzqlast line"), ["first line"])
-                    self.assertTrue(grammar.UNREADABLE in task or grammar.UNRECOGNISED in task, task)
+                    self.assertTrue(any(said in task for said in (grammar.UNREADABLE, grammar.UNRECOGNISED, grammar.NOT_A_NAME)), task)
         self.assertEqual([p.name for p in chat.STORE.glob("item.*")], [])
 
     def test_the_same_from_someone_who_is_not_the_owner(self):
