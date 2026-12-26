@@ -22,7 +22,7 @@ const runCleaner: Cleaner = (text) => execFileSync(requirePython(), [SCRIPT, 'cl
 });
 
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
-	if (!text || !NAMES_IT.test(text)) return text;
+	if (!text || !NAMES_IT.test(text.normalize('NFKC'))) return text;
 	try {
 		return clean(text);
 	} catch {

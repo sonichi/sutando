@@ -46,7 +46,9 @@ COMMAND = "python3 skills/secret-vault/secret-vault.py set KEY"
 _WRITES = re.compile(r"""(?:["'`]|\\n|`n)task:(?: ?[$\\{]| [\w\[(%])|^[ \t]*task: ?(?:\{\w|\$)|\b(?:serialize_task_last|write_task_file)\(""", re.MULTILINE)
 # Shell, PowerShell and Swift have no `task: Type`, so there a line that opens so is the task's own.
 _WRITES_PLAIN = re.compile(_WRITES.pattern + r"|^[ \t]*task: ?[\w\\]", re.MULTILINE)
-_NOTE = re.compile(r"^[ \t]*(?:#|//|\*|/\*).*$|\"\"\"(?!\n[ \t]+id: )(?s:.*?)\"\"\"|\bdef \w+\(", re.MULTILINE)
+# Comments, docstrings and definitions are left out; any other text over several lines is read.
+_NOTE = re.compile(r"""^[ \t]*(?:#|//|\*|/\*).*$|(?<=\s)(?:#|//) .*$|^[ \t]*r?\"{3}(?s:.*?)\"{3}|(?P<kept>\"{3}(?s:.*?)\"{3})|\bdef \w+\(""",
+                   re.MULTILINE)
 _CLEANS = re.compile(r"\b(?:confine_user_content|confineUserContent|clean_vault|cleanVaultSet|redact_vault_commands|confine)\(")
 NO_ONES_WORDS = {
     "packages/ag2-sparrow/adapters/claude-code/drop-task.sh": "a developer's own test message, typed as an argument",
@@ -64,6 +66,10 @@ NO_ONES_WORDS = {
 }
 
 
+def code_of(source):
+    return _NOTE.sub(lambda m: m["kept"] or "", source)
+
+
 def task_writers(root):
     """The source files under `root` that put a task file together, tests left out."""
     found = set()
@@ -75,13 +81,13 @@ def task_writers(root):
             if re.search(r"(?:^|/)(?:tests?|node_modules|dist|build)/|\.test\.|(?:^|/)test_", name):
                 continue
             writes = _WRITES if path.suffix in (".py", ".ts", ".mjs", ".js") else _WRITES_PLAIN
-            if writes.search(_NOTE.sub("", path.read_text(encoding="utf-8", errors="replace"))):
+            if writes.search(code_of(path.read_text(encoding="utf-8", errors="replace"))):
                 found.add(name)
     return found
 
 
 def cleans(source):
-    return bool(_CLEANS.search(_NOTE.sub("", source)))
+    return bool(_CLEANS.search(code_of(source)))
 
 
 class EveryWriter(unittest.TestCase):
@@ -135,6 +141,71 @@ class EveryWriter(unittest.TestCase):
                     self.assertNotIn("STORED-IN-KEYCHAIN", task)
 
 
+class RuntimeApi(unittest.TestCase):
+    """`task.submit`, which the terminal chat and its full-screen version send what is typed to."""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO / "src" / "runtime-api"))
+        import tasks_view
+        self.box = tempfile.TemporaryDirectory(prefix="vault-rtapi-")
+        self.addCleanup(self.box.cleanup)
+        self.ws = Path(self.box.name)
+        self.view = tasks_view.TasksView(self.ws / "tasks", self.ws / "results", "someone")
+
+    def left(self):
+        return "".join(p.read_text(encoding="utf-8") for p in self.ws.rglob("*") if p.is_file())
+
+    def test_no_shape_is_in_the_task_or_its_receipt_and_the_same_request_is_the_same(self):
+        for n, (case, text) in enumerate(SHAPES.items()):
+            with self.subTest(case=case):
+                text = f"keep this\n{text}\nzqlast line"
+                once = self.view.submit(text)
+                self.assertIn(COMMAND, (self.ws / "tasks" / f"{once['taskId']}.txt").read_text())
+                first = self.view.submit_idempotent(text, idempotency_key=f"k{n}")
+                self.assertEqual(self.view.submit_idempotent(text, idempotency_key=f"k{n}"), first)
+        left = self.left()
+        self.assertTrue(list((self.ws / "tasks" / ".runtime-api-idempotency").glob("*.task")))
+        for mark in (MARK, CODE):
+            self.assertNotIn(mark, left)
+
+
+class DropScript(unittest.TestCase):
+    """src/context-drop.sh, with stand-ins for the programs that read the screen."""
+
+    def drop(self, text, python=sys.executable):
+        with tempfile.TemporaryDirectory(prefix="vault-drop-") as tmp:
+            box = Path(tmp)
+            modules = [f"src/{path.name}" for path in (REPO / "src").glob("*.py")]
+            for name in ("src/context-drop.sh", "scripts/python-binary.sh", *modules):
+                (box / name).parent.mkdir(exist_ok=True)
+                (box / name).write_bytes((REPO / name).read_bytes())
+            for folder in ("bin", "logs", "tasks"):
+                (box / folder).mkdir()
+            (box / "selected").write_text(text, encoding="utf-8")
+            (box / "src" / "macos-notify.sh").write_text(f'echo "$1" >> "{box}/notices"\n')
+            for name, does in (("osascript", f'case "$*" in *AXSelectedText*) cat "{box}/selected";; esac'), ("pbpaste", ":")):
+                (box / "bin" / name).write_text(f"#!/bin/bash\n{does}\n")
+                (box / "bin" / name).chmod(0o755)
+            env = {"PATH": f"{box}/bin:/usr/bin:/bin", "HOME": str(box), "SUTANDO_PY": python}
+            done = subprocess.run(["bash", str(box / "src" / "context-drop.sh")], env=env, capture_output=True, text=True, timeout=60)
+            kept = "".join(p.read_text(encoding="utf-8") for p in box.rglob("*")
+                           if p.is_file() and p.parent == box and p.name != "selected" or p.suffix == ".log")
+            return (box / "context-drop.txt").read_text(encoding="utf-8"), kept + done.stdout + done.stderr
+
+    def test_the_command_is_gone_before_the_file_is_written(self):
+        drop, kept = self.drop('see this\nvault set KEY "zqone zqtwo"\nzqlast')
+        self.assertIn("see this\nvault set KEY [vault: not stored here", drop)
+        self.assertNotIn(MARK, drop + kept)
+
+    def test_a_text_that_cannot_be_checked_is_withheld(self):
+        drop, kept = self.drop("vault set KEY zqone", python="/usr/bin/false")
+        self.assertIn("withheld", drop)
+        self.assertNotIn(MARK, drop + kept)
+
+    def test_any_other_text_is_dropped_as_it_is(self):
+        self.assertIn("---\nplain words\n", self.drop("plain words")[0])
+
+
 class TheOnePlace(unittest.TestCase):
     def test_what_a_bridge_already_answered_is_left_alone(self):
         for text in ('vault set KEY [STORED-IN-KEYCHAIN]\nand restart', "vault set KEY [vault: non-owner tier — ignored, with everything after it]",
@@ -174,7 +245,7 @@ class TheOnePlace(unittest.TestCase):
         writers = {
             "src/new.py": 'path.write_text(f"id: {tid}\\ntask: {words}\\n")\n',
             "src/new.ts": "writeFileSync(path, `id: ${id}\\ntask: ${words}\\n`);\n",
-            "src/block.py": 'BODY = f"""\\nid: {tid}\ntask: {words}\n"""\n',
+            "src/block.py": 'BODY = f"""id: {tid}\ntask: {words}\n"""\n',
             "src/new.sh": 'cat > "$TASKS/$id.txt" <<EOF\nid: $id\ntask: $words\nEOF\n',
             "src/New.swift": 'let body = """\n        id: task-1\n        task: \\(words)\n        """\n',
             "skills/new/scripts/new.py": 'ltp.write_task_file(tasks, tid, headers, words)\n',
@@ -183,6 +254,7 @@ class TheOnePlace(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as box:
             for path, source in {**writers, "src/reader.py": 'if line.startswith("task:"):\n    pass  # a `task: x` line\n'
+                                 'def f(x):\n    """Reads one:\n    task: {words}\n    """\n'
                                  "def f(task: dict):\n    task: dict = {}\n",
                                  "tests/new.test.py": writers["src/new.py"]}.items():
                 (Path(box) / path).parent.mkdir(parents=True, exist_ok=True)

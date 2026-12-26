@@ -4,7 +4,7 @@
 // Run: npx tsx --test --test-force-exit tests/vault-set-clean.test.ts
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,7 +24,8 @@ after(() => {
 });
 
 const COMMAND = 'secret-vault.py set KEY';
-const LINES = ['vault set KEY zqhunter2', 'vault set KEY zqtwo zqwords', 'Vault  Set KEY “zqmy pass”', 'vault set KEY "zqnever\nzqclosed'];
+const LINES = ['vault set KEY zqhunter2', 'vault set KEY zqtwo zqwords', 'Vault  Set KEY “zqmy pass”', 'vault set KEY "zqnever\nzqclosed',
+	'请vault set KEY zqone', 'ＶＡＵＬＴ　ＳＥＴ KEY zqone', '/vault-set KEY zqone'];
 
 function everything(dir: string): string {
 	return readdirSync(dir).map((name) => {
@@ -44,7 +45,7 @@ describe('cleanVaultSet', () => {
 	it('removes the command and names the one at the computer', () => {
 		for (const line of LINES) {
 			const out = cleanVaultSet(`keep this\n${line}`);
-			assert.ok(out.startsWith('keep this\nvault set KEY [vault: not stored here'), out);
+			assert.match(out, /^keep this\n[请/]?vault set KEY \[vault: not stored here/);
 			assert.ok(out.includes(COMMAND) && !out.includes('zq'), out);
 			assert.equal(cleanVaultSet(out), out, 'a second pass changes nothing');
 		}
@@ -83,6 +84,21 @@ describe('every copy the voice session keeps', () => {
 		}
 		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
 		assert.equal(log.split(COMMAND).length - 1, LINES.length * 2);
+		assert.ok(!everything(TMP).includes('zq'));
+	});
+});
+
+describe('a dropped context', () => {
+	it('is cleaned before it is logged, written as a task or handed to the voice session', async () => {
+		const handed: string[] = [];
+		const { printed } = await quietly(async () => {
+			writeFileSync(join(TMP, 'context-drop.txt'), 'see this\nvault set KEY "zqone zqtwo"\nzqlast');
+			bridge.startContextDropWatcher((content) => { handed.push(content); });
+			for (let i = 0; i < 100 && !handed.length; i++) await new Promise((r) => setTimeout(r, 100));
+		});
+		assert.equal(handed.length, 1);
+		assert.ok(handed[0].startsWith('see this\nvault set KEY [vault: not stored here'), handed[0]);
+		assert.ok(printed.includes('Context drop detected: see this') && !(printed + handed[0]).includes('zq'), printed);
 		assert.ok(!everything(TMP).includes('zq'));
 	});
 });
