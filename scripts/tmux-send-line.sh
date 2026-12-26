@@ -4,13 +4,14 @@
 #   key goes, a line already typed is taken out again, and the exit is 12 (125 when it may still stand there).
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
-# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
+# 5 and 7 always mean that nothing was typed.
+# Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed, no input box seen, its cursor elsewhere, or the pane changed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
-# · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
-#   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 10 line typed, no Enter seen taken, the line removed again (same flags, claude)
-# · 11 nothing typed: a dialog, or a line Claude Code is not known to draw there, stands below the composer, or the cursor is
-#   not in it (same flags, or --only-while, claude) · 12 --only-while failed, and nothing of the line stands there
+# · 9 line typed, Enter withheld, and it may still stand there: after the write the composer does not hold exactly it, or
+#   the pane no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
+# · 10 line typed, Enter withheld or not seen taken, the line removed again
+# · 11 nothing typed: a question or a menu stands in the composer's place or below it, or with the same flags or
+#   --only-while a line that Claude Code is not known to draw there · 12 --only-while failed, and nothing of the line stands there
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0, also when it is empty), else leaves
 #   all and says why (5).
 # · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
@@ -59,11 +60,15 @@ CAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed — prompt unkn
 # pane_gate owns the parse for both runtimes, including rejoining wrapped continuation rows;
 # --width 0 simply disables the rejoin, so a missing width still fails closed below.
 PENDING="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")"; PRC=$?
+# A question or a menu takes the input box's place, and its caret row reads like typed text: never told as such.
+stands() { printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" what-stands --runtime "$RUNTIME" --width "${WIDTH:-0}"; }
+a_question() { echo "tmux-send-line: not sent: a question or a menu is open on the screen" >&2; exit 11; }
 # Exit 3 = no prompt line for this runtime: UNKNOWN, not "empty composer". Only a caller
 # that asked for the composer guard is refused; a plain delivery to a pane that never had
 # a CLI prompt (a shell, a pager) is unaffected and still sends.
 if [ "$PRC" = 3 ]; then
-  [ -n "$REFUSE" ] && { echo "tmux-send-line: no $RUNTIME prompt line in the pane — composer unknown, not sent" >&2; exit 5; }
+  [ -n "$REFUSE" ] && [ "$(stands)" = dialog ] && a_question
+  [ -n "$REFUSE" ] && { echo "tmux-send-line: no $RUNTIME prompt line in the pane — composer unknown, not sent" >&2; exit 7; }
   PENDING=""
 elif [ "$PRC" != 0 ]; then
   echo "tmux-send-line: prompt unknown or unparseable — not sending" >&2; exit 7
@@ -72,7 +77,10 @@ AFTER_BASELINE="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py"
 if [ -n "$SKIPWORD" ] && [ "$PENDING" = "$SKIPWORD" ]; then echo "tmux-send-line: '$SKIPWORD' already queued at the prompt — not sent" >&2; exit 6; fi
 if [ -n "$CLEAROWN" ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ]; then echo "the composer of $SESSION is empty"; exit 0; fi
 if [ -n "$CLEAROWN" ] && [ "$PENDING" != "$LINE" ]; then echo "tmux-send-line: the composer does not hold exactly '$LINE' — nothing removed" >&2; exit 5; fi
-if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5; fi
+if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then
+  case "$(stands)" in dialog) a_question ;; text) ;; *) echo "tmux-send-line: no input box can be read — not sent" >&2; exit 7 ;; esac
+  echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5
+fi
 # Under the lock, from the same capture: the pane must still wait on the limit alone.
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
@@ -154,15 +162,17 @@ clear_own() {
   done
   WHY="'$LINE' may still be in it: $last"; return 1
 }
-# Strict: a line that may only go to a pane that waits on its limit, or only while the caller's condition holds.
-STRICT=""; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
-[ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1
+# Strict: Enter only while the box holds exactly the line. Always into Claude Code's empty box, where an Enter alone could
+# run a grey suggestion. BELOW is stricter for a line with a condition of its own: nothing unknown, not only no dialog.
+STRICT=""; BELOW=dialog; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
+[ "$RUNTIME" = claude ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && STRICT=1
+[ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1 BELOW=known
 refused() {  # nothing was typed: the exit says what stood in the way
   echo "tmux-send-line: not sent: $WHY" >&2
-  case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread) exit 7 ;; *) exit 11 ;; esac
+  case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread|away|moved) exit 7 ;; *) exit 11 ;; esac
 }
 if [ -n "$DRY" ]; then
-  if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" known "$LIMIT" || refused; fi
+  if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" "$BELOW" "$LIMIT" || refused; fi
   echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0
 fi
 if [ -n "$CLEAROWN" ]; then
@@ -178,7 +188,7 @@ if [ -n "$STRICT" ]; then
   # Looked at anew, in full, for a moment: a screen is read while it is drawn too, and a growing list of helpers moves it.
   # Exit 1 of a fenced write is that nothing went, so what stands in the box then is somebody else's.
   T0=$SECONDS; tries=0
-  until key_when "" known "$LIMIT" -l "$LINE"; do
+  until key_when "" "$BELOW" "$LIMIT" -l "$LINE"; do
     RC=$?; tries=$((tries + 1))
     [ "$RC" = 1 ] || write_failed "$RC"
     case "$SEEN" in
@@ -201,7 +211,7 @@ if [ -n "$STRICT" ]; then
   # Seconds by the clock, not by count: together they stay inside a caller's 60 s however slow a look is. Claude Code draws
   # what was typed in its own time, late on a busy computer, so it is looked for before the first Enter.
   TAKE_S=3; ENTERS=3; T0=$SECONDS
-  while look "$LINE" known "$LIMIT"; [ "$SEEN" != may ]; do
+  while look "$LINE" "$BELOW" "$LIMIT"; [ "$SEEN" != may ]; do
     case "$SEEN" in more) person ;; other) withheld ;; esac
     [ $((SECONDS - T0)) -lt "$DRAW_S" ] || withheld
     sleep "$STEP"
@@ -209,7 +219,7 @@ if [ -n "$STRICT" ]; then
   for ((e = 1; ; e++)); do
     settle
     for ((try = 1; ; try++)); do
-      key_when "$LINE" known "$LIMIT" Enter; RC=$?
+      key_when "$LINE" "$BELOW" "$LIMIT" Enter; RC=$?
       [ "$RC" = 1 ] || break
       case "$SEEN" in more) person ;; may|moved|away|unread) ;;
         *) [ "$e" = 1 ] && withheld
@@ -224,7 +234,7 @@ if [ -n "$STRICT" ]; then
     T0=$SECONDS; REDREW=""; gone=0
     while [ $((SECONDS - T0)) -lt "$DRAW_S" ]; do
       AT_LOOK="$(drawn)"
-      look "$LINE" known "$LIMIT"
+      look "$LINE" "$BELOW" "$LIMIT"
       case "$SEEN" in
         more) person ;;
         may|below|ended|unread) gone=0 ;;
@@ -242,7 +252,8 @@ if [ -n "$STRICT" ]; then
   if clear_own; then echo "tmux-send-line: Enter was not taken; '$LINE' was removed again" >&2; exit 10; fi
   echo "tmux-send-line: Enter was not taken; '$LINE' may still be in the composer" >&2; exit 125
 fi
-# The plain sends: a line for whoever stands at the prompt, busy or not. Codex is looked at again before its Enter.
+# The plain sends: Codex, looked at again before its Enter; and for Claude a line behind a text that stands there already,
+# or into a pane that shows no input box.
 plain() { still || no_longer; send_keys ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
 plain -l "$LINE" || write_failed "$?"
 TYPED=1
@@ -251,14 +262,20 @@ TYPED=1
 # The lock excludes cooperating senders, not operator keystrokes: a picker or dialog
 # can appear in the pane during Codex's delay. Re-read and only Enter if the composer
 # still shows exactly the payload THIS invocation staged; otherwise abort without Enter.
+# What was typed never stays unsaid: taken out again (10), or it may still stand there (9). 5 and 7 are for before the typing.
+enter_withheld() {
+  echo "tmux-send-line: $1 — Enter withheld" >&2
+  unstage && exit 10
+  echo "tmux-send-line: '$LINE' may still be in the composer: $WHY" >&2; exit 9
+}
 if [ "$RUNTIME" = codex ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { echo "tmux-send-line: capture-pane failed — Enter withheld" >&2; exit 7; }
-  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
-  if [ "$RECHECK" != "$LINE" ]; then echo "tmux-send-line: pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE') — Enter withheld" >&2; exit 5; fi
+  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
+  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
-  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
-  if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then echo "tmux-send-line: pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}') — Enter withheld" >&2; exit 5; fi
+  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then enter_withheld "pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}')"; fi
 fi
 # Once the line is in the composer, a failure leaves it there: never a "nothing sent" exit.
 plain Enter || { echo "tmux-send-line: send-keys failed" >&2; exit 125; }

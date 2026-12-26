@@ -1107,38 +1107,6 @@ PID_FILE="$(sentinel_path_for "$STATE_DIR")"
 WATCHER_BEAT_PID=""
 OWNER_WATCH_PID=""
 
-# tmux socket for the wakeup signal. Sutando.app creates the CLI session via
-# this socket. If the socket doesn't exist (different setup), wakeup is a
-# silent no-op thanks to 2>/dev/null || true.
-# Honors SUTANDO_TMUX_SOCKET (the name start-cli.sh + the desktop private-socket
-# runtime use) so the wakeup ping targets the SAME tmux server as the core when
-# a caller overrides the default socket; the legacy SUTANDO_TMUX_SOCK is kept as
-# a one-release fallback so any straggler setter still works.
-TMUX_SOCK="${SUTANDO_TMUX_SOCKET:-${SUTANDO_TMUX_SOCK:-/tmp/sutando-tmux.sock}}"
-TMUX_SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
-
-# Wake helper, kept but NOT called on the task paths below. Under the only
-# launch path that exists — Claude Code's `Monitor` tool (CLAUDE.md, the
-# schedule-crons / proactive-loop / startup skills, and the menu-app restart) —
-# Monitor re-invokes the session on each stdout line, which wakes an IDLE
-# session on its own (controlled test 2026-06-13: synthetic task processed in
-# ~30s with no poke — see reference_monitor_notification_wakes_idle_session).
-# So calling this per task only duplicated the wake and spammed the CLI input
-# line on a restart sweep (Chi saw 7-in-a-row, 2026-06-13). The calls were
-# removed in #1679. The helper stays for a future setup that runs this watcher
-# WITHOUT a Monitor consuming stdout (a bare background process in a tmux
-# session) — wire it back into the loops below if you build that path.
-# shellcheck disable=SC2317  # defined-but-unreferenced is intentional
-_tmux_wake() {
-  # Poke the idle CLI session so it processes the new task without waiting
-  # for the next 5-min proactive-loop cron tick (sutando-skills#27 / #1289).
-  # The core's lowest window, exactly: a bare name prefix-matches `<session>-watcher`.
-  local idx
-  idx="$(tmux -S "$TMUX_SOCK" list-windows -t "=$TMUX_SESSION" -F '#{window_index}' 2>/dev/null | sort -n | head -1)"
-  [ -n "$idx" ] || return 0
-  bash "$__SCRIPT_DIR/tmux-pane-keys.sh" --python "$SUTANDO_PY_BIN" -S "$TMUX_SOCK" -t "=$TMUX_SESSION:$idx" -- '[watcher-ping]' Enter 2>/dev/null || true
-}
-
 # Clean up on exit:
 # - rm PID file (so the next session's PID-gate check sees "absent" rather
 #   than a stale entry that needs `kill -0` to disqualify).

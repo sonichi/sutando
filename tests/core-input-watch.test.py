@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path as _Path
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -344,25 +345,31 @@ class TestClassify(unittest.TestCase):
         pane = _FABLE_REFUSED_MONITOR.replace("❯ \n", "❯ half-typed reply\n")
         self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
-    def test_send_keys_types_a_tuple_literally_and_enter_as_a_key(self):
+    def test_send_keys_gives_a_line_to_the_guarded_sender_and_presses_a_key_itself(self):
         from unittest.mock import patch
         calls = []
 
         class _R:
-            returncode = 0
+            returncode, stdout, stderr = 0, "", ""
         orig_run, orig_sleep = _mod.subprocess.run, _mod.time.sleep
         _mod.subprocess.run = lambda argv, **kw: calls.append(argv) or _R()
         _mod.time.sleep = lambda s: None
         try:
             with patch.object(_mod.cli_wedge, "core_target", return_value="=seat:0"):
-                self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter", "continue", "Enter")))
                 self.assertTrue(_mod.send_keys("/s", "seat", "Enter"))
+                with patch.object(_mod, "session_runtime", return_value=None):
+                    self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter")))
+                for bad in (("/model opus",), ("/model opus", "Enter", "continue", "Enter")):
+                    with self.assertRaises(ValueError):
+                        _mod.send_keys("/s", "seat", bad)
         finally:
             _mod.subprocess.run, _mod.time.sleep = orig_run, orig_sleep
         argv = __import__("tmux_pane_keys").argv
-        self.assertEqual(calls, [argv("/s", "=seat:0", "-l", "/model opus"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "-l", "continue"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "Enter")])
+        self.assertEqual(calls[0], argv("/s", "=seat:0", "Enter"))
+        self.assertEqual([c[2:4] for c in calls[1:]], [["seat", "/model opus"]])
+        for call in calls[1:]:
+            self.assertTrue(call[1].endswith("scripts/tmux-send-line.sh"))
+            self.assertEqual(call[4:], ["--runtime", "claude", "--socket", "/s", "--refuse-if-pending", "--only-while", "true"])
 
     def test_fable_limit_and_session_limit_stay_distinct(self):
         # One is a switch the monitor may take; the other is a wait/spend decision.
@@ -1564,7 +1571,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         self.assertEqual(payload["kind"], "fable-limit")
         self.assertNotIn("auto_answered", payload)
 
-    def _ticks(self, panes, extra_args=(), fail_keys=()):
+    def _ticks(self, panes, extra_args=(), fail_keys=(), send=None):
         """Run main() across len(panes) real loop iterations (no --once): one
         capture() result per tick, time.sleep stubbed to stop once every pane
         has been consumed."""
@@ -1603,7 +1610,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
                 patch.object(_mod, "auto_switch_step", _switches(sent)), \
                 patch.object(_mod, "send_keys",
-                             lambda s, sess, k: sent.append((s, sess, k)) or k not in fail_keys), \
+                             send or (lambda s, sess, k: sent.append((s, sess, k)) or k not in fail_keys)), \
                 patch.object(_mod, "_sleep", fake_sleep), \
                 patch.object(sys, "argv", argv):
             try:
@@ -1697,6 +1704,122 @@ class TestResumeAfterSignIn(unittest.TestCase):
         self.assertIsNone(rs("idle-ready", self.SIGNED_IN, None, "", 0.0, 1.0))
         self.assertEqual(rs("idle-ready", self.SIGNED_IN, None, "", 0.0, _mod.TYPED_ANSWER_COOLDOWN_S + 1),
                          ("/startup", "Enter"))
+
+
+def _outcome(code):
+    from delivery.pane_gate import Outcome
+    return Outcome("x", code, "as the test says")
+
+
+class TestARefusedLine(unittest.TestCase):
+    """What the monitor does with a line that the sender refused, through its own loop and its own send."""
+
+    def asked(self, codes, *panes, answers=None):
+        """The lines the sender was asked for, one exit code for each; `answers` stands in for the allowlist."""
+        asked, codes, real = [], iter(codes), _mod.send_keys
+
+        def deliver(line, *a, **kw):
+            asked.append(line)
+            return _outcome(next(codes))
+        patch = unittest.mock.patch.object
+        ticks = TestMainAutoAnswerWiring._ticks
+        with patch(_mod, "_pg_deliver", deliver), patch(_mod, "_refused_at", {}), \
+                patch(_mod, "_AUTO_ANSWER", {**_mod._AUTO_ANSWER, **(answers or {})}):
+            ticks(self, list(panes), send=real)
+        return asked
+
+    def test_it_is_not_typed_again_at_every_tick(self):
+        gate = "Press Enter to continue\n"
+        self.assertEqual(self.asked([11] * 10, *[gate] * 10, answers={"press-enter": ("/model opus", "Enter")}), ["/model opus"])
+        signed_in = TestResumeAfterSignIn.SIGNED_IN
+        self.assertEqual(self.asked([11] * 10, *[signed_in] * 10), ["/startup"])
+
+    def test_a_follow_up_stays_owed_only_when_nothing_went(self):
+        refused = _own(_FABLE_REFUSED_MONITOR)
+        for code, lines in ((0, 1), (5, 2), (7, 2), (8, 2), (10, 2), (11, 2), (12, 2), (9, 1), (125, 1), (1, 1)):
+            with self.subTest(code), unittest.mock.patch.object(_mod, "SEND_RETRY_S", 0.0):
+                self.assertEqual(self.asked([code, 0, 0], refused, _IDLE, _IDLE, _IDLE), ["continue"] * lines)
+
+    def test_every_asker_waits_and_another_line_does_not(self):
+        with unittest.mock.patch.object(_mod, "_refused_at", {}), unittest.mock.patch.object(_mod, "session_runtime", lambda *a: "claude"), \
+                unittest.mock.patch.object(_mod.time, "monotonic") as clock:
+            codes, asked = [11, 0, 0, 0], []
+            with unittest.mock.patch.object(_mod, "_pg_deliver", lambda line, *a, **kw: asked.append(line) or _outcome(codes[len(asked) - 1])):
+                for now, line, want in ((100, "/model", None), (129, "/model", None), (129, "continue", True), (130, "/model", True), (131, "/model", True)):
+                    clock.return_value = float(now)
+                    self.assertIs(_mod.send_keys("/s", "seat", (line, "Enter")), want, (now, line))
+            self.assertEqual(asked, ["/model", "continue", "/model", "/model"])
+
+
+class TestGreySuggestionIsNoDraft(unittest.TestCase):
+    """Claude Code can show a grey suggested reply in an empty composer. Only its colour tells it from a typed draft."""
+    _ticks = TestMainAutoAnswerWiring._ticks
+    GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m\n"
+    TYPED = "\x1b[39m❯\xa0run the tests\x1b[39m\n"
+
+    def sent(self, *panes):
+        return [k for _socket, _session, k in self._ticks(list(panes))]
+
+    def both(self, pane):
+        """`pane` with the grey suggestion in its composer, and with the same words typed."""
+        head, _, tail = pane.rpartition("❯ \n")
+        return head + self.GREY + tail, head + self.TYPED + tail
+
+    def test_the_boot_prompt_after_a_sign_in(self):
+        grey, typed = self.both(TestResumeAfterSignIn.SIGNED_IN)
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [("/startup", "Enter")])
+
+    def test_the_continue_after_a_model_switch(self):
+        grey, typed = self.both(_IDLE)
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), typed), [_SWITCH])
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), grey), [_SWITCH, ("continue", "Enter")])
+
+    def test_a_turn_refused_at_the_fable_limit(self):
+        grey, typed = self.both(_own(_FABLE_REFUSED_MONITOR))
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [_SWITCH])
+
+    def test_a_turn_refused_at_any_other_limit(self):
+        refused = _REFUSED_TURNS + _IDLE_FOOTER
+        own = "❯ go on\n  ⎿ \xa0\x1b[38;5;211mYou've hit your usage limit · resets 3am\x1b[39m\n" + _IDLE_FOOTER    # no completion line
+        for pane in (refused, own):
+            for shown, kind in zip((pane, *self.both(pane)), ("turn-rejected", "turn-rejected", None)):
+                with self.subTest(shown):
+                    kinds, real = [], _mod.compose_state
+
+                    def spy(*args, **kw):
+                        said = real(*args, **kw)
+                        kinds.append(said[3])
+                        return said
+                    with unittest.mock.patch.object(_mod, "compose_state", spy):
+                        self.sent(shown)
+                    self.assertEqual(kinds, [kind])
+
+    def test_the_plain_screen_has_the_same_rows(self):
+        for shown in (*_KEPT.values(), "", "a", "\n", self.GREY):
+            plain, bare = _mod._plain(shown), _mod._ANSI_SGR.sub("", shown)
+            self.assertEqual(plain.count("\n"), bare.count("\n"), shown)
+            changed = [row for row, was in zip(plain.split("\n"), bare.split("\n")) if row != was]
+            self.assertIn(changed, ([], ["❯ "]), shown)
+
+    def test_what_a_person_typed_is_a_draft_in_any_colour_and_on_any_row(self):
+        rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m\n"
+        foot = rule + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+        # The first two as Claude Code 2.1.353 drew them.
+        for box, empty in (("\x1b[39m❯\xa0\x1b[7m \x1b[0m\n", True), ("\x1b[39m❯\xa0\x1b[38;5;153m/compact\x1b[7m\x1b[39m \x1b[0m\n", False),
+                           ("\x1b[38;5;246m❯\xa0\x1b[38;5;153m/compact\x1b[39m\n", False), ("\x1b[39m❯\xa0\n  a second row\n", False),
+                           (self.GREY, True), (self.TYPED, False), ("\x1b[39m❯\xa0run\x1b[38;5;246m the tests\x1b[39m\n", False)):
+            with self.subTest(box):
+                self.assertEqual(_mod._composer_is_empty(rule + box + foot), empty)
+                self.assertEqual(_mod._composer_is_empty(_mod._plain(rule + box + foot)), empty)
+
+
+# The same cases with the suggestion as tmux shows it, which is not as it is written above.
+_KEPT = json.loads((_Path(__file__).parent / "fixtures/composer-captures.json").read_text(encoding="utf-8"))
+for _case in ("a grey mark, a dim suggestion", "a grey mark, a grey suggestion", "a hint of the program"):
+    _name = "TestGreySuggestionAsTmuxShows_" + _case.replace(",", "").replace(" ", "_")
+    globals()[_name] = type(_name, (TestGreySuggestionIsNoDraft,), {"GREY": _KEPT[f"claude: {_case}"].split("\n")[1] + "\x1b[0m\n"})
 
 
 class TestSendKeys(unittest.TestCase):

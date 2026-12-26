@@ -58,7 +58,7 @@ SETTING_TIMEOUT_S = 20
 #: (17 is --tell-unsent's), so only they may be tried again.
 ACCOUNT_RC = 18             # switch-model.sh: the account changed before the key that makes the switch, and none went
 UNAVAILABLE_RC, OURS_RC = 16, {ACCOUNT_RC: "the account it is signed in to could not be confirmed", 3: "its session was not found", 5: "its input box held unsent text",
-                               14: "its session could not be told", 17: "its screen could not be read"}
+                               14: "its session could not be told", 17: "its screen could not be read", 19: "a question is open on its screen"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
 FRESH_S, READS = 15.0, 8     # how long the look at the chosen row holds before the menu is read again, and how often that
@@ -383,11 +383,11 @@ def _told_before(memo: Dict, had: Optional[dict]) -> bool:
     return bool(had and had.get("told") and had.get("result") in OPEN and had.get("from") == (memo.get("limited") or memo.get("current")))
 
 
-def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: Optional[dict], what: str, rc: int, now: float) -> str:
+def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: Optional[dict], what: str, why: str, now: float) -> str:
     """Nothing was typed: tried again later, and the window is not spent for it. After the last try the owner is told, once
     per limit, when the menu had taken the refusal off the screen: no card follows then."""
     tries = memo.get("tries", 0) + 1
-    memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S, note=f"I could not {what} by myself yet: {OURS_RC[rc]}.")
+    memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S, note=f"I could not {what} by myself yet: {why}.")
     if not memo.get("mine"):
         _keep(workspace, session, had, now)
         return HELD
@@ -400,14 +400,18 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     if tries >= TRIES and not told:
         who, its = (f"{seat} hit its", f"{seat}'s") if seat else ("I hit my", "my")
         if tell_owner(workspace, f"{who} {f'{limited} limit' if limited else 'usage limit'}, and the automatic switch to another model did not "
-                                 f"work: I tried {tries} times to {what}, but {OURS_RC[rc]}. The session waits for you. In {its} terminal, "
-                                 "send or clear any text left in the input box, type /model to pick another model, then type continue.", now):
+                                 f"work: I tried {tries} times to {what}, but {why}. The session waits for you. In {its} terminal, "
+                                 f"{'answer or close that question' if why == QUESTION else 'send or clear any text left in the input box'}, "
+                                 "type /model to pick another model, then type continue.", now):
             _told(workspace, session, now)
     return HELD
 
 
-#: tmux-send-line.sh's exits for a line it did not type, as OURS_RC words them.
-_UNSENT = {3: 3, 4: 3, 5: 5, 6: 5, 7: 17}
+QUESTION, BUSY = OURS_RC[19], "something else was being typed there"
+#: tmux-send-line.sh's exits after which nothing of the line stands there, and why nothing went.
+_UNSENT = {3: OURS_RC[3], 4: OURS_RC[3], 5: OURS_RC[5], 6: OURS_RC[5], 7: OURS_RC[17], 10: "its input box did not take the line",
+           11: QUESTION, 75: BUSY, 124: BUSY}
+MAY_STAND = " /model may still stand in its input box: clear it before you type there."
 
 
 def quoted(text: str, most: int = 120) -> str:
@@ -442,16 +446,18 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         try:
             rc = run(["bash", str(REPO / "scripts" / "tmux-send-line.sh"), session, "/model", "--socket", socket,
                       "--refuse-if-pending"], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL).returncode
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             rc = None
-        if rc != 0:
+        except subprocess.SubprocessError:      # it did not finish, so nobody knows
+            rc = 125
+        if rc not in (0, 125):      # after 125 its menu may still come up, and it is ours
             self_opened_gate.clear(_state_dir(workspace), session)
         if rc in _UNSENT:
             return _held(memo, workspace, session, seat, had, "look which models are free", _UNSENT[rc], now)
         memo.update(asked_at=now, mine=True, reads=memo.get("reads", 0) + 1)
         if not memo.get("unavailable"):
             memo.pop("note", None)
-        return ASKED if rc == 0 else _give_up(memo, workspace, session, seat, UNREAD, now)
+        return ASKED if rc == 0 else _give_up(memo, workspace, session, seat, UNREAD + MAY_STAND * (rc in (9, 125)), now)
     if not runtime_models.menu_open(pane):
         if now - memo["asked_at"] < READ_S:
             return None
@@ -617,7 +623,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         _keep(workspace, session, had, now)
         return _stand_back(memo, workspace, session, None, None, account_change(workspace, session, seat, now), now) or NONE
     if rc in OURS_RC:
-        return _held(memo, workspace, session, seat, had, f"switch to {name}", rc, now)
+        return _held(memo, workspace, session, seat, had, f"switch to {name}", OURS_RC[rc], now)
     if rc == UNAVAILABLE_RC:            # the next one is chosen on the next tick, until none is left
         memo.update(settled=False, unavailable=avoid + [arg], note=" ".join(filter(None, (
             memo.get("note"), f"I tried to switch to {name} by myself, but this account cannot use it."))))

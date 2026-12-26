@@ -116,7 +116,8 @@ REASONS = {1: "the switch could not be locked or recorded",
            8: "the core did not accept the switch in time",
            9: "the core is running, so its settings were left alone",
            10: "the model is set for the next start, but the core did not start",
-           11: "it is saved, and the core uses it from its next start"}
+           11: "it is saved, and the core uses it from its next start",
+           19: "a question or a menu is open on the core's screen"}
 # A worker's switch (switch-model.sh on its session) in the words its own card uses.
 WORKER_REASONS = {**REASONS,
                   3: "this worker is not running",
@@ -126,7 +127,8 @@ WORKER_REASONS = {**REASONS,
                   7: "the command could not be sent to this worker",
                   8: "this worker did not accept the switch in time",
                   14: "this worker's session could not be told apart from another",
-                  15: "this worker's session could not be checked, so nothing was sent"}
+                  15: "this worker's session could not be checked, so nothing was sent",
+                  19: "a question or a menu is open on this worker's screen"}
 
 # Exit 12: a Codex seat saved the pick; it is not switched until Codex runs a turn on it.
 # Exit 13: no core is running; the pick applies at the next core start.

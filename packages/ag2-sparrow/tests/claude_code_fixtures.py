@@ -135,12 +135,16 @@ if read("claude-exit-on-exit", ""):
         return "%s %s%s" % (m.group(1).capitalize(), m.group(2).replace("-", "."), tag) if m else model
     def box():
         # The input box as Claude Code draws it: a rule, the prompt row, a rule, the footer.
-        print("\u2500" * 40 + "\n" + read("claude-prompt", "\u276f ") + "\n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on",
-              flush=True)
+        prompt = read("claude-prompt", "\u276f ")
+        print("\u2500" * 40 + "\n" + prompt + "\n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on")
+        # The cursor stands behind the prompt, so what is typed shows there.
+        print("\x1b[3A\x1b[%dG" % (len(prompt) + 1), end="", flush=True)
     box()
     for line in sys.stdin:
         line = line.lstrip("\x1b")
-        if line.strip() == "/exit":
+        # The line leaves the box, and the output goes on below its footer.
+        print("\x1b[1A\x1b[%dG\x1b[K\x1b[3B" % (len(read("claude-prompt", "\u276f ")) + 1), end="\r", flush=True)
+        if line.strip() == "/exit" and read("claude-exit-on-exit", "") != "deaf":
             break
         if line.startswith("/model ") and read("claude-model-asks", "") and not read("claude-model-asked", ""):
             open(os.path.join(home, "claude-model-asked"), "w").write(line.strip())
@@ -150,6 +154,8 @@ if read("claude-exit-on-exit", ""):
             box()
         elif line.strip() == "" and read("claude-model-asked", ""):
             print("Set model to " + shown(read("claude-model-asked", "").split(None, 1)[1]), flush=True)
+            box()
+        elif not line.strip():
             box()
     sys.exit(0)
 time.sleep(float(read("claude-linger", "0")))
@@ -956,17 +962,23 @@ class CardBase(ConnectBase):
         return card.manager(self.store_root)[0].load(req_id)
 
 
+EMPTY_BOX = "\u2500" * 40 + "\n\u276f \n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on\n"
+
+
 class FakeTmux:
     """A Tmux stand-in for the classifier: what has-session answers and the pane's fields."""
 
     def __init__(self, present=True, fields=None):
-        self.sock, self.present, self.fields = "/tmp/fake.sock", present, fields
+        self.sock, self.present, self.fields, self.screen = "/tmp/fake.sock", present, fields, EMPTY_BOX
 
     def has_session(self, name=None):
         return self.present
 
     def pane_fields(self, pane_id):
         return self.fields
+
+    def capture(self, pane_id, styled=False):
+        return self.screen
 
 
 GEN = {"pane_id": "%0", "pane_pid": 1, "session_id": "$0", "session_created": 1, "server_pid": 1, "server_start": "s",
@@ -986,6 +998,7 @@ class StubTm:
 
     def __init__(self, fields=None, present=True):
         self.tmux, self.sock, self.fields, self.present, self.calls = "tmux", "/tmp/stub.sock", fields, present, []
+        self.screen = EMPTY_BOX
 
     def run(self, *args, **_):
         self.calls.append(args)
@@ -993,11 +1006,11 @@ class StubTm:
     def pane_fields(self, pane_id):
         return self.fields
 
+    def capture(self, pane_id, styled=False):
+        return self.screen
+
     def has_session(self, name=None):
         return self.present
-
-    def capture(self, pane_id):
-        return None
 
 
 # The pane of a fresh install, as the live witness captured it from Claude Code 2.1.303.

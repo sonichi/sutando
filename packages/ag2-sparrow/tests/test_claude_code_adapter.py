@@ -39,7 +39,7 @@ from claude_code_fixtures import (  # noqa: E402
     FakeTmux, fd_path, GEN, hermetic_env, hmac_policy, hold_consumer, hold_mod, holder_lock, HOST_PATH_RE, inbox,
     isolated_child_env, launcher, MOD, NONCE, OWNER_MXID, parse_task_headers, PKG, raises, ran, READY_PANE, real_ids,
     REAL_TMUX_VERSION, records, REGISTER, resolve_access_tier, ROOM, run_verifier, Runner, SESSION_ID, sm, SRC, STALL,
-    stamp, STAMP, STUB_SH, StubTm, task_io, TMUX_DIR, tmux_pane_keys, tmux_probe, tree_bytes, trust, TRUST_PANE,
+    EMPTY_BOX, stamp, STAMP, STUB_SH, StubTm, task_io, TMUX_DIR, tmux_pane_keys, tmux_probe, tree_bytes, trust, TRUST_PANE,
     unhold, verify_py, wait_for, wait_gone, write_fake_claude, write_isolated_stub, ISOLATED_REPLY,
 )
 
@@ -1881,6 +1881,9 @@ class LauncherTmux(ConnectBase):
         self.assertTrue(ok, problem)
         return lc, lc.record()
 
+    def shows_its_box(self, lc, rec):
+        self.assertTrue(wait_for(lambda: lc.box_is_empty(rec["generation"]), 30), "the stand-in never drew its input box")
+
     def witness(self, rec, session_id=SESSION_ID, generation=None):
         records.write_progress(str(self.work), lambda r: dict(r, session_id=session_id,
                                                             generation=generation or rec["consumer"]))
@@ -1923,7 +1926,7 @@ class LauncherTmux(ConnectBase):
             for _ in range(2):
                 lc, rec = self.created()
                 self.assertEqual(lc.tm.tmux, str(link))
-                self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+                self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "this stand-in draws no input box")
                 self.assertIs(lc.tm.has_session(), False)
                 self.assertTrue(wait_for(lambda: task_io.occupancy(str(self.work)) == "free", 15))
         finally:
@@ -1988,7 +1991,9 @@ class LauncherTmux(ConnectBase):
                          "a pane whose title is not the recorded token is not adopted")
 
     def test_stop_sends_exit_then_kills_the_session_through_the_fence_and_frees_the_root(self):
+        (self.home / "claude-exit-on-exit").write_text("deaf")       # it takes /exit, and stays
         lc, rec = self.created()
+        self.shows_its_box(lc, rec)
         seen = []
         real = lc.fenced
 
@@ -1997,8 +2002,8 @@ class LauncherTmux(ConnectBase):
             if "/exit" in action:   # copy-mode -q, then the keys, in the one fenced command
                 seen.append((rc, self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout))
             return rc
-        with mock.patch.object(lc, "fenced", fenced):
-            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 1.0):
+            self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "/exit was taken, but the session was still there")
         self.assertEqual(seen[0][0], 0)
         self.assertIn("/exit", seen[0][1], "/exit reached the pane")
         self.assertIs(lc.tm.has_session(), False)
@@ -2018,7 +2023,7 @@ class LauncherTmux(ConnectBase):
             return real(gen, title, action)
         started = time.monotonic()
         with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 60):
-            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+            self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN)
         self.assertLess(time.monotonic() - started, 60, "no wait for an /exit that was not sent")
         self.assertNotIn("/exit", seen[0])
         self.assertIs(lc.tm.has_session(), False)
@@ -2062,6 +2067,9 @@ class LauncherTmux(ConnectBase):
         self.assertEqual((switched, "--confirm" in line), (False, True), line)
         self.assertNotIn("Set model to", self.tmux("capture-pane", "-p", "-t", pane).stdout)
         (self.home / "claude-model-asked").unlink()
+        # The stand-in reads whole lines: this brings its box back, as the Escape does with Claude Code.
+        self.tmux("send-keys", "-t", pane, "Enter")
+        wait_for(lambda: launcher.composer_text(lc.tm.capture(pane, styled=True)) == "")
         self.assertEqual(lc.switch_model(rec, "sonnet", confirm=True), (True, "switched to sonnet"))
 
     def test_exit_reaches_a_pane_a_viewer_left_in_copy_mode(self):
@@ -2070,6 +2078,7 @@ class LauncherTmux(ConnectBase):
         (self.home / "claude-exit-on-exit").write_text("1")
         lc, rec = self.created()
         pane = rec["generation"]["pane_id"]
+        self.shows_its_box(lc, rec)
         self.tmux("copy-mode", "-t", pane)
         self.assertEqual(self.tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}").stdout.strip(), "1")
         self.assertEqual(lc.stop_session(rec, "test"), "stopped")
@@ -2088,6 +2097,7 @@ class LauncherTmux(ConnectBase):
             if action.startswith("kill-session"):
                 kills.append(rc)
             return rc
+        self.shows_its_box(lc, rec)
         with mock.patch.object(lc, "fenced", fenced):
             self.assertEqual(lc.stop_session(rec, "test"), "stopped")
         self.assertEqual(len(kills), 1)
@@ -2112,6 +2122,7 @@ class LauncherTmux(ConnectBase):
         card.register_install(store_root, lc.opaque, lc.root, lc.supervisor_lock)
         lc._with_record(lambda r: dict(r, stall=STALL))
         lc.raise_card(lc.record(), card.KIND_STALL, STALL["checks"])
+        self.shows_its_box(lc, rec)
         self.assertEqual(accepter.local_stop(_dirs.state_dir(), lc.opaque, log=lambda *a: None), "applied")
         after = lc.apply_effects(lc.record())
         self.assertEqual((after["effect"]["outcome"], after["generation"]), ("stopped", None),
@@ -2135,7 +2146,8 @@ class LauncherTmux(ConnectBase):
 
     def test_a_same_name_replacement_with_the_same_start_command_survives_both_fenced_actions(self):
         """ABA: the recorded tuple's server dies; a new server answers the same socket with the same
-        session name and the very start command (the nonce too). /exit and kill-session both refuse."""
+        session name and the very start command (the nonce too). No /exit goes where no input box
+        is seen, and kill-session refuses."""
         lc, rec = self.created()
         gen = rec["generation"]
         self.kill_server()
@@ -2150,7 +2162,7 @@ class LauncherTmux(ConnectBase):
         fields = wait_for(lambda: lc.tm.pane_fields(gen["pane_id"]), 5)
         self.assertEqual(fields["start_command"], gen["start_command"], "the replacement carries the same nonce")
         self.tmux("select-pane", "-t", gen["pane_id"], "-T", rec["title_token"])   # and even the recorded title
-        self.assertEqual(lc.stop_session(rec, "test"), "cancelled: the tuple changed before /exit; nothing sent")
+        self.assertEqual(lc.stop_session(rec, "test"), "cancelled: the tuple changed before kill-session; nothing sent")
         self.assertEqual(lc.fenced(gen, rec["title_token"], "kill-session -t %s" % tmux_pane_keys.tmux_quote(gen["session_id"])),
                          tmux_pane_keys.WITHHELD)
         self.assertIs(lc.tm.has_session(), True, "the replacement survives both paths")
@@ -2177,7 +2189,7 @@ class LauncherTmux(ConnectBase):
         lc, rec = self.created()
         self.assertNotIn("#{pane_id}", rec["generation"]["start_command"])
         self.assertEqual(task_io.lock_holder(str(hostile))["pid"], rec["consumer"]["pid"])
-        self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        self.assertEqual(lc.stop_session(rec, "test"), launcher.UNCLEAN, "this stand-in draws no input box")
 
     def test_uninstall_stops_the_session_its_dead_launcher_left_then_removes_the_config_last(self):
         lc, rec = self.created()
@@ -2863,7 +2875,9 @@ class LauncherUnit(ConnectBase):
 
     def test_the_stop_bounds_nest_inside_the_managers(self):
         send = tmux_pane_keys.TIMEOUT_S + 5
-        inner = 2 * send + launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S
+        # /exit and its Enter, then either the wait for a clean end or the taking back, and kill-session.
+        inner = 3 * send + launcher.TYPED_S + launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S
+        self.assertLess(launcher.TAKE_BACK_S + send, launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S)
         self.assertLessEqual(inner, launcher.INNER_STOP_S)
         self.assertLess(launcher.INNER_STOP_S, cli.LOCAL.stop_timeout_s)
         self.assertLess(cli.LOCAL.stop_timeout_s, cli.LOCAL.manager_timeout_s, "the installer outlasts the stop it waits on")
@@ -2876,7 +2890,7 @@ class LauncherUnit(ConnectBase):
         lc.tm = FakeTmux(present=True)
         with mock.patch.object(launcher, "SERVER_EXIT_S", 0.0), mock.patch.object(launcher, "CLAUDE_GRACE_S", 0.0):
             for rc, word in ((tmux_pane_keys.BUSY, "busy:"), (2, "error:")):
-                with mock.patch.object(lc, "fenced", side_effect=[0, rc]):
+                with mock.patch.object(lc, "fenced", side_effect=[0, 0, rc]), mock.patch.object(lc, "holds_typed", return_value=True):
                     out = lc.stop_session({"generation": gen, "title_token": None}, "test")
                 self.assertTrue(out.startswith(word), (rc, out))
 
@@ -3036,9 +3050,65 @@ class LauncherBranches(ConnectBase):
         lc = self.launcher()
         lc.tm = StubTm(present=True)
         with mock.patch.object(launcher, "SERVER_EXIT_S", 0.05), mock.patch.object(launcher, "CLAUDE_GRACE_S", 0.0), \
-                mock.patch.object(lc, "fenced", side_effect=[0, 0]):
+                mock.patch.object(lc, "fenced", side_effect=[0, 0, 0]), mock.patch.object(lc, "holds_typed", return_value=True):
             out = lc.stop_session({"generation": GEN, "title_token": None}, "test")
         self.assertIn("still answers", out)
+
+    def test_a_stop_whose_exit_the_screen_swallowed_ends_the_session_with_no_enter(self):
+        """An Enter alone would run the grey suggestion Claude Code may show in its empty box."""
+        lc, done = self.launcher(), []
+        lc.tm = StubTm(present=True)
+        with mock.patch.object(launcher, "SERVER_EXIT_S", 0.0), mock.patch.object(lc, "holds_typed", return_value=False), \
+                mock.patch.object(lc, "fenced", side_effect=lambda gen, title, action: done.append(action) or 0):
+            lc.stop_session({"generation": GEN, "title_token": None}, "test")
+        self.assertEqual([a.split()[0] for a in done], ["copy-mode", "kill-session"])
+        self.assertFalse(any("Enter" in a for a in done), done)
+
+    def stopping(self, enter=0, person=False, screen=None, takes=True, exits=True):
+        """A stop on a pane whose box holds what is typed. (the outcome, the fenced actions, the box, seconds asked to wait)"""
+        lc, done, slept = self.launcher(), [], []
+        lc.tm, typed = StubTm(present=True), [""]
+        lc.sleep = slept.append
+        show = lambda: EMPTY_BOX.replace("\u276f ", "\u276f " + typed[0]) if screen is None else screen  # noqa: E731
+        lc.tm.capture = lambda pane_id, styled=False: show()
+
+        def fenced(gen, title, action):
+            done.append(action)
+            if action.endswith("/exit"):
+                typed[0] = "/exit"
+            return enter if action.endswith("Enter") else 0
+
+        def keys(gen, title, *names):
+            typed[0] = typed[0][:-len(names)] if takes else typed[0]
+            return 0 if takes else tmux_pane_keys.BUSY
+        clock = iter(range(10 ** 6))
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(lc, "send_keys", keys), \
+                mock.patch.object(tmux_pane_keys, "person_typing", return_value=person), \
+                mock.patch.object(task_io, "holder_consumer", return_value={"live": True}), \
+                mock.patch.object(launcher.time, "monotonic", lambda: float(next(clock))):
+            lc.tm.has_session = lambda name=None: not (any(a.startswith("kill-session") for a in done)
+                                                       or exits and any(a.endswith("Enter") for a in done) and enter == 0 and len(slept) > 7)
+            out = lc.stop_session({"generation": GEN, "title_token": None}, "test")
+        return out, [a.split()[0 if a.startswith(("copy", "kill")) else -1] for a in done], typed[0], len(slept)
+
+    def test_every_way_a_stop_can_go(self):
+        dialog = "  Do you want to proceed?\n  \u276f 1. Yes\n    2. No\n"
+        for what, kw, outcome, actions, box, waits in (
+                ("a clean end", {}, launcher.STOPPED, ["copy-mode", "Enter", "kill-session"], "/exit", True),
+                ("/exit is taken, but its turn goes on", {"exits": False}, launcher.UNCLEAN, ["copy-mode", "Enter", "kill-session"], "/exit", True),
+                ("a dialog is open: no letter goes into it", {"screen": dialog}, launcher.UNCLEAN, ["kill-session"], "", False),
+                ("it is still starting", {"screen": ""}, launcher.UNCLEAN, ["kill-session"], "", False),
+                ("a person types right after /exit landed", {"enter": tmux_pane_keys.BUSY, "person": True}, launcher.UNCLEAN,
+                 ["copy-mode", "Enter", "kill-session"], "/exit", False),
+                ("another sender has the pane", {"enter": tmux_pane_keys.BUSY}, "busy:", ["copy-mode", "Enter"], "", None),
+                ("and /exit can't be taken out", {"enter": tmux_pane_keys.BUSY, "takes": False}, "busy:", ["copy-mode", "Enter"], "/exit", None)):
+            with self.subTest(what):
+                out, done, left, slept = self.stopping(**kw)
+                self.assertEqual((done, left), (actions, box), out)
+                if waits is not None:
+                    self.assertEqual(slept > 5, waits, "the wait for a clean end hangs on the Enter")
+                self.assertEqual(out == launcher.STOPPED, outcome == launcher.STOPPED, out)
+                self.assertEqual((out.startswith(outcome), "/exit may still stand" in out), (True, kw.get("takes") is False), out)
 
     def test_an_unconfirmed_send_fences_creation_and_is_never_stopped(self):
         lc = self.launcher()

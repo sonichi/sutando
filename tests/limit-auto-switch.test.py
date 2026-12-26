@@ -443,6 +443,70 @@ class Free(Base):
         self.assertEqual([self.step(memo, run, now=1000.0 + i) for i in range(5)], [las.UNAVAILABLE] * 3 + [las.NONE, None])
         self.assertTrue(memo["note"].endswith(las.NOTHING_LEFT), memo["note"])
 
+    def test_a_look_that_never_reached_the_box_is_tried_again_after_a_while(self):
+        for code, why in ((3, "its session was not found"), (4, "its session was not found"), (5, "its input box held unsent text"),
+                          (6, "its input box held unsent text"), (7, "its screen could not be read"), (10, "its input box did not take the line"),
+                          (11, "a question is open on its screen"), (75, "something else was being typed there"),
+                          (124, "something else was being typed there")):
+            with self.subTest(code=code):
+                run, memo = Runner(ask=code), {}
+                self.assertEqual(self.step(memo, run), las.HELD)
+                self.step(memo, run, now=1001.0)
+                self.assertEqual(len(run.asked), 1, "not at once")
+                self.assertIn(why, memo["note"])
+                run.ask = 0
+                self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
+                las._write(self.ws, "sutando-core", None, 1000.0)
+
+    def test_after_a_line_that_may_still_stand_there_the_owner_hears_that(self):
+        for code, ours in ((9, False), (125, True), (1, False)):
+            with self.subTest(code=code):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                run, memo = Runner(ask=code), {}
+                with mock.patch.object(las.self_opened_gate, "clear") as cleared:
+                    for i in range(3):
+                        self.step(memo, run, now=1000.0 + i * las.RETRY_S)
+                self.assertEqual((len(run.asked), cleared.called), (1, not ours), "125: the menu may still come up, and it is ours")
+                self.assertEqual("/model may still stand in its input box" in memo["note"], code != 1, memo["note"])
+
+    def test_a_sender_that_cannot_run_and_one_that_never_ends(self):
+        """No bash: nothing was typed. No end within its time: nobody knows, and the menu may still come up."""
+        for broken, ours in ((OSError("no bash"), False), (subprocess.TimeoutExpired("x", 60), True)):
+            with self.subTest(broken=broken):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+
+                class Broken(Runner):
+                    def __call__(self, argv, **kw):
+                        if argv[1].endswith("tmux-send-line.sh"):
+                            raise broken
+                        return super().__call__(argv, **kw)
+                memo = {}
+                with mock.patch.object(las.self_opened_gate, "clear") as cleared:
+                    self.step(memo, Broken())
+                self.assertEqual((cleared.called, "/model may still stand" in memo["note"]), (not ours, ours), memo["note"])
+
+    def tried_again_after(self, rc, why):
+        run, memo = Runner(rc=[rc, 0]), {}
+        self.assertEqual(self.step(memo, run), las.HELD)
+        self.assertEqual(memo["note"], f"I could not switch to Opus 5.5 by myself yet: {why}.")
+        self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
+
+    def test_a_question_that_comes_up_before_the_switch_is_told_as_one(self):
+        self.tried_again_after(19, "a question is open on its screen")
+
+    def test_a_screen_that_changed_before_the_switch_was_typed_is_tried_again(self):
+        self.tried_again_after(17, "its screen could not be read")
+
+    def test_an_open_question_is_not_told_as_a_screen_nobody_could_read(self):
+        run, memo = Runner(ask=11), {"mine": True}      # its menu had taken the refusal off the screen, so no card follows
+        for i in range(las.TRIES):
+            self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
+        (line,) = self.lines()
+        said = line.read_text()
+        self.assertIn("a question is open on its screen", said)
+        self.assertIn("answer or close that question, type /model", said)
+        self.assertNotIn("text left in the input box", said)
+
     def test_a_refusal_of_ours_is_tried_again_and_spends_nothing(self):
         for rc, why in las.OURS_RC.items():
             with self.subTest(rc=rc):
@@ -858,9 +922,9 @@ class Scrolled(Base):
         self.assertFalse(gate.attended({**rec, "attended_s": "x"}, session="sutando-core", kind="selection", now=now + 1))
         self.assertEqual(self.one(memo, run, pane=self.shown()), las.READ)
         self.assertIsNone(gate.load(state, "sutando-core"), "cleared once it is closed")
-        for bad in (Runner(ask=5), Runner(ask=125)):
+        for bad, ours in ((Runner(ask=5), False), (Runner(ask=9), False), (Runner(ask=125), True)):
             self.one({}, bad, pane="")
-            self.assertIsNone(gate.load(state, "sutando-core"), "and when it was never opened")
+            self.assertEqual(gate.load(state, "sutando-core") is not None, ours, "never opened, or nobody knows")
             las._write(self.ws, "sutando-core", None, 1000.0)
         memo = {}
         self.assertEqual(self.one(memo, run, pane=""), las.ASKED)
@@ -1982,8 +2046,8 @@ class Monitor(Base):
         for fg, error in {None: 0, "31": 1, "91": 1, "33": 1, "37": 0, "90": 0, "5;211": 1, "5;231": 0, "5;245": 0, "5;9": 1,
                           "2;255;107;128": 1, "2;150;150;150": 0}.items():
             self.assertEqual(M._is_error_colour(fg), bool(error), fg)
-        cells, fg = M._text_colours("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md", None)
-        self.assertEqual((cells, fg), ([("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")], "31"))
+        (cells,) = M.pane_composer.styled_cells("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md")
+        self.assertEqual([(ch, style.fg) for ch, style in cells], [("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")])
 
     def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
         import core_limit_hold
