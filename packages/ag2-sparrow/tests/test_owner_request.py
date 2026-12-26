@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import unicodedata
@@ -28,7 +29,7 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_hatch_owner_ask import AGENT, ANSWER, DM, OWNER, ROOM, TID, AnotherAdapter, Base, cli  # noqa: E402
+from test_hatch_owner_ask import _CONTEXT, AGENT, ANSWER, DM, OWNER, ROOM, TID, AnotherAdapter, Base, cli  # noqa: E402
 
 from ag2_sparrow import (agent_actions, owner_act as act, owner_question, owner_request as req, owner_target,  # noqa: E402
                          task_hold, watched_tasks)
@@ -42,6 +43,13 @@ MESSAGE = "Can you clean up the old summary?"
 TEXT = "The notes are ready.\nSee https://example.org/n"
 DAY = 24 * 3600.0
 REAL_TIME, REAL_EXECUTE = time.time, agent_actions.Client.execute
+
+
+def setUpModule():
+    """Each request here goes over plain http, yet would load the system's certificates again: one context serves all."""
+    patch = mock.patch.object(ssl, "_create_default_https_context", lambda *a, **k: _CONTEXT)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 class Stop(BaseException):
