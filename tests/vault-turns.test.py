@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""A `vault set` given over several turns of a call: no turn that holds a part of the value stays.
+
+Every value is made up and carries the mark `zq`. In a case, a line starting with `>` is the agent's.
+"""
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+from _helpers.vault_shapes import CODE, MARK, SHAPES
+
+import vault_turns
+from task_body_guard import clean_vault
+
+DENTIST = "Please book the dentist"
+GONE = {
+    "the value in the next turn": ["vault set KEY", "> What is the value?", "zqhunter2"],
+    "name and value in the next turn": ["vault set", "KEY zqhunter2"],
+    "the name said with my": ["vault set, my key", "> What's the value?", "zqhunter2"],
+    "command, name and value in three turns": ["vault set", "> Which name?", "KEY", "> And the value?", "zqhunter2"],
+    "a plain name, then the value": ["vault set", "> Which name?", "my wifi", "> And the value?", "zqhunter2"],
+    "a value of plain words": ["vault set KEY", "> What is the value?", "zqcorrect zqhorse"],
+    "the name said again": ["vault set KEY", "> What is it for?", "KEY", "zqhunter2"],
+    "the name spelled out": ["vault set", "D B", "underscore K E Y", "> And the value?", "zqhunter2"],
+    "please, then the value": ["please vault set KEY", "> Sure?", "yes please", "> Go on", "zqhunter2"],
+    "asked to wait": ["vault set KEY", "hold on a second", "> Sure", "the value is", "zqhunter2"],
+    "a question back": ["vault set KEY", "> What is the value?", "What do you need?", "> The value", "zqhunter2"],
+    "two commands without a value": ["vault set A_KEY", "vault set B_KEY", "> Which value?", "zqhunter2"],
+    "a second command while waiting": ["vault set A_KEY", "zqone and vault set B_KEY", "> And its value?", "zqtwo2"],
+    "a question that ends with it": ["can you do a vault set?", "> Which name and value?", "KEY zqhunter2"],
+    "a value broken off by a pause": ["vault set KEY zq-9_x", "zq-7_y"],
+    "a value broken off in its own turn": ["vault set KEY", "> The value?", "zq-9_x", "zq-7_y"],
+    "a next turn that also names a secret": ["vault set", "> Which name?", "the wifi password", "> And the value?", "zqhunter2"],
+    "a name with a capital inside": ["Vault set.", "> Which name?", "OpenAI key.", "> And the value?", "zqhunter2."],
+    "a name with a capital inside, a value of plain words": ["vault set", "> Which name?", "OpenAI key", "> And the value?", "zqcorrect zqhorse"],
+    "a question back, a value of plain words": ["vault set KEY", "> What is the value?", "What do you need?", "> The value", "zqcorrect zqhorse"],
+    "talk before the value": ["vault set KEY", "> The value?", "I don't know, let me look", "> Sure", "zqhunter2"],
+    "more talk before the value": ["vault set KEY", "> The value?", "uh, wait, my wife is calling", "> Sure", "I am back", "zqhunter2"],
+    "a value said again": ["vault set KEY zqabc1", "> That looks short.", "it's zqhunter2"],
+    "Chinese": ["请vault set 密码", "> 是什么？", "zqhunter2"],
+    "the agent speaks twice": ["vault set KEY", "> One moment.", "> What is the value?", "zqhunter2"],
+}
+
+
+def turns(lines):
+    return [("other", line[2:]) if line.startswith("> ") else ("user", line) for line in lines]
+
+
+class Parts(unittest.TestCase):
+    def test_no_part_of_the_value_stays_and_a_later_turn_does(self):
+        for case, lines in GONE.items():
+            with self.subTest(case=case):
+                texts, _withheld, still = vault_turns.clean_turns(turns([*lines, "> Done.", DENTIST]))
+                self.assertNotIn(MARK, "".join(texts))
+                self.assertEqual((texts[-1], still), (DENTIST, False))
+                joined = clean_vault("\n".join(f"user: {text}" for text in texts))
+                self.assertIn(DENTIST, joined, "read once more as one text, the later turn still stays")
+
+    def test_a_complete_command_withholds_nothing_more(self):
+        for case, text in {"one word": "vault set KEY zqhunter2", "quoted": 'vault set KEY "zqmy pass"', "several words": "vault set KEY zqtwo zqwords",
+                           "a lowercase name": "please vault set wifi zqhunter2"}.items():
+            texts, withheld, still = vault_turns.clean_turns(turns([text, DENTIST, "and the car wash"]))
+            self.assertNotIn(MARK, texts[0], case)
+            self.assertEqual((texts[1:], any(withheld), still), ([DENTIST, "and the car wash"], False, False), case)
+
+    def test_every_shape_is_cleaned_in_its_turn_and_the_talk_before_it_stays(self):
+        for case, text in SHAPES.items():
+            texts, _withheld, _still = vault_turns.clean_turns(turns(["Hello", text, "> Done."]))
+            self.assertEqual((texts[0], texts[2]), ("Hello", "Done."), case)
+            for mark in (MARK, CODE):
+                self.assertNotIn(mark, texts[1], case)
+
+    def test_a_turn_about_the_command_withholds_nothing(self):
+        for text in ("the vault set command works fine, thanks", "what does vault set do?", "what is vault set?", "I think vault set is broken again",
+                     "open the vault settings", "vault set KEY [STORED-IN-KEYCHAIN]"):
+            texts, withheld, _still = vault_turns.clean_turns(turns([text, "> It stores something.", "call Bob on 5550100", DENTIST]))
+            self.assertEqual((texts[2:], any(withheld)), (["call Bob on 5550100", DENTIST], False), text)
+
+    def test_only_the_users_turns_are_withheld_and_a_call_may_end_while_waiting(self):
+        said = turns(["vault set KEY", "> What is the value?"])
+        texts, withheld, still = vault_turns.clean_turns(said)
+        self.assertEqual((texts[1], withheld, still), ("What is the value?", [False, False], True))
+        self.assertEqual(vault_turns.clean_turns([]), ([], [], False))
+        self.assertEqual(vault_turns.clean_turns([("other", "vault set KEY"), ("user", DENTIST)])[0][1], DENTIST)
+
+    def test_an_ordinary_turn_after_the_value_is_not_taken_for_the_rest_of_it(self):
+        for text in ("4", "3pm", "at 10:30 am", "Tuesday", "yes", "the PR is 5308", "ask Bob about release v2 again"):
+            texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY zq-9_x", "> Done. When?", text]))
+            self.assertEqual(texts[-1], text)
+
+    def test_digits_said_right_after_the_value_are_the_rest_of_it(self):
+        texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY zq-9_x", "4821", "7 7", DENTIST]))
+        self.assertEqual(texts[1:], [vault_turns.WITHHELD, vault_turns.WITHHELD, DENTIST])
+
+    def test_the_wait_for_a_value_said_after_all_ends(self):
+        for later, stays in ((vault_turns.LATER_TURNS, False), (vault_turns.LATER_TURNS + 1, True)):
+            lines = ["vault set KEY", "> The value?", "let me ask my wife", *[DENTIST] * (later - 1), "release-v2"]
+            self.assertEqual(vault_turns.clean_turns(turns(lines))[0][-1] == "release-v2", stays, later)
+
+    def test_as_a_program(self):
+        for lines in GONE.values():
+            done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py")], input=json.dumps(turns(lines)).encode(), capture_output=True)
+            texts, withheld, still = vault_turns.clean_turns(turns(lines))
+            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

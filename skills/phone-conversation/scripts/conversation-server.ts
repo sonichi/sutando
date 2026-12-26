@@ -72,7 +72,7 @@ import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
-import { cleanVaultSet } from '../../../src/vault-set-clean.js';
+import { cleanVaultSet, cleanVaultTurns } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
@@ -874,9 +874,10 @@ async function createCallSession(params: {
 		if (items.length < lastProcessedIdx) lastProcessedIdx = 0;
 		const lastTranscriptText = callSession.transcript.length > 0
 			? callSession.transcript[callSession.transcript.length - 1].text : null;
-		for (const item of items.slice(lastProcessedIdx)) {
+		const cleaned = cleanVaultTurns(items).texts;
+		for (const [n, item] of [...items.entries()].slice(lastProcessedIdx)) {
 			// Skip if this exact text was the last thing we recorded (dedup across reconnects)
-			const said = cleanVaultSet(item.content);
+			const said = cleaned[n];
 			if (said === lastTranscriptText) continue;
 			if (item.role === 'user') {
 				callSession.transcript.push({ role: 'caller', text: said });

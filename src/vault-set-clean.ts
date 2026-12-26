@@ -18,16 +18,18 @@ const plain = (text: string) => Array.from(text, (c) => {
 }).join('');
 const WITHHELD = '[vault: this text named the vault command and could not be cleaned, so it was withheld]';
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SCRIPT = join(findRepoRoot(HERE) ?? join(HERE, '..'), 'src', 'task_body_guard.py');
+const SRC = join(findRepoRoot(HERE) ?? join(HERE, '..'), 'src');
 
 export type Cleaner = (text: string) => string;
-export type EachCleaner = (texts: string[]) => string[];
+/** src/vault_turns.py's answer; `open`: a name or value may still follow. */
+export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean };
+export type TurnsCleaner = (turns: Array<[role: string, text: string]>) => CleanedTurns;
 
-const run = (mode: string, input: string) => execFileSync(requirePython(), [SCRIPT, mode], {
+const run = (args: string[], input: string) => execFileSync(requirePython(), [join(SRC, args[0]), ...args.slice(1)], {
 	input, encoding: 'utf8', timeout: 5_000, maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
 });
-const runCleaner: Cleaner = (text) => run('clean-vault', text);
-const runEach: EachCleaner = (texts) => JSON.parse(run('clean-vault-each', JSON.stringify(texts)));
+const runCleaner: Cleaner = (text) => run(['task_body_guard.py', 'clean-vault'], text);
+const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
 const namesIt = (text: string) => !!text && NAMES_IT.test(plain(text));
 
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
@@ -39,14 +41,32 @@ export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string
 	}
 }
 
-/** Each text cleaned on its own, all in one run: for turns that are joined or cut afterwards. Cleaned after
- *  that, a cut can hide the command and leave its value, and a command takes the later turns with it. */
-export function cleanVaultSetEach(texts: readonly string[], clean: EachCleaner = runEach): string[] {
-	const named = texts.filter(namesIt);
-	if (!named.length) return [...texts];
-	let cleaned: string[] = [];
-	try { cleaned = clean(named); } catch { /* withheld below */ }
-	const usable = Array.isArray(cleaned) && cleaned.length === named.length && cleaned.every((t) => typeof t === 'string');
-	let at = 0;
-	return texts.map((text) => (namesIt(text) ? (usable ? cleaned[at++] : WITHHELD) : text));
+/** User items that are the runtime's own markers, not the owner's words. */
+export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
+/** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
+const withheldTurns = new WeakMap<object, string>();
+
+/** A call's turns, each cleaned on its own, in one run and only when one names the command. The user's turns
+ *  after a command without a value are withheld, so give every turn there is and cut or select afterwards. */
+export function cleanVaultTurns(
+	items: ReadonlyArray<{ role: string; content?: string | null }>, clean: TurnsCleaner = runTurns,
+): { texts: string[]; open: boolean } {
+	const said = items.map((i) => i.content ?? '');
+	const theirs = items.map((i, n) => i.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
+	const first = said.findIndex(namesIt);
+	let texts = said;
+	let open = false;
+	if (first >= 0) {
+		try {
+			const done = clean(said.map((text, n) => [theirs[n] ? 'user' : 'other', text]));
+			if (done.texts.length !== said.length || !done.texts.every((t) => typeof t === 'string')) throw new Error('unusable');
+			({ texts, open } = done);
+			done.withheld.forEach((hidden, n) => { if (hidden) withheldTurns.set(items[n], texts[n]); });
+		} catch {
+			// Which turn holds a value cannot be told: every user's turn from the first command on.
+			texts = said.map((text, n) => (n >= first && (theirs[n] || namesIt(text)) ? WITHHELD : text));
+			open = true;
+		}
+	}
+	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open };
 }

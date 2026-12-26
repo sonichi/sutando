@@ -114,11 +114,6 @@ def confine_user_content(text: str) -> str:
 
 
 if __name__ == "__main__":
-    given = _sys.stdin.buffer.read().decode("utf-8", "replace") if _sys.argv[1:] in (["clean-vault"], ["clean-vault-each"]) else None
-    if given is None:
-        _sys.exit("usage: task_body_guard.py clean-vault < text, or clean-vault-each < a JSON list of texts")
-    if _sys.argv[1] == "clean-vault":
-        _sys.stdout.buffer.write(clean_vault(given).encode("utf-8"))
-    else:
-        import json
-        print(json.dumps([clean_vault(text) for text in json.loads(given)]))
+    if _sys.argv[1:] != ["clean-vault"]:
+        _sys.exit("usage: task_body_guard.py clean-vault < text")
+    _sys.stdout.buffer.write(clean_vault(_sys.stdin.buffer.read().decode("utf-8", "replace")).encode("utf-8"))
