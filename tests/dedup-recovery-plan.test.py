@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import ast
 import io
+import os
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -18,8 +21,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 from dedup_recovery import (  # noqa: E402
-    MALFORMED_TEMPLATE,
-    REPORT_TEMPLATE,
+    ANOTHER_CHATS,
+    NO_ANSWER_FOUND,
     plan_dedup_recovery,
 )
 
@@ -128,8 +131,7 @@ class PlanTest(unittest.TestCase):
                                 self.assertIn(f"{field}: {asking}", new.read_text())
                                 self.assertIn("DIFFERENT channel", new.read_text())
                             elif expected == "report":
-                                self.assertIn("different room", payload)
-                                self.assertNotIn("delivered nothing", payload)
+                                self.assertEqual(payload, ANOTHER_CHATS)
 
     def test_destination_falls_back_to_task_when_route_map_is_missing(self):
         with tempfile.TemporaryDirectory() as td:
@@ -170,8 +172,123 @@ class PlanTest(unittest.TestCase):
             sp = _Space(td); sp.holder(""); sp.orig(ORIG + "dedup_requeue_count: 1\n")
             action, payload = sp.plan()
             self.assertEqual(action, "report")
-            self.assertEqual(payload, REPORT_TEMPLATE.format(holder=HOLDER))
+            self.assertEqual(payload, NO_ANSWER_FOUND)
             self.assertFalse((sp.tasks / f"{NEW}.txt").exists(), "reported but still looped")
+
+    def test_an_agent_is_not_asked_to_send_it_again(self):
+        """Its resend is a new task that no limit counts, so two agents could go round in circles."""
+        dot, ann = "@dot.agent:example.org", "@ann:example.org"
+        for headers, agent in ((f"user_id: {dot}\n", True), (f"user_id: {ann}\n", False), ("user_id: 42\n", False), ("", False),
+                               ("user_id: 42\nsender_kind: agent\n", True),
+                               (f"user_id: {ann}\nagent_chain_run: 2\n", True),
+                               (f"user_id: {ann}\nroom_agent_members: @b.agent:x, {ann}\nroom_members: {ann}\n", True),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {dot}, {ann}\n", False),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x\nroom_members: {ann}\n", True),
+                               (f"user_id: {dot}\nroom_agent_members: @b.agent:x (+3 more)\nroom_members: {dot}, {ann}\n", True),
+                               (f"user_id: {ann}\nasked_by: {dot}\n", True), (f"user_id: {dot}\nasked_by: {ann}\n", False)):
+            for holder, state in (("", None), ("../x", None), (HOLDER, "failed")):
+                with self.subTest(headers=headers, holder=holder), tempfile.TemporaryDirectory() as td:
+                    sp = _Space(td)
+                    sp.holder("")
+                    sp.orig(f"id: {TID}\nsource: gateway\n{headers}dedup_requeue_count: 1\ntask: Which version?\n")
+                    action, line = plan_dedup_recovery(sp.results, sp.tasks, TID, holder, "", NEW,
+                                                       holder_delivery_state=(lambda _h: state) if state else None)
+                    self.assertEqual((action, "again" in line), ("report", not agent), line)
+                    self.assertTrue(line.startswith("I ") and line.endswith("."), line)
+
+    def test_the_same_person_in_the_same_place_is_asked_to_send_again_once_an_hour(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+
+            def asks(tid, who="ann", where="C1"):
+                named = "".join(f"{k}: {v}\n" for k, v in (("channel_id", where), ("user_id", who)) if v)
+                (sp.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: x\n{named}dedup_requeue_count: 1\ntask: hi\n")
+                action, line = plan_dedup_recovery(sp.results, sp.tasks, tid, HOLDER, where, NEW)
+                self.assertEqual(action, "report")
+                self.assertTrue(line.startswith("I haven't answered your message"), line)
+                return "send it to me again" in line
+            self.assertTrue(asks("task-1"))
+            self.assertTrue(asks("task-1"), "the same line, tried again")
+            self.assertFalse(asks("task-2"), "a resend: the circle ends here")
+            self.assertTrue(asks("task-3", who="bob"))
+            self.assertTrue(asks("task-4", where="C2"))
+            notes = sorted((sp.results / ".asked-again").iterdir())
+            self.assertEqual(len(notes), 3)
+            for n, (who, where) in enumerate((("", ""), ("ann", ""), ("", "C1"))):
+                for tid in (f"task-{n}a", f"task-{n}b"):
+                    self.assertTrue(asks(tid, who, where), "it could be anybody's, so it is not counted")
+            self.assertEqual(sorted((sp.results / ".asked-again").iterdir()), notes)
+            for note in notes:
+                os.utime(note, (time.time() - 3601,) * 2)
+            self.assertTrue(asks("task-5"), "an hour later")
+            self.assertEqual(len(list((sp.results / ".asked-again").iterdir())), 1, "old notes are gone")
+            shutil.rmtree(sp.results / ".asked-again")
+            (sp.results / ".asked-again").write_text("in the way")
+            self.assertFalse(asks("task-6"), "what cannot be noted is not asked")
+
+    def _asks(self, sp, tid, *headers):
+        (sp.tasks / f"{tid}.txt").write_text(
+            "".join(f"{h}\n" for h in (f"id: {tid}", "source: x", *headers, "dedup_requeue_count: 1", "task: hi")))
+        return "send it to me again" in plan_dedup_recovery(sp.results, sp.tasks, tid, HOLDER, None, NEW)[1]
+
+    def test_two_people_behind_one_account_are_each_asked(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            shared = ("source_room_id: !r:x", "user_id: @runs-for:x")       # no asked_by: who asked is not known
+            self.assertTrue(self._asks(sp, "task-1", *shared))
+            self.assertTrue(self._asks(sp, "task-2", *shared))
+            for who in ("@ann:x", "@bob:x"):
+                self.assertTrue(self._asks(sp, f"task-3{who[1]}", *shared, f"asked_by: {who}"))
+                self.assertFalse(self._asks(sp, f"task-4{who[1]}", *shared, f"asked_by: {who}"))
+
+    def test_a_note_another_bridge_just_removed_does_not_silence_this_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            (sp.results / ".asked-again").mkdir()
+            (sp.results / ".asked-again" / "gone").symlink_to("nowhere")    # listed, and not there when looked at
+            self.assertTrue(self._asks(sp, "task-1", "channel_id: C1", "user_id: ann"))
+
+    def test_a_stop_while_the_note_was_written_does_not_silence_the_same_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            ann = ("channel_id: C1", "user_id: ann")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            (note,) = (sp.results / ".asked-again").iterdir()
+            note.write_text("")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            self.assertFalse(self._asks(sp, "task-2", *ann), "and the hour still counts")
+
+    def test_the_hour_counts_from_the_first_line_and_ends_at_the_hour(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = _Space(td)
+            sp.holder("")
+            ann = ("channel_id: C1", "user_id: ann")
+            self.assertTrue(self._asks(sp, "task-1", *ann))
+            (note,) = (sp.results / ".asked-again").iterdir()
+            for n, (age, asked) in enumerate(((1800, False), (3540, False), (3600, True))):
+                os.utime(note, (time.time() - age,) * 2)
+                self.assertEqual(self._asks(sp, f"task-later-{n}", *ann), asked, age)
+
+    def test_a_sender_that_is_not_named_is_not_somebody_else(self):
+        """Telegram's tasks from before the update do not say who sent them. Two known senders are told apart."""
+        for asker, other, same in (("", "5", True), ("5", "", True), ("", "", True), ("5", "5", True), ("5", "6", False)):
+            for chat, count in (("5", 0), ("5", 1), ("-100", 0), ("-100", 1)):
+                with self.subTest(asker=asker, other=other, chat=chat, count=count), tempfile.TemporaryDirectory() as td:
+                    sp = _Space(td)
+                    sp.holder("the full answer")
+                    for tid, who, more in ((HOLDER, other, ""), (TID, asker, f"dedup_requeue_count: {count}\n")):
+                        (sp.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\n"
+                                                             + (f"user_id: {who}\n" if who else "") + f"{more}task: hi\n")
+                    action, said = plan_dedup_recovery(sp.results, sp.tasks, TID, HOLDER, chat, NEW)
+                    if same:
+                        self.assertEqual((action, said), ("honour", None))
+                    else:
+                        self.assertEqual(action, "report" if count else "requeue")
+                        self.assertTrue(not count or "from somebody else" in said, said)
 
     def test_unknown_holder_is_requeued(self):
         with tempfile.TemporaryDirectory() as td:
@@ -563,7 +680,7 @@ class DelegationTest(unittest.TestCase):
                 action, payload = sp.plan(holder_id=hostile)
                 self.assertEqual(action, "report",
                                  f"{label}: a malformed holder must not be recovered")
-                self.assertEqual(payload, MALFORMED_TEMPLATE,
+                self.assertEqual(payload, NO_ANSWER_FOUND,
                                  f"{label}: the report must not echo the rejected id")
                 self.assertNotIn("SENSITIVE_SENTINEL", payload or "",
                                  f"{label}: rejected bytes reached the channel report")

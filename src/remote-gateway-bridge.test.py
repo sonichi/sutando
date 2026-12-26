@@ -48,7 +48,7 @@ def check(cond: bool, msg: str) -> None:
 # ── mock gateway ────────────────────────────────────────────────────────────
 STATE = {"tasks_served": 0, "results": [], "acks": [], "heartbeats": [],
          "auth_seen": [], "force_401": False, "force_ack_404": False,
-         "room_posts": [], "force_room_502": False, "force_room_429": False, "force_room_empty_200": False,
+         "room_posts": [], "force_room_502": False, "force_room_refused": False, "force_room_empty_200": False,
          "force_room_ok_only": False, "force_room_400_body": None,
          "force_heartbeat_404": False, "force_media_redirect": False,
          "force_results_502_once": False, "force_results_503": False,
@@ -138,8 +138,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers(); self.wfile.write(body); return
             if STATE["force_room_502"]:
                 self.send_response(502); self.end_headers(); return
-            if STATE["force_room_429"]:  # pragma: no cover - the server thread is outside the gate's trace
-                self.send_response(429); self.end_headers(); return
+            if STATE["force_room_refused"]:  # pragma: no cover - the server thread is outside the gate's trace
+                self.send_response(401); self.end_headers()
+                self.wfile.write(b'{"error": "unauthorized"}'); return
             STATE["room_posts"].append(post)
             if STATE["force_room_400_body"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps(STATE["force_room_400_body"]).encode()
@@ -1481,7 +1482,7 @@ def main() -> int:
         rtc._log = _real_log
     _posted = STATE["results"][_before:]
     _body = (_posted[0].get("body") or "") if _posted else ""
-    check(bool(_posted) and _dr.MALFORMED_TEMPLATE in _body,
+    check(bool(_posted) and _dr.NO_ANSWER_FOUND in _body,
           "malformed dedup holder REPORTS via the shared plan, not a silent close")
     check(_body.strip() != "[no-send]",
           "malformed holder is not retired as an ordinary skip")
@@ -1698,13 +1699,16 @@ def main() -> int:
           and not (rtc.RESULTS_DIR / "proactive-t1.txt").exists()
           and any(rtc.ARCHIVE_RESULTS_DIR.glob("*/proactive-t1-*")),
           "proactive file delivered via /v1/room and archived")
-    # A definite refusal (429) → claim restored to .txt; the outbox retries it once its
+    # A definite refusal → claim restored to .txt; the outbox retries it once its
     # backoff is due, and nothing is archived meanwhile.
     _lane = rtc._delivery_core("proactive").backend
     (rtc.RESULTS_DIR / "proactive-t2.txt").write_text("nudge two")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     check((rtc.RESULTS_DIR / "proactive-t2.txt").exists()
           and len(STATE["room_posts"]) == 1,
           "a refused proactive POST restores the file for retry")
@@ -1922,9 +1926,12 @@ def main() -> int:
     # A failed POST must record NOTHING — a receipt is proof of delivery,
     # never of an attempt.
     (rtc.RESULTS_DIR / "proactive-r3.txt").write_text("failing nudge\n")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     _it3 = _receipt("proactive-r3")
     check(_it3.get("status") != "DELIVERED" and "destination" not in _it3
           and "provider_ref" not in _it3,
@@ -2502,10 +2509,9 @@ def main() -> int:
     # mutated) while rotation silently stopped reaching that consumer — a
     # bridge that keeps 401ing after rotation, the exact symptom this PR
     # removes. Identity is the contract; assert it with `is`, constructed the
-    # way the bridge wires them (remote_gateway_bridge.py EventChannel/
-    # CardPoster call sites pass _AUTH_HEADERS itself).
+    # way the bridge wires it (its EventChannel call site passes _AUTH_HEADERS
+    # itself). Every room post reads the token through _req.
     from ag2_sparrow.event_channel import EventChannel as _ECBoundary
-    from ag2_sparrow.human_action import CardPoster as _CPBoundary
 
     class _StubInbox:  # EventChannel.__init__ reads the durable cursor
         def durable_cursor(self):
@@ -2513,13 +2519,9 @@ def main() -> int:
     _bch = _ECBoundary(_StubInbox(), "https://gw", rtc._AUTH_HEADERS)
     check(_bch._headers is rtc._AUTH_HEADERS,
           "EventChannel holds _AUTH_HEADERS BY REFERENCE (is, not copy)")
-    _bcp = _CPBoundary(None, "https://gw", rtc._AUTH_HEADERS, "!room:x")
-    check(_bcp._headers is rtc._AUTH_HEADERS,
-          "CardPoster holds _AUTH_HEADERS BY REFERENCE (is, not copy)")
     rtc._AUTH_HEADERS["Authorization"] = "Bearer boundary-rotated"
-    check(dict(_bch._headers)["Authorization"] == "Bearer boundary-rotated"
-          and {**_bcp._headers}["Authorization"] == "Bearer boundary-rotated",
-          "rotation reaches both consumers' per-request copies")
+    check(dict(_bch._headers)["Authorization"] == "Bearer boundary-rotated",
+          "rotation reaches the consumer's per-request copy")
     rtc._AUTH_HEADERS["Authorization"] = "Bearer testtoken"
 
     # 5b. DESKTOP recovery-arming regression (#2323): in the desktop-spawned case
