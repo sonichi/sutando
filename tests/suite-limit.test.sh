@@ -18,8 +18,7 @@ printf '#!/usr/bin/env bash\necho "$*"\nexit "${STUB_RC:-0}"\n' > "$T/timeout"; 
 check "the command runs within the file's limit" "$(PATH="$T:$PATH" limit env A=1 "a b" tests/slow.test.py)" "-k 5 -s ABRT 243 env A=1 a b tests/slow.test.py"
 PATH="$T:$PATH" STUB_RC=124 limit env tests/quick.test.py > /dev/null; check "a stopped file keeps timeout's exit" "$?" 124
 limit > /dev/null 2>&1; check "no file is a usage error" "$?" 2
-limit() { bash "$here/scripts/suite-limit.sh" "$T/gone" "$@"; }
-limit env tests/quick.test.py > /dev/null 2>&1; check "no table runs nothing" "$?" 2
+bash "$here/scripts/suite-limit.sh" "$T/gone" env tests/quick.test.py > /dev/null 2>&1; check "no table runs nothing" "$?" 2
 
 ci="$here/.github/workflows/ci.yml"
 grep -qF 'bash scripts/suite-limit.sh "$COSTS" python3 -m coverage run --rcfile=.coveragerc' "$ci"; check "the legs run each file within it" "$?" 0
