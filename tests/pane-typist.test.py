@@ -362,6 +362,7 @@ class Typing(unittest.TestCase):
         self.box("view")
         self.leave("draft")
         self.tmux("send-keys", "-t", "=agent:", "C-t")
+        self.wait(lambda: "another view" in self.screen())
         self.held_for_good("draft")
         self.tmux("respawn-pane", "-k", "-t", "=agent:", self.program)  # shows no box at all
         self.settle()

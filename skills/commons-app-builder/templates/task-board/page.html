@@ -70,6 +70,7 @@
   <select id="who" aria-label="Who does it"></select>
   <button class="primary" id="add" disabled>Add task</button>
 </div>
+<div id="failed" role="alert"></div>
 <div class="small" id="who-help">Pick one of your own agents. If it is in this room, the task is named on the row and the agent reports its status, blocker and result here. If it is not, the request goes to your private DM with it after you confirm the text. That text and your agent's answer stay in your DM and are never shown here, and this board cannot show that task's state yet.</div>
 <div class="cols" id="cols"></div>
 <details>
@@ -92,6 +93,7 @@
     el.className = 'note ' + cls;
     el.textContent = text;
     notes.appendChild(el);
+    return el;
   };
   const clearNotes = () => { notes.textContent = ''; };
   let hintShown = false;
@@ -138,24 +140,198 @@
   let titleProp = null, statusOpts = [], busy = false, snapshot = null, generation = 0;
   // A create that answered "unknown" and whose row never showed up: creating stays off, since
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
-  let unsure = false, watch = null;
+  // settled: that row did show up after the wait, so the save's error text is out of date.
+  let unsure = false, watch = null, settled = false;
   const UNSURE = "We couldn't confirm the task was saved. Reload to check.";
 
-  // ---- your own agents. userId is present only when the agent is a member of this room.
-  let agents = [], agentsShown = false;
-  const pageAllowed = async () => {
-    try { await art.members(); return true; } catch (e) { return false; }
+  // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
+  // host may hold the call until the person answers, so drawing and saving never wait for it.
+  // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
+  let allowed = false, asking = false, stopped = '', round = 0, attempt = 0, pending = null, opened = false;
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // The answer, or `none` when it takes longer: a host may ask again after an earlier yes.
+  const within = (ms, call, none) => new Promise((ok) => {
+    const late = setTimeout(() => ok(none), ms);
+    call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
+  });
+  // Names already looked up, kept only while the permission holds. epoch: a lookup begun before
+  // `forget` neither fills them again nor counts.
+  const ids = new Map(), asked = new Map();
+  let epoch = 0;
+  const forget = () => { epoch += 1; ids.clear(); asked.clear(); };
+  // Asked too fast, wait and go on; anything else that is not about permission concerns that one
+  // row, which is nobody's for this draw. undefined: no answer, which is not the same as null.
+  const lookUp = async (cell, key, mine) => {
+    for (let left = 30; mine === epoch; left -= 1) {
+      try {
+        const who = (await art.personId(cell)) || null;       // null: they left the room
+        if (mine === epoch) ids.set(key, who);
+        return who;
+      } catch (e) {
+        const why = String((e && e.message) || e);
+        if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
+        if (!left || !/too many|rate limit/i.test(why)) return undefined;
+        await pause(1000);
+      }
+    }
+    return undefined;
   };
+  // One call per person at a time, whoever asks. fresh: ask the host even if the name is known.
+  const identify = (cell, fresh) => {
+    const key = String(cell);
+    if (!fresh && ids.has(key)) return Promise.resolve(ids.get(key));
+    if (!asked.has(key)) {
+      const call = lookUp(cell, key, epoch);
+      const done = () => { if (asked.get(key) === call) asked.delete(key); };
+      asked.set(key, call);
+      call.then(done, done);
+    }
+    return asked.get(key);
+  };
+  // Waits a second for a scan, and on for at most `more` seconds while names keep coming in.
+  const scan = async (run, more) => {
+    for (let n = 0; ; n += 1) {
+      const had = ids.size;
+      const who = await within(1000, run(), null);
+      if (who || ids.size === had || n >= more) return who;
+    }
+  };
+  const redraw = () => { if (snapshot && !busy) render(snapshot); };
+  const isNo = (e) => /not allowed/i.test(String((e && e.message) || e));
+  // Now that the page is allowed, a picker filled before that is read again.
+  const agentsAgain = async () => {
+    if (agents.length) return;
+    await fillAgents();                              // one asked before the yes may answer []
+    if (!agents.length) { agentsShown = false; await fillAgents(); }
+    redraw();
+  };
+  // One call at a time: everyone who needs the answer shares the call in flight.
+  let listing = null;
+  const listed = () => {
+    if (listing) return listing;
+    const call = (async () => art.members())();
+    const done = () => { if (listing === call) listing = null; };
+    listing = call;
+    call.then(done, done);
+    return call;
+  };
+  const probe = () => {
+    if (pending) return pending;
+    const mine = ++attempt;
+    const call = (async () => {
+      let answer = 'yes';
+      try { await listed(); } catch (e) { answer = isNo(e) ? 'no' : ''; }
+      if (mine !== attempt) return '';               // the button asked again: only that answer counts
+      if (answer === 'yes') { allowed = true; stopped = ''; }
+      return answer;
+    })();
+    pending = call;
+    call.then((a) => {
+      if (pending === call) pending = null;
+      if (a !== 'yes') return;
+      if (failure && failure.no) { failure.text = failure.text.replace(SAID_NO, 'you said no. You can try it again'); failure.no = false; place(); }
+      if (watch && snapshot) watch(snapshot);
+      if (!asking) redraw();
+      agentsAgain();
+    });
+    return call;
+  };
+  const ask = async (wait) => {
+    if (allowed || asking || stopped) return;
+    asking = true;
+    const mine = ++round;
+    const finish = (how) => {
+      if (mine !== round || !asking) return;
+      clearTimeout(end);
+      asking = false;
+      stopped = how === 'yes' ? '' : how;
+      if (how) redraw();
+    };
+    const end = setTimeout(() => finish('late'), 120000);
+    if (wait) await pause(1500);
+    while (asking && mine === round) {
+      if (!allowed && !snapshot) return finish('');  // the database is gone
+      const a = allowed ? 'yes' : await probe();
+      if (a) return finish(a);
+      await pause(1500);
+    }
+  };
+  // A pressed button starts new calls: the held ones may be lost.
+  const askAgain = () => { stopped = ''; pending = null; filling = null; attempt += 1; asking = false; listing = null; forget(); ask(); redraw(); };
+  // Allowed before, and now it is not, or not at once: draw without names and ask again.
+  const askLater = (no) => { allowed = false; forget(); stopped = no ? 'no' : ''; ask(true); };
+  let inRoom = '';
+  // Who is in the room, by id. null while the page may not see it.
+  const people = async () => {
+    if (!allowed && !stopped) {
+      ask();
+      // An answer already given comes at once: wait a moment so names do not flash as "?".
+      if (!opened) await Promise.race([probe(), pause(400)]);
+    }
+    opened = true;
+    if (!allowed) return null;
+    let no = false;
+    const list = await within(1000, listed().catch((e) => { no = isNo(e); return null; }), null);
+    if (!list) { askLater(no); return null; }
+    const now = list.map((m) => m.id).sort().join();
+    if (now !== inRoom) { inRoom = now; forget(); }      // someone came or left
+    return new Map(list.map((m) => [m.id, m]));
+  };
+  // What a save could not do, beside the control that was pressed. It stays through redraws until
+  // the next press. Allowed later, only its advice changes: what was refused is still not saved.
+  let failure = null;
+  const rowEls = new Map();                          // row id -> its element, for a failure on that row
+  const place = () => {
+    $('failed').textContent = '';
+    if (!failure || (failure.send && rowEls.has(failure.row))) return;      // that row says it itself
+    const el = document.createElement('div');
+    el.className = 'note ' + failure.cls;
+    el.textContent = failure.text;
+    (rowEls.get(failure.row) || $('failed')).appendChild(el);
+  };
+  const fail = (cls, text, row) => { failure = { cls, text, row, no: text.includes(SAID_NO) }; place(); };
+  const SAID_NO = 'you said no. To be asked again, press Allow above the app, then try again';
+  // The host's words for a refusal the person gave, in plain ones.
+  const whyNot = (r, other) => (/not allowed by the viewer/i.test(r.reason || '') ? SAID_NO : r.reason || other);
+  const failText = (r, other) => (whyNot(r) === SAID_NO ? 'Not saved: ' + SAID_NO + '.' : r.reason || other);
+  const showWho = (fills) => {
+    const note = show('warn', stopped === 'no'
+      ? "You said no, so this page can't show who is who. To change that, press Allow above the app, then \"Show names\"."
+      : allowed ? 'Finding out who is who…'
+      : stopped ? 'Allow the page to see who is who, then press "Show names".' : 'Allow the page to see who is who, and ' + fills);
+    if (!stopped) return;
+    const again = document.createElement('button');
+    again.type = 'button';
+    again.textContent = 'Show names';
+    again.onclick = askAgain;
+    note.appendChild(document.createElement('br'));
+    note.appendChild(again);
+  };
+
+  // ---- your own agents. userId is present only when the agent is a member of this room.
+  let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
+  let agentsAs = '';                 // what the list was last drawn for
   const NOBODY = () => {
     const none = document.createElement('option');
     none.value = ''; none.textContent = 'No agent (a person does it)';
     return none;
   };
   const WHO_HELP = $('who-help').textContent;
-  const fillAgents = async () => {
+  // One read at a time: the host may hold agent.list() until the viewer answers.
+  let filling = null;
+  const fillAgents = () => {
+    if (filling) return filling;
+    const run = readAgents();
+    filling = run;
+    const done = () => { if (filling === run) filling = null; };
+    run.then(done, done);
+    return run;
+  };
+  const readAgents = async () => {
     // While the access question is open, agent.list() waits for its answer: say so meanwhile,
     // and keep "No agent" choosable.
     if (!agentsShown) {
+      agentsAs = '';
       const sel = $('who');
       sel.textContent = '';
       sel.appendChild(NOBODY());
@@ -166,13 +342,19 @@
       $('who-help').textContent = 'Waiting for you to allow this page… Your own agents are listed once you do. ' + WHO_HELP;
     }
     // agent.list() answers an array, or {ok: false, reason} when it cannot: never assume an array.
-    let got = [];
-    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = []; }
+    let got = null;
+    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
     const next = Array.isArray(got) ? got : [];
-    const same = next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
     agents = next;
-    if (same && agentsShown) return;
+    unread = !Array.isArray(got);
     agentsShown = true;
+    return showAgents();
+  };
+  // Drawn again only when the list, or what the page can say about it, has changed.
+  const showAgents = () => {
+    const state = JSON.stringify([agents.map((a) => a.id), unread, allowed || stopped]);
+    if (state === agentsAs) return false;
+    agentsAs = state;
     const sel = $('who');
     const want = sel.value;
     sel.textContent = '';
@@ -185,12 +367,20 @@
     });
     sel.value = agents.some((a) => a.id === want) ? want : '';
     $('who-help').textContent = WHO_HELP;
-    if (!agents.length && !(await pageAllowed())) {
+    if (!agents.length && !allowed) {
       const no = document.createElement('option');
-      no.value = 'not-allowed'; no.disabled = true; no.textContent = 'Not allowed: reload to be asked again';
+      no.value = 'not-allowed'; no.disabled = true; no.textContent = stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…';
       sel.appendChild(no);
-      $('who-help').textContent = 'This page was not allowed to see this room, so it cannot list your agents. Reload the page and choose Allow when it asks.';
+      $('who-help').textContent = stopped
+        ? 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".'
+        : 'Waiting for you to allow this page… Your own agents are listed once you do. ' + WHO_HELP;
+    } else if (unread) {
+      const no = document.createElement('option');
+      no.value = 'unread'; no.disabled = true; no.textContent = 'Your agents could not be listed';
+      sel.appendChild(no);
+      $('who-help').textContent = 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.';
     }
+    return true;
   };
   // Re-read on demand: after the first allowed write, and whenever the picker is opened.
   const refreshAgents = () => fillAgents();
@@ -202,7 +392,8 @@
     if (!cell || !cell.length) return null;
     if (!members) return '?';
     try {
-      const pid = await art.personId(cell);
+      const pid = await identify(cell);
+      if (pid === undefined) return '?';           // no answer is not the same as having left
       const m = pid && members.get(pid);
       return m ? m.name : 'someone';
     } catch (e) { return '?'; }
@@ -211,6 +402,7 @@
   const draw = (snap, actors) => {
     clearNotes();
     hintShown = false;
+    if (agentsShown) showAgents();                 // the answer to the question may have come
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const status = snap.props.find((p) => p.name === 'Status');
     statusOpts = (status && status.options) || [];
@@ -221,6 +413,7 @@
 
     const cols = $('cols');
     cols.textContent = '';
+    rowEls.clear();
     const names = statusOpts.length ? statusOpts.map((o) => o.name) : ['Requested', 'Working', 'Blocked', 'Done'];
     if (!snap.rows.length) {
       const p = document.createElement('div');
@@ -240,6 +433,7 @@
       rows.forEach((row) => {
         const li = document.createElement('li');
         li.className = 'item';
+        rowEls.set(row.id, li);
         const top = document.createElement('div');
         top.className = 'top';
         const name = document.createElement('span');
@@ -285,7 +479,7 @@
           note.className = 'meta blocked';
           note.textContent = miss.maybeSent
             ? 'May already be sent to ' + miss.agent.name + ': look in your private DM with it.'
-            : 'Not sent to ' + miss.agent.name + ': ' + miss.reason;
+            : 'Not sent to ' + miss.agent.name + ': ' + whyNot(miss) + '.';
           li.appendChild(note);
         }
         if (miss && !miss.maybeSent) {
@@ -309,21 +503,37 @@
     snapshot = snap;
     if (watch) watch(snap);
     if (!snap) { clearNotes(); $('cols').textContent = ''; $('sub').textContent = ''; show('bad', 'The Task Board database was removed from this room.'); $('add').disabled = true; return; }
-    let members = null;
-    try { members = new Map((await art.members()).map((m) => [m.id, m])); } catch (e) { members = null; }
-    const actors = new Map();
-    for (const row of snap.rows) {
-      const n = await nameOf(row.cells.Actor, members);
-      if (n) actors.set(row.id, n);
+    let members = await people();
+    if (gen !== generation) return;
+    const name = async (who) => {
+      const out = new Map();
+      for (const row of snap.rows) {
+        const n = await nameOf(row.cells.Actor, who);
+        if (n) out.set(row.id, n);
+      }
+      return out;
+    };
+    const had = ids.size;
+    let actors = members && await scan(() => name(members), 0);
+    if (gen !== generation) return;
+    if (members && !actors) {
+      members = null;
+      if (ids.size > had) pause(500).then(() => { if (gen === generation) redraw(); });   // many people: more to come
+      else askLater();
     }
+    if (!actors) actors = await name(null);
     if (gen !== generation) return;
     draw(snap, actors);
-    if (!members) show('warn', 'Allow the page to see who is who, and the agents on each row will fill in.');
+    if (!members) showWho('the agents on each row will fill in.');
+    place();
   };
 
   const setStatus = async (row, value) => {
     if (busy) return;
     busy = true;
+    failure = null;
+    place();
+    settled = false;
     let r = { ok: false, reason: '' };
     try {
       r = await save((...opt) => db.write(id, row.id, 'Status', value, ...opt));
@@ -333,11 +543,12 @@
       busy = false;
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) show('bad', r.reason || 'The change was refused.');
+    if (!r.ok) fail('bad', failText(r, 'The change was refused.'), row.id);
   };
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
-  try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+  // A change that came while the read was on its way is newer than what the read brings.
+  try { const first = await db.read(id); if (!generation) await render(first); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
@@ -351,6 +562,7 @@
         if (waiting) return done(row);
         if (!row) return;
         unsure = false;
+        settled = true;
         if (late) late(row);
         if (snapshot) render(snapshot);
       };
@@ -360,7 +572,7 @@
         for (const row of snap.rows) {
           if (before.has(row.id) || !same(row)) continue;
           try {
-            const who = await art.personId(row.cells['Created by']);
+            const who = await identify(row.cells['Created by']);
             if (who && art.me && who === art.me.id) return end(row);
           } catch (e) { return; }
         }
@@ -369,7 +581,7 @@
       db.read(id).then(look, () => {});
     });
   }
-  await fillAgents();
+  fillAgents();                            // not awaited: Add below must work while the question is open
   $('who').addEventListener('focus', refreshAgents);
   $('who').addEventListener('pointerdown', refreshAgents);
 
@@ -385,13 +597,16 @@
       + '\nIf you can, set its Status, Blocker and Result on its row in the Task Board table so the room can see them.', key, actionId: 'task' };
     if (rowId && /^d[a-z0-9]{1,24}$/.test(id)) request.row = { database: id, rowId };
     busy = true;
+    failure = null;
+    place();
+    settled = false;
     let sent;
     try { sent = await art.agent.sendTask(request); } catch (e) { sent = { ok: false, reason: e.message }; }
     busy = false;
     if (sent && sent.ok === true) {
       unsent.delete(rowId);
       if (snapshot) await render(snapshot);
-      show('warn', 'Sent to ' + agent.name + ' in your private DM. The text and its answer stay there; this board cannot show its progress or result unless the agent updates the row.');
+      fail('warn', 'Sent to ' + agent.name + ' in your private DM. The text and its answer stay there; this board cannot show its progress or result unless the agent updates the row.', rowId);
       return;
     }
     const reason = (sent && sent.reason) || 'unknown reason';
@@ -401,10 +616,14 @@
     unsent.set(rowId, { agent, text, key: unknown ? key : null, reason, maybeSent });
     if (snapshot) await render(snapshot);
     if (maybeSent) {
-      show('warn', 'The task was added. It may already have been sent to ' + agent.name + ': look for it in your private DM with ' + agent.name + '.');
+      fail('warn', 'The task was added. It may already have been sent to ' + agent.name + ': look for it in your private DM with ' + agent.name + '.', rowId);
+      failure.send = true;
+      place();
       return;
     }
-    show('bad', 'The task was added, but not sent to ' + agent.name + ': ' + ((sent && sent.reason) || 'unknown reason') + '. Use "Send to ' + agent.name + ' again" on its row.');
+    fail('bad', 'The task was added, but not sent to ' + agent.name + ': ' + whyNot({ reason }) + '. Use "Send to ' + agent.name + ' again" on its row.', rowId);
+    failure.send = true;
+    place();
   };
 
   $('add').onclick = async () => {
@@ -418,6 +637,9 @@
     if (agent && agent.userId) values.Actor = [agent.userId];
     const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
+    failure = null;
+    place();
+    settled = false;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
@@ -439,7 +661,7 @@
       busy = false;
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) { if (!unsure) show('bad', r.reason || 'The task was not saved.'); return; }
+    if (!r.ok) { if (!unsure && !settled) fail('bad', failText(r, 'The task was not saved.')); return; }
     if (!agent || agent.userId) return;
     await askInDm(r.rowId, agent, text);
   };

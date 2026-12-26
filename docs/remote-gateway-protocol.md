@@ -223,10 +223,16 @@ that predates the parameter ignores it. A poll also carries
 `&capabilities=watch-observe-v1` when the engine behind this bridge has a
 playbook for a message it only reads: the bridge reads a message marked
 `watch_mode: observe` and never answers it in its room (nor any message of a room marked `room_watch: "observe"` whose `sender_may_ask` is not JSON `true`), and the playbook decides
-what is worth telling the owner. The host says whether it has one
+what is worth telling the owner. Such a message carries
+`watched_for`: the agent's owner in the registry when it arrived at the server,
+written once and unchanged by a re-serve. A bridge tells only that owner, and only
+while it is still the agent's; without the field it tells nobody. The host says whether it has one
 (`OBSERVE_PLAYBOOK_INSTALLED`, asked for every poll and heartbeat; Sutando's
-launcher answers from its `skills/room-observe`). A bridge with no host, or whose
-host has no such playbook, never says the word. A platform that watches rooms
+launcher answers from its `skills/room-observe`). A bridge with no such host says
+the word only while its own watcher is on (`SPARROW_ROOM_WATCH=1`, default off)
+and it has a checked owner DM. It then settles such a message itself: no task
+file, a `[no-send]` result, and at most a note in the owner's DM. A message it
+cannot keep is left without an ack, to be served again. A platform that watches rooms
 sends such a message only to a poll that says so, and starts no watch for an
 agent that does not.
 

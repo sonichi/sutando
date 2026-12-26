@@ -100,13 +100,8 @@ def test_wrapper_restart_signal() -> None:
         env["SUTANDO_CHANNEL_BRIDGE_RESTART_DELAY"] = "0.05"
         proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for _ in range(100):
-            if exec_log.exists() and len(exec_log.read_text().splitlines()) >= 2:
-                break
-            import time
-            time.sleep(0.02)
-        proc.terminate()
-        proc.wait(timeout=5)
+        _wait_for(lambda: _launches(exec_log) >= 2, LIMIT)
+        _stop(proc)
         check((workspace / "state" / "channel-bridge-supervisor" / "slack.started").exists(),
               "first launch records its supervisor marker")
         alerts = list((workspace / "results").glob("proactive-slack-bridge-restarted-*.txt"))
@@ -160,6 +155,7 @@ def _stage_clean_exit(root, rc=75):
 
 
 SETTLE = 3.0  # seconds a respawn or alert gets to appear before absence is claimed
+LIMIT = 120.0  # for what must come: a slow machine only makes the wait longer
 
 
 def _wait_for(pred, timeout, interval=0.05):
@@ -174,6 +170,11 @@ def _wait_for(pred, timeout, interval=0.05):
         time.sleep(interval)
         val = pred()
     return val
+
+
+def _stop(proc):
+    proc.terminate()
+    proc.wait(timeout=LIMIT)
 
 
 def _launches(exec_log):
@@ -201,12 +202,11 @@ def test_clean_exit_is_a_standdown():
         try:
             # A fixed window is wrong BOTH ways here: too early and the first
             # launch has not happened, too late and a respawn is missed.
-            started = _wait_for(lambda: _launches(exec_log) >= 1, 10.0)
+            started = _wait_for(lambda: _launches(exec_log) >= 1, LIMIT)
             respawned = _wait_for(lambda: _launches(exec_log) >= 2, SETTLE)
             alerted = _wait_for(lambda: bool(_alerts(workspace)), SETTLE)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _stop(proc)
         check(started, "the child is launched at all (else the rest is vacuous)")
         check(not respawned,
               f"a clean exit is NOT respawned (launches={_launches(exec_log)})")
@@ -214,27 +214,114 @@ def test_clean_exit_is_a_standdown():
               f"a clean exit writes NO owner alert (found {_alerts(workspace)})")
 
 
-def test_a_launchd_relaunch_after_a_standdown_does_not_alert():
-    """Exiting hands the respawn to launchd, whose KeepAlive is unconditional.
+def test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over():
+    """launchd's KeepAlive is unconditional: a wrapper that exits is started again every 10 s for good. So it stays,
+    tries less and less often, and starts the bridge once the other one is gone, with no crash alert.
 
-    So the wrapper is re-entered from the top, where the start marker survives
-    from the previous run and reads as a crash. Measured under a real launchd job
-    on 2026-08-24: exiting alone moved the 10s alert cadence from the wrapper to
-    launchd unchanged (5 launches / 4 alerts vs 5 / 5 before the change).
-    """
+    A pause is what the wrapper asks to sleep between two starts, one second at a time: both are lines of one log, and
+    no clock is read."""
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, _exec_log, env = _stage_clean_exit(root)
+        free, events = root / "free", root / "events"
+        (root / "python").write_text("#!/bin/bash\n" + _PUBLISH_FOR_REAL + f"echo start >> '{events}'\n"
+                                     f"[ -f '{free}' ] || exit 75\necho up >> '{events}'\nexec /bin/sleep 600\n")
+        (root / "shims" / "sleep").write_text(f"#!/bin/bash\necho \"$1\" >> '{events}'\nexec /bin/sleep 0.01\n")
+        (root / "shims" / "sleep").chmod(0o755)
+        env.update(SUTANDO_BRIDGE_STANDDOWN_FIRST_S="1", SUTANDO_BRIDGE_STANDDOWN_MAX_S="4")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker = workspace / "state" / "channel-bridge-supervisor" / "slack.started"
+
+        def seen():
+            return events.read_text().split() if events.exists() else []
+        try:
+            check(_wait_for(lambda: seen().count("start") >= 5, LIMIT), "a refused bridge is tried again")
+            between = " ".join(seen()).split("start")[1:5]
+            check([p.split() for p in between] == [["1"] * n for n in (1, 2, 4, 4)],
+                  f"the pauses grow up to the longest one (asked to sleep between the starts: {between})")
+            free.write_text("")
+            check(_wait_for(lambda: "up" in seen(), LIMIT) and proc.poll() is None, "it starts once the other one is gone")
+            check(not _wait_for(lambda: "up" in seen()[:-1], SETTLE), f"and stays up (then: {seen()[-3:]})")
+            check(marker.exists(), "and from now on a relaunch counts as a crash again")
+            check(not _alerts(workspace), f"no owner alert (found {_alerts(workspace)})")
+        finally:
+            _stop(proc)
+
+
+def _refused_by(root, workspace, says):
+    """The refusal a real start leaves: which lock it was, and in the lock what `says`."""
+    locks = workspace / "state" / "locks"
+    locks.mkdir(parents=True)
+    (root / "login.lock").write_text(says)
+    (locks / "slack-bridge.refused").write_text(f"{root / 'login.lock'}\n")
+
+
+def test_a_clock_that_is_set_back_does_not_lengthen_the_pause():
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+        back = root / "back"
+        (root / "shims" / "date").write_text(
+            f"#!/bin/bash\nif [ -f '{back}' ] && [ \"$1\" = +%s ]; then echo $(( $(/bin/date +%s) - 3600 )); else /bin/date \"$@\"; fi\n")
+        (root / "shims" / "date").chmod(0o755)
+        env.update(SUTANDO_BRIDGE_STANDDOWN_FIRST_S="4", SUTANDO_BRIDGE_STANDDOWN_MAX_S="4")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, LIMIT), "the bridge is started and refused")
+            back.write_text("")         # an hour back, in the middle of the pause
+            check(_wait_for(lambda: _launches(exec_log) >= 3, LIMIT), "it is tried again after the pause all the same")
+        finally:
+            _stop(proc)
+
+
+def test_the_pause_ends_with_the_other_bridge():
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+        env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "600"     # longer than any wait here
+        other = subprocess.Popen(["sleep", "600"])
+        _refused_by(root, workspace, f"{other.pid}\n/other/install\n")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, LIMIT), "the bridge is started and refused")
+            check(not _wait_for(lambda: _launches(exec_log) >= 2, SETTLE), "while the other one runs, the pause runs")
+            other.kill()
+            other.wait()
+            check(_wait_for(lambda: _launches(exec_log) >= 2, LIMIT), "it starts as soon as the other one has ended")
+            check(not _wait_for(lambda: _launches(exec_log) >= 3, SETTLE), "refused again by the same number, it waits in full")
+        finally:
+            other.kill()
+            _stop(proc)
+
+
+def test_a_lock_that_says_nothing_keeps_the_pause():
+    for says in ("", "not a number\n", None):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+            env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "600"     # longer than any wait here
+            _refused_by(root, workspace, says or "")
+            if says is None:
+                (root / "login.lock").unlink()
+            proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                check(_wait_for(lambda: _launches(exec_log) >= 1, LIMIT)
+                      and not _wait_for(lambda: _launches(exec_log) >= 2, SETTLE) and proc.poll() is None, f"lock file {says!r}: the pause runs")
+            finally:
+                _stop(proc)
+
+
+def test_a_deliberate_restart_ends_the_wait():
     with tempfile.TemporaryDirectory() as raw:
         wrapper, workspace, exec_log, env = _stage_clean_exit(Path(raw))
-        for lap in range(3):        # one wrapper run per launchd relaunch
-            r = subprocess.run(["bash", str(wrapper), "slack"], env=env,
-                               capture_output=True, text=True, timeout=30)
-            check(r.returncode == 0,
-                  f"lap {lap}: a stand-down exits 0, letting launchd decide (rc={r.returncode})")
-        launches = _launches(exec_log)
-        check(launches == 3, f"each relaunch starts the child exactly once ({launches})")
-        # The laps have exited, but emit_restart_alert shells out — an alert can
-        # still land after the last one returns, so absence needs a window.
-        check(not _wait_for(lambda: bool(_alerts(workspace)), SETTLE),
-              f"a relaunch after a stand-down writes NO owner alert (found {_alerts(workspace)})")
+        env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "600"     # longer than any wait here
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, LIMIT), "the bridge is started and refused")
+            (workspace / "state" / "channel-bridge-supervisor" / "deliberate-restart").write_text(str(int(time.time())))
+            check(_wait_for(lambda: _launches(exec_log) >= 2, LIMIT), "a deliberate restart tries again at once")
+        finally:
+            _stop(proc)
 
 
 def test_the_alert_detector_actually_fires():
@@ -250,12 +337,11 @@ def test_the_alert_detector_actually_fires():
         proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            seen = _wait_for(lambda: bool(_alerts(workspace)), SETTLE)
+            seen = _wait_for(lambda: bool(_alerts(workspace)), LIMIT)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _stop(proc)
         check(seen,
-              f"a CRASH is alerted within the same {SETTLE}s window the negatives use")
+              "a CRASH is alerted, and the helper the negatives use sees it")
 
 
 def test_a_bare_exit_zero_is_NOT_a_standdown():
@@ -273,12 +359,11 @@ def test_a_bare_exit_zero_is_NOT_a_standdown():
         proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            _wait_for(lambda: bool(_alerts(workspace)) or proc.poll() is not None, 10.0)
+            _wait_for(lambda: bool(_alerts(workspace)) or proc.poll() is not None, LIMIT)
             alerted = bool(_alerts(workspace))
             still_running = proc.poll() is None
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _stop(proc)
         check(still_running,
               "a bare exit 0 keeps the wrapper supervising (it did not stand down)")
         check(alerted,
@@ -297,11 +382,10 @@ def test_a_deliberate_restart_window_suppresses_the_alert():
         proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            _wait_for(lambda: _launches(exec_log) >= 3, SETTLE)
+            _wait_for(lambda: _launches(exec_log) >= 3, LIMIT)
             seen = _wait_for(lambda: bool(_alerts(workspace)), 1.0)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _stop(proc)
         check(_launches(exec_log) >= 3, "the wrapper still respawns inside the window")
         check(not seen, f"no alert inside the deliberate window (found {_alerts(workspace)})")
 
@@ -313,12 +397,11 @@ def test_repeated_crashes_alert_once_per_cooldown():
         proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            _wait_for(lambda: _launches(exec_log) >= 4, SETTLE)
-            _wait_for(lambda: bool(_alerts(workspace)), SETTLE)
+            _wait_for(lambda: _launches(exec_log) >= 4, LIMIT)
+            _wait_for(lambda: bool(_alerts(workspace)), LIMIT)
             time.sleep(0.3)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _stop(proc)
         check(_launches(exec_log) >= 4, "at least four launches happened")
         check(len(_alerts(workspace)) == 1,
               f"exactly one alert across the crash loop (found {_alerts(workspace)})")
@@ -328,7 +411,11 @@ if __name__ == "__main__":
     test_contract()
     test_wrapper_restart_signal()
     test_clean_exit_is_a_standdown()
-    test_a_launchd_relaunch_after_a_standdown_does_not_alert()
+    test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over()
+    test_a_clock_that_is_set_back_does_not_lengthen_the_pause()
+    test_the_pause_ends_with_the_other_bridge()
+    test_a_lock_that_says_nothing_keeps_the_pause()
+    test_a_deliberate_restart_ends_the_wait()
     test_the_alert_detector_actually_fires()
     test_a_bare_exit_zero_is_NOT_a_standdown()
     test_a_deliberate_restart_window_suppresses_the_alert()

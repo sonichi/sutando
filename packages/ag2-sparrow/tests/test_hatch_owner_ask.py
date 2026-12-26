@@ -24,7 +24,7 @@ isolate_os_environ()
 import ssl  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ag2_sparrow import agent_actions, task_hold  # noqa: E402
+from ag2_sparrow import agent_actions, task_hold, watched_tasks  # noqa: E402
 from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, still_open, task_fields  # noqa: E402
 
 # Every request here goes over plain http to this machine, yet each builds a TLS context and reads the system's
@@ -216,6 +216,52 @@ class Asking(Base):
         self.assertIn(f"{ASKER} I've asked my owner.", line)
         self.assertIn("already held", self.hold("Something else")[1])
         self.assertEqual(len(self.space.asks()), 1)
+
+    def test_nobody_is_asked_or_told_about_a_message_that_was_only_read(self):
+        path = self.tasks / f"{TID}.txt"
+        ordinary = path.read_text()
+        mark = watched_tasks.mark_path(self.state, TID)
+        mark.parent.mkdir()
+        for facts, marked in (("watch_mode: observe\nwatched_for: @earlier:example.org\n", False), ("watch_mode: observe\n", False),
+                              ("room_watch: observe\nsender_may_ask: false\n", False), ("", True)):
+            path.write_text(ordinary.replace("access_tier:", facts + "access_tier:"))
+            mark.write_text("{}") if marked else None
+            for ask in (True, False):
+                with self.subTest(facts=facts, marked=marked, ask=ask):
+                    code, said = self.hold(ask=ask)
+                    self.assertEqual((code, "only sent to you to read" in said), (cli.REPLY_NOT_POSTED, True), said)
+                    self.assertEqual((self.space.calls, list(self.results.glob("proactive-*"))), ([], []))
+                    # A card an earlier version began is not sent again by a sweep either.
+                    task_hold.write_ask(self.results, TID, {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT,
+                                                            "owner": OWNER, "prompt": "p", "at": 1.0})
+                    with self.assertRaises(owner_ask.NotAsked):
+                        owner_ask.ensure(self.cfg, self.results, TID, {}, DM)
+                    self.assertEqual((self.space.calls, self.record()), ([], None))
+        mark.unlink()
+        path.write_text(ordinary)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED, "an ordinary one is asked as before")
+
+    def test_a_message_that_cannot_be_read_is_never_called_one_that_was_only_read(self):
+        path = self.tasks / f"{TID}.txt"
+        whole = path.read_text()
+        path.write_text("")
+        for ask in (True, False):
+            code, said = self.hold(ask=ask)
+            self.assertEqual((code, self.space.calls, list(self.results.glob("proactive-*"))), (cli.REPLY_NOT_POSTED, [], []))
+            self.assertIn("isn't certain whether this message was addressed to you", said)
+            self.assertIn("answer it", said)
+            self.assertNotIn("[no-send]", said)
+            self.assertNotIn("only sent to you", said)
+        self.assertIsNone(self.said(), "not closed")
+        # The record of a card that may stand is kept, and its send is tried again once the file can be read.
+        sending = {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT, "owner": OWNER, "prompt": "p", "at": 1.0}
+        task_hold.write_ask(self.results, TID, sending)
+        with self.assertRaises(agent_actions.ActionError) as told:
+            owner_ask.ensure(self.cfg, self.results, TID, {}, DM)
+        self.assertTrue(told.exception.transient)
+        self.assertEqual((self.space.calls, self.record()["state"], self.said()), ([], "sending", None))
+        path.write_text(whole)
+        self.assertEqual(owner_ask.ensure(self.cfg, self.results, TID, {}, DM)["state"], "open")
 
     def test_without_the_agents_words_the_card_still_says_who_asked_for_what(self):
         self.assertEqual(self.hold(ask=False)[0], cli.REPLY_POSTED)
@@ -536,6 +582,21 @@ class Asking(Base):
             self.assertEqual((len(self.lines_about(still_open.OVERDUE_LINE)), self.lines_about(owner_ask.OWNER_REFUSED)), (1, []))
             self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
         self.assertEqual((len(self.lines_about(still_open.OVERDUE_LINE)), len(self.lines_about(owner_ask.OWNER_REFUSED))), (1, 1))
+
+    def test_nobody_is_told_of_a_refusal_for_a_message_that_was_only_read_or_cannot_be_read(self):
+        path = self.tasks / f"{TID}.txt"
+        whole = path.read_text()
+        for now in (whole.replace("access_tier:", "watch_mode: observe\naccess_tier:"), ""):
+            with self.subTest(now[:20]):
+                path.write_text(whole)
+                self.setUp()
+                path = self.tasks / f"{TID}.txt"
+                self.hold()
+                path.write_text(now)
+                with self.signed_out("401"):
+                    self.refused_for(0)
+                    self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+                self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), self.lines_about(owner_ask.OWNER_REFUSED)), ([], []))
 
     def test_an_owner_who_asked_themself_gets_only_the_owners_line(self):
         self.task(TID, OWNER, ROOM, "Do it")

@@ -71,6 +71,7 @@
   <input id="due" type="date" aria-label="Due date">
   <button class="primary" id="add" disabled>Add item</button>
 </div>
+<div id="failed" role="alert"></div>
 <ul class="items" id="list"></ul>
 <script>
 (async () => {
@@ -83,6 +84,7 @@
     el.className = 'note ' + cls;
     el.textContent = text;
     notes.appendChild(el);
+    return el;
   };
   const clearNotes = () => { notes.textContent = ''; };
   let hintShown = false;
@@ -132,27 +134,158 @@
     const p = (n) => String(n).padStart(2, '0');
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   };
-  let titleProp = null, statusOpts = [], mineById = new Map(), consentKnown = true;
+  let titleProp = null, statusOpts = [], mineById = new Map(), consentKnown = false;
   // Pending writes are tracked here, NOT on the elements: a watch update redraws them, and a
   // redraw must not re-enable a control whose write is still in flight.
   let busy = false, snapshot = null;
   // A create that answered "unknown" and whose row never showed up: creating stays off, since
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
-  let unsure = false, watch = null;
+  // settled: that row did show up after the wait, so the save's error text is out of date.
+  let unsure = false, watch = null, settled = false;
   const UNSURE = "We couldn't confirm the item was saved. Reload to check.";
 
   // Resolved into locals and returned, so an older overlapping render cannot overwrite a newer
   // one. personId rejects until the viewer allows the page: show "?" rather than "not yours".
   const whose = async (snap) => {
     const mine = new Map();
-    for (const row of snap.rows) {
+    let mark = epoch, answers = 0;
+    for (const [n, row] of snap.rows.entries()) {
       try {
-        const who = await art.personId(row.cells['Created by']);
+        if (!n) { await recheck(snap); mark = epoch; }
+        const who = await identify(row.cells['Created by']);
+        if (who !== undefined) answers += 1;
         mine.set(row.id, !!(who && art.me && who === art.me.id));
-      } catch (e) { return { mineById: new Map(), consentKnown: false }; }
+      } catch (e) { return { mineById: new Map(), consentKnown: false, no: /not allowed/i.test(String((e && e.message) || e)) }; }
     }
-    return { mineById: mine, consentKnown: true };
+    return { mineById: mine, consentKnown: mark === epoch && (answers > 0 || !snap.rows.length) };
   };
+  // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
+  // host may hold the call until the person answers, so drawing and saving never wait for it.
+  // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
+  let allowed = false, asking = false, stopped = '', round = 0, attempt = 0, pending = null, opened = false;
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // The answer, or `none` when it takes longer: a host may ask again after an earlier yes.
+  const within = (ms, call, none) => new Promise((ok) => {
+    const late = setTimeout(() => ok(none), ms);
+    call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
+  });
+  // Names already looked up, kept only while the permission holds. epoch: a lookup begun before
+  // `forget` neither fills them again nor counts.
+  const ids = new Map(), asked = new Map();
+  let epoch = 0;
+  const forget = () => { epoch += 1; ids.clear(); asked.clear(); };
+  // Asked too fast, wait and go on; anything else that is not about permission concerns that one
+  // row, which is nobody's for this draw. undefined: no answer, which is not the same as null.
+  const lookUp = async (cell, key, mine) => {
+    for (let left = 30; mine === epoch; left -= 1) {
+      try {
+        const who = (await art.personId(cell)) || null;       // null: they left the room
+        if (mine === epoch) ids.set(key, who);
+        return who;
+      } catch (e) {
+        const why = String((e && e.message) || e);
+        if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
+        if (!left || !/too many|rate limit/i.test(why)) return undefined;
+        await pause(1000);
+      }
+    }
+    return undefined;
+  };
+  // One call per person at a time, whoever asks. fresh: ask the host even if the name is known.
+  const identify = (cell, fresh) => {
+    const key = String(cell);
+    if (!fresh && ids.has(key)) return Promise.resolve(ids.get(key));
+    if (!asked.has(key)) {
+      const call = lookUp(cell, key, epoch);
+      const done = () => { if (asked.get(key) === call) asked.delete(key); };
+      asked.set(key, call);
+      call.then(done, done);
+    }
+    return asked.get(key);
+  };
+  // One real answer before known names are used: the permission may be gone, or the viewer may
+  // have left the room and come back. Without an answer nobody is known.
+  const recheck = async (snap) => {
+    const tried = new Set();
+    for (const row of snap.rows) {
+      const cell = row.cells['Created by'], key = String(cell);
+      if (!ids.has(key) || tried.has(key)) continue;
+      if (tried.size === 3) break;
+      tried.add(key);
+      const had = ids.get(key);
+      let now;
+      try { now = await identify(cell, true); } catch (e) { forget(); throw e; }
+      if (now === undefined) continue;
+      if (now !== had) { forget(); ids.set(key, now); }
+      return;
+    }
+    if (tried.size) { forget(); throw new Error('the room did not answer'); }
+  };
+  // Waits a second for a scan, and on for at most `more` seconds while names keep coming in.
+  const scan = async (run, more) => {
+    for (let n = 0; ; n += 1) {
+      const had = ids.size;
+      const who = await within(1000, run(), null);
+      if (who || ids.size === had || n >= more) return who;
+    }
+  };
+  const redraw = () => { if (snapshot && !busy) render(snapshot); };
+  // One call at a time: everyone who needs the answer shares the call in flight.
+  const probe = () => {
+    if (pending) return pending;
+    const mine = ++attempt;
+    const call = (async () => {
+      let answer = 'yes';
+      try {
+        await art.personId(snapshot.rows[0].cells['Created by']);
+      } catch (e) { answer = /not allowed/i.test(String((e && e.message) || e)) ? 'no' : ''; }
+      if (mine !== attempt) return '';               // the button asked again: only that answer counts
+      if (answer === 'yes') { allowed = true; stopped = ''; }
+      return answer;
+    })();
+    pending = call;
+    call.then((a) => { if (pending === call) pending = null; if (a !== 'yes') return; if (failure && failure.no) { failure.text = failure.text.replace(SAID_NO, 'you said no. You can try it again'); failure.no = false; place(); } if (watch && snapshot) watch(snapshot); if (!asking) redraw(); });
+    return call;
+  };
+  const ask = async (wait) => {
+    if (allowed || asking || stopped) return;
+    asking = true;
+    const mine = ++round;
+    const finish = (how) => {
+      if (mine !== round || !asking) return;
+      clearTimeout(end);
+      asking = false;
+      stopped = how === 'yes' ? '' : how;
+      if (how) redraw();
+    };
+    const end = setTimeout(() => finish('late'), 120000);
+    if (wait) await pause(1500);
+    while (asking && mine === round) {
+      if (!allowed && !(snapshot && snapshot.rows.length)) return finish('');   // nobody to ask about
+      const a = allowed ? 'yes' : await probe();
+      if (a) return finish(a);
+      await pause(1500);
+    }
+  };
+  // A pressed button starts a new call: the held one may be lost.
+  const askAgain = () => { stopped = ''; pending = null; attempt += 1; asking = false; forget(); ask(); redraw(); };
+  // What a save could not do, beside the control that was pressed. It stays through redraws until
+  // the next press. Allowed later, only its advice changes: what was refused is still not saved.
+  let failure = null;
+  const rowEls = new Map();                          // row id -> its element, for a failure on that row
+  const place = () => {
+    $('failed').textContent = '';
+    if (!failure) return;
+    const el = document.createElement('div');
+    el.className = 'note ' + failure.cls;
+    el.textContent = failure.text;
+    (rowEls.get(failure.row) || $('failed')).appendChild(el);
+  };
+  const fail = (cls, text, row) => { failure = { cls, text, row, no: text.includes(SAID_NO) }; place(); };
+  const SAID_NO = 'you said no. To be asked again, press Allow above the app, then try again';
+  // The host's words for a refusal the person gave, in plain ones.
+  const whyNot = (r, other) => (/not allowed by the viewer/i.test(r.reason || '') ? SAID_NO : r.reason || other);
+  const failText = (r, other) => (whyNot(r) === SAID_NO ? 'Not saved: ' + SAID_NO + '.' : r.reason || other);
   let generation = 0;
 
   const draw = (snap) => {
@@ -176,7 +309,20 @@
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
-    if (!consentKnown) show('warn', 'Allow the page to see who is who, and "yours" will fill in.');
+    if (!consentKnown) {
+      const note = show('warn', stopped === 'no'
+        ? 'You said no, so this page can\'t show which items are yours. To change that, press Allow above the app, then "Show which are mine".'
+        : allowed ? 'Finding out who is who…'
+        : stopped ? 'Allow the page to see who is who, then press "Show which are mine".' : 'Allow the page to see who is who, and "yours" will fill in.');
+      if (stopped) {
+        const again = document.createElement('button');
+        again.type = 'button';
+        again.textContent = 'Show which are mine';
+        again.onclick = askAgain;
+        note.appendChild(document.createElement('br'));
+        note.appendChild(again);
+      }
+    }
 
     const counts = Object.create(null);
     snap.rows.forEach((r) => { const s = r.cells.Status || '—'; counts[s] = (counts[s] || 0) + 1; });
@@ -187,6 +333,7 @@
 
     const list = $('list');
     list.textContent = '';
+    rowEls.clear();
     if (!snap.rows.length) {
       const li = document.createElement('li');
       li.className = 'item';
@@ -202,6 +349,7 @@
     rows.forEach((row) => {
       const li = document.createElement('li');
       li.className = 'item';
+      rowEls.set(row.id, li);
       const top = document.createElement('div');
       top.className = 'top';
       const name = document.createElement('span');
@@ -238,6 +386,9 @@
         b.onclick = async () => {
           if (busy) return;
           busy = true;
+          failure = null;
+          place();
+          settled = false;
           b.disabled = true;
           // try/finally: a rejected write must still clear busy, or every control stays dead.
           let r = { ok: false, reason: '' };
@@ -250,7 +401,7 @@
             if (snapshot) await render(snapshot);
             else b.disabled = false;
           }
-          if (!r.ok) show('bad', r.reason || 'The change was refused.');
+          if (!r.ok) fail('bad', failText(r, 'The change was refused.'), row.id);
         };
         actions.appendChild(b);
       });
@@ -264,15 +415,30 @@
     snapshot = snap;
     if (watch) watch(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Tracker database was removed from this room.'); $('add').disabled = true; return; }
-    const who = await whose(snap);
+    if (snap.rows.length && !allowed && !stopped) {
+      ask();
+      // An answer already given comes at once: wait a moment so "yours" does not flash as "?".
+      if (!opened) await Promise.race([probe(), pause(400)]);
+      if (gen !== generation) return;
+    }
+    opened = true;
+    const known = allowed || !snap.rows.length;
+    const unknown = { mineById: new Map(), consentKnown: false };
+    const had = ids.size;
+    const who = (known && await scan(() => whose(snap), 0)) || unknown;
+    const slow = known && !who.consentKnown && !who.no && ids.size > had;   // many people: more to come
     if (gen !== generation) return;                    // superseded while resolving ownership
+    if (slow) pause(500).then(() => { if (gen === generation) redraw(); });
+    else if (known && !who.consentKnown) { allowed = false; forget(); stopped = who.no ? 'no' : ''; ask(true); }
     mineById = who.mineById;
     consentKnown = who.consentKnown;
     draw(snap);
+    place();
   };
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
-  try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+  // A change that came while the read was on its way is newer than what the read brings.
+  try { const first = await db.read(id); if (!generation) await render(first); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
@@ -286,6 +452,7 @@
         if (waiting) return done(row);
         if (!row) return;
         unsure = false;
+        settled = true;
         if (late) late(row);
         if (snapshot) render(snapshot);
       };
@@ -295,7 +462,7 @@
         for (const row of snap.rows) {
           if (before.has(row.id) || !same(row)) continue;
           try {
-            const who = await art.personId(row.cells['Created by']);
+            const who = await identify(row.cells['Created by']);
             if (who && art.me && who === art.me.id) return end(row);
           } catch (e) { return; }
         }
@@ -316,6 +483,9 @@
     if (due) values.Due = due;
     const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
+    failure = null;
+    place();
+    settled = false;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
@@ -338,7 +508,7 @@
       // is gone, so Add stays disabled.
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok && !unsure) show('bad', r.reason || 'The item was not saved.');
+    if (!r.ok && !unsure && !settled) fail('bad', failText(r, 'The item was not saved.'));
   };
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();
