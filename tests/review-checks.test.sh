@@ -200,6 +200,49 @@ else
     echo "FAIL oversized diff bypassed scan (rc=$big_rc, stdout='$big_out')"; fail=$((fail+1))
 fi
 
+# --- started without a diff: usage and rc=2, never an endless wait ------------
+# waits <name> <want rc> <want on stderr> <python: how stdin is made> <args...>
+waits() {
+    local name="$1" want="$2" says="$3" how="$4"; shift 4
+    local rc
+    python3 - "$how" "$RUNNER" "$@" 2>"$TMPD/waits.err" <<'PY'
+import os, pty, subprocess, sys, threading, time
+how, runner, *args = sys.argv[1:]
+if how == "terminal":
+    keep, stdin = pty.openpty()
+else:
+    stdin, keep = os.pipe()       # keep stays open here, so stdin never closes by itself
+if how == "slow":
+    def write():
+        time.sleep(1.5)
+        os.write(keep, b'+++ b/h.js\n@@ -1,0 +1,1 @@\n+const x = resolveWorkspace();\n')
+        os.close(keep)
+    threading.Thread(target=write).start()
+try:
+    done = subprocess.run(["bash", runner, *args], stdin=stdin, stdout=subprocess.PIPE, timeout=20)
+except subprocess.TimeoutExpired:
+    sys.exit(99)
+if done.returncode and done.stdout:
+    sys.exit(98)
+sys.exit(done.returncode)
+PY
+    rc=$?
+    if [ "$rc" = "$want" ] && grep -q -- "$says" "$TMPD/waits.err"; then
+        echo "ok   $name"; pass=$((pass+1))
+    else
+        echo "FAIL $name (rc=$rc, want=$want; 99 = still waiting): $(tail -1 "$TMPD/waits.err")"; fail=$((fail+1))
+    fi
+}
+waits "a stdin that never closes ends in usage"      2 "Usage:"  never    --wait 1
+waits "--allow-empty does not make that a pass"      2 "Usage:"  never    --wait 1 --allow-empty
+waits "a terminal as stdin: usage at once"           2 "Usage:"  terminal
+waits "a diff that takes a moment is still scanned"  0 ""        slow     --wait 15
+for _w in 0 -1 soon; do
+    printf '' | bash "$RUNNER" --wait "$_w" >/dev/null 2>&1; _rc=$?
+    if [ "$_rc" = 2 ]; then echo "ok   --wait $_w refused"; pass=$((pass+1))
+    else echo "FAIL --wait $_w rc=$_rc, want 2"; fail=$((fail+1)); fi
+done
+
 # --- guide's own checks: block is parseable ----------------------------------
 if grep -q "hardcoded-paths:" "$GUIDE" && grep -qE "^\s*flag:" "$GUIDE"; then
     echo "ok   REVIEW.md carries a hardcoded-paths checks: block"; pass=$((pass+1))
