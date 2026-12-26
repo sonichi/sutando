@@ -34,8 +34,11 @@ _QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
 _DIGITS_READ_OUT = re.compile("[零〇幺一二两兩三四五六七八九]{4,}")
 _NUMERALS = "零〇幺一二两兩三四五六七八九十百千"
 _DIGITS = re.compile(r"\d+(?:[-.,/]\d+)*")
-# A number of three digits with its unit, as in 100元; after a value a particle comes there, or a word for "number".
-_WITH_UNIT = re.compile("\\d{3}(?=(?![吧吗嗎呢啊呀哦的でだ이号號番번])[\u3041-\u30ff\u3400-\u9fff\uac00-\ud7a3])")
+# A number of three digits with its unit, as in 100元. Speech recognition drops commas, so a word that only begins
+# like a unit (元気, 本来, 分开, 원래) is none, and any other word after a number may follow a value.
+_WITH_UNIT = re.compile(r"\d{3}(?=[块塊円圆圓枚册冊頁页箱杯瓶盒張张]|元(?![気气氣来來旦素々])|人(?![家们們間间生])|[个個](?![人别別性])"
+                        r"|本(?![来來人身当當日物])|分(?![か开開别別享成为為给給])|名(?![字前])|美元|美金|[欧歐]元"
+                        r"|원(?![래하인])|명(?![령함])|장(?![소난])|개(?![인발]))")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 

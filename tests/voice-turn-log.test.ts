@@ -29,7 +29,7 @@ const { createVoiceTurnLog } = await import('../src/voice-turn-log.js');
 const { ConversationLogStore } = await import('../src/conversation-log-store.js');
 const { createConversationSummarizer, renderItems } = await import('../src/voice-conversation-summary.js');
 const { createCallEndReporter, sessionEndTask } = await import('../src/voice-session-end.js');
-const { cleanVaultTurns, PATIENCE } = await import('../src/vault-set-clean.js');
+const { cleanVaultTurns, PATIENCE, hanging } = await import('../src/vault-set-clean.js');
 const { _spokenTurns } = await import('../src/task-bridge.js');
 
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -243,11 +243,13 @@ function voice(keepRecent = 2) {
 	const reconnect = async () => { calls.clientDisconnected(); await new Promise((r) => setTimeout(r, 5)); calls.clientConnected(); };
 	const clear = () => { calls.collect(); ctx.clear(); cursor.index = 0; summary.clear(); };
 	const everything = () => [lines, logged, made, tasks, asked].flat().join('\n');
+	/** What a task written now would say the user said, while `heard` of the turn has been transcribed. */
+	const hearing = (heard: string) => _spokenTurns(2, () => ({ items: ctx.items, pendingInput: heard }) as never).join();
 	const shutdown = async () => {
 		const snapshot = { sessionId: 's', reason: 'shutdown', startedAt: 0, endedAt: 1, durationMs: 1, metrics: { turnCount: 1, toolCallCount: 0 }, conversation: { items: ctx.items.slice() } };
 		await calls.pipeline.dispatch({ sessionId: 's', reason: 'shutdown', build: () => ({ snapshot }) } as never).report;
 	};
-	return { ctx, lines, logged, made, tasks, say, reconnect, shutdown, clear, summarize: () => summary.onTurnEnd(), everything };
+	return { ctx, lines, logged, made, tasks, say, hearing, reconnect, shutdown, clear, summarize: () => summary.onTurnEnd(), everything };
 }
 
 describe('a value said after the user hung up and came back', () => {
@@ -355,12 +357,49 @@ describe('once the summary has dropped the command', () => {
 		}
 	});
 
+	it('a value that grows out of talk while the turn is heard is hidden, also in the last turn of the wait', async () => {
+		for (const talk of [0, 1, 2, 3]) {
+			const h = voice(1);
+			await h.say('user', 'vault set KEY');
+			for (let i = 0; i < 4; i++) await h.say('user', 'Can you book the dentist?');
+			await h.summarize();
+			for (let i = 0; i < talk; i++) await h.say('user', DENTIST);
+			assert.match(h.hearing('okay'), /okay$/);
+			h.hearing('okay');
+			assert.ok(!h.hearing('okay zq-9x').includes('zq'), `after ${talk}`);
+			// The same with the turn in the conversation already, its text not final yet.
+			const id = h.ctx.reserveUserMessage('okay');
+			assert.match(h.hearing(''), /okay$/);
+			renderItems(h.ctx.items);
+			h.ctx.sealUserMessage(id, 'okay zq-9x');
+			assert.ok(!(h.hearing('') + renderItems(h.ctx.items)).includes('zq'), `after ${talk}, in the conversation`);
+			// A value starts the wait again, and its last turn is no other than the first time.
+			for (let i = 0; i < 3; i++) await h.say('user', DENTIST);
+			const again = h.ctx.reserveUserMessage('okay');
+			assert.match(h.hearing(''), /okay$/);
+			h.ctx.sealUserMessage(again, 'okay zq-9x');
+			assert.ok(!h.hearing('').includes('zq'), `after ${talk}, the second time`);
+		}
+	});
+
+	it('the next summary is not given a value that no one has looked at', async () => {
+		const h = voice(1);
+		await h.say('user', 'vault set KEY');
+		for (let i = 0; i < 4; i++) await h.say('user', 'Can you book the dentist?');
+		await h.summarize();
+		h.ctx.addUserMessage('zq-9x');
+		h.ctx.addAssistantMessage('Done.');
+		await h.summarize();
+		assert.equal(h.made.length, 2);
+		assert.ok(!h.made.join().includes('zq'), h.made.join());
+	});
+
 	it('no program is started any more once the wait is over', async () => {
 		const h = voice(1);
 		await h.say('user', 'vault set KEY');
 		for (let i = 0; i < 4; i++) await h.say('user', 'Can you book the dentist?');
 		await h.summarize();
-		for (let i = 0; i < 5; i++) await h.say('user', DENTIST);
+		for (let i = 0; i < 6; i++) await h.say('user', DENTIST);
 		const before = runs();
 		assert.equal((await h.say('user', 'and the car wash')).at(-1), `${DENTIST},and the car wash`);
 		assert.equal(runs(), before);
@@ -398,7 +437,7 @@ describe('once the summary has dropped the command', () => {
 describe('a cleaner that hangs', () => {
 	it('holds up one turn, is tried again beside the voice loop, and hides everything until then', async () => {
 		const patience = { ...PATIENCE };
-		Object.assign(PATIENCE, { lookMs: 1500, againMs: 200 });
+		Object.assign(PATIENCE, { lookMs: 1500, againMs: 200, mostMs: 400 });
 		writeFileSync(HANGS, '');
 		try {
 			const h = voice();
@@ -424,6 +463,35 @@ describe('a cleaner that hangs', () => {
 			rmSync(HANGS, { force: true });
 			Object.assign(PATIENCE, patience);
 		}
+	});
+});
+
+describe('the pause after a hang', () => {
+	it('doubles with each hang of a call, to a limit, and is short again in the next call', async () => {
+		const patience = { ...PATIENCE };
+		Object.assign(PATIENCE, { lookMs: 100, againMs: 150, mostMs: 600 });
+		const pauses: number[] = [];
+		const { setTimeout: real } = globalThis;
+		globalThis.setTimeout = ((fn: () => void, ms: number, ...rest: unknown[]) => { if (new Error().stack!.includes('tryAgain')) pauses.push(ms); return real(fn, ms, ...rest as []); }) as never;
+		writeFileSync(HANGS, '');
+		try {
+			const h = voice();
+			h.clear();
+			await h.reconnect();
+			assert.equal(hanging.times, 0);
+			await h.say('user', 'vault set KEY');
+			for (let i = 0; i < 200 && pauses.length < 5; i++) await new Promise((r) => real(r, 50));
+			assert.deepEqual(pauses.slice(0, 5), [150, 300, 600, 600, 600]);
+			await h.reconnect();
+			assert.equal(hanging.times, 0);
+		} finally {
+			rmSync(HANGS, { force: true });
+			Object.assign(PATIENCE, { ...patience, againMs: 50, mostMs: 50 });
+			for (let i = 0; i < 200 && hanging.now; i++) await new Promise((r) => real(r, 50));
+			globalThis.setTimeout = real;
+			Object.assign(PATIENCE, patience);
+		}
+		assert.equal(hanging.now, false);
 	});
 });
 

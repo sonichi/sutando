@@ -25,26 +25,29 @@ export type Cleaner = (text: string) => string;
 export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean; waiting: boolean };
 export type TurnsCleaner = (turns: Array<[role: string, text: string]>) => CleanedTurns;
 
-/** How long a cleaner that hangs may hold up the voice loop, once, and how long until it is tried again beside it. */
-export const PATIENCE = { lookMs: 5_000, againMs: 30_000 };
-let hangs = false;
+/** How long a cleaner that hangs may hold up the voice loop, once, and how long until it is tried again beside it:
+ *  twice as long after each hang in the same call, `mostMs` at most. */
+export const PATIENCE = { lookMs: 5_000, againMs: 30_000, mostMs: 240_000 };
+/** `now`: nothing is asked. `times`: hangs in this call. */
+export const hanging = { now: false, times: 0 };
 const tryAgain = () => {
+	const pause = Math.min(PATIENCE.againMs * 2 ** hanging.times++, PATIENCE.mostMs);
 	setTimeout(() => {
 		try {
 			const probe = execFile(requirePython(), [join(SRC, 'vault_turns.py')], { timeout: PATIENCE.lookMs, killSignal: 'SIGKILL' },
-				(failed) => { if (failed) tryAgain(); else hangs = false; });
+				(failed) => { if (failed) tryAgain(); else hanging.now = false; });
 			probe.stdin?.on('error', () => {}).end('[]');
 		} catch { tryAgain(); }
-	}, PATIENCE.againMs).unref();
+	}, pause).unref();
 };
 const run = (args: string[], input: string) => {
-	if (hangs) throw new Error('the cleaner hangs');
+	if (hanging.now) throw new Error('the cleaner hangs');
 	try {
 		return execFileSync(requirePython(), [join(SRC, args[0]), ...args.slice(1)], {
 			input, encoding: 'utf8', timeout: PATIENCE.lookMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
 		});
 	} catch (e) {
-		if ((e as { code?: string }).code === 'ETIMEDOUT') { hangs = true; tryAgain(); }
+		if ((e as { code?: string }).code === 'ETIMEDOUT') { hanging.now = true; tryAgain(); }
 		throw e;
 	}
 };
@@ -73,8 +76,9 @@ const withheldTurns = new WeakMap<object, string>();
 /** Turns that came while the cleaner could not run, with the command before them: hidden until it runs again,
  *  the command's own note says its wait may go on. A conversation gets one when a summary has dropped the command. */
 const undecided = new WeakMap<object, Turn>();
-/** For a conversation whose summary dropped a command while a later turn may still be withheld: the turns since it. */
-const droppedTurns = new WeakMap<object, ReadonlyArray<Turn>>();
+/** For a conversation whose summary dropped a command while a later turn may still be withheld: the turns since it,
+ *  and the last turn at which the wait was first over: only once another follows is that one heard to its end. */
+const droppedTurns = new WeakMap<object, { turns: ReadonlyArray<Turn>; overAt?: Turn }>();
 
 /** A call's turns, each cleaned on its own, in one run and only when one names the command. A turn may hold the value
  *  of an earlier one: give every turn there is, cut afterwards, and name the live `conversation` they are from. */
@@ -83,9 +87,14 @@ export function cleanVaultTurns(
 ): { texts: string[]; open: boolean; waiting: boolean; ran: boolean } {
 	const since = droppedTurns.get(conversation);
 	if (since) {
-		const done = cleanVaultTurns([...since, ...items], clean);
-		if (done.ran && !done.waiting) droppedTurns.delete(conversation);
-		return { ...done, texts: done.texts.slice(since.length) };
+		const done = cleanVaultTurns([...since.turns, ...items], clean);
+		const last = items[items.length - 1];
+		if (done.waiting) since.overAt = undefined;
+		else if (last && items.every((i) => conversation.includes(i))) {
+			if (since.overAt && since.overAt !== last) droppedTurns.delete(conversation);
+			since.overAt = last;
+		}
+		return { ...done, texts: done.texts.slice(since.turns.length) };
 	}
 	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
 	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
@@ -131,9 +140,9 @@ export function summaryLeft(left: ReadonlyArray<Turn>, was: ReadonlyArray<Turn>,
 	const last = all.findLast((i) => i && undecided.has(i));
 	if (last && !left.includes(undecided.get(last)!)) undecided.set(left, undecided.get(last)!);
 	if (last || !waiting) return;
-	const turns = [...(droppedTurns.get(was) ?? []), ...all].filter((i) => !left.includes(i));
+	const turns = [...(droppedTurns.get(was)?.turns ?? []), ...all].filter((i) => !left.includes(i));
 	const command = turns.findLastIndex((i) => typeof i?.content === 'string' && namesIt(i.content));
-	if (command >= 0) droppedTurns.set(left, turns.slice(command));
+	if (command >= 0) droppedTurns.set(left, { turns: turns.slice(command) });
 }
 
 /** Turns kept at most while a value is waited for, and the command among them, should the wait not end. */
@@ -164,6 +173,7 @@ export function turnCleaner(clean?: TurnsCleaner): TurnCleaner {
 		return texts.slice(said.length - items.length);
 	};
 	return Object.assign(next, { callOver: ({ items, summary }: Conversation) => {
+		hanging.times = 0;
 		if (!summary && !items.some((i) => before.includes(i) || (typeof i?.content === 'string' && namesIt(i.content)))) before = [];
 	} });
 }
