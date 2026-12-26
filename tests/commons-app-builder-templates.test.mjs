@@ -1948,6 +1948,39 @@ for (const tpl of ['research-desk', 'task-board']) {
   });
 }
 
+// Allowed, but the list cannot be read: the page says so, never "no agent", and opening the list asks again.
+for (const [tpl, list, help] of [['task-board', 'who', 'who-help'], ['research-desk', 'agent', 'ask-help']]) {
+  for (const [how, bad] of [['rejects', () => { throw new Error('asking an agent is not available here'); }],
+    ['answers-a-refusal', () => ({ ok: false, reason: 'your agents could not be read' })]]) {
+    let answer = bad;
+    const b = fakeMulti({ dbs: tpl === 'research-desk' ? deskDbs() : boardDbs(), primary: 'd1', agents: (c) => answer(c) });
+    const r = await run(tpl, { bridge: b });
+    await settle(20);
+    const words = () => r.byId.get(list).options.map((o) => o.textContent).join('|') + ' ' + r.byId.get(help).textContent;
+    const failed = words();
+    const picked = r.byId.get(list).options.filter((o) => o.selected).map((o) => o.textContent);
+    answer = () => [];
+    r.byId.get(list).dispatch('focus');
+    await settle(20);
+    const none = words();
+    answer = () => AGENTS;
+    r.byId.get(list).dispatch('focus');
+    await settle(20);
+    const read = words();
+    check(`${tpl}/agents-unread-${how}`, () => {
+      assert.match(failed, /Your agents could not be listed.*may not be available here yet; open the list to try again/);
+      assert.doesNotMatch(failed, /You have no agent/);
+      assert.doesNotMatch(none, /could not be listed/);
+      assert.doesNotMatch(read, /could not be listed|You have no agent/);
+      assert.equal(r.byId.get(list).options.length, tpl === 'task-board' ? 3 : 2);
+      if (tpl === 'research-desk') {
+        assert.deepEqual(picked, ['Your agents could not be listed']);
+        assert.match(none, /You have no agent of your own/);
+      }
+    });
+  }
+}
+
 /* ===== core review of 901bb356: agents after consent, retry, unchecked State write, mutants ===== */
 // agent.list() answers [] until the page is allowed; the first allowed write is what allows it.
 const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[0] === 'write') ? AGENTS : []);
@@ -2007,7 +2040,7 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   r.byId.get('add').click();
   await settle(40);
   check('task-board/refused-ask-is-reported-not-sent', () => {
-    assert.match(r.text(), /not sent to Home Agent: declined/);
+    assert.equal(r.text().match(/not sent to Home Agent: declined/gi).length, 1, 'said once, on the row');
     assert.ok(!/Sent to Home Agent in your private DM/.test(r.text()), r.text());
   });
   // The board shows the row from the next snapshot; the fake's onChange is driven by hand.
@@ -2139,6 +2172,43 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   check('research-desk/state-warning-clears-after-a-successful-state-write', () =>
     assert.ok(!/was not updated/.test(r.text()), r.text()));
 }
+// A lookup that fails says "?"; "someone" is for a person who has left the room.
+{
+  const b = fakeMulti({ primary: 'd1', agents: [], dbs: boardDbs([
+    { id: 'r1', cells: { Task: 'Failed lookup', Status: 'Requested', Actor: ['@broken:x'] } },
+    { id: 'r2', cells: { Task: 'Left the room', Status: 'Requested', Actor: ['@gone:x'] } }]) });
+  b.art.personId = async (cell) => { if (String(cell).includes('broken')) throw new Error('the room could not be read'); return null; };
+  const r = await run('task-board', { bridge: b });
+  await settle(40);
+  check('task-board/a-failed-lookup-is-not-a-person-who-left', () => {
+    assert.match(r.text(), /Failed lookup(?:(?!Left the room)[\s\S])*Agent: \?/);
+    assert.match(r.text(), /Left the room[\s\S]*Agent: someone/);
+  });
+}
+// The list fails at once while the question is still open: nothing has been refused yet.
+await Promise.all(['task-board', 'research-desk'].flatMap((tpl) => [
+  ['no', /Not allowed yet.*This page was not allowed.*"Show names"/], ['yes', /Your agents could not be listed/],
+].map(async ([said, after]) => {
+  let answer;
+  const open = new Promise((yes, no) => { answer = () => (said === 'yes' ? yes() : no(new Error('not allowed by the viewer'))); });
+  open.catch(() => {});
+  const b = fakeMulti({ dbs: tpl === 'research-desk' ? deskDbs() : boardDbs(), primary: 'd1',
+    agents: () => { throw new Error('asking an agent is not available here'); } });
+  const members = b.art.members;
+  b.art.members = async (...a) => { await open; return members(...a); };
+  const r = await run(tpl, { bridge: b });
+  const words = () => r.byId.get(tpl === 'task-board' ? 'who' : 'agent').options.map((o) => o.textContent).join('|')
+    + ' ' + r.byId.get(tpl === 'task-board' ? 'who-help' : 'ask-help').textContent;
+  await wait(1300);                        // the first draw waits a second for names
+  const during = words();
+  answer();
+  await wait(300);
+  check(`${tpl}/agents-unread-while-the-question-is-open-then-${said}`, () => {
+    assert.match(during, /Waiting for you to allow this page/);
+    assert.doesNotMatch(during, /ot allowed|could not be listed/);
+    assert.match(words(), after);
+  });
+})));
 // The access question comes as the page opens; agent.list() waits for its answer.
 for (const tpl of ['task-board', 'research-desk']) {
   let answer = null;
@@ -2151,11 +2221,12 @@ for (const tpl of ['task-board', 'research-desk']) {
     assert.match(pick.options.map((o) => o.textContent).join('|'), /Waiting for you to allow this page/);
     if (tpl === 'task-board') assert.equal(pick.options[0].textContent, 'No agent (a person does it)');
   });
+  b.art.members = async () => { throw new Error('not allowed by the viewer'); };
   answer([]);                              // Cancel: the list is empty and members() is refused
-  await settle(40);
-  check(`${tpl}/after-a-cancel-says-not-allowed-and-reload`, () => {
-    assert.match(pick.options.map((o) => o.textContent).join('|'), /Not allowed: reload/);
-    assert.match(r.byId.get(tpl === 'task-board' ? 'who-help' : 'ask-help').textContent, /not allowed[\s\S]*Reload the page/);
+  await wait(1700);                        // the page asks again every 1.5 s
+  check(`${tpl}/after-a-cancel-says-not-allowed-and-how-to-change-it`, () => {
+    assert.match(pick.options.map((o) => o.textContent).join('|'), /Not allowed yet/);
+    assert.match(r.byId.get(tpl === 'task-board' ? 'who-help' : 'ask-help').textContent, /not allowed[\s\S]*press Allow above the app, then "Show names"/);
     if (tpl === 'task-board') assert.equal(pick.options[0].textContent, 'No agent (a person does it)');
   });
 }
@@ -2459,46 +2530,71 @@ for (const c of CREATE_CONTROLS) {
 }
 
 /* ===== an Allow that comes late is noticed without a room change or a reload ===== */
-// waits: the host holds personId open until the person answers, instead of refusing it.
-const mountAsking = async (template, opts, waits, arm = () => {}) => {
-  const b = single(opts);
+// waits: the host holds the calls open until the person answers, instead of refusing them.
+const mountAsking = async (template, mount, waits, arm = () => {}) => {
+  const b = mount();
   const timers = fakeTimers();
   arm(b, timers);
-  const st = { answer: '', calls: 0, held: [] };
-  const fast = b.art.personId;
-  b.art.personId = async (cell) => {
-    st.calls += 1;
-    // A held call takes the answer it is released with, whatever is answered to the others.
-    const answer = !st.answer && waits ? await new Promise((ok) => st.held.push(ok)) : st.answer;
+  const st = { answer: '', calls: 0, lists: 0, held: [], heldLists: [] };
+  // A held call takes the answer it is released with, whatever is answered to the others.
+  const gate = async (held) => {
+    const answer = !st.answer && waits ? await new Promise((ok) => held.push(ok)) : st.answer;
     if (!answer) throw new Error('page permission required');
     if (answer === 'no') throw new Error('not allowed by the viewer');
-    return fast(cell);
   };
-  st.say = (a) => { st.answer = a; st.held.splice(0).forEach((ok) => ok(a)); };
+  for (const name of ['personId', 'members']) {
+    const fast = b.art[name];
+    b.art[name] = async (...args) => { st.calls += 1; await gate(st.held); return fast(...args); };
+  }
+  // As the host does: held while the question is open, and [] when the page is not allowed.
+  if (b.art.agent) {
+    const list = b.art.agent.list;
+    b.art.agent.list = async () => { st.lists += 1; try { await gate(st.heldLists); } catch (_e) { return []; } return list(); };
+  }
+  st.say = (a) => { st.answer = a; st.held.splice(0).concat(st.heldLists.splice(0)).forEach((ok) => ok(a)); };
   const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
   return { b, r, st, timers };
 };
 const tap = (r, box, label) => { const x = r.byId.get(box).buttons().find((y) => y.textContent === label); return !!x && x.click(); };
+const withAgents = (dbs) => {
+  const base = fakeMulti({ dbs, primary: 'd1', agents: AGENTS });
+  base.dbs = dbs;
+  return withSwitches(base, (d) => dbs[d].rows, (d, x) => base.fire(d, x));
+};
 const ASKING = [
-  { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
+  { t: 'poll', mount: () => single(pollOpts({ rows: [own('r1', 'Tea')] })), rows: (b) => b.snapshot().rows, fire: (b) => b.fire(),
     known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
     more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/,
     press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee'), added: /you voted Coffee/, near: (r) => r.byId.get('failed') || r.byId.get('notes') },
-  { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
+  { t: 'tracker', mount: () => single(trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] })),
+    rows: (b) => b.snapshot().rows, fire: (b) => b.fire(),
     known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
     more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/,
     press1: (r) => tap(r, 'list', 'Done'),
     press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); }, added: /New item/, near: (r) => r.byId.get('list') },
+  { t: 'research-desk', mount: () => withAgents(deskDbs(finding(), [])), rows: (b) => b.dbs.d1.rows, fire: (b) => b.fire('d1'),
+    known: /by Other/, unknown: /1 finding.*who is who/s, button: 'Show names', agent: true,
+    more: () => ({ id: 'r9', cells: { Finding: 'Claim B', Source: 'https://b.example', State: 'Proposed', 'Created by': ['@me:x'] } }), grown: /Claim B/,
+    press1: (r) => tap(r, 'list', 'Accept'),
+    press2: (r) => { r.byId.get('claim').value = 'Claim C'; r.byId.get('source').value = 'https://c.example'; return r.byId.get('add').click(); },
+    added: /Claim C/, near: (r) => r.byId.get('list') },
+  { t: 'task-board', person: 'Actor', rows: (b) => b.dbs.d1.rows, fire: (b) => b.fire('d1'),
+    mount: () => withAgents(boardDbs([{ id: 'r1', cells: { Task: 'Sort mail', Status: 'Requested', Actor: ['@desk.agent:x'] } }])),
+    known: /Sort mail.*Desk Agent/s, unknown: /1 task.*who is who/s, button: 'Show names', agent: true,
+    more: () => ({ id: 'r9', cells: { Task: 'Water plants', Status: 'Requested' } }), grown: /Water plants/,
+    press1: (r) => tap(r, 'cols', 'Done'),
+    press2: (r) => { r.byId.get('title').value = 'New task'; return r.byId.get('add').click(); }, added: /New task/, near: (r) => r.byId.get('cols') },
 ];
 for (const a of ASKING) {
+  const by = (row, cell) => ({ ...row, cells: { ...row.cells, [a.person || 'Created by']: [cell] } });
   const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
   for (const waits of [false, true]) {
     const how = waits ? 'held-call' : 'refused-call';
     {
-      const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const { b, r, st, timers } = await mountAsking(a.t, a.mount, waits);
       const mid = {};
       timers.at(1000, () => { mid.text = r.text(); });
-      timers.at(2000, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+      timers.at(2000, () => { a.rows(b).push(a.more()); a.fire(b); });
       timers.at(29000, () => { mid.grown = r.text(); });
       timers.at(30000, () => { st.say('yes'); });
       await timers.drain(() => {});
@@ -2511,9 +2607,15 @@ for (const a of ASKING) {
         assert.ok(!/who is who/.test(r.text()), r.text());
         assert.equal(st.calls, after, 'it stops asking once it knows');
       });
+      if (a.agent) {
+        check(`${a.t}/${how}-late-allow-fills-the-agent-picker`, () => {
+          assert.match(r.text(), /Home Agent/);
+          assert.ok(!/Not allowed yet/.test(r.text()), r.text());
+        });
+      }
     }
     {
-      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const { r, st, timers } = await mountAsking(a.t, a.mount, waits);
       timers.at(5000, () => { st.say('no'); });
       const end = await timers.drain(() => {});
       check(`${a.t}/${how}-a-no-stops-the-asking`, () => {
@@ -2530,7 +2632,7 @@ for (const a of ASKING) {
   for (const waits of [false, true]) {
     const how = waits ? 'held-call' : 'refused-call';
     {
-      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const { r, st, timers } = await mountAsking(a.t, a.mount, waits);
       const mid = {};
       timers.at(119000, () => { mid.before = r.text(); });
       timers.at(121000, () => { mid.after = r.text(); });
@@ -2549,7 +2651,7 @@ for (const a of ASKING) {
     }
   }
   {
-    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { r, st, timers } = await mountAsking(a.t, a.mount, true);
     await timers.drain(() => {});
     st.say('yes');
     await timers.drain(() => {});
@@ -2557,23 +2659,24 @@ for (const a of ASKING) {
   }
   {
     // A room change while the call is held, and after a no, asks nothing new.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
-    timers.at(1000, () => { b.fire(); });
-    timers.at(2000, () => { b.fire(); });
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true);
+    timers.at(1000, () => { a.fire(b); });
+    timers.at(2000, () => { a.fire(b); });
     timers.at(3000, () => { st.held.n = st.calls; st.say('no'); });
     await timers.drain(() => {});
     const calls = st.calls;
-    b.fire(); await settle(); b.fire();
+    a.fire(b); await settle(); a.fire(b);
     await timers.drain(() => {});
     check(`${a.t}/room-changes-do-not-ask-again`, () => {
       assert.equal(st.held.n, 1, 'while held');
+      if (a.agent) assert.equal(st.lists, 1, 'the agent list is read once');
       assert.equal(st.calls, calls, 'after a no');
       assert.match(r.text(), /You said no/);
     });
   }
   {
     // A refused save shows its reason while the question is still open, once, and keeps it.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true);
     let writes = 0;
     const refuse = async () => { writes += 1; return { ok: false, reason: 'the room is read-only' }; };
     b.art.db.write = refuse;
@@ -2581,7 +2684,7 @@ for (const a of ASKING) {
     const mid = {};
     timers.at(1000, () => { mid.pressed = a.press1(r); });
     timers.at(2000, () => { mid.first = r.text(); mid.writes = writes; });
-    timers.at(3000, () => { b.fire(); });
+    timers.at(3000, () => { a.fire(b); });
     timers.at(4000, () => { mid.redrawn = r.text(); mid.free = a.press2(r); });
     timers.at(5000, () => { mid.second = r.text(); mid.total = writes; });
     timers.at(6000, () => { st.say('yes'); });
@@ -2604,7 +2707,7 @@ for (const a of ASKING) {
   }
   {
     // The button starts a second call; the first one's late yes must not undo the second's no.
-    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { r, st, timers } = await mountAsking(a.t, a.mount, true);
     await timers.drain(() => {});
     const first = st.held.splice(0);
     const pressed = press(r);
@@ -2626,16 +2729,16 @@ for (const a of ASKING) {
   }
   {
     // Allowed, then the host holds the next call: rows and a refused save still show.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true);
     st.say('yes');
     await timers.drain(() => {});
     const before = r.text();
     st.answer = '';
     b.art.db.write = async () => ({ ok: false, reason: 'the room is read-only' });
     b.art.db.createRow = b.art.db.write;
-    b.snapshot().rows.push(a.more());
+    a.rows(b).push(a.more());
     const t0 = timers.now(), mid = {};
-    b.fire();
+    a.fire(b);
     timers.at(t0 + 2000, () => { mid.grown = r.text(); mid.pressed = a.press1(r); });
     timers.at(t0 + 6000, () => { mid.refused = r.text(); });
     timers.at(t0 + 130000, () => { mid.late = r.text(); });
@@ -2652,7 +2755,7 @@ for (const a of ASKING) {
   }
   {
     // The host refuses more than 20 of these calls a second.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true);
     st.say('yes');
     await timers.drain(() => {});
     const allow = b.art.personId;
@@ -2663,8 +2766,8 @@ for (const a of ASKING) {
       if (used > 20) throw new Error('too many member requests');
       return allow(cell);
     };
-    for (let i = 0; i < 70; i += 1) b.snapshot().rows.push({ ...a.more(), id: 'x' + i, cells: { ...a.more().cells, 'Created by': ['@p' + i + ':x'] } });
-    b.fire();
+    for (let i = 0; i < 70; i += 1) a.rows(b).push(by({ ...a.more(), id: 'x' + i }, '@p' + i + ':x'));
+    a.fire(b);
     await timers.drain(() => {});
     check(`${a.t}/more-people-than-the-host-answers-at-once`, () => {
       assert.match(r.text(), a.known);
@@ -2673,7 +2776,7 @@ for (const a of ASKING) {
   }
   for (const [waits, yes] of [3000, 15000, 20900, 21000, 21100, 25000].flatMap((t) => [[true, t], [false, t]])) {
     // The save gets no clear answer, its row shows, and the yes comes later: nothing says it failed.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, waits);
     b.fail.bare = true;
     let pressed = false;
     timers.at(1000, () => { pressed = a.press2(r); });
@@ -2688,10 +2791,10 @@ for (const a of ASKING) {
   }
   {
     // One row the host cannot name says nothing about the others.
-    const { r, st, timers } = await mountAsking(a.t, a.opts(), true, (x) => {
+    const { r, st, timers } = await mountAsking(a.t, a.mount, true, (x) => {
       const fast = x.art.personId;
-      x.art.personId = async (cell) => { if (String(cell) === '@other:x') throw new Error('room members unavailable'); return fast(cell); };
-      x.snapshot().rows.push(a.more());
+      x.art.personId = async (cell) => { if (String(cell) === '@odd:x') throw new Error('room members unavailable'); return fast(cell); };
+      a.rows(x).push(by(a.more(), '@odd:x'));
     });
     st.say('yes');
     await timers.drain(() => {});
@@ -2702,7 +2805,7 @@ for (const a of ASKING) {
   }
   {
     // A change that arrives while the first read is on its way is not drawn over by it.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true, (x, t) => {
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true, (x, t) => {
       const read = x.art.db.read;
       x.art.db.read = async (id) => {
         const old = JSON.parse(JSON.stringify(await read(id)));
@@ -2710,25 +2813,25 @@ for (const a of ASKING) {
         return old;
       };
     });
-    timers.at(200, () => { b.snapshot().rows.push(a.more()); b.fire(); });
+    timers.at(200, () => { a.rows(b).push(a.more()); a.fire(b); });
     timers.at(1000, () => { st.say('yes'); });
     await timers.drain(() => {});
     check(`${a.t}/a-slow-first-read-does-not-hide-a-newer-change`, () => assert.match(r.text(), a.grown));
   }
   for (const how of ['no', 'permission required', 'left the room']) {
     // The same rows as before, and the permission is gone, or the viewer left: no remembered name counts.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
     st.say('yes');
     await timers.drain(() => {});
-    const before = r.text(), named = b.art.personId;
-    if (how === 'left the room') b.art.personId = async () => null;
+    const before = r.text(), named = b.art.personId, listed = b.art.members;
+    if (how === 'left the room') Object.assign(b.art, { personId: async () => null, members: async () => [] });
     else st.answer = how === 'no' ? 'no' : '';
-    b.fire();
+    a.fire(b);
     await timers.drain(() => {}, 5000);
     const gone = r.text();
-    b.art.personId = named;
+    Object.assign(b.art, { personId: named, members: listed });
     st.say('yes');
-    if (how === 'no') press(r); else b.fire();
+    if (how === 'no') press(r); else a.fire(b);
     await timers.drain(() => {});
     check(`${a.t}/known-rows-then-${how.replaceAll(' ', '-')}-forgets-who-is-who`, () => {
       assert.match(before, a.known);
@@ -2739,12 +2842,12 @@ for (const a of ASKING) {
   }
   {
     // Many redraws while a call is held share it.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, true);
     st.say('yes');
     await timers.drain(() => {});
     st.answer = '';
     const calls = st.calls, t0 = timers.now();
-    for (let i = 1; i <= 20; i += 1) timers.at(t0 + i * 300, () => { b.fire(); });
+    for (let i = 1; i <= 20; i += 1) timers.at(t0 + i * 300, () => { a.fire(b); });
     timers.at(t0 + 10000, () => { st.many = st.calls - calls; st.say('yes'); });
     await timers.drain(() => {});
     check(`${a.t}/redraws-share-a-held-call`, () => {
@@ -2755,7 +2858,7 @@ for (const a of ASKING) {
   {
     // Names and saving are allowed separately. "Don't allow" on the save: plain words by the
     // control, and it stays not saved when only the names are allowed later.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
     const { write, createRow } = b.art.db;
     const refuse = async () => ({ ok: false, reason: 'not allowed by the viewer' });
     Object.assign(b.art.db, { write: refuse, createRow: refuse });
@@ -2792,7 +2895,7 @@ for (const a of ASKING) {
   }
   {
     // Saving allowed, names refused: the save works and nothing says otherwise.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
     st.say('no');
     await timers.drain(() => {});
     const before = b.calls.length;
@@ -2803,17 +2906,40 @@ for (const a of ASKING) {
       assert.doesNotMatch(r.text(), /Not saved/);
     });
   }
+  {
+    // Allowed, and then no lookup is ever answered: the page knows nobody, so it claims nothing.
+    let asked = 0;
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
+    const out = async () => { asked += 1; throw new Error('room members unavailable'); };
+    for (const name of ['personId', 'members']) {
+      const real = b.art[name];
+      let first = true;
+      b.art[name] = async (...args) => { if (st.answer !== 'yes' || !first) return st.answer === 'yes' ? out() : real(...args); first = false; return real(...args); };
+    }
+    st.say('yes');
+    const mid = {};
+    timers.at(20000, () => { mid.text = r.text(); });
+    await timers.drain(() => {});
+    check(`${a.t}/one-yes-then-no-lookup-answers-claims-nothing`, () => {
+      assert.ok(asked > 0, 'a lookup failed');
+      for (const text of [mid.text, r.text()]) {
+        assert.doesNotMatch(text, a.known);
+        assert.doesNotMatch(text, /have not voted/);
+      }
+    });
+  }
   for (const why of ['room members unavailable', 'too many member requests']) {
     // Names known, then the room stops answering: they are not used until it answers again.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
     st.say('yes');
     await timers.drain(() => {});
-    const before = r.text(), named = b.art.personId;
-    b.art.personId = async () => { throw new Error(why); };
-    b.fire();
+    const before = r.text(), named = b.art.personId, listed = b.art.members;
+    const out = async () => { throw new Error(why); };
+    Object.assign(b.art, { personId: out, members: out });
+    a.fire(b);
     const mid = {}, t0 = timers.now();
     timers.at(t0 + 5000, () => { mid.out = r.text(); });
-    timers.at(t0 + 45000, () => { mid.later = r.text(); b.art.personId = named; });
+    timers.at(t0 + 45000, () => { mid.later = r.text(); Object.assign(b.art, { personId: named, members: listed }); });
     await timers.drain(() => {});
     check(`${a.t}/names-are-not-trusted-while-${why.replaceAll(' ', '-')}`, () => {
       assert.match(before, a.known);
@@ -2825,7 +2951,7 @@ for (const a of ASKING) {
 }
 {
   // 60 voters, 20 names a second: a changed vote pressed while names come in edits the old one.
-  const { b, r, st, timers } = await mountAsking('poll', pollOpts({ rows: [own('r1', 'Tea')] }), true, (x, t) => {
+  const { b, r, st, timers } = await mountAsking('poll', () => single(pollOpts({ rows: [own('r1', 'Tea')] })), true, (x, t) => {
     const fast = x.art.personId;
     let used = 0;
     x.art.personId = async (cell) => {
@@ -2847,6 +2973,175 @@ for (const a of ASKING) {
     assert.ok(mid.pressed);
     assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 0);
     assert.deepEqual(b.calls.filter((x) => x[0] === 'write').map((x) => x.slice(2, 5)), [['r1', 'Choice', 'Coffee']]);
+  });
+}
+{
+  // One finding a person accepted. Without names the page cannot tell who decided, so it claims
+  // neither an acceptance nor that nobody decided.
+  const desk = () => withAgents(deskDbs(finding(), [{ id: 'v1', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }]));
+  const untrue = /0 accepted|Nothing accepted yet|has not decided/;
+  const all = (r) => r.text() + ' ' + r.byId.get('report').textContent;
+  const { b, r, st, timers } = await mountAsking('research-desk', desk, true);
+  const mid = {};
+  const off = () => r.byId.get('list').buttons().filter((x) => /^(Accept|Reject)$/.test(x.textContent)).every((x) => x.disabled);
+  timers.at(1000, () => { mid.held = all(r); mid.heldOff = off(); st.say('no'); });
+  timers.at(4000, () => { mid.no = all(r); mid.noOff = off(); });
+  await timers.drain(() => {});
+  check('research-desk/a-hidden-decision-is-not-called-undecided', () => {
+    for (const text of [mid.held, mid.no]) {
+      assert.doesNotMatch(text, untrue);
+      assert.match(text, /Decision not shown yet/);
+      assert.match(text, /Accepted by \?/);
+      assert.match(text, /the accepted findings show here/);
+    }
+    assert.ok(mid.heldOff && mid.noOff, 'Accept and Reject are off');
+  });
+  st.say('yes');
+  r.byId.get('notes').buttons().find((x) => x.textContent === 'Show names').click();
+  await timers.drain(() => {});
+  check('research-desk/the-decision-shows-once-names-are-allowed', () => assert.match(all(r), /1 accepted/));
+  const named = b.art.personId, one = b.dbs.d1.rows.length;
+  for (const why of ['room members unavailable', 'page permission required']) {
+  b.dbs.d1.rows.length = one;
+  b.art.personId = async (cell) => { if (String(cell) === '@me:x') throw new Error(why); return named(cell); };
+  st.say('no');
+  b.fire('d1');
+  await timers.drain(() => {});
+  st.say('yes');
+  r.byId.get('notes').buttons().find((x) => x.textContent === 'Show names').click();
+  await timers.drain(() => {});
+  check(`research-desk/a-reviewer-not-looked-up-is-not-called-undecided-${why.replaceAll(' ', '-')}`, () => {
+    assert.match(all(r), /Decision not shown yet/);
+    assert.doesNotMatch(all(r), /Nothing accepted yet|has not decided/);
+    assert.ok(!off(), 'a person can still decide');
+  });
+  }
+  b.dbs.d1.rows.push({ id: 'r2', cells: { Finding: 'Claim B', Source: 'https://b.example', 'Created by': ['@other:x'] } });
+  b.dbs.d2.rows.push({ id: 'v2', cells: { Review: 'Claim B', Finding: 'r2', Verdict: 'Accepted', 'Created by': ['@other:x'] } });
+  b.fire('d2'); b.fire('d1');
+  await timers.drain(() => {});
+  check('research-desk/the-report-says-when-it-may-be-incomplete', () => {
+    assert.match(all(r), /1 accepted/);
+    assert.match(all(r), /may not be every accepted finding/);
+  });
+}
+{
+  // A send the person refused: plain words, once, on the task's row.
+  const b = fakeMulti({ dbs: boardDbs(), primary: 'd1', agents: AGENTS, sendAnswer: [{ ok: false, reason: 'not allowed by the viewer' }] });
+  const r = await run('task-board', { bridge: b });
+  r.byId.get('title').value = 'Renew the domain';
+  r.byId.get('who').value = AGENTS[1].id;
+  r.byId.get('add').click();
+  await settle(40);
+  check('task-board/a-send-the-person-refused-says-so-once-in-plain-words', () => {
+    assert.equal(r.text().match(/not sent to Home Agent: you said no/gi).length, 1);
+    assert.doesNotMatch(r.text(), /not allowed by the viewer/);
+  });
+}
+for (const a of ASKING.filter((x) => x.agent)) {
+  // What happened to a request to an agent stays through redraws until the next press.
+  const { b, r, st, timers } = await mountAsking(a.t, a.mount, false);
+  st.say('yes');
+  await timers.drain(() => {});
+  const pick = r.byId.get(a.t === 'task-board' ? 'who' : 'agent');
+  pick.value = AGENTS[1].id;
+  if (a.t === 'task-board') a.press2(r);
+  else { r.byId.get('ask-topic').value = 'Bees'; r.byId.get('ask-topic-go').click(); }
+  await timers.drain(() => {});
+  const first = r.text();
+  a.rows(b).push(a.more());
+  a.fire(b);
+  await timers.drain(() => {});
+  check(`${a.t}/sent-to-an-agent-stays-through-a-redraw`, () => {
+    assert.match(first, /Sent to /);
+    assert.match(r.text(), a.grown);
+    assert.match(r.text(), /Sent to /);
+  });
+  a.press1(r);
+  await timers.drain(() => {});
+  check(`${a.t}/and-goes-with-the-next-press`, () => assert.doesNotMatch(r.text(), /Sent to /));
+}
+
+/* ------------------------------------- the parts the pages share stay the same in all of them */
+// The templates are single files, so shared code is copied. Every const or let at the page's top
+// level that two pages both have must read the same, unless it is named here.
+const NAMING = ['poll', 'tracker', 'research-desk', 'task-board'];
+const partsOf = (html) => {
+  const lines = html.split('\n'), parts = new Map();
+  const ends = (k, from) => /;\s*(\/\/.*)?$/.test(lines[k]) && (k === from || /^ {2}\S/.test(lines[k]));
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^ {2}(?:const|let) (\w+)/.exec(lines[i]);
+    if (!m) continue;
+    const from = i;
+    while (i < lines.length - 1 && !ends(i, from)) i += 1;
+    parts.set(m[1], lines.slice(from, i + 1));
+  }
+  return parts;
+};
+// Each page's own: its data and what it draws.
+const PAGE_OWN = ['id', 'titleProp', 'UNSURE', 'GROUP', 'draw', 'render', 'readAgents', 'showAgents', 'refreshAgents'];
+// The same within each pair: one asks through the names of rows, the other through its people list.
+const PAIRED = { probe: [['poll', 'tracker'], ['research-desk', 'task-board']],
+  askAgain: [['poll', 'tracker'], ['research-desk', 'task-board']] };
+// In all four, so that a renamed or deleted one is noticed.
+const IN_ALL = ['save', 'show', 'hint', 'within', 'ids', 'epoch', 'forget', 'lookUp', 'identify',
+  'scan', 'redraw', 'probe', 'ask', 'askAgain', 'place', 'fail', 'SAID_NO', 'whyNot', 'failText'];
+// Single lines that differ on purpose: the part, the pages that have the line, how it starts.
+const LISTS = ['research-desk', 'task-board'];
+const OWN_LINES = [
+  ['save', ['poll'], "} else hint('Allow this page to edit data in this room, and your vote will save.');"],
+  ['save', ['tracker', ...LISTS], "} else hint('Allow this page to edit data in this room, and it will save.');"],
+  ['save', LISTS, '// agent.list() answers [] when the page is not allowed.'],
+  ['save', LISTS, '// opens; if it did not, a landed write means the page is allowed now'],
+  ['save', LISTS, 'if (r.ok && !agents.length) refreshAgents();'],
+  ['ask', ['poll', 'tracker'], "if (!allowed && !(snapshot && snapshot.rows.length)) return finish('');"],
+  ['ask', LISTS, "if (!allowed && !snapshot) return finish('');"],
+  ['place', ['poll', 'tracker', 'research-desk'], 'if (!failure) return;'],
+  ['place', ['task-board'], 'if (!failure || (failure.send && rowEls.has(failure.row))) return;'],
+  ['probe', ['research-desk'], 'if (watch && snapshot) watch.fn(watch.db === id ? snapshot : reviews);'],
+  ['probe', ['task-board'], 'if (watch && snapshot) watch(snapshot);'],
+];
+const drift = (pages) => {
+  const found = [], parts = new Map(pages.map(([t, html]) => [t, partsOf(html)]));
+  const names = new Set([...parts.values()].flatMap((p) => [...p.keys()]));
+  IN_ALL.forEach((n) => parts.forEach((p, t) => { if (!p.has(n)) found.push(`${t} has no ${n}`); }));
+  const text = (t, n) => {
+    const left = [...parts.get(t).get(n)];
+    OWN_LINES.filter(([part, on]) => part === n && on.includes(t)).forEach(([, , start]) => {
+      const at = left.findIndex((l) => l.trim().startsWith(start));
+      if (at < 0) found.push(`${t}: ${n} lost its own line "${start.slice(0, 50)}"`); else left.splice(at, 1);
+    });
+    return left.join('\n');
+  };
+  names.forEach((n) => {
+    if (PAGE_OWN.includes(n)) return;
+    (PAIRED[n] || [[...parts.keys()]]).forEach((group) => {
+      const on = group.filter((t) => parts.get(t).has(n));
+      const first = on.length > 1 && text(on[0], n);
+      on.slice(1).forEach((t) => { if (text(t, n) !== first) found.push(`${n} differs: ${on[0]}, ${t}`); });
+    });
+  });
+  return found;
+};
+{
+  const pages = NAMING.map((t) => [t, readFileSync(join(TPL, t, 'page.html'), 'utf8')]);
+  check('shared/the-copied-parts-are-the-same-in-every-page', () => assert.deepEqual(drift(pages), []));
+  // The check itself: one changed line in any one page is found.
+  const changed = (t, from, to) => pages.map(([n, html]) => {
+    if (n !== t) return [n, html];
+    assert.ok(html.includes(from), `${t} no longer has: ${from}`);
+    return [n, html.replace(from, () => to)];
+  });
+  NAMING.forEach((t) => {
+    check(`shared/${t}/a-fix-in-one-page-only-is-found`, () => {
+      assert.match(drift(changed(t, 'epoch += 1; ids.clear();', 'ids.clear();')).join(), /forget differs/);
+      assert.match(drift(changed(t, 'const lookUp = ', 'const lookFor = ')).join(), new RegExp(`${t} has no lookUp`));
+      assert.match(drift(changed(t, "if (a !== 'yes') return;", '')).join(), /probe differs/);
+    });
+  });
+  check('shared/an-own-line-may-not-change-either', () => {
+    const got = drift(changed('task-board', 'if (!failure || (failure.send', 'if (!failure || !(failure.send'));
+    assert.match(got.join(), /place lost its own line/);
   });
 }
 
