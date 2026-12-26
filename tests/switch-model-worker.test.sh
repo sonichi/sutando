@@ -12,6 +12,7 @@ cat > "$T/bin/tmux" <<'SH'
 sock=""; prev=""; for a in "$@"; do [ "$prev" = -S ] && sock="$a"; prev="$a"; done; sb="$(basename "$sock")"; panes="$FAKE_ROOT/panes/$sb"
 # A pane is "<pane id> <pid>" in its session's file; a target is a session name or a pane id.
 pid_of() { case "$1" in %*) cat "$panes"/* 2>/dev/null | awk -v id="$1" '$1==id{print $2}';; *) awk '{print $2}' "$panes/$1" 2>/dev/null;; esac; }
+id_of() { case "$1" in %*) echo "$1";; *) awk '{print $1}' "$panes/$1" 2>/dev/null;; esac; }
 swap() { [ "${FAKE_SWAP%%:*}" = "$1" ] && { r="${FAKE_SWAP#*:}"; f="$panes/${r%%:*}"; echo "$(awk '{print $1}' "$f") ${r#*:}" > "$f"; }; }
 # A send bound to a pane pid is withheld, as tmux withholds it, when the pane now has another process.
 want="$(printf '%s' "$*" | sed -n 's/.*#{==:#{pane_pid},\([0-9]*\)}.*/\1/p')"
@@ -30,15 +31,17 @@ case " $* " in
   *" has-session "*) [ -f "$panes/$target" ]; exit $?;;
   *" list-panes "*) [ -f "$panes/$target" ] || exit 1; cat "$panes/$target"; swap "panes$(grep -c ' list-panes ' "$TMUX_LOG")"; exit 0;;
   *" send-keys "*" Enter ") swap enter;;
+  *" capture-pane "*) ;;
+  *" display-message "*"#{pane_id}"*) id_of "$target"; exit 0;;
 esac
 case " $* " in *" capture-pane "*)
-  bound=""; case " $* " in *" display-message -p "*" ; capture-pane "*) bound="$(pid_of "$target")"; [ -n "$bound" ] || exit 1
-    case "$*" in *cursor_x*) echo "$target $bound 5 0 0"; bound="";; *) echo "$bound";; esac;; esac
+  bound="" lead=""; case " $* " in *" display-message -p "*" ; capture-pane "*) bound="$(pid_of "$target")"; [ -n "$bound" ] || exit 1
+    case "$*" in *cursor_x*) lead="$(id_of "$target") $bound"; bound="";; *) echo "$bound";; esac;; esac
   seen=""; prev=""; for a in "$@"; do [ "$a" = capture-pane ] && seen=1; [ -n "$seen" ] && [ "$prev" = -t ] && { target="$a"; break; }; prev="$a"; done
   # One acceptance line per /model sent, on the pane it was sent to; the pick is saved in the folder that session runs in.
   acc=""; sent="$(grep -- "-l /model" "$TMUX_LOG" | tail -1)"
   # FAKE_DIALOG: the CLI asks to confirm, and accepts only once a second Enter lands.
-  dialog=""; [ -n "${FAKE_DIALOG:-}" ] && [ -n "$sent" ] && [ "$(grep -c ' Enter$' "$TMUX_LOG")" -le 1 ] && dialog="   ❯ 1. Yes, switch to ${sent##*-l /model }\n     2. No, go back\n"
+  dialog=""; [ -n "${FAKE_DIALOG:-}" ] && [ -n "$sent" ] && [ "$(grep -c ' Enter$' "$TMUX_LOG")" = 1 ] && dialog="   ❯ 1. Yes, switch to ${sent##*-l /model }\n     2. No, go back\n"
   if [ -n "$sent" ] && [ -z "${FAKE_NO_ACCEPT:-}" ] && [ -z "$dialog" ]; then
     model="${sent##*-l /model }"; session="$(printf '%s' "$sent" | sed 's/.*send-keys -t \([^ ]*\) .*/\1/')"
     case "$model" in opus) name="Opus 5";; haiku) name="Haiku 4.5";; sonnet) name="Sonnet 5";; *) name="$model";; esac
@@ -50,7 +53,11 @@ case " $* " in *" capture-pane "*)
   fi
   # What some other pane shows once a /model was sent: text planted for this exact target on this socket.
   [ -n "$sent" ] && acc="$acc$(cat "$FAKE_ROOT/screen/$sb/$target" 2>/dev/null)"
-  printf '%b' "$acc${dialog:-────\n❯ \n────\n}"
+  # A look of the sender's: a typed line stands in the box until its Enter, and the pane and its cursor lead the screen.
+  typed="$(awk '/ Enter *$/{t=""} / -l /{t=$0; sub(/.* -l /, "", t)} END{print t}' "$TMUX_LOG")"
+  text="$acc${dialog:-────\n❯ $typed\n────\n}"
+  [ -z "$lead" ] || echo "$lead 5 $(( $(printf '%b' "$text" | grep -n '❯' | tail -1 | cut -d: -f1) - 1 )) 0"
+  printf '%b' "$text"
   [ -n "$bound" ] && echo "$bound"
   [ -n "$dialog" ] && swap dialog;; esac
 exit 0
@@ -149,7 +156,7 @@ replaced(){ pane x.sock "sutando-worker-$A" 102; [ "$rc" = "$1" ] && [ "$(cat "$
 rc=$(run $(worker_as "$A") "FAKE_SWAP=panes1:sutando-worker-$A:301" -- opus)
 replaced 15 && ! grep -q send-keys "$TMUX_LOG" && grep -q "before the send" "$T/err" && ok "P1c pane replaced after the check: exit 15, nothing sent, nothing recorded" || fail "P1c" "rc=$rc $(cat "$T/err")"
 rc=$(run $(worker_as "$A") "FAKE_SWAP=panes2:sutando-worker-$A:301" -- opus)
-replaced 7 && grep -q "WITHHELD sutando-worker-$A" "$TMUX_LOG" && ! grep -q -- "-l /model" "$TMUX_LOG" \
+replaced 7 && { grep -q "WITHHELD sutando-worker-$A" "$TMUX_LOG" || grep -q "another process runs in the pane" "$T/err"; } && ! grep -q -- "-l /model" "$TMUX_LOG" \
   && ok "P1d pane replaced between the last check and the send: the send is bound to the checked pid and withheld, nothing recorded" || fail "P1d" "rc=$rc $(cat "$T/err") $(cat "$TMUX_LOG")"
 echo "$T/elsewhere" > "$T/proc/sutando-worker-$A.folder"
 rc=$(run $(worker_as "$A") "FAKE_SWAP=enter:sutando-worker-$A:301" -- opus)

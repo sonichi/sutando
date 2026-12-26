@@ -142,7 +142,8 @@ if read("claude-exit-on-exit", ""):
     box()
     for line in sys.stdin:
         line = line.lstrip("\x1b")
-        print("\x1b[2B", end="", flush=True)      # from the box to below its footer
+        # The line leaves the box, and the output goes on below its footer.
+        print("\x1b[1A\x1b[%dG\x1b[K\x1b[3B" % (len(read("claude-prompt", "\u276f ")) + 1), end="\r", flush=True)
         if line.strip() == "/exit":
             break
         if line.startswith("/model ") and read("claude-model-asks", "") and not read("claude-model-asked", ""):
@@ -153,6 +154,8 @@ if read("claude-exit-on-exit", ""):
             box()
         elif line.strip() == "" and read("claude-model-asked", ""):
             print("Set model to " + shown(read("claude-model-asked", "").split(None, 1)[1]), flush=True)
+            box()
+        elif not line.strip():
             box()
     sys.exit(0)
 time.sleep(float(read("claude-linger", "0")))

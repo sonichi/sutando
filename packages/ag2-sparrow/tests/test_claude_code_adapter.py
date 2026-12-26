@@ -2062,6 +2062,9 @@ class LauncherTmux(ConnectBase):
         self.assertEqual((switched, "--confirm" in line), (False, True), line)
         self.assertNotIn("Set model to", self.tmux("capture-pane", "-p", "-t", pane).stdout)
         (self.home / "claude-model-asked").unlink()
+        # The stand-in reads whole lines: this brings its box back, as the Escape does with Claude Code.
+        self.tmux("send-keys", "-t", pane, "Enter")
+        wait_for(lambda: launcher.composer_text(lc.tm.capture(pane, styled=True)) == "")
         self.assertEqual(lc.switch_model(rec, "sonnet", confirm=True), (True, "switched to sonnet"))
 
     def test_exit_reaches_a_pane_a_viewer_left_in_copy_mode(self):
@@ -2088,6 +2091,7 @@ class LauncherTmux(ConnectBase):
             if action.startswith("kill-session"):
                 kills.append(rc)
             return rc
+        wait_for(lambda: launcher.composer_text(lc.tm.capture(rec["generation"]["pane_id"], styled=True)) == "")
         with mock.patch.object(lc, "fenced", fenced):
             self.assertEqual(lc.stop_session(rec, "test"), "stopped")
         self.assertEqual(len(kills), 1)
