@@ -279,6 +279,9 @@ python3 skills/agent-room-ops/room_ops.py events emit '!room:hs' --type space.ag
 | `refused` | the server said no, in `reason` | not until something changes; don't report success |
 | `unknown` (`ok: false`) | it may have arrived: a timeout, a redirect, a server error, a cut answer | don't call it failed and don't write it anew. Do what `again` says: `same key: K` means the same command with `--key K`, which posts it once, within minutes; `look first: …` means look, and send only if it isn't there |
 
+A `send` can also be `held`: it waits for an approval in s.space and runs once it has one, so don't send it again. Its
+`again` names `--operation-id` in place of `--key`.
+
 `say`, `mention` and `events emit` already sent an unknown one again under its key, where the server knows keys.
 With `--strict` (before the subcommand), `unknown` exits 3 and the other two 1; without it every one exits 0.
 

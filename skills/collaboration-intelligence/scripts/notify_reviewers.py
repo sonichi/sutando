@@ -45,7 +45,9 @@ everybody again: the next run looks in the room for it and records it if it is t
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import fcntl
 import os
 import datetime
 import re
@@ -781,35 +783,77 @@ def _maybe_asks() -> list:
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
-def record_maybe(target: dict, interaction_id: str, refs) -> None:
-    """Keep an ask whose end is unknown until `settle_maybe` finds it in its room, or doesn't."""
-    row = {"reviewer": target["name"], "stand": target["stand"], "room": target["room"], "ts": _utc_now(),
+@contextlib.contextmanager
+def _maybe_lock():
+    """One run at a time changes the list of unsure asks."""
+    p = maybe_path().with_suffix(".lock")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def record_maybe(target: dict, interaction_id: str, refs, ts: str = "") -> None:
+    """Keep an ask whose end is unknown, sent at `ts`, until `settle_maybe` finds it in its room, or doesn't."""
+    row = {"reviewer": target["name"], "stand": target["stand"], "room": target["room"], "ts": ts or _utc_now(),
            "interaction_id": interaction_id, "refs": sorted([_repo_key(r), n] for r, n in refs or ())}
-    _save_maybe([*_maybe_asks(), row])
+    with _maybe_lock():
+        _save_maybe([*_maybe_asks(), row])
+
+
+def _ask_in_room(row: dict) -> "tuple[str | None, bool]":
+    """(the event id of the ask, or None; whether the room was read back past the time it was sent). Only then does
+    not finding it prove that it never arrived."""
+    from pr_opener import _when
+    asked = _when(row.get("ts"))
+    for limit in ("100", "1000"):
+        payload, _why = _room_ops_json("read", str(row.get("room")), "--limit", limit)
+        messages = [m for m in (payload or {}).get("messages") or [] if isinstance(m, dict)]
+        for m in messages:
+            if f"Interaction-Id: {row.get('interaction_id')}" in str(m.get("body")):
+                return str(m.get("event_id") or ""), True
+        times = [t for t in (_when(m.get("ts")) for m in messages) if t]
+        # A minute, because the room's clock isn't this one's.
+        if asked and times and min(times) < asked - datetime.timedelta(minutes=1):
+            return None, True
+    return None, False
 
 
 def settle_maybe() -> None:
-    """Look for each such ask in its room by its interaction id: found, it is recorded as asked at the time it was
-    sent; not found, it was not asked. A room that can't be read leaves it open, for a day."""
-    rows, left = _maybe_asks(), []
-    for row in rows:
-        ix, ts = str(row.get("interaction_id") or ""), str(row.get("ts") or "")
-        payload, _why = _room_ops_json("read", str(row.get("room")), "--limit", "100") if ix else ({}, "")
-        if payload is None and ts > (datetime.datetime.now(datetime.timezone.utc)
-                                     - datetime.timedelta(hours=MAYBE_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ"):
-            left.append(row)
+    """Look for each such ask in its room by its interaction id. Found, it is recorded as asked at the time it was
+    sent; surely not there, it was not asked. What can't be told stays open, for a day."""
+    for row in _maybe_asks():
+        event, looked = _ask_in_room(row)
+        old = str(row.get("ts") or "") < (datetime.datetime.now(datetime.timezone.utc)
+                                          - datetime.timedelta(hours=MAYBE_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not (looked or old):
             continue
-        event = next((str(m.get("event_id") or "") for m in (payload or {}).get("messages") or []
-                      if isinstance(m, dict) and f"Interaction-Id: {ix}" in str(m.get("body"))), None)
+        refs = {(str(r), int(n)) for r, n in row.get("refs") or ()}
+        with _maybe_lock():
+            rows = _maybe_asks()
+            if row not in rows:
+                continue        # another run settled it meanwhile
+            if event is not None:
+                record_asks("", str(row["reviewer"]), "", row["interaction_id"], refs=refs, ts=row["ts"])
+            rows.remove(row)
+            _save_maybe(rows)
         if event is not None:
-            refs = {(str(r), int(n)) for r, n in row.get("refs") or ()}
-            record_asks("", str(row["reviewer"]), "", ix, refs=refs, ts=ts)
-            record_interactions("", row, ix, "", event, refs=refs)
-        print(f"{row.get('reviewer')}: the ask of {ts} that got no clear answer "
-              + ("is in the room; recorded" if event is not None else "is not in the room; not recorded as asked"),
-              file=sys.stderr)
-    if rows:
-        _save_maybe(left)
+            record_interactions("", row, row["interaction_id"], "", event, refs=refs)
+        print(f"{row.get('reviewer')}: the ask of {row.get('ts')} that got no clear answer "
+              + ("is in the room; recorded" if event is not None else
+                 "is not in the room; not recorded as asked" if looked else
+                 "could not be checked for a day; not recorded as asked"), file=sys.stderr)
+
+
+def open_ask(target: dict, subjects) -> "dict | None":
+    """An ask to the same reviewer about one of the same PRs that nobody can tell the end of yet."""
+    wanted = {(_repo_key(r), int(n)) for r, n in subjects or ()}
+    try:
+        rows = _maybe_asks()
+    except ImportError:
+        return None
+    return next((row for row in rows if row.get("stand") == target["stand"]
+                 and wanted & {(str(r), int(n)) for r, n in row.get("refs") or ()}), None)
 
 
 def _correlation():
@@ -1250,17 +1294,25 @@ def main() -> int:
             print("OUTCOME " + json.dumps({"reviewer": t["name"], "ok": ok, "event_id": event, "posted": posted,
                                            "state": state}))
 
-    def unknown(t, ix, why):
+    def unknown(t, ix, why, ts):
         unsure.append(t["name"])
         print(f"{t['name']}: not certain whether the ask arrived ({why}). Don't ask again: look in {t['room']}"
               + (f" for {ix}" if ix else "") + ".", file=sys.stderr)
         try:
             if ix:
-                record_maybe(t, ix, subjects)
+                record_maybe(t, ix, subjects, ts)
         except (OSError, ImportError) as e:
             print(f"  WARNING: that is not recorded ({type(e).__name__}): the PR will read as unasked", file=sys.stderr)
 
     for t in targets:
+        before = open_ask(t, subjects) if a.send and a.kind == "ask" and not a.widen_override else None
+        if before:
+            print(f"{t['name']}: not asked again: the ask of {before['ts']} about the same PR got no clear answer, and "
+                  f"its room couldn't show yet whether it arrived. Look in {before['room']} for "
+                  f"{before['interaction_id']}, or pass --widen-override '<reason>'.", file=sys.stderr)
+            outcome(t, False, "", None, "unknown")
+            unsure.append(t["name"])
+            continue
         log = _correlation()
         ix = log.mint_interaction_id() if a.kind == "ask" and log is not None else ""
         argv = command_for(t, a.message)
@@ -1271,13 +1323,14 @@ def main() -> int:
         if not a.send:
             print("PLAN:", " ".join(argv))
             continue
+        sent_at = _utc_now()
         # Per-target boundary: a raise here would drop every remaining target
         # AND skip the return, so the caller sees no asks and no failure code.
         try:
             p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired:
             outcome(t, False, "", None, "unknown")
-            unknown(t, ix, "room_ops exceeded the 60s timeout")
+            unknown(t, ix, "room_ops exceeded the 60s timeout", sent_at)
             continue
         except OSError as e:
             print(f"{t['name']}: ok=False reason=could not run room_ops ({e})",
@@ -1333,7 +1386,7 @@ def main() -> int:
                           f"names no github.com/<owner>/<repo>/pull/<n> URL, so any "
                           f"PR it refers to will read as unasked", file=sys.stderr)
         elif state == "unknown":
-            unknown(t, ix, reason or p.stderr.strip()[:120] or fallback)
+            unknown(t, ix, reason or p.stderr.strip()[:120] or fallback, sent_at)
         else:
             detail = reason or p.stderr.strip()[:120] or fallback
             print(f"{t['name']}: ok=False reason={detail}", file=sys.stderr)

@@ -435,6 +435,14 @@ class MediaTests(EnvCase):
                          (False, "held", None, "unknown"))
         self.assertIn("approval", res["reason"])
 
+    def test_a_send_speaks_in_the_words_of_every_write(self):
+        for state, want, again in (("denied", "refused", None), ("fail_closed", "refused", None), ("retry", "not_sent", None),
+                                   ("held", "held", None), ("unknown", "unknown", "same key: --operation-id ro-3")):
+            with self.subTest(state), mock.patch.object(md._action, "run", return_value={
+                    "ok": False, "state": state, "operation_id": "ro-3", "reason": "r"}):
+                res = md.send_media(ROOM, self.f, HS, gate=None)
+                self.assertEqual((res["state"], res.get("again")), (want, again))
+
     def test_send_over_the_action_cap_without_the_flag_leaves_the_payload_unthreaded(self):
         os.environ["RELAY_URL"] = "https://r"
         for body, ok in ((b'{"ok": true}', True), (b"", False), (b"ok", False)):

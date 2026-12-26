@@ -29,6 +29,10 @@ ACTION_BODY_MAX = 16 * 1024 * 1024 - 64 * 1024
 UPLOAD_ACTION = "room.media.upload"
 
 
+# The Action's other words for a file, in the ones every write uses; `held` has no other.
+ACTION_STATES = {"denied": "refused", "fail_closed": "refused", "retry": "not_sent"}
+
+
 def _result(ok, *, path=None, ref=None, room_id=None, reason=None, bytes_=None):
     return {"ok": bool(ok), "room_id": room_id, "ref": ref, "path": path,
             "bytes": bytes_, "reason": reason}
@@ -222,6 +226,9 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         res = _result(out.get("ok"), room_id=room_id, path=path, bytes_=size if out.get("ok") else None,
                       reason=None if out.get("ok") else out.get("reason"))
         res.update({k: out[k] for k in ("state", "code", "operation_id") if k in out})
+        res["state"] = ACTION_STATES.get(res.get("state"), res.get("state"))
+        if res["state"] == "unknown":
+            res["again"] = f"same key: --operation-id {res.get('operation_id')}"
         return _threaded(_placed(res, out.get("result"), "action"), rel)
     # The media route cannot be asked whether it honours a thread or an operation id before it posts.
     if rel:
