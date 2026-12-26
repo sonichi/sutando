@@ -199,7 +199,7 @@ FOLLOW_UP_WINDOW_S = 120.0
 #: A typed answer re-arms only after this long: a switch that did not take would otherwise
 #: be refused again, re-detected and re-typed on every tick.
 TYPED_ANSWER_COOLDOWN_S = 600.0
-#: A boot prompt that could not be sent is tried again after this long, not at every tick.
+#: A line that the sender refused is tried again after this long, not at every tick.
 SEND_RETRY_S = 30.0
 #: A re-type within this long of the last one continues its episode: a switch that did not
 #: take is re-typed each cooldown, and the owner hears about the episode once.
@@ -1293,42 +1293,47 @@ def _send_step_held(socket, pane, keys):
     return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
 
 
+#: The sender's exits after which nothing of the line stands in the composer and no Enter went.
+_NOTHING_WENT = frozenset({2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 75, 124})
+#: (socket, session, line) -> when it was last refused; the same line waits SEND_RETRY_S, whoever asks for it.
+_refused_at = {}
+
+
 def _send_line(socket, session, line):
     """Type `line` and Enter through the one guarded sender: Enter goes only while the composer holds
-    exactly `line`. An Enter alone would run the grey suggestion Claude Code may show there."""
-    if _held(repr(line)):
-        return False
+    exactly `line`. An Enter alone would run the grey suggestion Claude Code may show there.
+    True sent, None nothing went, False it may stand there or have gone."""
+    at = (socket, session, line)
+    if _held(repr(line)) or time.monotonic() - _refused_at.get(at, -SEND_RETRY_S) < SEND_RETRY_S:
+        return None
     pid = None
     if _HOLD_FILE:
         target = cli_wedge.core_target(socket, session)
         pane = _hold_pane(socket, target) if target else None
         if pane is None:
-            return False
+            return None
         pid = pane[1]
     try:
         out = _pg_deliver(line, session, session_runtime(socket, session) or "claude", socket_path=socket,
                           refuse_if_pending=True, read_back=True, expected_pid=pid, runner=subprocess.run)
+        code, why = out.code, out.message
     except Exception as exc:  # noqa: BLE001 - as for a single key: a failed send never ends the monitor
-        print(f"{line!r} was not sent: {type(exc).__name__}", file=_sys.stderr, flush=True)
-        return False
-    if out.code:
-        print(f"{line!r} was not sent: {out.message}", file=_sys.stderr, flush=True)
-    return out.code == 0
+        code, why = -1, type(exc).__name__
+    if code == 0:
+        _refused_at.pop(at, None)
+        return True
+    _refused_at[at] = time.monotonic()
+    print(f"{line!r} was not sent: {why}", file=_sys.stderr, flush=True)
+    return None if code in _NOTHING_WENT else False
 
 
 def send_keys(socket, session, key):
-    """Press one key in the core pane, or type a tuple of lines, each followed by "Enter". True only
-    when all of it went; under --hold-file, False whenever a hold was seen."""
+    """Press one key in the core pane, or type a line: (text, "Enter"). True only when tmux took all of
+    it. Else False; of a line, None when nothing of it went. A hold that was seen never gives True."""
     if isinstance(key, tuple):
-        lines = key[::2]
-        if set(key[1::2]) != {"Enter"} or len(key) % 2:
-            raise ValueError(f"not lines, each with its Enter: {key!r}")
-        for i, line in enumerate(lines):
-            if i:
-                time.sleep(1.0)  # let the command settle before the next line is typed
-            if not _send_line(socket, session, line):
-                return False
-        return True
+        if len(key) != 2 or key[1] != "Enter":
+            raise ValueError(f"not a line with its Enter: {key!r}")
+        return _send_line(socket, session, key[0])
     target = cli_wedge.core_target(socket, session)
     if not target:
         return False
@@ -1340,7 +1345,8 @@ def send_keys(socket, session, key):
 
 def follow_up_step(pending, state, now, pane):
     """(key to send now or None, pending to keep). A follow-up waits for idle-ready with an
-    empty composer, so a typed draft is never submitted with it; dropped after FOLLOW_UP_WINDOW_S."""
+    empty composer, so a typed draft is never submitted with it; dropped after FOLLOW_UP_WINDOW_S.
+    The caller keeps a given key when its send let nothing go."""
     if not pending or now - pending["at"] > FOLLOW_UP_WINDOW_S:
         return None, None
     if state == "idle-ready" and _composer_is_empty(pane):
@@ -2359,17 +2365,18 @@ def main():
             if kind in _FOLLOW_UP:
                 follow_up = {"key": _FOLLOW_UP[kind], "at": last_answered["at"]}
         elif follow_up:
-            then, follow_up = follow_up_step(follow_up, state, time.time(), pane or "")
+            owed = follow_up
+            then, follow_up = follow_up_step(owed, state, time.time(), pane or "")
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+                if sent is None:
+                    follow_up = owed    # nothing went: it is still owed for the rest of its time
         if a.auto_answer and runtime in (None, "claude"):
             core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
         rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
-        if rkey and not send_keys(a.socket, a.session, rkey):
-            resumed_at = time.time() - TYPED_ANSWER_COOLDOWN_S + SEND_RETRY_S
-        elif rkey:
+        if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}
         ckey, cto = (None, None) if attempted or rkey else account_continue_step(
