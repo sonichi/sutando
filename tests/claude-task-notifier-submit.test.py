@@ -11,6 +11,7 @@ Run: python3 tests/claude-task-notifier-submit.test.py
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import signal
 import subprocess
@@ -27,11 +28,15 @@ _spec = importlib.util.spec_from_file_location(
 _h = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_h)
 sys.path.insert(0, str(_h.REPO / "src"))
+import outbox  # noqa: E402
+import proactive_routing  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 # Only the harness and its constants: the TestCase classes with tests stay
 # collected from their own file.
 FakeTmuxHarness = _h.FakeTmuxHarness
 DRAFT_FOOTER = _h.DRAFT_FOOTER
+RULE = "─" * 60
+BOXED_DRAFT = f"{RULE}\n❯ owner draft\n{RULE}\n" + DRAFT_FOOTER.split("\n")[1]
 IDLE_FOOTER = _h.IDLE_FOOTER
 NOTIFIER = _h.NOTIFIER
 REPO = _h.REPO
@@ -71,6 +76,100 @@ class EventDispatchTests(FakeTmuxHarness):
         self.run_event("task-e.txt",
                        env_extra={**env, "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
         self.assertFalse(counter.exists(), "an empty composer must reset the block count")
+
+    def _owner_dm(self):
+        """This workspace's connection has a verified owner and owner DM; what is queued for it."""
+        ws = self.root / "workspace"
+        (ws / "state" / "owner-routing.json").write_text(json.dumps(
+            {"identity": "@agent:x", "owner": "@owner:x", "owner_dm": "!dm:x", "private": True}))
+        return lambda: sorted((ws / "results").glob("proactive-owner-notice-*.txt"))
+
+    def test_the_owner_hears_of_a_persistent_draft_in_the_dm_once(self):
+        queued, ledger = self._owner_dm(), self.root / "workspace/state/owner-notices.json"
+        self.pane_file.write_text(BOXED_DRAFT + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "2", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        for attempt in range(1, 4):
+            super().run_event("task-e.txt", env_extra=env)          # macOS notifications stay off, as by default
+            self.assertEqual(len(queued()), int(attempt >= 2), attempt)
+        said = queued()[0].read_text()
+        self.assertEqual(said, "[dm-only]\nThere's text in my input box that wasn't sent, so a task is waiting. "
+                               "Look at my window and send or clear it.\n")
+        # It arrived: the bridge has taken the file and left its receipt. The entry is acknowledged, and nothing more goes.
+        (entry,) = json.loads(ledger.read_text()).values()
+        items = self.root / "workspace/results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME / outbox.ITEMS_DIR
+        items.mkdir(parents=True)
+        (items / "1.json").write_text(json.dumps({"item_id": entry["name"], "status": "DELIVERED", "destination": "!dm:x", "provider_ref": "$1"}))
+        queued()[0].unlink()
+        for _ in range(2):
+            super().run_event("task-e.txt", env_extra=env)
+            self.assertEqual((queued(), self._block_path().read_text().split()[3]), ([], "told"))
+        self.assertEqual([e["state"] for e in json.loads(ledger.read_text()).values()], ["acked"])
+        # The core restarts, twice, and the draft goes and another comes: this task has been told of.
+        for pid in ("5151", "6161"):
+            self.pane_pid_file.write_text(pid)
+            super().run_event("task-e.txt", env_extra={**env, "SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"})
+            self.assertEqual((queued(), len(json.loads(ledger.read_text()))), ([], 1), pid)
+            self._block_path().unlink()
+
+    def test_a_restarted_core_does_not_queue_a_second_notice(self):
+        queued = self._owner_dm()
+        self.pane_file.write_text(BOXED_DRAFT + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        for pid in ("4242", "5151"):
+            self.pane_pid_file.write_text(pid)
+            super().run_event("task-e.txt", env_extra=env)
+            self.assertEqual(len(queued()), 1, pid)
+        # Another task behind the same draft is a notice of its own, and the first one is taken back.
+        first = queued()
+        self.write_task("task-f.txt")
+        super().run_event("task-f.txt", env_extra=env)
+        self.assertEqual(len(queued()), 1)
+        self.assertNotEqual(queued(), first)
+
+    def test_a_draft_of_several_rows_and_a_pasted_block_are_text(self):
+        rows = {"several": "first line\n\n" + "".join(f"  row {n}\n" for n in range(9)) + "  last line", "pasted": "[Pasted text #1 +48 lines]"}
+        for n, (what, typed) in enumerate(rows.items()):
+            with self.subTest(what):
+                queued = self._owner_dm()
+                self.pane_file.write_text(BOXED_DRAFT.replace("owner draft", typed) + "\n")
+                self.write_task(f"task-r{n}.txt")
+                super().run_event(f"task-r{n}.txt", env_extra={"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"})
+                (said,) = queued()
+                self.assertIn("There's text in my input box that wasn't sent", said.read_text())
+                self.assertEqual(self.sendkeys_log_text(), "")
+                said.unlink()
+                (self.root / "workspace/state/owner-notices.json").unlink()
+
+    def test_a_question_is_never_told_as_unsent_text(self):
+        """Whoever sends such a "text" answers the question unseen. The first screen is a real capture."""
+        long_list = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n" + "".join(f"    file {n}\n" for n in range(20))
+        for n, screen in enumerate(((REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text(), long_list)):
+            for worker, words in (("", "My window shows"), ("0123456789abcdef", "Worker 01234567's window shows")):
+                with self.subTest(screen=n, worker=worker):
+                    queued = self._owner_dm()
+                    self.pane_file.write_text(screen)
+                    self.write_task(f"task-q{n}.txt")
+                    super().run_event(f"task-q{n}.txt", env_extra={"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1",
+                                                                   **({"SUTANDO_INSTANCE_ID": worker} if worker else {})})
+                    (said,) = queued()
+                    self.assertEqual(said.read_text(), f"[dm-only]\n{words} a question or a menu, so a task is waiting. Have a look at it.\n")
+                    self.assertEqual(self.sendkeys_log_text(), "", "no key goes to it")
+                    said.unlink()
+                    (self.root / "workspace/state/owner-notices.json").unlink()
+
+    def test_a_notice_that_no_longer_holds_is_taken_back(self):
+        queued = self._owner_dm()
+        self.pane_file.write_text(BOXED_DRAFT + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        super().run_event("task-e.txt", env_extra={**env, "SUTANDO_INSTANCE_ID": "0123456789abcdef"})
+        self.assertIn("There's text in worker 01234567's input box that wasn't sent", queued()[0].read_text())
+        self.pane_file.write_text(IDLE_FOOTER + "\n")
+        super().run_event("task-e.txt", env_extra={**env, "SUTANDO_INSTANCE_ID": "0123456789abcdef"})
+        self.assertEqual(queued(), [])
+        self.assertEqual(json.loads((self.root / "workspace/state/owner-notices.json").read_text()), {})
 
     def _block_path(self, env_extra=None):
         out = subprocess.run(

@@ -611,6 +611,11 @@ def main() -> int:
     check(rc == 0 and out.startswith("acked g5") and entry("g5", "e1")["state"] == "acked"
           and owner_notice.notify(ws, "g5", FYI, "e1") == ("sent", "already sent and acknowledged") and queued(ws) == [],
           f"g) acknowledged, the same episode still answers sent and queues nothing ({out})")
+    owner_notice.notify(ws, "g7", FYI, "e1")
+    rc, out = run(owner_notice.main, ["--key", "g7", "--episode", "e1", "--forget", "--workspace", str(ws)])
+    check(rc == 0 and queued(ws) == [] and "g7" not in (ws / "state" / owner_notice.LEDGER).read_text()
+          and run(owner_notice.main, ["--key", "g7", "--episode", "e1", "--forget", "--workspace", str(ws)])[0] == 0,
+          f"g) a notice taken back leaves neither its file nor its entry, and twice is once ({out})")
     rc, out = run(owner_notice.main, ["--key", "g5", "--episode", "e9", "--ack", "--workspace", str(ws)])
     check(rc == 3, f"g) an episode that was never delivered cannot be acknowledged ({out})")
     check(owner_notice.notify(ws, "g5", FYI, "e2")[0] == "pending" and len(queued(ws)) == 1,
@@ -669,7 +674,9 @@ def main() -> int:
         (ws / "state" / "owner-notices.json").write_text(text)
         rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
         ack = owner_notice.acknowledge(ws, "c1")
+        back = run(owner_notice.main, ["--key", "c1", "--forget", "--workspace", str(ws)])
         check(rc == 3 and out.startswith("held: ") and "c1" not in out and queued(ws) == [] and not ack[0]
+              and back[0] == 3 and back[1].startswith("held: ") and "c1" not in back[1]
               and (ws / "state" / "owner-notices.json").read_text() == text,
               f"g) a ledger {label} queues nothing, says so and is left as found")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)

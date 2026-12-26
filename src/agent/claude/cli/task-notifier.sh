@@ -33,6 +33,8 @@ PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
 . "$REPO/src/stop-child.sh"
+. "$REPO/src/bounded-wait.sh"
+. "$REPO/src/read-event.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
 PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
@@ -61,6 +63,8 @@ COMPOSER_BLOCK_ESCALATE_AFTER="${SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER:
 COMPOSER_BLOCK_FILE="$("$NOTIFIER_PY" "$REPO/src/util_paths.py" composer-block-path "$WORKSPACE_DIR/state" 2>/dev/null)" || COMPOSER_BLOCK_FILE=""
 # "incarnation filename" already alerted by this process when the record cannot be written.
 COMPOSER_BLOCK_ALERTED=""
+# What stands in the way: `text` in the input box, or a `window` that shows something else.
+BLOCKED_BY=text
 watcher_pid=""
 event_dir=""
 # FIFO of announced-but-unresolved filenames, as marker files (oldest mtime =
@@ -109,7 +113,7 @@ cleanup_notifier() {
   [ -n "${STANDBY_LOGGED:-}" ] || { STANDBY_LOGGED=1
     standby_end_log "${STANDBY_END_WHY:-notifier exiting}" "${STANDBY_END_TRIES:-1}"; }
   if [ -n "$event_dir" ]; then
-    rm -f "$event_dir/events"
+    rm -f "$event_dir/events" "$event_dir/announced" "$event_dir/announced.read"
     rm -rf "$event_dir/queue" 2>/dev/null || true
     rmdir "$event_dir" 2>/dev/null || true
   fi
@@ -139,17 +143,44 @@ write_composer_block() {
 }
 
 clear_composer_block() {
+  local _n _incarnation filename _state
   [ -n "$COMPOSER_BLOCK_FILE" ] || return 0
+  if read -r _n _incarnation filename _state 2>/dev/null <"$COMPOSER_BLOCK_FILE" && [ -n "$filename" ]; then
+    settle_owner_block_notice "$filename"      # no longer true
+  fi
   rm -f "$COMPOSER_BLOCK_FILE" 2>/dev/null \
     || log_notifier "could not clear composer-block record $COMPOSER_BLOCK_FILE; continuing"
 }
 
+# One line in the owner's DM (src/owner_notice.py), once per task whichever core it waits for; 0 once it is known to have arrived.
+owner_block_notice() {
+  local episode="$1" whose="my" said; shift
+  [ -z "${SUTANDO_INSTANCE_ID:-}" ] || whose="worker ${SUTANDO_INSTANCE_ID:0:8}'s"
+  said="There's text in $whose input box that wasn't sent, so a task is waiting. Look at $whose window and send or clear it."
+  [ "$BLOCKED_BY" = text ] || said="$whose window shows a question or a menu, so a task is waiting. Have a look at it."
+  [ $# -gt 0 ] || set -- --message "$(printf '%s' "${said:0:1}" | tr '[:lower:]' '[:upper:]')${said:1}"
+  run_bounded 10 -- "$NOTIFIER_PY" "$REPO/src/owner_notice.py" --workspace "$WORKSPACE_DIR" --key "composer-block-${SUTANDO_INSTANCE_ID:-core}" \
+    --episode "$episode" "$@" >/dev/null 2>&1
+}
+
+# What has arrived is kept as said, so that the task is never told twice; what has not is taken back.
+settle_owner_block_notice() {
+  if owner_block_notice "$1" --message ""; then owner_block_notice "$1" --ack || true
+  else owner_block_notice "$1" --forget || true; fi
+}
+
 alert_composer_block() {
-  log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  local what="Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Look at it, and clear it to resume."
+  if [ "$BLOCKED_BY" = text ]; then
+    log_notifier "delivery blocked: text in the ${SUTANDO_INSTANCE_ID:-core} composer has held $1 for $2 consecutive attempts; clear the composer to resume (Enter would submit it as it is)"
+  else
+    what="A question or a menu in the Sutando ${SUTANDO_INSTANCE_ID:-core} window is blocking task delivery. Have a look at it."
+    log_notifier "delivery blocked: a question or a menu in the ${SUTANDO_INSTANCE_ID:-core} window has held $1 for $2 consecutive attempts"
+  fi
   command -v osascript >/dev/null 2>&1 || return 0
   # Advisory only: backgrounded, then TERM->KILL so an osascript ignoring TERM cannot outlive it.
   (
-    bash "$REPO/src/macos-notify.sh" "Text in the Sutando ${SUTANDO_INSTANCE_ID:-core} composer is blocking task delivery. Clear it to resume." &
+    bash "$REPO/src/macos-notify.sh" "$what" &
     op=$!
     (
       trap 'kill "$s" 2>/dev/null || true; exit 0' TERM
@@ -166,7 +197,7 @@ alert_composer_block() {
   ) >/dev/null 2>&1 &
 }
 
-# Record "n incarnation filename [alerted]", keyed so the count spans --event runs and retries.
+# Record "n incarnation filename [alerted|told]", keyed so the count spans --event runs and retries.
 # Persist before alerting; at-least-once: a lost "alerted" write may repeat the alert.
 note_composer_block() {
   local filename="$1" incarnation="$2" n=0 alerted="" rec_n rec_inc rec_file rec_alerted
@@ -174,12 +205,18 @@ note_composer_block() {
      && read -r rec_n rec_inc rec_file rec_alerted 2>/dev/null <"$COMPOSER_BLOCK_FILE" \
      && [ "$rec_inc" = "$incarnation" ] && [ "$rec_file" = "$filename" ]; then
     case "$rec_n" in ''|*[!0-9]*) ;; *) n="$rec_n" ;; esac
-    [ "$rec_alerted" = alerted ] && alerted=alerted
+    case "$rec_alerted" in alerted|told) alerted="$rec_alerted" ;; esac
+  elif [ "${rec_file:-$filename}" != "$filename" ]; then
+    settle_owner_block_notice "$rec_file"
   fi
   n=$((n + 1))
+  if [ "$alerted" = alerted ] && owner_block_notice "$filename"; then
+    owner_block_notice "$filename" --ack && alerted=told
+  fi
   if write_composer_block "$n $incarnation $filename${alerted:+ $alerted}"; then
     [ -z "$alerted" ] && [ "$n" -ge "$COMPOSER_BLOCK_ESCALATE_AFTER" ] || return 0
     alert_composer_block "$filename" "$n"
+    owner_block_notice "$filename" || true
     write_composer_block "$n $incarnation $filename alerted" \
       || log_notifier "could not record the composer-block alert for $filename; it may repeat"
     return 0
@@ -188,6 +225,15 @@ note_composer_block() {
   [ "$COMPOSER_BLOCK_ALERTED" = "$incarnation $filename" ] && return 0
   COMPOSER_BLOCK_ALERTED="$incarnation $filename"
   alert_composer_block "$filename" "$n"
+  owner_block_notice "$filename" || true
+}
+
+# A lost line waits for a draft outside the queue; the owner hears of it as of a queued one. The queue counts its own.
+lost_line_meets_draft() {
+  local incarnation
+  [ -z "$(ls "$queue_dir" 2>/dev/null)" ] || return 0
+  incarnation="$(core_incarnation)"
+  [ -z "$incarnation" ] || note_composer_block "$1" "$incarnation"
 }
 
 # Completion detection is src/delivery/task_dispatch.py's contract, shared
@@ -293,6 +339,10 @@ capture_tail() {
 capture_view_esc() {
   tmux -S "$TMUX_SOCKET" capture-pane -p -e -J -t "$TARGET" 2>/dev/null
 }
+
+# What src/read-event.sh reads before it makes a lost line good.
+CORE_RUNTIME=claude
+core_screen() { capture_view_esc; }
 
 strip_sgr() {
   LC_ALL=C sed $'s#\x1b\\[[0-9;?]*[ -/]*[@-~]##g'
@@ -598,6 +648,7 @@ deliver_prompt_grown() {
         log_notifier "composer not empty for $filename; leaving it queued (failing closed, not typing over a draft)"
         composer_is_cut_prompt "$baseline_raw" "$prompt" \
           && log_notifier "composer holds only the tail of $filename's prompt (a paste cut short); core may need attention"
+        printf '%s\n' "$baseline_esc" | "$NOTIFIER_PY" "$PANE_GATE_PY" in-box --runtime claude && BLOCKED_BY=text || BLOCKED_BY=window
         note_composer_block "$filename" "$incarnation"
         return 1
       fi
@@ -893,7 +944,9 @@ mkfifo "$event_dir/events"
 queue_dir="$event_dir/queue"
 PAYLOAD_DIR="$event_dir/payload"
 mkdir -p "$queue_dir" "$PAYLOAD_DIR"
-"$NOTIFIER_PY" -c \
+ANNOUNCED_LOG="$event_dir/announced"
+: > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
+SUTANDO_ANNOUNCED_LOG="$ANNOUNCED_LOG" "$NOTIFIER_PY" -c \
   'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
   "$REPO/src/watch-tasks-stream.sh" "$TASKS_DIR" --role standby --inbox "$TASKS_DIR" > "$event_dir/events" &
 watcher_pid=$!
@@ -1019,8 +1072,8 @@ process_announced_queue() {
 # `read || rc=$?`, NOT `if read; then ...; fi; rc=$?` -- the latter's own
 # exit status is 0 whenever the then-branch never ran, erasing read's real one.
 while :; do
-  event="" rc=0
-  IFS= read -r -t "$RETRY_POLL_SEC" event || rc=$?
+  rc=0
+  read_event "$RETRY_POLL_SEC" || rc=$?
   if [ "$rc" -eq 0 ]; then
     case "$event" in
       "TASK_FILE: "*)
@@ -1033,6 +1086,7 @@ while :; do
   # macOS's own /bin/bash (3.2) returns 1 for a read TIMEOUT too, same as EOF
   # (unlike a modern bash's >128) -- ask if the watcher's alive instead.
   if kill -0 "$watcher_pid" 2>/dev/null; then
+    queue_lost_announcements
     process_announced_queue  # retry the same announced task; never rescans
     continue
   fi

@@ -28,6 +28,8 @@
 exec 9>&1
 
 set -u
+# Whose watcher this is matters to this script alone, not to a handler or a watcher started from here.
+[ -z "${SUTANDO_ANNOUNCED_LOG:-}" ] || export -n SUTANDO_ANNOUNCED_LOG
 # Job-control noise (out-of-band socket data, a resized terminal) never ends this
 # watcher, whatever disposition a launcher left these signals at.
 trap '' URG WINCH

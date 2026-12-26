@@ -87,10 +87,15 @@ generation_line() {
 	if [ "${DECISION_GENERATION_NAME:-}" = "$name" ] && [ -n "${DECISION_GENERATION:-}" ]; then gen="$DECISION_GENERATION"; fi
 	printf 'TASK_GENERATION: %s %s\n' "$name" "$gen"
 }
+# SUTANDO_ANNOUNCED_LOG (a notifier sets it for its own watcher) gets every announcement just before it is sent, so that
+# the reader can tell which one never reached it. A log that cannot be written stops nothing.
+note_announced() {
+	[ -z "${SUTANDO_ANNOUNCED_LOG:-}" ] || printf 'TASK_FILE: %s\n' "$1" 2>/dev/null >> "$SUTANDO_ANNOUNCED_LOG" || true
+}
 emit_task_file() {
 	local filename="$1"
 	queued_activity_row "$filename"
-	{ generation_line "$filename" && printf 'TASK_FILE: %s\n' "$filename" && queue_line "$filename"; } >&9 && { activity_transition RUNNING "$filename"; return 0; }
+	{ generation_line "$filename" && note_announced "$filename" && printf 'TASK_FILE: %s\n' "$filename" && queue_line "$filename"; } >&9 && { activity_transition RUNNING "$filename"; return 0; }
 	echo "watch-tasks-stream: FAILED to emit TASK_FILE for $filename on fd 9 (rc=$?); the task file is written but the live core was not told" >&2
 	return 0
 }
@@ -102,6 +107,7 @@ emit_task_file() {
 emit_dispatch_task_file() {
 	local filename="$1"
 	generation_line "$filename" || exit 0
+	note_announced "$filename"
 	printf 'TASK_FILE: %s\n' "$filename" || exit 0
 	queue_line "$filename"
 	activity_transition RUNNING "$filename"
@@ -110,7 +116,7 @@ emit_dispatch_task_file() {
 emit_fallback_task_file() {
 	local filename="$1"
 	queued_activity_row "$filename"
-	generation_line "$filename" && printf 'TASK_FILE: %s\n' "$filename" && { queue_line "$filename"; activity_transition RUNNING "$filename"; return 0; }
+	generation_line "$filename" && note_announced "$filename" && printf 'TASK_FILE: %s\n' "$filename" && { queue_line "$filename"; activity_transition RUNNING "$filename"; return 0; }
 	echo "watch-tasks-stream: FAILED to emit TASK_FILE for $filename on stdout after a handler fallback (rc=$?); the fallback file is written but the live core was not told" >&2
 	return 0
 }
