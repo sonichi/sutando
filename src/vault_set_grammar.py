@@ -62,7 +62,7 @@ _NAME = re.compile(r"([^ =\n]+)(?: *= *| +|$)")
 _PLAIN_NAME = re.compile(r"[A-Z]{1,12}|(?=[^_]+_)[A-Z][A-Z0-9_]*")
 _SECRET_WORDS = frozenset(
     "password passwd pwd passphrase passcode pass pin secret token key code credential credentials".split())
-_SECRET_IN_CHINESE = re.compile("密码|密碼|口令|密钥|密鑰|秘密|令牌")
+_SECRET_EAST_ASIAN = re.compile("密码|密碼|口令|密钥|密鑰|秘密|令牌|パスワード|暗証番号|비밀번호|암호|패스워드")
 # Written without spaces, so beside a word in A to Z it does not tell where that word ends.
 _EAST_ASIAN = re.compile("[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]")
 
@@ -121,7 +121,7 @@ def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> boo
     if not name and not rest and said.rstrip()[-1:] in tuple(".?!。"):
         return not _NAME_AND_VALUE.fullmatch(following)
     bare = name.rstrip(".,!?;:)。、")
-    if _SECRET_IN_CHINESE.search(f"{name} {rest or following}"):
+    if _SECRET_EAST_ASIAN.search(f"{name} {rest or following}"):
         return False
     if not rest and not after.strip() and (not bare or _PLAIN_NAME.fullmatch(bare) or re.fullmatch(r"[^\W\d_a-zA-Z]+", bare)):
         return True

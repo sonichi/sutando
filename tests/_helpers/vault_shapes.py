@@ -75,6 +75,8 @@ REFUSED = {
     "a Chinese full stop after the value": "请vault set KEY zqone。",
     "Chinese for the name": "请vault set 密码 zqone",
     "a password in a Chinese sentence": "请 vault set wifi 密码是zqone",
+    "a password in a Japanese sentence": "次の vault set wifi パスワードはzqone",
+    "a password in a Korean sentence": "이것 vault set wifi 비밀번호는zqone",
     "Chinese between the name and the value": "vault set KEY为zqone",
     "a full-width colon": "请vault set：KEY：zqone",
     "a full-width equals sign": "vault set　KEY＝zqone　zqtwo",
