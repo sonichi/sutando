@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, REFUSED_NOTICE_MS, REFUSED_NOTICE_TRIES, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -73,7 +73,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -97,12 +97,17 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const refuse = (n: number) => { rejects = n }
+  const state = { screen: opts.screen }
   const hang = () => opts.hookCallsHang === true && hook.on
   const host: Host = {
     run: async (argv) => {
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
+      if (argv[0] === 'cat') {
+        expect(argv[1]).toBe(`/ws/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`)
+        return state.screen === undefined ? null : state.screen
+      }
       if (argv[0] === 'printenv' && argv[1] === 'SUTANDO_WORKER_ID') return opts.worker ? `${opts.worker}\n` : null
       if (argv[0] === '/py' && argv[1] === '-c' && argv[2].includes('proactive_filename')) {
         expect(argv[3]).toBe('/repo/src')
@@ -164,7 +169,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse }
+  return { w, done, host, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse, state, delays }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -772,112 +777,199 @@ const trailOf = (h: { trail: string[] }) => h.trail.map((l) => l.replace('/ws/lo
 // Claude Code's own words when a session's account is no longer the one signed in, verbatim.
 const OTHER_ACCOUNT = 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.'
 const bodies = (h: ReturnType<typeof setup>) => h.publishes.map((p) => p[1])
+const HOURS = 3_600_000
+const forEver = (n: number) => Array.from({ length: n }, () => Infinity)
 
-test('submits refused for another account: the owner is told once, in plain words, and once more when it runs again', async () => {
-  const h = setup({ rejectSubmits: 1_000_000, rejectReason: OTHER_ACCOUNT })
+test('the night it happened: the first submit says ok and starts no turn, every later one stays open; told after ten minutes, after three hours, and when it works again', async () => {
+  // A submit's answer without a turn (silent), then calls that never settle; the monitor has seen the account question.
+  const h = setup({ silent: true, submitDelays: [0, ...forEver(20)], screen: JSON.stringify({ state: 'blocked-human', kind: 'session-account' }) })
   await holdOne(h)
   h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
-  await h.clock.advance(REFUSED_NOTICE_MS - 60_000)
+  await h.clock.advance(FAILED_STARTS_MS - 60_000)
   expect(h.publishes).toEqual([])
-  await h.clock.advance(7 * 3_600_000)
+  await h.clock.advance(6 * 60_000)
   expect(h.publishes.length).toBe(1)
   expect(bodies(h)[0]).toMatch(/^2 new messages have been waiting for me since \d+:\d\d [AP]M: my core session doesn't take them\./)
   expect(bodies(h)[0]).toMatch(/belongs to another account than the one signed in now, .*told once which account to use/)
   expect(bodies(h)[0]).toMatch(/type anything .* into my core terminal and choose the account there; the waiting messages then go out in order\.$/)
-  expect(bodies(h)[0]).not.toContain(OTHER_ACCOUNT)
   expect(bodies(h)[0]).not.toContain('task-')
-  h.refuse(0)
-  await h.clock.advance(3_600_000)
-  expect(h.submitted.join('\n')).toContain('task-1.txt')
-  expect(bodies(h).slice(1)).toEqual(['My core session is running again and takes messages.'])
-  expect(h.publishes[0][0]).not.toBe(h.publishes[1][0])
+  await h.clock.advance(FAILED_STARTS_AGAIN_MS)
+  expect(h.publishes.length).toBe(2)
+  expect(bodies(h)[1]).toMatch(/^Still stuck: 2 new messages have been waiting .* closed without an answer\.$/)
+  await h.clock.advance(4 * HOURS)
+  expect(h.publishes.length).toBe(2)
+  // The engine holds every open submit and lets them all in later, so few copies are made: ok, 10 minutes, then one in two hours.
+  expect(h.attempts.length).toBeLessThan(8)
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.toolBegan()
+  h.w.toolEnded()
+  h.w.turnIdle()
+  await h.clock.advance(60_000)
+  expect(bodies(h).slice(2)).toEqual(['My core session is running again and takes messages.'])
+  expect(new Set(h.publishes.map((p) => p[0])).size).toBe(3)
 })
 
-test('any other refusal, thrown or dropped, is told without its text; a worker names itself and uses its own lane', async () => {
-  const h = setup({ rejectSubmits: 1_000_000, rejectReason: 'secret detail /Users/x', worker: 'w1234567890' })
+test('after a submit is given up with no turn since, no second copy goes for two hours; once a turn has run, the next goes at once', async () => {
+  const h = setup({ submitDelays: [Infinity, Infinity] })
   await holdOne(h)
-  await h.clock.advance(3_600_000)
+  await h.clock.advance(FAILED_STARTS_MS + 60_000)
+  expect(h.attempts.length).toBe(2)
+  await h.clock.advance(HOURS)
+  expect(h.attempts.length).toBe(2)
+  h.dispositions['task-1.txt'] = 'missing'
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'go on')
+  h.w.turnIdle()
+  await h.clock.advance(60_000)
+  expect(h.attempts.length).toBe(3)
+  expect(h.attempts[2]).toBe('TASK_FILE: task-2.txt')
+})
+
+test('a submit thrown back or dropped is told without its text; the account text says what helps; a worker names itself and uses its own lane', async () => {
+  const h = setup({ rejectSubmits: 1_000_000, rejectReason: 'secret detail /x/y', worker: 'w1234567890' })
+  await holdOne(h)
+  await h.clock.advance(HOURS)
   expect(h.publishes.length).toBe(1)
   expect(bodies(h)[0]).toMatch(/^1 new message has been waiting .*: my session \(worker w1234567\) doesn't take them\. .*look at that worker's terminal/)
   expect(bodies(h)[0]).not.toContain('secret')
   expect(h.publishes[0][0]).toMatch(/\.by-w1234567890\.to-ag2space\.txt$/)
-  const dropped = setup({ dropSubmits: 1_000_000, dropReason: 'a hook said no' })
+  const dropped = setup({ dropSubmits: 1_000_000, dropReason: OTHER_ACCOUNT })
   await holdOne(dropped)
-  await dropped.clock.advance(3_600_000)
+  await dropped.clock.advance(HOURS)
   expect(dropped.publishes.length).toBe(1)
-  expect(bodies(dropped)[0]).not.toContain('hook')
+  expect(bodies(dropped)[0]).toContain('has to be told once which account to use')
+  expect(bodies(dropped)[0]).not.toContain(OTHER_ACCOUNT)
 })
 
-test('a short run of refusals is not told, however many; nor a long one of few', async () => {
+test('a long turn is no failure: a submit that waits behind it for hours, and tool calls of a turn this module never saw begin', async () => {
+  const h = setup({ submitDelays: [5 * HOURS] })
+  await holdOne(h)
+  h.w.turnStart(undefined, 'something else')
+  await h.clock.advance(4 * HOURS)
+  h.w.turnIdle()
+  await h.clock.advance(2 * HOURS)
+  expect(h.publishes).toEqual([])
+  const reloaded = setup({ submitDelays: forEver(50) })
+  await holdOne(reloaded)
+  for (let i = 0; i < 12; i++) {
+    reloaded.w.toolBegan()
+    await reloaded.clock.advance(25 * 60_000)
+    reloaded.w.toolEnded()
+    await reloaded.clock.advance(60_000)
+  }
+  expect(reloaded.publishes).toEqual([])
+  // A subagent's tool call says nothing about the main loop.
+  for (let i = 0; i < 20; i++) {
+    reloaded.w.toolBegan('a1')
+    await reloaded.clock.advance(60_000)
+  }
+  expect(reloaded.publishes.length).toBe(1)
+})
+
+test('a cron\'s turn that ends at once without a tool call, as a refused one does, neither counts nor hides the failures', async () => {
+  const h = setup({ submitDelays: forEver(50) })
+  await holdOne(h)
+  for (let i = 0; i < 4; i++) {
+    await h.clock.advance(3 * 60_000)
+    await cronTurn(h, 'scheduled-trigger')
+  }
+  await h.clock.advance(10 * 60_000)
+  expect(h.publishes.length).toBe(1)
+})
+
+test('a short run of failures is not told, however many; nor a long one of few', async () => {
   const many = setup({ rejectSubmits: 60 })
   await holdOne(many)
-  await many.clock.advance(3_600_000)
+  await many.clock.advance(HOURS)
   expect(many.submitted.length).toBe(1)
   expect(many.publishes).toEqual([])
-  // Each refusal takes five minutes to come: the fifth is past the time, the fourth is too.
-  const few = setup({ submitDelays: [300_000, 300_000, 300_000, 300_000], dropSubmits: REFUSED_NOTICE_TRIES - 1, dropReason: OTHER_ACCOUNT })
+  const few = setup({ dropSubmits: FAILED_STARTS - 1, dropReason: OTHER_ACCOUNT, dispositions: { 'task-1.txt': 'pending' } })
+  few.host.sleep = (ms) => few.clock.sleep(ms === 5_000 || ms === 10_000 || ms === 20_000 || ms === 40_000 ? 300_000 : ms)
   await holdOne(few)
-  await few.clock.advance(2 * 3_600_000)
+  await few.clock.advance(2 * HOURS)
   expect(few.submitted.length).toBe(1)
   expect(few.publishes).toEqual([])
 })
 
-test('a new run of refusals after it ran again is told anew', async () => {
+test('a new run of failures after it worked again is told anew', async () => {
   const h = setup({ rejectSubmits: 1_000_000, rejectReason: OTHER_ACCOUNT })
   await holdOne(h)
-  await h.clock.advance(3_600_000)
+  await h.clock.advance(HOURS)
   h.refuse(0)
   await h.clock.advance(60_000)
   h.refuse(1_000_000)
   h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
-  await h.clock.advance(3_600_000)
+  await h.clock.advance(HOURS)
   expect(bodies(h).map((b) => b.includes('running again'))).toEqual([false, true, false])
   expect(new Set(h.publishes.map((p) => p[0])).size).toBe(3)
 })
 
-test('refusals with a notice of their own bring no second one: a Stop, a usage limit, a dialog that waits', async () => {
+test('waiting tasks the server closed meanwhile are no sign that the session works', async () => {
+  const h = setup({ rejectSubmits: 1_000_000 })
+  await holdOne(h)
+  await h.clock.advance(HOURS)
+  h.dispositions['task-1.txt'] = 'missing'
+  await h.clock.advance(60_000)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(HOURS)
+  expect(h.publishes.length).toBe(1)
+})
+
+test('a Stop and a usage limit have notices of their own and bring no second one', async () => {
   const stop = setup({ dropSubmits: 1 })
   await holdOne(stop)
-  await stop.clock.advance(3_600_000)
+  await stop.clock.advance(5 * HOURS)
   expect(bodies(stop).length).toBe(1)
   expect(bodies(stop)[0]).toContain('(Esc or Stop)')
-  for (const why of ["You've hit your usage limit · resets 3am", 'the session is waiting for a choice']) {
-    for (const opts of [{ rejectSubmits: 1_000_000, rejectReason: why }, { dropSubmits: 1_000_000, dropReason: why }]) {
-      const h = setup(opts)
-      await holdOne(h)
-      await h.clock.advance(3_600_000)
-      expect(h.publishes).toEqual([])
-    }
+  const limit = "You've hit your usage limit · resets 3am"
+  for (const opts of [{ rejectSubmits: 1_000_000, rejectReason: limit }, { dropSubmits: 1_000_000, dropReason: limit },
+    { submitDelays: forEver(50), screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) }]) {
+    const h = setup(opts)
+    await holdOne(h)
+    await h.clock.advance(5 * HOURS)
+    expect(h.publishes).toEqual([])
   }
 })
 
-test('the notice about refusals: an unknown outcome is not repeated, a definite failure is tried again under one name', async () => {
+test('a monitor record that cannot be read, or names another question, leaves the plain words', async () => {
+  for (const screen of [undefined, 'not json', JSON.stringify({ kind: 'permission' })]) {
+    const h = setup({ submitDelays: forEver(50), screen })
+    await holdOne(h)
+    await h.clock.advance(HOURS)
+    expect(bodies(h).length).toBe(1)
+    expect(bodies(h)[0]).toContain("I can't see why")
+  }
+})
+
+test('the notice about failures: an unknown outcome is not repeated, a definite failure is tried again under one name', async () => {
   const unknown = setup({ rejectSubmits: 1_000_000, publishOutcomes: [null] })
   await holdOne(unknown)
-  await unknown.clock.advance(7 * 3_600_000)
+  await unknown.clock.advance(2 * HOURS)
   expect(unknown.publishes.length).toBe(1)
   const failed = setup({ rejectSubmits: 1_000_000, publishOutcomes: ['rc=1\n', 'rc=5\n'] })
   await holdOne(failed)
-  await failed.clock.advance(7 * 3_600_000)
+  await failed.clock.advance(2 * HOURS)
   expect(failed.publishes.length).toBe(3)
   expect(new Set(failed.publishes.map((p) => p[0])).size).toBe(1)
   const again = setup({ rejectSubmits: 1_000_000, publishOutcomes: ['rc=0\n', 'rc=1\n', null] })
   await holdOne(again)
-  await again.clock.advance(3_600_000)
+  await again.clock.advance(HOURS)
   again.refuse(0)
-  await again.clock.advance(3_600_000)
+  await again.clock.advance(HOURS)
   expect(bodies(again).map((b) => b.includes('running again'))).toEqual([false, true, true])
   expect(again.publishes[1][0]).toBe(again.publishes[2][0])
 })
 
-test('a main turn that starts while the notice is being named: nothing is said, and the next submit decides', async () => {
+test('a main turn that starts while the notice is being named: nothing is said, and the next start decides', async () => {
   const h = setup({ rejectSubmits: 1_000_000, nameDelay: 10_000 })
   await holdOne(h)
-  await h.clock.advance(REFUSED_NOTICE_MS + 2_000)
+  await h.clock.advance(FAILED_STARTS_MS + 2_000)
   expect(h.names.length).toBe(1)
   h.refuse(0)
   personResumes(h)
-  await h.clock.advance(3_600_000)
+  await h.clock.advance(HOURS)
   expect(h.submitted.length).toBe(1)
   expect(h.publishes).toEqual([])
 })
@@ -1423,8 +1515,8 @@ test('through the real entry point: a session refused for another account tells 
   })
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   watcher.out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
-  await clock.advance(REFUSED_NOTICE_MS + 60_000)
-  expect(refused).toBeGreaterThan(REFUSED_NOTICE_TRIES)
+  await clock.advance(FAILED_STARTS_MS + 60_000)
+  expect(refused).toBeGreaterThan(FAILED_STARTS)
   expect(published.length).toBe(1)
   expect(published[0][1]).toContain('belongs to another account than the one signed in now')
   mended = true

@@ -32,12 +32,20 @@ const STOP_DROP_RE = /\bstop/i
 const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 // Turns the engine injects itself (a session cron, a background task's notice, a plugin's submit): never the person.
 const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plugin'])
-/** After this many refused submits in a row, over at least this long, the owner is told, once per run of refusals. */
-export const REFUSED_NOTICE_TRIES = 5
-export const REFUSED_NOTICE_MS = 600_000
-// Refusals the owner hears of elsewhere: a Stop (watchHold), a usage limit, and a dialog on the screen (the input monitor's card).
-const TOLD_ELSEWHERE_RE = /\bsession was stopped\b|\ba stop stands\b|\blimits?\b|\bis waiting for\b/i
+/** So many starts in a row that failed, over at least this long, and the owner is told; once more after AGAIN_MS. */
+export const FAILED_STARTS = 5
+export const FAILED_STARTS_MS = 600_000
+export const FAILED_STARTS_AGAIN_MS = 3 * 3_600_000
+/** How long the next copy of a submit given up with no turn since may stay open: the engine still holds the first. */
+const OPEN_SUBMIT_AGAIN_MS = 2 * 3_600_000
+// A submit that stays open says so again after each waiting step of up to five minutes, so two are enough.
+const STILL_OPEN = 'still open'
+// A Stop (watchHold) and a usage limit have notices of their own: known by the engine's words, a limit also by the monitor's.
+const TOLD_ELSEWHERE_RE = /\bsession was stopped\b|\ba stop stands\b|\blimits?\b/i
+const LIMIT_KIND_RE = /limit/
 const OTHER_ACCOUNT_RE = /\bbelongs to another account\b/i
+// session_account_gate.KIND, as the input monitor writes it when it sees the account question.
+const ACCOUNT_KIND = 'session-account'
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
@@ -169,32 +177,32 @@ function clockTime(ms: number): string {
 /** What the owner's messages call the session: the core, or a worker by its short id. */
 const sessionName = (worker: string) => (worker ? `my session (worker ${worker.slice(0, 8)})` : 'my core session')
 
-/** The owner's one message about a session that refuses every submit. The refusal's own text is never quoted. */
-export function refusedNotice(n: number, since: number, worker: string, why: string): string {
+/** The owner's message about a session in which no message starts a turn. The engine's own text is never quoted. */
+export function stuckNotice(n: number, since: number, worker: string, account: boolean, again: boolean): string {
   const terminal = worker ? "that worker's terminal" : 'my core terminal'
-  const [reason, fix] = OTHER_ACCOUNT_RE.test(why)
+  const [reason, fix] = account
     ? ['it belongs to another account than the one signed in now, and has to be told once which account to use',
       `type anything (for example "go on") into ${terminal} and choose the account there`]
-    : ['it refuses every new message', `have a look at ${terminal}, answer what it asks, or type anything there (for example "go on")`]
+    : ['no new message starts anything there, and I can\'t see why', `have a look at ${terminal}, answer what it asks, or type anything there (for example "go on")`]
   return [
-    `${n} new message${n === 1 ? ' has' : 's have'} been waiting for me since ${clockTime(since)}: ${sessionName(worker)} doesn't take them.`,
+    `${again ? 'Still stuck: ' : ''}${n} new message${n === 1 ? ' has' : 's have'} been waiting for me since ${clockTime(since)}: ${sessionName(worker)} doesn't take them.`,
     `The reason: ${reason}.`,
     `To fix it, ${fix}; the waiting messages then go out in order.`,
+    ...(again ? ['Messages that wait for many hours can be closed without an answer.'] : []),
   ].join(' ')
 }
 
-/** The one line after a refusedNotice, once a submit has started a turn again. */
+/** The one line after a stuckNotice, once the session works again. */
 export function runningAgainNotice(worker: string): string {
   const name = sessionName(worker)
   return `${name[0].toUpperCase()}${name.slice(1)} is running again and takes messages.`
 }
 
-/** One run of refused submits: since when, how many, the main turns seen by then, and whether the owner was told. */
-interface Refusals {
+/** One run of failed starts: since when, how many, and the owner's notices about it (the first, and the one after hours). */
+interface Stuck {
   since: number
   tries: number
-  turns: number
-  told: boolean
+  told: number
   nextTell: number
   notice: Notice
 }
@@ -337,7 +345,9 @@ export class TaskWatch {
   private probing = false
   private bounced = false
   private stillNoted = false
-  private refusals: Refusals | null = null
+  private stuck: Stuck | null = null
+  private toolsRunning = 0
+  private givenUp = false
   private worker: string | null = null
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
@@ -500,49 +510,81 @@ export class TaskWatch {
     return false
   }
 
+  /** The input monitor's word for what blocks this session's screen (its `kind`), or ''. */
+  private async blockedBy(): Promise<string> {
+    const worker = await this.workerId()
+    const file = `${(this.ws ?? '').replace(/\/+$/, '')}/state/core-supervisor${worker ? `.sutando-worker-${worker}` : ''}.json`
+    try {
+      return String(JSON.parse((await this.host.run(['cat', file])) ?? '{}').kind ?? '')
+    } catch {
+      return ''
+    }
+  }
+
   /**
-   * A submit the engine refused, `held` tasks in it. After REFUSED_NOTICE_TRIES in a row over REFUSED_NOTICE_MS the
-   * owner is told once; the run ends when a submit starts a turn (accepted). A refusal told elsewhere is not counted.
+   * A start that failed, with `held` tasks in it: refused, taken with no turn after it, or a submit that stays open
+   * while the session is idle (once per waiting step; time behind a running turn never gets here). FAILED_STARTS in a
+   * row over FAILED_STARTS_MS tell the owner, once more after FAILED_STARTS_AGAIN_MS. The run ends when the session
+   * works (works): a turn that starts and uses no tool is no proof, a refused one looks the same.
    */
-  private async refused(why: string, held: number): Promise<void> {
+  private async failedStart(why: string, held: number): Promise<void> {
     if (TOLD_ELSEWHERE_RE.test(why)) return this.brokenOff()
+    if (this.toolsRunning) return
     const turns = this.mainTurns
     const now = await this.host.now()
-    const run = (this.refusals ??= { since: now, tries: 0, turns, told: false, nextTell: 0, notice: { name: null } })
+    const run = (this.stuck ??= { since: now, tries: 0, told: 0, nextTell: 0, notice: { name: null } })
     run.tries++
-    run.turns = turns
-    if (run.told || run.tries < REFUSED_NOTICE_TRIES || now - run.since < REFUSED_NOTICE_MS || now < run.nextTell) return
+    if (run.told > 1 || run.tries < (why === STILL_OPEN ? 2 : FAILED_STARTS) || now < run.nextTell
+      || now - run.since < (run.told ? FAILED_STARTS_AGAIN_MS : FAILED_STARTS_MS)) return
+    const kind = await this.blockedBy()
+    if (LIMIT_KIND_RE.test(kind)) return this.brokenOff()
     const worker = await this.workerId()
-    // A main turn that began meanwhile may have mended it: the next submit decides.
-    const { end, rc } = await this.publish(run.notice, () => (this.stopped || this.mainTurns !== turns ? null
-      : refusedNotice(held + this.ann.count(), run.since, worker, why)))
+    const again = run.told > 0
+    // A main turn or a tool call that began meanwhile may have mended it: the next failed start decides.
+    const { end, rc } = await this.publish(run.notice, () => (this.stopped || this.stuck !== run || this.toolsRunning || this.mainTurns !== turns ? null
+      : stuckNotice(held + this.ann.count(), run.since, worker, kind === ACCOUNT_KIND || OTHER_ACCOUNT_RE.test(why), again)))
     if (end === 'skipped') return
-    run.told = end !== 'failed'
     run.nextTell = now + HOLD_RECHECK_MS
-    this.note(end === 'sent' ? `told the owner: ${run.tries} submits refused in a row`
-      : end === 'unknown' ? 'the owner notice about refused submits may or may not have gone out (outcome unknown); not retried for this run'
-        : `could not tell the owner about refused submits (exit ${rc}); trying again after a minute`)
+    if (end !== 'failed') {
+      run.told++
+      run.notice = { name: null }
+    }
+    this.note(end === 'sent' ? `told the owner: ${run.tries} starts failed in a row`
+      : end === 'unknown' ? 'the owner notice about failed starts may or may not have gone out (outcome unknown); not retried'
+        : `could not tell the owner about failed starts (exit ${rc}); trying again after a minute`)
   }
 
-  /** Refused for a reason with its own notice: a run nobody was told of starts over. */
+  /** A run nobody was told of starts over: another notice covers it, or nothing waits any more. */
   private brokenOff(): void {
-    if (!this.refusals?.told) this.refusals = null
+    if (!this.stuck?.told) this.stuck = null
   }
 
-  /** A submit started a turn: a run of refusals is over, and an owner who was told of it hears that too. */
-  private accepted(): void {
-    const told = this.refusals?.told
-    this.refusals = null
+  /** The session works: a run of failed starts is over, and an owner who was told of it hears that too. */
+  private works(): void {
+    const told = this.stuck?.told
+    this.stuck = null
+    this.givenUp = false
     if (told) detach(this.tellRunningAgain())
+  }
+
+  /** A main-loop tool call runs: the session works, also when its turn began before this module was loaded. */
+  toolBegan(agentId?: string): void {
+    if (agentId !== undefined) return
+    this.toolsRunning++
+    this.works()
+  }
+
+  toolEnded(agentId?: string): void {
+    if (agentId === undefined) this.toolsRunning--
   }
 
   private async tellRunningAgain(): Promise<void> {
     const worker = await this.workerId()
     const notice: Notice = { name: null }
-    while (!this.stopped && !this.refusals) {
-      const { end } = await this.publish(notice, () => (this.stopped || this.refusals ? null : runningAgainNotice(worker)))
-      if (end === 'sent') this.note('told the owner: submits start turns again')
-      if (end === 'unknown') this.note('the owner notice that submits work again has an unknown outcome; not retried')
+    while (!this.stopped && !this.stuck) {
+      const { end } = await this.publish(notice, () => (this.stopped || this.stuck ? null : runningAgainNotice(worker)))
+      if (end === 'sent') this.note('told the owner: the session works again')
+      if (end === 'unknown') this.note('the owner notice that the session works again has an unknown outcome; not retried')
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
     }
@@ -564,7 +606,7 @@ export class TaskWatch {
   /** Submits start turns again, so no Stop stands: the wait is over and its status line goes. */
   private started(): void {
     this.endHold()
-    this.accepted()
+    this.works()
     this.unstarted = 0
     if (this.paused || !this.shown) return
     this.shown = 0
@@ -580,8 +622,7 @@ export class TaskWatch {
       return
     }
     this.unstarted = 0
-    // Somebody else handled what waited: a main turn since the last refusal says the session works, none says nothing.
-    if (this.refusals && (!this.refusals.told || this.mainTurns > this.refusals.turns)) this.accepted()
+    this.brokenOff()
     if (!this.shown) return
     this.shown = 0
     this.toasted = false
@@ -790,7 +831,7 @@ export class TaskWatch {
    * Submits what is ready, one message at a time, in order. A submit that is refused keeps its text: it goes
    * back to the front after a wait and is sent again. One that has not settled within the timeout is still
    * open (the engine holds it until the session is idle): nothing else is sent until it settles or
-   * OPEN_SUBMIT_MAX_MS of idle time pass (a running turn is not counted), or a turn has started and ended since and 30 s of idle
+   * OPEN_SUBMIT_MAX_MS (for a further copy OPEN_SUBMIT_AGAIN_MS) of idle time pass (a running turn is not counted), or a turn has started and ended since and 30 s of idle
    * time then went by (the session was free: the notice is lost), so a session that cannot start a turn is not given the same notice again and again;
    * after that the text goes back to be checked and sent, and the old submit's late settle changes nothing.
    *
@@ -863,10 +904,12 @@ export class TaskWatch {
           timedOut = true
           this.note(`submit #${id} timeout after ${this.submitTimeoutMs}ms; still open, not sent again`)
           await this.host.log(`a turn did not start within ${this.submitTimeoutMs / 1000}s (submit #${id}); waiting for it, not sending again`)
+          await this.failedStart(STILL_OPEN, taskNames(text).length)
+          const most = this.givenUp ? OPEN_SUBMIT_AGAIN_MS : OPEN_SUBMIT_MAX_MS
           let waited = this.submitTimeoutMs
           // A turn that started and ended since the submit freed the session; the engine then had its 30 s: lost.
           let lost = this.mainTurns > turns0
-          while (!result && !lost && waited < OPEN_SUBMIT_MAX_MS) {
+          while (!result && !lost && waited < most) {
             if (this.turnRunning) {
               result = await Promise.race([settled, new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })])
               if (this.stopped) return
@@ -874,17 +917,19 @@ export class TaskWatch {
             }
             const before = this.mainTurns
             const freed = before > turns0
-            const step = Math.min(freed ? this.submitTimeoutMs : backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
+            const step = Math.min(freed ? this.submitTimeoutMs : backoffMs(++timeouts), most - waited)
             const turnEnds = new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })
             result = await Promise.race([settled, this.host.sleep(step).then(() => null), turnEnds])
             if (this.stopped) return
             if (result || this.turnRunning || this.mainTurns !== before) continue // a running turn is not idle time
             waited += step
             lost = freed
+            if (!lost) await this.failedStart(STILL_OPEN, taskNames(text).length)
           }
           if (!result) {
             timeouts = 0
             const why = lost || this.mainTurns > turns0 ? 'a turn has run since and it is still open' : `it never settled in ${waited / 1000}s`
+            this.givenUp = this.mainTurns === turns0
             this.note(`submit #${id} given up: ${why}; announcing what is still pending again`)
             await this.host.log(`submit #${id} given up (${why}); announcing again what is still pending`)
             this.ann.unshift(text)
@@ -924,7 +969,7 @@ export class TaskWatch {
             this.showWaiting()
             continue
           }
-          if (result.dropped !== null) await this.refused(result.dropped, taskNames(text).length)
+          await this.failedStart(why, taskNames(text).length)
           const again = Math.min(backoffMs(++this.unstarted), RESEND_MAX_MS)
           this.note(`submit #${id}: ${why}; resending in ${again / 1000}s`)
           await this.host.log(`${why}; resending in ${again / 1000}s`)
@@ -948,7 +993,7 @@ export class TaskWatch {
         const wait = RETRY_SUBMIT_MS
         this.note(`submit #${id} failed (${result.error}); kept, retrying in ${wait / 1000}s`)
         await this.host.log(`could not start a turn (${result.error}); retrying`)
-        await this.refused(result.error, taskNames(text).length)
+        await this.failedStart(result.error, taskNames(text).length)
         await this.host.sleep(wait)
         this.ann.unshift(text)
       }
@@ -1181,8 +1226,14 @@ export const register: Register = (on) => {
 
   // A main loop's tool call carries the owner tasks that arrived during its turn; see TaskWatch.midTurn.
   on('tool.call', async ($, e, next) => {
-    const result = await next(e)
     const w = watch
+    w?.toolBegan(e.agentId)
+    let result: ToolCallResult
+    try {
+      result = await next(e)
+    } finally {
+      w?.toolEnded(e.agentId)
+    }
     if (!w || e.agentId !== undefined) return result
     return withTaskContext(result, () => w.midTurn(e.agentId, next.signal))
   }).catch(($, e, next) => next(e)) // A hook that fails or overruns: next replays the tool's own result, untouched.
