@@ -4542,13 +4542,13 @@ def _reload_rotated_token() -> bool:
     """Re-read TOKEN_FILE and swap in a rotated SECRET. True only when a
     usable, DIFFERENT secret was found for the SAME gateway: the TOKEN global
     and the shared _AUTH_HEADERS dict are updated in place, so the poll loop,
-    event channel, and card poster resume with the new bearer without a
+    every room post and the event channel resume with the new bearer without a
     process restart.
 
-    A rotation NEVER moves URL. The long-lived consumers (EventChannel,
-    CardPoster) captured the base URL at construction, so honoring a new URL
+    A rotation NEVER moves URL. The long-lived EventChannel captured the
+    base URL at construction, so honoring a new URL
     here would split the process across gateways — the poller on the new
-    base, SSE + card posts still on the old one, now carrying the freshly
+    base, SSE still on the old one, now carrying the freshly
     rotated bearer to the old endpoint (review P1). Changing gateways is a
     reconfiguration, not a key rotation: refuse it loudly and keep waiting —
     a restart picks the new URL up through the normal import-time parse."""
@@ -14715,8 +14715,7 @@ def _maybe_start_event_channel() -> None:
             from .human_action import HandlerChain
             handler = HandlerChain(claimants + [handler])
         if ha_owner and ha_room:
-            poster = CardPoster(store, URL, _AUTH_HEADERS,
-                                ha_room, log=_log,
+            poster = CardPoster(store, _post_room_op, ha_room, log=_log,
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on

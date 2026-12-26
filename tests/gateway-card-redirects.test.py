@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
-from ag2_sparrow import connector_cards as cc  # noqa: E402
+from ag2_sparrow import connector_cards as cc, human_action  # noqa: E402
 
 manager_mod, _projector, _replies = gw._hitl_modules()
 schema = sys.modules[manager_mod.__name__.rsplit(".", 1)[0] + ".schema"]
@@ -172,6 +172,39 @@ class Cards(unittest.TestCase):
                                 keys = {p["dedupe_key"] for p in self.room.asked}
                                 self.assertEqual(len(keys), 2 if changed else 1, "sent under another key")
 
+
+    def test_a_question_from_the_human_action_bridge_follows_the_same_rule(self):
+        for says in SAYS:
+            for lands in (True, False):
+                with self.subTest(target_says=says, landed=lands):
+                    self.doCleanups()
+                    self.setUp()
+                    folder = self.state / "human-actions"
+                    folder.mkdir()
+                    (folder / "ha_1.json").write_text(json.dumps({"action_id": "ha_1", "status": "pending", "questions": [
+                        {"question": "Go?", "options": [{"label": "Yes"}, {"label": "No"}]}]}))
+                    poster = self.question_poster()
+                    self.room.says, self.room.lands = SAYS[says], lands
+                    self.room.redirect = (302, self.places()["the same host"])
+                    poster.sweep()
+                    poster.sweep()
+                    self.room.redirect = None
+                    poster.sweep()
+                    poster.sweep()
+                    self.assertEqual(self.room.gets, 0, "the target was asked")
+                    self.assertEqual([p.get("dedupe_key") for p in self.room.asked], ["human-action:ha_1"] * 3)
+                    kept = json.loads((folder / "ha_1.json").read_text())["card_event_id"]
+                    self.assertEqual([kept], list(self.room.events), "the event kept is not the card's")
+
+    def question_poster(self):
+        """The poster as the bridge makes it, without its threads."""
+        made, env = [], {"SPARROW_EVENTS": "1", "SPARROW_HA_OWNER": "@owner:example.org", "SPARROW_HA_ROOM": DM}
+        real = human_action.CardPoster
+        with mock.patch.dict(gw.os.environ, env), mock.patch.object(gw, "_EVENT_CHANNEL", None), \
+                mock.patch.object(gw.threading, "Thread", lambda **_k: mock.Mock()), \
+                mock.patch.object(human_action, "CardPoster", lambda *a, **k: made.append(real(*a, **k)) or made[0]):
+            gw._maybe_start_event_channel()
+        return made[0]
 
     def test_each_kind_of_redirect(self):
         for kind in (self.decision, self.agent_card):
