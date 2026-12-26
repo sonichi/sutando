@@ -212,6 +212,13 @@ class HitlReplyHandler:
             self._log(f"hitl: {reply.hitl_id} recovery tap from another room rejected")
             return claimed
         card = self._manager.get(reply.hitl_id)
+        shown = self._shown_in(card)
+        if shown and reply.room and shown != reply.room:
+            # A press that names no room (an older relay) is judged as before: nothing says elsewhere.
+            self.last_outcome = "rejected"
+            self.last_reason = "the card belongs to another room"
+            self._log(f"hitl: {reply.hitl_id} answered from another room than the card's; rejected")
+            return claimed
         words = owed_words(card, reply)
         if words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
             self.last_outcome = "applied"
@@ -355,6 +362,12 @@ class HitlReplyHandler:
                 self._manager.store.save(cur)
         except Exception as e:  # noqa: BLE001 — the rejection stands whether or not the card is edited
             self._log(f"hitl: {hitl_id} stale receipt not written — {e}")
+
+    def _shown_in(self, card: Optional[HumanRequirement]) -> str:
+        """The room a card is answered in: its own, else the one it was posted in; "" when neither is known."""
+        if card is None:
+            return ""
+        return card.room or str(self._manager.store.projection(card.id).get("room_id") or "")
 
     def _recovery_room(self, hitl_id: str) -> Optional[str]:
         """For a recovery card, the room it was posted in ("" when no post is recorded, which no
