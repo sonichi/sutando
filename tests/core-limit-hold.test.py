@@ -26,6 +26,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
@@ -1909,6 +1910,14 @@ class HeldUntil(unittest.TestCase):
             clh._write_hold(self.ws, {"status": "cleared", "until": 1000, "released_at": released})
             self.assertEqual(clh.held_until(self.ws, 5000), released, "lifted before or after its reset")
         self.assertIsNone(clh.held_until(self.ws, 600), "an end still ahead is no end")
+
+    def test_a_limit_on_a_model_or_account_the_core_left_stops_no_clock(self):
+        clh._write_hold(self.ws, {"status": "held", "until": 1000, "model": "opus", "account": "a"})
+        for identity, want in ((("claude-opus-5-6", "a"), 500), (("claude-sonnet-5-6", "a"), None),
+                               (("claude-opus-5-6", "b"), None)):
+            with mock.patch.object(clh, "launch_identity", return_value=identity):
+                self.assertEqual(clh.held_until(self.ws, 500), want, identity)
+                self.assertEqual(clh.held_until(self.ws, 5000), want and 1000, identity)
 
     def test_a_seat_reads_its_own_record_and_damage_reads_as_none(self):
         clh._write_hold(self.ws, {"status": "held", "until": 1000}, "w1")
