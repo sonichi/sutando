@@ -434,9 +434,21 @@ def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_mo
             approve = [tuple(p) for p in approve] if by == signin_moves.TAP else []
             if approve and approve != pairs_drawn(ws, cdir, key):
                 return False, REWORDED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key, by, approve)
+            moved = _switch(ws, cdir, key, by, approve)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
+    if moved[0] is True and by == signin_moves.TAP:
+        _release_hold(ws, key)
+    return moved
+
+
+def _release_hold(ws: Path, key: str) -> None:
+    """The owner's own switch to `key` worked: the automatic switch's hold on it is dropped."""
+    try:
+        import limit_switch
+        limit_switch.release(ws, key)
+    except Exception:  # noqa: BLE001 - advisory: the hold simply ends by itself
+        pass
 
 
 def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=()) -> tuple:
