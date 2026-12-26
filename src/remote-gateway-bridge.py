@@ -263,7 +263,7 @@ def _sutando_limit_held_reader():
         import quota_status
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         run = quota_status.worker_run(WS, worker) if worker else None
-        return core_limit_hold.held_until(WS, seat=run["seat"]) if run else None
+        return core_limit_hold.held_until(WS, seat=run["seat"], worker=worker) if run else None
     return seat
 
 

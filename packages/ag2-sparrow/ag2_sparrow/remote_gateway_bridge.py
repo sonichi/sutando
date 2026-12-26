@@ -7015,15 +7015,21 @@ def _watch_dispatch(t) -> None:
                          f"activity or result for {window // 60} min and is not mid-turn", **stop)
 
 
+_limit_seen_at: "float | None" = None
+
+
 def _limit_held_until() -> "float | None":
     """When a usage limit last held the core (now, while it does), or None. A core at its limit is
-    paused, not gone: its tasks wait for it."""
+    paused, not gone: its tasks wait for it. Time seen held stays counted, whatever ends the limit."""
+    global _limit_seen_at
     try:
         at = _LIMIT_HELD_READER() if _LIMIT_HELD_READER else None
     except Exception as e:  # noqa: BLE001 -- an unreadable hold leaves the clocks as they were
         _log_backoff(("limit-held", "unreadable"), f"usage-limit hold unreadable: {diagnostics.describe(e)}")
-        return None
-    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        return _limit_seen_at
+    if isinstance(at, (int, float)) and not isinstance(at, bool):
+        _limit_seen_at = max(float(at), _limit_seen_at or 0.0)
+    return _limit_seen_at
 
 
 def _core_motion() -> "str | None":

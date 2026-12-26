@@ -463,19 +463,58 @@ def _when(epoch: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(epoch))
 
 
-def held_until(workspace: Path, now: Optional[float] = None, seat: Optional[str] = None) -> Optional[float]:
-    """When a limit last held the core (or `seat`): now while it does, else when the latest hold ended.
-    None when none is on record, or when it is on a model or account the core has moved away from.
-    Read-only."""
-    at = time.time() if now is None else now
-    hold = read_hold(workspace, seat) or {}
-    if not seat and hold and not _binds(hold, *launch_identity(workspace)):
+def _model_switched_at(path: Path, model: Optional[str]) -> Optional[float]:
+    """When the switch record at `path` says the session moved to `model`; None when it does not."""
+    import calendar
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        at = float(calendar.timegm(time.strptime(str(rec.get("ts")), "%Y-%m-%dT%H:%M:%SZ")))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
-    if active_hold(workspace, at, seat):
-        return at
+    named = rec.get("model")
+    moved = rec.get("accepted") and isinstance(named, str) and model and _same_family(named, model)
+    return at if moved else None
+
+
+def _left_at(workspace: Path, hold: dict, model: Optional[str], account: Optional[str],
+             switch_record: Path) -> Optional[float]:
+    """When the session left the model or account `hold` is on, as its switch records say; else when
+    the hold was set, the last time it is known to have held the session."""
+    set_at = hold.get("set_at")
+    set_at = float(set_at) if isinstance(set_at, (int, float)) and not isinstance(set_at, bool) else None
+    moves = []
+    if not _same_family(hold.get("model"), model):
+        moves.append(_model_switched_at(switch_record, model))
+    if not _same_account(hold.get("account"), account):
+        seen = _switch_seen(workspace, _launch_config_dir())
+        moves.append(float(seen["since"]) if _whole_switch(seen) and seen["account"] == account else None)
+    known = [at for at in moves if at is not None and (set_at is None or at >= set_at)]
+    return min(known) if known else set_at
+
+
+def held_until(workspace: Path, now: Optional[float] = None, seat: Optional[str] = None,
+               worker: Optional[str] = None) -> Optional[float]:
+    """When a limit last held the core (or `seat`, pool worker `worker`'s): now while it does, else when
+    the latest hold ended or the session left its model or account. None when none is on record. Read-only."""
+    at = time.time() if now is None else now
+    workspace = Path(workspace)
+    hold = read_hold(workspace, seat) or {}
     # A lifted hold ended when it was lifted, which can be before or after the reset it waited for.
     end = hold.get("until" if hold.get("status") == "held" else "released_at")
-    return float(end) if isinstance(end, (int, float)) and not isinstance(end, bool) and end <= at else None
+    if not isinstance(end, (int, float)) or isinstance(end, bool):
+        return None
+    if hold.get("status") == "held":
+        if not seat:
+            identity, record = launch_identity(workspace), workspace / "state" / "model-switch.json"
+        else:
+            # A worker changes account only by a new launch, which lifts the hold itself.
+            identity = (worker_model_in_use(workspace, worker)[0] if worker else None), hold.get("account")
+            record = workspace / "state" / "workers" / str(worker) / "model-switch.json"
+        if not _binds(hold, *identity):
+            left = _left_at(workspace, hold, *identity, record)
+            return min(left, float(end)) if left is not None and left <= at else None
+        return min(at, float(end))
+    return float(end) if end <= at else None
 
 
 def status_line(hold: dict) -> str:

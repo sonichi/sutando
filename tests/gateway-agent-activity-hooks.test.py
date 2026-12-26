@@ -121,6 +121,7 @@ class Hooks(unittest.TestCase):
         self.addCleanup(self.ledger_left_intact)
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(gw, "_log", self.logs.append).start()
+        mock.patch.object(gw, "_limit_seen_at", None).start()
 
     def ledger_left_intact(self):
         """Every test leaves the shared ledger readable and this process its owner."""
@@ -2081,6 +2082,26 @@ class Hooks(unittest.TestCase):
         self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "nothing closed it")
         clock[0] += 1
         self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def test_a_switch_out_of_a_limit_keeps_a_half_done_task_for_its_whole_window(self):
+        for after in (None, "long ago"):             # what the record says once the core has moved on
+            with self.subTest(after=after):
+                gw._limit_seen_at = None
+                tid = f"task-half-done-at-the-switch-{after and 1}"
+                _, clock = self.held_in_queue(tid)
+                self.row(tid, clock[0] + 5, "working")
+                start = clock[0]
+                switch = start + 4 * 3600
+                told = None if after is None else start
+                mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else told).start()
+                for minutes in range(10, 241, 10):
+                    clock[0] = start + minutes * 60
+                    self.assertTrue(self.beat(tid))
+                for later in (60, gw.task_attempts.STALLED_S - 1):
+                    clock[0] = switch + later
+                    self.assertTrue(self.beat(tid), f"{later} s after the switch")
+                clock[0] = switch + gw.task_attempts.STALLED_S
+                self.assertFalse(self.beat(tid), "and one it then leaves is still found")
 
     def test_a_task_out_of_the_queue_is_not_lost_while_a_limit_holds(self):
         tid = "task-archived-at-the-limit"
