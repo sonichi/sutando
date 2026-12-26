@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ... import _dirs, agent_actions, delivery_destination, diagnostics, owner_question, proactive_routing, task_hold
 from ...owner_question import (  # noqa: F401 - the names hold and its callers use
-    ASK_TEXT_MAX, ENDED, MAY_STAND, NO_PLACE, NotAsked, UNCONFIRMED, answered_question, may_stand,
+    ASK_TEXT_MAX, ENDED, GuideUnread, MAY_STAND, NO_PLACE, NotAsked, UNCONFIRMED, answered_question, may_stand,
     not_asked_line, replay, run_out, unclear_open)
 from . import cli as _cli, still_open
 from .task_fields import task_fields, valid_mxid
@@ -60,8 +60,8 @@ class Hatch(owner_question.Host):
 
 
 def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str = "",
-           sleep=time.sleep) -> dict:
-    return owner_question.ensure(Hatch(cfg, result_dir, Path(cfg.get("TASK_DIR") or _dirs.task_dir())), tid, fields, dm, proposal, sleep)
+           sleep=time.sleep, instance: str = "") -> dict:
+    return owner_question.ensure(Hatch(cfg, result_dir, Path(cfg.get("TASK_DIR") or _dirs.task_dir()), instance), tid, fields, dm, proposal, sleep)
 
 
 def _of(cfg: dict) -> Hatch:

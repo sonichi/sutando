@@ -29,11 +29,13 @@ REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
 class ActionError(Exception):
     """A call that gave no result. `transient`: unless the server refused it, it may have been carried out, or work
     later. `code`: the server's word; `details`: what it gave with it.
-    `sent`: False when the sign-in failed, so the call itself was never made."""
+    `sent`: False when the sign-in failed, so the call itself was never made. `kind`: the server's general word, where
+    `code` is a more specific one."""
 
     def __init__(self, message: str, *, code: str = "", transient: bool = False, details: "Optional[dict]" = None,
-                 sent: bool = True):
+                 sent: bool = True, kind: str = ""):
         super().__init__(message)
+        self.kind = kind or code
         self.code, self.transient, self.details, self.sent = code, transient, details or {}, sent
 
 
@@ -67,6 +69,10 @@ def _details(env: dict) -> dict:
         if isinstance(source, dict) and isinstance(source.get("details"), dict):
             return source["details"]
     return {}
+
+
+def _kind(env: dict) -> str:
+    return next((s["code"] for s in (env, env.get("error")) if isinstance(s, dict) and isinstance(s.get("code"), str)), "")
 
 
 def _refused(env: dict) -> bool:
@@ -113,7 +119,7 @@ class Client:
         if result.get("isError"):
             code = _code(env)
             raise ActionError(f"{name} was refused ({code or 'no reason given'})", code=code,
-                              transient=not _refused(env), details=_details(env))
+                              transient=not _refused(env), details=_details(env), kind=_kind(env))
         return env
 
     def tool(self, name: str, arguments: dict) -> dict:
@@ -122,9 +128,12 @@ class Client:
             self._connect()
         return self._post(name, arguments)
 
-    def execute(self, action: str, arguments: dict, room_id: str, operation_id: str) -> dict:
-        """The Action's result, through the safe tool, else the confirmed one when it asks for that."""
-        call = {"action": action, "arguments": arguments, "room_id": room_id, "operation_id": operation_id}
+    def execute(self, action: str, arguments: dict, room_id: str, operation_id: str,
+                turn: "Optional[dict]" = None) -> dict:
+        """The Action's result, through the safe tool, else the confirmed one when it asks for that. `turn`: the
+        task_id and execution_generation it is made for, by which the server knows who asked."""
+        call = {"action": action, "arguments": arguments, "room_id": room_id, "operation_id": operation_id,
+                **(turn or {})}
         try:
             env = self.tool("room.action.execute_safe", call)
         except ActionError as e:
