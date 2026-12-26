@@ -369,6 +369,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`vault-secret.ts`** — Read a secret the owner stored with `vault set KEY …` from the Keychain item that src/vault_intercept.py writes (`security add-generic-password -a sutando -s KEY`).
 - **`vault-set-clean.ts`** — Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/task_body_guard.py's `clean-vault`, called rather than copied.
 - **`vault_intercept.py`** — Bridge-level vault secret interception.
+- **`vault_saves.py`** — Vault saves and removals that carry a request id, and what became of one whose answer was lost.
 - **`vault_set_grammar.py`** — Pure `vault set KEY VALUE` grammar: finds each command, reads its value, or redacts it.
 - **`vault_turns.py`** — Cleans the turns of a call, in which a `vault set` may come in parts: the command, its name and its value.
 - **`verify-gemini-31.sh`** — Sutando Gemini 3.1 rollout verification
