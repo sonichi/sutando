@@ -23,7 +23,8 @@ Never gated, and registered verbatim:
     gating it deadlocks the queue;
   - a prompt that already runs `bash scripts/cron-gate.sh ...` (never double-wrap).
 
-CLI (prints the owner-filtered entries, each with `registered_prompt`):
+CLI (prints the owner-filtered entries that are not paused, each with `registered_prompt`;
+names the paused ones on stderr):
     python3 src/cron_prompt_gate.py <crons.json> [--owner core|<worker id>]
 """
 from __future__ import annotations
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cron_loop_policy import entry_is_paused  # noqa: E402
 from cron_ownership import CORE, entries_for_owner  # noqa: E402
 
 GATE_SCRIPT = "scripts/cron-gate.sh"
@@ -168,9 +170,11 @@ def registered_prompt(entry: dict, workspace: Optional[str] = None) -> Optional[
 
 def registration_view(entries: list, owner_id: str = CORE,
                       workspace: Optional[str] = None) -> list:
-    """entries_for_owner(...) with `registered_prompt` filled in on each entry."""
+    """entries_for_owner(...) without the paused ones, `registered_prompt` filled in on each."""
     out = []
     for entry in entries_for_owner(entries, owner_id):
+        if entry_is_paused(entry):
+            continue
         e = dict(entry)
         e["registered_prompt"] = registered_prompt(entry, workspace)
         out.append(e)
@@ -192,6 +196,9 @@ def main(argv=None) -> int:
     if not isinstance(cfg, list):
         print(f"{args.crons_json}: expected a JSON list", file=sys.stderr)
         return 2
+    paused = [str(e.get("name")) for e in entries_for_owner(cfg, args.owner) if entry_is_paused(e)]
+    if paused:
+        print(f"paused, not registered (delete a job that is still registered): {', '.join(paused)}", file=sys.stderr)
     print(json.dumps(registration_view(cfg, args.owner, args.workspace)))
     return 0
 

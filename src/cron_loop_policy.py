@@ -84,6 +84,14 @@ def core_loop_is_parked(entries: list) -> bool:
     )
 
 
+def entry_is_paused(entry: dict) -> bool:
+    """Whether no session may register the entry. The core loop needs an impossible date as well,
+    so that a marker alone never leaves a core with nothing driving it."""
+    if not _entry_marked_parked(entry):
+        return False
+    return not _core_loop_candidates([entry]) or core_loop_is_parked([entry])
+
+
 def main_loop_problem(entries: list, runtime: str) -> Optional[str]:
     if runtime != "codex":
         return None

@@ -82,7 +82,7 @@ from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
 from loop_completion import completion_path, read_completion  # noqa: E402
 from cron_loop_policy import (  # noqa: E402
-    _cron_field_values, _cron_can_never_fire, _entry_marked_parked, main_loop_problem, core_loop_is_parked,
+    _cron_field_values, _cron_can_never_fire, main_loop_problem, core_loop_is_parked, entry_is_paused,
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
@@ -1333,15 +1333,9 @@ def check_session_cron_registration(
         cron_expr = entry.get("cron")
         if entry.get("loop") == "dynamic" or not cron_expr:
             return False
-        if (
-            _entry_marked_parked(entry)
-            and isinstance(cron_expr, str)
-            and _cron_can_never_fire(cron_expr)
-        ):
-            # BOTH signals required. Marked-disabled AND unregistrable (e.g.
-            # `0 0 31 2 *`): /schedule-crons cannot register it, so counting it
-            # as expected warns forever. An impossible date WITHOUT a disabled
-            # marker is an active typo and must still warn.
+        if entry_is_paused(entry):
+            # The same rule registration applies. An impossible date WITHOUT a
+            # disabled marker is an active typo and must still warn.
             return False
         return True
 

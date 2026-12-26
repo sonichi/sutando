@@ -326,7 +326,7 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
         self.assertIn("1/2", res["detail"])
 
     def test_parked_signal_matrix(self):
-        """Exclusion needs BOTH a parked marker AND an unregistrable date.
+        """A parked marker excludes an entry; an unregistrable date alone does not.
 
         Axis, not just the reviewer's case: {DISABLED-name, disabled:true field,
         no marker} x {impossible cron, valid cron}.
@@ -337,9 +337,10 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
             ({"name": "wire-DISABLED-2026", "cron": IMPOSSIBLE}, True,  "parked name + impossible"),
             ({"name": "parked", "disabled": True, "cron": IMPOSSIBLE}, True,  "disabled field + impossible"),
             ({"name": "monthly-report", "cron": IMPOSSIBLE},      False, "NO marker + impossible = typo"),
-            ({"name": "wire-DISABLED-2026", "cron": VALID},       False, "parked name + registrable"),
-            ({"name": "parked", "disabled": True, "cron": VALID}, False, "disabled field + registrable"),
+            ({"name": "wire-DISABLED-2026", "cron": VALID},       True,  "parked name + registrable"),
+            ({"name": "parked", "disabled": True, "cron": VALID}, True,  "disabled field + registrable"),
             ({"name": "ordinary", "cron": VALID},                 False, "plain active entry"),
+            ({"prompt_skill": "proactive-loop", "disabled": True, "cron": VALID}, False, "paused core loop"),
         ]
         for entry, excluded, label in cases:
             entry = {**entry, "prompt": "y"}

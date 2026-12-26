@@ -261,6 +261,28 @@ def main() -> int:
         check("main rejects a crons.json that is not a list with exit 2",
               rc == 2 and out == "" and "expected a JSON list" in err, (rc, out, err))
 
+    # ── a paused entry is not registered ─────────────────────────────────
+    never = "0 0 31 2 *"
+    entries = [{"name": "live", "cron": "0 4 * * *", "prompt": "x"},
+               {"name": "by-field", "cron": "0 4 * * *", "prompt": "x", "disabled": True},
+               {"name": "by-name-DISABLED-2026", "cron": "0 4 * * *", "prompt": "x"},
+               {"name": "said-false", "cron": "0 4 * * *", "prompt": "x", "disabled": False},
+               {"name": "main-loop", "cron": "*/10 * * * *", "prompt_skill": "proactive-loop", "disabled": True},
+               {"name": "worker-job", "cron": "0 4 * * *", "prompt": "x", "owner": "w1", "disabled": True}]
+    names = lambda es, owner=cpg.CORE: [e["name"] for e in cpg.registration_view(es, owner)]
+    check("paused entries are left out, and a marker alone never pauses the core loop",
+          names(entries) == ["live", "said-false", "main-loop"], names(entries))
+    check("a worker's paused entry is left out too", names(entries, "w1") == [])
+    check("the core loop is paused by the marker with an impossible date",
+          names([{**entries[4], "cron": never}]) == [])
+    with tempfile.TemporaryDirectory() as td:
+        f = Path(td) / "crons.json"
+        f.write_text(json.dumps(entries))
+        rc, out, err = run_main(str(f))
+        check("main names the paused entries on stderr, and stdout stays JSON",
+              rc == 0 and [e["name"] for e in json.loads(out)] == ["live", "said-false", "main-loop"]
+              and "by-field, by-name-DISABLED-2026" in err, (rc, out, err))
+
     # ── the shipped example behaves as documented ────────────────────────
     example = json.loads((REPO / "skills" / "schedule-crons" / "crons.example.json").read_text())
     view = {e["name"]: e for e in cpg.registration_view(example, cpg.CORE)}
