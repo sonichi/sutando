@@ -4,8 +4,8 @@
 
 - `begin` keeps the one-time secret in the vault and gives back only its SHA-256 and a label.
 - `finish` redeems as the core's own agent and saves the bearer as the worker's connection only when
-  the answer and the gateway both name the agent `agent.create` made. It deletes the secret however
-  it ends, an interrupt included, and names a failure without a secret in it.
+  the answer and the gateway both name the agent `agent.create` made. It deletes the secret when it ends
+  for good, keeps it while nobody can tell, and names a failure without a secret in it.
 - `retire` removes the identity only once the gateway rejects its token.
 - The transport refuses cleartext and never follows a redirect.
 
@@ -30,6 +30,7 @@ import importlib.util
 import io
 import json
 import re
+import shlex
 import unittest
 import unittest.mock
 
@@ -79,10 +80,11 @@ class Base(H.Base):
         return pp.finish(W, claim_id, kw.pop("agent", WORKER_AGENT), workspace=self.ws, vault=self.vault, **kw)
 
     def failure(self, claim_id, **kw):
-        """The message of a `finish` that must fail; the pending secret must be gone afterwards."""
+        """The message of a `finish` that must fail; the pending secret is gone afterwards, or kept when nobody can tell."""
         with self.assertRaises(pp.ProvisionError) as e:
             self.finish(claim_id, **kw)
-        self.assertNotIn(CLAIM_KEY, self.vault.store, "the claim secret is deleted on failure")
+        self.assertEqual(CLAIM_KEY in self.vault.store, isinstance(e.exception, (pp.NotCertain, pp.NotStarted))
+                         and "no pending claim secret" not in str(e.exception))
         self.assertClean(str(e.exception))
         return str(e.exception)
 
@@ -212,18 +214,107 @@ class Finish(Base):
         self.vault.set(CLAIM_KEY, "0" * 64)
         self.assertIn("http 410 claim_burned", self.failure(claim))
 
-    def test_a_server_that_gives_no_answer_or_a_5xx_is_asked_again_then_named(self):
-        naps = []
-        self.begin()
-        self.assertEqual(self.failure("apc_X", request=lambda *a, **k: (502, {}, {}), sleep=naps.append),
-                         "the claim was not redeemed: http 502")
-        self.assertEqual(naps, [2, 4])
-        self.begin()
+    def test_a_server_that_gives_no_clear_answer_is_asked_again_and_the_secret_is_kept(self):
+        def raises(e):
+            def request(*a, **k):
+                raise e
+            return request
+        for request, why in ((lambda *a, **k: (502, {}, {}), "http 502"), (lambda *a, **k: (302, {}, {}), "http 302"),
+                             (lambda *a, **k: (403, {}, {}), "http 403"),
+                             (lambda *a, **k: (200, {}, {}), "the redeem answer lacks relay_url, bearer or agent_id"),
+                             (lambda *a, **k: (200, {}, {"agent_id": WORKER_AGENT}), "the redeem answer lacks relay_url, bearer or agent_id"),
+                             (lambda *a, **k: (429, {}, {"code": "slow"}), "http 429 slow"),
+                             (raises(pp.TransportError("TimeoutError")), "no answer (TimeoutError)")):
+            with self.subTest(why):
+                naps, secret = [], self.begin()
+                text = self.failure("apc_X", request=request, sleep=naps.append, lane="alpha-fixture-net")
+                self.assertTrue(text.startswith(f"it is not certain whether the claim was redeemed: {why}. "), text)
+                self.assertIn(f"provision-finish {W} --claim-id apc_X --agent-id {WORKER_AGENT} --lane alpha-fixture-net", text)
+                self.assertIn(f"--workspace {self.ws}", text)
+                self.assertEqual(naps, [2, 4])
+                self.assertIn(CLAIM_KEY, self.vault.store)
+                self.assertNotIn(self.vault.store[CLAIM_KEY], text)
 
-        def down(*a, **k):
-            raise pp.TransportError("ConnectionRefusedError")
-        self.assertEqual(self.failure("apc_X", request=down, sleep=naps.append),
-                         "the claim was not redeemed: no answer (ConnectionRefusedError)")
+    def test_the_printed_command_saves_the_connection(self):
+        """The redeem worked, the check of its token got no answer: the same claim and secret get the same token."""
+        agent, claim, _ = self.claim()
+        text = self.failure(claim, preview=lambda token: {"verified": False, "authenticated": None,
+                                                          "error": "unreachable (resolution)"})
+        self.assertIn("the claim was redeemed, but the gateway didn't say whose token it is", text)
+        self.assertNotIn(WORKER_REF, self.vault.store)
+        argv = shlex.split(text.splitlines()[-1])[1:]
+        args = pool_identity.build_parser().parse_args(argv[1:])
+        self.assertEqual(self.finish(args.claim_id, agent=args.agent_id)["agent_id"], agent)
+        self.assertNotIn(CLAIM_KEY, self.vault.store)
+
+    def test_a_claim_that_was_redeemed_too_long_ago_says_to_start_over(self):
+        """The server repeats its answer for 120 seconds; the message must not promise more."""
+        _, claim, _ = self.claim()
+        unsure = {"verified": False, "authenticated": None, "error": "unreachable (TimeoutError)"}
+        text = self.failure(claim, preview=lambda token: unsure)
+        self.assertIn("for two minutes only", text)
+        self.assertNotIn("five minutes", text)
+        self.backend.sleep(self.backend.RECOLLECT_S + 5)
+        self.assertEqual(self.failure(claim), "the claim was not redeemed: http 409 claim_redeemed (the claim is used up: "
+                                              "retire the agent and create it again)")
+
+    def test_a_token_that_was_accepted_but_not_named_keeps_the_secret(self):
+        agent, claim, _ = self.claim()
+        self.failure(claim, preview=lambda token: {"verified": False, "authenticated": True, "error": None})
+        self.assertEqual(self.finish(claim)["agent_id"], agent)
+
+    def test_what_goes_wrong_before_anything_is_sent_keeps_the_secret(self):
+        agent, claim, secret = self.claim()
+        locked = unittest.mock.patch.object(self.vault, "lookup", side_effect=RuntimeError("locked " + secret))
+        for name, kw, broken in (("a lane nobody has", {"lane": "no-such-lane"}, contextlib.nullcontext()), ("a locked vault", {}, locked),
+                                 ("no agent id", {"agent": "agent-123"}, contextlib.nullcontext())):
+            before = len(self.backend.paths)
+            with self.subTest(name), broken:
+                text = self.failure(claim, **kw)
+                self.assertIn("Nothing was sent", text)
+                self.assertIn("within five minutes of the approval", text)
+                self.assertIn(f"--claim-id {claim}", text.splitlines()[-1])
+                self.assertEqual(len(self.backend.paths), before)
+        self.assertEqual(self.finish(claim)["agent_id"], agent)
+
+    def test_an_unclear_end_never_shows_a_secret(self):
+        for part in ("payload", "bearer"):
+            self.begin()
+            text = self.failure("apc_X", request=lambda *a, **k: (
+                503, {}, {"code": k["payload"]["secret"] if part == "payload" else k["bearer"]}))
+            self.assertIn("http 503 [redacted]", text)
+
+    def test_the_printed_command_keeps_the_flags_it_was_given(self):
+        args = pool_identity.build_parser().parse_args(
+            ["provision-finish", W, "--claim-id", "c", "--agent-id", WORKER_AGENT, "--no-start", "--repo", "/a b", "--logs-dir", "/l"])
+        text = self.failure("apc_X", request=lambda *a, **k: (502, {}, {}), flags=pool_identity._start_flags(args))
+        again = pool_identity.build_parser().parse_args(shlex.split(text.splitlines()[-1])[2:])
+        self.assertEqual((again.no_start, again.repo, again.logs_dir), (True, args.repo, args.logs_dir))
+
+    def test_a_refusal_after_an_unclear_try_keeps_the_secret_unless_the_claim_is_dead(self):
+        for status, code, kept in ((403, "wrong_secret", True), (404, "claim_unknown", True), (410, "claim_burned", False)):
+            with self.subTest(code):
+                self.begin()
+                answers = [pp.TransportError("TimeoutError"), (status, {}, {"code": code})]
+
+                def request(*a, **k):
+                    got = answers.pop(0)
+                    if isinstance(got, Exception):
+                        raise got
+                    return got
+                text = self.failure("apc_X", request=request)
+                self.assertIn(f"http {status} {code}", text)
+                self.assertEqual(CLAIM_KEY in self.vault.store, kept)
+                self.assertEqual("provision-finish" in text, kept)
+
+    def test_a_token_that_could_not_be_saved_is_saved_by_the_printed_command(self):
+        agent, claim, _ = self.claim()
+        with unittest.mock.patch.object(C, "add_worker_identity", side_effect=C.VaultUnavailable("the vault is locked")):
+            text = self.failure(claim)
+        self.assertIn("the claim was redeemed, but its token could not be saved: the vault is locked", text)
+        self.assertEqual(self.finish(claim)["agent_id"], agent)
+
+    def test_a_flaky_answer_is_asked_again(self):
         _, claim, _ = self.claim()
         calls, naps = [], []
 
@@ -250,10 +341,9 @@ class Finish(Base):
         self.assertIn(f"answered for another agent than {WORKER_AGENT}", text)
         self.assertNotIn("b" * 48, text)
 
-    def test_an_answer_that_is_incomplete_or_names_another_gateway_stores_nothing(self):
-        for answer, said in (({"bearer": "b" * 48, "agent_id": WORKER_AGENT}, "lacks relay_url, bearer or agent_id"),
-                             ({"relay_url": "https://evil.example.com", "bearer": "b" * 48,
-                               "agent_id": WORKER_AGENT}, "a gateway that is not the core's")):
+    def test_an_answer_that_names_another_gateway_stores_nothing(self):
+        for answer, said in (({"relay_url": "https://evil.example.com", "bearer": "b" * 48,
+                               "agent_id": WORKER_AGENT}, "a gateway that is not the core's"),):
             self.begin()
             text = self.failure("apc_X", request=lambda *a, **k: (200, {}, answer))
             self.assertIn(said, text)
@@ -279,8 +369,8 @@ class Finish(Base):
 
     def test_a_token_the_gateway_does_not_confirm_is_not_stored_and_the_orphan_is_named(self):
         agent, claim, _ = self.claim()
-        text = self.failure(claim, preview=lambda token: {"verified": False, "error": "unreachable (resolution)"})
-        self.assertIn(f"does not confirm the redeemed token is agent {agent}'s (unreachable (resolution))", text)
+        text = self.failure(claim, preview=lambda token: {"verified": False, "authenticated": False, "error": "auth_rejected"})
+        self.assertIn(f"does not confirm the redeemed token is agent {agent}'s (auth_rejected)", text)
         self.assertIn(f"The claim's agent now has a token nobody holds: retire {agent} and provision again", text)
         self.assertNotIn(WORKER_REF, self.vault.store)
         second, claim, _ = self.claim("second")
@@ -312,18 +402,15 @@ class Finish(Base):
         with unittest.mock.patch.object(C, "add_worker_identity", lambda *a, **k: (row, False)):
             self.assertIn("already had a connection (alpha-fixture-net-7c700e11)", self.failure(claim))
 
-    def test_an_interrupt_during_the_redeem_still_deletes_the_secret(self):
+    def test_an_interrupt_during_the_redeem_keeps_the_secret_and_says_how_to_go_on(self):
         _, claim, _ = self.claim()
 
         def interrupted(*a, **k):
             raise KeyboardInterrupt()
-        with self.assertRaises(KeyboardInterrupt):
+        with self.assertRaisesRegex(KeyboardInterrupt, f"provision-finish {W} --claim-id {claim}"):
             self.finish(claim, request=interrupted)
-        self.assertNotIn(CLAIM_KEY, self.vault.store)
-        self.vault.fail_delete = True
-        self.begin()
-        with self.assertRaises(KeyboardInterrupt):
-            self.finish(claim, request=interrupted)
+        self.assertIn(CLAIM_KEY, self.vault.store)
+        self.assertEqual(self.finish(claim)["agent_id"], WORKER_AGENT)
 
     def test_a_secret_a_later_begin_wrote_is_not_the_one_deleted(self):
         _, claim, first = self.claim()
@@ -333,9 +420,8 @@ class Finish(Base):
             return self.backend.request(method, url, **kw)
         self.finish(claim, request=begun_again)
         self.assertNotIn(self.vault.store[CLAIM_KEY], (first, None), "the newer pending secret is kept")
-        with unittest.mock.patch.object(self.vault, "lookup", side_effect=[first, RuntimeError("locked")]):
-            with self.assertRaises(pp.ProvisionError):
-                self.finish("apc_X", request=lambda *a, **k: (404, {}, {}))
+        with unittest.mock.patch.object(self.vault, "lookup", side_effect=RuntimeError("locked")):
+            pp._forget(W, self.vault, first)
         self.assertNotIn(CLAIM_KEY, self.vault.store, "a vault that cannot say is asked to delete all the same")
 
     def test_an_unexpected_error_and_a_secret_that_cannot_be_deleted_are_both_reported(self):
@@ -346,8 +432,11 @@ class Finish(Base):
         self.vault.fail_delete = True
         with self.assertRaises(pp.ProvisionError) as e:
             self.finish("apc_X", request=boom)
-        self.assertEqual(str(e.exception), "unexpected ValueError; the claim secret could not be deleted from "
-                                           "the vault (RuntimeError)")
+        self.assertRegex(str(e.exception), "(?s)^unexpected ValueError, so it is not certain .* provision-finish ")
+        with self.assertRaises(pp.ProvisionError) as e:
+            self.finish("apc_X", request=lambda *a, **k: (404, {}, {"code": "claim_unknown"}))
+        self.assertEqual(str(e.exception), "the claim was not redeemed: http 404 claim_unknown; the claim secret could "
+                                           "not be deleted from the vault (RuntimeError)")
         self.vault.fail_delete = False
         _, claim, _ = self.claim()
         self.vault.fail_delete = True
@@ -767,7 +856,7 @@ class Verbs(Base):
 class Collected(unittest.TestCase):
     def test_every_test_in_this_file_is_above_the_runner(self):
         source = Path(__file__).read_text()
-        self.assertEqual(len(re.findall(r"^    def test_", source, re.M)), 51)
+        self.assertEqual(len(re.findall(r"^    def test_", source, re.M)), 60)
         self.assertTrue(source.rstrip().endswith("unittest.main()"))
 
 
