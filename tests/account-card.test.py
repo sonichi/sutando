@@ -2254,7 +2254,8 @@ class SelfRunClaudeEdges(SelfRunBase):
         ok, words = self.sg.switch(self.ws, self.cdir, ka)
         self.assertEqual((ok, words), (False, "Couldn't switch to alice@example.com · Acme: this core's folder has no "
                                               "Claude Code sign-in in the Keychain for me to replace, so its sessions "
-                                              "may not read one there. Nothing changed."))
+                                              "may not read one there. Nothing changed. Sign out in the app, then pick "
+                                              "the account."))
         self.assertIsNone(self.item(self.service))
         self.assertEqual((self.cdir / ".claude.json").read_text(), cfg)
 

@@ -55,7 +55,7 @@ _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 def folder(core: "str | os.PathLike", worker_id: str) -> Path:
     """Where `worker_id`'s own folder is, made or not. A sibling of the core's, never inside it."""
-    if not _ID.match(str(worker_id or "")) or ".." in str(worker_id):
+    if not _ID.match(str(worker_id or "")) or ".." in str(worker_id) or worker_id == "core":  # the core's own name
         raise ValueError("not a worker id")
     return worker_folders(core) / str(worker_id)
 

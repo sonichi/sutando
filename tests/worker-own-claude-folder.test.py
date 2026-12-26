@@ -95,7 +95,7 @@ def main() -> int:
     check(read(core / ".claude.json")["oauthAccount"] == {"emailAddress": "core@example.com"}
           and read(core / "settings.json")["model"] == "haiku", "c) nothing of the core's is changed")
 
-    for bad in ("", "../x", "a/b", ".."):
+    for bad in ("", "../x", "a/b", "..", "core"):
         try:
             F.folder(core, bad)
             check(False, f"f) {bad!r} is refused")

@@ -82,6 +82,8 @@ ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
 _PLAIN_FILE = ("This {whose} folder keeps its sign-in in a plain file, which stops its sessions from picking "
                "up a switch, so I can't switch it here. Switch the account in Settings instead.")
+WORKER_LINK = ("This worker's settings file is a link to another one, so I left it alone. Restart the worker to give it a "
+               "file of its own, then try again. Nothing changed.")
 CREDENTIALS_BLOCK, WORKER_CREDENTIALS_BLOCK = (_PLAIN_FILE.format(whose=w) for w in ("core's", "worker's"))
 # Claude Code's own token endpoint and client id (as skills/quota-tracker/scripts/credential-proxy.ts).
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -257,6 +259,11 @@ def blocked(cdir: Path) -> bool:
     return os.path.lexists(cdir / CREDENTIALS_FILE)
 
 
+def _linked(cdir: Path) -> bool:
+    """A worker's folder whose `.claude.json` is a link: the core's, in a folder not refreshed yet. Never written through."""
+    return core_of(cdir) is not None and os.path.islink(cdir / ".claude.json")
+
+
 # ── the other folders a sign-in can be in ─────────────────────────────────────────────────────────
 
 CORE = "core"
@@ -364,11 +371,13 @@ def _owner(accounts: dict, fp: str) -> Optional[str]:
 def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
     """Save `oauth` as `key`'s sign-in (the caller has proven it is), its fingerprint recorded."""
     secret = json.dumps(oauth, separators=(",", ":"), sort_keys=True)
-    if _read(SAVED_SERVICE, key) != secret:
+    same = _read(SAVED_SERVICE, key) == secret
+    if not same:
         _write(SAVED_SERVICE, key, secret)
     fp = _fp(oauth)
     fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
-    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time())}
+    dead = {"dead": True} if same and (accounts.get(key) or {}).get("dead") is True else {}   # still the refused one
+    accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time()), **dead}
     _write_index(ws, accounts)
     forgotten_signins.clear(forgotten_signins.path_of(ws, "claude"), key)
 
@@ -379,7 +388,7 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     refreshes its owner's copy; an unknown one is saved as a new entry, or over the named account's saved
     copy once the profile proves it is that account's (_proven). `add` False makes no new entry: the default
     for a worker's own folder, whose account joins the list only on the owner's word. `newer`: the account's
-    saved copy is a later sign-in than a worker's folder holds, so it is kept and not written over."""
+    saved copy is a later sign-in than the folder holds, so it is kept and not written over."""
     add = core_of(cdir) is None if add is None else add
     acct = _identity(oauth_account(str(cdir)))
     named = account_digest(acct) or ""
@@ -390,7 +399,7 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     fp = _fp(oauth)
     owner = _owner(accounts, fp)
     if owner is not None:
-        newer = core_of(cdir) is not None and accounts[owner]["fps"][-1] != fp
+        newer = accounts[owner]["fps"][-1] != fp
         if not newer:
             _keep(ws, accounts, owner, accounts[owner]["account"], oauth)
         if owner != named:
@@ -510,6 +519,8 @@ def replace(ws: Path, cdir: Optional[Path], key: str, seen: str) -> tuple:
 def _put_identity(cdir: Path, acct: Optional[dict]) -> None:
     """`oauthAccount` in the folder's `.claude.json` (none: taken out), the rest kept, replaced whole in one rename."""
     from local_record import write_text_whole
+    if _linked(cdir):
+        raise ValueError("a link, not this worker's own file")
     path = Path(os.path.realpath(cdir / ".claude.json"))
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -557,6 +568,8 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     own = core_of(cdir) is not None
     if blocked(cdir):
         return False, WORKER_CREDENTIALS_BLOCK if own else CREDENTIALS_BLOCK
+    if _linked(cdir):
+        return False, WORKER_LINK
     other = held_by(ws, cdir, key)
     if other and _key_in(_index(ws), cdir) != key:
         return False, HELD.format(label=label, who=_named(other))
@@ -573,7 +586,8 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         # A signed-out core names no account. One that does, with no item, may have its sign-in elsewhere.
         if before is None and not own and current_key(cdir):
             return False, (f"Couldn't switch to {label}: this core's folder has no Claude Code sign-in in the "
-                           "Keychain for me to replace, so its sessions may not read one there. Nothing changed.")
+                           "Keychain for me to replace, so its sessions may not read one there. Nothing changed. "
+                           "Sign out in the app, then pick the account.")
         base = {} if before is None else _parsed(before)
         if not isinstance(base, dict):
             return False, (f"Couldn't switch to {label}: the folder's current sign-in record is not one I can "
@@ -616,6 +630,10 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     # The checks above may have waited on the network: a sign-in Claude Code refreshed meanwhile is not replaced.
     if not still:
         return False, MOVED.format(label=label)
+    # So may a sign-in made in another folder, which takes no lock.
+    other = held_by(ws, cdir, key)
+    if other and _key_in(_index(ws), cdir) != key:
+        return False, HELD.format(label=label, who=_named(other))
     try:
         _write(service, account, after)
     except Unwritable as e:
@@ -667,6 +685,8 @@ def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
         return False, "That is not a worker's own folder. Nothing changed."
     if blocked(cdir):
         return False, "This worker keeps its sign-in in a plain file, so I can't sign it out here. Nothing changed."
+    if _linked(cdir):
+        return False, WORKER_LINK
     service = keychain_service(str(cdir))
     try:
         with _locked(ws):
@@ -677,11 +697,15 @@ def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
             was = _settle(ws, cdir, before, add=unsaved == "save")
             if _live_blob(cdir) != before:
                 return False, "The sign-in changed while I was saving it, so this worker is still signed in. Try again."
+            named = (cdir / ".claude.json").exists()
+            if named and not isinstance(_parsed((cdir / ".claude.json").read_text(encoding="utf-8")), dict):
+                return False, "This worker's settings file can't be read, so I left it signed in."
             if before is not None:
                 _delete(service, _account_attr(service))
                 if _read(service) is not None:
                     raise KeychainError("it is still there")
-            _put_identity(cdir, None)
+            if named:
+                _put_identity(cdir, None)
     except (KeychainError, OSError, ValueError) as e:
         return False, f"I couldn't confirm that this worker is signed out ({type(e).__name__}). Try again."
     lost = _signed_in(before) and not was["kept"]
@@ -997,10 +1021,11 @@ def _put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str) -> tuple:
         return False, NOT_IN_USE.format(label=label, why="its saved copy changed meanwhile")
     if not start or _mark_of(service, before) != start:
         return False, NOT_IN_USE.format(label=label, why="the core's sign-in changed while you were signing in")
-    base = _parsed(before)
-    if before is None or not isinstance(base, dict):
+    # As in a switch: a signed-out core names no account, and takes one.
+    base = {} if before is None and not current_key(cdir) else _parsed(before)
+    if not isinstance(base, dict):
         return False, NOT_IN_USE.format(label=label, why="this core's folder has no Claude Code sign-in in the "
-                                                          "Keychain I can replace")
+                                                          "Keychain I can replace, so sign out in the app first")
     old = _oauth_of(before)
     try:
         if current_key(cdir) != key and not (old and _owner(_index(ws), _fp(old)) == key):
@@ -1017,7 +1042,8 @@ def _put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str) -> tuple:
     except Unwritable as e:
         return False, NOT_IN_USE.format(label=label, why=f"the sign-in is {e}")
     except KeychainError as e:
-        return False, _undo(service, account, before, NOT_IN_USE.format(label=label, why=f"the write failed ({e})"))
+        return False, _undo(service, account, before, NOT_IN_USE.format(label=label, why=f"the write failed ({e})"),
+                            want)
     was_acct = _identity(oauth_account(str(cdir)))
     if was_acct != entry["account"]:
         try:

@@ -361,6 +361,100 @@ class Held(Folders):
         self.assertEqual((rc, {s["used_by"] for s in out["saved"]}), (0, {None}))
 
 
+class FreshReader(Folders):
+    """What a read of the change by somebody new to it found (each case failed before)."""
+
+    def test_an_account_another_folder_signed_in_to_during_the_check_is_not_taken(self):
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.w1, B, "b")
+        real = cs._healthy
+
+        def slow(want, now):
+            self.live(self.w2, A, "a-new")
+            return real(want, now)
+
+        with mock.patch.object(cs, "_healthy", side_effect=slow):
+            ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertEqual((ok, "worker 22222222" in words), (False, True), words)
+        self.assertEqual(cs.users(self.ws, self.core), {KB: [W1], KA: [W2]})
+
+    def test_a_worker_whose_settings_file_is_a_link_never_changes_the_file_it_points_at(self):
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.core, B, "b")
+        (self.w1 / ".claude.json").unlink()
+        (self.w1 / ".claude.json").symlink_to(self.core / ".claude.json")
+        for call in (lambda: cs.switch(self.ws, self.w1, KA), lambda: cs.sign_out(self.ws, self.w1)):
+            self.assertIn("is a link to another one", self.refused(call))
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"claudeAiOauth": signin("a")}))
+        core = (self.core / ".claude.json").read_bytes()
+        cs.save_current(self.ws, self.w1)
+        self.assertEqual((self.core / ".claude.json").read_bytes(), core)
+
+    def test_a_cores_own_linked_settings_file_is_still_written_through(self):
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.core, B, "b")
+        kept = self.app / "dotfiles.json"
+        (self.core / ".claude.json").rename(kept)
+        (self.core / ".claude.json").symlink_to(kept)
+        self.assertIs(cs.switch(self.ws, self.core, KA)[0], True)
+        self.assertEqual(json.loads(kept.read_text())["oauthAccount"], A)
+
+    def test_a_worker_with_no_settings_file_is_signed_out_and_one_that_cannot_be_read_stays_signed_in(self):
+        self.save(A, "a")
+        self.live(self.w1, A, "a")
+        (self.w1 / ".claude.json").write_text('{"oauthAcc')
+        ok, words = cs.sign_out(self.ws, self.w1)
+        self.assertIs(ok, False)
+        self.assertIn("left it signed in", words)
+        self.assertEqual(self.token(self.w1), signin("a")["accessToken"])
+        (self.w1 / ".claude.json").unlink()
+        self.assertEqual(cs.sign_out(self.ws, self.w1), (True, "Signed this worker out."))
+        self.assertIsNone(self.token(self.w1))
+        self.assertFalse((self.w1 / ".claude.json").exists())
+
+    def test_a_later_sign_in_saved_for_the_cores_account_is_not_written_over_and_reaches_the_core(self):
+        self.save(A, "old")
+        self.live(self.core, A, "old")
+        self.save(A, "new")
+        cs.save_current(self.ws, self.core)
+        self.assertEqual(json.loads(cs._read(cs.SAVED_SERVICE, KA))["accessToken"], signin("new")["accessToken"])
+        self.assertIs(cs.switch(self.ws, self.core, KA)[0], True)
+        self.assertEqual(self.token(self.core), signin("new")["accessToken"])
+
+    def test_a_refused_sign_in_stays_marked_until_another_is_saved(self):
+        same = signin("a")
+        for oauth, dead in ((same, True), (signin("a-new"), None)):
+            cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), same)
+            cs._mark_dead(self.ws, KA)
+            cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), oauth)
+            self.assertEqual(cs._index(self.ws)[KA].get("dead"), dead)
+
+    def test_a_new_sign_in_is_put_in_use_on_a_signed_out_core_but_not_on_one_that_names_an_account(self):
+        self.save(A, "new")
+        fp = cs._fp(signin("new"))
+        (self.core / ".claude.json").write_text(json.dumps({"oauthAccount": B}))
+        words = self.refused(lambda: cs.put_in_use(self.ws, self.core, KA, fp, cs.live_mark(self.core)))
+        self.assertIn("so sign out in the app first", words)
+        (self.core / ".claude.json").write_text("{}")
+
+        def a_login_wins(where, *args):
+            self.live(self.core, B, "b-meanwhile")
+            raise cs.KeychainError("it did not read back")
+
+        with mock.patch.object(cs, "_write", side_effect=a_login_wins):
+            ok, words = cs.put_in_use(self.ws, self.core, KA, fp, cs.live_mark(self.core))
+        self.assertEqual((ok, "left that one in place" in words), (False, True), words)
+        self.assertEqual(self.token(self.core), signin("b-meanwhile")["accessToken"])
+        cs._delete(cs.keychain_service(str(self.core)), cs._account_attr(cs.keychain_service(str(self.core))))
+        (self.core / ".claude.json").write_text("{}")
+        ok, words = cs.put_in_use(self.ws, self.core, KA, fp, cs.live_mark(self.core))
+        self.assertIs(ok, True, words)
+        self.assertEqual(self.token(self.core), signin("new")["accessToken"])
+
+
 class NoWayBack(Folders):
     def test_only_workers_on_that_account_count_and_several_are_counted(self):
         self.save(A, "a")
