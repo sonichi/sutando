@@ -176,6 +176,50 @@ class ControlResultRefusals(unittest.TestCase):
         self.assertEqual([p["body"] for p in self.posts], ["[no-send]"])
         self.assertEqual(kept.read_text(), "{ not json", "never deleted with its text unseen")
 
+    def test_the_rounds_edges_a_cut_a_junk_file_a_command_not_yet_answered(self):
+        folder = rgb._WITHHELD_CONTROL_DIR
+        (folder / "a-junk.json").write_text("{ not json")
+        for n in range(rgb.CONTROL_ROUND_MAX + 3):
+            rgb._queue_review_control_result({"id": f"live-{n:04d}"}, body="words")
+        self.answer = None
+        self.posts.clear()
+        rgb._retry_review_control_results()
+        self.assertEqual(len(self.posts), rgb.CONTROL_ROUND_MAX, "the round tries its cut and no more")
+        rgb._queue_review_control_result({"id": "task-cmd"}, body="done", extra={rgb._OWNER_DM_COMMAND_KEY: "msg-9"})
+        self.posts.clear()
+        with mock.patch.object(rgb, "OWNER_DM_COMMAND_ANSWERED", lambda m: False):
+            self.assertTrue(rgb._post_control_result(rgb._control_result_path("task-cmd")))
+        self.assertEqual(self.posts, [], "a command the host has not marked answered is kept, not posted")
+
+    def test_a_write_that_fails_while_counting_or_holding_is_logged_and_the_record_stays(self):
+        self.answer = refusal(503, {"error": "x"})
+        with mock.patch.object(rgb, "_atomic_private_json", side_effect=OSError(28, "No space")):
+            self.assertFalse(rgb._post_control_result(self.path))
+        self.assertTrue(any("failure not noted" in line for line in self.logs), self.logs)
+        self.assertIn("the owner's words", self.path.read_text())
+        self.answer = refusal(409, {"error": "x", "error_code": "result_room_unknown"})
+        with mock.patch.object(rgb, "_atomic_private_json", side_effect=OSError(28, "No space")):
+            self.assertTrue(rgb._post_control_result(self.path))
+        self.assertTrue(any("hold not saved" in line for line in self.logs), self.logs)
+        self.answer = refusal(409, {"error": "x", "error_code": "result_room_unknown"})
+        rgb._post_control_result(self.path)              # held for real this time
+        with mock.patch.object(rgb, "_atomic_private_json", side_effect=OSError(28, "No space")):
+            rgb._retry_review_control_results()
+        self.assertTrue(any("wait not noted" in line for line in self.logs), self.logs)
+
+    def test_a_mark_whose_close_fails_stays_for_the_next_serve(self):
+        self.answer = refusal(503, {"error": "x"})
+        record = json.loads(self.path.read_text())
+        record["body"] = "[no-send]"
+        record["failing"] = {"first": 1, "last": time.time(), "tried_s": rgb.REPLY_RETRY.window_s + 1}
+        self.path.write_text(json.dumps(record))
+        rgb._post_control_result(self.path)
+        self.answer = refusal(502, {"error": "bad gateway"})
+        with mock.patch.object(rgb, "_handle_hitl_action", lambda t: "click"), \
+                mock.patch.object(rgb, "_hitl_control_body", lambda out: "ignored"):
+            self.serve()
+        self.assertTrue(json.loads(self.path.read_text())["settled"], "the mark stays until the gateway takes it")
+
     def test_marks_and_held_records_do_not_use_up_the_rounds_cut(self):
         folder = rgb._WITHHELD_CONTROL_DIR
         for n in range(rgb.CONTROL_ROUND_MAX + 5):
