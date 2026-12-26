@@ -126,8 +126,8 @@ class OnTmux(unittest.TestCase):
         self.until((self.dir / "up").exists)
         self.until(lambda: ("What do you want" if say.get("menu") else "❯" if rows else "bypass permissions") in self.screen())
 
-    def until(self, true):
-        end = time.time() + 60
+    def until(self, true, within=60):
+        end = time.time() + within
         while not true():
             if time.time() > end:
                 state = sorted((self.dir / "ws/state").glob("*")) + sorted((self.dir / "ws/state").glob(".send*"))
