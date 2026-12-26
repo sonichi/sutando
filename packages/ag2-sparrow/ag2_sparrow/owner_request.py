@@ -33,6 +33,7 @@ NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them 
 NOT_FOUND = "I couldn't look up what this is about"
 NO_CHAT = "I couldn't find a chat with them"
 NOT_SHOWN = "I can't show them clearly enough what this is about"
+FORMATS = "this server might show the message in the room differently from the card"
 LIMITS = {"day": "I can't put another question from you to my owner today.",
           "sender": "I'm still waiting for my owner's answer to your last request, so I haven't asked about this one.",
           "all": "I can't put this to my owner right now. Please ask again later."}
@@ -224,6 +225,8 @@ def renewed(call: agent_actions.Client, host: owner_question.Host, tid: str, rec
     stand is asked again with its own words. NotAsked when no card can name the thing any more."""
     try:
         seen = owner_target.read(call, record["act"], record["agent"], record["owner"], record.get("bound"))
+        if record["act"]["do"] == "send" and not owner_target.sends_as_written(call, seen.bound["room"]):
+            raise owner_question.NotAsked(FORMATS)
     except (owner_target.Gone, owner_target.Unreadable) as e:
         raise owner_question.NotAsked(NOT_FOUND, str(e)) from None
     except owner_target.Unfit as e:

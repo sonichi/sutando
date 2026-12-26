@@ -236,7 +236,7 @@ class _Pass:
     def _do(self) -> dict:
         """The one place that calls. After a stop only `_after_stop` leads here, once it saw that nothing was done."""
         if not self.stopped:
-            arguments = {"body": self.act["text"]} if self.act["do"] == "send" else {
+            arguments = {"body": self.act["text"], "plain": True} if self.act["do"] == "send" else {
                 "kind": self.act["page"], **({"title": self.act["new_name"]} if self.act["do"] == "rename" else {})}
             self._write(state="doing", first={
                 "operation_id": f"{self.record['operation_id']}-act", "arguments": arguments, "room": self.record["bound"]["room"],

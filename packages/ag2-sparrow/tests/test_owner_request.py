@@ -72,13 +72,14 @@ def refused_by_the_real_server(name, a):
     some = text(1, 10 ** 6)
     call = {"action": some, "arguments": lambda v: isinstance(v, dict), "room_id": some}
     tools = {"ag2.whoami": {}, "agent.setup.steps": {}, "room.list": {"limit": number(1, 50), "cursor": some}, "room.inspect": {"room_id": some},
+             "room.actions.describe": {"action": some, "room_id": some},
              "operation.inspect": {"operation_id": some}, "room.action.read": call,
              **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {**call, "operation_id": text(1, 256, r"[!-~]+")})}
     options = [{"id": text(1, 64, r"[A-Za-z0-9][A-Za-z0-9_.-]*"), "label": text(1, 120)}]
     actions = {"room.members.list": {}, "room.member_access.read": {}, "room.commons.pages.list": {},
                "room.commons.pages.read": {"kind": text(1, 20, kind), "max_bytes": number(1024, 262144)},
                "room.context.read": {"limit": number(1, 1000), "before": some}, "room.question.inspect": {"question_id": text(1, 128)},
-               "room.commons.pages.remove": {"kind": text(1, 20, listed)}, "room.message.send": {"body": some},
+               "room.commons.pages.remove": {"kind": text(1, 20, listed)}, "room.message.send": {"body": some, "plain": lambda v: isinstance(v, bool)},
                "room.commons.pages.rename": {"kind": text(1, 20, listed), "title": text(1, 80)},
                "room.question.ask": {"prompt": text(1, 2000), "options": lambda v: len(v) <= 10 and all(not wrong(o, options[0]) for o in v),
                                      "target_members": lambda v: 1 <= len(v) <= 20, "allow_free_text": lambda v: isinstance(v, bool),
@@ -89,7 +90,7 @@ def refused_by_the_real_server(name, a):
         return next((k for k, v in given.items() if k not in rules or not rules[k](v)), "")
     if name not in tools:
         return name
-    return wrong(a, tools[name]) or ("action" in a and (a["action"] not in actions and a["action"] or wrong(a["arguments"], actions[a["action"]])))
+    return wrong(a, tools[name]) or ("action" in a and (a["action"] not in actions and a["action"] or wrong(a.get("arguments", {}), actions[a["action"]])))
 
 
 class World(Base):
@@ -113,7 +114,7 @@ class World(Base):
         self.messages = []                          # (room, sender, body, server time)
         self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
-        self.no_pages = False
+        self.no_pages, self.knows_plain = False, True
         self.old, self.space.tool = self.space.tool, self.tool
         self.waiting, self.wrong_calls = [], wrong = [], []
         self.addCleanup(lambda: self.assertEqual(wrong, []))
@@ -176,6 +177,9 @@ class World(Base):
             held = self.held_ops.get(a["operation_id"])
             return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
+        if name == "room.actions.describe":
+            known = {"body": {"type": "string"}, **({"plain": {"type": "boolean"}} if self.knows_plain else {})}
+            return True, {"action": action, "input_schema": {"type": "object", "properties": known}}
         if self.no_pages and action == "room.commons.pages.list":
             return False, {"code": "FORBIDDEN"}
         if name == "room.action.read" and action != "room.question.inspect":
@@ -204,6 +208,8 @@ class World(Base):
 
     def write(self, action, room, args, op):
         self.sent_calls.append((action, room, args, op))
+        if "plain" in args and not self.knows_plain:
+            return False, {"code": "INVALID_INPUT"}
         if self.refuse:
             return False, {"code": self.refuse}
         if self.hold_it:
@@ -303,7 +309,7 @@ class World(Base):
 
     def one(self, do="remove"):
         action = act.ACTIONS[do]
-        where, args = (TEAM, {"body": TEXT}) if do == "send" else (ROOM, {"kind": PAGE, **({"title": "Notes 2026"} if do == "rename" else {})})
+        where, args = (TEAM, {"body": TEXT, "plain": True}) if do == "send" else (ROOM, {"kind": PAGE, **({"title": "Notes 2026"} if do == "rename" else {})})
         self.assertEqual(self.done, [(action, where, args)])
 
 
@@ -778,7 +784,7 @@ class AfterTheYes(World):
             self.assertIn("> why: we are late", self.card()[0])
             self.yes()
             self.passes()
-            self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+            self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
 
     def test_16_the_direct_chat(self):
         words = block("send", to=f"person {PAT}")
@@ -1052,7 +1058,7 @@ class TheCard(World):
                     self.assertIn(f"> {text}", self.card()[0])
                     self.yes()
                     self.passes()
-                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
                 else:
                     self.assertEqual((self.space.asks(), got.asked), ([], False))
                     unseen = "matrix" not in text and "@" not in text and "](" not in text
@@ -1156,7 +1162,7 @@ class TheCard(World):
                 if fine:
                     self.yes()
                     self.passes()
-                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text, "plain": True})])
             self.doCleanups()
             self.setUp()
 
@@ -1184,6 +1190,61 @@ class TheCard(World):
             self.setUp()
         self.assertIn("spaces at the end of a line", self.ask(block("send", text="Lunch at noon?  \nYes")).line)
 
+    def test_the_text_goes_out_marked_as_written(self):
+        for text in (TEXT, "24. December", "- 5 degrees", "Pay ||not|| today", "**now** _x_", "a    b\n  c", "a\n\n\n\nb"):
+            with self.subTest(text):
+                self.ask(block("send", text=text))
+                self.assertEqual(self.space.posted and req.message_on(self.cards()[0]["prompt"]), text)
+                self.yes()
+                self.passes()
+                self.assertEqual(self.sent_calls[0][2], {"body": text, "plain": True})
+                self.to_lin(SAID["send"])
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_server_that_can_only_format_gets_no_card_and_no_message(self):
+        self.knows_plain = False
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks(), self.sent_calls), (False, [], []))
+        self.assertIn(f"I couldn't ask them: {req.FORMATS}. Please ask them directly.", got.line)
+        for do in ("remove", "rename"):
+            self.doCleanups()
+            self.setUp()
+            self.knows_plain = False
+            self.assertTrue(self.ask(block(do)).asked, "only a message is formatted")
+
+    def test_a_server_that_forgot_it_after_the_yes_sends_nothing(self):
+        self.ask(block("send"))
+        self.yes()
+        self.knows_plain = False
+        self.passes(3)
+        self.assertEqual((self.done, len(self.sent_calls)), ([], 1))
+        self.to_lin(act.REFUSED)
+
+    def test_no_card_when_the_server_does_not_say_what_it_takes(self):
+        old, self.space.tool = self.space.tool, lambda name, a: (True, {"action": "x"}) if name == "room.actions.describe" else old(name, a)
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks()), (False, []))
+        self.assertIn(req.FORMATS, got.line)
+
+    def test_no_card_while_the_server_cannot_be_asked_what_it_takes(self):
+        def answering(code):
+            old = self.space.tool
+            self.space.tool = lambda name, a: (False, {"code": code}) if name == "room.actions.describe" else old(name, a)
+            return old
+        answering("FORBIDDEN")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks()), (False, []))
+        self.assertIn(req.NOT_FOUND, got.line)
+        self.doCleanups()
+        self.setUp()
+        real = answering("UPSTREAM_UNAVAILABLE")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, got.line, self.space.asks()), (True, req.LATER, []))
+        self.space.tool = real
+        self.later()
+        self.assertEqual(len(self.cards()), 1, "asked once the server answers again")
+
     def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
         for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
             with self.subTest(text):
@@ -1192,7 +1253,7 @@ class TheCard(World):
                 self.assertEqual((got.asked, req.message_on(self.cards()[0]["prompt"])), (True, sent))
                 self.yes()
                 self.passes()
-                self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": sent})])
+                self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": sent, "plain": True})])
             self.doCleanups()
             self.setUp()
         with mock.patch.object(req, "_quoted", lambda lines: ["> Something else"]):
@@ -1276,7 +1337,7 @@ class TheCard(World):
         self.assertEqual(self.card()[0][5:10], ["The message:", "> Agenda:", "> to: all of you", "> why: we are late", ">"])
         self.yes()
         self.passes()
-        self.assertEqual(self.done[0][2], {"body": text})
+        self.assertEqual(self.done[0][2], {"body": text, "plain": True})
 
     def test_hatch_offers_the_yes_of_an_act_to_no_worker(self):
         self.ask()
