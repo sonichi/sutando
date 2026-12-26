@@ -371,7 +371,7 @@ class EveryRefusalNamesItsReason(TaskCase):
         self.addCleanup(_gateway.set_task_file, None)
         seen = []
         with mock.patch.object(room_ops._say, "say", lambda *a, **k: seen.append(_gateway._TASK_FILE) or {"ok": True}), \
-                mock.patch.object(room_ops, "_record_say", lambda res: None), \
+                mock.patch.object(room_ops, "_record", lambda command, res: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             room_ops._run(["say", ROOM, "hi", "--task-file", str(core)])
         self.assertEqual(seen, [str(core)])

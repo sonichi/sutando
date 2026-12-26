@@ -1327,7 +1327,8 @@ def main() -> int:
         # Per-target boundary: a raise here would drop every remaining target
         # AND skip the return, so the caller sees no asks and no failure code.
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})   # an ask is no turn's answer
         except subprocess.TimeoutExpired:
             outcome(t, False, "", None, "unknown")
             unknown(t, ix, "room_ops exceeded the 60s timeout", sent_at)

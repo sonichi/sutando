@@ -71,7 +71,8 @@ def room_ops_call(runner, room_ops, *args, timeout: float = ROOM_OPS_TIMEOUT) ->
     """One room_ops.py call; it exits 0 even on ok:false, so the JSON decides."""
     try:
         out = runner([sys.executable, str(room_ops), *args], capture_output=True, text=True,
-                     timeout=max(1.0, min(ROOM_OPS_TIMEOUT, timeout)))
+                     timeout=max(1.0, min(ROOM_OPS_TIMEOUT, timeout)),
+                     env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})     # a request is no turn's answer
     except subprocess.TimeoutExpired as exc:
         raise MaybePosted(f"room_ops {args[0]} timed out after {exc.timeout:.0f}s") from None
     try:

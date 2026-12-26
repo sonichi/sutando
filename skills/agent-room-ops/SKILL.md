@@ -285,6 +285,9 @@ A `send` can also be `held`: it waits for an approval in s.space and runs once i
 `say`, `mention` and `events emit` already sent an unknown one again under its key, where the server knows keys.
 With `--strict` (before the subcommand), `unknown` exits 3 and the other two 1; without it every one exits 0.
 
+A turn that ends while a message of its own is `unknown` is reminded once to look for it, never told to reply. When it
+is in the room, say so with `python3 src/turn_ledger.py no-send "it arrived"`, or make the task's result `[REPLIED]`.
+
 `grant` makes a room **authoritative** (design-response-policy-v0.2 / #429): it writes
 the room's `space.ag2.policy` state event so its `authoritative`/`tiers`/`default_tier`
 GRANT access — the room admits (and tiers) a sender an agent's local `allowFrom` would
@@ -482,6 +485,7 @@ agent-room-ops/
 | --- | --- |
 | `GATEWAY_URL` (aliases: `RELAY_URL` / `REMOTE_TASK_URL`) | gateway base |
 | `GATEWAY_TOKEN` (aliases: `RELAY_TOKEN` / `REMOTE_TASK_TOKEN`) | gateway bearer; also accepts the combined `"https://gateway\|secret"` onboarding form |
+| `ROOM_OPS_NO_LEDGER` | set by a program that posts for its own purpose (a reminder, a review ask), so that its post isn't taken for the turn's answer; never set it for a message of your own |
 | `AGENT_MXID` | the agent identity (gateway resolves membership) |
 | `ROOM_OPS_GATE` | optional client gate JSON (defense-in-depth) |
 | `ROOM_MEDIA_INBOX` | where fetched media is written |

@@ -41,7 +41,8 @@ class RoomCliTransport:
     def _call(self, *args) -> dict:
         argv = [sys.executable, self.cli, *args]
         try:
-            p = self._run(argv, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
+            p = self._run(argv, capture_output=True, text=True, timeout=CLI_TIMEOUT_S,
+                          env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})    # a consult is no turn's answer
         except (OSError, subprocess.TimeoutExpired) as e:
             return {"ok": False, "reason": f"room transport failed: {e}"}
         try:

@@ -667,6 +667,14 @@ def main() -> int:
         test_a_dry_run_spends_no_reminder,
         test_an_unrecognised_stop_never_blocks,
         test_a_payload_read_that_times_out_still_gates,
+        test_a_message_that_may_have_arrived_gets_a_reminder_of_its_own,
+        test_what_settles_a_message_that_may_have_arrived,
+        test_an_unclear_message_is_nobody_elses,
+        test_the_words_for_each_command,
+        test_a_waiting_task_names_the_message_that_may_have_answered_it,
+        test_a_worker_whose_turns_are_never_marked_sees_this_turns_only,
+        test_every_sending_command_writes_the_ledger_and_a_program_does_not,
+        test_the_programs_that_post_say_so,
     ):
         print(f"{fn.__name__}:")
         fn()
@@ -816,7 +824,7 @@ def test_bookkeeping_never_raises_into_the_send_path() -> None:
 
 
 def test_record_say_contract_in_process() -> None:
-    """`_record_say`'s own contract, called directly.
+    """`_record`'s own contract, called directly.
 
     The sibling test drives the real dispatch in a SUBPROCESS, which is the right
     shape for the wiring but invisible to coverage run in this process — the added
@@ -836,15 +844,15 @@ def test_record_say_contract_in_process() -> None:
         assert turn_ledger.ledger_path().resolve() == (
             ws / "state" / turn_ledger.LEDGER_NAME).resolve(), "unpinned — would write live"
         try:
-            room_ops._record_say({"ok": True, "room_id": "!confirmed:ag2.space",
+            room_ops._record("say", {"ok": True, "room_id": "!confirmed:ag2.space",
                                   "event_id": "$evt"})
-            room_ops._record_say({"ok": True, "room_id": "!unconfirmed:ag2.space",
+            room_ops._record("say", {"ok": True, "room_id": "!unconfirmed:ag2.space",
                                   "event_id": None})
-            room_ops._record_say({"ok": False, "room_id": "!unknown:ag2.space", "state": "unknown"})
+            room_ops._record("say", {"ok": False, "room_id": "!unknown:ag2.space", "state": "unknown"})
             for state in ("refused", "not_sent"):
-                room_ops._record_say({"ok": False, "room_id": "!refused:ag2.space", "state": state})
-            room_ops._record_say(None)
-            room_ops._record_say("not a dict")
+                room_ops._record("say", {"ok": False, "room_id": "!refused:ag2.space", "state": state})
+            room_ops._record("say", None)
+            room_ops._record("say", "not a dict")
         finally:
             os.environ.pop("SUTANDO_WORKSPACE", None)
             os.environ.pop("SUTANDO_TEST_MODE", None)
@@ -864,7 +872,7 @@ def test_record_say_contract_in_process() -> None:
             with mock.patch.object(turn_ledger, "record_send",
                                    side_effect=RuntimeError("ledger exploded")), \
                  mock.patch.dict(sys.modules, {"turn_ledger": turn_ledger}):
-                room_ops._record_say({"ok": True, "room_id": "!boom:ag2.space",
+                room_ops._record("say", {"ok": True, "room_id": "!boom:ag2.space",
                                       "event_id": "$e"})
             check("a raising ledger does not break the send path", True, "")
         finally:
@@ -880,6 +888,159 @@ def test_record_say_contract_in_process() -> None:
               "!unconfirmed:ag2.space" in targets, repr(targets))
         check("a refused say records nothing", "!refused:ag2.space" not in targets, repr(targets))
         check("a non-dict result is ignored rather than raising", True, "")
+
+
+ROOM_A, ROOM_B = "!a:ag2.space", "!b:ag2.space"
+
+
+def _unsure(ws, session="S1", target=ROOM_A, command="say", again="--key say:1", age=0.0) -> None:
+    with mock.patch.object(turn_ledger.time, "time", return_value=time.time() - age):
+        turn_ledger.record_send("room", target, ws, session, command=command, unknown=True, again=again)
+
+
+@contextlib.contextmanager
+def _turn(*sessions, ago=600.0):
+    """A workspace in which each of `sessions` began its turn `ago` seconds ago."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = _workspace(tmp)
+        with mock.patch.object(turn_ledger.time, "time", return_value=time.time() - ago):
+            for s in sessions:
+                turn_ledger.mark_stop(ws, s)
+        yield ws
+
+
+def test_a_message_that_may_have_arrived_gets_a_reminder_of_its_own() -> None:
+    for age in (0.0, 300.0):
+        with _turn("S1") as ws:
+            _unsure(ws, age=age)
+            why = turn_ledger.stop_gate(ws, "S1") or ""
+            check(f"{age:.0f} s old: it is named, with its key", "may have arrived" in why and "`--key say:1`" in why, why)
+            check(f"{age:.0f} s old: and nothing says reply", "Reply" not in why and "without a message" not in why, why)
+            check(f"{age:.0f} s old: it says how to end the matter", "no-send" in why, why)
+            check(f"{age:.0f} s old: one reminder, then the turn ends", turn_ledger.stop_gate(ws, "S1") is None)
+
+
+def test_what_settles_a_message_that_may_have_arrived() -> None:
+    def result(ws):
+        (ws / "results" / "task-1.txt").write_text("done")
+    settles = {
+        "the same session's send into the same room": (True, lambda ws: turn_ledger.record_send("room", ROOM_A, ws, "S1")),
+        "its later no-send": (True, lambda ws: turn_ledger.record_no_send("it arrived", ws, "S1")),
+        "its send into another room": (False, lambda ws: turn_ledger.record_send("room", ROOM_B, ws, "S1")),
+        "another session's send into the room": (False, lambda ws: turn_ledger.record_send("room", ROOM_A, ws, "S2")),
+        "a send without a session": (False, lambda ws: turn_ledger.record_send("room", ROOM_A, ws)),
+        "a result file": (False, result),
+        "the connector's Action": (False, _proxy_room_action),
+    }
+    for name, (settled, act) in settles.items():
+        with _turn("S1") as ws:
+            _unsure(ws, age=1.0)
+            act(ws)
+            why = turn_ledger.stop_gate(ws, "S1")
+            check(f"{name}: {'settles it' if settled else 'does not'}", (why is None) == settled, repr(why))
+    with _turn("S1") as ws:
+        with mock.patch.object(turn_ledger.time, "time", return_value=time.time() - 5):
+            turn_ledger.record_no_send("nothing to say", ws, "S1")
+        _unsure(ws)
+        check("a no-send from before it does not", "may have arrived" in (turn_ledger.stop_gate(ws, "S1") or ""))
+    with _turn("S1") as ws:
+        _unsure(ws, age=2.0)
+        _unsure(ws, target=ROOM_B, again="--key say:2", age=1.0)
+        _unsure(ws, again="--key say:3")
+        why = turn_ledger.stop_gate(ws, "S1") or ""
+        check("two rooms: the newest of each is named", "say:3" in why and "say:2" in why and "say:1" not in why, why)
+
+
+def test_an_unclear_message_is_nobody_elses() -> None:
+    for writer in ("S1", None):
+        with _turn("S1", "S2") as ws:
+            _unsure(ws, session=writer)
+            why = turn_ledger.stop_gate(ws, "S2") or ""
+            check(f"written by {writer}: another session hears nothing of it", "may have arrived" not in why, why)
+            check(f"written by {writer}: nor does it count as that session's message", "Reply" in why, why)
+    with _turn(None) as ws:
+        _unsure(ws, session=None)
+        check("without any session it is the caller's own", "may have arrived" in (turn_ledger.stop_gate(ws) or ""))
+
+
+def test_the_words_for_each_command() -> None:
+    entry = {"ts": time.time(), "target": ROOM_A}
+    for command, again, says, never in (
+            ("say", "--key say:1", ["`--key say:1`", "read '" + ROOM_A], "--operation-id"),
+            ("send", "--operation-id ro-1", ["`--operation-id ro-1`"], "--key"),
+            ("send", "", ["only if it is not, send it again"], "same command again"),
+            ("action execute", "--operation-id ro-2", ["action operation '" + ROOM_A + "' ro-2"], "--key")):
+        words = turn_ledger.unknown_words({**entry, "command": command, "again": again})
+        check(f"{command} {again or 'without a key'}", all(s in words for s in says) and never not in words, words)
+
+
+def test_a_waiting_task_names_the_message_that_may_have_answered_it() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = _workspace(tmp)
+        turn_ledger.mark_stop(ws)
+        (ws / "tasks" / "task-1.txt").write_text("id: task-1\ntask: hi\n")
+        plain = _hook(ws)
+        turn_ledger.record_send("room", ROOM_A, ws, command="say", unknown=True, again="--key say:1")
+        why = _hook(ws).get("reason", "")
+        check("without one the task text is as before", "may have arrived" not in plain.get("reason", ""), repr(plain))
+        check("the task is still named", "task-1.txt" in why, why)
+        check("and what to do about the message", "may have arrived" in why and "`[REPLIED]`" in why and "--key say:1" in why, why)
+
+
+def test_a_worker_whose_turns_are_never_marked_sees_this_turns_only() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = _workspace(tmp)
+        _unsure(ws, age=600.0)
+        turn_ledger.begin_turn(ws, "S1")
+        check("one from an earlier turn is not named again", turn_ledger.open_unknowns(ws, "S1") == [])
+        _unsure(ws, again="--key say:9")
+        check("this turn's is", [e["again"] for e in turn_ledger.open_unknowns(ws, "S1")] == ["--key say:9"])
+
+
+def test_every_sending_command_writes_the_ledger_and_a_program_does_not() -> None:
+    room_ops_dir = str(REPO / "skills" / "agent-room-ops")
+    if room_ops_dir not in sys.path:
+        sys.path.insert(0, room_ops_dir)
+    import room_ops  # noqa: PLC0415
+    done, unknown = {"ok": True, "state": "done"}, {"ok": False, "state": "unknown"}
+    act = {"verb": "execute", "action": "room.message.send", "operation_id": "ro-1"}
+    cases = (
+        (["say", ROOM_A, "hi"], room_ops._say, "say", {**done}, ("say", None, None)),
+        (["mention", "@p:x", "hi", ROOM_A], room_ops._mention, "mention", {**done}, ("mention", None, None)),
+        (["mention", "@p:x", "hi", ROOM_A], room_ops._mention, "mention", {**unknown, "again": "same key: mention:1"},
+         ("mention", "unknown", "--key mention:1")),
+        (["send", ROOM_A, "/x.png"], room_ops._media, "send_media", {**unknown, "again": "same key: --operation-id ro-2"},
+         ("send", "unknown", "--operation-id ro-2")),
+        (["send", ROOM_A, "/x.png"], room_ops._media, "send_media", {**unknown, "again": "look first: `read` the room"},
+         ("send", "unknown", "")),
+        (["action", "execute", ROOM_A, "room.message.send", "--no-task"], room_ops._action, "run", {**done, **act},
+         ("action execute", None, None)),
+        (["action", "execute", ROOM_A, "room.message.send", "--no-task"], room_ops._action, "run", {**unknown, **act},
+         ("action execute", "unknown", "--operation-id ro-1")),
+        (["action", "execute", ROOM_A, "room.message.react", "--no-task"], room_ops._action, "run",
+         {**done, **act, "action": "room.message.react"}, None),
+        (["action", "read", ROOM_A, "room.pages.read"], room_ops._action, "run", {**done, "verb": "read"}, None),
+        (["action", "execute", ROOM_A, "room.message.send", "--no-task"], room_ops._action, "run",
+         {**act, "ok": False, "state": "held"}, None),
+        (["mention", "@p:x", "hi", ROOM_A], room_ops._mention, "mention", {"ok": False, "state": "refused"}, None),
+    )
+    for argv, module, name, answer, want in cases:
+        for program in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                ws = _workspace(tmp)
+                env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(ws), **({"ROOM_OPS_NO_LEDGER": "1"} if program else {})}
+                with mock.patch.dict(os.environ, env), mock.patch.object(module, name, return_value={"room_id": ROOM_A, **answer}):
+                    room_ops._main(argv)
+                got = [(e.get("command"), e.get("state"), e.get("again")) for e in turn_ledger.read_entries(ws)]
+            check(f"{' '.join(argv[:2])} {answer['state']}{' by a program' if program else ''}",
+                  got == ([want] if want and not program else []), repr(got))
+
+
+def test_the_programs_that_post_say_so() -> None:
+    for name in ("skills/commitments/scripts/commitments_triggers.py", "skills/collaboration-intelligence/scripts/notify_reviewers.py",
+                 "skills/collaboration-intelligence/scripts/pr_opener.py", "skills/owner-agent-consult/scripts/consult.py",
+                 "skills/worker-pool/scripts/pool_handoff.py", "skills/image-generation/scripts/room_agent.py"):
+        check(name, '"ROOM_OPS_NO_LEDGER": "1"' in (REPO / name).read_text())
 
 
 def test_one_reminder_per_turn_not_a_standing_refusal() -> None:

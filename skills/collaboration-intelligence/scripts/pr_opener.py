@@ -537,7 +537,8 @@ def _post(argv: list) -> "tuple[str, str]":
     """(confirmed, event id), (unconfirmed, why), (not_sent, why) when room_ops proves nothing was
     posted, else (unknown, why)."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "ROOM_OPS_NO_LEDGER": "1"})   # this post is no turn's answer
     except OSError as e:
         return NOT_SENT, f"room_ops did not start: {str(e)[:150]}"
     except subprocess.TimeoutExpired:

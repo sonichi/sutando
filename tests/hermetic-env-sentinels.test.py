@@ -29,7 +29,7 @@ from unittest import mock
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
 from _helpers.credential_scope import selector_names
 
-isolate_os_environ()
+isolate_os_environ(ROOM_OPS_NO_LEDGER="1")
 
 REPO = Path(__file__).resolve().parents[1]
 AUDIT = REPO / "tests" / "_helpers" / "sentinel_audit.py"
