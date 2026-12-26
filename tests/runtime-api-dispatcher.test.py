@@ -27,7 +27,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src" / "runtime-api"))
 
-from dispatcher import RuntimeDispatcher, _fingerprint, GOVERNED_ACTIONS  # noqa: E402
+from dispatcher import EffectUnknown, RuntimeDispatcher, _fingerprint, GOVERNED_ACTIONS  # noqa: E402
 from request_store import RequestStore  # noqa: E402
 from ha_adapter import HumanActionAdapter, ha_action_id  # noqa: E402
 from protocol import ProtocolError  # noqa: E402
@@ -300,6 +300,17 @@ check("fingerprint ignores key order",
                     "action": "message.send"}) == fp_a)
 
 print("── executor results ──")
+
+
+def unsure_exec(params):
+    raise EffectUnknown("send not confirmed: no answer")
+
+
+d, store, ha, _ = fresh(executors={"safe.op": unsure_exec})
+got = run(d.handle("capability.execute", {"action": "safe.op"}))
+check("an effect nobody can tell is failed with outcome unknown, and no `executed` flag",
+      got["status"] == "failed" and got["result"] == {"outcome": "unknown", "error": "send not confirmed: no answer"}, str(got))
+
 d, store, ha, _ = fresh(executors={})
 # Contract: an unknown executor RECORDS and RETURNS a failed result — it does
 # not raise. The durable row must carry the failure, not stay pending.

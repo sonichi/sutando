@@ -103,13 +103,16 @@ def task_progress(url):
 def cron_notify(url):
     client = load("skills/schedule-crons/cron-notify.py")
     with mock.patch.object(client, "_load_gateway", lambda *_a: (url, TOKEN)):
-        return client._post_to_room(ROOM, "hello")
+        got = client._post_to_room(ROOM, "hello")
+    print(got.words())
+    return got.done
 
 
 def cron_room(url):
-    status, answer = load("skills/schedule-crons/ensure-cron-room.py").call(url, TOKEN, {})
-    print(status, answer)
-    return status == 200
+    entry = {"name": "digest", "room": "auto"}
+    status, detail = load("skills/schedule-crons/ensure-cron-room.py").ensure_one(url, TOKEN, "@o:example.org", entry, False)
+    print(status, detail)
+    return status == "created"
 
 
 def bee(url):
@@ -204,7 +207,7 @@ class CallersTest(unittest.TestCase):
                 self.assertEqual(self.ask(caller, 301, "https://localhost/v1/room"), (False, 1, []))
                 self.assertIn("starts with http://, set it to https://", self.said)
 
-    def test_a_health_alert_that_was_redirected_is_tried_again(self):
+    def test_a_health_alert_that_was_redirected_is_sent_once_more_and_then_not_again(self):
         client = load("src/health-check.py")
         checks = [{"name": "core", "status": "down", "detail": "not running"}]
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(client, "_gateway_owner_room", lambda: ROOM), \
@@ -212,9 +215,9 @@ class CallersTest(unittest.TestCase):
             def run(_url):
                 return client.notify_gateway_for_failures(checks, state_file=Path(folder, "last.json"))
             self.assertEqual(self.ask(run, 302, "/there"), (False, 1, []))
-            self.assertIn("was not sent, the next run tries again", self.said)
-            self.assertEqual(self.ask(run, 200, "")[:2], (True, 1))
-            self.assertEqual(self.ask(run, 200, "")[:2], (True, 0), "it arrived: not sent again")
+            self.assertIn("not certain whether it arrived", self.said)
+            self.assertEqual(self.ask(run, 302, "/there")[:2], (True, 1))
+            self.assertEqual(self.ask(run, 302, "/there")[:2], (True, 0), "a redirect that stays never makes it endless")
 
     def test_a_redirected_report_is_posted_again_never_read(self):
         for code, asked in ((301, 2), (302, 2), (303, 1), (307, 2), (308, 2)):

@@ -149,6 +149,9 @@ class TestGatewayNotify(unittest.TestCase):
         class FakeResp:
             status = 200
 
+            def read(self_):
+                return b'{"event_id": "$e"}'
+
             def __enter__(self_):
                 return self_
 
@@ -183,9 +186,20 @@ class TestGatewayNotify(unittest.TestCase):
 
         u.urlopen = boom
         try:
-            self.assertFalse(self.hc._default_gateway_sender("x"))
+            self.assertIsNone(self.hc._default_gateway_sender("x"), "nobody knows: not True, and not a plain False")
         finally:
             u.urlopen = orig
+
+    def test_an_alert_that_may_have_arrived_is_sent_once_more_and_then_not_again(self):
+        checks, state = [{"name": "core", "status": "down", "detail": "gone"}], self.root / "last.json"
+        for later in (None, True):
+            with self.subTest(second_send=later):
+                state.unlink(missing_ok=True)
+                sent, answers = [], [None, later]
+                runs = [self.hc.notify_gateway_for_failures(
+                    checks, state_file=state, sender=lambda text: sent.append(text) or answers.pop(0)) for _ in range(4)]
+                self.assertEqual(runs, [False, True, True, True], "the Mac notification shows after the first")
+                self.assertEqual([t.startswith("You may have read this already") for t in sent], [False, True])
 
     def test_uses_default_state_file(self):
         # state_file omitted -> defaults under WORKSPACE_DIR/state; still sends once.

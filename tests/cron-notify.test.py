@@ -25,6 +25,10 @@ spec.loader.exec_module(cn)
 FAILURES = []
 
 
+SENT = cn.write_outcome.Outcome("done", "", {"event_id": "$evt"})
+UNSURE = cn.write_outcome.Outcome("unknown", "HTTP 502")
+
+
 def check(name, cond, extra=""):
     if cond:
         print(f"  ok  {name}")
@@ -140,10 +144,11 @@ def main() -> int:
 
         env.write_text("AG2_REMOTE_TOKEN=https://x.example/relay|sekret\n")
         resp = um.MagicMock()
+        resp.__enter__.return_value = resp
         resp.read.return_value = json.dumps({"event_id": "$evt"}).encode()
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
              um.patch("same_host_open.urlopen", return_value=resp) as uo:
-            eid = cn._post_to_room("!r:x", "hello", str(env))
+            eid = cn._post_to_room("!r:x", "hello", str(env)).answer.get("event_id")
             check("_post_to_room returns event_id on 200", eid == "$evt", eid)
             req = uo.call_args[0][0]
             check("_post_to_room targets <base>/v1/room",
@@ -151,21 +156,23 @@ def main() -> int:
         # The gateway can answer {"ok": true} with no event_id; the return must
         # still be truthy or the caller re-sends.
         resp_ok = um.MagicMock()
+        resp_ok.__enter__.return_value = resp_ok
         resp_ok.read.return_value = json.dumps({"ok": True}).encode()
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
              um.patch("same_host_open.urlopen", return_value=resp_ok):
             r_ok = cn._post_to_room("!r:x", "hello", str(env))
-            check("_post_to_room {\"ok\":true} → truthy (live gateway shape)", bool(r_ok), r_ok)
+            check("_post_to_room {\"ok\":true} → truthy (live gateway shape)", r_ok.done, r_ok)
         resp_bare = um.MagicMock()
+        resp_bare.__enter__.return_value = resp_bare
         resp_bare.read.return_value = b""
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "sekret")), \
              um.patch("same_host_open.urlopen", return_value=resp_bare):
             r_bare = cn._post_to_room("!r:x", "hello", str(env))
-            check("_post_to_room empty 2xx body → truthy (a 2xx IS delivery)", bool(r_bare), r_bare)
+            check("_post_to_room empty 2xx body → unknown, never done", r_bare.state == "unknown", r_bare)
         import urllib.error as ue
         with um.patch.object(cn, "_load_gateway", return_value=("https://x.example/relay", "s")), \
              um.patch("same_host_open.urlopen", side_effect=ue.URLError("down")):
-            check("_post_to_room URLError → None", cn._post_to_room("!r:x", "hi", str(env)) is None)
+            check("_post_to_room URLError → unknown", cn._post_to_room("!r:x", "hi", str(env)).state == "unknown")
         with um.patch.object(cn, "_load_gateway", return_value=(None, None)):
             check("_post_to_room no gateway → None", cn._post_to_room("!r:x", "hi") is None)
 
@@ -174,7 +181,7 @@ def main() -> int:
     # ── CLI post paths (delivery mocked) ─────────────────────────────────
     with tempfile.TemporaryDirectory() as d:
         sf = Path(d) / "state.json"
-        with um.patch.object(cn, "_post_to_room", return_value="$evt"):
+        with um.patch.object(cn, "_post_to_room", return_value=SENT):
             rc = cn.main(["--cron", "c", "--summary", "news", "--kind", "digest",
                           "--room", "!r:x", "--state-file", str(sf), "--now", "50000"])
             check("CLI: successful post exit 0", rc == 0)
@@ -217,7 +224,7 @@ def main() -> int:
         posts = []
         with um.patch.object(cn, "_default_state_file", return_value=str(default_sf)), \
              um.patch.object(cn, "_post_to_room",
-                             side_effect=lambda *a, **k: posts.append(a) or "$evt"):
+                             side_effect=lambda *a, **k: posts.append(a) or SENT):
             rc1 = cn.main(["--cron", "c", "--summary", "news", "--kind", "digest",
                            "--room", "!r:x", "--now", "10000"])
             rc2 = cn.main(["--cron", "c", "--summary", "news", "--kind", "digest",
@@ -235,7 +242,7 @@ def main() -> int:
         sf = Path(td) / "s.json"
         posted = []
         cn._post_to_room = lambda room, body, repo=None: (
-            posted.append((room, body)) or "$evt"
+            posted.append((room, body)) or SENT
         )
         rc = cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                       "--room", "!dest:x", "--link-room", "!cronroom:x",
@@ -262,7 +269,7 @@ def main() -> int:
         sf = Path(td) / "sub" / "s.json"          # parent does not exist
         posted = []
         cn._post_to_room = lambda room, body, env_path=".env": (
-            posted.append(room) or "$evt"
+            posted.append(room) or SENT
         )
         rc = cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                       "--room", "!r:x", "--state-file", str(sf), "--now", "1"])
@@ -285,7 +292,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         sf = Path(td) / "s.json"
         sf.write_text("{}")
-        cn._post_to_room = lambda room, body, env_path=".env": "$evt"
+        cn._post_to_room = lambda room, body, env_path=".env": SENT
         cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                  "--room", "!r:x", "--state-file", str(sf), "--now", "4242"])
         check("CONTROL: successful post records cooldown",
@@ -301,7 +308,7 @@ def main() -> int:
         _os.mkdir(str(sf) + ".lock")      # a directory at the sidecar path → os.open fails
         posted = []
         with um.patch.object(cn, "_post_to_room",
-                             side_effect=lambda *a, **k: posted.append(a) or "$evt"):
+                             side_effect=lambda *a, **k: posted.append(a) or SENT):
             rc = cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                           "--room", "!r:x", "--state-file", str(sf), "--now", "10000"])
         check("unlockable sidecar + writable state: REFUSES to post (fail-closed)",
@@ -331,7 +338,7 @@ def main() -> int:
         import shutil as _shutil
         _shutil.rmtree(str(Path(wsdir) / "state"), ignore_errors=True)
         with um.patch.object(_wd, "resolve_workspace", lambda: Path(wsdir)), \
-             um.patch.object(cn, "_post_to_room", return_value="$evt"):
+             um.patch.object(cn, "_post_to_room", return_value=SENT):
             rc = cn.main(["--cron", "c", "--summary", "news", "--kind", "digest",
                           "--room", "!r:x", "--now", "10000"])
         check("default path: clean install (no state/) still posts, exit 0", rc == 0, rc)
@@ -356,7 +363,7 @@ def main() -> int:
         with um.patch("os.open", _capturing_open), \
              um.patch("fcntl.flock", _boom_flock), \
              um.patch.object(cn, "_post_to_room",
-                             side_effect=lambda *a, **k: posted.append(a) or "$evt"):
+                             side_effect=lambda *a, **k: posted.append(a) or SENT):
             rc = cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                           "--room", "!r:x", "--state-file", str(sf), "--now", "10000"])
         check("flock failure: REFUSES to post (fail-closed)", posted == [], posted)
@@ -387,7 +394,7 @@ def main() -> int:
         sf = Path(td) / "s.json"; _os.mkdir(str(sf))   # state path is a directory
         posted = []
         with um.patch.object(cn, "_post_to_room",
-                             side_effect=lambda *a, **k: posted.append(a) or "$evt"):
+                             side_effect=lambda *a, **k: posted.append(a) or SENT):
             rc = cn.main(["--cron", "c", "--summary", "s", "--kind", "digest",
                           "--room", "!r:x", "--state-file", str(sf), "--now", "10000"])
         check("save-fails (lock ok): REFUSES to post", posted == [], posted)
@@ -420,6 +427,15 @@ def main() -> int:
         check("rollback lock failure: exit 2", rc == 2, rc)
         check("rollback lock failure: reservation kept (best-effort)",
               json.loads(sf.read_text()).get("c") == 7777, sf.read_text())
+
+    # A send that may have arrived keeps its reservation: the next slot posts, never this one again.
+    with tempfile.TemporaryDirectory() as td:
+        sf = Path(td) / "s.json"
+        argv = ["--cron", "c", "--summary", "s", "--kind", "digest", "--room", "!r:x", "--state-file", str(sf), "--now"]
+        with um.patch.object(cn, "_post_to_room", return_value=UNSURE) as post:
+            rcs = [cn.main([*argv, "7777"]), cn.main([*argv, "7778"])]
+        check("unknown send: exit 2, and the cooldown holds the next one back", rcs == [2, 3], rcs)
+        check("unknown send: posted once", post.call_count == 1, post.call_count)
 
     # failed send with a PRIOR stamp → rollback RESTORES the prior value (not
     # pop): the cron had pinged before, long enough ago to re-ping now.
@@ -455,7 +471,7 @@ def main() -> int:
         def _counting_post(*a, **k):
             with posts_lock:
                 posts.append(a)
-            return "$evt"
+            return SENT
 
         barrier = threading.Barrier(N)
         rcs = [None] * N
@@ -492,7 +508,7 @@ def main() -> int:
         def _counting_postD(*a, **k):
             with postsD_lock:
                 postsD.append(a)
-            return "$evt"
+            return SENT
 
         barrierD = threading.Barrier(len(crons))
         rcsD = {}

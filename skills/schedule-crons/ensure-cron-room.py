@@ -36,11 +36,9 @@ import json
 import os
 import sys
 import time
-import urllib.request
-import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "src"))
-import same_host_open  # noqa: E402
+import write_outcome  # noqa: E402
 
 
 class NoConnection(RuntimeError):
@@ -104,19 +102,8 @@ def resolve_token(repo, room=None):
     return (url or None), (secret or None)
 
 
-def call(url, secret, payload, timeout=10):
-    req = urllib.request.Request(
-        f"{url}/v1/room", data=json.dumps(payload).encode(), method="POST",
-        headers={"Authorization": f"Bearer {secret}",
-                 "User-Agent": "sutando-core/1.0",
-                 "Content-Type": "application/json"})
-    try:
-        with same_host_open.urlopen(req, timeout=timeout) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, {"error": e.read(200).decode(errors="replace")}
-    except Exception as e:
-        return None, {"error": f"{type(e).__name__}: {e}"}
+LOOK = ("a room may have been made: look for it, then put its id into this entry's `room`, or delete its `room_unsure` "
+        "to have one made")
 
 
 def ensure_one(url, secret, owner, entry, dry_run):
@@ -137,17 +124,23 @@ def ensure_one(url, secret, owner, entry, dry_run):
     payload = {"op": "create", "name": f"Sutando · {name}"}
     if owner:
         payload["invite"] = [owner]
-    s, res = call(url, secret, payload)
-    rid = res.get("room_id") if isinstance(res, dict) else None
-    if not rid:
-        return "CREATE_FAIL", f"{s} {res}"
+    if entry.get("room_unsure"):
+        return "CHECK", LOOK
+    headers = {"Authorization": f"Bearer {secret}", "User-Agent": "sutando-core/1.0"}
+    got = write_outcome.create_room(url, payload, headers)
+    if got.state == write_outcome.UNKNOWN:
+        entry["room_unsure"] = True
+        return "CREATE_UNSURE", f"{got.words()}. {LOOK}"
+    if not got.done:
+        return "CREATE_FAIL", got.why
+    rid = got.answer["room_id"]
     body = (f"**[Sutando cron room: {name}]**\n"
             f"Schedule: `{entry.get('cron', 'dynamic')}`\n"
             f"This room receives the output of the **{name}** cron. "
             f"Created by ensure-cron-room (schedule-crons), invited at creation.")
-    call(url, secret, {"op": "message", "room_id": rid, "body": body})
+    said = write_outcome.post_message(url, {"op": "message", "room_id": rid, "body": body}, headers)
     entry["room"] = rid
-    return "created", rid
+    return "created", rid if said.done else f"{rid} (its first message: {said.words()})"
 
 
 def main():
@@ -185,7 +178,7 @@ def main():
     for e in opted:
         status, detail = ensure_one(url, secret, a.owner, e, a.dry_run)
         print(f"  {e['name']:22s} {status:14s} {detail}")
-        if status == "created" and not a.dry_run:
+        if status in ("created", "CREATE_UNSURE") and not a.dry_run:
             # write back immediately — a later hang can't lose this room id
             json.dump(data, open(a.crons_file, "w"), indent=2)
             time.sleep(0.2)

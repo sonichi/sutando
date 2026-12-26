@@ -70,6 +70,7 @@ _REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO / "src"))
 sys.path.insert(0, str(_REPO / "shared"))
 import same_host_open  # noqa: E402
+import write_outcome  # noqa: E402
 
 _MANIFEST = Path(__file__).resolve().parents[1] / "manifest.json"
 
@@ -143,16 +144,20 @@ def _persist_room(room_id: str) -> None:
     p.write_text(json.dumps({"room_id": room_id}) + "\n")
 
 
+class _RoomNotMade(Exception):
+    """`args[0]` is the write_outcome.Outcome: refused, or nobody knows."""
+
+
 def _register_room(gbase: str, gheaders: dict, invite: str) -> str:
     """Create the Bee room (private, owner invited — a DM thread in practice),
     persist its id, and return it. Raises HTTPError on gateway failure."""
     payload = {"op": "create", "name": "Sutando · Bee"}
     if invite:
         payload["invite"] = [invite]
-    out = _call(gbase, gheaders, "POST", "/v1/room", body=payload)
-    room_id = str(out.get("room_id") or "").strip()
-    if not room_id:
-        raise RuntimeError(f"gateway create returned no room_id: {out}")
+    got = write_outcome.create_room(gbase, payload, {**gheaders, "User-Agent": "sutando-bee-actions/1.0"})
+    if not got.done:
+        raise _RoomNotMade(got)
+    room_id = str(got.answer["room_id"]).strip()
     _persist_room(room_id)
     return room_id
 
@@ -262,12 +267,17 @@ def main() -> int:
                         "no Bee room registered: run register-room, pass --room,"
                         " or set BEE_ROOM_OWNER for auto-registration", 2)
                 room = _register_room(gbase, gheaders, invite)
-            out = _call(gbase, gheaders, "POST", "/v1/room",
-                        body={"op": "message", "room_id": room, "body": args.text})
-        except urllib.error.HTTPError as e:
-            return _fail(f"{args.verb} -> HTTP {e.code}: "
-                         f"{e.read(200).decode(errors='replace')}")
-        except (urllib.error.URLError, OSError, RuntimeError) as e:
+            got = write_outcome.post_message(gbase, {"op": "message", "room_id": room, "body": args.text},
+                                             {**gheaders, "User-Agent": "sutando-bee-actions/1.0"})
+            if not got.done:
+                unknown = got.state == write_outcome.UNKNOWN
+                return _fail(f"{args.verb} -> {got.words('Look in the room before you post it again')}", 4 if unknown else 1)
+            out = got.answer
+        except _RoomNotMade as e:
+            got = e.args[0]
+            return _fail(f"{args.verb} -> no room was registered: {got.words('Look for the room before you try again')}",
+                         4 if got.state == write_outcome.UNKNOWN else 1)
+        except (OSError, RuntimeError) as e:
             return _fail(f"{args.verb} -> {e}")
         print(json.dumps({"room_id": room, **out}, ensure_ascii=False))
         return 0

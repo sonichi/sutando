@@ -28,6 +28,7 @@ Checks:
 
 import ast
 import functools
+import contextlib
 import hashlib
 import fnmatch
 import json
@@ -14939,33 +14940,21 @@ def _gateway_creds(source: str = "ag2space", room: "str | None" = None) -> "tupl
     return (url, token) if url and token else None
 
 
-def _default_gateway_sender(text: str) -> bool:
-    """Post `text` to the owner's ag2.space room via the gateway op:message —
-    the same transport notify.py uses (POST {url}/v1/room, op:message), so it
-    reaches the owner even when the core is wedged. Returns True on a 2xx."""
+def _default_gateway_sender(text: str) -> "bool | None":
+    """Post `text` to the owner's ag2.space room via the gateway op:message, so it reaches the owner even when the
+    core is wedged. True when it arrived, None when that is not certain, False when it surely did not."""
     room = _gateway_owner_room()
     creds = _gateway_creds(room=room) if room else None
     if not room or not creds:
         return False
+    import write_outcome
     url, token = creds
-    try:
-        req = urllib.request.Request(
-            f"{url}/v1/room",
-            data=json.dumps({"op": "message", "room_id": room, "body": text}).encode(),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "User-Agent": "sutando-health-check/1.0",
-            },
-        )
-        import same_host_open
-        with same_host_open.urlopen(req, timeout=10) as resp:
-            code = getattr(resp, "status", None) or resp.getcode()
-            return 200 <= code < 300
-    except Exception as e:
-        why = f"HTTP {e.code}: {e.reason}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
-        print(f"health-check: the alert to the gateway was not sent, the next run tries again ({why})", file=sys.stderr)
-        return False
+    got = write_outcome.post_message(url, {"op": "message", "room_id": room, "body": text}, {
+        "Authorization": f"Bearer {token}", "User-Agent": "sutando-health-check/1.0"})
+    if got.done:
+        return True
+    print(f"health-check: the alert to the gateway did not get through: {got.words()}", file=sys.stderr)
+    return None if got.state == write_outcome.UNKNOWN else False
 
 
 def notify_slack_for_failures(
@@ -15048,7 +15037,8 @@ def notify_gateway_for_failures(
     SUCCESSFUL send so a transient gateway blip doesn't silence the alert.
     `sender` is injected by tests to avoid real network calls.
 
-    True when this failure set is in the owner's DM (sent now, or already sent for it).
+    True when this failure set is in the owner's DM (sent now, or already sent for it), or was sent twice
+    without a certain answer.
     """
     failures = _slack_failures(checks)
     if not failures:
@@ -15072,9 +15062,17 @@ def notify_gateway_for_failures(
     text = "⚠️ Sutando health check — " + f"{len(failures)} issue(s):\n" + "\n".join(lines) + extra
 
     send = sender or _default_gateway_sender
-    if not send(text):
-        # Send failed — don't record dedup, so the next tick retries.
+    # An alert that may have arrived is sent once more by the next run, and then not again.
+    unsure = f"unsure:{hash_key}"
+    again = unsure in history
+    sent = send(f"You may have read this already:\n\n{text}" if again else text)
+    if sent is None and not again:
+        history[unsure] = now_ms
+        with contextlib.suppress(OSError):
+            state_file.write_text(json.dumps(history))
+    if not sent and not (sent is None and again):
         return False
+    history.pop(unsure, None)
 
     history[hash_key] = now_ms
     history[_LAST_HASH_KEY] = hash_key

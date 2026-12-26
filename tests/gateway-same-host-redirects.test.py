@@ -34,6 +34,7 @@ class RedirectsTest(unittest.TestCase):
         cls.url = f"https://localhost:{cls.port}"
 
     def setUp(self):
+        self.gate.only = ""
         for name, value in (("URL", self.url), ("TOKEN", TOKEN)):
             patch = mock.patch.object(gw, name, value)
             patch.start()
@@ -121,7 +122,7 @@ class RedirectsTest(unittest.TestCase):
                 self.assertEqual(one_pass(), [], "sent after it was taken")
         self.assertEqual(self.other.asked + self.plain.asked, [])
 
-    def test_a_result_waits_with_its_file_when_that_is_redirected(self):
+    def test_a_result_goes_out_with_a_note_when_only_its_file_is_redirected(self):
         file = gw.RESULTS_DIR / "a.txt"
         file.write_text("a file")
         with mock.patch.object(gw, "is_path_sendable", lambda *_a, **_k: True):
@@ -129,13 +130,12 @@ class RedirectsTest(unittest.TestCase):
                 with self.subTest(to=name, code=code):
                     tid = f"task-with-file-{n}"
                     one_pass = self.result(tid, f"see [file: {file}]")
-                    self.gate.answer = (code, to)
-                    first, = one_pass()
-                    self.assertEqual((first["ordinal"], "body" in first), (0, False), "the answer waits")
-                    self.gate.answer = None
-                    again, answer = one_pass()
-                    self.assertEqual(again, first, "the same file under the same number")
-                    self.assertNotIn("not sent", answer["body"])
+                    self.gate.answer, self.gate.only = (code, to), "/media"
+                    file_sent, answer = one_pass()
+                    self.assertEqual((file_sent["ordinal"], answer["id"]), (0, tid))
+                    self.assertIn("I couldn't confirm that the file arrived", answer["body"])
+                    self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "taken")
+                    self.assertEqual(one_pass(), [], "sent again")
 
     def test_a_redirected_message_is_unclear_and_repeated_only_where_its_key_is_known(self):
         message = json.dumps({"room_id": "!room:example.org", "body": "hello"}).encode()
@@ -163,6 +163,29 @@ class RedirectsTest(unittest.TestCase):
                     self.gate.answer = (302, f"https://localhost:{self.other.server_port}/there")
                     status, _raw = connect_common._request_json(self.url + "/connect/poll", body, None, bearer=bearer)
                     self.assertEqual((status, len(self.gate.asked), self.other.asked), (302, 1, []))
+
+    def test_a_redirected_claim_to_sign_in_again_is_no_refusal(self):
+        lane = {"_provision_base": lambda: self.url, "_reenroll_identity": lambda: "@agent:example.org",
+                "REENROLL_ENABLED": True, "_log": lambda _text: None}
+        for name, code, to in (*self.everywhere(), ("a real refusal", 403, "")):
+            with self.subTest(to=name, code=code):
+                state = {"code": None, "last_attempt_at": None}
+                self.gate.answer = (code, to)
+                with mock.patch.multiple(gw, _reenroll_state=state, **lane):
+                    gw._reenroll_claim()
+                self.assertEqual((state.get("refused") or {}).get("status"), code if code == 403 else None)
+                self.assertIsNotNone(state["last_attempt_at"], "the claim waits before it is made again")
+
+    def test_a_redirected_first_sign_in_says_that_it_is_not_certain(self):
+        for name, code, to in (*self.everywhere(), ("a real refusal", 403, "")):
+            self.gate.answer = (code, to)
+            for call in (lambda: connect_common.redeem_code(self.url, "invented-code"),
+                         lambda: connect_common.device_start(self.url, "@agent:example.org")):
+                with self.subTest(to=name, code=code):
+                    got, why = call()
+                    self.assertIsNone(got)
+                    (self.assertNotRegex if code == 403 else self.assertRegex)(why, "not certain whether")
+                    (self.assertRegex if code == 403 else self.assertNotRegex)(why, "refused|did not start")
 
     def test_the_clients_other_calls_keep_to_the_same_rule(self):
         base, sign_in, log = self.url, {"Authorization": f"Bearer {TOKEN}"}, []
