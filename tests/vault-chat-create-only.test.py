@@ -115,7 +115,7 @@ class EachBridge(unittest.TestCase):
         with patch.object(vault, "_KEYCHAIN_READ_TIMEOUT_S", 0.5), fault("hang-find"):
             for name in chat.BRIDGES:
                 (chat.STORE / "hang-find").write_text("")
-                self.assertIn(grammar.FAILED, deliver(name, Message('vault set UNREAD "zqvalue"'))[0])
+                self.assertIn(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}", deliver(name, Message('vault set UNREAD "zqvalue"'))[0])
         self.assertIsNone(held("UNREAD"))
 
 

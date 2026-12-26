@@ -384,15 +384,23 @@ def _create_in_keychain(key: str, value: str) -> None:
         raise NotCreated(grammar.RESERVED)
     line = _add_line(_ACCOUNT, key, value, update=False)
     with writer_lock():
-        if vault_key_present(key):
-            raise NotCreated(grammar.EXISTS)
+        _refuse_existing(key)
         try:
             _store_in_keychain_locked(key, value, line)
         except NotWritten:
             # A writer outside the lock may have made the item since: the Keychain then refused this one.
-            if vault_key_present(key):
-                raise NotCreated(grammar.EXISTS) from None
+            _refuse_existing(key)
             raise
+
+
+def _refuse_existing(key: str) -> None:
+    """NotCreated when the Keychain holds `key`; NotWritten when it cannot say, since nothing was written."""
+    try:
+        present = vault_key_present(key)
+    except RuntimeError as e:
+        raise NotWritten(str(e)) from None
+    if present:
+        raise NotCreated(grammar.EXISTS) from None
 
 
 def vault_key_present(key: str) -> bool:
