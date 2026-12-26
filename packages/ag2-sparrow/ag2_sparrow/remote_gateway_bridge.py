@@ -358,6 +358,7 @@ from . import bridge_args, health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
+from .tried_time import counted_gap
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
 from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt, repeat_mark, too_late_to_repeat
@@ -370,7 +371,7 @@ from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, may_not_write, never_connected, room_refused_sender, surely_not_posted,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
-                                              RESULT_THREAD_FIELD)
+                                              RESULT_THREAD_FIELD, redirected)
 from .result_ready import (identity_of, read_ready_result, read_ready_result_with_identity,
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
@@ -1058,11 +1059,11 @@ def _owner_review_dm(owner: str) -> str:
     # Recorded before the request, so a create that raises waits too; a usable room clears it.
     delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
     _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
-    answer = _req("POST", "/v1/room", {
+    answer = _post_room_op({
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    })
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
         raise RuntimeError("gateway did not return a new private review room")
@@ -1257,8 +1258,7 @@ def _route_withheld_review(path: Path) -> bool:
         if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
             raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
         try:
-            answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
-                          deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
+            answer = _post_room_op(payload)
         except Exception as exc:
             if index == 1 and tried is None and (surely_not_posted(exc) or _review_room_upgraded(exc)):
                 del record["maybe_in_room"]
@@ -1437,15 +1437,19 @@ def _stale_review_write(path: Path, step: str) -> None:
 _DEFINITE_PUBLISH_FAILURES = ("permanent-refusal", "max-attempts", "retry-window-exhausted")
 
 
+def _post_room_op(payload: dict, deadline: "float | None" = None) -> dict:
+    """The one way a message, a card or a change of one goes to a room. Always with a deadline, so that a
+    server that stops in the middle holds nothing up."""
+    return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
+                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
+
+
 def _post_room_message(room: str, body: str, dedupe_key: str, thread_root: "str | None" = None,
                        deadline: "float | None" = None) -> dict:
     """The room-message send for an outbox provider: one /v1/room message POST, done by
-    `deadline` (time.monotonic()). Always one: the request that has none follows a redirect."""
-    return _req("POST", "/v1/room", {"op": "message", "room_id": room, "body": body,
-                                     "dedupe_key": dedupe_key,
-                                     **({"thread_root": thread_root} if thread_root else {})},
-                timeout=_ROOM_POST_TIMEOUT_S,
-                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
+    `deadline` (time.monotonic())."""
+    return _post_room_op({"op": "message", "room_id": room, "body": body, "dedupe_key": dedupe_key,
+                          **({"thread_root": thread_root} if thread_root else {})}, deadline)
 
 
 def _record_release_receipt(item_id: str, event_id: str) -> None:
@@ -1686,10 +1690,7 @@ def _edit_review_card(record: dict) -> "dict | None":
     event_id = str(record.get("dm_event_id") or "")
     if not room.startswith("!") or not event_id.startswith("$"):
         return None
-    answer = _req("POST", "/v1/room", {
-        "op": "edit", "room_id": room, "event_id": event_id,
-        "body": _resolved_review_body(record),
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    answer = _post_room_op({"op": "edit", "room_id": room, "event_id": event_id, "body": _resolved_review_body(record)})
     if (not isinstance(answer, dict) or room_response_refused(answer)
             or not (answer.get("ok") or answer.get("event_id"))):
         return None
@@ -1984,27 +1985,129 @@ def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "di
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
 
-def _retry_review_control_results() -> None:
+CONTROL_SCAN_MAX = 4096         # names read in one round
+CONTROL_ROUND_MAX = 512         # live records tried in one round
+CONTROL_MARK_KEEP_S = 28 * 86400.0
+
+
+def _held_expired(path: Path, record: dict) -> bool:
+    """Whether a held record has waited a day for its task to be served again, counted as tried time (one
+    planned pause for a night asleep); the count is kept in the record."""
+    now = time.time()
+    last = record.get("held_seen")
+    waited = float(record.get("held_tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        waited += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["held_seen"], record["held_tried_s"] = now, waited
     try:
-        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:512]
+        _atomic_private_json(path, record)
+    except OSError as exc:
+        _log(f"review control result {record.get('id')} wait not noted: {diagnostics.describe(exc)}")
+    return waited > REPLY_RETRY.window_s
+
+
+def _retry_review_control_results() -> None:
+    """The periodic round: live records only. Held records wait for their task's second serve (and are given
+    up after a day), marks of settled ones are removed after some weeks; neither counts toward the round's cut."""
+    try:
+        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:CONTROL_SCAN_MAX]
     except OSError:
         return
+    live = []
     for path in paths:
-        if not _post_control_result(path):
+        record = _read_private_json(path)
+        if not record or not record.get("id"):
+            continue
+        if record.get("settled"):
+            _post_control_result(path, own=False)       # removes the mark once it is old
+            continue
+        if isinstance(record.get("held_at"), (int, float)):
+            if _held_expired(path, record):
+                _settle_control_result(path, record, "given up: its task was not served again within a day")
+            continue
+        live.append(path)
+        if len(live) >= CONTROL_ROUND_MAX:
+            break
+    for path in live:
+        if not _post_control_result(path, own=False):
             return
 
 
-def _post_control_result(path: Path) -> bool:
+def _post_own_control_result(task: dict) -> None:
+    """The task's own saved result, posted first when it is served: held text and settled marks included."""
+    _post_control_result(_control_result_path(str(task.get("id") or "")), own=True)
+
+
+def _settle_control_result(path: Path, record: dict, why: str) -> None:
+    """End a saved control result without losing its words: a real text is kept in the undelivered
+    folder, and the record stays as a small mark that its task was handled (a task served again finds
+    it, as for any saved result). A write that fails keeps the record as it is."""
+    try:
+        body = str(record.get("body") or "")
+        if body.strip() and body.strip() != "[no-send]":
+            keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+            UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_private_json(keep, record)
+            _log(f"review control result {record.get('id')} {why}; its text is kept in "
+                 f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
+        else:
+            _log(f"review control result {record.get('id')} {why}")
+        _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
+                                    "settled_at": time.time(),
+                                    **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
+                                       if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+    except Exception as exc:  # noqa: BLE001 — the record stays as it was
+        _log(f"review control result {record.get('id')} could not be set aside, kept as it is: "
+             f"{diagnostics.describe(exc)}")
+
+
+def _note_control_failure(path: Path, record: dict) -> bool:
+    """Count this 5xx into the record's tried time (a night asleep counts as one planned pause,
+    outbox.REPLY_RETRY's own rule); True once it has been tried for a day."""
+    now = time.time()
+    failing = record.get("failing") if isinstance(record.get("failing"), dict) else {}
+    last = failing.get("last")
+    tried = float(failing.get("tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        tried += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["failing"] = {"first": failing.get("first") or now, "last": now, "tried_s": tried}
+    if tried <= REPLY_RETRY.window_s:
+        try:
+            _atomic_private_json(path, record)
+        except OSError as exc:
+            _log(f"review control result {record.get('id')} failure not noted: {diagnostics.describe(exc)}")
+        return False
+    return True
+
+
+def _post_control_result(path: Path, own: bool = True) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
-    False when the gateway took nothing at all, so the others can wait for the next poll."""
+    A 409 result_room_unknown holds the record, text and all, for the task to be served again (the gateway
+    leaves no done mark): that serve (`own`) posts it, whatever its age, and the periodic round does not.
+    A settled mark is posted as its `[no-send]` by that serve, and goes once the gateway takes it. A 5xx tried
+    for a day ends a record through `_settle_control_result`. False when the gateway took nothing at all (a
+    5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
-    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+    if not record or not record.get("id") \
+            or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
+    if not own and record.get("settled"):
+        if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
+            path.unlink(missing_ok=True)
+        return True
+    if not own and isinstance(record.get("held_at"), (int, float)):
+        return True
+    kept = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+    said, from_kept = record.get("body") or "[no-send]", False
+    if record.get("settled"):
+        # The text set aside when it ended goes out with the second serve; the mark's [no-send] only without it.
+        aside = _read_private_json(kept)
+        if aside and str(aside.get("body") or "").strip() not in ("", "[no-send]"):
+            said, from_kept = aside["body"], True
     try:
         answer = _req("POST", "/v1/results", {
-            "id": record["id"], "body": record.get("body") or "[no-send]",
-            **_result_contract(False)})
+            "id": record["id"], "body": said, **_result_contract(False)})
         if not answer and _empty_is_lost():
             _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
             return True
@@ -2013,11 +2116,32 @@ def _post_control_result(path: Path) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
+        if record.get("settled"):
+            return True                         # a mark is only a mark: the next serve tries again
+        if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
+            if not isinstance(record.get("held_at"), (int, float)):
+                record["held_at"] = time.time()
+                try:
+                    _atomic_private_json(path, record)
+                except OSError as err:
+                    _log(f"review control result {record.get('id')} hold not saved: {diagnostics.describe(err)}")
+                _log(f"review control result {record.get('id')} held: the gateway knows no room for its task; "
+                     "it is posted if the task is served again, and kept as text for a day")
+            return True
+        if isinstance(code, int) and 500 <= code <= 599:
+            if _note_control_failure(path, record):
+                _settle_control_result(path, record, "given up: the gateway answered HTTP "
+                                       f"{code} for a day")
+            else:
+                _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return False
         if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
         _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
+    if from_kept:
+        kept.unlink(missing_ok=True)        # only a text that was read and posted; an unreadable one stays
     return True
 
 
@@ -2624,7 +2748,7 @@ def _hitl_sender():
             _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
         _clear_private_hold(what)
-        return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        return _post_room_op(payload)
     return send
 
 
@@ -3042,7 +3166,7 @@ def _vault_intercept_fns():
     return _VAULT_INTERCEPT_FNS
 
 
-_VAULT_UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+_VAULT_UNAVAILABLE = vault_set_grammar.UNAVAILABLE
 
 
 def _local_redact_vault_set(text: str) -> str:
@@ -3676,7 +3800,7 @@ def _reenroll_claim() -> None:
                 # The prod edge 403s urllib's default UA — same contract as _req().
                 headers={"Content-Type": "application/json",
                          "User-Agent": "sutando-gateway-client/1.0"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with gateway_instance.urlopen(req, timeout=20) as r:
                 body = json.loads(r.read() or b"{}")
         code = diagnostics.code_field(body.get("approval_code"), URL) or ""
         if body.get("pending") and code:
@@ -3689,6 +3813,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")
@@ -4318,7 +4445,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             try:
-                opened = urllib.request.urlopen(req, timeout=timeout)
+                opened = gateway_instance.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 _log_filter_page(method, path, e)
                 raise
@@ -4340,7 +4467,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https, _NoRedirectedPost).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, gateway_instance.SameHostRedirects).open(
+                    req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -4402,14 +4530,6 @@ def _whole_reply(path: str, resp, read):
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
-
-
-class _NoRedirectedPost(urllib.request.HTTPRedirectHandler):
-    """urllib follows a redirected POST as a GET. The POST was answered, so an error of that GET says nothing
-    about it: the redirect itself is the answer."""
-
-    def redirect_request(self, req, *args):
-        return super().redirect_request(req, *args) if req.get_method() in ("GET", "HEAD") else None
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -4545,13 +4665,13 @@ def _reload_rotated_token() -> bool:
     """Re-read TOKEN_FILE and swap in a rotated SECRET. True only when a
     usable, DIFFERENT secret was found for the SAME gateway: the TOKEN global
     and the shared _AUTH_HEADERS dict are updated in place, so the poll loop,
-    event channel, and card poster resume with the new bearer without a
+    every room post and the event channel resume with the new bearer without a
     process restart.
 
-    A rotation NEVER moves URL. The long-lived consumers (EventChannel,
-    CardPoster) captured the base URL at construction, so honoring a new URL
+    A rotation NEVER moves URL. The long-lived EventChannel captured the
+    base URL at construction, so honoring a new URL
     here would split the process across gateways — the poller on the new
-    base, SSE + card posts still on the old one, now carrying the freshly
+    base, SSE still on the old one, now carrying the freshly
     rotated bearer to the old endpoint (review P1). Changing gateways is a
     reconfiguration, not a key rotation: refuse it loudly and keep waiting —
     a restart picks the new URL up through the normal import-time parse."""
@@ -6156,7 +6276,7 @@ def _mcp_tool(name: str, arguments: dict, timeout: int = 10) -> dict:
                                    ("Accept", "application/json"), ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
                                    ("User-Agent", "sutando-gateway-client/1.0")):
                     req.add_header(key, value)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with gateway_instance.urlopen(req, timeout=timeout) as resp:
                     rpc = json.loads(resp.read(MCP_REPLY_MAX))
         except urllib.error.HTTPError as exc:
             # The safe diagnostic (an error code, never the body) is read here, the one place the
@@ -7046,7 +7166,24 @@ _QUESTION_IDENTITY = ("question_id", "expected_revision")
 
 def _vault_handled(text: str, sender_tier: str) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
-    redacted for anyone else or when interception fails; never neither."""
+    redacted for anyone else or when interception fails; never neither. Quoted text is redacted."""
+    quoted, own = _quoted_block_cleaned(text)
+    return quoted + _own_words_vault_handled(own, sender_tier)
+
+
+def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
+    """(the broker's quoted blocks, vault commands removed from the message they quote; the rest)."""
+    start, reply = local_task_protocol.quoted_block_spans(text)
+    redact = _vault_intercept_fns()[1] or _local_redact_vault_set
+    if not start or reply is None:
+        return redact(text[:start or 0]), text[start or 0:]
+    begin, end, record, _label = reply
+    cleaned = {k: redact(v) if isinstance(v, str) else v for k, v in record.items()}
+    block = text[begin:end] if cleaned == record else json.dumps(cleaned, ensure_ascii=False)
+    return redact(text[:begin]) + block + text[end:start], text[start:]
+
+
+def _own_words_vault_handled(text: str, sender_tier: str) -> str:
     intercept_fn, redact_fn = _vault_intercept_fns()
     fallback = redact_fn or _local_redact_vault_set
     if sender_tier != "owner" or intercept_fn is None:
@@ -7095,7 +7232,7 @@ def _redact_quoted(value, found: set):
     if isinstance(value, str):
         unvaulted = (_vault_intercept_fns()[1] or _local_redact_vault_set)(value)
         if unvaulted != value:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(unvaulted)
         found.update(r.secret_types)
         return r.text
@@ -8815,12 +8952,6 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
-# What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
-# cleaning a cleaned text again changes nothing.
-_VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
-    _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
-
-
 # The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
 _CREDENTIAL_MIN = 20
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}").fullmatch
@@ -8857,8 +8988,7 @@ def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text
-    parts = _VAULT_PLACEHOLDER_RE.split(text)
-    return "".join(part if n % 2 or not part else _redact_quoted(part, found) for n, part in enumerate(parts))
+    return _redact_quoted(text, found)
 
 
 def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
@@ -8909,7 +9039,7 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
 
 
 # A re-sent copy never stores: a late store could put an old value over a newer one.
-_RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
+_RESENT_VAULT = vault_set_grammar.RESENT
 
 
 def _sealed_click_only(task: dict) -> dict:
@@ -8951,10 +9081,11 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
-        handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
-                   if _sender_tier(out) == "owner" else _vault_handled(out["task"], "other"))
+        quoted, own = _quoted_block_cleaned(out["task"])
+        handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
+                            if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
         if handled != out["task"]:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(handled)
         found.update(r.secret_types)
         out["task"] = r.text
@@ -10048,7 +10179,7 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
         return False
     if watched:
         _queue_review_control_result(task)
-        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
+        _post_own_control_result(task)     # its own; the poll beat has the rest
     _set_fate(fates, task, "consumed" if watched else "dropped")
     return True
 
@@ -10064,7 +10195,7 @@ def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
         return False
     _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
     _queue_review_control_result(task)
-    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _post_own_control_result(task)
     _set_fate(fates, task, "consumed")
     return True
 
@@ -10077,12 +10208,14 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     if hitl_out:
         body = _hitl_control_body(hitl_out)
         _queue_review_control_result(task, body=body)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"hitl: consumed card click {task.get('id')} from the task relay ({hitl_out})")
         _set_fate(fates, task, "consumed")
         return False
     if _handle_review_decision(task):
         _queue_review_control_result(task)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -10090,6 +10223,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     taken = _handle_owner_dm_command(task)
     if taken:
         _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -10409,6 +10543,8 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
         if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
@@ -14780,8 +14916,7 @@ def _maybe_start_event_channel() -> None:
             from .human_action import HandlerChain
             handler = HandlerChain(claimants + [handler])
         if ha_owner and ha_room:
-            poster = CardPoster(store, URL, _AUTH_HEADERS,
-                                ha_room, log=_log,
+            poster = CardPoster(store, _post_room_op, ha_room, log=_log,
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on
@@ -14821,8 +14956,7 @@ def _start_agent_cards() -> None:
     thread of its own: a card that cannot be posted never touches task delivery."""
     try:
         from .connector_cards import Poster
-        poster = Poster(_STATE, lambda payload: _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S),
-                        log=_log)
+        poster = Poster(_STATE, lambda payload: _post_room_op(payload), log=_log)
     except Exception as e:  # noqa: BLE001 - cards are additive
         _log(f"agent-card: sweep not started: {diagnostics.describe(e)}")
         return
