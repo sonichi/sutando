@@ -195,38 +195,54 @@ def quota_resets(ws: Path, keys: list, now: float, guessed=None) -> tuple:
         return {}, {}
     soonest, full = {}, {}
     for key, block in blocks.items():
-        wins = [block[w] for w in RESET_WINDOWS if isinstance((block or {}).get(w), dict)]
-        ahead = [w for w in wins if isinstance(w.get("resets_at"), int) and w["resets_at"] > now]
-        if ahead:
-            soonest[key] = float(ahead[0]["resets_at"])
-        rec = seats.get(key)
-        report_only = isinstance(rec, dict) and not quota_status._window(rec, "5h")   # a window only a report names: below
-        at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
-        # A refusal with its time is decided by hold_end alone; a stored window at 100% counts for an account never refused.
-        until = [] if at is not None else [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100
-                                           and not (report_only and w is (block or {}).get("five_hour"))]
-        guess_end = None
-        if at is not None:
-            try:
-                end, guess = quota_status.hold_end(at, quota_status.figures_at(rec, at), rec, now,
-                                                   REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)
-            except Exception:  # noqa: BLE001 - one damaged record: this account's floor, the others as they are
-                end, guess = at + UNNAMED_HOLD_S, True
-            until.append(end)
-            guess_end = end if guess else None
-        else:
-            resumes = block.get("resumes_at") if block and block.get("limit_state") == "rejected" else None
-            until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
-        used_up = quota_status.report_window(rec, "session", now) if isinstance(rec, dict) else None
-        if used_up and used_up["used_pct"] >= 100 and isinstance(used_up.get("resets_at"), int):
-            read = quota_status._own_report(rec, now)[1]       # a fresh report's used-up 5-hour row holds it,
-            until.append(min(float(used_up["resets_at"]), read + UNNAMED_HOLD_S))  # five hours from its reading at most
-        until = [u for u in until if u > now]
-        if until:
-            full[key] = max(until)
-            if guessed is not None and guess_end is not None and full[key] == guess_end:
+        try:
+            reset, end, guess_end = _one_account(quota_status, block, seats.get(key), now)
+        except Exception:  # noqa: BLE001 - one damaged record leaves that account at its floor, or out, and every other as it is
+            reset, end, guess_end = None, _floor_of(quota_status, seats.get(key), now), None
+            guess_end = end
+        if reset is not None:
+            soonest[key] = reset
+        if end is not None and end > now:
+            full[key] = end
+            if guessed is not None and guess_end is not None and end == guess_end:
                 guessed.add(key)
     return soonest, full
+
+
+def _floor_of(quota_status, rec, now: float):
+    """The floor from a damaged record's own refusal time, when that is readable; else None."""
+    try:
+        at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
+        return at + UNNAMED_HOLD_S if at is not None else None
+    except Exception:  # noqa: BLE001 - not even that: the account is left out
+        return None
+
+
+def _one_account(quota_status, block, rec, now: float) -> tuple:
+    """(its next reset, until when it is refused or used up, the end when that end is a guess) for one record."""
+    wins = [block[w] for w in RESET_WINDOWS if isinstance((block or {}).get(w), dict)]
+    ahead = [w for w in wins if isinstance(w.get("resets_at"), int) and w["resets_at"] > now]
+    reset = float(ahead[0]["resets_at"]) if ahead else None
+    report_only = isinstance(rec, dict) and not quota_status._window(rec, "5h")   # a window only a report names: below
+    at = quota_status.refused_at(rec) if isinstance(rec, dict) and rec.get("limit_state") == "rejected" else None
+    # A refusal with its time is decided by hold_end alone; a stored window at 100% counts for an account never refused.
+    until = [] if at is not None else [float(w["resets_at"]) for w in ahead if (w.get("used_pct") or 0) >= 100
+                                       and not (report_only and w is (block or {}).get("five_hour"))]
+    guess_end = None
+    if at is not None:
+        end, guess = quota_status.hold_end(at, quota_status.figures_at(rec, at), rec, now,
+                                           REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)
+        until.append(end)
+        guess_end = end if guess else None
+    else:
+        resumes = block.get("resumes_at") if block and block.get("limit_state") == "rejected" else None
+        until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
+    used_up = quota_status.report_window(rec, "session", now) if isinstance(rec, dict) else None
+    if used_up and used_up["used_pct"] >= 100 and isinstance(used_up.get("resets_at"), int):
+        read = quota_status._own_report(rec, now)[1]       # a fresh report's used-up 5-hour row holds it,
+        until.append(min(float(used_up["resets_at"]), read + UNNAMED_HOLD_S))  # five hours from its reading at most
+    until = [u for u in until if u > now]
+    return reset, (max(until) if until else None), guess_end
 
 
 def ordered(rows: list, used: dict, order: list, resets: Optional[dict] = None) -> list:
@@ -326,7 +342,10 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             led["limited"][current], led["held"][current] = float(reset_at), {"L": now, "named": float(reset_at)}
         elif standing is None:                      # no hold stands: this limit starts one; a repeat of it moves nothing
             import quota_status
-            figs = quota_status.figures_at(_seat_record(ws, current), now)
+            try:
+                figs = quota_status.figures_at(_seat_record(ws, current), now)
+            except Exception:  # noqa: BLE001 - a damaged record of the account in use: the floor from the limit time
+                figs = {"five": None, "week": None, "fresh": None}
             entry = {"L": now, **figs}
             led["limited"][current] = quota_status.hold_end(now, entry, _seat_record(ws, current), now,
                                                             REPORT_CLEARS_WEEK_PCT, UNNAMED_HOLD_S)[0]

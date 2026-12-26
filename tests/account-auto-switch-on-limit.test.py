@@ -1185,6 +1185,35 @@ class NearestReset(Base):
             room = dict(figs, week={"used_pct": 60.0, "resets_at": WK, "at": L - 600})
             self.assertEqual(qs.hold_end(L, room, {"anything": 1}, L + 60, 95.0, 18000.0), (L + 18000, True))
 
+    def test_a_really_damaged_stored_record_leaves_the_other_holds_as_they_are_and_the_switch_still_runs(self):
+        import quota_record as qr
+        self.save("A", "B", "C", "D")
+        self._stored("B", week=96.0, five=self.A5, refused=self.L - 200)
+        self._stored("C", week=96.0, five=self.A5, refused=self.L - 300)
+        path = qr.quota_path(self.ws)
+        data = qr.read(path)
+        data["accounts"][key("B")]["resets_at_5h"] = float("nan")     # a window time no one can read
+        qr.write_atomic(path, data)
+        full = ls.quota_resets(self.ws, [key("B"), key("C"), key("D")], self.L + 120)[1]
+        self.assertEqual(full[key("C")], self.WEEK5, "C as it was")
+        self.assertEqual(full[key("B")], self.L - 200 + 18000, "B: its floor from the refusal time, which is readable")
+        self.assertNotIn(key("D"), full)
+        out = self.run_limit(now=self.L)
+        self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("D")))
+
+    def test_a_really_damaged_record_of_the_account_in_use_still_gets_its_limit_a_floor_and_the_switch_runs(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self._stored("A", week=96.0, five=self.A5)
+        path = qr.quota_path(self.ws)
+        data = qr.read(path)
+        entry = data if data.get("account") == key("A") else data["accounts"][key("A")]
+        entry["resets_at_7d"] = float("nan")
+        qr.write_atomic(path, data)
+        out = self.run_limit(now=self.L)
+        self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("B")))
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.CAP, "five hours: no figure of it was readable")
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
