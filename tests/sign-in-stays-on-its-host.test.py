@@ -24,7 +24,6 @@ from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
-sys.path.append(str(REPO / "skills" / "agent-room-ops"))
 TOKEN = "invented-for-this-test"
 ROOM = "!room:example.org"
 REFUSES = "follows no redirect"
@@ -130,23 +129,36 @@ def feedback(url):
         return client.post_feedback(url + "/v1/feedback", {}, TOKEN)
 
 
+def load_room_ops(name):
+    """The skill's own files, which open with its own copy: it also runs without `src/`."""
+    folder = REPO / "skills" / "agent-room-ops"
+    with mock.patch.dict(sys.modules), mock.patch.object(sys, "path", sys.path[:]):
+        for module in ("same_host_open", "_gateway"):
+            sys.modules.pop(module, None)
+        client = load("skills/agent-room-ops/_gateway.py")
+        client = client if name == "_gateway" else load(f"skills/agent-room-ops/{name}.py")
+    if Path(client.same_host_open.__file__).parent != folder:
+        raise AssertionError(f"{name} opened with {client.same_host_open.__file__}")
+    return client
+
+
 def room_ops(url):
-    client = load("skills/agent-room-ops/_gateway.py")
+    client = load_room_ops("_gateway")
     return client.http_json("POST", url + "/v1/room", {"Authorization": f"Bearer {TOKEN}"}, {})[0] == 200
 
 
 def room_events(url):
-    return load("skills/agent-room-ops/events.py")._http_get_json(url + "/v1/events", {"Authorization": f"Bearer {TOKEN}"}, 5)
+    return load_room_ops("events")._http_get_json(url + "/v1/events", {"Authorization": f"Bearer {TOKEN}"}, 5)
 
 
 def room_stream(url):
-    client = load("skills/agent-room-ops/events.py")
+    client = load_room_ops("events")
     with client._open_stream(url + "/v1/events/stream", {"Authorization": f"Bearer {TOKEN}"}) as answer:
         return answer.status == 200
 
 
 def room_display(url):
-    return load("skills/agent-room-ops/display.py")._req(url + "/v1/room", TOKEN)[0] == 200
+    return load_room_ops("display")._req(url + "/v1/room", TOKEN)[0] == 200
 
 
 CALLERS = (task_progress, cron_notify, cron_room, bee, health_alert, runtime_api, feedback,
