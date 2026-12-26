@@ -10,11 +10,12 @@ The vault, the gateway probe and the process spawn are fakes handed in.
 
 Run: python3 tests/connections.test.py
 """
-from _helpers import fake_security
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
+from _helpers import fake_security
 
 import contextlib
 import hashlib
