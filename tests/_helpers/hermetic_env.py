@@ -118,6 +118,8 @@ def hermetic_env(home: "Path | str | None" = None, **extra: str) -> "dict[str, s
     if os.name == "nt":
         env["USERPROFILE"] = env["HOME"]
     env["USER"] = HERMETIC_USER
+    # The health check asks the installed `claude` whether it is signed in, which writes into this checkout's workspace.
+    env["CLAUDE_BIN"] = "/nonexistent/claude"
     env["PYTHONNOUSERSITE"] = "1"
     # IMPORTANT: tests must never emit product telemetry; removing or weakening these lines makes CI test
     # runs count as real users on the admin DAU. Enforced by tests/telemetry-test-optout-guard.test.py.
