@@ -1,0 +1,48 @@
+name: Vault on a real Keychain
+
+on:
+  pull_request:
+    paths:
+      - 'src/vault_*.py'
+      - 'src/keychain_stdin.py'
+      - 'src/keychain_status.py'
+      - 'skills/secret-vault/**'
+      - 'tests/vault-replace-if.test.py'
+      - 'tests/vault-saves.test.py'
+      - 'tests/_helpers/fake_security.py'
+      - 'tests/real-keychain/vault.py'
+      - 'tests/real-keychain/run.py'
+      - '.github/workflows/real-keychain-vault.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-keychain-vault-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# IMPORTANT: tests must never emit product telemetry; removing or weakening this makes CI test runs
+# count as real users on the admin DAU. Enforced by tests/telemetry-test-optout-guard.test.py.
+env:
+  SUTANDO_TELEMETRY: "0"
+
+jobs:
+  vault:
+    name: Vault saves on a real Keychain
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # Made-up values on a temporary keychain: no account, no secret, no network.
+      - name: Run the vault tests against macOS's own security command
+        run: python3 tests/real-keychain/vault.py
