@@ -287,7 +287,11 @@ describe('turns that come one after the other', () => {
 		goodbye = false;
 		for (const piece of ['zqa1', 'zqb2', 'zqc3', 'zqd4', 'zqe5', 'zqf6']) await say('user', piece);
 		await say('user', 'and the car wash');
+		const talk = ['好的，谢谢。', '明天天气怎么样？', '帮我订一下牙医，谢谢。', '另外，明天3点提醒我开会。', '行。', 'わかりました、ありがとう。'];
+		await say('user', '请vault set KEY zqhunter2');
+		for (let i = 0; i < 24; i++) { await say('assistant', '好的。'); await say('user', `${talk[i % talk.length]}${'！'.repeat(Math.floor(i / talk.length))}`); }
 		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
+		for (let i = 0; i < 24; i++) assert.ok(log.includes(`|user|${talk[i % talk.length]}${'！'.repeat(Math.floor(i / talk.length))}\n`), talk[i % talk.length]);
 		assert.ok(log.includes('|user|Please book the dentist') && log.includes('|user|and the car wash'), log);
 		assert.ok(!log.includes('And the value?'));
 		assert.deepEqual(leftIn(TMP), []);
