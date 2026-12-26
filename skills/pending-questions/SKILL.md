@@ -103,10 +103,16 @@ is a room question, for the core and every pool worker alike:
   field for another). The asking agent makes it through its own MCP tool, so its turn journal
   records the task waiting and the answer wakes that same task, whichever agent it is.
 - **An answer in words.** The owner can always write instead of tapping. That arrives as an
-  ordinary message in the same DM, a task of its own; it does not wake the waiting task. Act on
-  it, then `pq.py resolve <ask id> --answered --how chat` closes the row, and the Action
-  `room.question.close` (the question id, reason `answered_in_chat`) closes the card and lets the
-  waiting task go on.
+  ordinary message in the same DM, a task of its own, and that task does the work. `pq.py list`
+  prints the ask id and the question id of each open one, and these steps; when the words fit more
+  than one, ask which was meant. Close the card first, with the Action `room.question.close` (the
+  question id, reason `answered_in_chat`): the server lets the close or a tap win, never both.
+  `closed` true means the words count: act on them, then `pq.py resolve <ask id> --answered --how
+  chat` closes the row (refused while the card can still be tapped, or once a tap answered it).
+  `closed` false: `room.question.inspect` says why. Answered means a tap came first and the waiting
+  task has it; expired means the words count; cancelled means an earlier close, so act only if it
+  was this task's own. The close wakes the waiting task, which is told that the owner answered in
+  words and that it must not repeat the work.
 - **Link.** `ask-owner.py --asked <ask id> --question-id <id>` links that id only once the
   platform shows that the ask's own operation posted that question, created by the agent the
   operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the

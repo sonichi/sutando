@@ -895,6 +895,20 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
     return out
 
 
+def answer_in_words_rule(question_id: str = "its question_id", ask_id: str = "<ask id>") -> str:
+    """What the agent does when the owner writes an answer instead of tapping: the close goes first, because
+    the server lets either it or a tap win, never both."""
+    return ("If the owner answers a room question in words instead of tapping, that is an ordinary message, a task "
+            "of its own, and that task does what the words ask. Before anything else it calls room.action.execute "
+            f"with `room.question.close` (question_id {question_id}, reason `answered_in_chat`). `closed` true: "
+            "the words count, so act on them, then run `python3 src/pending_questions_reader.py resolve "
+            f"{ask_id} --answered --how chat`. `closed` false: read it with `room.question.inspect` before acting. "
+            "If it is answered, a tap came first and the waiting task acts on that: do nothing but tell the owner so. "
+            "If it expired, the words count. If it is cancelled, act only if this task closed it itself. The task "
+            "that asked wakes at the close and does not repeat the work. If the words fit more than one open "
+            "question, ask the owner which one they meant")
+
+
 def report_lines(out: dict) -> list:
     """What happened, one line per step; a store's own lines follow these."""
     lines = []
@@ -925,10 +939,7 @@ def report_lines(out: dict) -> list:
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
                      "src/pending_questions_reader.py answered --task-file <that task>`, which reads the "
                      "answer from the platform's record, never from the task's text")
-        lines.append("if the owner answers in words instead of tapping: that is an ordinary message, a task of its own. "
-                     "Act on it, close the row with `python3 src/pending_questions_reader.py resolve "
-                     f"{out['ask_id']} --answered --how chat`, and close the card with the Action "
-                     "`room.question.close` (its question_id, reason `answered_in_chat`)")
+        lines.append(answer_in_words_rule(ask_id=out["ask_id"]))
     elif out.get("card"):
         lines.append(f"stored, not yet shown: decision card {out['card']} for {out['where']} — the gateway "
                      "posts it; nothing here sees the DM. His click arrives as a `hitl_click` task: run "

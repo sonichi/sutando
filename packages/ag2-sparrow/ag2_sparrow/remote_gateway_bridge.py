@@ -8382,7 +8382,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         lines.append(task_attempts.rerun_rule(rerun))
     if TURN_CONTEXT:
         if woken:
-            lines.append(task_attempts.wake_turn_rule(woken))
+            lines.append(task_attempts.wake_turn_rule(woken, task.get("wake")))
         lines.append(task_attempts.ask_in_room_rule(broker_tid))
         # An answer is an irreversible room write, which every non-owner rulebook forbids.
         if sender_tier != "owner":

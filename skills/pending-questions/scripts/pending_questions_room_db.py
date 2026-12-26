@@ -223,6 +223,19 @@ def _retire_closed_cards(ws: Path, store, manager, gone: list) -> None:
 
 
 def gather(workspace: Path, environ=None) -> dict:
+    """`_gather`, where each question asked on a card also names it (`question_id`), and `words_rule` says what
+    to do when the owner answers one of those in words."""
+    g = _gather(workspace, environ)
+    for item in g["waiting"]:
+        sent = core_ask.room_question_sent(item.get("body") or "")
+        if sent and sent[0]:
+            item["question_id"] = sent[0]
+    if any(item.get("question_id") for item in g["waiting"]):
+        g["words_rule"] = core_ask.answer_in_words_rule("the room question named above")
+    return g
+
+
+def _gather(workspace: Path, environ=None) -> dict:
     """{"waiting", "done", "pending_close", "unavailable", "reason", "link", "notes", "store"}, each
     ask id in ONE bucket (the precedence in the module doc): this host's rows first, then the
     outbox's held questions whose id no row already placed (marked not yet in the room);
@@ -332,7 +345,10 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
     closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
     cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
-    superseded, expired) or that the asking agent closed it with no button."""
+    superseded, expired) or that the asking agent closed it with no button. `chat` is refused while the
+    question's card can still be tapped, or when a tap already answered it."""
+    if how == "chat" and (why := _card_decides(Path(workspace), ask_id)):
+        return False, why
     ok, msg = _close_row(workspace, ask_id, status, answer if answer is not None else {"how": how})
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
@@ -343,6 +359,25 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
             if gone:
                 msg += f"; decision card {', '.join(gone)} retired"
     return ok, msg
+
+
+def _card_decides(ws: Path, ask_id: str) -> str:
+    """Why words in the chat cannot close this ask yet, by the server's record of its card; '' when they can,
+    or when it has no card or no record that can be read."""
+    rec = RoomAsks(ws).get(ask_id) or {}
+    qid = rec.get("question_id")
+    if not qid:
+        return ""
+    state, rcpt, _ = room_q.inspect_question(ws, rec["room"], qid)
+    if state != room_q.FOUND:
+        return ""
+    if rcpt["status"] == "pending":
+        return (f"not closed: its card can still be tapped. First call room.action.execute with "
+                f"`room.question.close` (question_id {qid}, reason `answered_in_chat`), then run this again")
+    if rcpt["status"] == "answered":
+        return (f"not closed as answered in chat: a tap answered question {qid} first, and the task that asked "
+                "acts on it")
+    return ""
 
 
 def _close_row(workspace: Path, ask_id: str, status: str, answer=None) -> tuple:
@@ -742,6 +777,34 @@ def _closed_already(ws: Path, ask_id: str) -> str:
     return status if status in TERMINAL else ""
 
 
+def _closed_how(ws: Path, ask_id: str) -> str:
+    """The Answer a closed ask was closed with, else its status; '' for one that is not closed."""
+    status = _closed_already(ws, ask_id)
+    if not status:
+        return ""
+    held = HeldRecords(ws).closes().get(ask_id)
+    if held:
+        return held.get("answer") or status
+    try:
+        store, _ = room_store(ws)
+        return next((e["answer"] for e in store.entries() if e["ask_id"] == ask_id and e["answer"]), status)
+    except Exception:  # noqa: BLE001 — closed all the same
+        return status
+
+
+def _settle_closed(ws: Path, got: dict) -> dict:
+    """An unanswered result as it stands for a row somebody closed meanwhile: said to be closed, and the ask's
+    record dropped once its card can take no tap. A row still open keeps what `got` says."""
+    if got["closed"] or not got["message"].startswith("left open"):
+        return got
+    how = _closed_how(ws, got["ask_id"])
+    if not how:
+        return got
+    if (got["receipt"] or {}).get("status") in ("cancelled", "expired"):
+        RoomAsks(ws).delete(got["ask_id"])
+    return {**got, "message": f"closed already: {how}"}
+
+
 def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
     out = core_ask.room_question_failed(ws, ask_id, why)
     _reconcile_now(ws, out)
@@ -887,8 +950,13 @@ def room_question_answered(workspace: Path, task: dict) -> list:
     """Close the row of each room question this task asked that the platform's own record shows
     answered by the person it was asked of: [{ask_id, question_id, receipt, closed, message}].
     `task` is the woken task's attested facts ({task_id, room, owner}); nothing is read from its
-    text. A confirmed answer is held before the row is touched, so a store that is down loses none."""
+    text. A confirmed answer is held before the row is touched, so a store that is down loses none. A row
+    closed in another way meanwhile says so."""
     ws = Path(workspace)
+    return [_settle_closed(ws, got) for got in _room_question_answered(ws, task)]
+
+
+def _room_question_answered(ws: Path, task: dict) -> list:
     tid = str((task or {}).get("task_id") or "")
     out = apply_room_answers(ws)
     if not tid:
@@ -923,6 +991,10 @@ def room_question_answered(workspace: Path, task: dict) -> list:
         state, rcpt, why = room_q.inspect_question(ws, rec["room"], qid)
         if state != room_q.FOUND:
             out.append({**base, "message": f"left open: its record could not be read ({why}); run this again"})
+            continue
+        if rcpt["status"] == "cancelled" and rcpt.get("cancel_reason") == "answered_in_chat":
+            out.append({**base, "receipt": rcpt, "message": "left open for the task that got the owner's answer in "
+                                                            "words: it does the work and closes this row; do not repeat it"})
             continue
         if rcpt["status"] != "answered":
             out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "

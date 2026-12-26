@@ -736,8 +736,12 @@ def main(argv=None) -> int:
         return 0
     for it in g["waiting"]:
         print(f"- [{it['ask_id']}] {it['title']}" + ("" if it.get("in_room", True) else " (not yet in the room)"))
+        if it.get("question_id"):
+            print(f"    room question {it['question_id']}")
     for ask_id in g["pending_close"]:
         print(f"- [{ask_id}] closed locally; its row is not in view yet")
+    if g.get("words_rule"):
+        print(g["words_rule"])
     return 0
 
 
