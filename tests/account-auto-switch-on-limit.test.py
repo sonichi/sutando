@@ -1222,9 +1222,8 @@ class NearestReset(Base):
         cases = ((96.0, 97.0, soon, soon), (96.0, 99.0, soon, soon), (96.0, 100.0, soon, soon),
                  (100.0, 99.0, soon, self.WEEK5),          # a week at 100% still holds
                  (100.0, 100.0, soon, self.WEEK5),
-                 (96.0, 95.0, soon, self.WEEK5),           # the week is the more used: it holds
-                 (96.0, 96.0, soon, self.WEEK5),           # a tie goes to the week, as main's later reset does
-                 (96.0, 99.0, self.L - 400, self.WEEK5))   # a 5-hour reset already over at the refusal explains nothing
+                 (96.0, 95.0, soon, self.WEEK5), (96.0, 96.0, soon, self.WEEK5),     # the week is the more used, or ties
+                 (96.0, 99.0, self.L - 400, self.WEEK5))                          # a 5-hour reset already over at the refusal
         for week, five_used, five_reset, want_end in cases:
             with self.subTest(week=week, five=five_used, reset=five_reset - self.L):
                 self.setUp()
