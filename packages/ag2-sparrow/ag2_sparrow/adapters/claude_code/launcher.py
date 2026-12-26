@@ -36,6 +36,7 @@ TICK_S = 2.0
 PROBE_TIMEOUT_S = 10
 UNKNOWN_WAIT_S = 90.0      # three throttles
 CLAUDE_GRACE_S = 30.0
+TYPED_S = 10.0   # how long Claude Code may take to draw what was typed
 SERVER_EXIT_S = 20.0
 CONSUMER_WAIT_S = 30.0
 INNER_STOP_S = 120.0
@@ -675,14 +676,19 @@ class Launcher:
         self.log("stopping (%s): /exit to pane %s" % (why, gen["pane_id"]))
         # A viewer's scroll can leave the pane in copy mode, where /exit would be swallowed: leave it first.
         pane = tmux_pane_keys.tmux_quote(gen["pane_id"])
-        rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit Enter" % (pane, pane))
+        rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit" % (pane, pane))
+        landed = rc == 0 and self.holds_typed(gen, "/exit")
+        if landed:
+            rc = self.fenced(gen, title, "send-keys -t %s Enter" % pane)
         person = rc == tmux_pane_keys.BUSY and tmux_pane_keys.person_typing(
             self.tm.sock, ["--tmux", str(self.tm.tmux), "-t", gen["pane_id"]])
         if person:
             self.log("a person is typing in pane %s, or left text unsent there: ending the session without /exit" % gen["pane_id"])
         elif rc != 0:
             return self.unsent(gen, title, rc, "/exit") or self.stopped(started)
-        deadline = time.monotonic() + (0 if person else CLAUDE_GRACE_S)
+        elif not landed:
+            self.log("/exit did not show in the input box of pane %s: ending the session without its Enter" % gen["pane_id"])
+        deadline = time.monotonic() + (CLAUDE_GRACE_S if landed else 0)
         consumer = task_io.holder_consumer(self.root)
         while consumer and consumer.get("live") is not False and time.monotonic() < deadline:
             self.sleep(0.5)
@@ -696,6 +702,20 @@ class Launcher:
         if self.tm.has_session() is True:
             return "kill-session sent but the session still answers after %d s" % SERVER_EXIT_S
         return self.stopped(started)
+
+    def holds_typed(self, gen: dict, line: str) -> bool:
+        """The input box shows exactly `line` within TYPED_S. An Enter behind text that the screen
+        swallowed would run the grey suggestion Claude Code may show in the empty box."""
+        deadline = None
+        while True:
+            styled = self.tm.capture(gen["pane_id"], styled=True)
+            if composer_text(styled) == line and composer_boxed(styled):
+                return True
+            now = time.monotonic()
+            deadline = now + TYPED_S if deadline is None else deadline
+            if now >= deadline or self.tm.has_session() is False:
+                return False
+            self.sleep(0.25)
 
     def switch_model(self, rec: dict, model: str, confirm=False, wait_s=MODEL_ACCEPT_S,
                      pend=False) -> "tuple[bool, str]":
@@ -756,7 +776,14 @@ class Launcher:
             except (OSError, subprocess.SubprocessError):
                 return tmux_pane_keys.UNCERTAIN
 
-        rc = keys("/model", "Space", model, "Enter")
+        rc, line = keys("/model", "Space", model), "/model " + model
+        if rc == 0 and not self.holds_typed(gen, line):
+            held = composer_text(self.tm.capture(gen["pane_id"], styled=True)) or ""
+            left = held and line.startswith(held) and keys(*["BSpace"] * len(held)) != 0
+            return False, ("not switched: /model %s did not show in the session's input box, so Enter was not pressed%s"
+                           % (model, "; some of it may still stand there" if left else ""))
+        if rc == 0:
+            rc = keys("Enter")
         if rc != 0:
             return False, self.unsent(gen, title, rc, "/model") or "the session ended before /model; nothing switched"
         answered, deadline, text = False, time.monotonic() + wait_s, shown

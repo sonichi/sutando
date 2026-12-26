@@ -32,10 +32,15 @@ case " $* " in
     # Once Enter went out, a real composer is empty again.
     if [ -n "${TMUX_PANE_TEXT_SENT:-}" ] && grep -qE -- " Enter( |$)" "$TMUX_LOG"; then text="$TMUX_PANE_TEXT_SENT"
     elif [ -n "${TMUX_PANE_TEXT_AFTER+x}" ] && grep -q -- " -l " "$TMUX_LOG"; then text="$TMUX_PANE_TEXT_AFTER"
-    else text="${TMUX_PANE_TEXT:-────\n❯ \n────\n}"; fi
+    else
+      text="${TMUX_PANE_TEXT:-────\n❯ \n────\n}"
+      # Unless a test says so, a line typed into Claude Code's empty box shows there.
+      typed="$(awk '/ Enter *$/{t=""} / -l /{t=$0; sub(/.* -l /, "", t)} END{print t}' "$TMUX_LOG")"
+      [ -z "$typed" ] || text="$(printf '%b' "$text" | awk -v line="$typed" '{r[NR]=$0; if ($0 ~ /^(\033\[[0-9;]*m)*❯/) at=NR} END{for(i=1;i<=NR;i++) print (i==at ? "❯ " line : r[i])}')"
+    fi
     # The pane, its process and its cursor come with the screen when asked: in the last prompt row, unless a test says so.
     case " $* " in *"display-message"*"cursor_y"*)
-      row="$(printf '%b' "$text" | grep -n '^❯' | tail -1 | cut -d: -f1)"; row="${TMUX_CURSOR_Y:-$(( ${row:-1} - 1 ))}"
+      row="$(printf '%b' "$text" | grep -n '❯' | tail -1 | cut -d: -f1)"; row="${TMUX_CURSOR_Y:-$(( ${row:-1} - 1 ))}"
       printf '%s 4242 5 %s %s\n' "${TMUX_PANE_ID_AFTER:-%1}" "$row" "${TMUX_IN_MODE:-0}" ;; esac
     printf '%b' "$text" ;;
   *" display-message "*"pane_id"*) printf '%s\n' "${TMUX_PANE_ID-%1}";;
@@ -64,7 +69,7 @@ rc=$(TMUX_PANE_TEXT_SENT="$SENT_PANE" TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_T
 rc=$(TMUX_PANE_TEXT_SENT="$SENT_PANE" TMUX_PANE_TEXT="$BANNER_PANE" TMUX_PANE_TEXT_AFTER="$BANNER_TYPED" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 0 ] && ok "RS2 the wait banner alone → sent" || fail "RS2" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="${STOPPED_PANE/❯ \\n/❯ continue and my own words\\n}" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && grep -q -- "send-keys -t probe -l continue" "$TMUX_LOG" && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS6 the operator typed after the write → 9, Enter withheld" || fail "RS6" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="● Working.\n✳ Thinking… (2s · esc to interrupt)\n${R}❯ continue\n${R}" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS7 the stop is gone after the write (a turn runs) → 9, Enter withheld" || fail "RS7" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS8 the staged line is not in the composer after the write → 9" || fail "RS8" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT="$STOPPED_PANE" TMUX_PANE_TEXT_AFTER="$STOPPED_PANE" run probe continue --socket "$T/rs.sock" --refuse-if-pending --require-stopped); [ "$rc" = 9 ] && ! grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "RS8 the staged line is not in the composer after the write → 9" || fail "RS8" "rc=$rc $(cat "$T/err")"
 # Only the Enter step fails, with each code the key sender can give: the copy of the sender runs
 # beside a stub tmux-pane-keys.sh (the rest of src/ linked), so the typed line is real and Enter is not.
 FK="$T/fk"; mkdir -p "$FK/scripts" "$FK/src"; cp "$HERE/scripts/tmux-send-line.sh" "$FK/scripts/"
@@ -145,7 +150,7 @@ rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe 
 rc=$(TMUX_PANE_TEXT='❯ half typed\n' TMUX_PANE_TEXT_AFTER='› x\n' run probe x --socket "$T/s.sock" --runtime codex); [ "$rc" = 0 ] && ok "C4b codex: a Claude ❯ line is still not the Codex prompt (runtime picks the glyph)" || fail "C4b glyph is per-runtime" "rc=$rc"
 rc=$(run probe hello --socket "$T/s.sock"); grep -q -- "capture-pane -e -p -t probe" "$TMUX_LOG" && ok "C5 claude: pane is read WITH escapes too (ghost text is styled)" || fail "C5" "$(cat "$TMUX_LOG")"
 
-rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39m\033[38;5;246mmerge 4269\033[39m\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9 claude: a grey ghost suggestion is not pending text (the 02:22Z model-switch refusal)" || fail "C9" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;246mmerge 4269\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9 claude: a grey ghost suggestion is not pending text (the 02:22Z model-switch refusal)" || fail "C9" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39mmerge\033[38;5;246m 4269\033[39m\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (merge)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C10 claude: typed text survives, only the ghost completion is dropped" || fail "C10" "rc=$rc $(cat "$T/err")"
 # the delay between the literal line and Enter: a PATH-shimmed `sleep` logs its argument in sequence with the
 # tmux calls instead of sleeping, so the check reads the script's own pause, not process-launch latency
@@ -164,11 +169,11 @@ rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m \033[2mAsk Codex to do anything\033[0m\n'
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m \033[2mAsk Codex to do anything\033[0m\n' TMUX_PANE_TEXT_AFTER='› hello\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe Enter" "$TMUX_LOG" && ok "C13 codex CONTROL: composer still shows the staged line after the delay — Enter proceeds" || fail "C13" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='\033[1m›\033[0m \033[2mAsk Codex to do anything\033[0m\n' TMUX_PANE_TEXT_AFTER='› hello\nLogin successful. Press Enter to continue…\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pane state changed below the prompt" "$T/err" && ! grep -q "send-keys -t probe Enter" "$TMUX_LOG" && ok "C14 codex: a stale matching prompt line with a NEW gate below it still withholds Enter (keweichen/qingyun-wu, 04:40-04:44Z)" || fail "C14" "rc=$rc $(cat "$T/err")"
 rc=$(run probe hello --socket "$T/s.sock"); SEQ="$(seq)"
-[ "$rc" = 0 ] && [ "$SEQ" = "send-keys -t probe -l hello|send-keys -t probe Enter|" ] && ok "C8 claude (default): no sleep between the literal line and Enter (the no-delay control)" || fail "C8 claude no delay" "rc=$rc seq=$SEQ"
+[ "$rc" = 0 ] && case "$SEQ" in *"send-keys -t probe -l hello|sleep 0.25|send-keys -t probe Enter|"*) false;; "send-keys -t probe -l hello|"*"send-keys -t probe Enter|") true;; esac && ok "C8 claude: the line, a look, then Enter, with no wait for a paste burst" || fail "C8 claude no delay" "rc=$rc seq=$SEQ"
 rm -f "$T/bin/sleep"
-rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39m\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9b claude: the live idle prompt (grey glyph + nbsp + reset, captured 2026-09-17) is empty" || fail "C9b" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C9b claude: the live idle prompt (grey glyph + nbsp + reset, captured 2026-09-17) is empty" || fail "C9b" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39m\033[38;5;208mdeploy\033[39m\n' run probe x --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 5 ] && grep -q "pending text (deploy)" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "C15 claude: a 256-colour-CUBE draft (208) is real input, not ghost — only 232-255 is grey" || fail "C15" "rc=$rc $(cat "$T/err")"
-rc=$(TMUX_PANE_TEXT='\033[38;5;246m❯\302\240\033[39m\033[38;5;255mghost tail\033[39m\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C16 claude: 255 is still the grey ramp → ghost (upper-edge control for C15)" || fail "C16" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n\033[38;5;246m❯\302\240\033[39m\033[38;5;255mghost tail\033[39m\n────\n' run probe hello --socket "$T/s.sock" --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C16 claude: 255 is still the grey ramp → ghost (upper-edge control for C15)" || fail "C16" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_PANE_WIDTH=24 TMUX_PANE_TEXT='\033[1m\342\200\272\033[0m \033[2mAsk Codex to do anythi\ning in @filename\033[0m\n' TMUX_PANE_TEXT_AFTER='\342\200\272 hello\n' run probe hello --socket "$T/s.sock" --runtime codex --refuse-if-pending); [ "$rc" = 0 ] && grep -q -- "send-keys -t probe -l hello" "$TMUX_LOG" && ok "C17 codex: a dim placeholder WRAPPED on a narrow pane is still ghost (empty composer, not pending)" || fail "C17" "rc=$rc $(cat "$T/err")"
 W1="abcdefghijklmnopqrstuvwxyz"
 [ ${#W1} -gt 22 ] || fail "C18 precondition" "payload must exceed the first row so it wraps"

@@ -443,6 +443,20 @@ class Free(Base):
         self.assertEqual([self.step(memo, run, now=1000.0 + i) for i in range(5)], [las.UNAVAILABLE] * 3 + [las.NONE, None])
         self.assertTrue(memo["note"].endswith(las.NOTHING_LEFT), memo["note"])
 
+    def test_a_look_that_never_reached_the_box_is_tried_again_after_a_while(self):
+        for code in las._UNSENT:
+            with self.subTest(code=code):
+                run, memo = Runner(ask=code), {}
+                self.assertEqual(self.step(memo, run), las.HELD)
+                self.step(memo, run, now=1001.0)
+                self.assertEqual(len(run.asked), 1, "not at once")
+                self.step(memo, run, now=1000.0 + las.RETRY_S)
+                self.assertEqual(len(run.asked), 2)
+        run, memo = Runner(ask=9), {}
+        for i in range(3):
+            self.step(memo, run, now=1000.0 + i * las.RETRY_S)
+        self.assertEqual(len(run.asked), 1, "it may still stand there")
+
     def test_a_refusal_of_ours_is_tried_again_and_spends_nothing(self):
         for rc, why in las.OURS_RC.items():
             with self.subTest(rc=rc):

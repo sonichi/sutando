@@ -272,8 +272,15 @@ def case_i_failed_nudge_does_not_burn_state() -> list[str]:
             fails.append("i) failed nudge recorded history (would count toward give-up)")
         if not st.get("cron_first_seen"):
             fails.append("i) failed nudge cleared the confirmation, would re-delay retry")
+        for later in (300, 3500):                           # e.g. a draft that stays in the core's box
+            h.run(now=1_000_200 + later, status_ts=frozen)
+        if len(h.sent) != 1:
+            fails.append(f"i) the owner should hear once an hour of a nudge that can't go, sent {len(h.sent)}")
+        h.run(now=1_000_200 + 3700, status_ts=frozen)
+        if len(h.sent) != 2:
+            fails.append(f"i) and again after an hour, sent {len(h.sent)}")
         h.nudge_ok = True
-        r2 = h.run(now=1_000_400, status_ts=frozen)
+        r2 = h.run(now=1_004_000, status_ts=frozen)
         if not r2 or r2.get("action") != "nudged":
             fails.append(f"i) retry after failed nudge did not nudge, got {r2}")
     return fails
@@ -442,83 +449,44 @@ def case_m_tmux_bin_resolution() -> list[str]:
     return fails
 
 
-def _fake_tmux(td: Path, has_rc: int, send_rc: int) -> "tuple[str, Path]":
-    """Write an executable fake tmux that logs its argv and exits has_rc for
-    has-session, send_rc for send-keys. Returns (bin_path, log_path)."""
-    log = td / "tmux.log"
-    log.unlink(missing_ok=True)  # each scenario starts with a clean call log
-    script = td / "tmux"
-    script.write_text(
-        "#!/bin/sh\n"
-        f'. "{REPO}/tests/lib/tmux-fake-unwrap.sh"\n'
-        f'echo "$@" >> "{log}"\n'
-        f'case "$*" in *has-session*) exit {has_rc};; *send-keys*) exit {send_rc};; esac\n'
-        "exit 0\n"
-    )
-    script.chmod(0o755)
-    return str(script), log
+def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
+    """What the nudge asks of scripts/tmux-send-line.sh, and that only its exit 0 counts. The keys on a
+    real tmux server: tests/a-line-for-claude-is-read-back.test.py."""
+    fails, asked = [], []
 
-
-def case_n_real_nudge_subprocess_path() -> list[str]:
-    """Drive _default_cron_nudge's REAL subprocess path against a fake tmux
-    binary — the failure mode is a keystroke that never lands, so prove what
-    is actually typed and how each tmux failure maps to False."""
-    fails = []
-    with tempfile.TemporaryDirectory() as td:
-        tdp = Path(td)
-        sock = str(tdp / "x.sock")
-        # Missing session: has-session exits non-zero → False, no send-keys.
-        bin_a, log_a = _fake_tmux(tdp, has_rc=1, send_rc=0)
-        if hc._default_cron_nudge(tmux_bin=bin_a, sock=sock, session="sutando-core"):
-            fails.append("n) missing tmux session should return False")
-        if log_a.exists() and "send-keys" in log_a.read_text():
-            fails.append("n) must not send-keys when the session is missing")
-        log_a.unlink(missing_ok=True)
-        # Live session: True, and the send-keys call carries the exact
-        # re-arm keystroke on the resolved socket + session.
-        bin_b, log_b = _fake_tmux(tdp, has_rc=0, send_rc=0)
-        if not hc._default_cron_nudge(tmux_bin=bin_b, sock=sock, session="sutando-core"):
-            fails.append("n) live session should return True")
-        sent = log_b.read_text() if log_b.exists() else ""
-        send_lines = [ln for ln in sent.splitlines() if "send-keys" in ln]
-        if len(send_lines) != 1:
-            fails.append(f"n) expected exactly one send-keys call, log: {sent!r}")
-        elif not all(tok in send_lines[0] for tok in (f"-S {sock}", "-t =sutando-core:", "/schedule-crons", "Enter")):
-            fails.append(f"n) send-keys must type /schedule-crons + Enter at the pane, got: {send_lines[0]!r}")
-        log_b.unlink(missing_ok=True)
-        # send-keys itself fails → False (nudge did not land).
-        bin_c, _ = _fake_tmux(tdp, has_rc=0, send_rc=1)
-        if hc._default_cron_nudge(tmux_bin=bin_c, sock=sock, session="sutando-core"):
-            fails.append("n) failed send-keys should return False")
-        # Binary missing entirely → exception path → False, never raises.
-        if hc._default_cron_nudge(tmux_bin=str(tdp / "no-such-tmux"), sock=sock, session="s"):
-            fails.append("n) missing tmux binary should return False")
-        # Default sock/session resolution: with only the binary injected, the
-        # socket must come from the live heartbeat (via _live_core_socket) and
-        # the session from the canonical default.
-        saved_ws = hc.WORKSPACE_DIR
-        saved_session_env = os.environ.pop("SUTANDO_TMUX_SESSION", None)
-        try:
-            ws = tdp / "ws"
-            cores = ws / "state" / "cores"
+    def sender(rc):
+        def run(argv, **kw):
+            asked.append(argv)
+            if isinstance(rc, Exception):
+                raise rc
+            return type("R", (), {"returncode": rc})()
+        return run
+    if not hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(0)):
+        fails.append("n) a line that was sent should return True")
+    if asked[0][1].rsplit("/", 1)[1] != "tmux-send-line.sh" or asked[0][2:] != [
+            "sutando-core", "/schedule-crons", "--socket", "/s", "--runtime", "claude", "--refuse-if-pending"]:
+        fails.append(f"n) the shared sender should be asked for /schedule-crons, got: {asked[0]!r}")
+    for rc in (3, 5, 7, 9, 10, 11, 75, 125, OSError("no bash")):
+        if hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(rc)):
+            fails.append(f"n) exit {rc!r} of the sender should return False")
+    # With nothing given, the socket comes from the live heartbeat and the session from the default.
+    saved_ws, saved_session_env = hc.WORKSPACE_DIR, os.environ.pop("SUTANDO_TMUX_SESSION", None)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            cores = Path(td) / "state" / "cores"
             cores.mkdir(parents=True)
             (cores / "h.alive").write_text(json.dumps({"socket": "/tmp/hb.sock"}))
-            hc.WORKSPACE_DIR = ws
-            bin_d, log_d = _fake_tmux(tdp, has_rc=0, send_rc=0)
-            if not hc._default_cron_nudge(tmux_bin=bin_d):
-                fails.append("n) default sock/session resolution should still nudge")
-            logged = log_d.read_text() if log_d.exists() else ""
-            if "-S /tmp/hb.sock" not in logged or "-t =sutando-core" not in logged:
-                fails.append(f"n) defaults must resolve heartbeat socket + canonical session, got: {logged!r}")
-        finally:
-            hc.WORKSPACE_DIR = saved_ws
-            if saved_session_env is not None:
-                os.environ["SUTANDO_TMUX_SESSION"] = saved_session_env
-        # Default tmux resolution (real binary or PATH lookup) against a
-        # socket no server listens on: fails closed, never raises.
-        if hc._default_cron_nudge(sock=str(tdp / "no-server.sock"), session="sutando-core-test"):
-            fails.append("n) default tmux against a serverless socket should return False")
-        fails += _real_tmux_nudge_targets_only_the_core(tdp)
+            hc.WORKSPACE_DIR = Path(td)
+            hc._default_cron_nudge(runner=sender(0))
+            if asked[-1][2] != "sutando-core" or asked[-1][5] != "/tmp/hb.sock":
+                fails.append(f"n) defaults must resolve heartbeat socket + canonical session, got: {asked[-1]!r}")
+            # The real sender against a socket no server listens on: fails closed, never raises.
+            if hc._default_cron_nudge(sock=str(Path(td) / "no-server.sock"), session="sutando-core-test"):
+                fails.append("n) a serverless socket should return False")
+    finally:
+        hc.WORKSPACE_DIR = saved_ws
+        if saved_session_env is not None:
+            os.environ["SUTANDO_TMUX_SESSION"] = saved_session_env
     return fails
 
 
@@ -720,7 +688,7 @@ def main() -> int:
         ("k", case_k_end_to_end_failure_mode),
         ("l", case_l_socket_resolution_fallbacks),
         ("m", case_m_tmux_bin_resolution),
-        ("n", case_n_real_nudge_subprocess_path),
+        ("n", case_n_nudge_goes_through_the_shared_sender),
         ("o", case_o_degraded_state_files),
         ("p", case_p_healthy_pass_clears_observation),
         ("q", case_q_giveup_dm_failure_not_silenced),

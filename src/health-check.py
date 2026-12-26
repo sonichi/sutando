@@ -15748,32 +15748,20 @@ def _default_cron_nudge(
     tmux_bin: Optional[str] = None,
     sock: Optional[str] = None,
     session: Optional[str] = None,
+    runner=subprocess.run,
 ) -> bool:
     """Re-arm the live core's in-session crons by typing `/schedule-crons`
-    into its tmux pane. Returns True only when the session exists and
-    send-keys succeeded. tmux_bin/sock/session are
-    injectable so tests can drive the real subprocess path against a fake
-    tmux binary."""
+    into its tmux pane through the one shared sender, which types only into an
+    empty composer and presses Enter only while that holds exactly the line.
+    True only when it was sent. The arguments are injectable for tests."""
+    from terminal_session import TerminalSession
     if sock is None:
         sock = _live_core_socket()
     if session is None:
         session = os.environ.get("SUTANDO_TMUX_SESSION", "sutando-core")
-    if tmux_bin is None:
-        tmux_bin = _resolve_tmux_bin()
-    env = _resolve_launch_env()
     try:
-        has = subprocess.run(
-            [tmux_bin, "-S", sock, "has-session", "-t", f"={session}"],
-            env=env, capture_output=True, timeout=15,
-        )
-        if has.returncode != 0:
-            return False
-        send = subprocess.run(
-            # Exact name: a bare target prefix-matches the core's `-watcher` session once the core is gone.
-            tmux_pane_keys.argv(sock, f"={session}:", "/schedule-crons", "Enter", tmux=tmux_bin),
-            env=env, capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S,
-        )
-        return send.returncode == 0
+        core = TerminalSession(sock, session, tmux=tmux_bin or _resolve_tmux_bin(), runner=runner)
+        return core.send_line("/schedule-crons", refuse_if_pending=True) == 0
     except Exception:
         return False
 
@@ -15903,7 +15891,9 @@ def recover_cron_if_dead(
 
         # DM the owner BEFORE nudging — wording is explicit that the CRON
         # LAYER died, not the core (the core is alive and keeps its session).
-        dm_ok = send(
+        # Said once an hour while the nudge can't go: a draft may stand in the core's box for long.
+        told = state.get("failed_nudge_told") or 0
+        dm_ok = bool(told and now - told < 3600) or send(
             ":alarm_clock: *Sutando cron layer died in the live core* — the core heartbeat is "
             f"fresh but no scheduled pass has stamped core-status.json for {stale_for // 60} min "
             "(session crons expire after ~7 days; a long-lived core outlives them). Nudging the "
@@ -15915,12 +15905,16 @@ def recover_cron_if_dead(
         if not nudge_fn():
             # Nudge failed to land — don't burn a cooldown/history slot, keep
             # the observation so we stay confirmed and retry next pass.
+            if dm_ok and not (told and now - told < 3600):
+                state["failed_nudge_told"] = now
+                _save()
             return {"action": "nudge_failed", "dm_sent": dm_ok}
 
         history.append(now)
         state["nudge_history"] = history
         state["last_nudge"] = now
         state["last_nudge_dm_sent"] = dm_ok
+        state.pop("failed_nudge_told", None)
         _reset_observation()  # re-observe after the nudge settles
         state.pop("gave_up_at", None)
         _save()

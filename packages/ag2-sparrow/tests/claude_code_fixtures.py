@@ -135,11 +135,14 @@ if read("claude-exit-on-exit", ""):
         return "%s %s%s" % (m.group(1).capitalize(), m.group(2).replace("-", "."), tag) if m else model
     def box():
         # The input box as Claude Code draws it: a rule, the prompt row, a rule, the footer.
-        print("\u2500" * 40 + "\n" + read("claude-prompt", "\u276f ") + "\n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on",
-              flush=True)
+        prompt = read("claude-prompt", "\u276f ")
+        print("\u2500" * 40 + "\n" + prompt + "\n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on")
+        # The cursor stands behind the prompt, so what is typed shows there.
+        print("\x1b[3A\x1b[%dG" % (len(prompt) + 1), end="", flush=True)
     box()
     for line in sys.stdin:
         line = line.lstrip("\x1b")
+        print("\x1b[2B", end="", flush=True)      # from the box to below its footer
         if line.strip() == "/exit":
             break
         if line.startswith("/model ") and read("claude-model-asks", "") and not read("claude-model-asked", ""):

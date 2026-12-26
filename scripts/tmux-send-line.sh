@@ -6,11 +6,11 @@
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
-# · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
+# · 9 line typed, Enter withheld: after the write the composer does not hold exactly it (claude), or the pane
 #   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 10 line typed, no Enter seen taken, the line removed again (same flags, claude)
-# · 11 nothing typed: a dialog, or a line Claude Code is not known to draw there, stands below the composer, or the cursor is
-#   not in it (same flags, or --only-while, claude) · 12 --only-while failed, and nothing of the line stands there
+# · 10 line typed, no Enter seen taken, the line removed again (claude)
+# · 11 nothing typed: a dialog stands below the composer, or the cursor is not in it (claude), or with the same flags or
+#   --only-while a line that Claude Code is not known to draw there · 12 --only-while failed, and nothing of the line stands there
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0, also when it is empty), else leaves
 #   all and says why (5).
 # · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
@@ -154,15 +154,17 @@ clear_own() {
   done
   WHY="'$LINE' may still be in it: $last"; return 1
 }
-# Strict: a line that may only go to a pane that waits on its limit, or only while the caller's condition holds.
-STRICT=""; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
-[ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1
+# Strict: Enter only while the box holds exactly the line. Always into Claude Code's empty box, where an Enter alone could
+# run a grey suggestion. BELOW is stricter for a line with a condition of its own: nothing unknown, not only no dialog.
+STRICT=""; BELOW=dialog; LIMIT=""; [ -z "$NEEDLIMIT" ] || LIMIT=limit
+[ "$RUNTIME" = claude ] && [ "$PRC" = 0 ] && [ -z "$PENDING" ] && STRICT=1
+[ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT$ONLY_WHILE" ] && STRICT=1 BELOW=known
 refused() {  # nothing was typed: the exit says what stood in the way
   echo "tmux-send-line: not sent: $WHY" >&2
   case "$SEEN" in other) exit 5 ;; ended) exit 8 ;; unread) exit 7 ;; *) exit 11 ;; esac
 }
 if [ -n "$DRY" ]; then
-  if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" known "$LIMIT" || refused; fi
+  if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" "$BELOW" "$LIMIT" || refused; fi
   echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0
 fi
 if [ -n "$CLEAROWN" ]; then
@@ -178,7 +180,7 @@ if [ -n "$STRICT" ]; then
   # Looked at anew, in full, for a moment: a screen is read while it is drawn too, and a growing list of helpers moves it.
   # Exit 1 of a fenced write is that nothing went, so what stands in the box then is somebody else's.
   T0=$SECONDS; tries=0
-  until key_when "" known "$LIMIT" -l "$LINE"; do
+  until key_when "" "$BELOW" "$LIMIT" -l "$LINE"; do
     RC=$?; tries=$((tries + 1))
     [ "$RC" = 1 ] || write_failed "$RC"
     case "$SEEN" in
@@ -201,7 +203,7 @@ if [ -n "$STRICT" ]; then
   # Seconds by the clock, not by count: together they stay inside a caller's 60 s however slow a look is. Claude Code draws
   # what was typed in its own time, late on a busy computer, so it is looked for before the first Enter.
   TAKE_S=3; ENTERS=3; T0=$SECONDS
-  while look "$LINE" known "$LIMIT"; [ "$SEEN" != may ]; do
+  while look "$LINE" "$BELOW" "$LIMIT"; [ "$SEEN" != may ]; do
     case "$SEEN" in more) person ;; other) withheld ;; esac
     [ $((SECONDS - T0)) -lt "$DRAW_S" ] || withheld
     sleep "$STEP"
@@ -209,7 +211,7 @@ if [ -n "$STRICT" ]; then
   for ((e = 1; ; e++)); do
     settle
     for ((try = 1; ; try++)); do
-      key_when "$LINE" known "$LIMIT" Enter; RC=$?
+      key_when "$LINE" "$BELOW" "$LIMIT" Enter; RC=$?
       [ "$RC" = 1 ] || break
       case "$SEEN" in more) person ;; may|moved|away|unread) ;;
         *) [ "$e" = 1 ] && withheld
@@ -224,7 +226,7 @@ if [ -n "$STRICT" ]; then
     T0=$SECONDS; REDREW=""; gone=0
     while [ $((SECONDS - T0)) -lt "$DRAW_S" ]; do
       AT_LOOK="$(drawn)"
-      look "$LINE" known "$LIMIT"
+      look "$LINE" "$BELOW" "$LIMIT"
       case "$SEEN" in
         more) person ;;
         may|below|ended|unread) gone=0 ;;
@@ -242,7 +244,8 @@ if [ -n "$STRICT" ]; then
   if clear_own; then echo "tmux-send-line: Enter was not taken; '$LINE' was removed again" >&2; exit 10; fi
   echo "tmux-send-line: Enter was not taken; '$LINE' may still be in the composer" >&2; exit 125
 fi
-# The plain sends: a line for whoever stands at the prompt, busy or not. Codex is looked at again before its Enter.
+# The plain sends: Codex, looked at again before its Enter; and for Claude a line behind a text that stands there already,
+# or into a pane that shows no input box.
 plain() { still || no_longer; send_keys ${EXPECT[@]+"${EXPECT[@]}"} -- "$@"; }
 plain -l "$LINE" || write_failed "$?"
 TYPED=1

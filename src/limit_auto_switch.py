@@ -406,8 +406,8 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     return HELD
 
 
-#: tmux-send-line.sh's exits for a line it did not type, as OURS_RC words them.
-_UNSENT = {3: 3, 4: 3, 5: 5, 6: 5, 7: 17}
+#: tmux-send-line.sh's exits after which nothing of the line stands there, as OURS_RC words them.
+_UNSENT = {3: 3, 4: 3, 5: 5, 6: 5, 7: 17, 10: 17, 11: 17}
 
 
 def quoted(text: str, most: int = 120) -> str:

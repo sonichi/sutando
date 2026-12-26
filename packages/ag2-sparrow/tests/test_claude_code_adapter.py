@@ -2876,7 +2876,7 @@ class LauncherUnit(ConnectBase):
         lc.tm = FakeTmux(present=True)
         with mock.patch.object(launcher, "SERVER_EXIT_S", 0.0), mock.patch.object(launcher, "CLAUDE_GRACE_S", 0.0):
             for rc, word in ((tmux_pane_keys.BUSY, "busy:"), (2, "error:")):
-                with mock.patch.object(lc, "fenced", side_effect=[0, rc]):
+                with mock.patch.object(lc, "fenced", side_effect=[0, 0, rc]), mock.patch.object(lc, "holds_typed", return_value=True):
                     out = lc.stop_session({"generation": gen, "title_token": None}, "test")
                 self.assertTrue(out.startswith(word), (rc, out))
 
@@ -3036,9 +3036,19 @@ class LauncherBranches(ConnectBase):
         lc = self.launcher()
         lc.tm = StubTm(present=True)
         with mock.patch.object(launcher, "SERVER_EXIT_S", 0.05), mock.patch.object(launcher, "CLAUDE_GRACE_S", 0.0), \
-                mock.patch.object(lc, "fenced", side_effect=[0, 0]):
+                mock.patch.object(lc, "fenced", side_effect=[0, 0, 0]), mock.patch.object(lc, "holds_typed", return_value=True):
             out = lc.stop_session({"generation": GEN, "title_token": None}, "test")
         self.assertIn("still answers", out)
+
+    def test_a_stop_whose_exit_the_screen_swallowed_ends_the_session_with_no_enter(self):
+        """An Enter alone would run the grey suggestion Claude Code may show in its empty box."""
+        lc, done = self.launcher(), []
+        lc.tm = StubTm(present=True)
+        with mock.patch.object(launcher, "SERVER_EXIT_S", 0.0), mock.patch.object(lc, "holds_typed", return_value=False), \
+                mock.patch.object(lc, "fenced", side_effect=lambda gen, title, action: done.append(action) or 0):
+            lc.stop_session({"generation": GEN, "title_token": None}, "test")
+        self.assertEqual([a.split()[0] for a in done], ["copy-mode", "kill-session"])
+        self.assertFalse(any("Enter" in a for a in done), done)
 
     def test_an_unconfirmed_send_fences_creation_and_is_never_stopped(self):
         lc = self.launcher()
