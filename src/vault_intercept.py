@@ -592,8 +592,11 @@ _ERRSEC_ITEM_NOT_FOUND = 44  # errSecItemNotFound
 
 
 def _delete_from_keychain(key: str) -> None:
+    import vault_saves                  # it builds on this module
     with writer_lock():
+        request = vault_saves.open_request(key)
         _delete_from_keychain_locked(key)
+        vault_saves.close_request(key, request)
 
 
 def delete_unlisted_item(service: str) -> None:
@@ -727,6 +730,8 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             return f"vault set {shown} {grammar.UNCERTAIN}"
         except ValueRefused as e:
             return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
+        except KeychainLocked:
+            return _failed(f"{grammar.FAILED} {grammar.LOCKED}")
         except (NotWritten, VaultBusy, LockUnavailable, IndexUnreadable):
             return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on

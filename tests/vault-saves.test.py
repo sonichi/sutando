@@ -32,6 +32,7 @@ Box, vault, fake_security, KEY = _mod.Box, _mod.vault, _mod.fake_security, _mod.
 
 import keychain_status
 import vault_saves
+import vault_set_grammar as grammar
 
 CLI = REPO / "skills" / "secret-vault" / "secret-vault.py"
 A, B, C = ("request-" + c * 12 for c in "abc")
@@ -169,6 +170,15 @@ class Commands(Requests):
                 self.assertEqual(self.cli(*args, value=value), (2, ""))
         self.assertIsNone(self.held())
 
+    def test_a_value_that_is_too_long_is_refused_without_its_length(self):
+        self.assertEqual(self.ask("set", A, "none", value="x" * 5000), (2, ""))
+        self.assertIn("too large", self.said)
+        self.assertNotRegex(self.said, r"[0-9]")
+
+    def test_the_file_of_requests_is_for_its_owner_only(self):
+        self.ask("set", A, "none", value=OLD)
+        self.assertEqual((self.index.parent / "saves.json").stat().st_mode & 0o777, 0o600)
+
     def test_the_commands_without_options_stay_and_delete_takes_one_name(self):
         self.assertEqual(self.cli("set", KEY, value=OLD), (0, f"stored '{KEY}'\n"))
         for more in (("--expect", C), ("more",)):
@@ -186,9 +196,11 @@ class Commands(Requests):
         self.assertEqual(self.ask("set", A, "none", value=NEW), (2, ""))
         self.assertEqual((writes(), self.held()), (before, OLD))
         self.by_hand(THIRD)
-        self.assertEqual(self.ask("set", A, "none", value=OLD), (10, "newer"))
+        self.assertEqual(self.ask("set", A, "none", value=OLD), (13, "closed"))
+        self.assertEqual(self.held(), THIRD)
         fake_security.item(self.store, "sutando", KEY).unlink()
-        self.assertEqual(self.ask("set", A, "none", value=OLD), (10, "absent"))
+        self.assertEqual(self.ask("set", A, "none", value=OLD), (13, "closed"))
+        self.assertIsNone(self.held())
 
 
 class Current(Requests):
@@ -642,7 +654,28 @@ class LockedKeychain(Requests):
             told = vault.intercept_vault_commands(f'vault set {KEY} "{NEW}"')
         self.assertEqual((told.failed, told.stored, told.unsure), ([KEY], [], []))
         self.assertNotIn(NEW, told.text)
+        self.assertEqual(told.text, f"vault set {KEY} {grammar.FAILED} {grammar.LOCKED}")
+        self.assertIn('"Not saved: your Mac\'s keychain is locked. Unlock it, then send it again."', told.text)
         self.assertEqual((self.runs(), self.index.read_bytes(), self.held()), (before, index, OLD))
+
+
+    def test_a_second_cleaning_leaves_the_answer_alone(self):
+        """A cleaned message goes through more than one place that cleans."""
+        with self.asked(True):
+            once = vault.intercept_vault_commands(f'before\nvault set {KEY} "{NEW}"\nafter').text
+        self.assertEqual(once, f"before\nvault set {KEY} {grammar.FAILED} {grammar.LOCKED}\nafter")
+        self.assertEqual(vault.intercept_vault_commands(once), (once, [], [], []))
+        self.assertEqual(vault.redact_vault_commands(once), once)
+        self.assertIsNone(self.held())
+
+    def test_any_other_write_that_did_not_land_keeps_the_general_line(self):
+        general = f"vault set {KEY} {grammar.FAILED} {grammar.NOTHING_WRITTEN}"
+        self.fault("fail-add")
+        self.assertEqual(vault.intercept_vault_commands(f'vault set {KEY} "{NEW}"').text, general)
+        self.heal("fail-add")
+        for error in (vault.NotWritten("x"), vault.VaultBusy("x"), vault.LockUnavailable("x"), vault.IndexUnreadable("x")):
+            with self.subTest(type(error).__name__), mock.patch.object(vault, "_store_in_keychain", side_effect=error):
+                self.assertEqual(vault.intercept_vault_commands(f'vault set {KEY} "{NEW}"').text, general)
 
 
 class KeychainStatus(unittest.TestCase):
@@ -718,6 +751,55 @@ class UsedIds(Requests):
                 self.assertEqual(self.ask("remove", "request-gone-" + between, seen), (0, "absent"))
                 self.assertEqual(self.ask("set", request, "none", value=OLD), (13, "closed"))
                 self.assertEqual((self.held(), self.names()), (None, []))
+
+    def test_a_plain_delete_closes_a_request_nobody_settled(self):
+        """Stopped at each point, or answered `unknown`: the deleted value does not come back with a second copy."""
+        def stopped(how):
+            return lambda request: self.request("set", request, "none", value=OLD, how=how).wait(40)
+
+        def unknown(request):
+            self.fault("hang-find-after-add")
+            with mock.patch.object(vault, "_KEYCHAIN_READ_TIMEOUT_S", 0.5):
+                self.assertEqual(vault_saves.save(KEY, request, "none", OLD)[:2], (12, "unknown"))
+            self.heal("hang-find-after-add", "hang-find")
+
+        def written_over(request):
+            store = vault._store_in_keychain_locked
+            with mock.patch.object(vault, "_store_in_keychain_locked", lambda *a: (store(*a), self.edit(save_id="x" * 20),
+                                                                                  self.by_hand(THIRD))):
+                self.assertEqual(vault_saves.save(KEY, request, "none", OLD)[:2], (12, "unknown"))
+        for name, first in (("before-keychain", stopped("before-keychain")), ("before-index", stopped("before-index")),
+                            ("after-index", stopped("after-index")), ("unknown", unknown), ("written-over", written_over)):
+            with self.subTest(name):
+                request = "request-plain-" + name
+                first(request)
+                self.assertEqual(self.cli("delete", KEY)[0], 0)
+                self.assertEqual(self.ask("set", request, "none", value=OLD), (13, "closed"))
+                self.assertEqual((self.held(), self.names(), self.saves()["unsettled"]), (None, [], {}))
+                self.assertEqual(self.ask("check", request, "none"), (0, "absent"))
+
+    def test_a_plain_delete_that_did_not_happen_closes_nothing(self):
+        self.request("set", A, "none", value=OLD, how="before-index").wait(40)
+        self.fault("fail-delete")
+        self.assertEqual(self.cli("delete", KEY)[0], 1)
+        self.heal("fail-delete")
+        self.assertEqual(self.ask("check", A, "none"), (0, "saved"))
+
+    def test_a_plain_delete_works_whatever_saves_json_holds(self):
+        saves = self.index.parent / "saves.json"
+        for text in ("{", '{"unsettled": {"PAGE_KEY": 3}}'):
+            with self.subTest(text):
+                vault.set_vault_key(KEY, OLD)
+                saves.write_text(text)
+                self.assertEqual(self.cli("delete", KEY)[0], 0)
+                self.assertEqual((self.held(), saves.read_text()), (None, text))
+            saves.unlink()
+        self.request("set", A, "none", value=OLD, how="before-index").wait(40)
+        blocked = self.index.parent / "saves.json.tmp"
+        blocked.mkdir()
+        self.assertEqual(self.cli("delete", KEY)[0], 0)
+        self.assertIsNone(self.held())
+        blocked.rmdir()
 
     def test_a_used_id_after_another_save(self):
         self.ask("set", A, "none", value=OLD)

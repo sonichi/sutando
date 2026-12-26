@@ -354,7 +354,7 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
     try:
         line = add_line(key, vault._ACCOUNT, value)
     except Refused as e:
-        return Answer(MISUSE, "", str(e))
+        return Answer(MISUSE, "", str(e).split(" (", 1)[0])       # without the sizes: no command here tells a length
     other_value = Answer(MISUSE, "", "this id was used with another value")
 
     def act() -> Answer:
@@ -370,7 +370,7 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
         name.settle()
         if name.id == save_id:
             if name.value is None or not name.holds_its_save():
-                return Answer(MOVED, NEWER if name.value is not None else ABSENT, "saved, and changed since")
+                return CLOSED_ALREADY   # saved, and removed or changed since
             if not _same(name.mark["fingerprint"], new):
                 return other_value
             name.list_save()
@@ -398,6 +398,8 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
                 return Answer(OK, SAVED)
             if name.moved(expect) is None:
                 return Answer(NOT_DONE, "", "the Keychain did not take it" + why)
+            name.saves.close(key, save_id, ANSWERED)
+            name.saves.write()
         except (Undecided, Damaged, RuntimeError, OSError) as e:
             return Answer(UNSURE, UNKNOWN, _reason(e))
         return Answer(UNSURE, UNKNOWN, f"{'nothing' if name.value is None else 'something else'} is there after the write")
@@ -433,6 +435,36 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
             return Answer(UNSURE, UNKNOWN, _reason(e))
         return Answer(UNSURE, UNKNOWN, "something else is there after the removal")
     return _locked(Answer(NOT_DONE), act)
+
+
+def open_request(key: str) -> str:
+    """For a plain delete, before it, under the writer lock: the id of a request for `key` nobody settled yet, settled
+    now if it can be; '' when there is none. Nothing here stops the delete."""
+    try:
+        record = Saves().unsettled.get(key)
+        if record is None:
+            return ""
+    except (Undecided, Damaged):
+        return ""
+    try:
+        Name(key).settle()
+    except (Undecided, Damaged, RuntimeError, OSError):
+        pass                            # it stays open until the delete has happened
+    return record["id"]
+
+
+def close_request(key: str, save_id: str) -> None:
+    """After that delete: whether the request landed or not, a second copy of it must not store the value again."""
+    if not save_id:
+        return
+    try:
+        saves = Saves()
+        saves.close(key, save_id, ANSWERED)
+        if (saves.unsettled.get(key) or {}).get("id") == save_id:
+            del saves.unsettled[key]
+        saves.write()
+    except (Undecided, Damaged):
+        pass                            # the value is gone all the same
 
 
 def check(key: str, save_id: str, expect: str) -> Answer:
