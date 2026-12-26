@@ -199,7 +199,9 @@ for kind, params in (("approval", {"action": "synthetic.approval"}),
 d, store, ha, tmp = fresh()
 rid = run(d.handle("approval.request", {"action": "retry"}))["requestId"]
 aid = d._ha_of[rid]
-with mock.patch("hitl.manager.os.replace", side_effect=OSError("synthetic write failure")):
+# The store replaces through a different call on Windows.
+with mock.patch("hitl.manager._replace_write_through" if sys.platform == "win32" else "hitl.manager.os.replace",
+                side_effect=OSError("synthetic write failure")):
     try:
         d._cancel({"requestId": rid})
         check("cancel propagates mirror write failures", False)
