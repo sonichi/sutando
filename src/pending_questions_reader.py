@@ -43,6 +43,9 @@ health-check's `decision-card-clicks` warn uses so a deferred or expired click i
 `answered --task-file <task>` on the new turn of a task whose room question was answered, which
 closes the row of each question that task asked once the platform's own record shows it answered
 by the person it was asked of (`room_question_answered`), and prints the choice from that record;
+and `words --question-id <id> --task-file <task>` on the owner's message that answers a room question
+in words, before acting on it: it prints the next step by the platform's record (`room_question_words`),
+and its only write is a note of which task closes the card;
 and `verify --question-id <id> [--room <room>] [--expect-option <id>] [--json]`, read-only, which
 prints one room question's receipt from the platform's record and exits 0 only when it is answered
 by one of its target members (and with the expected option, when given); and
@@ -413,6 +416,18 @@ def room_question_answered(workspace, task: dict, adapter=None) -> tuple:
         forget_recent(workspace)
 
 
+def room_question_words(workspace, question_id: str, task: dict, adapter=None) -> dict:
+    """{"ok", "message"}: the next step for a message that answers a room question in words, through the adapter."""
+    mod, why = _adapter(adapter)
+    if mod is None or not hasattr(mod, "room_question_words"):
+        return {"ok": False, "message": f"no store: {why}" if mod is None else f"adapter {why} takes no room questions"}
+    try:
+        return mod.room_question_words(Path(workspace), question_id, task)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "message": f"adapter failed ({type(e).__name__}: {e}); run this again before you act "
+                                        "on the words"}
+
+
 def room_question_receipt(workspace, question_id: str, room=None, expect_option=None, adapter=None) -> dict:
     """{"ok", "room", "receipt", "refusals"} for one room question, read-only, through the adapter."""
     mod, why = _adapter(adapter)
@@ -586,7 +601,7 @@ def _usage_parser():
 def main(argv=None) -> int:
     ap = _usage_parser()(description="List or count the owner's pending questions (read-only), "
                                  "or resolve one, or take card clicks, through the declared store.")
-    ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "verify",
+    ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "words", "verify",
                                         "status"))
     ap.add_argument("ask_id", nargs="?", default=None,
                     help="resolve / ack / status: the question's ask id. status is read-only and claims nothing "
@@ -603,8 +618,9 @@ def main(argv=None) -> int:
     ap.add_argument("--due", action="store_true",
                     help="clicks: only say whether a pass is owed (exit 0 when it is, 1 when not); "
                          "its only write is crediting this pass to each handed lease")
-    ap.add_argument("--task-file", default=None, help="answered: the woken task whose question was answered")
-    ap.add_argument("--question-id", default=None, help="verify: the room question to read")
+    ap.add_argument("--task-file", default=None, help="answered: the woken task whose question was answered; words: the "
+                    "owner's message that answers one in words")
+    ap.add_argument("--question-id", default=None, help="verify, words: the room question to read")
     ap.add_argument("--room", default=None, help="verify: its room; default the ask's own, else the owner's DM")
     ap.add_argument("--expect-option", default=None, help="verify: the option id that must be the one selected")
     ap.add_argument("--workspace", type=Path, default=None)
@@ -658,6 +674,18 @@ def main(argv=None) -> int:
         for a in wake_answers(text):
             print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())[:200]}")
         return 0
+    if args.command == "words":
+        if not args.question_id or not args.task_file:
+            ap.error("words needs --question-id <the room question> and --task-file <the owner's message>")
+        try:
+            text = Path(args.task_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"words: task file unreadable ({why_of(e)})")
+            return 1
+        got = room_question_words(args.workspace, args.question_id,
+                                  {**wake_task(text, args.workspace), "name": Path(args.task_file).stem}, store)
+        print(f"words: {got['message'] if got['ok'] else said(got['message'])}")
+        return 0 if got["ok"] else 1
     if args.command == "status":
         st = row_state(args.workspace, args.ask_id, store)
         if not st.get("row") and not st.get("card"):

@@ -3211,14 +3211,22 @@ class Hooks(unittest.TestCase):
         tap = {"question_id": "q2", "outcome": "answered", "answered_by": "@o:x",
                "answer": {"kind": "choice", "option_id": "b"}}
         never = {"question_id": "q3", "outcome": "expired", "answered_by": None, "answer": None}
+        replaced = {"question_id": "q4", "outcome": "replaced_question_answered", "answered_by": None, "answer": None}
+        not_a_yes = "No answer is not a yes: do not do what you asked about."
         for i, (blockers, has, lacks) in enumerate((
                 ([chat], ("was answered in words in the chat, not on its card", "Another task got those words",
                           "Do not do it here too, do not ask again and do not take a default answer"),
                  ("expired", "Continue from the answer")),
-                ([tap], ("was answered, as quoted above", "Continue from the answer"), ("in the chat", "expired")),
-                ([chat, tap], ("Continue from the answer. For a question answered in words in the chat",), ("expired",)),
-                ([never], ("closed without an answer, as quoted above", "the question expired unanswered"),
-                 ("Continue from the answer", "was answered")))):
+                ([tap], ("was answered, as quoted above", "Continue from the answer"),
+                 ("in the chat", "expired", not_a_yes)),
+                ([chat, tap], ("one of several", "If it was answered: Continue from the answer",
+                               "If it was answered in words in the chat, not on its card: Another task got those words"),
+                 ("expired", not_a_yes)),
+                ([never], ("closed without an answer, as quoted above", "the question expired unanswered", not_a_yes,
+                           "say in the result what still waits"), ("Continue from the answer", "was answered", "Go on")),
+                ([never, tap], (f"If it closed without an answer: {not_a_yes}", "If it was answered: Continue"), ()),
+                ([replaced], ("There is an answer, on that other question: read it there and go by it",),
+                 ("expired", not_a_yes, "Continue from the answer")))):
             with self.subTest([b["outcome"] for b in blockers]):
                 task = {"id": f"task-h8w{i}", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
                 self.assertIsNotNone(gw._write_task(dict(task)))

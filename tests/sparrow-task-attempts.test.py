@@ -590,7 +590,9 @@ class Attempts(unittest.TestCase):
         self.assertIn("`allow_free_text` `false`", rule)
         self.assertIn("unless words of their own help", rule)
         self.assertIn("in the owner's own DM also `allow_free_text`", rule, "elsewhere typed answers stay on")
-        self.assertIn("call `room.question.close` with reason `answered_in_chat` before you act on it", rule)
+        self.assertIn("pending_questions_reader.py words --question-id <id>", rule)
+        self.assertIn("what you asked and its `question_id`", rule, "a question without a row is found by that note")
+        self.assertIn("in the note of the task that asked", rule)
 
     def test_render_wake_names_why_a_question_closed_without_an_answer(self):
         def said(outcome):

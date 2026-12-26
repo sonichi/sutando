@@ -56,7 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices
+from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices, RoomClosers
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, OPEN_RAW, TERMINAL, GuardFailed, Outbox, Question,
@@ -231,7 +231,7 @@ def gather(workspace: Path, environ=None) -> dict:
         if sent and sent[0]:
             item["question_id"] = sent[0]
     if any(item.get("question_id") for item in g["waiting"]):
-        g["words_rule"] = core_ask.answer_in_words_rule("the room question named above")
+        g["words_rule"] = core_ask.answer_in_words_rule("<the room question named above>")
     return g
 
 
@@ -372,8 +372,8 @@ def _card_decides(ws: Path, ask_id: str) -> str:
     if state != room_q.FOUND:
         return ""
     if rcpt["status"] == "pending":
-        return (f"not closed: its card can still be tapped. First call room.action.execute with "
-                f"`room.question.close` (question_id {qid}, reason `answered_in_chat`), then run this again")
+        return ("not closed: its card can still be tapped. First run `python3 src/pending_questions_reader.py words "
+                f"--question-id {qid} --task-file <the task file of the owner's message>` and do what it says")
     if rcpt["status"] == "answered":
         return (f"not closed as answered in chat: a tap answered question {qid} first, and the task that asked "
                 "acts on it")
@@ -883,6 +883,9 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     for ask_id, rec in RoomChoices(ws).entries():
         if now - _epoch(rec.get("saved_at")) > ROOM_ASK_KEEP_SEC:
             RoomChoices(ws).delete(ask_id)
+    for question_id, rec in RoomClosers(ws).entries():
+        if now - _epoch(rec.get("saved_at")) > ROOM_ASK_KEEP_SEC:
+            RoomClosers(ws).delete(question_id)
     for ask_id, rec in asks.entries():
         saved = _epoch(rec.get("saved_at"))
         if now - saved > ROOM_ASK_KEEP_SEC:
@@ -998,7 +1001,8 @@ def _room_question_answered(ws: Path, task: dict) -> list:
             continue
         if rcpt["status"] != "answered":
             out.append({**base, "receipt": rcpt, "message": f"left open: the question is {rcpt['status']}; "
-                                                            "the reminder re-raises it"})
+                                                            "the reminder re-raises it. No answer is not a yes: "
+                                                            "do not do what it asked about"})
             continue
         lacks = [k for k in (*ASK_FACTS, "created_by", "linked_operation")
                  if not isinstance(rec.get(k), str) or not rec[k]]
@@ -1018,6 +1022,51 @@ def _room_question_answered(ws: Path, task: dict) -> list:
         RoomAnswers(ws).save(ask_id, rcpt)
         out.append(_apply_answer(ws, ask_id, rcpt))
     return out
+
+
+def room_question_words(workspace: Path, question_id: str, task: dict) -> dict:
+    """{"ok", "message"}: what the task that got the owner's answer in words does next, by the server's record of
+    the question. While the card can be tapped it is told to close it, and noted here first, so that the same task
+    started again still acts, and any other task takes its words as a message of their own."""
+    ws = Path(workspace)
+    if not core_ask.QUESTION_ID_RE.match(question_id or "") or is_ask_or_row_id(question_id):
+        return {"ok": False, "message": "that is not a room question's id; `list` prints it"}
+    me = str(task.get("name") or "")
+    ask_id, rec = next(((a, r) for a, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), ("", {}))
+    room = rec.get("room") or task.get("room")
+    if not room or not me:
+        return {"ok": False, "message": "not read: the task's own headers name no room"}
+    state, rcpt, why = room_q.inspect_question(ws, room, question_id)
+    if state == room_q.ABSENT:
+        return {"ok": False, "message": "no such question in that room: treat the words as an ordinary message"}
+    if state != room_q.FOUND:
+        return {"ok": False, "message": f"not read ({why}): run this again before you act on the words"}
+    status, reason = rcpt["status"], rcpt.get("cancel_reason")
+    then = ""
+    if ask_id:
+        then = (f". When it is done: `python3 src/pending_questions_reader.py resolve {ask_id} --answered --how chat`"
+                if not _closed_already(ws, ask_id) else
+                ". Its row is closed already, so look first whether the work was done")
+    if status == "pending":
+        RoomClosers(ws).save(question_id, me)
+        return {"ok": True, "message": "close the card first: call room.action.execute with `room.question.close`, "
+                f"room_id {room}, arguments question_id {question_id} and reason `answered_in_chat`. Then run this "
+                "same command again: until the card is closed a tap can still win"}
+    if status == "answered":
+        said = json.dumps(rcpt.get("option_label") or rcpt.get("text") or "", ensure_ascii=False)
+        return {"ok": True, "message": f"a tap came first ({said}), and the task that asked acts on it: do not do that "
+                "here, and tell the owner that the tap counted. If the words ask for something else than that choice, "
+                "treat them as an ordinary new message"}
+    if status == "expired":
+        return {"ok": True, "message": "the words count, though the question expired. Look first what the task that "
+                f"asked{' (' + rec['task_id'] + ')' if rec.get('task_id') else ''} did after it expired, then act on "
+                f"the words{then}"}
+    by = RoomClosers(ws).task_of(question_id)
+    if reason == "answered_in_chat" and by == me:
+        return {"ok": True, "message": f"the words count, this task closed the card: act on them{then}"}
+    who = f" for {by}" if reason == "answered_in_chat" and by else ""
+    return {"ok": True, "message": f"closed by somebody else{who} ({reason or status}): these words are not the answer "
+            "to that question any more. Treat them as an ordinary new message and act on them as one"}
 
 
 def room_question_receipt(workspace: Path, question_id: str, room: Optional[str] = None,

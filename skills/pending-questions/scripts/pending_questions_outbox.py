@@ -20,6 +20,7 @@ evidence of a row when the marker itself could not be written.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 from datetime import datetime, timezone
@@ -38,6 +39,7 @@ CLOSED_DIR = "closed"
 ROOM_ASKS_DIR = "room-asks"
 ROOM_ANSWERS_DIR = "room-answers"
 ROOM_CHOICES_DIR = "room-choices"
+ROOM_CLOSERS_DIR = "room-closers"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -237,6 +239,36 @@ class RoomAnswers:
 
     def delete(self, ask_id: str) -> None:
         self._recs.delete(safe_ask_id(ask_id))
+
+
+def _question_name(question_id: str) -> str:
+    """A question id may hold a colon, so its record is named by a digest."""
+    return hashlib.sha256(question_id.encode("utf-8")).hexdigest()[:40]
+
+
+class RoomClosers:
+    """Which task is about to close a question's card over an answer in words, written before it does: started
+    again, that task still knows the close as its own. Record: {"question_id", "task", "saved_at"}."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_CLOSERS_DIR
+        self._recs = RecordDir(self.dir, lambda d: _question_name(d["question_id"]))
+
+    def save(self, question_id: str, task: str, now: Optional[float] = None) -> Path:
+        return self._recs.write(_question_name(question_id), {
+            "question_id": question_id, "task": task,
+            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def task_of(self, question_id: str) -> str:
+        p = self._recs.path(_question_name(question_id))
+        rec = self._recs.read_file(p) if p.is_file() and self._recs.contains(p) else None
+        return str((rec or {}).get("task") or "")
+
+    def entries(self) -> list:
+        return [(rec["question_id"], rec) for _, rec, _ in self._recs.entries()]
+
+    def delete(self, question_id: str) -> None:
+        self._recs.delete(_question_name(question_id))
 
 
 class RoomChoices:
