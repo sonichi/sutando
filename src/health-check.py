@@ -15880,7 +15880,9 @@ def recover_cron_if_dead(
             runs = stale_for is not None and stale_for <= CRON_STALE_SEC
             tried = state.get("tried") if isinstance(state.get("tried"), dict) else None
             if tried and just_booted_fn():      # a new session has its schedule from its start, not from a nudge
-                tried = state.pop("tried") and None
+                state.pop("tried")
+                tried = None
+                _save()
             proven = tried and runs and status_ts - tried["last"] >= NUDGE_PROVEN_SEC
             if state.get("cron_first_seen") or state.get("cron_status_ts") is not None or proven \
                     or (runs and ("refused_told" in state or "busy_since" in state)):

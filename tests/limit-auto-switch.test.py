@@ -485,11 +485,17 @@ class Free(Base):
                     self.step(memo, Broken())
                 self.assertEqual((cleared.called, "/model may still stand" in memo["note"]), (not ours, ours), memo["note"])
 
-    def test_a_question_that_comes_up_before_the_switch_is_told_as_one(self):
-        run, memo = Runner(rc=[19, 0]), {}
+    def tried_again_after(self, rc, why):
+        run, memo = Runner(rc=[rc, 0]), {}
         self.assertEqual(self.step(memo, run), las.HELD)
-        self.assertEqual(memo["note"], "I could not switch to Opus 5.5 by myself yet: a question is open on its screen.")
+        self.assertEqual(memo["note"], f"I could not switch to Opus 5.5 by myself yet: {why}.")
         self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
+
+    def test_a_question_that_comes_up_before_the_switch_is_told_as_one(self):
+        self.tried_again_after(19, "a question is open on its screen")
+
+    def test_a_screen_that_changed_before_the_switch_was_typed_is_tried_again(self):
+        self.tried_again_after(17, "its screen could not be read")
 
     def test_an_open_question_is_not_told_as_a_screen_nobody_could_read(self):
         run, memo = Runner(ask=11), {"mine": True}      # its menu had taken the refusal off the screen, so no card follows

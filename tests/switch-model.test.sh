@@ -48,7 +48,8 @@ case " $* " in *" capture-pane "*)
     typed="$(awk '/ Enter *$/{t=""} / -l /{t=$0; sub(/.* -l /, "", t)} END{print t}' "$TMUX_LOG")"
     [ -z "$typed" ] || [ -z "${TMUX_BLIND_ONCE_TYPED:-}" ] || exit 1
     [ -z "$typed" ] || { text="${text/❯ \\n/❯ $typed\\n}"; text="${text/❯\\xc2\\xa0\\n/❯ $typed\\n}"; }
-    printf '%%1 4242 5 %s 0\n' "$(( $(printf '%b' "$text" | grep -n '^❯' | tail -1 | cut -d: -f1) - 1 ))";; esac
+    off=0; [ "$n" -lt "${TMUX_MOVED_FROM_N:-99999}" ] || off=9      # from the Nth look on its cursor stands elsewhere
+    printf '%%1 4242 5 %s 0\n' "$(( off + $(printf '%b' "$text" | grep -n '^❯' | tail -1 | cut -d: -f1) - 1 ))";; esac
   printf '%b' "$text";; esac
 case " $* " in *" capture-pane "*) ;; *" display-message "*"#{pane_id}"*) echo %1; exit 0;; esac
 case " $* " in *" send-keys "*" Escape "*) [ -n "${TMUX_HANG_ESCAPE:-}" ] && exec sleep 60;; esac
@@ -321,6 +322,7 @@ rc=$(TMUX_BLIND_ONCE_TYPED=1 run haiku); [ "$rc" = 7 ] && grep -q -- "-l /model 
 # --- --tell-unsent: 17 only while nothing of the switch was typed
 rc=$(TMUX_FAIL_CAPTURE_N=3 run opus --tell-unsent); [ "$rc" = 17 ] && ! grep -q send-keys "$TMUX_LOG" && ok "76 --tell-unsent: a pane that could not be read before the send: exit 17, nothing typed" || fail "76" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_FAIL_CAPTURE_N=3 run opus); [ "$rc" = 7 ] && ok "77 ...and without it the exit is 7 as before" || fail "77" "rc=$rc"
+rc=$(TMUX_MOVED_FROM_N=5 run opus --tell-unsent); [ "$rc" = 17 ] && grep -q "send failed" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "77b the pane changes after the first check, before the first key: exit 17, nothing typed" || fail "77b" "rc=$rc $(cat "$T/err")"
 rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "78 a switch typed and not accepted keeps its exit" || fail "78" "rc=$rc"
 rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
 rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"

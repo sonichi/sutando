@@ -703,6 +703,16 @@ def case_r_what_comes_of_a_nudge() -> list[str]:
         h.run(now=t + 7200, status_ts=t + 7190)
         if h.sent:
             fails.append(f"r) a restart is not the nudge's success, sent {h.sent}")
+    with tempfile.TemporaryDirectory() as td:       # the nudge's own turn stamped the status, then the core restarted
+        h = Harness(Path(td) / "d2.json")
+        h.run(now=t0, status_ts=t0 - 3600)
+        h.run(now=t0 + 300, status_ts=t0 - 3600)
+        h.run(now=t0 + 420, status_ts=t0 + 410)
+        early = list(h.sent)
+        h.run(now=t0 + 2100, status_ts=t0 + 2090, booted=True)
+        h.run(now=t0 + 5700, status_ts=t0 + 5690)
+        if h.nudges != 1 or early or h.sent:
+            fails.append(f"r) a restart after a nudge that was stamped is not its success, {h.nudges} nudges, sent {h.sent}")
     with tempfile.TemporaryDirectory() as td:       # the pane stays busy all day
         h = Harness(Path(td) / "e.json")
         h.refused = hc.NUDGE_BUSY
