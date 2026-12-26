@@ -14,6 +14,8 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 MIGRATE="$REPO/scripts/sutando-migrate.sh"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
 
 fail=0
 

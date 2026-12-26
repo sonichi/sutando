@@ -15,7 +15,7 @@
 #   7. user_defined_function_present catches all 7 fixture shapes.
 #   8. user_defined_function_present does NOT catch 3 negative fixtures.
 #
-# Runs offline, uses /tmp, leaves no trace.
+# Runs offline with a home folder and a workspace of its own (lib/own-home.sh).
 
 set -euo pipefail
 
@@ -23,14 +23,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 SETUP="$REPO/src/agent/claude/cli/sutando-shell-setup.sh"
 
-# The script resolves this checkout's target before it parses --from, so the
-# suite provides it: created only when absent, removed again at exit.
-_target="$(bash "$REPO/scripts/sutando-config.sh" claude-sutando-config-dir 2>/dev/null || true)"
-_made_target=""
-if [ -n "$_target" ] && [ ! -d "$_target" ]; then
-  mkdir -p "$_target" && _made_target="$_target"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
+_target="$SUTANDO_WORKSPACE/.claude-sutando"
+mkdir -p "$_target"
+echo '{"from": "the test home"}' > "$HOME/.claude/settings.json"
+_resolved="$(bash "$REPO/scripts/sutando-config.sh" claude-sutando-config-dir 2>/dev/null || true)"
+if [ "$_resolved" != "$_target" ]; then
+  echo "FATAL: the import would go to '$_resolved', not to this test's own folder" >&2
+  exit 1
 fi
-trap '[ -n "$_made_target" ] && rm -rf "$_made_target"; true' EXIT
 
 pass=0
 fail=0
@@ -274,6 +276,12 @@ assert_contains "--migrate routes to --import flow (header line)" "$out" "sutand
 #     '--migrate' in status, --import user sees '--import'.
 out=$(bash "$SETUP" --import 2>&1 </dev/null) || true
 assert_contains "--import echoes --import in status line" "$out" "sutando-shell-setup --import"
+
+if cmp -s "$HOME/.claude/settings.json" "$_target/settings.json"; then
+  assert_pass "--import copied this test's own home into this test's own workspace"
+else
+  assert_fail "--import copied this test's own home into this test's own workspace" "$_target/settings.json is missing or differs"
+fi
 
 # (d) Weight-reduction excludes are present in the rsync-filter
 #     declaration block (grep the source, not the runtime, since the dry-run
