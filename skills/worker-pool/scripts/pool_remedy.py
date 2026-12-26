@@ -585,6 +585,17 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
             or sup.classify_pane_text(capture.stdout, runtime) != ps.PANE_LIMIT
             or sup.pane_gate.pending_text(capture.stdout, sup.pane_gate.CLAUDE) != ""):
         return {"worker_id": worker_id, "outcome": "pane-changed-or-pending"}
+    # A worker switched to its own folders, but not restarted, still has the old inbox: a line would name no file. Looked at
+    # before the task is written, or every try would leave one more in a folder nobody reads.
+    import connections
+    from recovery_actions import session_env
+    own = connections.worker_dirs(worker_id, Path(workspace))
+    restart = {"worker_id": worker_id, "outcome": "restart-needed",
+               "why": "its session was started before the worker got its own folders"}
+    if own:
+        inbox = session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=run)
+        if inbox is None or os.path.realpath(inbox) != os.path.realpath(own[0]):
+            return restart if inbox else {**restart, "why": "the session's inbox could not be read"}
     ask = _sibling("pool_ask")
     try:
         delivery = ask.ask(workspace, worker_id,
@@ -602,14 +613,8 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
     # has both folders in its environment; the shared one holds the task, a worker's inbox there only a mark.
     folder = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent
     shared = folder == Path(workspace) / "tasks"
-    if not shared:
-        # A worker switched to its own folders, but not restarted, still has the old inbox: the line would name no file.
-        from recovery_actions import session_env
-        inbox = session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=run)
-        if inbox is None or os.path.realpath(inbox) != os.path.realpath(folder):
-            return {"worker_id": worker_id, "outcome": "restart-needed", "task_id": task_id,
-                    "why": "the session's inbox could not be read" if inbox is None
-                    else "its session was started before the worker got its own folders"}
+    if not shared and not own:              # switched just now: no session has these folders yet
+        return {**restart, "task_id": task_id}
     prompt = f"TASK_FILE: {'$SUTANDO_WORKSPACE_DIR/tasks' if shared else '$SUTANDO_TASKS_DIR'}/{task_id}.txt"
     try:
         sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),

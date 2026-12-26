@@ -384,7 +384,27 @@ class RecoveryLine(OnTmux):
         for name, value in env.items():
             subprocess.run(["tmux", "-S", self.sock, "set-environment", "-t", self.SEAT, name, value], check=True)
 
+    def test_a_worker_switched_while_its_task_is_written_gets_no_line(self):
+        import pool_remedy as remedy
+        import pool_ask
+        self.pane(limit=True)
+        ws = self.dir / "ws"
+        wid = sup.wi.new_worker_id()
+        sup.wi.create_worker(ws, runtime="claude", cwd=str(ws), host="fixture",
+                             session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
+        sup.pr.register_worker(ws, wid, "fixture-worker")
+        real = pool_ask.ask
+
+        def switched(*a, **k):
+            self.own_folders(ws, wid)
+            return real(*a, **k)
+        with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                patch.object(remedy.sup, "work_outstanding", return_value=True), patch.object(pool_ask, "ask", switched):
+            result = remedy.retry_limit(ws, REPO, wid)
+        self.assertEqual((result["outcome"], self.box(), self.got("enters")), ("restart-needed", "", ""), result)
+
     def test_a_worker_switched_to_its_own_folders_without_a_restart_gets_no_line(self):
+        import connections as C
         import spawn_worker as spawn
         import pool_remedy as remedy
         import pool_ask
@@ -402,8 +422,12 @@ class RecoveryLine(OnTmux):
                 pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
                 with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
                         patch.object(remedy.sup, "work_outstanding", return_value=True):
-                    result = remedy.retry_limit(ws, REPO, wid)
-                self.assertEqual(result["outcome"], "restart-needed", result)
+                    waiting = lambda: sorted(p.name for d in (ws / "tasks", C.worker_dirs(wid, ws)[0]) for p in Path(d).glob("task-*.txt"))
+                    before = waiting()
+                    results = [remedy.retry_limit(ws, REPO, wid) for _ in range(3)]
+                result = results[-1]
+                self.assertEqual(waiting(), before, "no recovery task piles up")
+                self.assertEqual({r["outcome"] for r in results}, {"restart-needed"}, results)
                 self.assertIn(why, result["why"])
                 self.assertEqual((self.box(), self.got("enters")), ("", ""))
 
