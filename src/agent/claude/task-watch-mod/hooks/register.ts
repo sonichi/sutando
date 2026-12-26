@@ -44,6 +44,8 @@ const FAILED_STARTS_SURE = 2
 /** What a dead turn took is sent again after these waits, the last one as often as it dies: an idle session has no
  *  later turn that would bring it back. The second try falls before the first notice. */
 export const DEAD_TURN_AGAIN_MS = [60_000, 480_000, 1_800_000]
+/** The same once the owner has heard of it for the last time: a message whose turns always die goes out a few times a day. */
+export const DEAD_TURN_LATER_MS = 3 * 3_600_000
 const STUCK_TICK_MS = 60_000
 // Every so many ticks it is asked whether anything of the run still waits.
 const STUCK_CHECK_TICKS = 5
@@ -402,6 +404,8 @@ export class TaskWatch {
   private stuck: Stuck | null = null
   // The owner was told that the session is stuck, and has not heard since that it works again.
   private toldStuck = false
+  // The one wait after a dead turn that counts (sendAgain): a later one ends the one before.
+  private againId = 0
   private takenInVain = new Set<string>()
   // How often a task's turn ended with words and no tool call; one that failed is not counted, it was never tried.
   private wordsOnly = new Map<string, number>()
@@ -721,13 +725,14 @@ export class TaskWatch {
   }
 
   /** After a dead turn: what it took is announced again once the wait is over, if it still waits (stillPending). Not at
-   *  a usage limit, which has a restart of its own, and not when a turn or the end of the run has settled it. */
+   *  a usage limit but once it has lifted, also when the run has ended for it; a turn that worked has taken them all. */
   private async sendAgain(run: Stuck): Promise<void> {
     run.resending = true
-    await this.host.sleep(DEAD_TURN_AGAIN_MS[Math.min(run.resent, DEAD_TURN_AGAIN_MS.length - 1)])
-    while (!this.stopped && this.stuck === run && LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')) await this.host.sleep(STUCK_TICK_MS)
+    const id = ++this.againId
+    await this.host.sleep(run.told > 1 ? DEAD_TURN_LATER_MS : DEAD_TURN_AGAIN_MS[Math.min(run.resent, DEAD_TURN_AGAIN_MS.length - 1)])
+    while (!this.stopped && id === this.againId && LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')) await this.host.sleep(STUCK_TICK_MS)
     run.resending = false
-    if (this.stopped || this.stuck !== run || !this.takenInVain.size) return
+    if (this.stopped || id !== this.againId || !this.takenInVain.size) return
     run.resent++
     this.note(`sending again what a dead turn took (try ${run.resent}): ${[...this.takenInVain].join(' ')}`)
     this.noticed.push(...this.takenInVain)

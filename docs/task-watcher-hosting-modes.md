@@ -164,8 +164,8 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   started by our message that ends with neither a tool call nor an answer, unless the person stopped it. When starts fail for 10 minutes (at least 5
   refusals, or 2 of the others) the Mod writes one owner message, the same way as for a hold: which
   session, how many messages still wait and since when, and what helps; after 3 hours a second and last
-  one. What a dead turn took is sent again after 1 and 8 minutes, then every half hour, so one passing
-  server fault heals itself; not at a usage limit. Time behind a running turn, and time the computer sleeps, is not counted. Only a main-loop tool
+  one. What a dead turn took is sent again after 1 and 8 minutes, then every half hour, and every 3 hours
+  after the second message, so one passing server fault heals itself; at a usage limit once that has lifted. Time behind a running turn, and time the computer sleeps, is not counted. Only a main-loop tool
   call ends the run as working; the owner then hears that it runs again, and tasks that dead turns took
   are checked once more. When none of its messages waits any more the run ends without a word. A Stop
   (above) and a usage limit are not counted: they have notices of their own. The input monitor's

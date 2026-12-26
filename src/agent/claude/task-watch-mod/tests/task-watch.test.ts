@@ -80,7 +80,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   const attempts: string[] = []
   const delays = [...(opts.submitDelays ?? [])]
   const ws = opts.ws ?? '/ws'
-  const engine = { silent: opts.silent ?? false, dead: opts.deadTurns ?? false }
+  const engine = { silent: opts.silent ?? false, dead: opts.deadTurns ?? false, words: false }
   let drops = opts.dropSubmits ?? 0
   const logs: string[] = []
   const trail: string[] = []
@@ -189,7 +189,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (engine.silent) return
       w.turnStart(undefined, text)
       if (!engine.dead) { w.toolBegan(); w.toolEnded() }
-      w.turnIdle(undefined, { reason: opts.reason, answer: opts.answer })
+      w.turnIdle(undefined, engine.words ? { reason: 'completed', answer: 'Later.' } : { reason: opts.reason, answer: opts.answer })
       void w.flush()
     },
     record: async (file, lines) => {
@@ -1255,6 +1255,51 @@ test('a fault that lasts: two tries before the notice, then one every half hour,
   h.dispositions['task-1.txt'] = 'answered'
   await h.clock.advance(HOURS)
   expect([h.submitted.length, bodies(h).length]).toEqual([5, 2])
+})
+
+test('two turns that die at a usage limit are sent again once it has lifted, hours later, without another turn', async () => {
+  const h = setup({ deadTurns: true, screen: JSON.stringify({ state: 'blocked-human', kind: 'usage-limit' }) })
+  await holdOne(h)
+  more(h, 2)
+  await h.clock.advance(4 * HOURS)
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
+  h.state.screen = JSON.stringify({ state: 'idle', kind: '' })
+  h.engine.dead = false
+  await h.clock.advance(2 * MINUTE)
+  expect(h.submitted.length).toBe(3)
+  expect(taskNames(h.submitted[2])).toEqual(['task-1.txt', 'task-2.txt'])
+  h.dispositions['task-1.txt'] = h.dispositions['task-2.txt'] = 'answered'
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.length).toBe(3)
+})
+
+test('a message whose turns always die goes out a few times a day, and the owner hears of it twice', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  await h.clock.advance(24 * HOURS)
+  expect(bodies(h).length).toBe(2)
+  expect(h.submitted.length).toBeGreaterThan(8)
+  expect(h.submitted.length).toBeLessThan(20)
+})
+
+test('one dead turn alone is no reason for a notice, however long its message waits', async () => {
+  const h = setup({ deadTurns: true, reason: 'error' })
+  await holdOne(h)
+  h.engine.words = true                     // the next try is answered in words, and its task still waits
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.length).toBeGreaterThan(1)
+  expect(h.publishes.filter((p) => !p[1].includes('got no answer'))).toEqual([])
+})
+
+test('a turn that worked settles it: what the dead turn took goes out once after it, and not again by the clock', async () => {
+  const h = setup({ deadTurns: true })
+  await holdOne(h)
+  h.engine.dead = false
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(0)
+  expect(h.submitted.length).toBe(2)
+  await h.clock.advance(24 * HOURS)         // its task still waits, as one the session has put off
+  expect([h.submitted.length, h.publishes]).toEqual([2, []])
 })
 
 test('not sent again: at a usage limit, while another turn runs until it ends, or when the task is done meanwhile', async () => {
