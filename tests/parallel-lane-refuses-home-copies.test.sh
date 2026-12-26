@@ -59,6 +59,8 @@ if [ "$(id -u)" != 0 ]; then
   copy no-access "workspace, without access," 'mkdir -p workspace/.claude-sutando && ln -s "$REAL/ws" workspace/ws && chmod 0 workspace'
   copy no-access-inside "workspace/.claude-sutando" \
     'mkdir -p workspace/.claude-sutando/a && ln -s "$REAL/ws" workspace/.claude-sutando/a/ws && chmod 0 workspace/.claude-sutando'
+  lane cannot-move 'echo K=v > .env; chmod 555 .' ".env (it could not be moved away)"
+  check "cannot-move: the suite fails, says so, and no other suite runs there" "$rc $said $([ -e "$R/2.rc" ] && echo ran)" "1 1 "
 fi
 
 # A link swapped in again and again while the lane looks and renames, by a process that left the suite's group.
