@@ -18,30 +18,27 @@ read_event() {
   return "$rc"
 }
 
-# lost_announcements: the lines the watcher wrote into ANNOUNCED_LOG that never came through `read_event`, each once.
-# For the caller's time-outs. A line is looked for only from the second time-out after it was written, so one that is on
-# its way is not taken for lost. Nothing else is looked at: what to announce, and to whom, stays the watcher's decision.
+# queue_lost_announcements: for the caller's time-outs. The lines the watcher wrote into ANNOUNCED_LOG that never came
+# through `read_event` go to `enqueue_announced_task`, each once; it refuses what is queued, claimed or answered. A line is
+# looked for only from the second time-out after it was written, so one that is on its way is not taken for lost.
+#
+# Nothing else is looked at: what to announce, and to whom, stays the watcher's decision. Two things can have changed since
+# then. The task may have left this inbox, taken back or accepted. And a core that is working may have found it itself, so
+# nothing is queued until `core_is_idle`; by then the answer is there.
 ANNOUNCED_DUE=0
-LOST_ANNOUNCEMENTS=""
-lost_announcements() {
-  local all
-  LOST_ANNOUNCEMENTS=""
-  [ -s "${ANNOUNCED_LOG:-}" ] || return 0
-  all="$(wc -l < "$ANNOUNCED_LOG")" || return 0
-  [ "$ANNOUNCED_DUE" -eq 0 ] || LOST_ANNOUNCEMENTS="$(
-    awk -v due="$ANNOUNCED_DUE" 'FILENAME == ARGV[1] { got[$0]++; next } FNR <= due && got[$0]-- <= 0' \
-      "$ANNOUNCED_LOG.read" "$ANNOUNCED_LOG" 2>/dev/null)" || LOST_ANNOUNCEMENTS=""
-  ANNOUNCED_DUE=$(( all ))
-  [ -z "$LOST_ANNOUNCEMENTS" ] || printf '%s\n' "$LOST_ANNOUNCEMENTS" >> "$ANNOUNCED_LOG.read"
-}
-
-# queue_lost_announcements: `enqueue_announced_task` for each of them, which refuses what is queued, claimed or answered.
 queue_lost_announcements() {
-  local line
-  lost_announcements
+  local due="$ANNOUNCED_DUE" lost line name
+  [ -s "${ANNOUNCED_LOG:-}" ] || return 0
+  ANNOUNCED_DUE="$(( $(wc -l < "$ANNOUNCED_LOG") ))"
+  [ "$due" -gt 0 ] || return 0
+  lost="$(awk -v due="$due" 'FILENAME == ARGV[1] { got[$0]++; next } FNR <= due && got[$0]-- <= 0' \
+    "$ANNOUNCED_LOG.read" "$ANNOUNCED_LOG" 2>/dev/null)" || return 0
+  [ -n "$lost" ] && core_is_idle || return 0
+  printf '%s\n' "$lost" >> "$ANNOUNCED_LOG.read"
   while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    log_notifier "queueing ${line#TASK_FILE: }: the watcher announced it, but the line never arrived"
-    enqueue_announced_task "${line#TASK_FILE: }"
-  done <<< "$LOST_ANNOUNCEMENTS"
+    name="${line#TASK_FILE: }"
+    [ -e "$TASKS_DIR/${name##*/}" ] || continue
+    log_notifier "queueing $name: the watcher announced it, but the line never arrived"
+    enqueue_announced_task "$name"
+  done <<< "$lost"
 }

@@ -239,6 +239,14 @@ core_is_healthy() {
   core_pane_is_healthy
 }
 
+# Stricter than healthy: no turn is running and nothing is in the composer.
+core_is_idle() {
+  local pane
+  pane="$(tmux -S "$TMUX_SOCKET" capture-pane -p -J -t "$TARGET" 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" classify --runtime claude --workspace "$WORKSPACE_DIR" \
+    --socket "$TMUX_SOCKET" --session "$SESSION" --probe 2>/dev/null)" = idle-ready ]
+}
+
 # The exact pane, not the session: a sibling window can outlive the core. tmux
 # answers a dead pane in a live session with rc 0 and a BLANK id, so the id must
 # be non-empty and, when a pane was declared, that exact pane.
