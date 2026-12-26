@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
-from ag2_sparrow import event_channel, gateway_instance, human_action  # noqa: E402
+from ag2_sparrow import connect_common, event_channel, gateway_instance, human_action  # noqa: E402
 from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
 
 TOKEN = "invented-for-this-test"
@@ -81,6 +81,16 @@ class RedirectsTest(unittest.TestCase):
                 self.assertEqual((came, others), (302, []))
                 self.assertLess(len(asked), 12)
 
+    def test_the_first_sign_in_keeps_to_the_same_rule(self):
+        for method, body in (("POST", {"device_code": "invented"}), ("GET", None)):
+            for bearer in ("", TOKEN):
+                with self.subTest(method=method, signed_in=bool(bearer)):
+                    self.gate.asked.clear()
+                    self.other.asked.clear()
+                    self.gate.answer = (302, f"https://localhost:{self.other.server_port}/there")
+                    status, _raw = connect_common._request_json(self.url + "/connect/poll", body, None, bearer=bearer)
+                    self.assertEqual((status, len(self.gate.asked), self.other.asked), (302, 1, []))
+
     def test_the_clients_other_calls_keep_to_the_same_rule(self):
         base, sign_in, log = self.url, {"Authorization": f"Bearer {TOKEN}"}, []
         inbox, store = mock.Mock(), mock.Mock()
@@ -117,6 +127,8 @@ class RedirectsTest(unittest.TestCase):
         here = "https://gateway.example.org"
         self.assertEqual(follow(here + "/a", here + ":443/b"), here + ":443/b")
         self.assertEqual(follow("http://gateway.example.org/a", here + "/b"), here + "/b")
+        self.assertEqual(follow("http://gateway.example.org:80/a", here + "/b"), here + "/b")
+        self.assertIsNone(follow("http://gateway.example.org:443/a", here + ":80/b"))
         self.assertIsNone(follow(here + "/a", "https://proxy.example.org:8080/b"))
 
 

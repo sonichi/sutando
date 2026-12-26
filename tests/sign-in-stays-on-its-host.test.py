@@ -8,6 +8,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp()
 from _helpers.redirecting_servers import needs_openssl, start_servers  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -28,28 +30,28 @@ ROOM = "!room:example.org"
 REFUSES = "follows no redirect"
 ELSEWHERE = "signs in at a fixed service that is not ours"
 WITHOUT = "carries no sign-in"
-# Files that send a sign-in or name a gateway path, and open a connection themselves: how often, and why they may.
+# Python files that send a sign-in or name a gateway path, and open a connection themselves: how often, and why they may.
 # Add a line only for one of these reasons. Everything else opens with src/same_host_open.py.
 DIRECT = {
-    "packages/ag2-sparrow/ag2_sparrow/adapters/claude_routine/routine_adapter.py": (3, ELSEWHERE),
-    "packages/ag2-sparrow/ag2_sparrow/agent_actions.py": (1, REFUSES),
-    "packages/ag2-sparrow/ag2_sparrow/connect_common.py": (2, REFUSES),
-    "packages/ag2-sparrow/ag2_sparrow/mcp_auth.py": (1, REFUSES),
-    "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py": (3, "adds a deadline to the rule, or " + REFUSES),
-    "scripts/posthog-usage-report.py": (1, ELSEWHERE),
-    "skills/account-switch/scripts/claude_signins.py": (2, ELSEWHERE),
-    "skills/agent-activity/scripts/phase_line.py": (1, ELSEWHERE),
-    "skills/report-feedback/report-feedback.py": (1, REFUSES),
-    "skills/skill-usage-report/scripts/report-usage.py": (1, REFUSES),
-    "skills/worker-pool/scripts/pool_provision.py": (1, REFUSES),
-    "skills/x-twitter/x-post.py": (1, ELSEWHERE),
-    "src/agent-api.py": (1, WITHOUT),
-    "src/agent_display_name.py": (2, REFUSES + ", or " + WITHOUT),
-    "src/cloud_auth.py": (1, REFUSES),
-    "src/discord-bridge.py": (1, "asks this computer"),
-    "src/health-check.py": (3, ELSEWHERE + ", or " + WITHOUT),
-    "src/morning-briefing.py": (1, WITHOUT),
-    "src/slack-bridge.py": (1, ELSEWHERE),
+    "packages/ag2-sparrow/ag2_sparrow/adapters/claude_routine/routine_adapter": (3, ELSEWHERE),
+    "packages/ag2-sparrow/ag2_sparrow/agent_actions": (1, REFUSES),
+    "packages/ag2-sparrow/ag2_sparrow/connect_common": (1, REFUSES),
+    "packages/ag2-sparrow/ag2_sparrow/mcp_auth": (1, REFUSES),
+    "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge": (3, "adds a deadline to the rule, or " + REFUSES),
+    "scripts/posthog-usage-report": (1, ELSEWHERE),
+    "skills/account-switch/scripts/claude_signins": (2, ELSEWHERE),
+    "skills/agent-activity/scripts/phase_line": (1, ELSEWHERE),
+    "skills/report-feedback/report-feedback": (1, REFUSES),
+    "skills/skill-usage-report/scripts/report-usage": (1, REFUSES),
+    "skills/worker-pool/scripts/pool_provision": (1, REFUSES),
+    "skills/x-twitter/x-post": (1, ELSEWHERE),
+    "src/agent-api": (1, WITHOUT),
+    "src/agent_display_name": (2, REFUSES + ", or " + WITHOUT),
+    "src/cloud_auth": (1, REFUSES),
+    "src/discord-bridge": (1, "asks this computer"),
+    "src/health-check": (3, ELSEWHERE + ", or " + WITHOUT),
+    "src/morning-briefing": (1, WITHOUT),
+    "src/slack-bridge": (1, ELSEWHERE),
 }
 
 
@@ -77,7 +79,7 @@ def clients():
         source = (REPO / name).read_text(encoding="utf-8")
         if "Bearer " in source or "/v1/" in source:
             if n := opens(source):
-                found[name] = n
+                found[name.removesuffix(".py")] = n
     return found
 
 
