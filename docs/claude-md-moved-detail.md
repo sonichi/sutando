@@ -36,7 +36,7 @@ python3 skills/secret-vault/secret-vault.py get KEY                        # pri
 python3 skills/secret-vault/secret-vault.py env KEY1 KEY2 -- python3 x.py  # inject as env vars
 ```
 
-If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk.
+If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk. A chat command only creates: a name that exists already, or one Sutando itself keeps (`src/vault_reserved.py`), is refused. Replacing is done on the computer: `python3 skills/secret-vault/secret-vault.py set KEY`, which reads the new value from its input.
 
 ## Vault python usage
 

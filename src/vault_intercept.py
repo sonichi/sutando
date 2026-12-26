@@ -19,6 +19,9 @@ Usage (in any bridge's message handler):
     # result.stored — keys successfully stored to Keychain
     # result.failed — keys that failed to store (still redacted from text)
 
+A chat command only creates. A name that exists, or that one of Sutando's own services writes
+(vault_reserved), is refused, and the text names the local command that replaces it.
+
 Supported syntax (all case-insensitive):
     vault set KEY value
     vault set KEY "value with spaces"
@@ -48,6 +51,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 import keychain_stdin
+from vault_reserved import is_reserved
 from vault_set_grammar import VAULT_SET_RE as _VAULT_SET_RE
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
 
@@ -169,6 +173,8 @@ KEYCHAIN_TIMEOUT_CODE = "vault_keychain_timeout"
 KEYCHAIN_STATE_UNKNOWN_CODE = "vault_keychain_state_unknown"
 KEYCHAIN_UNREADABLE_CODE = "vault_keychain_unreadable"
 INDEX_NOT_WRITTEN_CODE = "vault_index_not_written"
+# The local command that replaces a secret, as run from the repo folder.
+REPLACE_COMMAND = "python3 skills/secret-vault/secret-vault.py set"
 OVERTOOK_NOTE = "another write of this key landed just before; this value replaced it"
 
 # The index fingerprints' key: an item of its own, under an account no vault key can name.
@@ -196,6 +202,14 @@ class ValueRefused(RuntimeError):
 
     def __init__(self, reason: str):
         super().__init__(f"{self.CODE}: not stored, {reason}")
+        self.reason = reason
+
+
+class NotCreated(RuntimeError):
+    """A chat command's name may not be created; nothing was written. The reason names no secret."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"vault_not_created: {reason}")
         self.reason = reason
 
 
@@ -363,6 +377,31 @@ def _store_in_keychain(key: str, value: str) -> Saved:
     with writer_lock():
         overtook = _entry(key) != asked
         return Saved(_store_in_keychain_locked(key, value, line), overtook)
+
+
+def _create_in_keychain(key: str, value: str) -> None:
+    """Store `key` only while the Keychain holds no such item; NotCreated when it does or it is reserved."""
+    line = _add_line(_ACCOUNT, key, value)
+    replace = f"replacing it is done with `{REPLACE_COMMAND} {key}`, run in the Sutando folder on the computer"
+    if is_reserved(key):
+        raise NotCreated(f"{key} is reserved for a secret Sutando itself keeps; {replace}")
+    with writer_lock():
+        if _item_present(key):
+            raise NotCreated(f"{key} already exists and was left as it was; {replace}")
+        _store_in_keychain_locked(key, value, line)
+
+
+def _item_present(key: str) -> bool:
+    """Whether the Keychain holds an item under `key`, its secret not read; RuntimeError when it cannot say."""
+    try:
+        result = subprocess.run(["security", "find-generic-password", "-a", _ACCOUNT, "-s", key],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=_KEYCHAIN_READ_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{KEYCHAIN_UNREADABLE_CODE}: no answer on whether '{key}' exists; nothing was written") from None
+    if result.returncode not in (0, _ERRSEC_ITEM_NOT_FOUND):
+        raise RuntimeError(f"{KEYCHAIN_UNREADABLE_CODE}: could not tell whether '{key}' exists; nothing was written")
+    return result.returncode == 0
 
 
 def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
@@ -700,10 +739,13 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                     f"[STORED-IN-KEYCHAIN].]"
                 )
         try:
-            saved = _store_in_keychain(key, value)
+            _create_in_keychain(key, value)
             stored.append(key)
-            overtook = f" [vault: {OVERTOOK_NOTE}]" if saved.overtook else ""
-            return f"vault set {key} [STORED-IN-KEYCHAIN]{overtook}"
+            return f"vault set {key} [STORED-IN-KEYCHAIN]"
+        except NotCreated as e:
+            failed.append(key)
+            return (f"vault set {key} [VAULT-NOT-STORED] [vault: {e.reason}. AGENT: tell the owner this in one "
+                    f"plain sentence with the command; never ask for the value here.]")
         except ValueRefused as e:
             failed.append(key)
             return f"vault set {key} [VAULT-STORE-FAILED] [vault: not stored, {e.reason}]"

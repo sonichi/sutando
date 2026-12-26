@@ -593,7 +593,7 @@ class AgentEndpoint(Base):
     def test_the_split_form_without_a_vault_url_fails_with_the_one_command_that_fixes_it(self):
         rc, seen, err = self.started(vault(url=None))
         self.assertEqual((rc, seen), (1, {}))
-        self.assertIn(f"`vault set {cli.url_vault_key(SEG)} <the agent's gateway URL>`", err)
+        self.assertIn(f"secret-vault.py set {cli.url_vault_key(SEG)}` and give it the agent's gateway URL", err)
         self.assertNotIn("tok-agent", err)
 
     def test_a_combined_token_ignores_the_vault_url(self):
@@ -632,7 +632,7 @@ class AgentEndpoint(Base):
         rc, seen, err = self.started(vault(token=self.URL_SHAPED_BEARER, url=None, asked=asked))
         self.assertEqual((rc, seen), (1, {}))
         self.assertIn("If it is a combined token that lost its '|'", err)
-        self.assertIn(f"if it is an opaque bearer, run `vault set {cli.url_vault_key(SEG)}", err)
+        self.assertIn(f"if it is an opaque bearer, run `python3 skills/secret-vault/secret-vault.py set {cli.url_vault_key(SEG)}", err)
         self.assertNotIn("GGGG7777", err)
         self.assertEqual(asked, [cli.vault_key(SEG), cli.url_vault_key(SEG)])
 
@@ -692,7 +692,7 @@ class AgentEndpoint(Base):
         self.declare()
         cases = ((vault(token=f"{AGENT_URL}|tok-agent", url=None), 0, "ok: bridge-probe-agent-ag2-space-", "from its token"),
                  (vault(), 0, "ok: bridge-probe-agent-ag2-space-", f"from {cli.url_vault_key(SEG)}"),
-                 (vault(url=None), 1, "WILL NOT START: bridge-probe-agent-ag2-space-", f"vault set {cli.url_vault_key(SEG)}"))
+                 (vault(url=None), 1, "WILL NOT START: bridge-probe-agent-ag2-space-", f"secret-vault.py set {cli.url_vault_key(SEG)}"))
         for get_key, want_rc, head, tail in cases:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

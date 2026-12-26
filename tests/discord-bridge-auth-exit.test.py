@@ -77,7 +77,7 @@ def run_with(exc: BaseException):
 
 outcome, err = run_with(discord.LoginFailure("Improper token has been passed."))
 check(outcome == ("exit", 78), f"LoginFailure -> exit 78 (got {outcome})")
-check("DISCORD_BOT_TOKEN" in err and "vault set DISCORD_BOT_TOKEN" in err,
+check("DISCORD_BOT_TOKEN" in err and "secret-vault.py set DISCORD_BOT_TOKEN" in err,
       "log names the key and the fix")
 check("test-stub-token" not in err, "log never carries the token value")
 

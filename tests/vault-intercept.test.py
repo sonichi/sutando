@@ -344,7 +344,7 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         secret lands. If this ever starts passing `stored=[KEY]`, the recovery
         sentence's hedge ("ATTEMPTS storage") would be understating a real
         guarantee, and the message should be revisited deliberately."""
-        with patch.object(vault_intercept, "_store_in_keychain",
+        with patch.object(vault_intercept, "_create_in_keychain",
                           side_effect=RuntimeError("keychain locked")):
             r = intercept_vault_commands(
                 'vault set TELEGRAM_BOT_TOKEN "123456789:AAFAKEfakeFAKEfakeFAKEfakeFAKEfake"')
@@ -887,6 +887,7 @@ exec sleep 30
             vault_intercept.set_vault_key("LANDED_SET", "v-set")
             self.assertIn("LANDED_SET", self._keys(), "the manifest matches what the Keychain holds")
             secret = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
+            os.unlink(self.item)  # this stand-in holds one item for every name, and a chat only creates
             result = intercept_vault_commands(f"vault set LANDED_CHAT {secret}")
         self.assertEqual((result.stored, result.failed), (["LANDED_CHAT"], []))
         self.assertIn("LANDED_CHAT", self._keys())

@@ -142,8 +142,8 @@ class SaveIds(Box):
         self.assertEqual((vault.vault_save_id(KEY), self.entry()["save_id"]), (first, first))
         self.assertRegex(first, r"^[0-9a-f]{32}$")
         self.assertNotEqual(vault.set_vault_key(KEY, "one").save_id, first, "the same value is a new save")
-        vault.intercept_vault_commands(f'vault set {KEY} "two"')
-        self.assertNotIn(vault.vault_save_id(KEY), (None, first))
+        vault.intercept_vault_commands('vault set FROM_CHAT "two"')
+        self.assertNotIn(vault.vault_save_id("FROM_CHAT"), (None, first))
 
     def test_an_entry_from_before_ids_stays_valid_and_unknown(self):
         vault.set_vault_key(KEY, "one")
@@ -291,8 +291,8 @@ class NoAnswer(Box):
         self.assertEqual(self.held(), "s3cret-two")
         self.refused(self.save_id)
         with patch.object(vault, "_register_key", side_effect=OSError("disk")):
-            result = vault.intercept_vault_commands(f'vault set {KEY} "s3cret-chat"')
-        self.assertEqual((result.failed, "s3cret-chat" in result.text), ([KEY], False), "the chat path redacts it")
+            result = vault.intercept_vault_commands('vault set FROM_CHAT "s3cret-chat"')
+        self.assertEqual((result.failed, "s3cret-chat" in result.text), (["FROM_CHAT"], False), "the chat path redacts it")
 
     def test_a_security_that_cannot_be_run_writes_nothing(self):
         (self.box / "bin" / "security").unlink()
@@ -314,12 +314,24 @@ class TwoProcesses(Box):
         self.assertEqual(self.held(), "typed value")
 
     def test_the_replace_first_is_told_to_the_typed_command_that_replaces_it(self):
-        for verb, told in (("typed", "typed overtook"),
-                           ("chat", f"chat vault set {KEY} [STORED-IN-KEYCHAIN] [vault: {vault.OVERTOOK_NOTE}]")):
-            typed, page = self.pair(verb)
-            self.assertTrue(self.finish(page).startswith("replaced "))
-            self.assertEqual(self.finish(typed), told)
-            self.assertEqual(self.held(), "typed value")
+        typed, page = self.pair("typed")
+        self.assertTrue(self.finish(page).startswith("replaced "))
+        self.assertEqual(self.finish(typed), "typed overtook")
+        self.assertEqual(self.held(), "typed value")
+
+    def test_a_chat_command_beside_a_replace_never_overwrites_it(self):
+        typed, page = self.pair("chat")
+        self.assertTrue(self.finish(page).startswith("replaced "))
+        self.assertIn("already exists", self.finish(typed))
+        self.assertEqual(self.held(), "page value")
+
+    def test_two_chat_commands_creating_one_name_make_exactly_one(self):
+        for n in range(4):
+            both = {value: self.child("chat", value, key=f"NEW_{n}") for value in ("a", "b")}
+            for p in both.values():
+                self.go(p)
+            stored = [value for value, p in both.items() if "[STORED-IN-KEYCHAIN]" in self.answer(p)]
+            self.assertEqual(stored, [self.held(f"NEW_{n}")])
 
     def test_released_together_exactly_one_is_told_whichever_comes_first(self):
         for _ in range(6):
@@ -459,13 +471,13 @@ class OnStdin(Box):
     def test_no_value_and_no_fingerprint_key_is_ever_an_argument(self):
         save_id = vault.set_vault_key(KEY, "s3cret-one").save_id
         vault.replace_if(KEY, save_id, "s3cret-two")
-        vault.intercept_vault_commands(f'vault set {KEY} "s3cret-three"')
+        vault.intercept_vault_commands('vault set FROM_CHAT "s3cret-three"')
         log = (self.store / "argv.log").read_text()
         fp_key = fake_security.item(self.store, "sutando-vault-index", "fingerprint-key").read_text()
         self.assertNotIn("s3cret", log)
         self.assertNotIn(fp_key, log)
         self.assertNotIn("add-generic-password", log)
-        self.assertEqual(self.held(), "s3cret-three")
+        self.assertEqual((self.held(), self.held("FROM_CHAT")), ("s3cret-two", "s3cret-three"))
 
     def test_a_value_too_long_for_one_line_is_refused_with_sizes_and_nothing_written(self):
         save_id = vault.set_vault_key(KEY, "one").save_id

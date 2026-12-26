@@ -91,7 +91,7 @@ def raising_app(exc):
 bolt_rejected = BoltError("`token` is invalid (auth.test result: {'ok': False, 'error': 'invalid_auth'})")
 out, err = outcome_of(lambda: mod._build_app(raising_app(bolt_rejected)))
 check(out == ("exit", 78), f"auth.test invalid_auth -> exit 78 (got {out})")
-check("vault set SLACK_BOT_TOKEN" in err and "xoxb-test-not-real" not in err,
+check("secret-vault.py set SLACK_BOT_TOKEN" in err and "xoxb-test-not-real" not in err,
       "log names SLACK_BOT_TOKEN and the fix, never the value")
 out, _ = outcome_of(lambda: mod._build_app(raising_app(OSError("network down"))))
 check(out == ("raised", "OSError"), f"a transport fault stays a crash (got {out})")
@@ -113,7 +113,7 @@ class Handler:
 
 out, err = outcome_of(lambda: mod._start_socket_mode(Handler(SlackApiError("invalid_auth"))))
 check(out == ("exit", 78), f"apps.connections.open invalid_auth -> exit 78 (got {out})")
-check("vault set SLACK_APP_TOKEN" in err, "log names SLACK_APP_TOKEN")
+check("secret-vault.py set SLACK_APP_TOKEN" in err, "log names SLACK_APP_TOKEN")
 for code in ("not_allowed_token_type", "missing_scope"):
     out, _ = outcome_of(lambda: mod._start_socket_mode(Handler(SlackApiError(code))))
     check(out == ("exit", 78), f"apps.connections.open {code} (a config error) -> exit 78 (got {out})")
