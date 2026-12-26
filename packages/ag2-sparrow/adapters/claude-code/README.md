@@ -637,16 +637,17 @@ host supervisor through `_dirs.set_dirs()`, so the root is
 environment only (the workspace's own binding is the core's agent), and
 install writes no job: it writes `<root>.bridge/worker.json`, a declaration
 naming the worker, the module, the same environment and the vault key the
-token is read from (`vault set AG2_RELAY_TOKEN_BRIDGE_… <token>`). Store the
+token is read from (`python3 skills/secret-vault/secret-vault.py set AG2_RELAY_TOKEN_BRIDGE_…` on the
+computer, which reads the token from its input; a chat may not set it). Store the
 combined `https://<gateway>|<secret>` relay token there, or a bare secret plus
 the agent's gateway URL under the matching URL key
-(`vault set AG2_RELAY_URL_BRIDGE_… <the agent's gateway URL>`, which install
-prints): a declared bridge never takes its endpoint from the host's environment
+(`AG2_RELAY_URL_BRIDGE_…`, set the same way with the agent's gateway URL; install
+prints the command): a declared bridge never takes its endpoint from the host's environment
 (`REMOTE_TASK_URL`, `AG2_REMOTE_URL`, `GATEWAY_URL` and `RELAY_URL` are stripped)
 or from the declaration, and a URL inside the token wins over the URL key. A
 bare secret with no URL key does not start; `python3 src/sparrow_agent_bridge.py
 --preflight` lists every declared agent and, for one that will not start, the
-one `vault set` that fixes it. sparrowd
+one command that fixes it. sparrowd
 reads every marked `<workspace>/agents/*.bridge/worker.json` at its start and
 on every scan after it (`src/sparrowd.py`, `--rescan-s`, 30 s by default) and
 runs each as a worker through `src/sparrow_agent_bridge.py`:

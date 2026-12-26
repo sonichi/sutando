@@ -12,6 +12,6 @@ EXIT_AUTH_REJECTED = 78
 
 def exit_auth_rejected(channel: str, key: str) -> "None":
     """Log one line naming the credential key (never its value), then exit 78."""
-    print(f"[{channel}-bridge] provider rejected {key}; fix: vault set {key} <value>, "
-          "then restart (bash src/restart.sh)", file=sys.stderr, flush=True)
+    print(f"[{channel}-bridge] provider rejected {key}; fix: python3 skills/secret-vault/secret-vault.py set {key} "
+          "(it reads the new value from its input), then restart (bash src/restart.sh)", file=sys.stderr, flush=True)
     raise SystemExit(EXIT_AUTH_REJECTED)

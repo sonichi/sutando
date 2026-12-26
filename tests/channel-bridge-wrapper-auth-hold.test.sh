@@ -77,7 +77,7 @@ check "one auth-failed notice" "$(notices "$d" auth-failed)" 1
 check "no restart notice" "$(notices "$d" restarted)" 0
 check "notice names the vault key" \
   "$(grep -l 'DISCORD_BOT_TOKEN' "$d"/ws/results/proactive-discord-bridge-auth-failed-*.txt | wc -l | tr -d ' ')" 1
-check "log names the fix" "$(count "$d/o.log" 'held: credential rejected (DISCORD_BOT_TOKEN); vault set')" 1
+check "log names the fix" "$(count "$d/o.log" 'held: credential rejected (DISCORD_BOT_TOKEN); python3 skills/secret-vault/secret-vault.py set')" 1
 # Future-dated on purpose: a hold that compared against its own start time retried until the clock caught up.
 echo $(( $(/bin/date +%s) + 30 )) > "$d/ws/state/channel-bridge-supervisor/deliberate-restart"
 wait_for "the retry's hold" ge held "$d" 2 && settle "$d"

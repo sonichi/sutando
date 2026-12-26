@@ -260,10 +260,10 @@ def endpoint(decl: dict, token: str, get_key) -> "tuple[str, str]":
         return "", (f"the token under {token_key} has no gateway: it starts with a URL scheme but has no "
                     f"url|secret separator. If it is a combined token that lost its '|', store it again as "
                     f"https://<gateway>|<secret> under {token_key}; if it is an opaque bearer, run "
-                    f"`vault set {key} <the agent's gateway URL>`")
+                    f"`{adapter.SET_LOCALLY} {key}` and give it the agent's gateway URL")
     if not url:
         return "", (f"the token under {token_key} is a bare secret and the vault has no {key}: run "
-                    f"`vault set {key} <the agent's gateway URL>`, or store the combined "
+                    f"`{adapter.SET_LOCALLY} {key}` and give it the agent's gateway URL, or store the combined "
                     f"https://<gateway>|<secret> token under {token_key}")
     problem = _sources.gateway_url_problem(url)
     return ("", f"{key} {problem}") if problem else (url, "")

@@ -140,12 +140,12 @@ emit_restart_alert() {  # $1 = the previous child's exit code, when known
 # Hold, with no child, until a deliberate-restart stamp newer than the one this child launched under.
 hold_for_credentials() {
   NOW="$(date +%s)"
-  echo "[$CHANNEL-bridge-wrapper] held: credential rejected ($AUTH_KEYS); vault set <KEY> <value>, then bash src/restart.sh" >&2
+  echo "[$CHANNEL-bridge-wrapper] held: credential rejected ($AUTH_KEYS); python3 skills/secret-vault/secret-vault.py set <KEY>, then bash src/restart.sh" >&2
   # The held file records the stamp each rejection ran under: one notice per owner restart, across relaunches.
   if [ ! -f "$AUTH_HELD" ] || [ "$LAUNCH_STAMP" -gt "$(_stamp "$AUTH_HELD")" ]; then
     # The launch stamp in the name keeps a retry's notice from overwriting one sent the same second.
     publish_notice "auth-failed-r$LAUNCH_STAMP" \
-      "⚠️ The $CHANNEL bridge is stopped: the provider rejected its token ($AUTH_KEYS). Store a valid one with \`vault set <KEY> <value>\`, then restart Sutando (bash src/restart.sh); a stale token in that channel's .env wins over the vault, so clear it there too. It will not retry until then."
+      "⚠️ The $CHANNEL bridge is stopped: the provider rejected its token ($AUTH_KEYS). Store a valid one on the computer with \`python3 skills/secret-vault/secret-vault.py set <KEY>\`, then restart Sutando (bash src/restart.sh); a stale token in that channel's .env wins over the vault, so clear it there too. It will not retry until then."
   fi
   printf '%s\n%s\n' "$LAUNCH_STAMP" "$$" > "$AUTH_HELD"
   while [ "$STOPPING" = 0 ] && [ "$(_stamp "$DELIBERATE")" -le "$LAUNCH_STAMP" ]; do

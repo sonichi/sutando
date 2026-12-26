@@ -21,9 +21,9 @@ install. A Codex core without the app follows `docs/codex-core.md`
 
 1. **Get an agent identity and store its token safely.** In AG2 Space, connect an agent
    and copy its token: the `<relay-url>|<secret>` string. It is a credential.
-   - Keep the canonical copy in the vault: send `vault set REMOTE_TASK_TOKEN <token>` over
-     Slack or Discord (the bridge stores it in the Keychain before it touches disk), or run
-     `python3 skills/secret-vault/secret-vault.py set REMOTE_TASK_TOKEN` and paste it.
+   - Keep the canonical copy in the vault: run
+     `python3 skills/secret-vault/secret-vault.py set REMOTE_TASK_TOKEN` on the computer and paste it.
+     A `vault set` in a chat refuses this name.
    - The helper reads the token from the ag2space channel env file on each connect, so
      that file also holds it as `REMOTE_TASK_TOKEN='<relay-url>|<secret>'`
      (`bash scripts/sutando-config.sh claude-home-path channels/ag2space/.env` prints the

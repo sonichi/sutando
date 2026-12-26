@@ -22,6 +22,9 @@ from pathlib import Path
 from . import _dirs, agent_identity, connect_common as cm, gateway_credential_sources as _sources
 from .bounded_file_read import read_regular
 
+# Under Sutando, how the owner stores these keys: a `vault set` in a chat refuses them.
+SET_LOCALLY = "python3 skills/secret-vault/secret-vault.py set"
+
 # Who runs the agent's bridge: this install's own unit, a host supervisor from a declaration, or
 # whoever already did (an explicit root); a config without BRIDGE predates the choice: external.
 UNIT, EXTERNAL = "unit", "external"
@@ -619,9 +622,9 @@ def _declare(cfg: dict, command: str, env: dict) -> str:
               f"the seat {cfg['TOKEN_ENV_FILE']} and the token file it names)")
         return ""
     print(f"declared: {bridge_home(root) / DECLARATION} ({mode} runs it as worker {name} on its next scan; the token "
-          f"is read from the vault: vault set {cfg['TOKEN_VAULT_KEY']} <the agent's relay token>)")
-    print(f"if that token is a bare secret, not https://<gateway>|<secret>, also: vault set "
-          f"{url_vault_key(Path(root).name)} <the agent's gateway URL>")
+          f"is read from the vault: {SET_LOCALLY} {cfg['TOKEN_VAULT_KEY']}, then give it the agent's relay token)")
+    print(f"if that token is a bare secret, not https://<gateway>|<secret>, also: {SET_LOCALLY} "
+          f"{url_vault_key(Path(root).name)}, then give it the agent's gateway URL")
     return ""
 
 

@@ -346,7 +346,7 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         secret lands. If this ever starts passing `stored=[KEY]`, the recovery
         sentence's hedge ("ATTEMPTS storage") would be understating a real
         guarantee, and the message should be revisited deliberately."""
-        with patch.object(vault_intercept, "_store_in_keychain",
+        with patch.object(vault_intercept, "_create_in_keychain",
                           side_effect=RuntimeError("keychain locked")):
             r = intercept_vault_commands(
                 'vault set TELEGRAM_BOT_TOKEN "123456789:AAFAKEfakeFAKEfakeFAKEfakeFAKEfake"')
@@ -494,11 +494,11 @@ class TestMultipleVaultSets(unittest.TestCase):
 class TestKeychainInteraction(unittest.TestCase):
     VALUE = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
 
-    def test_writes_one_item_updating_in_place(self):
+    def test_writes_one_item_without_the_replace_flag(self):
         items, adds = _stored(f"vault set MYKEY {self.VALUE}")
         self.assertEqual(items, {"MYKEY": self.VALUE})
         self.assertEqual(len(adds), 1)
-        self.assertIn("-U", adds[0])   # update flag must be present
+        self.assertNotIn("-U", adds[0])   # a chat command creates and never replaces
         self.assertEqual(fake_security.opt(adds[0], "-a"), "sutando")
 
     def test_the_value_is_on_stdin_and_never_an_argument(self):
@@ -588,9 +588,9 @@ class TestErrorHandling(unittest.TestCase):
         with patch("vault_intercept.subprocess.run", return_value=failed_proc):
             result = intercept_vault_commands(f"vault set K {value}")
         self.assertNotIn(value, result.text)
-        # The read-back fails too, so nobody can say whether it was stored.
-        self.assertIn("[VAULT-STATE-UNKNOWN]", result.text)
-        self.assertEqual((result.stored, result.failed, result.unsure), ([], [], ["K"]))
+        # The check before the write already fails, so nothing was written.
+        self.assertIn("[VAULT-STORE-FAILED]", result.text)
+        self.assertEqual((result.stored, result.failed, result.unsure), ([], ["K"], []))
 
     def test_partial_failure_redacts_all(self):
         """With N vault commands, a failure on command M must not expose 1..M-1 secrets."""
@@ -889,6 +889,7 @@ exec sleep 30
             vault_intercept.set_vault_key("LANDED_SET", "v-set")
             self.assertIn("LANDED_SET", self._keys(), "the manifest matches what the Keychain holds")
             secret = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
+            os.unlink(self.item)  # this stand-in holds one item for every name, and a chat only creates
             result = intercept_vault_commands(f"vault set LANDED_CHAT {secret}")
         self.assertEqual((result.stored, result.failed), (["LANDED_CHAT"], []))
         self.assertIn("LANDED_CHAT", self._keys())
