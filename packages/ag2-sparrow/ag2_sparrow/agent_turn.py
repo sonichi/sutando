@@ -245,6 +245,7 @@ def _take_journal_lock(state_dir: Path, wait_s: "float | None" = None) -> "tuple
     lock.parent.mkdir(parents=True, exist_ok=True)
     body = f"{os.getpid()} {secrets.token_hex(8)} {int(time.time() * 1000)}"
     deadline = time.monotonic() + (JOURNAL_LOCK_WAIT_S if wait_s is None else wait_s)
+    retrying = False
     while True:
         try:
             fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -252,11 +253,17 @@ def _take_journal_lock(state_dir: Path, wait_s: "float | None" = None) -> "tuple
             if os.name != "nt" and isinstance(e, PermissionError):
                 raise
             if os.name == "nt":  # PermissionError there: another process is just removing the lock
-                if _reclaim_windows_lock(lock):
+                # Even a zero wait permits one immediate open after a reclaim.
+                if not retrying and _reclaim_windows_lock(lock):
+                    retrying = True
                     continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                time.sleep(min(_LOCK_POLL_S, remaining))
                 if time.monotonic() >= deadline:
                     return None
-                time.sleep(_LOCK_POLL_S)
+                retrying = False
                 continue
             try:
                 held = lock.read_text().split()

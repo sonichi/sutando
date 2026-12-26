@@ -342,11 +342,16 @@ under `state/connections-launch/<instance>.json`:
 
 | `state` | When |
 |---|---|
-| `pending` | Saved; no sidecar yet (bridge not up, or never launched). |
+| `pending` | Waiting for a first poll or confirmation of a Windows bridge whose writer cannot be observed. |
 | `connected` | The sidecar says `connected: true`. |
 | `disconnected` | The sidecar says `connected: false` for a non-auth reason. |
 | `parked` | With `reason: disabled`: the owner disconnected the row; its bridge is stopped and no launcher starts it until `reconnect` (whatever a stale sidecar still says). With `reason: parked`: `park`, `park_legacy` or `promote(park=True)` stopped it; down until `unpark` or a promote back. |
 | `failed` | With `reason`: `no_token`, `no_identity` (a named row whose gateway named no agent), `launch_failed`, `lease_timeout`, `exited` (the child ended and no other process holds the lease; `rc` in the launch record), `retained_lease`, `auth_rejected` (the sidecar reports a 401/403 or a pending re-enrol). |
+
+On Windows, if the writer cannot be observed, a positive flag needs a successful poll
+within 180 seconds. Otherwise the row waits in `pending` with `status.connected` set to
+`null`. Promotion gives a matching lease holder time to confirm its connection before
+the normal timeout. It does not stop that bridge just because the poll is old.
 
 Readers that must not write take the record through the read-only helpers, which never import
 from the environment: `read_rows`, `primary_row`, `primary_server` (the install's default server

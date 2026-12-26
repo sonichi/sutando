@@ -1,4 +1,5 @@
 """Exercise process decisions with synthetic owners. No signal is sent."""
+import json
 import os
 import sys
 import tempfile
@@ -31,9 +32,55 @@ class ProcessChecks(unittest.TestCase):
                 self.assertIs(holder_lock._pid_alive(41), expected)
                 with patch.object(holder_lock, "start_time", side_effect=AssertionError):
                     self.assertIs(holder_lock.verify_lineage(41, "old"), False if expected is False else None)
-                self.assertIs(connections._writer_gone({"pid": 41}), expected is False)
+                self.assertIs(connections._writer_gone({"pid": 41}), None if expected is None else not expected)
                 self.assertIs(connections._no_longer_our_child(41), expected is False)
                 self.assertIs(services_status._real_pid_alive(41), expected)
+
+    def test_connection_and_promotion_need_a_recent_poll_when_the_writer_is_unknown(self):
+        row = {"instance": "demo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "state" / connections.sidecar_name("demo")
+            path.parent.mkdir()
+            fake = Mock(wraps=os)
+            fake.name, fake.kill.side_effect = "nt", AssertionError
+            with patch.object(connections, "os", fake), patch.object(connections, "bridge_pid", return_value=41), \
+                    patch.object(connections, "_exited", return_value=False), patch.object(outbox, "pid_alive") as probe, \
+                    patch.object(connections.time, "time", return_value=1000):
+                for alive, poll, state, connected, holder in (
+                    (True, 1, "connected", True, 41), (False, 999, "disconnected", False, 0),
+                    (None, 820, "connected", True, 41), (None, 819, "pending", None, None),
+                    (None, None, "pending", None, None), (None, 1100, "pending", None, None),
+                    (None, "999", "pending", None, None),
+                ):
+                    with self.subTest(alive=alive, poll=poll):
+                        probe.return_value = alive
+                        path.write_text(json.dumps(dict(pid=41, connected=True, last_ok_ts=poll)), encoding="utf-8")
+                        shown = connections.status_for(row, root)
+                        self.assertEqual(shown["state"], state)
+                        self.assertIs(shown["status"]["connected"], connected)
+                        self.assertEqual(shown["status"]["last_ok_ts"], poll)
+                        self.assertEqual(connections._connected_bridge(row, root), holder)
+                        if connected:
+                            connections._await_connected("demo", 41, root, 0)
+                        else:
+                            with self.assertRaises(connections.NewPrimaryNotConnected):
+                                connections._await_connected("demo", 41, root, 0)
+
+                probe.return_value = None
+                path.write_text('{"pid":41,"connected":true,"last_ok_ts":1}', encoding="utf-8")
+                self.assertEqual(connections.status_for(dict(row, disabled=True), root)["state"], "parked")
+                fake.name = "posix"
+                fake.kill.side_effect = PermissionError
+                self.assertEqual(connections.status_for(row, root)["state"], "connected")
+                self.assertEqual(connections._connected_bridge(row, root), 41)
+                fake.name, fake.kill.side_effect = "nt", AssertionError
+                path.write_text('{"pid":41,"proc_start":"old","connected":true,"last_ok_ts":999}', encoding="utf-8")
+                with patch.object(connections.workspace_lock, "proc_start", return_value="new"):
+                    self.assertEqual(connections.status_for(row, root)["state"], "disconnected")
+                    self.assertEqual(connections._connected_bridge(row, root), 0)
+                path.write_text('{"pid":42,"connected":true,"last_ok_ts":999}', encoding="utf-8")
+                self.assertEqual(connections._connected_bridge(row, root), 0)
 
     def test_no_lease_for_shell_pids(self):
         with patch.object(os, "name", "nt"), patch.object(pane_typist.pane_keys, "line_lock_path", side_effect=AssertionError):
@@ -85,6 +132,25 @@ class ProcessChecks(unittest.TestCase):
                     held = agent_turn._take_journal_lock(Path(tmp), wait_s=wait_s)
                     self.assertEqual(held is not None, wait_s > 0)
                     agent_turn._release_journal_lock(held)
+
+    def test_repeated_successful_reclaims_cannot_extend_the_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake, clock = Mock(wraps=os), Mock()
+            fake.name = "nt"
+            fake.O_WRONLY, fake.O_CREAT, fake.O_EXCL = os.O_WRONLY, os.O_CREAT, os.O_EXCL
+            fake.open.side_effect = [FileExistsError] * 12  # Bound a regression even when it never reads the clock.
+            clock.time.return_value = clock.monotonic.return_value = 0
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            with patch.object(agent_turn, "os", fake), patch.object(agent_turn, "time", clock), \
+                    patch.object(agent_turn, "_reclaim_windows_lock", return_value=True):
+                self.assertIsNone(agent_turn._take_journal_lock(Path(tmp), wait_s=0))
+                self.assertEqual(fake.open.call_count, 2)
+                self.assertIsNone(agent_turn._take_journal_lock(Path(tmp), wait_s=0.03))
+                self.assertAlmostEqual(clock.monotonic(), 0.03)
 
     def test_busy_dead_journal_times_out(self):
         with tempfile.TemporaryDirectory() as tmp:
