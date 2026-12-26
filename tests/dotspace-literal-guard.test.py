@@ -59,6 +59,7 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
     # The product name s.space in prose a person or agent reads, never a host a caller acts on.
     # Recovery cards and notices name the app the owner opens, never a host.
     "src/core-input-watch.py": ("panel in the s.space app on the Mac it runs on",),
+    "src/morning-briefing.py": ("You can connect it in s.space.", "You can connect Google Calendar in s.space."),
     "src/core-supervisor-relay.py": (
         "on its card in your s.space DM",
         "Model in the s.space app picks a model",

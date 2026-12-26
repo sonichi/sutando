@@ -78,7 +78,13 @@ class TestNativeCalendarGate(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_not_opted_in_never_spawns_and_names_the_missing_source(self):
-        """Default host: no osascript, no `open`; None with the no-source note."""
+        """Default host the connector reported disconnected: no osascript, no `open`;
+        None with the connect note."""
+        import json
+        from datetime import datetime as _dt
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
         calls = []
 
         def fake_run(cmd, **kwargs):
@@ -92,9 +98,9 @@ class TestNativeCalendarGate(unittest.TestCase):
         self.assertEqual(self.mod.CALENDAR_UNREAD_NOTE, self.mod.NO_CALENDAR_SOURCE_NOTE)
         text = self.mod.synthesize(weather=None, events=events, reminders=[],
                                    discord_msgs=[], pending_qs=[], health_issues=[])
-        self.assertIn("Connect Google Calendar via Settings → Integrations", text)
-        self.assertIn("MORNING_BRIEFING_CALENDAR_SOURCE=macos", text,
-                      "the spoken note must name the opt-in, not only stderr")
+        self.assertIn("Google Calendar isn't connected", text)
+        self.assertNotIn("MORNING_BRIEFING", text,
+                         "the owner hears a plain line; the opt-in is for operators (SKILL.md)")
         self.assertNotIn("clear", text)
 
     def test_google_source_wins_over_native_escape_hatch(self):
@@ -202,13 +208,13 @@ class TestRemindersGate(unittest.TestCase):
         with _env_without_optin(), patch.object(self.mod.subprocess, "run", side_effect=boom):
             self.assertIsNone(self.mod.get_reminders())
 
-    def test_not_opted_in_briefing_says_reminders_were_not_read(self):
+    def test_not_opted_in_briefing_says_nothing_about_reminders(self):
         with _env_without_optin(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError):
             reminders = self.mod.get_reminders()
         text = self.mod.synthesize(weather=None, events=[], reminders=reminders,
                                    discord_msgs=[], pending_qs=[], health_issues=[])
-        self.assertIn("Reminders not read", text)
-        self.assertIn("MORNING_BRIEFING_CALENDAR_SOURCE=macos", text)
+        self.assertNotIn("eminders", text, "reminders the owner never turned on are not news")
+        self.assertNotIn("MORNING_BRIEFING", text)
         self.assertNotIn("Everything looks clean", text)
 
     def test_opted_in_reminders_carry_no_unread_note(self):
@@ -257,11 +263,12 @@ class TestRemindersGate(unittest.TestCase):
             self.assertIsNone(mod.get_calendar_events())
             self.assertIsNone(mod.get_reminders())
         self.assertEqual(runs, [], "no osascript and no reminders.py without the policy module")
-        self.assertIn("macos-tools skill", mod.CALENDAR_UNREAD_NOTE)
-        self.assertIn("macos-tools skill", mod.REMINDERS_UNREAD_NOTE)
+        self.assertEqual(mod.NO_MACOS_TOOLS_NOTE, mod.CALENDAR_UNREAD_NOTE)
+        self.assertEqual(mod.NO_REMINDERS_SKILL_NOTE, mod.REMINDERS_UNREAD_NOTE)
         text = mod.synthesize(weather=None, events=None, reminders=None,
                               discord_msgs=[], pending_qs=[], health_issues=[])
-        self.assertIn("macos-tools skill", text)
+        self.assertIn("local Calendar app isn't available", text)
+        self.assertIn("local Reminders app isn't available", text)
         with _env_without_optin():
             self.assertFalse(mod._native_pim_opted_in())
 

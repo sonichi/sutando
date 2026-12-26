@@ -40,24 +40,41 @@ Usage (the agent pipes the events it pulled from the Google connector):
     python3 src/write_calendar_cache.py --empty          # verified no events today
 
 Each element may be a string (used as `raw`) or an object with `raw` (+ optional
-`calendar`). The write is atomic (tmp + os.replace) so a concurrent briefing read
+`calendar`). The write is atomic (a per-call temp, then one rename) so a concurrent briefing read
 never sees a half-written file.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from result_publish import publish_text  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
 
 def cache_path() -> Path:
     return resolve_workspace() / "state" / "calendar-today.json"
+
+
+def _write_record(payload: dict, path: Path) -> Path:
+    """Replace the one calendar record atomically: the latest connector answer wins whole.
+    publish_text stages a per-call temp, so overlapping writers never share or steal one."""
+    payload["written_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    return publish_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+def write_disconnected(path: Path | None = None, today: str | None = None) -> Path:
+    """Record that the connector reported Google Calendar not connected today.
+
+    It replaces any events record for the day, and carries no `events`, so no
+    reader can take it for a calendar (an older reader sees it as unread).
+    """
+    today = today or datetime.now().strftime("%Y-%m-%d")
+    return _write_record({"date": today, "state": "disconnected"}, path or cache_path())
 
 
 def _display_str(value: object, field: str) -> str:
@@ -119,7 +136,6 @@ def write_cache(events: list[dict], path: Path | None = None,
     """Atomically write today's calendar cache. Returns the path written."""
     path = path or cache_path()
     today = today or datetime.now().strftime("%Y-%m-%d")
-    path.parent.mkdir(parents=True, exist_ok=True)
     normalized = normalize_events(events)
     if missing := sum(1 for e in normalized if not e.get("start")):
         # The briefing gates BOTH "Next up" and "Last event" on every event
@@ -127,11 +143,7 @@ def write_cache(events: list[dict], path: Path | None = None,
         print(f"write_calendar_cache: {missing} of {len(normalized)} event(s) carry no "
               "`start` — the briefing will omit its 'Next up' and 'Last event' lines. "
               "Include `start` in each piped event to keep them.", file=sys.stderr)
-    payload = {"date": today, "events": normalized}
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n")
-    os.replace(tmp, path)  # atomic — a concurrent briefing read never sees a partial file
-    return path
+    return _write_record({"date": today, "state": "events", "events": normalized}, path)
 
 
 class GwsUnavailable(RuntimeError):
@@ -289,7 +301,14 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--empty", action="store_true", help="Record a verified-empty day (no events).")
     src.add_argument("--from-gws", action="store_true",
                      help="Pull today's events from the `gws` CLI across every selected calendar.")
+    src.add_argument("--disconnected", action="store_true",
+                     help="Record that the connector reported Google Calendar not connected today.")
     args = ap.parse_args(argv)
+
+    if args.disconnected:
+        path = write_disconnected()
+        print(f"write_calendar_cache: recorded Google Calendar not connected → {path}")
+        return 0
 
     if args.empty:
         events: list = []
