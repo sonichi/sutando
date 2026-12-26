@@ -2890,6 +2890,17 @@ def _projects_dir(cwd: Optional[str]) -> Optional[Path]:
     return claude_home_path("projects", claude_project_slug(cwd))
 
 
+def launch_gate(workspace: Path, *, cwd: Optional[str] = None, card_entry: Optional[str] = None,
+                now: Optional[float] = None) -> Decision:
+    """The decision every core launch passes, as the account and model it would launch with."""
+    model, account = launch_identity(workspace)
+    decision = decide(workspace, now, projects_dir=_projects_dir(cwd), launch_model=model,
+                      launch_account=account, card_entry=card_entry)
+    if decision.launch:
+        record_launch_account(workspace, account)
+    return decision
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2944,11 +2955,8 @@ def main(argv=None) -> int:
         print("hold lifted" if hold and hold.get("status") == "cleared" else "no hold in force")
         return 0
     handle_owner_actions(workspace, switch_cmd=args.switch_entry or None)
-    model, account = launch_identity(workspace)
-    decision = decide(workspace, projects_dir=_projects_dir(args.cwd), launch_model=model,
-                      launch_account=account, card_entry=args.card_entry or None)
+    decision = launch_gate(workspace, cwd=args.cwd, card_entry=args.card_entry or None)
     if decision.launch:
-        record_launch_account(workspace, account)
         return 0
     print(decision.line)
     return HOLD_EXIT
