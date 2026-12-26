@@ -833,7 +833,7 @@ with mock.patch.object(urllib.request, "urlopen", boom), \\
     m._maybe_fetch_media(f"[{m.MEDIA_MARKER_TAG}: {media} mime=image/png name=a.png]")
     m._reenroll_claim()
     store = mock.Mock(pending=mock.Mock(return_value=[{"action_id": "a1"}]))
-    poster = human_action.CardPoster(store, m.URL, {}, "!room:x", log=lines.append)
+    poster = human_action.CardPoster(store, m._post_room_op, "!room:x", log=lines.append)
     with mock.patch.object(poster, "_render", return_value="card"):
         poster.sweep()
 print(json.dumps({"lines": lines, "channel": channel}))

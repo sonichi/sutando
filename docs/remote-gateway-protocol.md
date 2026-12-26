@@ -1180,10 +1180,17 @@ again, and no read the bridge may use returns a mark it could put into the event
   - the 403 `{"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": false,
     "reason": "send_not_allowed"}`: given up as not delivered at once, since a join changes nothing;
   - the 400 with `reason: room_upgraded`, given before the send.
-- **The five minutes hold for every repeat of a send without an outcome.** A still-open line, whose loss would leave
+- **The five minutes hold for every repeat of a message without an outcome.** A still-open line, whose loss would leave
   somebody waiting, is repeated after any uncertain answer, but only so long. They are checked when the item is claimed
   and again right before the request, so a sleep in between counts. An item that an older version already tried
   (it has no `refusals`) counts from its first try, since what those tries met is not known.
+  Cards don't keep to them: a decision card is repeated under its key until it is posted, a question from the
+  human-action bridge until it is posted or no longer open, an agent card for up to ten minutes. If the homeserver has forgotten the key
+  by then (after about 30 minutes, or its restart) and the first one had landed, a second card appears.
+- **A redirect answers the post, and its target is never asked.** That holds for messages, private reviews, decision
+  cards, questions from the human-action bridge and agent cards, and for changes of them (`_post_room_op`). What a target answers says nothing about the post.
+  A redirected card is sent again under its own key like one whose connection was cut: a new decision card or a change
+  of one with the bridge's own backoff, a question with the next pass, an agent card with growing pauses until it ends as `unsure`.
 - **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
   reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
   would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)

@@ -55,7 +55,7 @@ def tree(root):
 def gateway(fake):
     """`fake` behind what the gateway answers itself: the owner DM's members (the agent and its
     owner) and the agent's registry row, which every owner-private send reads."""
-    def req(method, path, payload=None, timeout=20):
+    def req(method, path, payload=None, timeout=20, **_kw):
         if (payload or {}).get("op") == "members" and payload.get("room_id") == DM:
             return {"members": [{"user_id": AGENT}, {"user_id": OWNER}]}
         if method == "GET" and path == "/v1/agents":

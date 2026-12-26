@@ -785,7 +785,7 @@ class EventChannelWiringTests(unittest.TestCase):
                 grabbed["handler"] = handler
 
         class Poster:
-            def __init__(self, store, url, headers, room, **kw):
+            def __init__(self, store, post, room, **kw):
                 posters.append(room)
         with mock.patch("threading.Thread", _NoThread), \
                 mock.patch.object(event_consumer, "EventConsumer", Consumer), \
