@@ -653,7 +653,7 @@ mkdir -p "$WORKSPACE/logs" "$WORKSPACE/tasks" "$WORKSPACE/results" "$WORKSPACE/d
 LOGS_DIR="$WORKSPACE/logs"
 
 # One-shot: empties the text an earlier version kept beside the owner's last activity. Before any bridge starts.
-if [ -n "${PY:-}" ]; then "$PY" "$REPO/src/owner_activity.py" clear-summary "$WORKSPACE" || true; fi
+${PY:-false} "$REPO/src/owner_activity.py" clear-summary || true
 
 # Self-heal: stand-identity.json was misclassified `rehome-state` by pre-#1540
 # `sutando-migrate.sh`, which put it at `<workspace>/state/stand-identity.json`.

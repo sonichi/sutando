@@ -220,8 +220,9 @@ class OwnerActivity(unittest.TestCase):
 
     def clear(self):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            return owner_activity.main(["clear-summary", str(self.ws)]), out.getvalue()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                patch.dict(os.environ, {"SUTANDO_WORKSPACE": str(self.ws)}):
+            return owner_activity.main(["clear-summary"]), out.getvalue()
 
     def test_the_writer_cleans_every_shape(self):
         for text in [*REFUSED.values(), *(f"vault set KEY {typed}" for typed, _ in STORED.values()), "x" * 60 + " vault set KEY zqabcdef"]:

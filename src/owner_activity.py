@@ -5,7 +5,7 @@ This module owns its schema, summary bound, redaction and collision-safe
 publication; an adapter supplies only the resolved destination and its
 provider-specific logger.
 
-  owner_activity.py clear-summary WORKSPACE   once per workspace: empty the summary an earlier version wrote
+  owner_activity.py clear-summary   once per workspace: empty the summary an earlier version wrote
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from vault_set_grammar import redact_vault_commands
+from workspace_default import resolve_workspace
 
 RECORD = "last-owner-activity.json"
 
@@ -88,11 +89,11 @@ def clear_summary_once(workspace: Path) -> None:
 
 
 def main(argv: "list[str]") -> int:
-    if len(argv) != 2 or argv[0] != "clear-summary":
-        print("usage: owner_activity.py clear-summary WORKSPACE", file=sys.stderr)
+    if argv != ["clear-summary"]:
+        print("usage: owner_activity.py clear-summary", file=sys.stderr)
         return 2
     try:
-        clear_summary_once(Path(argv[1]))
+        clear_summary_once(Path(resolve_workspace()))
     except OSError as exc:
         print(f"owner-activity: summary not cleared ({type(exc).__name__}); the next start tries again", file=sys.stderr)
         return 1
