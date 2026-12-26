@@ -129,21 +129,59 @@ check(data == {KEY: {"label": "a@example.test · org o", "enrolled_at": 7}} and 
       "5 the index holds the label, owner-only", repr(data))
 check(cst.enroll(str(WORKER), index, run=lambda *a, **k: None, exists=lambda s: True) == 1,
       "5 a folder with no signed-in account cannot enroll")
-runs.clear()
+from _helpers import fake_security  # noqa: E402
+
+fake_security.install(tmp / "sec-bin", tmp / "sec-store")
+token = fake_security.item(tmp / "sec-store", "sutando", f"CLAUDE_CODE_OAUTH_TOKEN_{KEY}")
+outer_path, enrolled = os.environ["PATH"], index.read_text()
+os.environ["PATH"] = f"{tmp / 'sec-bin'}{os.pathsep}{outer_path}"
+
+
+def removing(*faults):
+    """(exit, what it said, how long it took, is the token there, is the entry there) of one remove."""
+    import contextlib
+    import io
+    token.write_text("made-up")
+    index.write_text(enrolled)
+    for name in faults:
+        (tmp / "sec-store" / name).write_text("")
+    said, began = io.StringIO(), time.monotonic()
+    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        code = cst.remove(str(CORE), index)
+    took = time.monotonic() - began
+    for name in faults:
+        (tmp / "sec-store" / name).unlink()
+    return code, said.getvalue(), took, token.exists(), KEY in json.loads(index.read_text())
+
+
+vi = cst.vault_intercept
+waits = vi._KEYCHAIN_WRITE_TIMEOUT_S, vi._KEYCHAIN_READ_TIMEOUT_S, vi._WRITER_LOCK_WAIT_S
+check(waits[0] == 15, "5 a delete gives up after 15 seconds")
+vi._KEYCHAIN_WRITE_TIMEOUT_S, vi._KEYCHAIN_READ_TIMEOUT_S, vi._WRITER_LOCK_WAIT_S = 1, 1, 0.3
+code, said, took, there, listed = removing("hang-delete")
+with vi.writer_lock(0):
+    pass
+check(code == 1 and took < 20 and there and listed and said.startswith("Not removed"),
+      "5 a delete that hangs is given up, the lock is free and the entry stays", repr((code, said, took, there, listed)))
+code, said, took, there, listed = removing("fail-delete")
+check(code == 1 and there and listed and said.startswith("Not removed:") and "Removed." not in said,
+      "5 a delete that failed is not told as removed and the entry stays", repr((code, said, there, listed)))
+code, said, took, there, listed = removing("hang-find")
+check(code == 1 and listed and said.startswith("Not removed for certain"), "5 a delete nobody could read back keeps the entry", repr(said))
 held = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1])\n"
                          "from file_lock import locked_file\nwith locked_file(sys.argv[2]):\n"
                          "    print('held', flush=True); time.sleep(60)",
-                         str(REPO / "src"), cst.vault_intercept.user_writer_lock_path()], stdout=subprocess.PIPE, text=True)
+                         str(REPO / "src"), vi.user_writer_lock_path()], stdout=subprocess.PIPE, text=True)
 held.stdout.readline()
-cst.vault_intercept._WRITER_LOCK_WAIT_S, waited = 0.3, cst.vault_intercept._WRITER_LOCK_WAIT_S
-before = index.read_text()
-check(cst.remove(str(CORE), index, run=lambda argv, **k: runs.append(argv)) == 1 and not runs and index.read_text() == before,
-      "5 remove waits for the vault's writer lock and changes nothing while another writer holds it", repr(runs))
+code, said, took, there, listed = removing()
 held.kill()
 held.wait()
-cst.vault_intercept._WRITER_LOCK_WAIT_S = waited
-check(cst.remove(str(CORE), index, run=lambda argv, **k: runs.append(argv)) == 0 and json.loads(index.read_text()) == {}
-      and runs[0][:2] == ["security", "delete-generic-password"], "5 remove deletes the item and the index entry")
+check(code == 1 and there and listed and "another secret is being saved" in said,
+      "5 remove changes nothing while another writer holds the vault's lock", repr((code, said, there, listed)))
+code, said, took, there, listed = removing()
+check(code == 0 and not there and not listed and "Removed." in said, "5 remove deletes the item and the index entry", repr((code, said)))
+vi._KEYCHAIN_WRITE_TIMEOUT_S, vi._KEYCHAIN_READ_TIMEOUT_S, vi._WRITER_LOCK_WAIT_S = waits
+os.environ["PATH"] = outer_path
 
 # 6. The launcher: a secret only for the core's folder, delivered by file, nothing inherited anywhere.
 bin_dir = tmp / "bin"

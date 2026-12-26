@@ -161,7 +161,7 @@ class StateUnknown(RuntimeError):
 
 
 class IndexNotWritten(RuntimeError):
-    """The Keychain holds the value, but the names index could not record it."""
+    """The Keychain took the change, but the names index could not record it."""
 
     CODE = "vault_index_not_written"
 
@@ -599,11 +599,26 @@ def _delete_from_keychain(key: str) -> None:
         _delete_from_keychain_locked(key)
 
 
+def delete_unlisted_item(service: str) -> None:
+    """Delete an item the names index does not list (a setup token), under the writer lock and read back. An
+    absent one is success; NotWritten or StateUnknown when it may still be there."""
+    with writer_lock():
+        _delete_item(service)
+
+
+def _delete_item(service: str) -> None:
+    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", service],
+                    service, "delete", lambda read: read is None)
+
+
 def _delete_from_keychain_locked(key: str) -> None:
     # The entry goes only once the item reads back as absent; dropping it earlier strands a live secret.
-    _keychain_write(["security", "delete-generic-password", "-a", _ACCOUNT, "-s", key],
-                    key, "delete", lambda read: read is None)
-    _deregister_key(key)
+    _delete_item(key)
+    try:
+        _deregister_key(key)
+    except (OSError, ValueError, TypeError) as e:
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: '{key}' is gone from the Keychain, but the names index could not "
+                              f"be written ({type(e).__name__}); deleting it again repairs that") from None
 
 
 def delete_vault_key(key: str) -> None:
@@ -651,7 +666,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
 
         if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            return _failed(grammar.EMPTY)
+            return _refused(grammar.EMPTY)
         if not _ENV_KEY_RE.fullmatch(key):
             return _failed(grammar.NOT_A_NAME)
         # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
@@ -682,7 +697,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # the refusal rides the normal task to core, channel context intact.
                 print(
                     f"vault: detect-secrets not installed in {sys.executable} — refused "
-                    f"unquoted `vault set {key}` (can't validate). Quote the value to "
+                    f"unquoted `vault set {shown}` (can't validate). Quote the value to "
                     f"store immediately; see the task text for the install command.",
                     flush=True,
                 )

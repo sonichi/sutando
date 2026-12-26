@@ -494,11 +494,11 @@ class TestMultipleVaultSets(unittest.TestCase):
 class TestKeychainInteraction(unittest.TestCase):
     VALUE = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
 
-    def test_writes_one_item_updating_in_place(self):
+    def test_writes_one_item_without_the_replace_flag(self):
         items, adds = _stored(f"vault set MYKEY {self.VALUE}")
         self.assertEqual(items, {"MYKEY": self.VALUE})
         self.assertEqual(len(adds), 1)
-        self.assertIn("-U", adds[0])   # update flag must be present
+        self.assertNotIn("-U", adds[0])   # a chat command creates and never replaces
         self.assertEqual(fake_security.opt(adds[0], "-a"), "sutando")
 
     def test_the_value_is_on_stdin_and_never_an_argument(self):
@@ -588,9 +588,9 @@ class TestErrorHandling(unittest.TestCase):
         with patch("vault_intercept.subprocess.run", return_value=failed_proc):
             result = intercept_vault_commands(f"vault set K {value}")
         self.assertNotIn(value, result.text)
+        # The check before the write already fails, so nothing was written.
         self.assertIn("[VAULT-STORE-FAILED]", result.text)
-        self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["K"])
+        self.assertEqual((result.stored, result.failed, result.unsure), ([], ["K"], []))
 
     def test_partial_failure_redacts_all(self):
         """With N vault commands, a failure on command M must not expose 1..M-1 secrets."""
