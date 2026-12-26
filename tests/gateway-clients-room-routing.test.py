@@ -292,6 +292,22 @@ class TestCronRoom(Base):
         self.assertEqual((asked, entry["room"]), (["create"], "auto"))
         self.assertIn("a room may have been made", said[1][1])
 
+    def test_a_run_stopped_while_it_asks_for_a_room_leaves_a_note(self):
+        crons, asked = self.three.root / "crons.json", []
+        crons.write_text(json.dumps([{"name": "digest", "room": "auto"}]))
+
+        def stopped(req, timeout=None):
+            asked.append(json.loads(req.data)["op"])
+            raise SystemExit("killed")
+        argv = ["x", "--crons-file", str(crons), "--repo", str(ROOT), "--owner", "@o:s.space"]
+        with mock.patch("same_host_open.urlopen", stopped), mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.ensure.main()
+            self.assertEqual(self.ensure.main(), 0)
+        self.assertEqual(asked, ["create"])
+        self.assertEqual(json.loads(crons.read_text()), [{"name": "digest", "room": "auto", "room_unsure": True}])
+
     def test_what_became_of_a_cron_room_is_said_and_written_down(self):
         refusal = lambda: urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "no room for you"}'))  # noqa: E731
         for name, answers, says, room in (

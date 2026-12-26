@@ -351,7 +351,11 @@ def http_request(method, url, headers=None, data=None, max_bytes=None):
     reading one extra byte lets the caller detect overflow without buffering the
     whole (possibly multi-GB) response.
     """
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    except ValueError as e:     # an address without a scheme, say: nothing was asked
+        raise write_outcome.NotDone(write_outcome.Outcome(
+            write_outcome.NOT_SENT, f"no request could be made to the gateway's address ({type(e).__name__})")) from None
     with same_host_open.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
         if max_bytes is not None:
             # Content-Length up-front: if the peer DECLARES an oversize body,

@@ -405,8 +405,8 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             hits.append(json.loads(self.rfile.read(n).decode()))
-            body = (b"{}" if len(hits) > 1
-                    else b'{"ok": true, "event_id": "$sent-1"}')
+            body = {1: b'{"ok": true, "event_id": "$sent-1"}',
+                    2: b'{"result": {"event_id": "$sent-2"}}'}.get(len(hits), b"{}")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -422,6 +422,7 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
         check(out == {"executed": True, "eventId": "$sent-1", "roomId": "!r:hs"}
               and hits[0]["op"] == "message",
               "_exec_message_send delivers and returns the event id")
+        check(rt_dispatcher._exec_message_send(good_send)["eventId"] == "$sent-2", "a nested event id counts too")
         try:
             rt_dispatcher._exec_message_send(good_send)  # stub now answers 200 w/o event_id
             check(False, "swallowed 200 fails closed")

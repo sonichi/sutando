@@ -12,6 +12,7 @@ every status line, and the bug would be invisible from the call site.
 
 Run: python3 tests/room-ops-say.test.py
 """
+import io
 import os
 import pathlib
 import sys
@@ -228,6 +229,25 @@ class SayNetworkFailureTests(unittest.TestCase):
                     res = sy.say("hello", ROOM, agent_mxid="@me:hs")
                 self.assertEqual((res["state"], res["ok"], res["event_id"]), (*want, None))
                 self.assertIn("named no event" if want[1] else "not certain whether it arrived", res["reason"])
+
+    def test_what_surely_did_not_go_out_is_not_sent(self):
+        with mock.patch.object(sy, "gateway", return_value=("gateway.example", {})):
+            res = sy.say("hello", ROOM, agent_mxid="@me:hs")
+        self.assertEqual((res["state"], res["ok"]), ("not_sent", False), "an address no request can be made of")
+        body = io.BytesIO(b'{"error": "down", "posted": false}')
+        ctx, _calls = _capture(raises=urllib.error.HTTPError("u", 503, "x", {}, body))
+        with ctx:
+            res = sy.say("hello", ROOM, agent_mxid="@me:hs")
+        self.assertEqual(res["state"], "not_sent")
+        self.assertIn("down", res["reason"])
+
+    def test_a_refusal_after_an_unclear_try_is_still_unknown(self):
+        answers = [TimeoutError("slow"), urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b'{"error": "invalid message"}'))]
+        with _capture()[0], mock.patch.object(sy, "http_json", side_effect=answers), mock.patch("time.sleep"), \
+                mock.patch.object(sy.write_outcome, "knows_keys", lambda _url: True):
+            res = sy.say("hello", ROOM, agent_mxid="@me:hs")
+        self.assertEqual(res["state"], "unknown")
+        self.assertIn("invalid message", res["reason"])
 
     def test_an_unknown_one_is_sent_again_under_its_key_only_where_the_server_knows_keys(self):
         for known, tries, again in ((True, 3, "same key: "), (False, 1, "look first: ")):

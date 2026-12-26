@@ -201,6 +201,13 @@ class TestGatewayNotify(unittest.TestCase):
                 self.assertEqual(runs, [False, True, True, True], "the Mac notification shows after the first")
                 self.assertEqual([t.startswith("You may have read this already") for t in sent], [False, True])
 
+    def test_an_unclear_alert_is_forgotten_once_the_failure_is_over(self):
+        state, sent = self.root / "last.json", []
+        down = [{"name": "core", "status": "down", "detail": "gone"}]
+        for checks in (down, [], down):
+            self.hc.notify_gateway_for_failures(checks, state_file=state, sender=lambda text: sent.append(text))
+        self.assertEqual([t.startswith("You may have read") for t in sent], [False, False], "days later it is a new failure")
+
     def test_uses_default_state_file(self):
         # state_file omitted -> defaults under WORKSPACE_DIR/state; still sends once.
         sent = []

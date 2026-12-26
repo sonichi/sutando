@@ -15041,11 +15041,15 @@ def notify_gateway_for_failures(
     without a certain answer.
     """
     failures = _slack_failures(checks)
-    if not failures:
-        return False
-
     if state_file is None:
         state_file = WORKSPACE_DIR / "state" / "health-last-gateway.json"
+    if not failures:
+        history = _load_alert_history(state_file) if state_file.exists() else {}
+        kept = {k: v for k, v in history.items() if not k.startswith("unsure:")}
+        if kept != history:     # over: the same failure another day is a new one
+            with contextlib.suppress(OSError):
+                state_file.write_text(json.dumps(kept))
+        return False
     state_file.parent.mkdir(parents=True, exist_ok=True)
 
     set_key = "|".join(sorted(c["name"] for c in failures))

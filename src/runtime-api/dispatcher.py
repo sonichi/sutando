@@ -65,7 +65,8 @@ def _exec_message_send(params: dict) -> dict:
     if not room or not body:
         raise RuntimeError("message.send needs resource.roomId and input.body")
     got = write_outcome.post_message(url, {"op": "message", "room_id": room, "body": str(body)}, {
-        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"})
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"},
+        proof=lambda answer: answer.get("event_id") or (answer.get("result") or {}).get("event_id"))
     event_id = got.answer.get("event_id") or (got.answer.get("result") or {}).get("event_id")
     if got.state == write_outcome.UNKNOWN or got.done and not event_id:
         why = got.words() if not got.done else f"no event_id in {str(got.answer)[:120]!r}"
