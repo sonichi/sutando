@@ -86,10 +86,10 @@ class EventDispatchTests(FakeTmuxHarness):
         queued, ledger = self._owner_dm(), self.root / "workspace/state/owner-notices.json"
         self.pane_file.write_text(DRAFT_FOOTER + "\n")
         self.write_task("task-e.txt")
-        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "3", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
-        for attempt in range(1, 6):
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "2", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        for attempt in range(1, 4):
             super().run_event("task-e.txt", env_extra=env)          # macOS notifications stay off, as by default
-            self.assertEqual(len(queued()), int(attempt >= 3), attempt)
+            self.assertEqual(len(queued()), int(attempt >= 2), attempt)
         said = queued()[0].read_text()
         self.assertTrue(said.startswith("[dm-only]\nThere's unsent text in my input box"), said)
         # It arrived: the bridge has taken the file and left its receipt. The entry is acknowledged, and nothing more goes.
@@ -102,6 +102,28 @@ class EventDispatchTests(FakeTmuxHarness):
             super().run_event("task-e.txt", env_extra=env)
             self.assertEqual((queued(), self._block_path().read_text().split()[3]), ([], "told"))
         self.assertEqual([e["state"] for e in json.loads(ledger.read_text()).values()], ["acked"])
+        # The core restarts, twice, and the draft goes and another comes: this task has been told of.
+        for pid in ("5151", "6161"):
+            self.pane_pid_file.write_text(pid)
+            super().run_event("task-e.txt", env_extra={**env, "SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"})
+            self.assertEqual((queued(), len(json.loads(ledger.read_text()))), ([], 1), pid)
+            self._block_path().unlink()
+
+    def test_a_restarted_core_does_not_queue_a_second_notice(self):
+        queued = self._owner_dm()
+        self.pane_file.write_text(DRAFT_FOOTER + "\n")
+        self.write_task("task-e.txt")
+        env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1", "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
+        for pid in ("4242", "5151"):
+            self.pane_pid_file.write_text(pid)
+            super().run_event("task-e.txt", env_extra=env)
+            self.assertEqual(len(queued()), 1, pid)
+        # Another task behind the same draft is a notice of its own, and the first one is taken back.
+        first = queued()
+        self.write_task("task-f.txt")
+        super().run_event("task-f.txt", env_extra=env)
+        self.assertEqual(len(queued()), 1)
+        self.assertNotEqual(queued(), first)
 
     def test_a_notice_that_no_longer_holds_is_taken_back(self):
         queued = self._owner_dm()
