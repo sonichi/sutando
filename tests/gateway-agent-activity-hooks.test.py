@@ -231,7 +231,7 @@ class Hooks(unittest.TestCase):
         self.assertNotIn(secret, text, "the prompt and a nested option label")
         self.assertNotIn(secret, json.dumps(ledger()))
         self.assertFalse([c for c in intercept.call_args_list if secret in str(c)], "never offered to the vault")
-        self.assertIn("vault-set command", text, "the secret notice names it")
+        self.assertIn("vault command", text, "the secret notice names it")
         self.assertIn("`room.question.answer`", text, "only text changed: still answerable")
 
     def test_a_held_serve_saves_its_room_question_redacted_and_runs_from_that_copy(self):
@@ -622,7 +622,7 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(s, saved, "the body, a typed marker-shaped bracket included")
         self.assertIn(marker, saved, "a media marker with nothing secret in it is kept as it was")
         env = json.loads(saved)
-        self.assertEqual((env["format"], len(env["cleaned"]), "vault-set command" in env["cleaned"]), (2, 2, True))
+        self.assertEqual((env["format"], len(env["cleaned"]), "vault command" in env["cleaned"]), (2, 2, True))
         self.assertNotIn(gw.RESERVE_CLEANED, env["task"], "the mark is the envelope's, never the task's")
         name = self.saved(tid).stem
         self.assertIsNone(re.fullmatch(r"v1-[0-9a-f]{32}", name),
@@ -675,7 +675,7 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(s, flat, "every string, ids and dict keys included")
         self.assertEqual(out["room_question"], once, "not redacted a second time")
         self.assertEqual(out["wake"]["blocker_episode_id"], "ep_1")
-        self.assertTrue(set(types) <= set(found) and "vault-set command" in found)
+        self.assertTrue(set(types) <= set(found) and "vault command" in found)
         self.assertNotIn(gw.QUESTION_REDACTED, out)
 
     def test_a_held_copy_never_stores_an_owners_vault_command_and_tells_them_to_resend(self):
