@@ -327,3 +327,4 @@ windows to `runtime-report.json` (0600) in the bridge's state dir; the bridge pu
 (`runtime_profile`, `quota_status`) for the agent's Account tab, which the owner alone can read. An address is named
 only once the provider has answered on that sign-in, and a refused login is reported as `token_expired`. See
 `docs/remote-gateway-protocol.md`.
+Set `SPARROW_RUNTIME_REPORT=off` to turn this off: the connector then writes no report and removes one it finds, and the heartbeat carries neither block (default on).

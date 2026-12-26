@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional, Tuple
 from . import bounded_file_read, claude_signin_rules as rules
 
 VERSION, FILE = 1, "runtime-report.json"
+SWITCH = "SPARROW_RUNTIME_REPORT"       # `off` (or 0, false, no) turns the report off; on by default
 QUOTA_CAPABILITY, QUOTA_FIELD = "quota_status.v2", "quota_status"
 OK, NOT_LOGGED_IN, TOKEN_EXPIRED = "ok", "not_logged_in", "token_expired"
 STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
@@ -95,6 +96,9 @@ class Report:
 
     def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
         self.path = Path(str(bridge_state)) / FILE if bridge_state else None
+        if self.path and not enabled():
+            _remove(self.path)          # switched off: nothing is written, and what was written is taken away
+            self.path = None
         self.runtime, self._log, self._clock = runtime, log, clock
         self.held = {"model": None, "plan": None, "email": None, "quota": None, "scope": None, "signin_at": None}
         kept = _load(self.path) if self.path else {}
@@ -186,6 +190,11 @@ def _model_id(value: Any) -> Optional[str]:
     return mid if mid and _MODEL_ID.fullmatch(mid) else None
 
 
+def enabled() -> bool:
+    """Whether the report is on: the default, unless SPARROW_RUNTIME_REPORT says off."""
+    return str(os.environ.get(SWITCH) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
 def _remove(path) -> None:
     try:
         Path(path).unlink(missing_ok=True)
@@ -251,6 +260,8 @@ class Reader:
     def blocks(self) -> Tuple[Optional[dict], Optional[dict]]:
         """(the runtime_profile block, the quota_status block) of one and the same report: read once, so a write that
         lands meanwhile is in both or in neither."""
+        if not enabled():
+            return None, None
         try:
             report = _load(os.path.join(str(self._state()), FILE))
             now = self._clock()

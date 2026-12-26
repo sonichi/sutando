@@ -308,6 +308,7 @@ Anywhere else the client shows "Open this on the computer that runs <agent> to s
   Account tab, which the owner alone can read. The usage is the desktop app's reading, asked for after a turn, at most
   every 5 minutes, and picked up between turns: no turn waits on it and agy is never started for it. See
   `docs/remote-gateway-protocol.md`.
+  Set `SPARROW_RUNTIME_REPORT=off` to turn this off: the connector then writes no report and removes one it finds, and the heartbeat carries neither block (default on).
 - **Use API key** says the same for the key field (the Keychain item `gemini_key` reads).
 - **Stop using API key** deletes this agent's own Keychain item; the next turn opens a fresh Session on the sign-in.
 - **A code or key sent in chat** (a Google sign-in code `4/...`, an address with `code=`, a Gemini key, or the

@@ -222,6 +222,46 @@ class Reading(Base):
         self.write(model=self.MODEL, email="owner@example.com", at=int(self.now), signin_at=int(self.now + 20))
         self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
 
+    def _env(self, value):
+        return mock.patch.dict(os.environ, {} if value is None else {rr.SWITCH: value}, clear=False)
+
+    def _told(self):
+        report = rr.Report(self.state, "codex", clock=lambda: self.now)
+        report.tell_model("gpt-5.5")
+        report.tell_signin(rr.OK, email="owner@example.com", scope="same")
+        return report
+
+    def test_the_report_is_on_by_default_and_carries_both_blocks(self):
+        os.environ.pop(rr.SWITCH, None)
+        self._told()
+        profile, quota = self.blocks()
+        self.assertEqual(profile["identity"], {"email": "owner@example.com"})
+        self.assertIsNotNone(quota)
+
+    def test_switched_off_the_connector_writes_no_report_and_the_heartbeat_carries_neither_block(self):
+        for value in ("off", "0", "false", "no", "OFF"):
+            with self.subTest(value), self._env(value):
+                (self.state / rr.FILE).unlink(missing_ok=True)
+                self._told()
+                self.assertFalse((self.state / rr.FILE).exists())
+                self.assertEqual(self.blocks(), (None, None))
+
+    def test_switched_off_while_a_report_exists_removes_it_and_the_bridge_reads_none_either_way(self):
+        self._told()
+        self.assertIsNotNone(self.blocks()[0])
+        with self._env("off"):
+            self.assertEqual(self.blocks(), (None, None), "the bridge, restarted with the switch off, before the connector")
+            rr.Report(self.state, "codex")
+            self.assertFalse((self.state / rr.FILE).exists(), "the connector removes what it finds")
+
+    def test_switched_on_again_the_report_is_written_again(self):
+        with self._env("off"):
+            self._told()
+            self.assertEqual(self.blocks(), (None, None))
+        with self._env("on"):
+            self._told()
+            self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+
     def test_a_new_connector_takes_away_what_another_runtime_left_before_its_first_word(self):
         left = {"at": int(self.now), "model": {"id": "gpt-5.5", "name": "GPT-5.5"}, "email": "owner@example.com",
                 "signin_at": int(self.now), "quota": {"status": "ok", "checked_at": int(self.now), "windows": [
