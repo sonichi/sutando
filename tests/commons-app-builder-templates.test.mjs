@@ -2172,6 +2172,19 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   check('research-desk/state-warning-clears-after-a-successful-state-write', () =>
     assert.ok(!/was not updated/.test(r.text()), r.text()));
 }
+// A lookup that fails says "?"; "someone" is for a person who has left the room.
+{
+  const b = fakeMulti({ primary: 'd1', agents: [], dbs: boardDbs([
+    { id: 'r1', cells: { Task: 'Failed lookup', Status: 'Requested', Actor: ['@broken:x'] } },
+    { id: 'r2', cells: { Task: 'Left the room', Status: 'Requested', Actor: ['@gone:x'] } }]) });
+  b.art.personId = async (cell) => { if (String(cell).includes('broken')) throw new Error('the room could not be read'); return null; };
+  const r = await run('task-board', { bridge: b });
+  await settle(40);
+  check('task-board/a-failed-lookup-is-not-a-person-who-left', () => {
+    assert.match(r.text(), /Failed lookup(?:(?!Left the room)[\s\S])*Agent: \?/);
+    assert.match(r.text(), /Left the room[\s\S]*Agent: someone/);
+  });
+}
 // The list fails at once while the question is still open: nothing has been refused yet.
 await Promise.all(['task-board', 'research-desk'].flatMap((tpl) => [
   ['no', /Not allowed yet.*This page was not allowed.*"Show names"/], ['yes', /Your agents could not be listed/],

@@ -393,6 +393,7 @@
     if (!members) return '?';
     try {
       const pid = await identify(cell);
+      if (pid === undefined) return '?';           // no answer is not the same as having left
       const m = pid && members.get(pid);
       return m ? m.name : 'someone';
     } catch (e) { return '?'; }
