@@ -154,7 +154,7 @@ def main() -> int:
     said = [p.read_text() for p in box.glob("proactive-not-sent-*.to-discord.txt")]
     check("OWNER-VISIBLE: exactly one message to the owner is queued", len(said) == 1, str(said))
     check("  ...for the owner, not for a channel", bool(said) and "[channel:" not in said[0], str(said))
-    check("  ...and the body names the task, so the owner can act on it", bool(said) and "task-STUCK" in said[0], str(said))
+    check("  ...in plain words, the task stays in the log", bool(said) and "came out empty" in said[0] and "task-STUCK" not in said[0], str(said))
 
     # LIFECYCLE: every task-scoped map, and the SOURCE TASK, not just the result.
     check("TERMINAL: the source task is archived out of tasks/",

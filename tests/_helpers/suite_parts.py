@@ -62,7 +62,8 @@ def main(file: str) -> None:
         if not in_ci and all(arg.startswith("-") for arg in sys.argv[1:]):
             print(f"{path.name}: nothing to run outside CI; {base.name} runs the whole suite")
             return
-        spec = importlib.util.spec_from_file_location(re.sub(r"\W", "_", base.name[:-len(".test.py")]), base)
+        # "suite_": a suite is often named after the module it tests, which it must not stand in for.
+        spec = importlib.util.spec_from_file_location("suite_" + re.sub(r"\W", "_", base.name[:-len(".test.py")]), base)
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)

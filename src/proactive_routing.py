@@ -286,11 +286,23 @@ def proactive_destination(name) -> "str | None":
     return m.group(1) if m else None
 
 
+def nobody_may_send(name, state_file_path: Path, this_channel: str) -> bool:
+    """Whether a bridge must leave a proactive file alone whatever its tag, its address or the owner's activity say:
+    it is about a message that was only read, or that cannot be told, or it is an owner notice, which only its own
+    bridge can check. Asked before every claim; the workspace is the activity file's."""
+    try:
+        from .watched_tasks import withheld  # noqa: PLC0415 - it imports this module
+    except ImportError:
+        from watched_tasks import withheld  # noqa: PLC0415
+    state = Path(state_file_path).parent
+    return withheld(name, state, state.parent / "tasks", this_channel) is not False
+
+
 def should_claim_proactive_file(name, state_file_path: Path,
                                 this_channel: str) -> bool:
     """Per-FILE claim decision: destination outranks activity routing. A file a pool worker's
     session stamped is its own lane's (`lane_claims_proactive`), never an activity-routed bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -306,7 +318,7 @@ def claims_unless_routed_elsewhere(name, state_file_path: Path, this_channel: st
     bridge channel routes there; with no record (or a non-bridge one) a lone
     bridge claims, while on a multi-bridge install the deterministic default
     (should_claim_proactive: discord) keeps the file. A worker-stamped file is never a bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -420,7 +432,7 @@ def should_claim_proactive_peeked(name, body, state_file_path: Path,
         return False
     if should_claim_proactive_file(name, state_file_path, this_channel):
         return True
-    return body_target_channel(body) == this_channel
+    return body_target_channel(body) == this_channel and not nobody_may_send(name, state_file_path, this_channel)
 
 
 def redirect_target_is_foreign(target, this_channel: str) -> bool:
