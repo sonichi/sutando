@@ -14962,7 +14962,9 @@ def _default_gateway_sender(text: str) -> bool:
         with same_host_open.urlopen(req, timeout=10) as resp:
             code = getattr(resp, "status", None) or resp.getcode()
             return 200 <= code < 300
-    except Exception:
+    except Exception as e:
+        why = f"HTTP {e.code}: {e.reason}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+        print(f"health-check: the alert to the gateway was not sent, the next run tries again ({why})", file=sys.stderr)
         return False
 
 
