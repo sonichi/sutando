@@ -357,6 +357,7 @@ from . import bridge_args, health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
+from .tried_time import counted_gap
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
 from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
@@ -1883,27 +1884,129 @@ def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "di
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
 
-def _retry_review_control_results() -> None:
+CONTROL_SCAN_MAX = 4096         # names read in one round
+CONTROL_ROUND_MAX = 512         # live records tried in one round
+CONTROL_MARK_KEEP_S = 28 * 86400.0
+
+
+def _held_expired(path: Path, record: dict) -> bool:
+    """Whether a held record has waited a day for its task to be served again, counted as tried time (one
+    planned pause for a night asleep); the count is kept in the record."""
+    now = time.time()
+    last = record.get("held_seen")
+    waited = float(record.get("held_tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        waited += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["held_seen"], record["held_tried_s"] = now, waited
     try:
-        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:512]
+        _atomic_private_json(path, record)
+    except OSError as exc:
+        _log(f"review control result {record.get('id')} wait not noted: {diagnostics.describe(exc)}")
+    return waited > REPLY_RETRY.window_s
+
+
+def _retry_review_control_results() -> None:
+    """The periodic round: live records only. Held records wait for their task's second serve (and are given
+    up after a day), marks of settled ones are removed after some weeks; neither counts toward the round's cut."""
+    try:
+        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:CONTROL_SCAN_MAX]
     except OSError:
         return
+    live = []
     for path in paths:
-        if not _post_control_result(path):
+        record = _read_private_json(path)
+        if not record or not record.get("id"):
+            continue
+        if record.get("settled"):
+            _post_control_result(path, own=False)       # removes the mark once it is old
+            continue
+        if isinstance(record.get("held_at"), (int, float)):
+            if _held_expired(path, record):
+                _settle_control_result(path, record, "given up: its task was not served again within a day")
+            continue
+        live.append(path)
+        if len(live) >= CONTROL_ROUND_MAX:
+            break
+    for path in live:
+        if not _post_control_result(path, own=False):
             return
 
 
-def _post_control_result(path: Path) -> bool:
+def _post_own_control_result(task: dict) -> None:
+    """The task's own saved result, posted first when it is served: held text and settled marks included."""
+    _post_control_result(_control_result_path(str(task.get("id") or "")), own=True)
+
+
+def _settle_control_result(path: Path, record: dict, why: str) -> None:
+    """End a saved control result without losing its words: a real text is kept in the undelivered
+    folder, and the record stays as a small mark that its task was handled (a task served again finds
+    it, as for any saved result). A write that fails keeps the record as it is."""
+    try:
+        body = str(record.get("body") or "")
+        if body.strip() and body.strip() != "[no-send]":
+            keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+            UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_private_json(keep, record)
+            _log(f"review control result {record.get('id')} {why}; its text is kept in "
+                 f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
+        else:
+            _log(f"review control result {record.get('id')} {why}")
+        _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
+                                    "settled_at": time.time(),
+                                    **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
+                                       if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+    except Exception as exc:  # noqa: BLE001 — the record stays as it was
+        _log(f"review control result {record.get('id')} could not be set aside, kept as it is: "
+             f"{diagnostics.describe(exc)}")
+
+
+def _note_control_failure(path: Path, record: dict) -> bool:
+    """Count this 5xx into the record's tried time (a night asleep counts as one planned pause,
+    outbox.REPLY_RETRY's own rule); True once it has been tried for a day."""
+    now = time.time()
+    failing = record.get("failing") if isinstance(record.get("failing"), dict) else {}
+    last = failing.get("last")
+    tried = float(failing.get("tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        tried += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["failing"] = {"first": failing.get("first") or now, "last": now, "tried_s": tried}
+    if tried <= REPLY_RETRY.window_s:
+        try:
+            _atomic_private_json(path, record)
+        except OSError as exc:
+            _log(f"review control result {record.get('id')} failure not noted: {diagnostics.describe(exc)}")
+        return False
+    return True
+
+
+def _post_control_result(path: Path, own: bool = True) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
-    False when the gateway took nothing at all, so the others can wait for the next poll."""
+    A 409 result_room_unknown holds the record, text and all, for the task to be served again (the gateway
+    leaves no done mark): that serve (`own`) posts it, whatever its age, and the periodic round does not.
+    A settled mark is posted as its `[no-send]` by that serve, and goes once the gateway takes it. A 5xx tried
+    for a day ends a record through `_settle_control_result`. False when the gateway took nothing at all (a
+    5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
-    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+    if not record or not record.get("id") \
+            or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
+    if not own and record.get("settled"):
+        if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
+            path.unlink(missing_ok=True)
+        return True
+    if not own and isinstance(record.get("held_at"), (int, float)):
+        return True
+    kept = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+    said, from_kept = record.get("body") or "[no-send]", False
+    if record.get("settled"):
+        # The text set aside when it ended goes out with the second serve; the mark's [no-send] only without it.
+        aside = _read_private_json(kept)
+        if aside and str(aside.get("body") or "").strip() not in ("", "[no-send]"):
+            said, from_kept = aside["body"], True
     try:
         answer = _req("POST", "/v1/results", {
-            "id": record["id"], "body": record.get("body") or "[no-send]",
-            **_result_contract(False)})
+            "id": record["id"], "body": said, **_result_contract(False)})
         if not answer and _empty_is_lost():
             _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
             return True
@@ -1912,11 +2015,32 @@ def _post_control_result(path: Path) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
+        if record.get("settled"):
+            return True                         # a mark is only a mark: the next serve tries again
+        if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
+            if not isinstance(record.get("held_at"), (int, float)):
+                record["held_at"] = time.time()
+                try:
+                    _atomic_private_json(path, record)
+                except OSError as err:
+                    _log(f"review control result {record.get('id')} hold not saved: {diagnostics.describe(err)}")
+                _log(f"review control result {record.get('id')} held: the gateway knows no room for its task; "
+                     "it is posted if the task is served again, and kept as text for a day")
+            return True
+        if isinstance(code, int) and 500 <= code <= 599:
+            if _note_control_failure(path, record):
+                _settle_control_result(path, record, "given up: the gateway answered HTTP "
+                                       f"{code} for a day")
+            else:
+                _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return False
         if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
         _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
+    if from_kept:
+        kept.unlink(missing_ok=True)        # only a text that was read and posted; an unreadable one stays
     return True
 
 
@@ -9868,7 +9992,7 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
         return False
     if watched:
         _queue_review_control_result(task)
-        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
+        _post_own_control_result(task)     # its own; the poll beat has the rest
     _set_fate(fates, task, "consumed" if watched else "dropped")
     return True
 
@@ -9884,7 +10008,7 @@ def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
         return False
     _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
     _queue_review_control_result(task)
-    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _post_own_control_result(task)
     _set_fate(fates, task, "consumed")
     return True
 
@@ -9897,12 +10021,14 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     if hitl_out:
         body = _hitl_control_body(hitl_out)
         _queue_review_control_result(task, body=body)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"hitl: consumed card click {task.get('id')} from the task relay ({hitl_out})")
         _set_fate(fates, task, "consumed")
         return False
     if _handle_review_decision(task):
         _queue_review_control_result(task)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -9910,6 +10036,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     taken = _handle_owner_dm_command(task)
     if taken:
         _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
