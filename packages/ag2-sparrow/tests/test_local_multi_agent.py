@@ -100,6 +100,10 @@ class MultiBase(fx.AgentRootBase):
         mac = mock.patch.object(cm, "is_macos", side_effect=lambda: self.mac)
         mac.start()
         self.addCleanup(mac.stop)
+        # A stand-in job shows its process at once or never; the real limit is for a manager that is slow to.
+        seen = mock.patch.object(cm, "START_SEEN_S", 1.0)
+        seen.start()
+        self.addCleanup(seen.stop)
         self.host = Host(self.runners)
         for adapter in CLIS:
             for agent in (ALPHA, BETA):
