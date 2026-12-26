@@ -396,11 +396,18 @@ python3 skills/worker-pool/scripts/pool_identity.py retire-remote <worker> [--lo
   refusal forgets the secret and names the reason. `approval_required` means the server cannot ask the owner
   yet: stop, and a person adds the agent in the app. A core may create five agents an hour.
 - The redeemed token is saved only when the redeem answer and the gateway both name the agent `agent.create`
-  returned. The secret is deleted when the redeem ends, whether it worked, failed or was interrupted. A failure
-  names what failed (the HTTP status and the server's reason) and never echoes a secret.
-- If the redeem worked but the token could not be confirmed or saved, the message names the agent: it now has a
-  token nobody holds, so retire it and provision again. A dead claim (`claim_expired`, `claim_burned`) needs the
-  same.
+  returned. The secret is deleted when the redeem worked or was refused. A failure names what failed (the HTTP
+  status and the server's reason) and never echoes a secret.
+- "It is not certain whether the claim was redeemed" (no clear answer, or an interrupt), or "redeemed, but its token
+  could not be saved": the secret is kept, and the
+  message ends with a `provision-finish` command. Run it as it stands and right away: once a claim is redeemed, the
+  server repeats its answer for two minutes only. Don't run `provision-begin` before it, that replaces the secret. To
+  give up, run `provision-abort`.
+- "Nothing was sent" (a wrong `--lane`, a locked vault): the secret is kept too. Put that right, then run the command
+  within five minutes of the approval.
+- If the token is for another agent, gateway or owner, was rejected, or the worker already has a connection, the
+  message names the agent: it now has a token nobody holds, so retire it and provision again. A claim that is dead or
+  used up (`claim_expired`, `claim_burned`, `claim_redeemed`) needs the same.
 - The claim is bound to the core that created it and to the secret. Without `--lane` the core's lane is the app's
   signed-in one, else the primary.
 - To retire, call the account Action `agent.retire` with the `agent_id` and an `operation_id` first (it needs the

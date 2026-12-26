@@ -8,10 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 MIGRATE="$REPO/scripts/sutando-migrate.sh"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
 HELPER="$REPO/scripts/sutando-config.sh"
 
 TMP="$(mktemp -d -t sutando-mig-test.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP" "$OWN_HOME_DIR"' EXIT
 
 C="$TMP/source-c"
 A="$TMP/source-a"
