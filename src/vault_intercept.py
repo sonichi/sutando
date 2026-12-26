@@ -661,7 +661,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             stored.append(key)
             return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
         except ValueRefused as e:
-            return _refused(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
+            return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
         except (NotWritten, VaultBusy):
             return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
