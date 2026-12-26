@@ -2320,7 +2320,7 @@ _push_only_impl() {
         log "_push_only_impl: ABORT — would delete $deleted files (>$max_delete tripwire)"
         echo "sync-workspace: refusing push — would delete $deleted files (>SUTANDO_SYNC_MAX_DELETE=$max_delete). Set SUTANDO_FORCE_SYNC=1 to override." >&2
         git reset -q
-        _record_push_result fail "Workspace backup has stopped: $deleted backed-up files are gone from this workspace, more than the limit of $max_delete, so nothing new reaches your vault. The vault still has them. If they are meant to be gone, run this once: SUTANDO_FORCE_SYNC=1 bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --push-only"
+        _record_push_result fail "Workspace backup has stopped: $deleted backed-up files are gone from this workspace, more than the limit of $max_delete, so nothing new reaches your vault. The vault still has them. First look at which ones: git -C $(printf '%q' "$WORKSPACE_DIR") ls-files --deleted. Only if they are all meant to be gone, run this once: SUTANDO_FORCE_SYNC=1 bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --push-only"
         return 1
     fi
 

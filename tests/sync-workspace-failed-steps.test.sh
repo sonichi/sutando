@@ -237,6 +237,18 @@ assert_eq "the vault is unchanged" "$t98_tip" "$(git --git-dir="$T_VAULT" rev-pa
 t98_push SUTANDO_SYNC_MAX_DELETE=1 SUTANDO_FORCE_SYNC=1
 assert_eq "the override pushes" "0" "$t98_rc"
 assert_eq "and clears the count" "absent" "$([ -e "$T_A/.git/sutando-push-failures" ] && echo present || echo absent)"
+t98_text="$(cat "$T_A"/results/proactive-*)"
+assert_eq "it says to look at the files before the override" "yes" "$([[ "$t98_text" == *"ls-files --deleted"*SUTANDO_FORCE_SYNC=1* ]] && echo yes || echo no)"
+# A kept hand-edited exclude file is refused on every run, while the rest is pushed: no failure.
+echo '!mine/' >> "$T_A/.git/info/exclude"; t98_alerts=$(_alerts_a); t98_kept=0
+for t98_i in 1 2 3; do
+  echo "$t98_i" > "$T_A/notes/k$t98_i.md"
+  t98_out="$(env "${t_a[@]}" bash "$SYNC" --vault-url "$T_VAULT" --push-only 2>&1)" || true
+  [[ "$t98_out" != *"Refusing to overwrite"*"pushed to"* ]] || t98_kept=$((t98_kept + 1))
+done
+assert_eq "three runs refuse the exclude file and push the rest" "3" "$t98_kept"
+assert_eq "none counts as a failed push" "absent" "$([ -e "$T_A/.git/sutando-push-failures" ] && echo present || echo absent)"
+assert_eq "and no alert is sent" "$t98_alerts" "$(_alerts_a)"
 
 echo
 echo "==== Test 97: a lock that cannot be created is an error, not 'another instance' (#5107) ===="
