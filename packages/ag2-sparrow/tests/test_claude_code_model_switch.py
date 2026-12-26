@@ -123,6 +123,14 @@ class SwitchModel(unittest.TestCase):
             switched, line = lc.switch_model(REC, "opus")
         self.assertEqual((switched, line.endswith("; /model opus may still stand in its input box")), (False, True), line)
 
+    def test_a_line_drawn_late_is_waited_for(self):
+        pane = Pane(says)
+        lc, slept, look = lc_for(pane, self.root), [], pane.capture
+        lc.sleep = slept.append
+        pane.capture = lambda pane_id, styled=False: pane.before if pane.typed and len(slept) < 3 else look(pane_id, styled)
+        self.assertEqual((lc.switch_model(REC, "opus"), len(pane.sent)), ((True, "switched to opus"), 1))
+        self.assertGreaterEqual(len(slept), 3)
+
     def test_a_line_the_screen_swallowed_gets_no_enter(self):
         pane = Pane(says)
         pane.deaf, lc = True, lc_for(pane, self.root)
