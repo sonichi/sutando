@@ -357,6 +357,7 @@ from . import bridge_args, health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
+from .tried_time import counted_gap
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
 from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
@@ -1893,19 +1894,51 @@ def _retry_review_control_results() -> None:
             return
 
 
-def _record_age_s(path: Path) -> float:
-    try:
-        return time.time() - path.stat().st_mtime
-    except OSError:
-        return 0.0
+def _settle_control_result(path: Path, record: dict, why: str) -> None:
+    """End a saved control result without losing its words: a real text is kept in the undelivered
+    folder, and the record stays as a small mark that its task was handled (a task served again finds
+    it, as for any saved result)."""
+    body = str(record.get("body") or "")
+    if body.strip() and body.strip() != "[no-send]":
+        keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+        UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_private_json(keep, record)
+        _log(f"review control result {record.get('id')} {why}; its text is kept in "
+             f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
+    else:
+        _log(f"review control result {record.get('id')} {why}")
+    _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
+                                **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
+                                   if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+
+
+def _note_control_failure(path: Path, record: dict) -> bool:
+    """Count this 5xx into the record's tried time (a night asleep counts as one planned pause,
+    outbox.REPLY_RETRY's own rule); True once it has been tried for a day."""
+    now = time.time()
+    failing = record.get("failing") if isinstance(record.get("failing"), dict) else {}
+    last = failing.get("last")
+    tried = float(failing.get("tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        tried += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["failing"] = {"first": failing.get("first") or now, "last": now, "tried_s": tried}
+    if tried <= REPLY_RETRY.window_s:
+        try:
+            _atomic_private_json(path, record)
+        except OSError as exc:
+            _log(f"review control result {record.get('id')} failure not noted: {diagnostics.describe(exc)}")
+        return False
+    return True
 
 
 def _post_control_result(path: Path) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
-    False when the gateway took nothing at all, so the others can wait for the next poll."""
+    A 409 result_room_unknown, or a 5xx tried for a day, ends it through `_settle_control_result`.
+    False when the gateway took nothing at all (a 5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
-    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+    if not record or not record.get("id") or record.get("settled") \
+            or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
     try:
         answer = _req("POST", "/v1/results", {
@@ -1920,14 +1953,19 @@ def _post_control_result(path: Path) -> bool:
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
         if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
-            _log(f"review control result {record.get('id')} set aside: the gateway knows no room for its task")
-        elif isinstance(code, int) and 500 <= code <= 599 and _record_age_s(path) > REPLY_RETRY.window_s:
-            _log(f"review control result {record.get('id')} dropped: the gateway answered HTTP {code} for a day")
-        elif code not in (404, 410):
+            _settle_control_result(path, record, "set aside: the gateway knows no room for its task")
+            return True
+        if isinstance(code, int) and 500 <= code <= 599:
+            if _note_control_failure(path, record):
+                _settle_control_result(path, record, "given up: the gateway answered HTTP "
+                                       f"{code} for a day")
+            else:
+                _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return False
+        if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
-        else:
-            _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
+        _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
     return True
 

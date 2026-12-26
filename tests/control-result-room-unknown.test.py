@@ -43,7 +43,7 @@ class ControlResultRefusals(unittest.TestCase):
         self.logs, self.posts = [], []
         self.answer = None
         for name, value in (("_WITHHELD_CONTROL_DIR", self.ws / "control"), ("_log", self.logs.append),
-                            ("_req", self.req)):
+                            ("_req", self.req), ("UNDELIVERABLE_RESULTS_DIR", self.ws / "undelivered")):
             patcher = mock.patch.object(rgb, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -61,28 +61,65 @@ class ControlResultRefusals(unittest.TestCase):
         old = self.path.stat().st_mtime - seconds
         os.utime(self.path, (old, old))
 
-    def test_a_409_naming_no_room_sets_the_record_aside_once(self):
+    def undelivered(self):
+        folder = rgb.UNDELIVERABLE_RESULTS_DIR
+        return sorted(folder.glob("control-*.json")) if folder.is_dir() else []
+
+    def test_a_409_naming_no_room_keeps_the_text_aside_and_a_mark_in_its_place(self):
         self.answer = refusal(409, {"error": "no room is known", "error_code": "result_room_unknown"})
         self.assertTrue(rgb._post_control_result(self.path))
-        self.assertFalse(self.path.exists())
         self.assertEqual(len([line for line in self.logs if "task-C1" in line]), 1, self.logs)
         self.assertEqual(len(self.posts), 1)
+        [kept] = self.undelivered()
+        self.assertIn("the owner's words", kept.read_text())
+        self.assertTrue(self.path.is_file(), "the record stays as the mark that the task was handled")
+        self.assertNotIn("the owner's words", self.path.read_text())
         self.assertTrue(rgb._post_control_result(self.path), "nothing left to post")
         self.assertEqual(len(self.posts), 1)
+
+    def test_the_same_task_served_again_finds_its_mark_and_queues_nothing(self):
+        self.answer = refusal(409, {"error": "x", "error_code": "result_room_unknown"})
+        rgb._post_control_result(self.path)
+        before = self.path.read_text()
+        rgb._queue_review_control_result({"id": "task-C1"}, body="a second answer")
+        self.assertEqual(self.path.read_text(), before)
 
     def test_another_409_is_kept_for_the_next_poll(self):
         self.answer = refusal(409, {"error": "conflict", "error_code": "worker_mismatch"})
         self.assertTrue(rgb._post_control_result(self.path))
-        self.assertTrue(self.path.exists())
+        self.assertIn("the owner's words", self.path.read_text())
+        self.assertEqual(self.undelivered(), [])
 
-    def test_a_503_is_kept_until_it_has_lasted_a_day(self):
+    def test_an_old_record_never_tried_is_kept_on_its_first_5xx(self):
         self.answer = refusal(503, {"error": "result storage unavailable"})
-        self.age(DAY - 60)
+        self.age(DAY + 3600)
+        self.assertFalse(rgb._post_control_result(self.path), "the round stops after a 5xx")
+        self.assertIn("the owner's words", self.path.read_text())
+        self.assertEqual(self.undelivered(), [])
+        self.assertTrue(json.loads(self.path.read_text())["failing"]["first"] > 0)
+
+    def test_one_5xx_stops_the_round_and_deletes_nothing(self):
+        for n in (2, 3):
+            rgb._queue_review_control_result({"id": f"task-C{n}"}, body="more words")
+        for path in rgb._WITHHELD_CONTROL_DIR.glob("*.json"):
+            old = path.stat().st_mtime - DAY * 2
+            os.utime(path, (old, old))
+        self.answer = refusal(502, {"error": "bad gateway"})
+        rgb._retry_review_control_results()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(list(rgb._WITHHELD_CONTROL_DIR.glob("*.json"))), 3)
+        self.assertEqual(self.undelivered(), [])
+
+    def test_a_5xx_that_has_been_tried_for_a_day_moves_the_text_aside(self):
+        self.answer = refusal(503, {"error": "result storage unavailable"})
+        rgb._post_control_result(self.path)
+        record = json.loads(self.path.read_text())
+        record["failing"]["tried_s"] = rgb.REPLY_RETRY.window_s + 1
+        self.path.write_text(json.dumps(record))
         self.assertFalse(rgb._post_control_result(self.path))
-        self.assertTrue(self.path.exists())
-        self.age(120)
-        self.assertTrue(rgb._post_control_result(self.path))
-        self.assertFalse(self.path.exists())
+        [kept] = self.undelivered()
+        self.assertIn("the owner's words", kept.read_text())
+        self.assertTrue(self.path.is_file())
         self.assertEqual(len([line for line in self.logs if "task-C1" in line and "a day" in line]), 1, self.logs)
 
 
