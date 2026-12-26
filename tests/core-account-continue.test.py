@@ -587,8 +587,8 @@ class CoreContinue(unittest.TestCase):
             self.assertEqual(pane_gate.send_verdict(code), "refused", "refused before anything was typed")
         for code in (1, 9, 75, 124, 125, 42, 137, -9, None):
             self.assertEqual(pane_gate.send_verdict(code), "unknown", f"exit {code} may have typed")
-        for code in (5, 7):
-            self.assertEqual(pane_gate.send_verdict(code, "codex"), "unknown", "Codex withholds Enter after the write")
+        for code, said in ((5, "refused"), (7, "refused"), (9, "unknown"), (10, "unknown")):
+            self.assertEqual(pane_gate.send_verdict(code, "codex"), said, "5 and 7 are before the typing for Codex too")
         self.assertEqual(pane_gate.EXIT_STATUS[9], "typed-not-sent")
 
     def test_the_post_write_reading(self):
