@@ -76,8 +76,16 @@ function Get-SutandoStopPlan($processes, [int]$selfPid) {
     return @($services) + @($cores)
 }
 
-if (-not $StopOnly -and -not $Detached) {
+if (-not $StopOnly) {
+    # startup.ps1 refuses the posix route, so a stop before this check would leave the services down.
     . "$PSScriptRoot/workspace_default.ps1"
+    if ((Resolve-SutandoLaunchRoute) -ne 'powershell') {
+        Write-Host "  X nothing was stopped: this host uses the posix launch route (launch.windows_route) - run: bash src/restart.sh"
+        exit 1
+    }
+}
+
+if (-not $StopOnly -and -not $Detached) {
     . (Join-Path $REPO 'scripts/native-arguments.ps1')
     $logs = Join-Path (Resolve-SutandoWorkspace) 'logs'
     New-Item -ItemType Directory -Force -Path $logs | Out-Null

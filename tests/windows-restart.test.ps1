@@ -96,7 +96,18 @@ try {
         -not $RestartTest.Launches[0].Log.EndsWith((Join-Path 'logs' 'restart.log'))) {
         throw "detached relaunch changed: $($RestartTest.Launches[0] | ConvertTo-Json -Compress)"
     }
-    Write-Output 'Windows restart: 4 stop plans and the detached relaunch passed.'
+
+    # A route startup.ps1 would refuse stops nothing, launched or detached; -StopOnly never asks.
+    Set-Content -LiteralPath (Join-Path $temp 'sutando.config.local.json') -Encoding utf8 -Value '{"launch": {"windows_route": "posix"}}'
+    $RestartTest.Launches.Clear()
+    foreach ($restartArgs in @{}, @{ Detached = $true }) {
+        $global:LASTEXITCODE = 0
+        Assert-Kills "refused route $($restartArgs.Keys)" $table $restartArgs @()
+        if ($LASTEXITCODE -ne 1) { throw "a refused route exited $LASTEXITCODE" }
+        if ($RestartTest.Launches.Count -or $RestartTest.Startups) { throw 'a refused route relaunched or started' }
+    }
+    Assert-Kills 'StopOnly on the posix route' $table @{ StopOnly = $true } @('/PID 10 /T /F', '/PID 20 /T /F')
+    Write-Output 'Windows restart: 5 stop plans, the detached relaunch and the refused route passed.'
 } finally {
     $env:SUTANDO_WORKSPACE = $previousWorkspace
     $env:SUTANDO_TEST_MODE = $previousTestMode
