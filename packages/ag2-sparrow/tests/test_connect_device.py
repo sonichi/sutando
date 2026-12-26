@@ -333,7 +333,7 @@ class ConnectDevice(AgentRootBase):
                 "--hmac-key-file", str(self.home / "task-hmac.key"), *extra]
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "_run", side_effect=self.bridged()), \
-                mock.patch("ag2_sparrow.gateway_instance.urlopen", side_effect=provision.urlopen), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=provision.urlopen), \
                 mock.patch.object(cm, "device_collect", side_effect=functools.partial(
                     cm.device_collect, sleep=lambda s: None)), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -521,7 +521,7 @@ class ConnectDevice(AgentRootBase):
     def test_codex_connect_device_with_no_agent_refuses_before_any_request(self):
         from ag2_sparrow.adapters.codex import connect_cli as codex
         provision = Provision(BASE, RELAY)
-        with mock.patch("ag2_sparrow.gateway_instance.urlopen", side_effect=provision.urlopen), \
+        with mock.patch.object(cm.gateway_instance, "urlopen", side_effect=provision.urlopen), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             rc = codex.main(["connect", "--experimental-connect", "--device", "--base", BASE])
         self.assertEqual(rc, cm.EXIT_UNUSABLE)

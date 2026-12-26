@@ -1273,7 +1273,7 @@ class ConnectCode(UndoSeams, Base):
         out, err = io.StringIO(), io.StringIO()
         stdin = io.StringIO(CODE + "\n") if stdin is None else stdin
         with mock.patch.object(sm, "_run", side_effect=fake), \
-                mock.patch("ag2_sparrow.gateway_instance.urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: (sleeps if sleeps is not None else []).append(s))), \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1291,7 +1291,7 @@ class ConnectCode(UndoSeams, Base):
                   (cb, "redeem_into_seat"), (cli, "connect_preflight"))}
         gc.collect()    # an earlier test's leaked pipes warn when collected: not into the stderr asserted below
         with mock.patch.object(sm, "_run", side_effect=fake), mock.patch.object(cm, "is_macos", return_value=False), \
-                mock.patch("ag2_sparrow.gateway_instance.urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 contextlib.ExitStack() as stack, \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             called = {name: stack.enter_context(spy) for name, spy in spies.items()}
