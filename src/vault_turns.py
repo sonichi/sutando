@@ -1,7 +1,8 @@
 """Cleans the turns of a call, in which a `vault set` may come in parts: the command, its name and its value.
 
 Each turn is cleaned on its own by the one grammar. After a user's turn that names the command and holds no
-value, the user's next turns are withheld up to one that could hold it. When it is unclear, a turn is withheld.
+value, the user's next turns are withheld up to one that could hold it, for WAIT_TURNS turns at most. Only a
+turn that cannot hold a part of it stays (_only_talk). When it is unclear, a turn is withheld.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ WITHHELD = "[vault: this turn may hold a part of the vault command given before 
 # may have held it, a value said after all or corrected, looked for in the user's next LATER_TURNS turns.
 NAME, VALUE, REST, LATER = "name", "value", "rest", "later"
 LATER_TURNS = 4
+WAIT_TURNS = 8
 
 _FILLERS = frozenset("""ok okay yes yeah yep sure right so well um uh hmm please now here there it it's its that's that this is the
     value with to as and for hold on hang wait one a an moment second sec minute just let me i i'll i'm get find look looking check
@@ -24,6 +26,8 @@ _FILLERS = frozenset("""ok okay yes yeah yep sure right so well um uh hmm please
 _ABOUT = frozenset("""command commands docs documentation feature grammar page tool works work is isn't was does doesn't do did has can
     can't will should stores takes keeps means fails failed breaks and or""".split())
 _ASKED_ABOUT = re.compile(r"\b(?:what|how|why|who|when)(?:['’]s| is| are| was)?(?: the| a| an)?\s*[\"“'‘`]*$", re.IGNORECASE)
+_QUESTION = re.compile(r"\s*(?:what|which|why|how|who|when|where)\b(?!.*[,;:]|.*\b(?:about|if|its|it['’]s|like|say)\b).*[?？]\s*", re.IGNORECASE)
+_QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -34,6 +38,12 @@ def _tokens(view: str) -> "list[str]":
 def _plain(token: str) -> bool:
     return bool(re.fullmatch(r"\d{1,2}", token)
                 or _LETTERS.fullmatch(token) and (token[1:] == token[1:].lower() or token == token.upper()))
+
+
+def _only_talk(text: str, tokens: "list[str]") -> bool:
+    """A turn with no room for a name or a value: nothing but fillers, or a plain question that starts as one."""
+    return (all(t.lower() in _FILLERS for t in tokens) and any(t.lower() not in ("one", "a", "i") for t in tokens)
+            or bool(_QUESTION.fullmatch(text)) and all(map(_plain, tokens)))
 
 
 def _on_its_own(tokens: "list[str]") -> bool:
@@ -63,9 +73,11 @@ def _after(waiting: str, tokens: "list[str]") -> str:
     if _only_a_name(said):
         return VALUE
     named = _a_name(said[0])
-    in_a_name = waiting == NAME and not named  # where a word may have capitals inside, such as a product's
-    if not all(_plain(t) or in_a_name and _LETTERS.fullmatch(t) for t in (said[1:] if named else said)):
+    of_a_name = waiting == NAME and (not named or _names_a_secret(said[1:]))  # "API key", "the OpenAI key"
+    if not all(_plain(t) or of_a_name and _LETTERS.fullmatch(t) for t in (said[1:] if named else said)):
         return REST
+    if of_a_name and named:
+        return VALUE
     if waiting == NAME:
         return REST if named or len(said) > 6 else VALUE
     return VALUE if _names_a_secret(said) else REST
@@ -89,7 +101,8 @@ def _read(text: str) -> "tuple[str, Optional[str]]":
         return cleaned, None
     if not tokens and _ASKED_ABOUT.search(view[:last.start()]):
         return cleaned, None
-    waiting = _after(NAME, tokens)
+    complete = _a_name(tokens[0]) and _QUOTED.match(view, last.end()) if tokens else None
+    waiting = REST if complete else _after(NAME, tokens)
     if waiting != REST and cleaned == text:
         named = tokens[0] if tokens and _a_name(tokens[0]) else "[name]"
         cleaned = f"{text[:last.start()]}vault set {named} {grammar.NOT_HERE}"
@@ -99,7 +112,7 @@ def _read(text: str) -> "tuple[str, Optional[str]]":
 def clean_turns(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool]":
     """(each turn cleaned, which of them were withheld whole, whether a name or value may still follow).
     `turns` are (role, text); only a `user` turn can hold the command's parts."""
-    cleaned, withheld, waiting, left = [], [], None, 0
+    cleaned, withheld, waiting, left, waited = [], [], None, 0, 0
     for role, text in turns:
         clean, then = _read(text) if grammar.names_the_command(text) else (text, None)
         hide = False
@@ -112,14 +125,18 @@ def clean_turns(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool],
                 hide = bool(waiting == REST and broken_off or _on_its_own(tokens))
                 still = REST if hide else LATER
             else:
-                hide = True
-                still = _after(waiting, tokens)
-                if all(map(_plain, tokens)):  # talk, or a value of plain words; a question back is neither
+                hide = then is not None or not _only_talk(text, tokens)
+                still = _after(waiting, tokens) if hide else waiting
+                if hide and all(map(_plain, tokens)):  # talk, or a value of plain words; a question back is neither
                     still = waiting if text.rstrip()[-1:] in tuple("?？") else LATER if still == REST else still
+                waited += 1
+                if waited == WAIT_TURNS and still in (NAME, VALUE):
+                    still, left = LATER, LATER_TURNS + 1
             left = LATER_TURNS if hide or then else left - 1
-            waiting = then or (still if left > 0 else None)
+            waiting = then or (still if left > 0 or still in (NAME, VALUE) else None)
         else:
             waiting, left = then, LATER_TURNS
+        waited = 0 if then else waited
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
     return cleaned, withheld, waiting in (NAME, VALUE)
