@@ -12,11 +12,13 @@ import sys
 import unittest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO / "src"), str(REPO / "tests")]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
 from _helpers.claude_pane import HAS_TMUX, OnTmux  # noqa: E402
 from terminal_session import TerminalSession  # noqa: E402
 

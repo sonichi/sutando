@@ -59,9 +59,9 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
-                           SGR_STRIP, TIP_ROW, PromptLine, _GHOST, _SGR, _prompt_glyph, after_prompt,
+                           SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
-                           pending_text, prompt_line)
+                           pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
@@ -289,7 +289,7 @@ class Outcome:
 
 def _tail_lines(capture: str) -> List[str]:
     """The last TAIL_LINES non-blank lines, attributes kept (the composer parse needs them)."""
-    return [ln for ln in capture.splitlines() if _SGR.sub("", ln).strip()][-TAIL_LINES:]
+    return [ln for ln in self_contained(capture).splitlines() if _SGR.sub("", ln).strip()][-TAIL_LINES:]
 
 
 # One row of the composer's slash-command completion list ("❯ /model   Set the AI model…").
@@ -862,8 +862,8 @@ EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pend
 
 
 # The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
-# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
-REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 6, 8})}
+# key. What is found after the write has exits of its own (9, 10, 125), on either runtime.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 5, 6, 7, 8})}
 
 
 def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
@@ -1158,7 +1158,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.
-        text = composer_text(_read_stdin(), adapter)
+        text = composer_text(frame_plain(_read_stdin(), adapter), adapter)
         if text is None:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE

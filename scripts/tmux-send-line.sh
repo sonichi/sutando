@@ -4,11 +4,12 @@
 #   key goes, a line already typed is taken out again, and the exit is 12 (125 when it may still stand there).
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
+# 5 and 7 always mean that nothing was typed.
 # Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
-# · 9 line typed, Enter withheld: after the write the composer does not hold exactly it (claude), or the pane
-#   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 10 line typed, no Enter seen taken, the line removed again (claude)
+# · 9 line typed, Enter withheld, and it may still stand there: after the write the composer does not hold exactly it, or
+#   the pane no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
+# · 10 line typed, Enter withheld or not seen taken, the line removed again
 # · 11 nothing typed: a dialog stands below the composer, or the cursor is not in it (claude), or with the same flags or
 #   --only-while a line that Claude Code is not known to draw there · 12 --only-while failed, and nothing of the line stands there
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0, also when it is empty), else leaves
@@ -254,14 +255,20 @@ TYPED=1
 # The lock excludes cooperating senders, not operator keystrokes: a picker or dialog
 # can appear in the pane during Codex's delay. Re-read and only Enter if the composer
 # still shows exactly the payload THIS invocation staged; otherwise abort without Enter.
+# What was typed never stays unsaid: taken out again (10), or it may still stand there (9). 5 and 7 are for before the typing.
+enter_withheld() {
+  echo "tmux-send-line: $1 — Enter withheld" >&2
+  unstage && exit 10
+  echo "tmux-send-line: '$LINE' may still be in the composer: $WHY" >&2; exit 9
+}
 if [ "$RUNTIME" = codex ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { echo "tmux-send-line: capture-pane failed — Enter withheld" >&2; exit 7; }
-  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
-  if [ "$RECHECK" != "$LINE" ]; then echo "tmux-send-line: pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE') — Enter withheld" >&2; exit 5; fi
+  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
+  RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
   # from before a gate/dialog appeared beneath it. Nothing may have changed below it either.
-  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
-  if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then echo "tmux-send-line: pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}') — Enter withheld" >&2; exit 5; fi
+  AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
+  if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then enter_withheld "pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}')"; fi
 fi
 # Once the line is in the composer, a failure leaves it there: never a "nothing sent" exit.
 plain Enter || { echo "tmux-send-line: send-keys failed" >&2; exit 125; }

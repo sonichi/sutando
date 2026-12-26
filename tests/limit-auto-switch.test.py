@@ -1996,8 +1996,8 @@ class Monitor(Base):
         for fg, error in {None: 0, "31": 1, "91": 1, "33": 1, "37": 0, "90": 0, "5;211": 1, "5;231": 0, "5;245": 0, "5;9": 1,
                           "2;255;107;128": 1, "2;150;150;150": 0}.items():
             self.assertEqual(M._is_error_colour(fg), bool(error), fg)
-        cells, fg = M._text_colours("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md", None)
-        self.assertEqual((cells, fg), ([("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")], "31"))
+        (cells,) = M.pane_composer.styled_cells("\x1b[1;38;2;255;107;128;48;5;16mab\x1b[mc\x1b[31md")
+        self.assertEqual([(ch, style.fg) for ch, style in cells], [("a", "2;255;107;128"), ("b", "2;255;107;128"), ("c", None), ("d", "31")])
 
     def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
         import core_limit_hold
