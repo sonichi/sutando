@@ -147,6 +147,19 @@ def _read(call: agent_actions.Client, action: str, room: str, arguments: "dict |
         raise Unreadable(str(e)) from None
 
 
+def sends_as_written(call: agent_actions.Client, room: str) -> bool:
+    """Whether this server can show a message exactly as it is written (`plain`). One that can't formats it, and the
+    room may then say something else than the card."""
+    try:
+        got = call.tool("room.actions.describe", {"action": "room.message.send", "room_id": room})
+    except agent_actions.ActionError as e:
+        if e.transient:
+            raise
+        raise Unreadable(str(e)) from None
+    known = got.get("input_schema") if isinstance(got.get("input_schema"), dict) else {}
+    return isinstance(known.get("properties"), dict) and "plain" in known["properties"]
+
+
 def _rooms(call: agent_actions.Client) -> dict:
     """{id: row} of every room this agent is in. Unreadable unless the list was read to its end."""
     rows, cursor = {}, ""
