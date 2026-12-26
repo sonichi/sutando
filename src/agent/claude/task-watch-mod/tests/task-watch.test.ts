@@ -107,7 +107,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       runs.push(argv)
       if (argv[2] === 'python-bin') return '/py\n'
       if (argv[0] === 'pgrep') {
-        const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
+        const line = `/py /repo/src/core-input-watch.py --out ${[ws, 'state', 'core-supervisor'].join('/')}${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
         return state.screen === undefined || opts.monitorDead || !new RegExp(argv[2]).test(line) ? null : '4242\n'
       }
       if (argv[0] === 'cat') {
