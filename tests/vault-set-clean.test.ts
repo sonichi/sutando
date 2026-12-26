@@ -32,11 +32,15 @@ const COMMAND = 'secret-vault.py set KEY';
 const LINES = ['vault set KEY zqhunter2', 'vault set KEY zqtwo zqwords', 'Vault  Set KEY “zqmy pass”', 'vault set KEY "zqnever\nzqclosed',
 	'请vault set KEY zqone', 'ＶＡＵＬＴ　ＳＥＴ KEY zqone', '/vault-set KEY zqone'];
 
-function everything(dir: string): string {
-	return readdirSync(dir).map((name) => {
+/** Where a made-up value stands under `dir`. Whole words: the database's checksums and the task key are random
+ *  bytes, in which two letters alone turn up by chance. */
+function leftIn(dir: string): string[] {
+	return readdirSync(dir).flatMap((name) => {
 		const path = join(dir, name);
-		return statSync(path).isDirectory() ? everything(path) : readFileSync(path, 'latin1');
-	}).join('\n');
+		if (statSync(path).isDirectory()) return leftIn(path);
+		const text = readFileSync(path, 'latin1');
+		return [...text.matchAll(/zq(?:[a-z]{2,}|[a-f][0-9])/g)].map((m) => `${path.slice(TMP.length)}: ${JSON.stringify(text.slice(Math.max(0, m.index - 30), m.index + 30))}`);
+	});
 }
 
 async function quietly<T>(run: () => Promise<T> | T): Promise<{ result: T; printed: string }> {
@@ -86,7 +90,7 @@ describe('every copy the voice session keeps', () => {
 			assert.ok(task.includes('please do this') && task.includes(COMMAND), task);
 			assert.ok(!printed.includes('zq'), printed);
 		}
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 
 	it('is cleaned: a chat task and the conversation log with its mirror', async () => {
@@ -97,7 +101,7 @@ describe('every copy the voice session keeps', () => {
 		}
 		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
 		assert.equal(log.split(COMMAND).length - 1, LINES.length * 2);
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 });
 
@@ -156,7 +160,7 @@ describe('turns that are joined or cut', () => {
 			const now = await workTask(parts()[name]);
 			assert.ok(!now.includes('zq'), `spoken words, ${name}: ${now}`);
 		}
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 
 	it('hold no value when a cut or a limit falls between its parts', async () => {
@@ -286,7 +290,7 @@ describe('turns that come one after the other', () => {
 		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
 		assert.ok(log.includes('|user|Please book the dentist') && log.includes('|user|and the car wash'), log);
 		assert.ok(!log.includes('And the value?'));
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 		assert.ok(!bridge.getRecentConversation(8).includes('zq'));
 	});
 });
@@ -302,7 +306,7 @@ describe('a dropped context', () => {
 		assert.equal(handed.length, 1);
 		assert.ok(handed[0].startsWith('see this\nvault set KEY [vault: not stored here'), handed[0]);
 		assert.ok(printed.includes('Context drop detected: see this') && !(printed + handed[0]).includes('zq'), printed);
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 });
 
