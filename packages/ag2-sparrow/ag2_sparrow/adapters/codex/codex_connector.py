@@ -53,6 +53,8 @@ APPROVAL_REQUESTS = ("item/commandExecution/requestApproval", "item/fileChange/r
                      "item/permissions/requestApproval", "execCommandApproval", "applyPatchApproval")
 NON_OWNER_SANDBOX = "read-only"
 LIST_AT_START_S = 15      # a slow model list never holds up the tasks waiting
+LIST_AGAIN_S = 10
+LIST_AGAIN_EVERY_S = 300  # after one that failed, the next turns do not wait for another
 # A turn without integrations (turn_policy's restricted kind): Codex's own web search and the owner's
 # connectors, plugins, hooks and memories off; each configured MCP server is disabled by name in start_thread.
 # One list for every non-owner codex turn, this adapter's threads and the one-shot runner alike.
@@ -528,6 +530,9 @@ class Connector:
         self.turn_worked = False
         self.turn_login = None    # the stat of the login file the current attempt was sent on
         self.auth_note = ""       # what was done about the login for the current task, for its metrics row
+        self.thread_models = {}   # thread id -> the model Codex reports for it, or the last one a turn named on it
+        self.list_again_at = 0.0  # no list is asked for again before an owner's turn until then (monotonic)
+        self.config_again_at = 0.0
         self.turn_ran_on = None   # the model the current turn was asked to run on (None: the thread's own)
 
     @property
@@ -836,7 +841,7 @@ class Connector:
         default = next((m.get("id") for m in offered if m.get("isDefault")), "")
         # The model in use is the one a turn last ran on; a pending pick is not it yet.
         self.models.seen([(m.get("id"), m.get("displayName")) for m in offered],
-                         self.models.state().get("current") or self.args.model or default)
+                         self.models.state().get("current") or self.args.model or default, default)
         return True
 
     def list_at_start(self) -> None:
@@ -850,14 +855,45 @@ class Connector:
     def list_for_account(self) -> None:
         """After a new server: ask it for its models, unless the saved list is already this account's."""
         if getattr(self.args, "state", None) and not self.models.current_list():
+            self.list_again_at = 0.0
             self.list_at_start()
+
+    def list_again(self, caps) -> None:
+        """Before an owner's turn: a saved pick no list has confirmed for this account gets one more try. Before
+        anyone's: so does a pick just made on the settings page."""
+        if not getattr(self.args, "state", None) or time.monotonic() < self.list_again_at or not (
+                self.models.unverified() or (caps.framing == "owner" and self.models.unchecked())):
+            return
+        try:
+            self.list_models(timeout=LIST_AGAIN_S)
+        except Exception as e:  # noqa: BLE001 - the turn runs without it
+            log("model list not saved:", "%s: %s" % (type(e).__name__, e))
+        if self.models.unchecked() or self.models.unverified():
+            self.list_again_at = time.monotonic() + LIST_AGAIN_EVERY_S
+
+    def model_used(self) -> str:
+        """The model of the turn just run: where Codex moved it, else the thread's."""
+        return self.rerouted or self.thread_models.get(self.thread_id, "")
+
+    def configured_model(self) -> "str | None":
+        """The model set in this Codex home's own config ('' for none); None when it cannot be read."""
+        if time.monotonic() < self.config_again_at:
+            return None
+        try:
+            config = (self.rpc.request("config/read", {}, timeout=LIST_AGAIN_S) or {}).get("config")
+        except (RuntimeError, TimeoutError) as e:
+            log("config/read failed:", str(e)[:200])
+            self.config_again_at = time.monotonic() + LIST_AGAIN_EVERY_S
+            return None
+        return str(config.get("model") or "") if isinstance(config, dict) else None
 
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
-        took; else --model (None: Codex's own)."""
+        took; else --model, or Codex's default by name while the pick cannot be used (None: the thread's own)."""
         if not getattr(self.args, "state", None):
             return self.args.model
-        return self.models.wanted() or self.models.confirmed() or self.args.model
+        return self.models.wanted() or self.models.confirmed() or self.args.model or self.models.stand_in(
+            self.configured_model)
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""
@@ -867,17 +903,19 @@ class Connector:
         log("card ->", task_id, outcome)
         return {"task": task_id, "status": "completed", "tier": headers["access_tier"], "card": outcome}
 
-    def tell_model(self, status, caps, room=None, owner=True) -> str:
+    def tell_model(self, status, caps, room=None, owner=True, dm=False) -> str:
         """After any turn: tell the owner once, in their DM, whether their pick took. Codex names no model
         per turn, so a completed turn ran on the pick unless Codex said it moved the turn; a failed one did not.
         A moved turn's model is Codex's choice, not the owner's: the model in use stays the one before."""
         if status not in ("completed", "failed"):
             return ""
+        if status == "completed":
+            self.models.ran_without(self.model_used(), room if owner and dm else None)
         wanted = self.models.wanted()
         before = str(self.models.state().get("current") or "")
-        took = status == "completed" and not (self.rerouted and self.rerouted != wanted)
+        took = bool(wanted) and status == "completed" and not (self.rerouted and self.rerouted != wanted)
         ran = wanted if took else (before if before != wanted else "")
-        return self.models.tell(True, ran, room, may_fail=owner)
+        return self.models.tell(not self.models.unverified(), ran, room, may_fail=owner)
 
     def handle_server_request(self, m):
         """No human is attached, so approvals are declined (the turn continues)."""
@@ -1060,6 +1098,7 @@ class Connector:
         if confined and active != CONFINED_PROFILE:
             raise Unconfined("thread/start answered with permission profile %r" % (active,))
         self.thread_id = res["thread"]["id"]
+        self.thread_models[self.thread_id] = str(res.get("model") or "")
         self.bind_launch(tools)
         log("started thread", self.thread_id, caps.workspace, "ephemeral" if ephemeral else "durable")
 
@@ -1105,6 +1144,7 @@ class Connector:
         try:
             res, tools = self.resume_thread(caps, wanted, tools or {})
             self.thread_id = res["thread"]["id"]
+            self.thread_models[self.thread_id] = str(res.get("model") or "")
             self.bind_launch(tools)
             log("resumed the %s" % what, self.thread_id, *(("with the ag2-space MCP tools",) if tools else ()))
         except (RuntimeError, TimeoutError) as e:
@@ -1403,6 +1443,8 @@ class Connector:
         res = self.rpc.request("turn/start", params)
         turn_id = self.turn_id = res["turn"]["id"]
         done = self.wait_turn(turn_id, self.args.turn_timeout)
+        if model and not (done and done[0] == "failed" and model_refused(done[2])):
+            self.thread_models[self.thread_id] = model      # refused, the thread's model is what it was
         if done is not None:
             return done
         log("turn timeout; turn/interrupt", turn_id)
@@ -1519,6 +1561,7 @@ class Connector:
                 # The turn reads its own folder only: this task's own attachments are copied into it.
                 staged = stage_own_attachments(headers, self.scratch_cwd, getattr(self.args, "media_root", None))
                 turn_prompt = with_staged_paths(prompt, staged)
+            self.list_again(caps)
             turn = turn_prompt, self.turn_model(caps), self.turn_cwd(caps)
             # Read before the last check: a login written after it is never taken for the one sent on.
             login = self._login_stamp()
@@ -1790,7 +1833,8 @@ class Connector:
             if limit is not None or signed_out:
                 status = "usage-limit" if limit is not None else "unauthorized"
             # The outcome of an earlier pick goes first: a menu asked for in this turn then stays the card in force.
-            told = self.tell_model(status, policy.capabilities, headers.get("channel_id"), policy.kind == OWNER)
+            told = self.tell_model(status, policy.capabilities, headers.get("channel_id"), policy.kind == OWNER,
+                                   headers.get("channel_kind") == "dm")
             if self.hold_for_pick(task_id, task_text, status, err):
                 rec = {"task": task_id, "status": "held", "tier": headers["access_tier"], "card": "model-refused"}
                 with open(metrics_path, "a") as f:

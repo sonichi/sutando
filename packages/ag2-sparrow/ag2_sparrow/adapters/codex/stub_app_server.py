@@ -158,10 +158,16 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif meth == "config/read":
         # The owner's config as the real server reports it: one MCP server a restricted thread must disable.
+        own = home_file("stub-config-model")
         send({"jsonrpc": "2.0", "id": rid, "result": {"config": {"mcp_servers": {"owner-mcp": {"command": "x"}},
-                                                                 "web_search": None}, "origins": {}}})
+                                                                 "web_search": None, **({"model": own} if own else {})},
+                                                      "origins": {}}})
     elif meth == "model/list":
-        listed = MODELS if p.get("limit") else [{"id": "stub-model", "isDefault": True}]
+        if home_file("stub-models") == "refuse":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "no models now"}})
+            continue
+        gone = home_file("stub-models").split()      # ids this account no longer has
+        listed = [m for m in MODELS if m["id"] not in gone] if p.get("limit") else [{"id": "stub-model", "isDefault": True}]
         send({"jsonrpc": "2.0", "id": rid, "result": {"data": listed, "nextCursor": None}})
     elif meth in ("thread/start", "thread/resume"):
         tid = p.get("threadId") or str(uuid.uuid4())
@@ -179,8 +185,10 @@ for line in sys.stdin:
         seed = ["carried:" + tid] if meth == "thread/resume" else []
         THREADS[tid] = {"cwd": p.get("cwd", "/"), "params": p, "emptied": THREADS.get(tid, {}).get("emptied"),
                         "history": THREADS.get(tid, {}).get("history", seed),
-                        "items": THREADS.get(tid, {}).get("items", [])}
-        send({"jsonrpc": "2.0", "id": rid, "result": {"thread": thread_obj(tid), "model": p.get("model") or "stub-model",
+                        "items": THREADS.get(tid, {}).get("items", []),
+                        "model": p.get("model") or home_file("stub-model-" + tid).split("\n")[-1] or
+                        home_file("stub-config-model") or "gpt-5.6-sol"}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"thread": thread_obj(tid), "model": THREADS[tid]["model"],
                                                       "modelProvider": "stub", "cwd": THREADS[tid]["cwd"],
                                                       "approvalPolicy": "never", "sandbox": "read-only", "approvalsReviewer": None,
                                                       # As 0.167.0: the profile is active only with no `sandbox` param.
@@ -210,6 +218,11 @@ for line in sys.stdin:
             reply += " room=%s from=%s tier=%s" % lead.groups()
         if p.get("model"):
             reply += " model=%s" % p["model"]
+            THREADS[tid]["model"] = p["model"]       # "for this turn and subsequent turns", a resumed thread's too
+            if os.environ.get("CODEX_HOME"):
+                home_file("stub-model-" + tid, "\n" + p["model"])
+        if "[[ran]]" in text:
+            reply += " ran=" + THREADS[tid]["model"]
         if "[[askmodel]]" in text:
             reply = "[model-card]"
         if "[[askaccount]]" in text:

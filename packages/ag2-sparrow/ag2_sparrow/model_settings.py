@@ -10,6 +10,7 @@ own report, or once a turn ran on a pick), never the page's pick. `pending` is a
 applied yet: the connector runs every next turn on it, whoever sent it, then settles it (`current` on a
 switch; dropped, and named in `refused`, when the runtime would not take it). A page pick names no
 room (`asked_in` is ''), so its outcome is not posted as a card in any DM: the page reads it here.
+`unavailable` is there only while the owner's last pick cannot be used: that pick, kept for when it can.
 """
 from __future__ import annotations
 
@@ -54,8 +55,16 @@ def status(state_dir, allowed=None, trusted=None) -> dict:
     state = _read(state_dir, trusted)
     current, told = str(state.get("current") or ""), str(state.get("told") or "")
     refused = told if told and told != current and not state.get("wanted") else ""
+    gone = _unavailable(state_dir)
     return {"current": current or None, "available": _offered(state, allowed), "pending": pending(state) or None,
-            "refused": refused or None}
+            "refused": refused or None, **({"unavailable": gone} if gone else {})}
+
+
+def _unavailable(state_dir) -> str:
+    state = _load(state_dir)
+    gone = state.get("gone")
+    kept = str(gone.get("id") or "") if isinstance(gone, dict) else ""
+    return kept if kept and kept in (state.get("wanted"), state.get("confirmed")) else ""
 
 
 def pick(state_dir, model_id: str, allowed=None, trusted=None) -> "tuple[dict, str]":
@@ -66,7 +75,7 @@ def pick(state_dir, model_id: str, allowed=None, trusted=None) -> "tuple[dict, s
     if model_id not in [m["id"] for m in _offered(state, allowed)]:
         return status(state_dir, allowed, trusted), "%r is not one of this agent's models" % model_id
     if model_id != str(state.get("wanted") or state.get("current") or ""):
-        state.update(wanted=model_id, asked_in="", told="")
+        state.update(wanted=model_id, asked_in="", told="", checked="")
         path = os.path.join(str(state_dir), FILE)
         os.makedirs(str(state_dir), exist_ok=True)
         with open(path + ".tmp", "w", encoding="utf-8") as f:

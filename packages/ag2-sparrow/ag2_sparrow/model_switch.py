@@ -82,6 +82,10 @@ class ModelSwitch:
         names = {m["id"]: m["name"] for m in self.offered(state)}
         return self.display(names, str(state.get("current") or ""), "")
 
+    def in_use(self, state: dict, names: dict) -> str:
+        """How the card with the buttons opens: the model in use."""
+        return "Now using %s." % self.display(names, str(state.get("current") or ""), "the default model")
+
     def named_in(self, words: str) -> str:
         """The model the owner's own words name for a direct pick ("switch to haiku"), '' for none: the card
         desk then picks it as a tap would. A runtime opts in by overriding this."""
@@ -161,7 +165,7 @@ class ModelSwitch:
             kind, body, text, status = self.parts(state, picked, ran, same, why)
             return agent_card.build(NOTE, kind, title="Model", body=body, text=text, **({"status": status} if status else {}))
         names = {m["id"]: m["name"] for m in self.offered(state)}
-        now, coming = state.get("current") or "", self.pending(state)
+        coming = self.pending(state)
         refused = str(state.get("refused") or "")
         gone = names.pop(refused, refused)      # the account signed in cannot run it: named, not offered
         buttons = [agent_card.button(name, "reply", reply="Use %s" % name,
@@ -169,7 +173,7 @@ class ModelSwitch:
                    for mid, name in list(names.items())[:BUTTONS]]
         more = list(names.values())[BUTTONS:]
         text = "%s isn't available on this account. Pick one it has." % gone if refused else \
-            "Now using %s." % self.display(names, now, "the default model")
+            self.in_use(state, names)
         if coming:
             text += " Pending: %s, on your next message." % self.display(names, coming)
         if more:

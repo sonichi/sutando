@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -156,6 +157,18 @@ class CodexTest(unittest.TestCase):
             self.assertEqual(page(codex_cli.main, self.work)[1]["available"], [], "a sign-in that cannot be read")
         shown = page(codex_cli.main, self.work)[1]
         self.assertEqual((shown["pending"], len(shown["available"])), ("gpt-6-sol", len(mine["available"])))
+
+    def test_the_page_reads_the_sign_in_of_the_connectors_own_codex_home(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        asked, cfg = [], {"ROOT": str(self.work), "CODEX_HOME": "/its/own"}
+        with mock.patch.object(codex_cli, "selected", lambda a: ("job", "")), \
+                mock.patch.object(codex_cli, "load_config", lambda local=None: (cfg, "")), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": "/the/apps"}), \
+                mock.patch.object(codex_cli.signin_watch, "codex_identity",
+                                  side_effect=lambda home: asked.append(Path(home).as_posix())), \
+                contextlib.redirect_stdout(io.StringIO()):
+            codex_cli.main(["model", "--agent", "@a:s.space"])
+        self.assertEqual(asked, ["/its/own"])
 
     def test_the_next_owner_and_collaborator_turns_carry_the_page_pick(self):
         self.assertEqual(codex_t.run_connector(self.work, once=0), 0)

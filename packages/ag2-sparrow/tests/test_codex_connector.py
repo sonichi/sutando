@@ -29,7 +29,7 @@ isolate_os_environ()
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
-from ag2_sparrow import (account_switch, card_desk, connector_cards, local_task_protocol, model_switch,  # noqa: E402
+from ag2_sparrow import (account_switch, card_desk, connector_cards, local_task_protocol, model_settings, model_switch,  # noqa: E402
                          quota_notice, result_markers, task_io, team_guardrail, turn_error)
 from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
 
@@ -1004,6 +1004,247 @@ class CardWorld:
 
 
 
+class PickGoneTest(CardWorld, unittest.TestCase):
+    """The owner's pick took, then Codex does not list it, or its list cannot be read: the pick is kept, and the
+    owner told once which model Codex really runs. The stand-in keeps a thread's last named model, as Codex says it does."""
+
+    PICK = "gpt-5.5"
+
+    def setUp(self):
+        super().setUp()
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        env = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def state(self):
+        return json.loads((self.work / "state" / "model.json").read_text())
+
+    def switched(self):
+        self.serve("task-pick", "/model " + self.PICK)
+        self.posted("$c1")
+        self.assertIn("ran=" + self.PICK, self.serve("task-first", "[[ran]] hello"))
+        self.assertEqual(self.posted("$c2")[0][1]["text"], "Switched. I'm now using Stub 7.")
+
+    def codex(self, **files):
+        for name, text in files.items():
+            (self.home / ("stub-" + name.replace("_", "-"))).write_text(text)
+
+    def page(self):
+        return model_settings.status(self.work / "state")
+
+    def test_a_model_codex_stops_listing_is_kept_and_the_owner_is_told_once_what_runs(self):
+        self.switched()
+        self.codex(models=self.PICK)
+        # Someone else's turn finds it out: the owner is told, in their DM.
+        self.assertIn("ran=gpt-5.6-sol", self.serve("task-1", "[[ran]] hi", channel="!room:s.space", kind="room"))
+        ((room, card),) = self.posted("$c3")
+        self.assertEqual((room, card["text"]), (self.DM, "Codex doesn't offer gpt-5.5 on this account now. I'm using Stub "
+                                                "Model instead. Your pick is kept. Send /model to choose another."))
+        for n, where in enumerate(({}, {"channel": "!other:s.space", "kind": "room"})):       # each a restart
+            self.assertIn("ran=gpt-5.6-sol", self.serve("task-again-%d" % n, "[[ran]] hi", **where))
+            self.assertEqual(self.posted("$none"), [], "told once")
+        self.assertEqual((self.page()["current"], self.page()["unavailable"], self.page()["pending"]),
+                         ("gpt-5.6-sol", self.PICK, None))
+        self.serve("task-card", "/model")
+        self.assertIn("Now using Stub Model. Your pick, gpt-5.5, isn't available now.", self.posted("$c4")[0][1]["text"])
+        # Listed again: the pick is used again, and that is said too.
+        self.codex(models="")
+        self.assertIn("ran=" + self.PICK, self.serve("task-back", "[[ran]] hi"))
+        self.assertEqual(self.posted("$c5")[0][1]["text"], "Switched. I'm now using Stub 7.")
+        self.assertEqual((self.page()["current"], "unavailable" in self.page()), (self.PICK, False))
+
+    def test_the_card_opened_before_any_turn_says_the_pick_cannot_be_used(self):
+        self.switched()
+        self.codex(models=self.PICK)
+        self.serve("task-card", "/model")
+        text = self.posted("$c3")[0][1]["text"]
+        self.assertIn("Your pick, gpt-5.5, isn't available now.", text)
+        self.assertNotIn("Now using", text)
+        self.assertEqual(self.page()["unavailable"], self.PICK)
+
+    def test_the_owners_own_settings_come_before_the_lists_default(self):
+        self.switched()
+        self.codex(models=self.PICK, config_model="gpt-6-sol")
+        self.assertIn("ran=gpt-6-sol", self.serve("task-1", "[[ran]] hi"))
+        self.assertIn("I'm using Stub Large instead.", self.posted("$c3")[0][1]["text"])
+        self.codex(config_model="gpt-4o")
+        self.assertIn("ran=gpt-5.6-sol", self.serve("task-2", "[[ran]] hi"), "one Codex does not list is not asked for")
+
+    def test_a_model_option_codex_does_not_list_is_named_as_such(self):
+        self.switched()
+        self.codex(models=self.PICK)
+        self.assertIn("ran=gpt-4o", self.serve("task-1", "[[ran]] hi", extra=("--model", "gpt-4o")))
+        self.assertIn("I'm using gpt-4o instead, which Codex doesn't list either.", self.posted("$c3")[0][1]["text"])
+
+    def test_after_an_update_a_list_that_cannot_be_read_is_told_and_its_return_restores_the_pick(self):
+        self.switched()
+        state = self.state()
+        for key in ("listed_for", "default"):       # as an earlier version saved it
+            state.pop(key, None)
+        (self.work / "state" / "model.json").write_text(json.dumps(state))
+        self.codex(models="refuse")
+        said = self.serve("task-1", "[[ran]] hi")
+        self.assertIn("ran=" + self.PICK, said, "the thread's own model, as Codex reports it")
+        self.assertNotIn(" model=", said)
+        ((room, card),) = self.posted("$c3")
+        self.assertEqual((room, card["text"]), (self.DM, "I couldn't check whether this account has gpt-5.5. I'm still "
+                                                "using it. Your pick is kept. Send /model to choose another."))
+        self.serve("task-2", "hi")
+        self.assertEqual((self.posted("$none"), self.page()["unavailable"]), ([], self.PICK), "told once")
+        self.codex(models="")
+        self.assertIn(" model=" + self.PICK, self.serve("task-3", "hi"))
+        self.assertEqual((self.posted("$none"), self.page()["current"], "unavailable" in self.page()), ([], self.PICK, False))
+
+    def test_an_old_thread_on_a_new_account_does_not_stay_on_the_old_accounts_model(self):
+        self.switched()
+        (self.work / "state" / "model.json").write_text(json.dumps(dict(self.state(), listed_for="another account")))
+        self.codex(models=self.PICK)
+        self.assertIn("ran=gpt-5.6-sol", self.serve("task-1", "[[ran]] hi"))
+        self.assertEqual((self.page()["current"], self.page()["unavailable"]), ("gpt-5.6-sol", self.PICK))
+
+    def test_a_page_pick_that_goes_is_told_in_the_owners_dm_and_never_in_a_room(self):
+        self.switched()
+        (self.work / "state" / "model.json").write_text(json.dumps(dict(self.state(), asked_in="")))
+        self.codex(models=self.PICK)
+        self.serve("task-1", "hi", channel="!room:s.space", kind="room")
+        self.assertEqual(self.posted("$none"), [])
+        self.serve("task-2", "hi")
+        self.assertEqual([room for room, _ in self.posted("$c3")], [self.DM])
+
+    def test_a_pick_is_confirmed_only_against_a_fresh_list_for_the_account_signed_in(self):
+        old = [{"id": self.PICK, "displayName": "One"}, {"id": "gpt-6-sol", "displayName": "Two"}]
+        # Picked on the settings page from the saved list; Codex's own, asked for before the turn, decides.
+        for now, model in ((old, "gpt-6-sol"), (old[:1], self.PICK), (None, self.PICK)):
+            c, asked = self.served([old, now])
+            c.list_models()
+            _, problem = model_settings.pick(self.work / "state", "gpt-6-sol")
+            self.assertEqual((problem, c.turn_model(None)), ("", self.PICK), "not used before it is checked")
+            c.list_again(mock.Mock(framing="other"))
+            self.assertEqual(([m for m, _ in asked], c.turn_model(None)), (["model/list"] * 2, model), now)
+            c.tell_model("completed", None)
+            self.assertEqual((self.page()["pending"], self.page()["refused"], self.page()["current"]), {
+                "gpt-6-sol": (None, None, "gpt-6-sol")}.get(model) or (
+                (None, "gpt-6-sol", self.PICK) if now else ("gpt-6-sol", None, self.PICK)),
+                "used, refused, or still waiting for a list")
+        # Picked in the DM: the list is asked for at the pick.
+        c, asked = self.served([old, old[:1]])
+        c.list_models()
+        out = str(self.work / "out.txt")
+        self.assertEqual((c.models.pick("gpt-6-sol", {"channel_id": self.DM}, out), len(asked)), ("model-unknown", 2))
+
+    def test_with_no_trustworthy_list_picking_is_unavailable_and_the_card_says_so(self):
+        listed = [{"id": "gpt-6-sol", "displayName": "Two"}]
+        out, sent = str(self.work / "out.txt"), {"channel_id": self.DM}
+        for why, answer, account in (("refused", None, "a"), ("empty", [], "a"), ("sign-in unreadable", listed, None)):
+            with self.subTest(why):
+                c, _ = self.served([answer, answer])
+                c.signin_account = account
+                before = c.models.wanted(), self.state()["wanted"]
+                for ask in (lambda: c.models.pick("gpt-6-sol", sent, out), lambda: c.models.offer(sent, out)):
+                    self.assertEqual(ask(), "model-unlisted")
+                    self.assertEqual(Path(out).read_text().strip(), model_switch.UNLISTED)
+                self.assertEqual(((None, self.state()["wanted"]), self.posted()), ((None, before[1]), []))
+
+    def test_a_saved_pick_no_longer_available_is_kept_and_the_owner_is_told_once(self):
+        self.switched()
+        self.codex(models=self.PICK)
+        for n in range(3):          # three rooms, a restart between each
+            self.serve("task-%d" % n, "hi", channel="!r%d:s.space" % n, kind="room")
+        self.assertEqual([room for room, _ in self.posted("$c3")], [self.DM])
+        self.assertEqual(self.state()["confirmed"], self.PICK)
+
+    def test_with_no_pick_the_model_shown_after_a_turn_is_the_one_codex_reports_and_nobody_is_told(self):
+        # The list's default is another model; then what was shown is one Codex has moved on from.
+        for before, config, runs in (("gpt-5.6-sol", "gpt-6-sol", "gpt-6-sol"), ("gpt-5.5", "", "gpt-5.6-sol")):
+            with self.subTest(before=before):
+                (self.work / "state").mkdir(parents=True, exist_ok=True)
+                (self.work / "state" / cc.SHARED_THREAD).unlink(missing_ok=True)
+                (self.work / "state" / "model.json").write_text(json.dumps({"current": before}))
+                self.codex(config_model=config)
+                self.assertIn("ran=" + runs, self.serve("task-" + runs, "[[ran]] hi", channel="!r:s.space", kind="room"))
+                self.assertEqual((self.page()["current"], self.posted("$none")), (runs, []))
+
+    def test_a_notice_already_owed_is_kept_when_the_pick_goes(self):
+        c, _ = self.served([[{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]], {})
+        c.models.save(untold=[{"picked": "x", "key": "k", "at": 1}], asked_in=self.DM)
+        c.list_models()
+        c.models.ran_without("gpt-6-sol")
+        self.assertEqual([o["picked"] for o in c.models.state()["untold"]], ["x", self.PICK])
+
+    def test_a_newer_pick_made_while_the_old_one_is_unavailable_gets_the_only_notice(self):
+        self.switched()
+        self.codex(models=self.PICK)
+        self.serve("task-new", "/model gpt-6-sol")
+        self.posted("$c3")
+        self.assertIn("ran=gpt-6-sol", self.serve("task-1", "[[ran]] hi"))
+        self.assertEqual([card["text"] for _, card in self.posted("$c4")], ["Switched. I'm now using Stub Large."])
+        self.assertNotIn("unavailable", self.page())
+
+    def served(self, lists, config=None):
+        """A connector whose `model/list` gives `lists` in turn (None: refused), with the pick saved by an older version."""
+        args = cc.build_parser().parse_args(["--work", str(self.work)])
+        args.state, args.bridge_state = str(self.work / "state"), str(self.bridge)
+        (self.work / "state").mkdir(parents=True, exist_ok=True)
+        c = cc.Connector(FakeRpc, args, note="n")
+        c.signin_account, asked, left = "a", [], list(lists)
+
+        def request(method, params=None, timeout=120):
+            asked.append((method, timeout))
+            if method == "config/read":
+                if config is None:
+                    raise RuntimeError("config/read: refused")
+                return {"config": config}
+            listed = left.pop(0)
+            if listed is None:
+                raise TimeoutError("slow")
+            return {"data": listed}
+        c.rpc = mock.Mock(request=request)
+        (self.work / "state" / "model.json").write_text(json.dumps({
+            "available": [{"id": self.PICK, "name": "One"}], "current": self.PICK, "wanted": self.PICK,
+            "confirmed": self.PICK, "told": self.PICK}))
+        return c, asked
+
+    def test_a_first_list_that_fails_is_asked_for_again_before_the_owners_next_turn_and_not_back_to_back(self):
+        listed = [{"id": self.PICK, "displayName": "One"}]
+        guest = mock.Mock(framing="other")
+        c, asked = self.served([None, listed])
+        c.list_at_start()
+        c.list_again(guest)
+        self.assertEqual((asked, c.turn_model(None)), ([("model/list", cc.LIST_AT_START_S)], None))
+        c.list_again(cc.OWNER_CAPABILITIES)
+        c.list_again(cc.OWNER_CAPABILITIES)
+        self.assertEqual((asked[1:], c.turn_model(None)), ([("model/list", cc.LIST_AGAIN_S)], self.PICK))
+        c, asked = self.served([None, None, None])
+        c.list_at_start()
+        c.list_again(cc.OWNER_CAPABILITIES)
+        c.list_again(cc.OWNER_CAPABILITIES)
+        self.assertEqual(len(asked), 2, "a list that failed is left alone for a while")
+        with mock.patch.object(cc.time, "monotonic", return_value=time.monotonic() + cc.LIST_AGAIN_EVERY_S + 1):
+            c.list_again(cc.OWNER_CAPABILITIES)
+        self.assertEqual(len(asked), 3)
+
+    def test_a_config_that_cannot_be_read_names_no_model_rather_than_override_the_owners(self):
+        listed = [{"id": "gpt-6-sol", "displayName": "Two", "isDefault": True}]
+        for config, model in ((None, None), ({}, "gpt-6-sol"), ({"model": None}, "gpt-6-sol")):
+            c, asked = self.served([listed], config)
+            c.list_models()
+            self.assertEqual([c.turn_model(None), c.turn_model(None)], [model] * 2, config)
+            self.assertEqual(len(asked), 2 if config is None else 3, "a config that cannot be read is left alone for a while")
+
+    def test_a_turn_refused_for_its_model_leaves_the_running_model_as_it_was(self):
+        c, _ = self.served([])
+        c.rpc.request = lambda *a, **k: {"turn": {"id": "t"}}
+        c.thread_id, c.thread_models = "th", {"th": "gpt-old"}
+        refused = {"codexErrorInfo": "modelNotFound"}
+        for done, now in ((("failed", "", refused), "gpt-old"), (("completed", "x", None), "gpt-new")):
+            with mock.patch.object(c, "wait_turn", return_value=done):
+                c.run_turn("p", "gpt-new")
+            self.assertEqual(c.model_used(), now)
+
+
 class ModelCardTest(CardWorld, unittest.TestCase):
     """The owner's model card (model_switch): asked for in their DM, tapped, and confirmed there."""
 
@@ -1348,7 +1589,9 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         # A saved id Codex does not list never puts a turn on it, pending or confirmed.
         for saved in ({"wanted": "gpt-4o", "told": "gpt-4o"}, {"wanted": "", "confirmed": "gpt-4o"}):
             (self.work / "state" / "model.json").write_text(json.dumps(dict(saved, current="gpt-4o")))
-            self.assertNotIn("model=", self.serve("task-saved-%d" % len(saved["wanted"]), "hello"))
+            self.assertIn("model=gpt-5.6-sol", self.serve("task-saved-%d" % len(saved["wanted"]), "hello"),
+                          "Codex's default, by name")
+            self.posted("$card-saved")
         sent, rf = {"channel_id": self.DM}, str(self.work / "out.txt")
         # Listed before, not listed by Codex now: refused.
         c, listed = self.connector([{"id": "gpt-5.2", "displayName": "Two"}])
@@ -1380,12 +1623,30 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         for words, named in (("change model to 6.3 astra", "gpt-6.3-astra"), ("switch to GPT-6.3-Astra", "gpt-6.3-astra"),
                              ("use gpt 6 astra please", "gpt-6-astra"), ("换成 6.3 astra", "gpt-6.3-astra"),
                              ("switch to gpt terra", "gpt-6.1-terra"),
+                             ("please " * 9 + "use gpt 6 astra", ""),        # longer than a pick is
+                             ("use gpt 6 astra (\u9ad8)", ""), ("use gpt 6 astra + x", ""),
                              # Not in the saved list: spelled as an id, for the pick to check on a fresh one.
                              ("switch to 6.4 astra", "gpt-6.4-astra"),
                              ("switch to astra", ""), ("switch to gpt 6.1", ""), ("use 5", ""), ("use terra", ""),
                              ("switch to dark mode", ""), ("use gpt-6.3-astra to write a poem", ""),
                              ("which model are you on", "")):
             self.assertEqual(c.models.named_in(words), named, words)
+
+    def test_words_that_fit_part_of_a_name_get_the_card_and_an_exact_name_wins(self):
+        c, _ = self.connector()
+        c.models.seen([(mid, mid) for mid in ("gpt-5-mini", "gpt-6-astra", "gpt-astra", "gpt-6.1-sol-max")], "gpt-astra")
+        for words, named, asks in (("switch to gpt 5", "", True), ("switch to gpt 5 mini", "gpt-5-mini", False),
+                                   ("switch to gpt astra", "gpt-astra", False), ("use gpt 6.1 sol", "", True),
+                                   ("use gpt-6 to write a poem", "", False), ("use 5", "", False)):
+            self.assertEqual((c.models.named_in(words), c.models.asks(words)), (named, asks), words)
+        self.assertEqual(self.serve("task-1", "switch to gpt 5.6"), "[no-send] the model card answers\n")
+        self.assertEqual((metrics(self.work)[-1]["card"], self.state().get("wanted")), ("model-card", None), "asked, not picked")
+
+    def test_a_list_that_names_no_account_is_not_used_when_the_sign_in_cannot_be_read(self):
+        c, _ = self.connector()
+        c.models.save(available=[{"id": "gpt-5.5", "name": "One"}], wanted="gpt-5.5", confirmed="gpt-5.5", told="gpt-5.5")
+        c.signin_account = None
+        self.assertEqual((c.models.current_list(), c.turn_model(None)), (False, None))
 
     def test_a_pending_pick_is_shown_as_pending_and_a_failed_switch_names_the_model_really_in_use(self):
         self.pick("Stub Broken")
