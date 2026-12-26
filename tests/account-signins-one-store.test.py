@@ -644,14 +644,19 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
         return json.loads(path.read_text()) if path.exists() else {}
 
     def left_for_the_next_start(self, expired, retire=False):
-        """Two starts with the owner not confirmed: the copy is left and said so, and nothing changes."""
+        """Two starts with the owner not confirmed: the copy is left and said so, and nothing changes. After
+        no answer it is to be tried again; after a refusal it is not, so the import can settle."""
+        refused = self.TOKEN in self.refused
         for _ in range(2):
             self.asked.clear()
             got = cs.import_desktop(self.ws, self.store, retire=retire)
             self.assertEqual(self.asked, [self.TOKEN], "asked each time: nothing was remembered")
             self.assertEqual((got["imported"], got["duplicates"], got["forgotten"], got["retired"]), ([], 0, 0, 0))
-            self.assertEqual(got["left"], [{"key": self.D, "why": cs.UNCONFIRMED, "retry": True}])
-            self.assertIn("left for the next start", cs.UNCONFIRMED)
+            self.assertEqual(got["left"], [{"key": self.D, "why": cs.IMPORT_REFUSED if refused else cs.IMPORT_UNCONFIRMED,
+                                            "retry": not refused}])
+            self.assertIn("left for the next start", cs.IMPORT_UNCONFIRMED)
+            self.assertIn("left as it is", cs.IMPORT_REFUSED)
+            self.assertIn("couldn't confirm the new sign-in", cs.UNCONFIRMED, "the add flow keeps its own")
             self.assertEqual(self.seen(), {})
             self.assertEqual(set(cs._index(self.ws)), {self.KB})
             self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"), "Org B's sign-in is as it was")
@@ -690,6 +695,31 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
         self.refused.add(self.TOKEN)
         self.left_for_the_next_start(expired=True)
         self.confirmed_as_org_a(expired=True)
+
+    def test_an_older_refused_copy_of_a_working_account_leaves_nothing_to_try_again(self):
+        old = "c" * 16
+        self.answers[self.TOKEN] = self.ORG_A  # the other copy is confirmed and added, out of the way
+        self.desktop(old, "a@x.co", oauth("b-old"), meta=self.ORG_B)
+        self.refused.add(oauth("b-old")["accessToken"])
+        for start in range(3):
+            self.asked.clear()
+            got = cs.import_desktop(self.ws, self.store, retire=True)
+            self.assertEqual(got["left"], [{"key": old, "why": cs.IMPORT_REFUSED, "retry": False}], start)
+            self.assertEqual([x for x in got["left"] if x["retry"]], [], "nothing to try again: the import settles")
+            self.assertEqual(got["forgotten"], 0)
+            self.assertEqual(self.asked.count(oauth("b-old")["accessToken"]), 1, "asked once each start")
+            self.assertEqual(json.loads(self.read_saved(self.KB)), oauth("b"), "the working sign-in is as it was")
+            self.assertNotIn("dead", cs._index(self.ws)[self.KB])
+            self.assertNotIn(old, self.seen(), "not remembered")
+            self.assertIn(old, json.loads((self.store / "index.json").read_text()), "not retired")
+        self.assertEqual(set(cs._index(self.ws)), {self.KA, self.KB})
+        # Other answers that are not a refusal are no answer: tried again.
+        for status in (429, 500, 503):
+            with mock.patch.object(cs, "_profile_get", return_value=(status, b"{}")):
+                self.assertEqual(cs._profile_asked(oauth("x")), (None, False), status)
+        for status in (401, 403):
+            with mock.patch.object(cs, "_profile_get", return_value=(status, b"{}")):
+                self.assertEqual(cs._profile_asked(oauth("x")), (None, True), status)
 
     def test_a_confirmed_sign_in_still_replaces_an_expired_one_and_is_remembered(self):
         cs._mark_dead(self.ws, self.KB)

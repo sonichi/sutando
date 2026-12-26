@@ -112,8 +112,12 @@ the copy's token (as it does an expired sign-in), a desktop copy can only be fil
 kept beside it, which can name another organisation on the same email. Beside an account already saved here,
 working or marked expired, such a copy changes nothing: it is not counted as already held, it replaces no
 expired sign-in, nothing is remembered about it, and `--retire` leaves its desktop entry. It is reported in
-`left` with `retry: true` ("… has not been confirmed yet, so it was left for the next start"), and the next
-run asks the profile again and files it under its own organisation.
+`left`. After no answer, with `retry: true` ("… has not been confirmed yet, so it was left for the next
+start"): the next run asks the profile again and files it under its own organisation. After a refusal (401
+or 403), with `retry: false` ("its sign-in is no longer accepted, …"): asking again will not change it, the
+usual case being an older, expired copy of an account that is saved and working, so the import can settle.
+With no account of that name saved here, a copy the profile has not confirmed is still added under the kept
+identity, as before.
 
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a

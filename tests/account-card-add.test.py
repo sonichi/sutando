@@ -734,6 +734,7 @@ class PartialSave(AddBase):
                 mock.patch.object(signins, "_put_back", return_value=False):
             rc, out = self.submit()
         self.assertEqual((rc, out["say"]), (1, signins.UNCONFIRMED.format(label="carol@example.org · Carol Co")))
+        self.assertIn("couldn't confirm the new sign-in for carol@example.org · Carol Co", out["say"])
         self.assertNotIn("is saved", out["say"])
         self.assertTrue(self.ws.joinpath(*signins.PENDING).exists(), "the next card checks the Keychain")
         self.post()

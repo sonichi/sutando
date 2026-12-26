@@ -955,7 +955,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 # ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
 # Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
 
-UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it was left for the next start"
+IMPORT_UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it was left for the next start"
+IMPORT_REFUSED = "its sign-in is no longer accepted, so whose it is cannot be confirmed and it was left as it is"
 UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
 
 
@@ -976,10 +977,20 @@ DESKTOP_SEEN = ("state", "claude-signins-desktop-seen.json")
 def _profile_account(oauth: dict) -> Optional[dict]:
     """The `oauthAccount`-shaped identity Anthropic's profile names for `oauth`'s access token; None
     unless a 200 answer names the account id, the organisation id and the email."""
+    return _profile_asked(oauth)[0]
+
+
+def _profile_asked(oauth: dict) -> tuple:
+    """(`_profile_account`'s answer, refused). Refused: the profile answered that it does not take this
+    token (401 or 403, as for an expired sign-in), which asking again will not change; no answer may."""
     try:
         status, text = _profile_get(oauth["accessToken"])
     except Exception:  # noqa: BLE001 — no answer is no proof
-        return None
+        return None, False
+    return _profile_named(status, text), status in (401, 403)
+
+
+def _profile_named(status: int, text: object) -> Optional[dict]:
     data = _parsed(text.decode("utf-8", "replace") if isinstance(text, bytes) else text) if status == 200 else None
     who, org = (data.get(k) if isinstance(data, dict) else None for k in ("account", "organization"))
     if not (isinstance(who, dict) and isinstance(org, dict)):
@@ -1030,8 +1041,10 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
     Whose a copy is by the desktop's kept identity alone (the profile gave no answer, or refused the token,
     as it does an expired one) is never remembered: that identity may be another organisation's on the same
-    email. Beside an account saved here, working or marked expired, such a copy is left with `retry` and
-    changes nothing; the next run asks the profile again.
+    email. Beside an account saved here, working or marked expired, such a copy is left and changes
+    nothing: with `retry` after no answer, so the next run asks the profile again; without `retry` after a
+    refusal, which asking again will not change (an older, expired copy of a saved account), so the import
+    can settle. It is still not remembered, so each run asks once.
     A copy that cannot be told from a removed account (either names only part of one, an email alone) is
     neither added nor counted: it is left with `retry` until the profile says whose it is, or, when what was
     removed named only part, until the owner signs in to that account again.
@@ -1067,7 +1080,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if removed and owner in removed and forgotten_signins.removed_whole(who, owner):
                 forgotten += 1
                 continue
-            meta, proven = _desktop_meta(store, dkey), _profile_account(oauth)
+            meta, (proven, refused) = _desktop_meta(store, dkey), _profile_asked(oauth)
             # The profile says whose the token is; the desktop's kept identity adds names when it agrees.
             acct = meta if meta and (proven is None or account_digest(meta) == account_digest(proven)) else proven
             key = account_digest(acct) if acct else None
@@ -1078,7 +1091,9 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             # Whose it is by the desktop's kept identity alone (no answer, or the token refused) may be wrong,
             # one email in two organisations: beside a saved account it is left for the next run, unremembered.
             if entry is not None and proven is None:
-                left.append({"key": dkey, "why": UNCONFIRMED, "retry": True})
+                # A refused token stays refused: the copy is left as it is, and not asked about for good.
+                left.append({"key": dkey, "why": IMPORT_REFUSED if refused else IMPORT_UNCONFIRMED,
+                             "retry": not refused})
                 continue
             if entry is not None and entry.get("dead") is not True:
                 duplicates += 1
