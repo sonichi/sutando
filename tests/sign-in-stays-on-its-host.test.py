@@ -34,7 +34,7 @@ WITHOUT = "carries no sign-in"
 DIRECT = {
     "packages/ag2-sparrow/ag2_sparrow/adapters/claude_routine/routine_adapter": (3, ELSEWHERE),
     "packages/ag2-sparrow/ag2_sparrow/agent_actions": (1, REFUSES),
-    "packages/ag2-sparrow/ag2_sparrow/connect_common": (2, REFUSES),
+    "packages/ag2-sparrow/ag2_sparrow/connect_common": (1, REFUSES),
     "packages/ag2-sparrow/ag2_sparrow/mcp_auth": (1, REFUSES),
     "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge": (3, "adds a deadline to the rule, or " + REFUSES),
     "scripts/posthog-usage-report": (1, ELSEWHERE),
