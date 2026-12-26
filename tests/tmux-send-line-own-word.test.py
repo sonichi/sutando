@@ -154,7 +154,7 @@ exec {shutil.which("tmux")} "$@"
         self.each(types, [(*key, screen) for key in (clear, send) for screen in ("helpers", "continued")])
 
     def test_the_same_for_every_line_that_is_sent(self):
-        """A colon and a tilde, a command, a model's brackets, and a whole sentence with a path."""
+        """A colon and a tilde, a command, a model's brackets, and a path that begins with a variable."""
         def types(pane, case):
             line, (nth, flags, draft) = case
             words = ("could you look at the oven and tell me " * 6)[:len(line) - 1] + "x"
@@ -167,7 +167,7 @@ exec {shutil.which("tmux")} "$@"
             pane.assertEqual((pane.box(), pane.got()), (words, line + "\n"), pane.said)
         ways = (1, ("--clear-own",), True), (2, ("--refuse-if-pending",), "")
         self.each(types, [(line, way) for line in ("TASK_FILE: task-a~b~~2.txt", "/schedule-crons", "/model claude-opus-5-5[1m]",
-                                                   "Read /home/me/some/where/tasks/task-0a1b2c3d4e5f.txt and complete that routed recovery task.")
+                                                   "TASK_FILE: $SUTANDO_WORKSPACE_DIR/tasks/task-0a1b2c3d4e5f.txt")
                           for way in ways])
 
     def test_what_a_person_types_before_a_model_command_is_not_sent_with_it(self):
