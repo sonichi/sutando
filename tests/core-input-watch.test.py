@@ -1808,6 +1808,13 @@ class TestGreySuggestionIsNoDraft(unittest.TestCase):
                 self.assertEqual(_mod._composer_is_empty(_mod._plain(rule + box + foot)), empty)
 
 
+# The same cases with the suggestion as tmux shows it, which is not as it is written above.
+_KEPT = json.loads((_Path(__file__).parent / "fixtures/composer-captures.json").read_text(encoding="utf-8"))
+for _case in ("a grey mark, a dim suggestion", "a grey mark, a grey suggestion", "a hint of the program"):
+    _name = "TestGreySuggestionAsTmuxShows_" + _case.replace(",", "").replace(" ", "_")
+    globals()[_name] = type(_name, (TestGreySuggestionIsNoDraft,), {"GREY": _KEPT[f"claude: {_case}"].split("\n")[1] + "\x1b[0m\n"})
+
+
 class TestSendKeys(unittest.TestCase):
     """send_keys reports what tmux did: True only on a zero exit, False on a
     non-zero exit or when tmux cannot be run at all — never an exception."""

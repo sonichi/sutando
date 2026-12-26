@@ -667,7 +667,7 @@ def _live_tails(pane: str, styled_pane: "str | None" = None):
     kept = [i for i, ln in enumerate(plain_lines) if ln.strip()][-14:]
     kept = kept[len(kept) - len(live_tail([plain_lines[i] for i in kept])):]
     tail = "\n".join(plain_lines[i] for i in kept)
-    styled_lines = styled_pane.splitlines() if styled_pane is not None else None
+    styled_lines = pane_composer.self_contained(styled_pane).splitlines() if styled_pane is not None else None
     styled_tail = ("\n".join(styled_lines[i] for i in kept)
                    if styled_lines is not None and kept and max(kept) < len(styled_lines)
                    else tail)
@@ -721,7 +721,7 @@ def _under_the_box(pane, styled_pane=None):
     rule = lambda i: 0 <= i < len(lines) and lines[i].strip().startswith("─")  # noqa: E731
     if at is None or text or not rule(at - 1) or not rule(at + 1) or not _IDLE.search("\n".join(lines[at:])):
         return pane, styled_pane
-    drawn = (styled_pane or "").splitlines()
+    drawn = pane_composer.self_contained(styled_pane or "").splitlines()
     return "\n".join(lines[at - 1:]), "\n".join(drawn[at - 1:]) if len(drawn) == len(lines) else None
 
 
@@ -761,26 +761,25 @@ def _composer_is_empty(pane: str) -> bool:
     """True iff the composer carries no unsent draft, on any of its rows; no ❯ line at all is
     not verifiably empty. An idle-ready footer and a draft are not mutually exclusive, so
     `_is_idle_ready` does not say this. In a plain capture a grey suggestion reads as a draft:
-    give this one with its colours, or `_plain`'s."""
-    at = pane_composer.frame_plain(pane)
-    return _pg_composer_text(at) == ""
-
-
-def _plain(styled):
-    """A styled capture's text without the grey suggestion in its composer: nobody typed it, and
-    without the colours nothing tells it from a draft. Row for row the same as `styled`."""
-    rows = styled.splitlines()
-    if _composer_is_empty(styled):
-        at = next((i for i in range(len(rows) - 1, -1, -1) if _PROMPT_LINE.match(_ANSI_SGR.sub("", rows[i]))), None)
-        if at is not None:
-            rows[at] = "❯ "
-    return _ANSI_SGR.sub("", "\n".join(rows) + ("\n" if styled.endswith("\n") else ""))
+    give this one with its colours."""
+    return _pg_composer_text(pane_composer.frame_plain(pane)) == ""
 
 
 # Aliases src/delivery/pane_gate.py's composer_text(), the one parser also
 # reachable via `pane_gate.py composer-text` for task-notifier.sh's staging checks.
 def _composer_text(pane: str) -> "str | None":
     return _pg_composer_text(pane)
+
+
+def _plain(styled):
+    """A styled capture's text without the grey suggestion in its composer: nobody typed it, and
+    without the colours nothing tells it from a draft. Row for row the same as `styled`."""
+    rows = _ANSI_SGR.sub("", pane_composer.frame_plain(styled)).split("\n")
+    at = next((i for i in range(len(rows) - 1, -1, -1) if _PROMPT_LINE.match(rows[i])), None)
+    if at is None or not _composer_is_empty(styled):
+        return _ANSI_SGR.sub("", styled)
+    rows[at] = "❯ "
+    return "\n".join(rows) + ("\n" if styled.endswith("\n") else "")
 
 
 # The CLI's line when a turn is refused at the Fable weekly limit without its dialog.
@@ -832,28 +831,6 @@ def fable_refusal(pane: str, styled_pane: "str | None" = None):
     return text
 
 
-_SGR_CODES = re.compile(r"\x1b\[([0-9;]*)m")
-
-
-def _text_colours(styled_line, fg):
-    """([(character, its foreground), ...] without spaces, the foreground after the row); None is the default one."""
-    cells, at = [], 0
-    for m in [*_SGR_CODES.finditer(styled_line), None]:
-        cells += [(ch, fg) for ch in styled_line[at:m.start() if m else None] if not ch.isspace()]
-        if m is None:
-            return cells, fg
-        at, codes = m.end(), (m.group(1) or "0").split(";")
-        while codes:
-            c = codes.pop(0)
-            if c in ("38", "48") and codes:
-                n = 2 if codes[0] == "5" else 4
-                fg, codes = (";".join(codes[:n]) if c == "38" else fg), codes[n:]
-            elif c in ("0", "", "39"):
-                fg = None
-            elif re.fullmatch(r"[39][0-7]", c):
-                fg = c
-
-
 def _is_error_colour(fg):
     """A colour, neither the default one nor black, white or a grey."""
     if fg is None or fg in ("30", "37", "90", "97"):
@@ -874,11 +851,10 @@ def drawn_as_own_error(pane, styled, rows):
     plain, drawn = (pane or "").splitlines(), (styled or "").splitlines()
     if not rows or len(plain) != len(drawn) or any(_ANSI_SGR.sub("", drawn[i]) != plain[i] for i in rows):
         return False
-    fg, colours = None, set()
-    for i, line in enumerate(drawn[:max(rows) + 1]):
-        cells, fg = _text_colours(line, fg)
-        if i in rows:
-            colours |= {c for n, (ch, c) in enumerate(cells) if not (i == rows[0] and n == 0 and ch in "⎿⏺●∷")}
+    cells, colours = pane_composer.styled_cells(styled), set()
+    for i in rows:
+        shown = [(ch, style.fg) for ch, style in cells[i] if not ch.isspace()]
+        colours |= {c for n, (ch, c) in enumerate(shown) if not (i == rows[0] and n == 0 and ch in "⎿⏺●∷")}
     return len(colours) == 1 and _is_error_colour(colours.pop())
 
 
