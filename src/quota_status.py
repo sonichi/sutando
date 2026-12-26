@@ -167,6 +167,31 @@ def report_window(record: Any, kind: str, now: Optional[float] = None,
     return _lane(rep.get(kind), at) if rep else None
 
 
+def _read_at(record: dict, short: str) -> Optional[float]:
+    """When the record's `short` window was last read: its `checked_at` when it was kept past a refused
+    reading, else the record's last check."""
+    kept = record.get(quota_record.CHECKED_AT)
+    at = qa.parse_when(kept.get(short)) if isinstance(kept, dict) else None
+    return at if at is not None else qa.parse_when(record.get("last_checked"))
+
+
+def shown_week(record: dict, win: Optional[dict], at: float, since: Optional[float]) -> Optional[tuple]:
+    """(the 7-day window to show, when it was read) when a fresh usage report's all-model week is newer than the
+    record's own figure and names its reset; None when the figure is used up and still open (the switch goes by
+    it), or used up with no known time."""
+    rep = report_window(record, "weekly_all", at, since)
+    own = _own_report(record, at) if rep is not None else None
+    if rep is None or own is None or rep["resets_at"] is None:
+        return None
+    if win is not None:
+        held = _read_at(record, "7d")
+        if win["used_pct"] >= 100 and (win["resets_at"] is None or win["resets_at"] > at):
+            return None
+        if (held is None and win["used_pct"] >= 100) or (held is not None and own[1] <= held):
+            return None
+    return rep, own[1]
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -182,10 +207,12 @@ def _resumes_at(record: dict, windows: dict, now: float) -> Optional[int]:
 
 
 def project(record: Any, now: Optional[float] = None, scoped: bool = False,
-            since: Optional[float] = None) -> Optional[dict]:
+            since: Optional[float] = None, shown: bool = False) -> Optional[dict]:
     """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
     window the status line did not report comes from a fresh usage report's session row. With `since`
-    (when the session moved to the record's account), a usage report read before it gives nothing."""
+    (when the session moved to the record's account), a usage report read before it gives nothing.
+    With `shown` (what the app displays, never what decides) the 7-day window is a newer fresh report's while
+    no limit stands, with the report's 5-hour row too when that is newer; `last_checked` is the older shown figure's."""
     if not isinstance(record, dict):
         return None
     at = time.time() if now is None else now
@@ -203,6 +230,16 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     if state != "allowed":
         block["resumes_at"] = _resumes_at(record, windows, at)
     block["last_checked"] = _epoch(qa.observed_at(record))
+    newer = shown_week(record, windows.get("seven_day"), at, since) if shown and state == "allowed" else None
+    if newer:
+        read = newer[1]
+        five_at = _read_at(record, "5h") if _window(record, "5h") else read
+        sess = report_window(record, "session", at, since)
+        held = _window(record, "5h") or {}
+        used_up = held.get("used_pct", 0) >= 100 and (held.get("resets_at") or 0) > at     # the switch goes by it
+        if sess and sess["resets_at"] is not None and read > (five_at or 0) and not used_up:
+            block["five_hour"], five_at = sess, read        # one time, true for both figures
+        block["seven_day"], block["last_checked"] = newer[0], int(min(read, five_at if five_at is not None else read))
     lanes = scoped_lanes(record, at, since) if scoped else []
     if lanes:
         block["weekly_scoped"] = lanes
@@ -219,7 +256,7 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
     if runtime == "codex":
         return None
     record, since = _core_record(workspace)
-    return project(record, now, scoped, since)
+    return project(record, now, scoped, since, shown=True)
 
 
 def _core_record(workspace: Path) -> tuple:
@@ -343,7 +380,7 @@ def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str
                      scoped=scoped)
     else:
         raw = _quota_record(workspace)
-        block = project(record_for_seat(raw, account), now, scoped) if raw is not None else None
+        block = project(record_for_seat(raw, account), now, scoped, shown=True) if raw is not None else None
     if worker_account(workspace, worker, own_folder) != before:
         return None, None
     return ((run, account, shared) if block is not None else None), block
