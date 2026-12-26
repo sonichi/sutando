@@ -45,9 +45,8 @@ UNSURE = f"{YES}, but something went wrong on the way, and I can't confirm wheth
 
 
 def sweep(host: owner_question.Host, clock=time.monotonic) -> int:
-    """One pass for every record of an act that is approved, under way or still owes its asker a line. How many ended."""
-    if not owner_request.switched_on(host):
-        return 0
+    """One pass for every record of an act that is approved, under way or still owes its asker a line. How many ended.
+    Switched off, nothing is called any more: a yes waits, and a call that went out before still gets its end."""
     done, until = 0, clock() + SWEEP_BUDGET_S
     for tid, record in sorted(task_hold.asks(host.result_dir).items(), key=lambda kv: kv[1]["at"]):
         if clock() >= until:
@@ -78,7 +77,7 @@ class _Pass:
     def __init__(self, host: owner_question.Host, tid: str, record: dict):
         self.host, self.tid, self.record, self.act = host, tid, record, record["act"]
         self.stopped = "first" in record        # an earlier call may have been carried out
-        self.call = owner_question.client(host)
+        self.call, self.on = owner_question.client(host), owner_request.switched_on(host)
 
     def run(self) -> dict:
         record = self.record
@@ -93,7 +92,7 @@ class _Pass:
         if self.host.settled(self.tid):         # answered elsewhere: nobody hears more
             return self._write(state="unconfirmed") if self.stopped else record
         if record["state"] == "approved":
-            return self._start()
+            return self._start() if self.on else record
         return self._held() if record["state"] == "held" else self._after_stop(who)
 
     # ---- the record and the asker
@@ -177,9 +176,9 @@ class _Pass:
         return self._do()
 
     def _too_late(self) -> bool:
-        """Whether the server may have forgotten the operation id, or that can't be told."""
+        """Whether nothing may be called again: the server may have forgotten the operation id, or cards are switched off."""
         first, now, server = self.record["first"], time.time(), self.call.server_time
-        return (server is None or first["server"] is None or not 0 <= server - first["server"] < REPEAT_S
+        return (not self.on or server is None or first["server"] is None or not 0 <= server - first["server"] < REPEAT_S
                 or not 0 <= now - first["local"] < REPEAT_S)
 
     def _carried_out(self):

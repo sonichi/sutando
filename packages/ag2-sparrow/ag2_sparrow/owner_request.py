@@ -8,13 +8,14 @@ it, each marked as what it is. Everything else gets no card and starts no turn. 
 Switched off unless the install's config has OWNER_REQUEST_CARDS=1; then a block is only taken out and answered."""
 from __future__ import annotations
 
+import itertools
 import re
 import time
 from datetime import datetime
 from typing import NamedTuple
 
 from . import agent_actions, agent_triggers, owner_question, owner_target, task_hold, task_io, watched_tasks
-from .owner_target import broken_up, hidden, shown
+from .owner_target import broken_up, seen, shown
 from .result_markers import split_owner_ask
 
 SWITCH = "OWNER_REQUEST_CARDS"
@@ -27,6 +28,7 @@ LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 UNCONFIRMED = "I tried to ask my owner, but I can't confirm yet that the question arrived."
 NO_CARD = "I can't get this kind of request approved by card yet. Please ask my owner directly."
 ALREADY = "I'm already asking my owner exactly this for another message of yours. The answer to that one will say how it went."
+OTHER = "I'm already asking my owner about something else you asked for here. Please send me this one as a new message."
 NOT_ASKED = "This needs my owner's OK, and I couldn't ask them. Please ask them directly."
 NOT_FOUND = "I couldn't look up what this is about"
 NO_CHAT = "I couldn't find a chat with them"
@@ -118,8 +120,8 @@ def wanted(words: str) -> dict:
 
 
 def _plain(text: str) -> None:
-    if any(hidden(c) for c in text):
-        raise owner_question.NotAsked("the text holds hidden characters, which I can't show them. Joined emojis have such "
+    if any(seen(line) != line or line != line.rstrip() for line in text.split("\n")):
+        raise owner_question.NotAsked("the text holds hidden characters or spaces at the end of a line, which I can't show them. Joined emojis have such "
                                       "characters, and so do some words in Persian and several Indian languages")
     if _MAY_NOTIFY.search(text):
         raise owner_question.NotAsked("the text holds a link hidden behind words, or a mention")
@@ -183,6 +185,12 @@ def _quoted(text: str) -> list:
     return [f"> {line}".rstrip() for line in text]
 
 
+def message_on(card: str) -> str:
+    """The text to send, read back from the card's own lines."""
+    lines = card.partition("\nThe message:\n")[2].split("\n")
+    return "\n".join(line[2:] for line in itertools.takewhile(lambda line: line.startswith(">"), lines))
+
+
 def words(record: dict, facts: dict, now: float) -> dict:
     """The card as it goes out now: `prompt` and `options`. NotAsked when it doesn't fit whole."""
     act = record["act"]
@@ -193,8 +201,10 @@ def words(record: dict, facts: dict, now: float) -> dict:
         lines += ["", f"Their message: “{record['message']}”"]
     if act["why"]:
         lines += ["", "In the agent's own words:", *_quoted(
-            broken_up("".join(c for c in line if not hidden(c))) for line in _BREAKS.split(act["why"]))]
+            broken_up(seen(line)) for line in _BREAKS.split(act["why"]))]
     prompt = "\n".join(lines)
+    if act["do"] == "send" and message_on(prompt) != act["text"]:
+        raise owner_question.NotAsked("I can't show them the text exactly as it would be sent")
     if len(prompt) > PROMPT_MAX:
         raise owner_question.NotAsked("the message is too long to show whole" if act["do"] == "send" else "it is too long to show whole")
     return {"prompt": prompt, "options": [{"id": "approve", "label": button(act, facts)}, {"id": "decline", "label": "No"}]}
@@ -246,8 +256,10 @@ def request(host: owner_question.Host, tid: str, headers: dict, message: str, an
     try:
         if not owner and "ask-owner]" in " ".join(message.split()).lower():
             raise NoCard("the asker's message holds such a block itself")
-        act = wanted(got.words)
-        if task_hold.read_ask(host.result_dir, tid) is None and not owner and (limit := task_hold.admit_ask(
+        act, earlier = wanted(got.words), task_hold.read_ask(host.result_dir, tid)
+        if earlier is not None and earlier.get("act") != act:
+            return Request(got.body, True, OTHER, "one task has one question")
+        if earlier is None and not owner and (limit := task_hold.admit_ask(
                 host.result_dir, tid, headers.get("user_id") or "", PER_DAY, OPEN_EACH, OPEN_ALL)):
             return Request(got.body, line=LIMITS[limit], why=f"the limit of question cards is reached ({limit})")
         record = owner_question.ensure(host, tid, {}, dm, about=lambda two: {

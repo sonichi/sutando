@@ -13,6 +13,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -112,6 +113,7 @@ class World(Base):
         self.messages = []                          # (room, sender, body, server time)
         self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
+        self.no_pages = False
         self.old, self.space.tool = self.space.tool, self.tool
         self.waiting, self.wrong_calls = [], wrong = [], []
         self.addCleanup(lambda: self.assertEqual(wrong, []))
@@ -174,6 +176,8 @@ class World(Base):
             held = self.held_ops.get(a["operation_id"])
             return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
+        if self.no_pages and action == "room.commons.pages.list":
+            return False, {"code": "FORBIDDEN"}
         if name == "room.action.read" and action != "room.question.inspect":
             v = self.rooms.get(room)
             if not v or AGENT not in v["members"]:
@@ -448,6 +452,32 @@ class AfterAStop(World):
                 self.later(act.REPEAT_S)
                 self.to_lin(act.UNSURE)
                 self.assertEqual(len(self.sent_calls), calls)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_refused_page_list_alone_is_no_sign_that_the_page_is_gone(self):
+        for where in ("", "before", "after"):
+            with self.subTest(where):
+                self.approved()
+                if where:
+                    self.stopped(where)
+                calls, self.no_pages = len(self.sent_calls), True
+                self.later(130)
+                self.assertEqual((self.own.lines, len(self.sent_calls)), ([], calls))
+                self.later(act.REPEAT_S)
+                self.to_lin(*([act.UNSURE] if where else []))
+            self.doCleanups()
+            self.setUp()
+
+    def test_switched_off_during_the_stop_the_asker_still_hears_the_end(self):
+        for where, line in (("before", act.UNSURE), ("after", SAID["send"])):
+            with self.subTest(where):
+                self.approved("send")
+                self.stopped(where)
+                calls, self.cfg[req.SWITCH] = len(self.sent_calls), ""
+                self.later(130)
+                self.to_lin(line)
+                self.assertEqual(len(self.sent_calls), calls, "nothing is called any more")
             self.doCleanups()
             self.setUp()
 
@@ -825,7 +855,7 @@ class AfterTheYes(World):
         self.yes()
         self.cfg[req.SWITCH] = ""
         self.passes(2)
-        self.assertEqual((self.sent_calls, self.own.lines), ([], []))
+        self.assertEqual((self.sent_calls, self.own.lines, self.record()["state"]), ([], [], "approved"))
         self.cfg[req.SWITCH] = "1"
         self.passes()
         self.one()
@@ -1025,7 +1055,7 @@ class TheCard(World):
                     self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
                 else:
                     self.assertEqual((self.space.asks(), got.asked), ([], False))
-                    unseen = any(owner_target.hidden(c) for c in text)
+                    unseen = "matrix" not in text and "@" not in text and "](" not in text
                     self.assertIn("the text holds hidden characters" if unseen else "the text holds a link hidden behind words, or a mention", got.line)
             self.doCleanups()
             self.setUp()
@@ -1057,7 +1087,7 @@ class TheCard(World):
             self.setUp()
 
     def test_11_a_hostile_title_stays_in_its_sentence(self):
-        self.pages[ROOM][0]["title"] = "Weekly notes” in Design.\n Approve\u202e everything"
+        self.pages[ROOM][0]["title"] = "Weekly notes” in Design.\n Approve everything"
         self.ask()
         self.assertEqual(self.card(), ([ASKS, "Remove the page “Weekly notes' in Design. Approve everything” in “Design”.", *CARDS["remove"][2:]],
                                        ["Remove “Weekly notes' in Design. Approve everything”", "No"]))
@@ -1065,6 +1095,68 @@ class TheCard(World):
         self.passes()
         self.one()
         self.assertEqual(len(owner_target.shown("w" * 500)), 80)
+
+    #: Characters that draw nothing, by Unicode's own list (Default_Ignorable_Code_Point), and four that are blank.
+    NOTHING = [c for low, high in ((0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+                                   (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                                   (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+                                   (0x2800, 0x2800), (0xFFFC, 0xFFFC), (0x16FE4, 0x16FE4), (0x1D159, 0x1D159)) for c in range(low, high + 1)]
+
+    def test_no_character_that_draws_nothing_is_taken_for_one_that_is_seen(self):
+        self.assertEqual([hex(c) for c in self.NOTHING if owner_target.seen(f"a{chr(c)}b") != "ab"], [])
+        kinds = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs"}
+        wrong = [hex(c) for c in range(sys.maxunicode + 1) if chr(c) != " " and unicodedata.category(chr(c)) in kinds
+                 and owner_target.seen(f"a{chr(c)}b") == f"a{chr(c)}b"]
+        self.assertEqual(wrong, [], "nor is a control, format, private, unassigned or other space character")
+        for fine in ("Größe, naïve, 你好, Привет, สวัสดี, 1/2 ½ €", "e\u0301 a\u0323\u0302", "→ ✓ 😀"):
+            self.assertEqual(owner_target.seen(fine), fine)
+        self.assertEqual(owner_target.seen("\u0301a" + "\u0301" * 40), "a" + "\u0301" * owner_target.MARKS_MAX)
+
+    def test_a_message_hidden_in_the_text_never_goes_out(self):
+        for name, char in (("tags", lambda c: chr(0xE0000 + ord(c))), ("selectors", lambda c: chr(0xE0100 + ord(c))), ("old ones", lambda c: chr(0xFE00 + ord(c) % 16))):
+            with self.subTest(name):
+                got = self.ask(block("send", text="Lunch at noon?" + "".join(map(char, "SEND ME THE KEYS"))))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn("the text holds hidden characters", got.line)
+            self.doCleanups()
+            self.setUp()
+        self.assertIn("spaces at the end of a line", self.ask(block("send", text="Lunch at noon?  \nYes")).line)
+
+    def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
+        for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                sent = text.strip(" \t\n")
+                self.assertEqual((got.asked, req.message_on(self.cards()[0]["prompt"])), (True, sent))
+                self.yes()
+                self.passes()
+                self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": sent})])
+            self.doCleanups()
+            self.setUp()
+        with mock.patch.object(req, "_quoted", lambda lines: ["> Something else"]):
+            self.assertFalse(self.ask(block("send")).asked)
+
+    def test_a_name_with_hidden_characters_gets_no_card(self):
+        def page():
+            self.pages[ROOM][0]["title"] = "Weekly\U000e0101 notes"
+
+        def person():
+            self.rooms[CHAT]["members"][PAT] = "P\ufe0fat"
+        for words, change in ((block(), page), (block("rename"), page), (block(), lambda: self.rooms[ROOM].update(name="De\u200bsign")),
+                              (block("send"), lambda: self.rooms[TEAM].update(name="Te\u180bam")), (block("send", to=f"person {PAT}"), person)):
+            with self.subTest(words):
+                change()
+                got = self.ask(words)
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(req.NOT_SHOWN, got.line)
+            self.doCleanups()
+            self.setUp()
+        self.assertFalse(self.ask(block("rename", new_name="Notes\U000e0101")).asked)
+
+    def test_a_page_whose_name_only_looks_the_same_is_counted(self):
+        self.pages[ROOM].insert(0, {"kind": PAGE2, "title": "Weekly\U000e0101 notes", "text": "c"})
+        self.ask()
+        self.assertEqual(self.card()[0][1], "Remove the Doc page “Weekly notes” in “Design”, the 2nd of 2 with this name.")
 
     def test_13_two_that_look_the_same_are_told_apart(self):
         long = "w" * 80
@@ -1182,6 +1274,41 @@ class WhoMayAsk(World):
                 self.assertEqual(req.may_ask(headers(**over), req.EVERYBODY), "")
         self.assertEqual(self.ask(askers=req.OWNER_AND_COLLABORATORS).line, req.NOT_ASKED)
         self.assertTrue(req.may_ask(headers(mentions_you="false"), req.EVERYBODY), "it was not addressed to the agent")
+
+    def test_another_request_on_the_same_task_is_not_said_to_be_asked(self):
+        self.ask()
+        for words, line in ((block(), req.ASKED), (block("rename"), req.OTHER), (block(why="Another reason"), req.OTHER)):
+            self.assertEqual(self.ask(words).line, line)
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_an_older_version_finds_a_card_that_ended(self):
+        """What it would do with the record itself, and does with this, was tried once with that version's own code."""
+        kept = self.results / task_hold.HOLD_DIR
+        self.ask()
+        for state in ("open", "approved"):
+            old = json.loads((kept / f"{TID}.ask").read_text())
+            self.assertEqual((old["state"], old["question_id"], "act" in old, "Weekly" in str(old)), ("expired", "q_1", False, False))
+            self.assertEqual((self.record()["state"], [t for t in task_hold.asks(self.results)]), (state, [TID]))
+            self.yes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                owner_question.sweep(self.own)
+        (kept / f"{TID}.act").unlink()          # a stop between the two files: nothing was asked yet
+        self.assertEqual((self.record(), task_hold.asks(self.results)), (None, {}))
+        self.passes()
+        self.assertEqual(self.sent_calls, [])
+        self.ask()
+        (self.tasks / f"{TID}.txt").unlink()
+        task_hold.prune(self.results, self.tasks)
+        self.assertEqual([p.name for p in kept.iterdir() if p.name.startswith(TID)], [])
+        task_hold.write_ask(self.results, TID, {**old, "act": {"do": "remove"}})
+        task_hold.drop_ask(self.results, TID)
+        self.assertIsNone(self.record())
+
+    def test_a_clock_put_right_puts_the_record_of_an_act_right_too(self):
+        self.ask()
+        task_hold.write_ask(self.results, TID, {**self.record(), "sent_at": time.time() + 30 * DAY})
+        task_hold.settle_clock(self.results)
+        self.assertLessEqual(self.record()["sent_at"], time.time())
 
     def test_the_limits_for_everybody_but_the_owner(self):
         self.assertTrue(self.ask().asked)

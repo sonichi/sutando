@@ -22,7 +22,13 @@ _ROOM_ID = r"![A-Za-z0-9._=/+-]{1,200}(?::[A-Za-z0-9.:-]{1,200})?"
 _PAGE = re.compile(rf"page (?P<page>\S{{1,80}}) in (?P<room>{_ROOM_ID})")
 _LISTED = re.compile(r"(markdown|html)-[a-z0-9]{8}")
 _KINDS = {"markdown": "Doc page", "html": "HTML page"}
-_BLANK = frozenset("͏ᅟᅠ឴឵⠀ㅤﾠ")
+# What a person sees: letters, digits, punctuation, symbols, and marks on a letter. Within these kinds Unicode still has
+# characters that draw nothing (its Default_Ignorable ones, and four that are blank).
+_SEEN = frozenset(("Lu", "Ll", "Lt", "Lm", "Lo", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So"))
+_NOTHING = ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800), (0x3164, 0x3164),
+            (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xFFFC, 0xFFFC), (0x16FE4, 0x16FE4), (0x1D159, 0x1D159),
+            (0xE0000, 0xE0FFF))
+MARKS_MAX = 4
 _QUOTES = re.compile("[\"“”„‟«»＂]")
 
 
@@ -55,16 +61,31 @@ class Seen(NamedTuple):
     bound: dict
 
 
-def hidden(char: str) -> bool:
-    """Whether a person can't see that `char` is there."""
-    return char in _BLANK or not (char.isprintable() or char == "\n")
+def seen(line: str) -> str:
+    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter only, and no more
+    than MARKS_MAX of them: more run over the lines around them."""
+    out, marks = [], MARKS_MAX
+    for char in line:
+        kind = unicodedata.category(char)
+        if char.isspace():
+            out.append(" ")
+            marks = MARKS_MAX
+        elif any(low <= ord(char) <= high for low, high in _NOTHING):
+            continue
+        elif kind in ("Mn", "Mc"):
+            if marks < MARKS_MAX:
+                out.append(char)
+            marks += 1
+        elif kind in _SEEN:
+            out.append(char)
+            marks = 0
+    return "".join(out)
 
 
 def shown(text: str, limit: int = SHOWN_MAX) -> str:
     """`text` as a card shows it: one line, nothing hidden, no quotation mark that could end ours, nothing a client
     turns into a link or a mention."""
-    text = "".join(" " if c.isspace() else "" if hidden(c) else c for c in unicodedata.normalize("NFC", text or ""))
-    text = " ".join(_QUOTES.sub("'", text).split())
+    text = " ".join(_QUOTES.sub("'", seen(unicodedata.normalize("NFC", text or ""))).split())
     return broken_up(text if len(text) <= limit else text[:limit - 1] + "…")
 
 
@@ -131,7 +152,11 @@ def _mine(call: agent_actions.Client, room: str) -> dict:
 
 
 def _named(text) -> str:
-    name = shown(str(text or ""))
+    """The name for the card. Unfit when it holds what nobody sees: the owner would not know which thing it is."""
+    text = str(text or "")
+    if len(seen(text)) != len(text):
+        raise Unfit("its name holds hidden characters")
+    name = shown(text)
     if not name:
         raise Unfit("it has no name")
     return name

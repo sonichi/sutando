@@ -467,7 +467,7 @@ def settle_clock(result_dir: Path) -> None:
     try:
         with _locked(dfd):
             records = {n: _json_at(dfd, n, _ASK_MAX_BYTES)[0] or {} for n in os.listdir(dfd)
-                       if n.endswith((".json", ".ask")) and valid_tid(n.rpartition(".")[0])}
+                       if n.endswith((".json", ".ask", ".act")) and valid_tid(n.rpartition(".")[0])}
             ahead = {n: [k for k in _MOMENTS if _ahead(r.get(k))] for n, r in records.items()}
             times, now = sorted({records[n][k] for n, keys in ahead.items() for k in keys}), time.time()
             settled = {t: now - (len(times) - i) / 1000 for i, t in enumerate(times)}      # a millisecond apart
@@ -485,7 +485,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".act", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
@@ -500,6 +500,21 @@ _ASK_MAX_BYTES = 32 * 1024
 
 def _ask_name(tid: str) -> str:
     return f"{_name(tid)[:-len('.json')]}.ask"
+
+
+def _act_name(tid: str) -> str:
+    return f"{_name(tid)[:-len('.json')]}.act"
+
+
+# In a `.ask` file: the record is in the `.act` file beside it.
+_ELSEWHERE = "act_elsewhere"
+
+
+def _for_older_code(record: dict) -> dict:
+    """What stands under the name an older version reads. It would hand the owner's yes for an act to a worker, so it
+    finds a card that ended: that asks nobody, tells nobody and frees nothing, and closes the owner's answer quietly."""
+    return {**{k: record[k] for k in ("operation_id", "room", "agent", "owner", "at")}, "prompt": "(kept by a newer version)",
+            "state": "expired", _ELSEWHERE: True, **({"question_id": record["question_id"]} if record.get("question_id") else {})}
 
 
 def _ask_fields(record) -> "dict | None":
@@ -519,10 +534,12 @@ def read_ask(result_dir: Path, tid: str) -> "dict | None":
     if dfd is None:
         return None
     try:
-        record, why = _json_at(dfd, name, _ASK_MAX_BYTES)
+        record, why = _json_at(dfd, _act_name(tid), _ASK_MAX_BYTES)
+        if record is None and not why:
+            record, why = _json_at(dfd, name, _ASK_MAX_BYTES)
     finally:
         os.close(dfd)
-    if record is None and not why:
+    if (record is None and not why) or (record or {}).get(_ELSEWHERE):
         return None
     fields = _ask_fields(record)
     if fields is None:
@@ -561,7 +578,13 @@ def write_ask(result_dir: Path, tid: str, record: dict) -> None:
     name, dfd = _ask_name(tid), _held_dir(result_dir, create=True)
     try:
         with _locked(dfd):
-            _replace_at(dfd, name, record)
+            if not record.get("act"):
+                _replace_at(dfd, name, record)
+                return
+            older = _for_older_code(record)         # first: no moment shows an older version a card to act on
+            if _json_at(dfd, name, _ASK_MAX_BYTES)[0] != older:
+                _replace_at(dfd, name, older)
+            _replace_at(dfd, _act_name(tid), record)
     finally:
         os.close(dfd)
 
@@ -569,6 +592,7 @@ def write_ask(result_dir: Path, tid: str, record: dict) -> None:
 def drop_ask(result_dir: Path, tid: str) -> None:
     dfd = _held_dir(result_dir, create=False)
     try:
+        _unlink_owned(dfd, _act_name(tid), None)
         _unlink_owned(dfd, _ask_name(tid), None)
     finally:
         os.close(dfd)
@@ -581,8 +605,11 @@ def asks(result_dir: Path) -> dict:
         if dfd is None:
             return {}
         try:
-            names = [n for n in os.listdir(dfd) if n.endswith(".ask") and valid_tid(n[:-len(".ask")])]
-            read = {n[:-len(".ask")]: _ask_fields(_json_at(dfd, n, _ASK_MAX_BYTES)[0]) for n in names}
+            names = sorted(n for n in os.listdir(dfd) if n.endswith((".ask", ".act")) and valid_tid(n[:-len(".ask")]))
+            read = {}
+            for n in reversed(names):       # the `.act` one last: it is the record where both stand
+                record = _json_at(dfd, n, _ASK_MAX_BYTES)[0]
+                read[n[:-len(".ask")]] = None if (record or {}).get(_ELSEWHERE) else _ask_fields(record)
         finally:
             os.close(dfd)
     except (OSError, ValueError):
