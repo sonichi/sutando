@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, REFUSED_NOTICE_MS, REFUSED_NOTICE_TRIES, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -73,7 +73,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; publishOutcomes?: (string | null)[] } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -96,6 +96,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   const outcomes = [...(opts.publishOutcomes ?? [])]
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
+  const refuse = (n: number) => { rejects = n }
   const hang = () => opts.hookCallsHang === true && hook.on
   const host: Host = {
     run: async (argv) => {
@@ -141,7 +142,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
     sleep: (ms) => (hang() ? new Promise<void>(() => undefined) : clock.sleep(ms)),
     now: async () => clock.now(),
     submit: async (text) => {
-      if (rejects-- > 0) throw new Error('busy')
+      if (rejects-- > 0) throw new Error(opts.rejectReason ?? 'busy')
       attempts.push(text)
       const delay = delays.shift() ?? 0
       if (delay === Infinity) await new Promise<void>(() => undefined)
@@ -163,7 +164,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; submitDelays?: n
   }
   const w: TaskWatch = new TaskWatch(host, REPO)
   const done = w.run()
-  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names }
+  return { w, done, clock, engine, submitted, attempts, logs, trail, statuses, toasts, spawns, runs, children, dispositions, checks, tierAsks, hook, publishes, names, refuse }
 }
 
 test('pure: version floor, repo root, task lines, line split, backoff', () => {
@@ -768,6 +769,119 @@ test('a Stop the person ends within the notice time tells the owner nothing', as
 
 const trailOf = (h: { trail: string[] }) => h.trail.map((l) => l.replace('/ws/logs/task-watch-mod.log: ', ''))
 
+// Claude Code's own words when a session's account is no longer the one signed in, verbatim.
+const OTHER_ACCOUNT = 'This session belongs to another account, so nothing was sent. Send a message to choose which account to use.'
+const bodies = (h: ReturnType<typeof setup>) => h.publishes.map((p) => p[1])
+
+test('submits refused for another account: the owner is told once, in plain words, and once more when it runs again', async () => {
+  const h = setup({ rejectSubmits: 1_000_000, rejectReason: OTHER_ACCOUNT })
+  await holdOne(h)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(REFUSED_NOTICE_MS - 60_000)
+  expect(h.publishes).toEqual([])
+  await h.clock.advance(7 * 3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(bodies(h)[0]).toMatch(/^2 new messages have been waiting for me since \d+:\d\d [AP]M: my core session doesn't take them\./)
+  expect(bodies(h)[0]).toMatch(/belongs to another account than the one signed in now, .*told once which account to use/)
+  expect(bodies(h)[0]).toMatch(/type anything .* into my core terminal and choose the account there; the waiting messages then go out in order\.$/)
+  expect(bodies(h)[0]).not.toContain(OTHER_ACCOUNT)
+  expect(bodies(h)[0]).not.toContain('task-')
+  h.refuse(0)
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.join('\n')).toContain('task-1.txt')
+  expect(bodies(h).slice(1)).toEqual(['My core session is running again and takes messages.'])
+  expect(h.publishes[0][0]).not.toBe(h.publishes[1][0])
+})
+
+test('any other refusal, thrown or dropped, is told without its text; a worker names itself and uses its own lane', async () => {
+  const h = setup({ rejectSubmits: 1_000_000, rejectReason: 'secret detail /Users/x', worker: 'w1234567890' })
+  await holdOne(h)
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(bodies(h)[0]).toMatch(/^1 new message has been waiting .*: my session \(worker w1234567\) doesn't take them\. .*look at that worker's terminal/)
+  expect(bodies(h)[0]).not.toContain('secret')
+  expect(h.publishes[0][0]).toMatch(/\.by-w1234567890\.to-ag2space\.txt$/)
+  const dropped = setup({ dropSubmits: 1_000_000, dropReason: 'a hook said no' })
+  await holdOne(dropped)
+  await dropped.clock.advance(3_600_000)
+  expect(dropped.publishes.length).toBe(1)
+  expect(bodies(dropped)[0]).not.toContain('hook')
+})
+
+test('a short run of refusals is not told, however many; nor a long one of few', async () => {
+  const many = setup({ rejectSubmits: 60 })
+  await holdOne(many)
+  await many.clock.advance(3_600_000)
+  expect(many.submitted.length).toBe(1)
+  expect(many.publishes).toEqual([])
+  // Each refusal takes five minutes to come: the fifth is past the time, the fourth is too.
+  const few = setup({ submitDelays: [300_000, 300_000, 300_000, 300_000], dropSubmits: REFUSED_NOTICE_TRIES - 1, dropReason: OTHER_ACCOUNT })
+  await holdOne(few)
+  await few.clock.advance(2 * 3_600_000)
+  expect(few.submitted.length).toBe(1)
+  expect(few.publishes).toEqual([])
+})
+
+test('a new run of refusals after it ran again is told anew', async () => {
+  const h = setup({ rejectSubmits: 1_000_000, rejectReason: OTHER_ACCOUNT })
+  await holdOne(h)
+  await h.clock.advance(3_600_000)
+  h.refuse(0)
+  await h.clock.advance(60_000)
+  h.refuse(1_000_000)
+  h.children[0].out('TASK_FILE: task-3.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(3_600_000)
+  expect(bodies(h).map((b) => b.includes('running again'))).toEqual([false, true, false])
+  expect(new Set(h.publishes.map((p) => p[0])).size).toBe(3)
+})
+
+test('refusals with a notice of their own bring no second one: a Stop, a usage limit, a dialog that waits', async () => {
+  const stop = setup({ dropSubmits: 1 })
+  await holdOne(stop)
+  await stop.clock.advance(3_600_000)
+  expect(bodies(stop).length).toBe(1)
+  expect(bodies(stop)[0]).toContain('(Esc or Stop)')
+  for (const why of ["You've hit your usage limit · resets 3am", 'the session is waiting for a choice']) {
+    for (const opts of [{ rejectSubmits: 1_000_000, rejectReason: why }, { dropSubmits: 1_000_000, dropReason: why }]) {
+      const h = setup(opts)
+      await holdOne(h)
+      await h.clock.advance(3_600_000)
+      expect(h.publishes).toEqual([])
+    }
+  }
+})
+
+test('the notice about refusals: an unknown outcome is not repeated, a definite failure is tried again under one name', async () => {
+  const unknown = setup({ rejectSubmits: 1_000_000, publishOutcomes: [null] })
+  await holdOne(unknown)
+  await unknown.clock.advance(7 * 3_600_000)
+  expect(unknown.publishes.length).toBe(1)
+  const failed = setup({ rejectSubmits: 1_000_000, publishOutcomes: ['rc=1\n', 'rc=5\n'] })
+  await holdOne(failed)
+  await failed.clock.advance(7 * 3_600_000)
+  expect(failed.publishes.length).toBe(3)
+  expect(new Set(failed.publishes.map((p) => p[0])).size).toBe(1)
+  const again = setup({ rejectSubmits: 1_000_000, publishOutcomes: ['rc=0\n', 'rc=1\n', null] })
+  await holdOne(again)
+  await again.clock.advance(3_600_000)
+  again.refuse(0)
+  await again.clock.advance(3_600_000)
+  expect(bodies(again).map((b) => b.includes('running again'))).toEqual([false, true, true])
+  expect(again.publishes[1][0]).toBe(again.publishes[2][0])
+})
+
+test('a main turn that starts while the notice is being named: nothing is said, and the next submit decides', async () => {
+  const h = setup({ rejectSubmits: 1_000_000, nameDelay: 10_000 })
+  await holdOne(h)
+  await h.clock.advance(REFUSED_NOTICE_MS + 2_000)
+  expect(h.names.length).toBe(1)
+  h.refuse(0)
+  personResumes(h)
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.length).toBe(1)
+  expect(h.publishes).toEqual([])
+})
+
 test('a task announced mid-turn and answered before the turn ends is not submitted when it ends', async () => {
   const h = setup()
   await h.clock.advance(0)
@@ -1267,4 +1381,53 @@ test('on an older Claude Code the Mod refuses with one log line and runs nothing
   await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
   expect(h.runs).toEqual([])
   expect(h.logs.some((l) => l.includes('2.1.200') && l.includes(MIN_CLAUDE_VERSION))).toBe(true)
+})
+
+test('through the real entry point: a session refused for another account tells its owner once, then that it runs again', async ($, on) => {
+  const clock = mock.clock(on)
+  const published: string[][] = []
+  const watcher = fakeChild()
+  let refused = 0
+  let mended = false
+  const said = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.version', () => ({ value: { version: '2.1.353', base: '2.1.353' } }))
+  on('ui.log', () => ({ value: undefined }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: String(e.answer ?? '') }))
+  mock.env(on, { SUTANDO_TASK_WATCH_MOD: '1' })
+  on('process.run', (_, e) => {
+    const argv = [...e.argv]
+    if (argv[2] === 'python-bin') return said('/py\n')
+    if (argv[2] === 'workspace') return said('/ws\n')
+    if (argv[2] === 'watch-argv') return said(WATCH_ARGV.join('\n') + '\n')
+    if (argv[2] === 'role-present') return said('no\n')
+    if (argv[1]?.endsWith('/task_disposition.py')) return said('pending\n')
+    if (argv[0] === '/py' && argv[1] === '-c') return said(`proactive-${argv[4]}.txt\n`)
+    if (argv[5]?.endsWith('/result_publish.py')) { published.push(argv.slice(6)); return said('rc=0\n') }
+    return said('')
+  })
+  on('process.spawn', async function* () {
+    for (;;) {
+      const r = await watcher.child.next()
+      if (r.done) return r.value
+      yield r.value
+    }
+  })
+  on('prompt.submit', async (_, e) => {
+    if (!mended) { refused++; return { drop: OTHER_ACCOUNT } }
+    void $.turn.start({ turnId: 't1', text: e.text } as never)
+    return { text: e.text }
+  })
+  await $.session.start({ cwd: '/w', surface: 'terminal', isInteractive: true })
+  watcher.out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await clock.advance(REFUSED_NOTICE_MS + 60_000)
+  expect(refused).toBeGreaterThan(REFUSED_NOTICE_TRIES)
+  expect(published.length).toBe(1)
+  expect(published[0][1]).toContain('belongs to another account than the one signed in now')
+  mended = true
+  await clock.advance(120_000)
+  expect(published.map((p) => p[1]).slice(1)).toEqual(['My core session is running again and takes messages.'])
 })

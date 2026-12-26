@@ -153,6 +153,12 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
+- **A session that refuses every submit tells its owner once.** After 5 refused submits in a row
+  (an error or a `{ drop }`) over at least 10 minutes, the Mod writes one owner message the same way as
+  for a hold: which session, how many messages wait and since when, and what helps. When a submit starts a
+  turn again, a second message says so. An unknown outcome is not repeated; a plugin reload or restart
+  starts the count over. Not counted, because the owner hears of them elsewhere: a Stop (above), a usage
+  limit, and a dialog the session waits on. Submits that stay open, or start no turn, are not counted either.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and
   end, each announcement and stderr line the watcher printed, and each submit's start and outcome
   (`ok`, `failed`, `timeout`, settled late). The watcher itself appends one line per start to

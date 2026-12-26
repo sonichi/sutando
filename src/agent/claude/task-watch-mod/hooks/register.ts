@@ -32,6 +32,12 @@ const STOP_DROP_RE = /\bstop/i
 const PERSON_ORIGINS = new Set(['composer', 'bridge', 'sdk'])
 // Turns the engine injects itself (a session cron, a background task's notice, a plugin's submit): never the person.
 const MACHINE_ORIGINS = new Set(['scheduled-trigger', 'task-notification', 'plugin'])
+/** After this many refused submits in a row, over at least this long, the owner is told, once per run of refusals. */
+export const REFUSED_NOTICE_TRIES = 5
+export const REFUSED_NOTICE_MS = 600_000
+// Refusals the owner hears of elsewhere: a Stop (watchHold), a usage limit, and a dialog on the screen (the input monitor's card).
+const TOLD_ELSEWHERE_RE = /\bsession was stopped\b|\ba stop stands\b|\blimits?\b|\bis waiting for\b/i
+const OTHER_ACCOUNT_RE = /\bbelongs to another account\b/i
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
@@ -140,7 +146,7 @@ export function midTurnNotice(names: readonly string[]): string {
   ].join('\n')
 }
 
-/** One hold's owner notice: its result name, fixed at the first try. */
+/** One owner notice: its result name, fixed at the first try. */
 interface Notice {
   name: string | null
 }
@@ -152,6 +158,45 @@ export function holdNotice(n: number): string {
     'and it takes no new work until someone types there.',
     'To fix it, type anything (for example "go on") into my core terminal; the waiting messages then go out in order.',
   ].join(' ')
+}
+
+/** "1:08 AM", on this computer's clock. */
+function clockTime(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')} ${d.getHours() < 12 ? 'AM' : 'PM'}`
+}
+
+/** What the owner's messages call the session: the core, or a worker by its short id. */
+const sessionName = (worker: string) => (worker ? `my session (worker ${worker.slice(0, 8)})` : 'my core session')
+
+/** The owner's one message about a session that refuses every submit. The refusal's own text is never quoted. */
+export function refusedNotice(n: number, since: number, worker: string, why: string): string {
+  const terminal = worker ? "that worker's terminal" : 'my core terminal'
+  const [reason, fix] = OTHER_ACCOUNT_RE.test(why)
+    ? ['it belongs to another account than the one signed in now, and has to be told once which account to use',
+      `type anything (for example "go on") into ${terminal} and choose the account there`]
+    : ['it refuses every new message', `have a look at ${terminal}, answer what it asks, or type anything there (for example "go on")`]
+  return [
+    `${n} new message${n === 1 ? ' has' : 's have'} been waiting for me since ${clockTime(since)}: ${sessionName(worker)} doesn't take them.`,
+    `The reason: ${reason}.`,
+    `To fix it, ${fix}; the waiting messages then go out in order.`,
+  ].join(' ')
+}
+
+/** The one line after a refusedNotice, once a submit has started a turn again. */
+export function runningAgainNotice(worker: string): string {
+  const name = sessionName(worker)
+  return `${name[0].toUpperCase()}${name.slice(1)} is running again and takes messages.`
+}
+
+/** One run of refused submits: since when, how many, the main turns seen by then, and whether the owner was told. */
+interface Refusals {
+  since: number
+  tries: number
+  turns: number
+  told: boolean
+  nextTell: number
+  notice: Notice
 }
 
 /**
@@ -292,6 +337,8 @@ export class TaskWatch {
   private probing = false
   private bounced = false
   private stillNoted = false
+  private refusals: Refusals | null = null
+  private worker: string | null = null
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -395,36 +442,55 @@ export class TaskWatch {
     return !this.stopped && hold === this.holdId && this.holdOn
   }
 
+  /** The pool worker this session is, or '' for a core. */
+  private async workerId(): Promise<string> {
+    this.worker ??= (await this.host.run(['printenv', 'SUTANDO_WORKER_ID']))?.trim() ?? ''
+    return this.worker
+  }
+
   /**
-   * One owner notice per hold, under one name chosen at the first try, so a retry can never make a second one.
-   * True when it is out, its outcome is unknown, or the hold ended; false (a definite non-publish) to try again.
+   * One owner notice as a proactive result, under one name chosen at the first try, so a retry can never make a
+   * second one. `body` is asked after the last await, so it speaks of the state right then; null publishes nothing.
+   * `skipped` and `failed` wrote nothing; `unknown` may be out, and is never tried again.
    */
-  private async tellOwner(hold: number, notice: Notice): Promise<boolean> {
+  private async publish(notice: Notice, body: () => string | null): Promise<{ end: 'sent' | 'unknown' | 'failed' | 'skipped'; rc: string | null }> {
+    const nothing = { end: 'skipped' as const, rc: null }
     const py = this.py
     const ws = this.ws
-    if (!py || !ws) return false
+    if (!py || !ws) return nothing
     const results = `${ws.replace(/\/+$/, '')}/results`
     if (!notice.name) {
       const ts = Math.floor(await this.host.now())
-      const worker = (await this.host.run(['printenv', 'SUTANDO_WORKER_ID']))?.trim() ?? ''
+      const worker = await this.workerId()
       const channel = worker ? WORKER_LANE_CHANNEL : ''
       const name = (await this.host.run([py, '-c', NOTICE_NAME_PY, `${this.repo}/src`, String(ts), channel, worker]))?.trim()
-      if (!name || name.includes('/') || !name.endsWith('.txt')) return false
+      if (!name || name.includes('/') || !name.endsWith('.txt')) return nothing
       notice.name = name
     }
-    // Checked after the last await: input that ended the hold meanwhile means no notice, and the count is current.
-    if (!this.holding(hold)) return true
-    const n = this.ann.count()
-    if (!n) return false
-    const out = await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, `${results}/${notice.name}`, holdNotice(n)])
+    const said = body()
+    if (said === null) return nothing
+    const out = await this.host.run(['bash', '-c', PUBLISH_SH, 'bash', py, `${this.repo}/src/result_publish.py`, `${results}/${notice.name}`, said])
     const rc = out === null ? null : /(?:^|\n)rc=(\d+)\s*$/.exec(out)?.[1] ?? null
-    if (rc === '0' || rc === String(PUBLISHED_UNCONFIRMED)) {
+    if (rc === '0' || rc === String(PUBLISHED_UNCONFIRMED)) return { end: 'sent', rc }
+    // 1, 2, 4 and 5 are a definite non-publish. No rc line, a signal (>= 128) or any other exit may follow
+    // the rename, and a bridge may already have delivered and removed it.
+    return { end: rc === null || !DEFINITE_NON_PUBLISH.has(rc) ? 'unknown' : 'failed', rc }
+  }
+
+  /**
+   * One owner notice per hold. True when it is out, its outcome is unknown, or the hold ended; false (a definite
+   * non-publish) to try again.
+   */
+  private async tellOwner(hold: number, notice: Notice): Promise<boolean> {
+    let n = 0
+    // Input that ended the hold meanwhile means no notice, and the count is current.
+    const { end, rc } = await this.publish(notice, () => (this.holding(hold) && (n = this.ann.count()) ? holdNotice(n) : null))
+    if (end === 'skipped') return !this.holding(hold)
+    if (end === 'sent') {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)
       return true
     }
-    // 1, 2, 4 and 5 are a definite non-publish. No rc line, a signal (>= 128) or any other exit may follow
-    // the rename, and a bridge may already have delivered and removed it: no retry for this hold.
-    if (rc === null || !DEFINITE_NON_PUBLISH.has(rc)) {
+    if (end === 'unknown') {
       this.note('the owner notice about the held task(s) may or may not have gone out (outcome unknown); not retried for this hold')
       await this.host.log('the owner notice about tasks held behind a Stop has an unknown outcome; not retrying it for this hold')
       return true
@@ -432,6 +498,54 @@ export class TaskWatch {
     this.note(`could not tell the owner about the held task(s) (exit ${rc}); trying again in a minute`)
     await this.host.log('could not publish the owner notice about tasks held behind a Stop; retrying')
     return false
+  }
+
+  /**
+   * A submit the engine refused, `held` tasks in it. After REFUSED_NOTICE_TRIES in a row over REFUSED_NOTICE_MS the
+   * owner is told once; the run ends when a submit starts a turn (accepted). A refusal told elsewhere is not counted.
+   */
+  private async refused(why: string, held: number): Promise<void> {
+    if (TOLD_ELSEWHERE_RE.test(why)) return this.brokenOff()
+    const turns = this.mainTurns
+    const now = await this.host.now()
+    const run = (this.refusals ??= { since: now, tries: 0, turns, told: false, nextTell: 0, notice: { name: null } })
+    run.tries++
+    run.turns = turns
+    if (run.told || run.tries < REFUSED_NOTICE_TRIES || now - run.since < REFUSED_NOTICE_MS || now < run.nextTell) return
+    const worker = await this.workerId()
+    // A main turn that began meanwhile may have mended it: the next submit decides.
+    const { end, rc } = await this.publish(run.notice, () => (this.stopped || this.mainTurns !== turns ? null
+      : refusedNotice(held + this.ann.count(), run.since, worker, why)))
+    if (end === 'skipped') return
+    run.told = end !== 'failed'
+    run.nextTell = now + HOLD_RECHECK_MS
+    this.note(end === 'sent' ? `told the owner: ${run.tries} submits refused in a row`
+      : end === 'unknown' ? 'the owner notice about refused submits may or may not have gone out (outcome unknown); not retried for this run'
+        : `could not tell the owner about refused submits (exit ${rc}); trying again after a minute`)
+  }
+
+  /** Refused for a reason with its own notice: a run nobody was told of starts over. */
+  private brokenOff(): void {
+    if (!this.refusals?.told) this.refusals = null
+  }
+
+  /** A submit started a turn: a run of refusals is over, and an owner who was told of it hears that too. */
+  private accepted(): void {
+    const told = this.refusals?.told
+    this.refusals = null
+    if (told) detach(this.tellRunningAgain())
+  }
+
+  private async tellRunningAgain(): Promise<void> {
+    const worker = await this.workerId()
+    const notice: Notice = { name: null }
+    while (!this.stopped && !this.refusals) {
+      const { end } = await this.publish(notice, () => (this.stopped || this.refusals ? null : runningAgainNotice(worker)))
+      if (end === 'sent') this.note('told the owner: submits start turns again')
+      if (end === 'unknown') this.note('the owner notice that submits work again has an unknown outcome; not retried')
+      if (end === 'sent' || end === 'unknown') return
+      await this.host.sleep(HOLD_RECHECK_MS)
+    }
   }
 
   /** While a Stop stands, or submits start no turn: the status line with the count, and one toast per wait. */
@@ -450,6 +564,7 @@ export class TaskWatch {
   /** Submits start turns again, so no Stop stands: the wait is over and its status line goes. */
   private started(): void {
     this.endHold()
+    this.accepted()
     this.unstarted = 0
     if (this.paused || !this.shown) return
     this.shown = 0
@@ -465,6 +580,8 @@ export class TaskWatch {
       return
     }
     this.unstarted = 0
+    // Somebody else handled what waited: a main turn since the last refusal says the session works, none says nothing.
+    if (this.refusals && (!this.refusals.told || this.mainTurns > this.refusals.turns)) this.accepted()
     if (!this.shown) return
     this.shown = 0
     this.toasted = false
@@ -778,6 +895,7 @@ export class TaskWatch {
           timeouts = 0
           let why = `the engine did not take it (${result.dropped})`
           if (result.dropped !== null && STOP_DROP_RE.test(result.dropped)) {
+            this.brokenOff()
             if (this.probing) this.bounced = true
             this.probing = false
             this.stopStands(`the engine refused submit #${id}: ${result.dropped}`)
@@ -806,6 +924,7 @@ export class TaskWatch {
             this.showWaiting()
             continue
           }
+          if (result.dropped !== null) await this.refused(result.dropped, taskNames(text).length)
           const again = Math.min(backoffMs(++this.unstarted), RESEND_MAX_MS)
           this.note(`submit #${id}: ${why}; resending in ${again / 1000}s`)
           await this.host.log(`${why}; resending in ${again / 1000}s`)
@@ -829,6 +948,7 @@ export class TaskWatch {
         const wait = RETRY_SUBMIT_MS
         this.note(`submit #${id} failed (${result.error}); kept, retrying in ${wait / 1000}s`)
         await this.host.log(`could not start a turn (${result.error}); retrying`)
+        await this.refused(result.error, taskNames(text).length)
         await this.host.sleep(wait)
         this.ann.unshift(text)
       }
