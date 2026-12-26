@@ -1,12 +1,10 @@
 # shellcheck shell=bash
-# Read the watcher's announcements, a line at a time, with a time limit, and lose none of them.
-#
-# From bash 4 on, a `read -t` whose time runs out in the middle of a line hands over the part it has read. The next read
-# then gets only the rest, and the announcement is gone: nobody announces it again.
+# Read the watcher's announcements, a line at a time, with a time limit. From bash 4 on a `read -t` that times out in the
+# middle of a line hands over the part it has read; thrown away, that task would never be announced again.
 
 EVENT_CUT=""
-# read_event <seconds>: the next whole line, in $event; $event is empty when the status is not 0. The start of a line that
-# was cut waits for the next call. bash 3.2 does not hand it over, so there it is lost as before.
+# read_event <seconds>: the next whole line in $event, empty when the status is not 0. The start of a cut line waits for
+# the next call; bash 3.2 does not hand it over, so there it is lost.
 read_event() {
   local rc=0
   event=""
@@ -21,41 +19,60 @@ read_event() {
 # queue_lost_announcements: for the caller's time-outs. An announcement in ANNOUNCED_LOG that never came is queued, once.
 # From the second time-out on, so that one on its way is not lost; and not while the core may be on it, or a draft stands.
 ANNOUNCED_DUE=0
-LOST_WAITING=""
+LOST_WAITING="" LOST_LOOKS=0 LOST_LOOKED=0
+LOST_DRAFT="a draft is on the screen"
 queue_lost_announcements() {
-  local due="$ANNOUNCED_DUE" lost line name why
+  local due="$ANNOUNCED_DUE" lost line name why wait screen="" asked="" told="" waiting=0
   [ -s "${ANNOUNCED_LOG:-}" ] || return 0
   ANNOUNCED_DUE="$(( $(wc -l < "$ANNOUNCED_LOG") ))"
   [ "$due" -gt 0 ] || return 0
+  # A look starts several processes, and a notifier may time out every second: after four in vain only one look every
+  # RETRY_INTERVAL, unless something new was announced. A notifier that has no RETRY_INTERVAL is slow enough.
+  [ "$due" -eq "$ANNOUNCED_DUE" ] || LOST_LOOKS=0
+  [ "$LOST_LOOKS" -lt 4 ] || [ "$((SECONDS - LOST_LOOKED))" -ge "${RETRY_INTERVAL:-0}" ] || return 0
+  LOST_LOOKED="$SECONDS"
   lost="$(awk -v due="$due" 'FILENAME == ARGV[1] { got[$0]++; next } FNR <= due && got[$0]-- <= 0' \
     "$ANNOUNCED_LOG.read" "$ANNOUNCED_LOG" 2>/dev/null)" || return 0
-  [ -n "$lost" ] || return 0
+  [ -n "$lost" ] || { LOST_WAITING="" LOST_LOOKS=0; return 0; }
   while IFS= read -r line; do
     name="${line#TASK_FILE: }"
+    why=""
     if [ ! -e "$TASKS_DIR/${name##*/}" ]; then
       why="it is no longer in this inbox"
     elif [ -e "$queue_dir/${name##*/}" ]; then
       why="it is in the queue already"
-    elif has_result "${name##*/}"; then
-      why="it is answered"
-    elif why="$(lost_task_waits_for "$name")"; then
-      case "$LOST_WAITING" in *"|$name $why|"*) continue ;; esac
-      LOST_WAITING="$LOST_WAITING|$name $why|"
-      log_notifier "$name was announced, but the line never arrived; it waits: $why"
-      continue
     else
-      enqueue_announced_task "$name"
-      why="somebody else has it, or its name could not be checked"
-      [ ! -e "$queue_dir/${name##*/}" ] || why=""
+      # The screen is asked once a look for all lines, and before what starts a process for each of them.
+      [ -n "$asked" ] || { asked=1; screen="$(screen_holds_lost_line)" || screen=""; }
+      wait="$screen"
+      if [ -z "$wait" ] && has_result "${name##*/}"; then
+        why="it is answered"
+      elif [ -n "$wait" ] || wait="$(core_has_lost_task "$name")"; then
+        waiting=1
+        if [ "$wait" = "$LOST_DRAFT" ] && [ -z "$told" ] && declare -F lost_line_meets_draft >/dev/null; then
+          told=1      # one a look: the count behind the owner's notice is kept for a single task
+          lost_line_meets_draft "${name##*/}"
+        fi
+        case $'\n'"$LOST_WAITING" in *$'\n'"$name $wait"$'\n'*) continue ;; esac
+        LOST_WAITING="$LOST_WAITING$name $wait"$'\n'
+        log_notifier "$name was announced, but the line never arrived; it waits: $wait"
+        continue
+      else
+        enqueue_announced_task "$name"
+        [ -e "$queue_dir/${name##*/}" ] || why="somebody else has it, or its name could not be checked"
+      fi
     fi
     printf '%s\n' "$line" >> "$ANNOUNCED_LOG.read"
+    LOST_WAITING="$(printf '%s' "$LOST_WAITING" | awk -v name="$name " 'index($0, name) != 1'; echo .)"
+    LOST_WAITING="${LOST_WAITING%.}"
     log_notifier "$name was announced, but the line never arrived; ${why:+not queued: }${why:-queued now}"
   done <<< "$lost"
+  LOST_LOOKS=$(( waiting ? LOST_LOOKS + 1 : 0 ))
 }
 
-# Why a lost line has to wait; status 1 when it has not to. The two questions about the task are those the Stop hook asks
-# (src/check-pending-tasks.sh): did the core hand it to a background agent, or is the session itself on it?
-lost_task_waits_for() {
+# Status 1 unless the core has the task already, with no answer yet: it handed the task to a background agent, or its
+# session worked on it lately. The Stop hook (src/check-pending-tasks.sh) passes a task over for the same two signs.
+core_has_lost_task() {
   local id="${1##*/}" file="$1" rc=0
   id="${id%.txt}"
   case "$file" in /*) ;; *) file="$TASKS_DIR/$file" ;; esac
@@ -65,7 +82,7 @@ lost_task_waits_for() {
   elif "$NOTIFIER_PY" "$REPO/src/activity_bus.py" in-progress "$id" --workspace "$WORKSPACE_DIR" >/dev/null 2>&1; then
     echo "the core is working on it"
   else
-    screen_holds_lost_line
+    return 1
   fi
 }
 
@@ -74,8 +91,8 @@ lost_task_waits_for() {
 screen_holds_lost_line() {
   local pane verdict text
   pane="$(core_screen)" || pane=""
-  verdict="$(ask_pane_gate classify --json --probe)" || verdict=""
-  [ -n "$verdict" ] && [ -n "${pane//[[:space:]]/}" ] || { echo "the core's screen can't be read"; return 0; }
+  [ -n "${pane//[[:space:]]/}" ] && verdict="$(ask_pane_gate classify --json --probe)" && [ -n "$verdict" ] \
+    || { echo "the core's screen can't be read"; return 0; }
   text="$(printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" composer-text --runtime "$CORE_RUNTIME" 2>/dev/null)" || text=""
   case "$verdict" in
     *'"reason": "working"'*) echo "a turn is running"; return 0 ;;
@@ -85,7 +102,7 @@ screen_holds_lost_line() {
     *) return 1 ;;
   esac
   [ -n "$text" ] && ! ask_pane_gate leftover >/dev/null || return 1
-  echo "a draft is on the screen"
+  echo "$LOST_DRAFT"
 }
 
 ask_pane_gate() {

@@ -47,11 +47,11 @@ TURN, AGENT, WORKING = WAITS + "a turn is running", WAITS + "a background agent 
 BLIND, DRAFT = WAITS + "the core's screen can't be read", WAITS + "a draft is on the screen"
 
 # What the watcher does, what else is there, what runs in the end, and what the log says of a line that never came.
-# `looks N` waits until the notifier has looked N more times at what never came. The time limit is one second.
+# `looks N` waits for N more time-outs of the notifier, one a second; while the file "hold" is there, it stands still after one.
 CASES = {
     "the line is lost": (LOSE, "", ["task-1.txt"], [QUEUED]),
     "the line arrives": (SEND, "", ["task-1.txt"], []),
-    "it arrives, and a time-out lies between the note and the arrival": (f"{LOSE}; looks 1; echo 'TASK_FILE: task-1.txt'", "", ["task-1.txt"], []),
+    "it arrives, and a time-out lies between the note and the arrival": (f"touch \"$WORKSPACE_DIR/hold\"; {LOSE}; looks 1; echo 'TASK_FILE: task-1.txt'; rm \"$WORKSPACE_DIR/hold\"", "", ["task-1.txt"], []),
     "announced twice, and both arrive": (f"{SEND}; {SEND}", "", ["task-1.txt"], []),
     "announced twice, one of them lost": (f"{SEND}; {LOSE}", "", ["task-1.txt"], [IN_QUEUE]),
     "two are lost, and one between them arrives": (f"{LOSE}; emit_dispatch_task_file task-2.txt; emit_dispatch_task_file task-3.txt >/dev/null", "", ["task-1.txt", "task-2.txt", "task-3.txt"], [QUEUED, QUEUED]),
@@ -62,6 +62,10 @@ CASES = {
     "lost, and gone since": (LOSE, "mv \"$TASKS_DIR/task-1.txt\" \"$TASKS_DIR/archive/\"", [], [GONE]),
     "lost, and a turn is running": (f"{LOSE}; looks 4", "show 'a turn'", [], [TURN]),
     "lost, and the turn has ended": (f"{LOSE}; looks 3; show 'nothing typed'", "show 'a turn'", ["task-1.txt"], [TURN, QUEUED]),
+    "lost twice, with a turn each time": (f"{LOSE}; looks 3; show 'nothing typed'; looks 3; touch \"$WORKSPACE_DIR/drop\"; looks 2; show 'a turn'; {LOSE}; looks 4",
+                                          "show 'a turn'", ["task-1.txt"], [TURN, QUEUED, TURN]),
+    "lost twice, while another one waits all along": (f"{LOSE}; {LOSE.replace('task-1', 'task-2')}; looks 3; show 'nothing typed'; looks 3; touch \"$WORKSPACE_DIR/drop\"; looks 2; show 'a turn'; {LOSE}; looks 4",
+                                                     f"{DELEGATE.format('mark').replace('task-1', 'task-2')}; show 'a turn'", ["task-1.txt"], [TURN, TURN, QUEUED, AGENT, TURN]),
     "lost, and the core found it itself": (f"{LOSE}; looks 3; echo done > \"$RESULTS_DIR/task-1.txt\"; show 'nothing typed'", "show 'a turn'", [], [TURN, ANSWERED]),
     "lost, and a draft is on the screen": (f"{LOSE}; looks 4", "show 'a draft'", [], [DRAFT]),
     "lost, and the draft is gone": (f"{LOSE}; looks 3; show 'nothing typed'; looks 3", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
@@ -84,15 +88,17 @@ FOOT = "\n  ⏵⏵ bypass permissions on (shift+tab to cycle){} · ← for agent
 GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m"
 CODEX = "\n\n\x1b[1m›\x1b[0m {}\n\n  gpt-5 · 90% left\n"
 LIMIT = "  Usage limit reached · resets 5pm\n\n"
+DIALOG = "  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n  Esc to cancel · Tab to amend\n"
 BELOW = "────────\n❯ {}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Usage limit reached · Continuing automatically at 5pm\n"
 MENU = "  You've hit your session limit · resets 5pm\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n  Enter to confirm · Esc to cancel\n"
 SCREENS = {
     "claude": {"nothing typed": "❯ " + FOOT.format(""), "a grey suggestion": GREY + FOOT.format(""), "a draft": "❯ a draft of the owner" + FOOT.format(""),
                "a limit": LIMIT + "❯ " + FOOT.format(""), "a draft under a limit": LIMIT + "❯ a draft of the owner" + FOOT.format(""), "nothing": "",
-               "a limit below": BELOW.format(""), "a draft over a limit": BELOW.format("a draft of the owner"), "a limit's menu": MENU,
+               "a limit below": BELOW.format(""), "a draft over a limit": BELOW.format("a draft of the owner"), "a limit's menu": MENU, "a dialog": DIALOG,
+               "a page nobody knows": "Loading\n",
                "a turn": "❯ " + FOOT.format(" · esc to interrupt")},
     "codex": {"nothing typed": CODEX.format(""), "a grey suggestion": CODEX.format("\x1b[2mAsk Codex to do anything\x1b[0m"),
-              "a draft": CODEX.format("a draft of the owner"), "left by automation": CODEX.format("/startup"), "nothing": "",
+              "a draft": CODEX.format("a draft of the owner"), "left by automation": CODEX.format("/startup"), "a page nobody knows": "Loading\n", "nothing": "",
               "a turn": "• Working (3s • esc to interrupt)" + CODEX.format("")},
 }
 HOLDS = {"a turn": "a turn is running", "a draft": "a draft is on the screen", "a draft under a limit": "a draft is on the screen", "a draft over a limit": "a draft is on the screen",
@@ -104,7 +110,7 @@ def _function(source: str, name: str) -> str:
 
 
 class Lost(unittest.TestCase):
-    def ran(self, name: str, does: str, there: str) -> "tuple[list[str], list[str], str]":
+    def ran(self, name: str, does: str, there: str, interval: int = 1) -> "tuple[list[str], list[str], str]":
         source = NOTIFIERS[name].read_text()
         loop = re.search(r"^while :; do\n(?:(?!^done).*\n)*?.*read_event.*\n(?:(?!^done).*\n)*^done < \"\$event_dir/events\"$", source, re.M).group(0)
         own = "\n".join(_function(source, n) for n in OWN)
@@ -121,19 +127,20 @@ class Lost(unittest.TestCase):
 . "{REPO}/src/read-event.sh"
 eval "real_$(declare -f queue_lost_announcements)"
 REPO="{REPO}" LOOKS="{ws}/looks"; : > "$LOOKS"
-queue_lost_announcements() {{ real_queue_lost_announcements; echo >> "$LOOKS"; }}
+queue_lost_announcements() {{ real_queue_lost_announcements; echo >> "$LOOKS"; while [ -e "$WORKSPACE_DIR/hold" ]; do sleep 0.05; done; }}
 looks() {{ local want=$(( $(wc -l < "$LOOKS") + $1 )); while [ "$(wc -l < "$LOOKS")" -lt "$want" ]; do sleep 0.05; done; }}
 NOTIFIER_PY="{sys.executable}" DISPATCH_PY="{REPO}/src/delivery/task_dispatch.py" WORKSPACE_DIR="{ws}" TASKS_DIR="{ws}/tasks"
 RESULTS_DIR="{ws}/results" INFLIGHT_DIR="{ws}/state/inflight" CLAIMS_DIR="{ws}/claims" DELIVERIES_DIR="{ws}/deliveries"
-event_dir="{ws}/ev" queue_dir="{ws}/ev/queue" PAYLOAD_DIR="{ws}/ev/payload" RETRY_POLL_SEC=1 CORE_RUNTIME={name}
+event_dir="{ws}/ev" queue_dir="{ws}/ev/queue" PAYLOAD_DIR="{ws}/ev/payload" RETRY_POLL_SEC=1 RETRY_INTERVAL={interval} CORE_RUNTIME={name}
 PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" TMUX_SOCKET=x SESSION=x
 show() {{ cp "$WORKSPACE_DIR/screens/$1" "$WORKSPACE_DIR/next"; mv "$WORKSPACE_DIR/next" "$WORKSPACE_DIR/screen"; }}
 show "nothing typed"
-core_screen() {{ cat "$WORKSPACE_DIR/screen"; }}
+core_screen() {{ echo "log: screen" >&3; cat "$WORKSPACE_DIR/screen"; }}; exec 3>&1
 log_notifier() {{ echo "log: $*"; }}; mark_worker_stage() {{ :; }}; pickup_event() {{ :; }}; queue_retry_interval() {{ echo 1; }}
 {own}
 process_announced_queue() {{
   local f
+  [ ! -e "$WORKSPACE_DIR/drop" ] || rm "$WORKSPACE_DIR/drop" "$queue_dir"/*
   for f in "$queue_dir"/*; do
     [ -e "$f" ] || continue
     f="${{f##*/}}"
@@ -164,6 +171,15 @@ watcher_pid=$!
                 self.assertEqual(sorted(ran), CASES[case][2], out)
                 self.assertEqual(said, CASES[case][3], out)
 
+    def test_a_line_that_waits_is_looked_at_less_and_less(self):
+        nine, more = f"{LOSE}; looks 9", f"{LOSE}; looks 8; emit_dispatch_task_file task-2.txt; looks 9"
+        gone = f"{LOSE}; looks 6; show 'nothing typed'; looks 6"
+        with ThreadPoolExecutor(3) as pool:                     # the interval of 1000 seconds never passes here
+            done = list(pool.map(lambda c: self.ran("codex", c[0], "show 'a draft'", interval=c[1]), ((nine, 1000), (more, 1000), (gone, 4))))
+        for (ran, said, out), looks in zip(done, (4, 8)):
+            self.assertEqual((said, out.count("log: screen")), ([DRAFT], looks), out)
+        self.assertEqual(done[2][:2], (["task-1.txt"], [DRAFT, QUEUED]), "it is looked at again after the interval")
+
     def test_what_on_the_screen_holds_a_lost_line_back(self):
         for name, screens in SCREENS.items():
             for screen, pane in screens.items():
@@ -180,10 +196,14 @@ watcher_pid=$!
                     self.assertIn(" -e ", (Path(td) / "asked").read_text(), "without its colours a grey suggestion reads as a draft")
 
     def test_each_whole_notifier_queues_a_lost_line_once_no_draft_is_there(self):
-        for name in NOTIFIERS:
-            for screen in ("nothing typed", "a grey suggestion", "a draft"):
-                with self.subTest(notifier=name, screen=screen), tempfile.TemporaryDirectory() as td:
-                    self.whole(name, screen, Path(td).resolve())
+        def one(case):
+            with tempfile.TemporaryDirectory() as td:
+                try:
+                    self.whole(*case, Path(td).resolve())
+                except AssertionError as exc:
+                    raise AssertionError(f"{case}: {exc}") from exc
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(one, [(name, screen) for name in NOTIFIERS for screen in ("nothing typed", "a grey suggestion", "a draft")]))
 
     def until(self, notifier, there, ws: Path) -> None:
         end = time.monotonic() + 60
@@ -217,7 +237,8 @@ case "$*" in
   *window_height*) echo 40 ;;
 esac
 """)
-        watch.chmod(0o755), tmux.chmod(0o755)
+        (ws / "bin/osascript").write_text("#!/bin/bash\n")   # no real notice from a test
+        watch.chmod(0o755), tmux.chmod(0o755), (ws / "bin/osascript").chmod(0o755)
         env = isolated_child_env(PATH=f"{ws}/bin:/usr/bin:/bin", TMPDIR=f"{ws}/tmp", SUTANDO_WORKSPACE_DIR=str(ws), SUTANDO_TASKS_DIR=f"{ws}/tasks",
                                  SUTANDO_RESULTS_DIR=f"{ws}/results", SUTANDO_TMUX_SOCKET=f"{ws}/sock", SUTANDO_TMUX_SESSION="a-test",
                                  SUTANDO_NOTIFIER_RETRY_POLL_SEC="1", SUTANDO_NOTIFIER_RETRY_INTERVAL="1", SUTANDO_NOTIFIER_CORE_READY_TIMEOUT="2",
@@ -230,7 +251,10 @@ esac
         try:
             if screen == "a draft":
                 self.until(notifier, lambda: DRAFT in (ws / "out").read_text(), ws)
-                time.sleep(3)                                       # a few more looks
+                if name == "claude":                                # the owner's notice, as for a queued task
+                    self.until(notifier, lambda: "delivery blocked" in (ws / "out").read_text(), ws)
+                time.sleep(4)                                       # a few more looks
+                self.assertEqual((ws / "out").read_text().count("delivery blocked"), int(name == "claude"))
                 self.assertNotIn(QUEUED, (ws / "out").read_text())
                 self.assertEqual((ws / "keys").read_text(), "", "no key goes to a screen with a draft")
                 (ws / "next").write_text(SCREENS[name]["nothing typed"])

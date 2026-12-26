@@ -191,6 +191,14 @@ note_composer_block() {
   alert_composer_block "$filename" "$n"
 }
 
+# A lost line waits for a draft outside the queue; the owner hears of it as of a queued one. The queue counts its own.
+lost_line_meets_draft() {
+  local incarnation
+  [ -z "$(ls "$queue_dir" 2>/dev/null)" ] || return 0
+  incarnation="$(core_incarnation)"
+  [ -z "$incarnation" ] || note_composer_block "$1" "$incarnation"
+}
+
 # Completion detection is src/delivery/task_dispatch.py's contract, shared
 # with Codex and agy.
 has_result() {

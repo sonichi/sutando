@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A task the watcher announces is not lost when the notifier's read times out in the middle of the line.
 
-Both notifiers' own loops with `src/read-event.sh`, in every bash found here. The writer pauses for longer than the time
-limit, which stands for the moment a whole line arrives just as the time runs out.
+Both notifiers' own loops with `src/read-event.sh`, in every bash found here. The writer waits until the
+notifier's time has run out, which stands for the moment a whole line arrives just as it does.
 
 Run: python3 tests/announcement-cut-by-the-timeout.test.py
 """
@@ -30,13 +30,13 @@ def _bashes() -> "dict[int, str]":
     return found
 
 
-# The time limit is one second. What the watcher writes, and what must be queued then.
+# What the watcher writes, and what must be queued then. `time_out` waits until the notifier's time has run out once more.
 CASES = {
-    "before a line": ("sleep 1.5; printf 'TASK_FILE: task-1.txt\\n'", ["task-1.txt"]),
-    "in the middle": ("printf 'TASK_FILE: ta'; sleep 1.5; printf 'sk-1.txt\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
-    "at its end": ("printf 'TASK_FILE: task-1.txt'; sleep 1.5; printf '\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
-    "two lines at once": ("sleep 1.5; printf 'TASK_FILE: task-1.txt\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
-    "the watcher ends in the middle": ("printf 'TASK_FILE: task-1.txt\\nTASK_FILE: ta'; sleep 1.5", ["task-1.txt"]),
+    "before a line": ("time_out; printf 'TASK_FILE: task-1.txt\\n'", ["task-1.txt"]),
+    "in the middle": ("printf 'TASK_FILE: ta'; time_out; printf 'sk-1.txt\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
+    "at its end": ("printf 'TASK_FILE: task-1.txt'; time_out; printf '\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
+    "two lines at once": ("time_out; printf 'TASK_FILE: task-1.txt\\nTASK_FILE: task-2.txt\\n'", ["task-1.txt", "task-2.txt"]),
+    "the watcher ends in the middle": ("printf 'TASK_FILE: task-1.txt\\nTASK_FILE: ta'; time_out", ["task-1.txt"]),
 }
 # bash 3.2 does not hand over what it has read, so there these two lose the first task, as before.
 CUT = ("in the middle", "at its end")
@@ -47,6 +47,8 @@ class Cut(unittest.TestCase):
         """The names one notifier's own loop queues, with everything around the loop left out."""
         script = (f'set -euo pipefail\n. "{SHARED}"\nRETRY_POLL_SEC=1 event_dir=$(mktemp -d)\n'
                   'queue_retry_interval() { echo 1; }; process_announced_queue() { :; }; log_notifier() { :; }\n'
+                  'queue_lost_announcements() { echo >> "$event_dir/outs"; }; : > "$event_dir/outs"\n'
+                  'time_out() { local n; n=$(wc -l < "$event_dir/outs"); while [ "$(wc -l < "$event_dir/outs")" -le "$n" ]; do sleep 0.05; done; }\n'
                   'enqueue_announced_task() { echo "$1"; }\n'
                   f'mkfifo "$event_dir/events"; ({writes}; sleep 0.3) > "$event_dir/events" &\nwatcher_pid=$!\n{loop}\n')
         done = subprocess.run([bash, "-c", script], capture_output=True, text=True, timeout=120)
