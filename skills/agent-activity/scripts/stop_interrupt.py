@@ -8,7 +8,7 @@ record says which tasks its prompt named and which dialog it is parked on. The E
 the turn is on the stopped task alone and the pane is mid-turn or showing a dialog. Anything
 unreadable or unrecorded sends nothing. The key is fenced on the same turn id, so a turn that
 ended meanwhile gets no key.
-One Escape per task, ever; each decision is logged to stderr and as an owner row.
+One Escape per task, ever (a try whose key was withheld is none); each decision is logged to stderr and as an owner row.
 A stop for a task the server closed as terminal because it was answered sends no Escape: the
 turn is finishing that answer, and Claude Code would take the Escape as the person's Stop and refuse
 every plugin prompt until someone types. A close with no reason counts as answered (the reply
@@ -313,6 +313,12 @@ def _mark(workspace: Path, where, target: str, sent: bool) -> None:
     os.replace(tmp, f)
 
 
+def _careful(argv: list, **kw):
+    """The shared sender in its strict way: Enter only while the box holds exactly our line. A person may begin to type
+    right after our Escape."""
+    return subprocess.run([*argv, "--only-while", "true"], **kw)
+
+
 def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks_dir: Path, sock: str, where, send: Callable = deliver, run: Callable = _run,
            log: Callable[[str], None] = lambda m: print(m, file=sys.stderr),
            sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> bool:
@@ -326,7 +332,7 @@ def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks
         if _result_state(workspace, control_id) is not None or _pane_turn(sock, where[1], run) not in (stopped, "", None):
             return True                     # somebody, or something else, went on already
         try:
-            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True)
+            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True, runner=_careful)
             code, why = out.code, out.message
             if code == 5 and not cleared:
                 cleared = True
@@ -385,6 +391,8 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
             _mark(workspace, where, on, True)
         elif where:
             mark_path(workspace, where).unlink(missing_ok=True)
+        if not sent:                        # no key went: the same stop, sent again, is decided anew
+            workspace.joinpath(*MARKER_DIR, target).unlink(missing_ok=True)
         why = why if sent else f"{why}, but the key was not sent (the turn moved on, or tmux failed)"
         send = sent
         if send and reqs:

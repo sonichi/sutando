@@ -84,6 +84,11 @@ SETTLED_RESULT_CODES = {409: frozenset({"task_already_terminal", "stale_executio
                         400: frozenset({"waiting_input_without_blocker"})}
 
 
+def redirected(status: int) -> bool:
+    """A redirect of a post comes from whoever answered first: it does not say whether the gateway has the post."""
+    return 300 <= status < 400
+
+
 def _settled_result_code(e: urllib.error.HTTPError) -> "str | None":
     """The code in `e`'s body that closes the item, "" when it names none, None when the body arrived broken."""
     if e.code not in SETTLED_RESULT_CODES:
@@ -180,7 +185,7 @@ class AG2SpaceResultProvider:
             if settled is None:
                 raise ProviderIndeterminate(f"gateway answered {item_id} with HTTP {e.code} and a broken body") from e
             # The bridge refreshes credentials through its polling loop.
-            if not is_retryable_http_status(e.code, auth_recoverable=True):
+            if not (redirected(e.code) or is_retryable_http_status(e.code, auth_recoverable=True)):
                 raise ProviderPermanentRefused(
                     f"gateway refused {item_id}: HTTP {e.code}") from e
             raise ProviderIndeterminate(

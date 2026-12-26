@@ -114,6 +114,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       }
       if (argv[4] === '/repo/scripts/tmux-send-line.sh') {
         expect(argv.slice(5, 7)).toEqual(['/tmp/t.sock', '%3'])
+        expect(argv[2]).toContain('--refuse-if-pending --only-while true')
         const rc = exits.length ? exits.shift()! : '0'
         typed.push(argv[7])
         if (rc !== '0') return rc === null ? null : `rc=${rc}\n`
@@ -1204,6 +1205,8 @@ test('a task answered in words only is announced again three times and then stay
     }
     expect(h.submitted.length).toBe(sent)
     expect(trailOf(h).filter((l) => l.includes('answered in words only 4 times and still waits')).length).toBe(sent === 4 ? 1 : 0)
+    // The owner hears of the one that is given up, once.
+    expect(bodies(h).filter((b) => b.includes('got no answer')).length).toBe(sent === 4 ? 1 : 0)
   }
 })
 

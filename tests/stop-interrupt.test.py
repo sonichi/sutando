@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -1084,6 +1085,8 @@ class OwnStop(BridgeStop):
         self.halves("task_cancelled", tmux)
         self.assertEqual((self.typed, self.mark()), ([], None))
         self.assertIn("the key was not sent", self.logs[-1])
+        again = self.Tmux()                             # no key went, so the same cancel may try again; after one it may not
+        self.assertEqual([self.cancel(TARGET, again)[0], self.cancel(TARGET, again)[0]], [1, 1])
 
     def resume(self, codes, turn_after=None, answered_after=None, tmux=None):
         """resume() against a sender that exits with `codes` in turn; what it was asked, and its verdict."""
@@ -1111,7 +1114,7 @@ class OwnStop(BridgeStop):
     def test_the_line_goes_through_the_shared_sender_and_never_over_text(self):
         asked, ok, _ = self.resume([0])
         self.assertEqual((asked, ok), ([(f"TASK_FILE: {self.CTL}.txt", "sutando-core", "claude",
-                                         {"socket_path": "/s", "refuse_if_pending": True})], True))
+                                         {"socket_path": "/s", "refuse_if_pending": True, "runner": si._careful})], True))
         asked, ok, _ = self.resume([5, 11, 75, 0])
         self.assertEqual((len(asked), ok), (4, True), "tried again while something is in the way")
         self.assertEqual(self.cleared, [f"TASK_FILE: {TARGET}.txt"], "asked once, for exactly that line")
@@ -1243,6 +1246,43 @@ class RealPane(BridgeStop):
         self.start("task_cancelled")
         self.until(lambda: self.got("taken"))
         self.assertEqual(self.got("taken"), [f"TASK_FILE: {self.CTL}.txt"])
+
+    def types(self, words, first, gap=0.06):
+        """A person at the keyboard, beginning this long after our Escape."""
+        self.until(lambda: self.got("stopped"))
+        time.sleep(first)
+        for ch in words:
+            subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", "=sutando-core:0", "-l", ch], check=True)
+            time.sleep(gap)
+
+    def test_a_person_who_begins_to_type_right_after_our_escape_has_nothing_sent_or_lost(self):
+        for first in (0.0, 0.2, 0.4, 0.6, 0.9):
+            with self.subTest(first=first):
+                self.pane()
+                self.start("task_cancelled")
+                self.types("could you check", first)
+                time.sleep(3)
+                line, taken, there = f"TASK_FILE: {self.CTL}.txt", self.got("taken"), self.screen()
+                self.assertTrue(taken in ([], [line]), taken)
+                self.assertIn("could you check", there)
+                (self.ws / "results" / f"{self.CTL}.txt").write_text("[no-send]")      # its second half gives up
+                time.sleep(0.2)
+                for f in [self.ws / "results" / f"{self.CTL}.txt", self.ws / "state" / "stop-interrupts" / TARGET]:
+                    f.unlink(missing_ok=True)
+
+    def test_the_mods_own_line_goes_into_an_empty_box_only(self):
+        source = (REPO / "src" / "agent" / "claude" / "task-watch-mod" / "hooks" / "register.ts").read_text()
+        command = re.search(r"const GO_ON_SH = '(.*)'\n", source).group(1)
+        for draft, typed, rc in (("", ["TASK_FILE: task-1.txt"], "rc=0"), ("half a sentence", [], "rc=5")):
+            with self.subTest(draft):
+                self.pane(draft=draft)
+                pane = subprocess.run(["tmux", "-S", self.sock, "display-message", "-p", "#{pane_id}"], capture_output=True, text=True).stdout.strip()
+                subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", pane, "Escape"], check=True)
+                self.until(lambda: self.got("stopped"))
+                out = subprocess.run(["bash", "-c", command, "bash", str(REPO / "scripts" / "tmux-send-line.sh"), self.sock, pane,
+                                      "TASK_FILE: task-1.txt"], capture_output=True, text=True, timeout=60).stdout.strip()
+                time.sleep(0.3)
+                self.assertEqual((self.got("taken"), out), (typed, rc))
 
     def test_text_that_stands_in_the_box_after_the_stop_is_left_alone(self):
         self.pane(draft="half a sentence")

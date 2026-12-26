@@ -62,8 +62,8 @@ const WORDS_ONLY_AGAIN = 3
 const QUEUED_LINE_MS = 2_000
 /** How often our line for the person is tried again while something stands in the input box. */
 const GO_ON_AGAIN_MS = 10_000
-// $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
-const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending >/dev/null 2>&1; echo "rc=$?"'
+// Only into an empty box, and Enter only while it holds exactly this line. $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
+const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while true >/dev/null 2>&1; echo "rc=$?"'
 // The sender's exits after which the line may stand in the box or have been sent: never typed a second time.
 const GO_ON_UNSURE = new Set(['9', '10', '125'])
 /** How near to the end of a stopped turn our own Escape must have gone out to be the one that stopped it. */
@@ -222,6 +222,12 @@ export function stuckNotice(n: number, since: number, worker: string, account: b
     `To fix it, ${fix}; the waiting messages then go out in order.`,
     ...(again ? ['Messages that wait for many hours can be closed without an answer.'] : []),
   ].join(' ')
+}
+
+/** The owner's message about one message that turn after turn ended without an answer for; it is not announced again. */
+export function unansweredNotice(times: number, worker: string): string {
+  return `One message got no answer from me: ${sessionName(worker)} took it up ${times} times and wrote down no answer. I'm not trying it again by myself. `
+    + `If you miss an answer from me, please ask me again.`
 }
 
 /** The one line after a stuckNotice, once the session works again. */
@@ -448,7 +454,10 @@ export class TaskWatch {
         const times = answered ? (this.wordsOnly.get(n) ?? 0) + 1 : 0
         if (answered) this.wordsOnly.set(n, times)
         if (times <= WORDS_ONLY_AGAIN) this.takenInVain.add(n)
-        else this.note(`${n} was answered in words only ${times} times and still waits; not announced again`)
+        else {
+          this.note(`${n} was answered in words only ${times} times and still waits; not announced again`)
+          detach(this.tellUnanswered(times))
+        }
       }
       if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
@@ -811,6 +820,18 @@ export class TaskWatch {
 
   toolEnded(agentId?: string): void {
     if (agentId === undefined && this.toolsRunning) this.toolsRunning--
+  }
+
+  /** Once for each message given up; a definite failure is tried again, an unknown outcome is not. */
+  private async tellUnanswered(times: number): Promise<void> {
+    const worker = await this.workerId()
+    const notice: Notice = { name: null }
+    while (!this.stopped) {
+      const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker)))
+      this.note(`the owner notice about a message without an answer: ${end}`)
+      if (end === 'sent' || end === 'unknown') return
+      await this.host.sleep(HOLD_RECHECK_MS)
+    }
   }
 
   private async tellRunningAgain(): Promise<void> {
