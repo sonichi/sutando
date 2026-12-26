@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1160,7 +1161,7 @@ class RealPane(BridgeStop):
         self.sock = str(d / "s")
         self.addCleanup(subprocess.run, ["tmux", "-S", self.sock, "kill-server"], capture_output=True)
         subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "sutando-core", "-x", "90", "-y", "20",
-                        f"exec {sys.executable} {d}/claude.py {d} {self.sock}"], check=True, capture_output=True)
+                        f"exec {shlex.quote(sys.executable)} {d}/claude.py {d} {self.sock}"], check=True, capture_output=True)
         self.d = d
         self.until(lambda: (d / "up").exists())
         self.turn()
