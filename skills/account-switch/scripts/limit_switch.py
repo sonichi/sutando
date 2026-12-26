@@ -168,11 +168,12 @@ def _when(at: float, now: float) -> str:
     return core_quota_notice.reset_from_epoch(at, now)
 
 
-def owner_line(left: str, reset: str, to: str, refused: list) -> str:
+def owner_line(left: str, reset: str, to: str, refused: list, stays: str = "") -> str:
+    """`stays`: that workers are still on the account left (claude_signins.no_way_back)."""
     said = f"{left} hit its usage limit{f' (resets {reset})' if reset else ''}, so I switched to {to}."
     for label in refused:
         said += f" {label}'s saved sign-in no longer works; sign in again to use it."
-    return said
+    return f"{said} {stays}" if stays else said
 
 
 def all_limited_note(rows: list, held: dict, now: float) -> str:
@@ -277,5 +278,6 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         _keep(ws, led, now)
         moves()
         said = reset or (_when(float(reset_at), now) if reset_at else "")
-        told = tell(ws, owner_line(left, said, to["label"], refused), now)
+        stays = signins.no_way_back(left, signins.workers_on(ws, cdir, current), left=True)
+        told = tell(ws, owner_line(left, said, to["label"], refused, stays), now)
         return {"status": SWITCHED, "from": current, "to": to["key"], "refused": len(refused), "told": bool(told)}

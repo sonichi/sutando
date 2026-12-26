@@ -163,6 +163,8 @@ python3 skills/account-switch/scripts/codex_signins.py --workspace WS \
 ```
 
 Each prints one JSON object and never a secret.
+`claude_signins.py save-current` answers `"unsaved": true` when the sign-in in use was not saved, so replacing it loses
+it; its `note` alone does not say so, as it may be about something else.
 
 **A worker's own folder** (`<core folder>-workers/<worker id>`, told by its path) can be the `--config-dir` of
 `claude_signins.py` from `api` 2 on. Give the folder exactly as the worker is started in it: Claude Code names its
@@ -177,6 +179,11 @@ Keychain item by that text. What differs from the core's folder:
 - An API key set for the folder (`apiKeyHelper`) is not taken out; a `switch` says that its sessions keep using it.
 - `sign-out` (a worker's folder only) takes its sign-in out, for a worker that is being removed: otherwise its account
   stays in use there and no other folder can take it. It asks about an account that is not saved in the same way.
+
+When the core leaves an account that a worker is signed in to in a folder of its own, the core can't take it again
+until that worker leaves it. The core's card says so in its question before the switch, also when the switch is already
+approved (that question then approves nothing); an outcome says it when the question could not be shown, and so does the
+line after an automatic switch at a limit. `claude_signins.py switch` does not: read `list --used-by` first.
 
 For every folder, the core's included: `switch` also works when the folder has no sign-in (one that fails leaves it
 without one). A core with none whose settings still name an account is refused: its sessions may read theirs elsewhere. It refuses an account in use in another of these folders, and `forget` refuses one in use in any.

@@ -100,6 +100,10 @@ MOVED = ("The sign-in in use changed while I was checking, so I didn't switch to
 REWORDED = "What I know about these accounts changed since I asked, so I didn't switch to {label}. Nothing changed."
 HELD = ("{label} is in use by {who}, and two copies of one sign-in can end each other, so I didn't switch. "
         "Nothing changed.")
+LEAVES_ONE = "Worker {who} is on {label} too. If I leave it, I can't go back while that worker is on it."
+LEAVES_MORE = "{n} workers are on {label} too. If I leave it, I can't go back while any of them is on it."
+STAYS_ONE = "Worker {who} is still on {label}, so I can't go back to it until that worker leaves it."
+STAYS_MORE = "{n} workers are still on {label}, so I can't go back to it until they all leave it."
 UNSAVED = ("The account in use here, {label}, isn't saved. Save it before switching, or switch without saving it "
            "and sign in again to go back to it. Nothing changed.")
 OUT_UNSAVED = ("The account in use here, {label}, isn't saved, and this is its only copy on this computer. Save it, or "
@@ -300,6 +304,21 @@ def held_by(ws: Path, cdir: Path, key: str) -> str:
     accounts = _index(ws)
     return next((who for who, folder in _folders(cdir).items()
                  if folder != cdir and _key_in(accounts, folder) == key), "")
+
+
+def workers_on(ws: Path, cdir: Optional[Path], key: str) -> list:
+    """The workers signed in to account `key` in folders of their own; [] also when that cannot be read."""
+    try:
+        accounts, folders = _index(ws), _folders(cdir) if cdir and key else {}
+        return [who for who, d in folders.items() if who != CORE and _key_in(accounts, d) == key]
+    except (OSError, KeychainError):
+        return []
+
+
+def no_way_back(label: str, workers: list, left: bool = False) -> str:
+    """What the core's leaving `label` means while `workers` are on it, said before the switch or (`left`) after."""
+    one, more = (STAYS_ONE, STAYS_MORE) if left else (LEAVES_ONE, LEAVES_MORE)
+    return (one if len(workers) == 1 else more).format(who=workers[0][:8], n=len(workers), label=label) if workers else ""
 
 
 def _named(who: str) -> str:
@@ -1416,7 +1435,8 @@ def main(argv: Optional[list] = None) -> int:
         return _out({"ok": True, "current": current_key(cdir), "saved": _listed(ws, cdir, used_by=args.used_by)})
     if args.cmd == "save-current":
         got = save_current(ws, cdir)
-        return _out({"ok": True, **{k: got[k] for k in ("current", "note")}, "saved": _listed(ws, cdir, got["current"])})
+        return _out({"ok": True, **{k: got[k] for k in ("current", "note")}, "unsaved": bool(got["replace"]),
+                     "saved": _listed(ws, cdir, got["current"])})
     if args.cmd == "forget":
         ok, words = forget(ws, cdir, args.key)
         return _out({"ok": ok, "say": words}, 0 if ok else 1)

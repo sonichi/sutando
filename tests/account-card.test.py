@@ -1785,6 +1785,66 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
         self.assertEqual((self.approved(), acc.signins.signin_moves.pairs(self.ws)), (False, []))
 
+    def worker_on(self, acct, oauth, wid="1" * 32):
+        """A worker's own folder, signed in to `acct`."""
+        folder = Path(f"{self.cdir}-workers") / wid
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+        service = acc.signins.keychain_service(str(folder))
+        items = [i for i in self.items() if i["s"] != service]
+        self.keychain.write_text(json.dumps([*items, {"s": service, "a": "me", "p": json.dumps({"claudeAiOauth": oauth})}]))
+
+    LEAVES = "Worker 11111111 is on bob@work.io too. If I leave it, I can't go back while that worker is on it."
+    STAYS = "Worker 11111111 is still on bob@work.io, so I can't go back to it until that worker leaves it."
+
+    def test_leaving_an_account_a_worker_is_on_is_said_first_also_for_an_approved_switch(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        card, event = self.ask()
+        self.assertTrue(card["text"].startswith(f"Switch to alice@example.com · Acme? {self.LEAVES} Your open sessions "),
+                        card["text"])
+        self.assertEqual(self.answer(acc.KEEP_WORDS, event)[1]["say"], acc.CORE_KEPT)
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False))
+        acc.signins.signin_moves.approve_pair(self.ws, *self.PAIR, now=time.time())
+        card, event = self.ask()
+        self.assertEqual(card["text"], (
+            f"Switch to alice@example.com · Acme? {self.LEAVES} Nothing has changed yet. Tap \"Switch\" within 5 "
+            "minutes, or keep the account in use."), "only the way back is new")
+        pairs = acc.signins.signin_moves.pairs(self.ws)
+        rc, out = self.answer(acc.SWITCH_WORDS, event, "$yes2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"), out)
+        self.assertNotIn("Worker", out["say"], "said before; not twice")
+        self.assertEqual(acc.signins.signin_moves.pairs(self.ws), pairs, "and it approved nothing more")
+        ok, words = acc.signins.switch(self.ws, self.cdir, acc.signins.account_digest(ACCT_B))
+        self.assertIs(ok, False, "what the line says is so")
+        self.assertIn("in use by worker 11111111", words)
+
+    def test_a_worker_on_another_account_or_on_the_one_picked_adds_no_line(self):
+        self.both_saved()
+        for acct, oauth in ((dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net"),
+                             dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")), (ACCT_A, OAUTH_A)):
+            self.worker_on(acct, oauth)
+            self.assertNotIn("Worker", self.ask()[0]["text"])
+
+    def test_the_line_is_in_the_outcome_when_the_question_could_not_be_shown(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        with mock.patch.object(acc, "ask_confirm", return_value={"why": "not shown"}):
+            rc, out = self.tap(self.USE, confirm=False, event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        self.assertIn(self.STAYS, out["say"])
+
+    def test_an_account_left_meanwhile_is_not_switched_away_from_on_the_old_answer(self):
+        self.both_saved()
+        self.worker_on(ACCT_B, OAUTH_B)
+        acc.signins.signin_moves.approve_pair(self.ws, *self.PAIR, now=time.time())
+        _, event = self.ask()
+        self.sign_in(dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net"),
+                     dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r"))
+        rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "asked", "carol@example.net"), out)
+        self.assertNotIn("Worker", self.fake.cards()[-1]["text"], "asked again with what is so now")
+
     def rename(self, email, org):
         """The saved sign-in of `email` now names the organisation `org` ("" for none)."""
         sg = acc.signins

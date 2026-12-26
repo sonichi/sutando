@@ -824,14 +824,19 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Option
 def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
     leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
-    it approves nothing new: its pairs are approved already, or cannot be told (an API key in use)."""
-    if api_keys.in_use(cdir):
+    there is nothing to say: no worker stays on the account it leaves, and its pairs are approved already or cannot
+    be told (an API key in use)."""
+    left = signins.current_key(cdir)
+    if not left or left == key:
         return "", {}
-    pairs, left = signins.pairs_drawn(ws, cdir, key), signins.current_key(cdir)
-    if not left or not pairs or all(signins.signin_moves.approved(ws, *pair) for pair in pairs):
-        return "", {}
-    was, to = signins.label_for(ws, left, signins.oauth_account(str(cdir))), signins._index(ws)[key]["label"]
-    return CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else ""), {"left": left, "pairs": pairs}
+    was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
+    words, pairs = signins.no_way_back(was, signins.workers_on(ws, cdir, left)), []
+    drawn = [] if api_keys.in_use(cdir) else signins.pairs_drawn(ws, cdir, key)
+    if drawn and not all(signins.signin_moves.approved(ws, *pair) for pair in drawn):
+        pairs = drawn
+        words = f"{words} " if words else ""
+        words += CONTINUES.format(to=signins._index(ws)[key]["label"], was=was, admins=ADMINS if pairs[0][2] else "")
+    return (words, {"left": left, "pairs": pairs}) if words else ("", {})
 
 
 def confirm_card(label: str, nonce: str, expires_at: float, continues: str = "", lead: str = "") -> tuple:
@@ -1513,6 +1518,8 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
                 audit(ws, headers, audit_key, "asked", t)
                 return _emit({"status": "asked", **asked})
         # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
+        left = "" if read else signins.current_key(cdir)
+        was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
         ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or ())
         if read and ok is False and signins.said_reworded(words):
             lead = signins.REWORDED.format(label=names[key])
@@ -1536,6 +1543,9 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
                               "card_why": posted.get("why", "")})
             return _emit({"status": "say", "say": already_on(names[key])})
         moved = moved if leaving else bool(ok)
+        if ok and left and left != key:
+            stays = signins.no_way_back(was, signins.workers_on(ws, cdir, left), left=True)
+            words += f" {stays}" if stays else ""
         if ok and moved:
             words += WORKERS_FOLLOW if start_moves(ws, popen) is not None else ""
         outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \

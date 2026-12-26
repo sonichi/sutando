@@ -361,6 +361,28 @@ class Held(Folders):
         self.assertEqual((rc, {s["used_by"] for s in out["saved"]}), (0, {None}))
 
 
+class NoWayBack(Folders):
+    def test_only_workers_on_that_account_count_and_several_are_counted(self):
+        self.save(A, "a")
+        self.live(self.core, A, "a")
+        on = lambda: cs.workers_on(self.ws, self.core, KA)  # noqa: E731
+        self.assertEqual((on(), cs.no_way_back("A", on())), ([], ""), "the core itself is no worker")
+        self.live(self.w1, A, "a")
+        self.live(self.w2, B, "b")
+        self.assertEqual(on(), [W1])
+        self.live(self.w2, A, "a")
+        self.assertEqual(on(), [W1, W2])
+        self.assertEqual(cs.no_way_back("A", on()),
+                         "2 workers are on A too. If I leave it, I can't go back while any of them is on it.")
+        self.assertEqual(cs.no_way_back("A", on(), left=True),
+                         "2 workers are still on A, so I can't go back to it until they all leave it.")
+
+    def test_folders_that_cannot_be_read_say_nothing(self):
+        with mock.patch.object(cs, "_folders", side_effect=PermissionError("no")):
+            self.assertEqual(cs.workers_on(self.ws, self.core, KA), [])
+        self.assertEqual(cs.workers_on(self.ws, None, KA), [])
+
+
 class SignOut(Folders):
     def setUp(self):
         super().setUp()

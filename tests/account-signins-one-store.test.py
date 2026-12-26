@@ -398,6 +398,30 @@ class ClaudeImport(ClaudeBase):
                 mock.patch.object(suite.acc, "settled_app_data_dir", return_value=None):
             suite.acc.import_desktop_claude(self.ws)  # no desktop on this computer: nothing to move
 
+    def test_save_current_says_whether_the_sign_in_in_use_was_left_unsaved_apart_from_any_other_note(self):
+        cdir = self.ws / "claude"
+        cdir.mkdir()
+        (cdir / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT_A}))
+        key, service = cs.account_digest(cs._identity(ACCT_A)), cs.keychain_service(str(cdir))
+
+        def saved():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cs.main(["--workspace", str(self.ws), "--config-dir", str(cdir), "save-current"]), 0)
+            got = json.loads(out.getvalue())
+            return got["unsaved"], got["note"]
+
+        cs._keep(self.ws, cs._index(self.ws), key, cs._identity(ACCT_A), oauth("a1"))
+        self.put_item(service, json.dumps({"claudeAiOauth": oauth("a1")}))
+        self.assertEqual(saved(), (False, ""))
+        with mock.patch.object(cs, "reconcile", return_value=["bob@example.com"]):
+            unsaved, note = saved()
+        self.assertFalse(unsaved)
+        self.assertIn("An add of bob@example.com was cut off", note)
+        # A sign-in no saved copy knows, and nobody can be asked whose it is: not saved.
+        self.put_item(service, json.dumps({"claudeAiOauth": oauth("new")}))
+        self.assertEqual(saved(), (True, cs.unsaved_note()))
+
     def test_the_cli_lists_and_imports_as_json(self):
         self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
         cdir = self.ws / "claude"
