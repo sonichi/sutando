@@ -140,7 +140,7 @@ describe('turns that are joined or cut', () => {
 		});
 		assert.deepEqual([texts[0], texts[3], runs], ['HELLO', 'DONE.', 1]);
 		const plain = [turn('user', 'hello'), turn('user', 'open the vault settings')];
-		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false });
+		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false, ran: true });
 	});
 
 	it('are withheld from the first command on when they cannot be cleaned, the agent\'s words kept', () => {
@@ -261,7 +261,7 @@ describe('turns that come one after the other', () => {
 		clean([turn('user', LINES[0])]);
 		for (let i = 0; i < 300; i++) clean([turn('assistant', `line ${i}`)]);
 		assert.equal(most, 201);
-		assert.deepEqual(clean([turn('user', 'hello')]), ['hello'], 'the command is long out of what is kept');
+		assert.ok(clean([turn('user', 'zqone')])[0].startsWith('[vault: '), 'the command is still known');
 	});
 
 	it('hold no value in the conversation log and its database copy', async () => {
@@ -318,7 +318,7 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ['createVoiceTurnLog({', "recorder.transcript.push({ role: role === 'user' ? 'user' : 'sutando', text: said })", '${label}: ${said}\\n', '[${role}] ${said}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
 		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",

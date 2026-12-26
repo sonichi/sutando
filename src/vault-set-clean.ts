@@ -30,7 +30,9 @@ const run = (args: string[], input: string) => execFileSync(requirePython(), [jo
 });
 const runCleaner: Cleaner = (text) => run(['task_body_guard.py', 'clean-vault'], text);
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
-const namesIt = (text: string) => !!text && NAMES_IT.test(plain(text));
+const ASCII = /^[\x00-\x7f]*$/;
+/** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
+const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : /vault/i.test(text.normalize('NFKD')) && NAMES_IT.test(plain(text));
 
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
 	if (!namesIt(text)) return text;
@@ -43,47 +45,93 @@ export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string
 
 /** User items that are the runtime's own markers, not the owner's words. */
 export const NOT_OWNER_WORDS = ['[System:', '[Uploaded file:'];
+/** Without the cleaner the summary waits for this many of the user's turns after the command, no longer. */
+const LONGEST_WAIT = 12;
+type Turn = { role: string; content?: string | null };
 /** Turns withheld once stay so, also when the turn with the command has left the live conversation. */
 const withheldTurns = new WeakMap<object, string>();
+/** Turns that came while the cleaner could not run, with the command before them: hidden until it runs again,
+ *  the command's own note says its wait may go on. A conversation gets one when a summary has dropped the command. */
+const undecided = new WeakMap<object, Turn>();
 
-/** A call's turns, each cleaned on its own, in one run and only when one names the command. The user's turns
- *  after a command without a value are withheld, so give every turn there is and cut or select afterwards. */
+/** A call's turns, each cleaned on its own, in one run and only when one names the command. A turn may hold the value
+ *  of an earlier one: give every turn there is, cut afterwards, and name the live `conversation` they are from. */
 export function cleanVaultTurns(
-	items: ReadonlyArray<{ role: string; content?: string | null }>, clean: TurnsCleaner = runTurns,
-): { texts: string[]; open: boolean; waiting: boolean } {
-	const said = items.map((i) => i.content ?? '');
-	const theirs = items.map((i, n) => i.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
+	items: ReadonlyArray<Turn>, clean: TurnsCleaner = runTurns, conversation: ReadonlyArray<Turn> = items,
+): { texts: string[]; open: boolean; waiting: boolean; ran: boolean } {
+	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
+	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
 	const first = said.findIndex(namesIt);
+	const cut = undecided.has(conversation) ? 0 : items.findIndex((i) => i && undecided.has(i));
+	const command = undecided.get(conversation) ?? undecided.get(items[cut] ?? items);
+	if (items.length && command && undecided.has(command) && (first < 0 || cut < first)) {
+		const held = items.filter((i, n) => theirs[n] && undecided.has(i));
+		const done = cleanVaultTurns([...items.slice(0, cut), command, ...items.slice(cut)], clean);
+		// The turns between are gone, so what was hidden here stays so for good.
+		if (done.ran) held.forEach((i) => { if (!withheldTurns.has(i)) withheldTurns.set(i, WITHHELD); });
+		return { ...done, open: done.ran && done.open, texts: items.map((i, n) => (i && withheldTurns.get(i)) ?? done.texts[n < cut ? n : n + 1]) };
+	}
 	let texts = said;
 	let open = false;
 	let waiting = false;
+	let ran = true;
 	if (first >= 0) {
+		const last = said.findLastIndex(namesIt);
 		try {
 			const done = clean(said.map((text, n) => [theirs[n] ? 'user' : 'other', text]));
 			if (done.texts.length !== said.length || !done.texts.every((t) => typeof t === 'string')) throw new Error('unusable');
 			({ texts, open, waiting } = done);
+			const wasUndecided = undecided.has(items[last]);
+			items.forEach((i, n) => { if (i && n >= first) undecided.delete(i); });
+			if (wasUndecided && waiting) undecided.set(items[last], items[last]);
 			done.withheld.forEach((hidden, n) => { if (hidden) withheldTurns.set(items[n], texts[n]); });
 		} catch {
 			// Which turn holds a value cannot be told: every user's turn from the first command on.
 			texts = said.map((text, n) => (n >= first && (theirs[n] || namesIt(text)) ? WITHHELD : text));
-			open = waiting = true;
+			items.forEach((i, n) => { if (i && n >= first) undecided.set(i, items[last]); });
+			// Only the summary goes on after a while: it is given the hidden texts, and may then drop the command.
+			open = theirs.filter((user, n) => user && n > last).length < LONGEST_WAIT;
+			waiting = true;
+			ran = false;
 		}
 	}
-	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? text), open, waiting };
+	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? (theirs[n] && undecided.has(items[n]) ? WITHHELD : text)), open, waiting, ran };
 }
 
-/** Turns kept at most while a value is waited for, should the wait not end (the cleaning cannot be run). */
+/** `left` is what a summary left of a conversation whose turns were `all`. */
+export function summaryLeft(left: ReadonlyArray<Turn>, all: ReadonlyArray<Turn>): void {
+	const last = all.findLast((i) => i && undecided.has(i));
+	if (last && !left.includes(undecided.get(last)!)) undecided.set(left, undecided.get(last)!);
+}
+
+/** Turns kept at most while a value is waited for, and the command among them, should the wait not end. */
 const MOST_KEPT = 200;
 
-/** Cleans a call's turns as they come: give each new turn once, in order, and get its text. The turns before it
- *  are remembered while a value may still come, also when the live conversation is cleared or reset. */
-export function turnCleaner(clean?: TurnsCleaner): (items: ReadonlyArray<{ role: string; content?: string | null }>) => string[] {
-	let before: Array<{ role: string; content?: string | null }> = [];
-	return (items) => {
+export type Conversation = { readonly items: ReadonlyArray<Turn>; readonly summary?: string | null };
+/** Given each new turn of a call once, in order, it answers their texts. */
+export interface TurnCleaner {
+	(items: ReadonlyArray<Turn>): string[];
+	/** The call is over: start anew, unless the next one goes on with a conversation in which a value may follow. */
+	callOver(conversation: Conversation): void;
+}
+
+/** Cleans a call's turns as they come. The turns before one are remembered while a value may still come, also
+ *  when the live conversation is cleared or reset. */
+export function turnCleaner(clean?: TurnsCleaner): TurnCleaner {
+	let before: Turn[] = [];
+	const next = (items: ReadonlyArray<Turn>) => {
 		if (!items.length) return [];
+		// The usual turn: nothing is waited for and nothing names the command.
+		if (!before.length && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content)))
+			return items.map((i) => (typeof i?.content === 'string' ? withheldTurns.get(i) ?? i.content : ''));
 		const said = [...before, ...items];
 		const { texts, waiting } = cleanVaultTurns(said, clean);
 		before = waiting ? said.slice(-MOST_KEPT) : [];
+		const command = said.slice(0, said.length - before.length).reverse().find((i) => typeof i?.content === 'string' && namesIt(i.content));
+		if (waiting && command && !before.some((i) => typeof i?.content === 'string' && namesIt(i.content))) before[0] = command;
 		return texts.slice(said.length - items.length);
 	};
+	return Object.assign(next, { callOver: ({ items, summary }: Conversation) => {
+		if (!summary && !items.some((i) => before.includes(i) || (typeof i?.content === 'string' && namesIt(i.content)))) before = [];
+	} });
 }

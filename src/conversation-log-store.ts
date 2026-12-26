@@ -7,7 +7,7 @@
  * marker never lands after it.
  */
 import type { ConversationHistoryStore, ConversationItem, SessionRecord, SessionReport, SessionSummary } from 'bodhi-realtime-agent';
-import { turnCleaner } from './vault-set-clean.js';
+import { turnCleaner, type Conversation } from './vault-set-clean.js';
 
 export interface ConversationLogStoreDeps {
 	/** Appends one spoken line (conversation.log + sqlite) without blocking. */
@@ -24,7 +24,7 @@ export const BOUNDARY_WAIT_MS = 1000;
 export class ConversationLogStore implements ConversationHistoryStore {
 	private tail: Promise<void> = Promise.resolve();
 	/** Given every spoken line in order, also one that is not logged: it may hold a part of a vault command. */
-	private readonly cleaned = turnCleaner();
+	private cleaned = turnCleaner();
 	private pending: { reason: string; at: number; timer: ReturnType<typeof setTimeout> } | null = null;
 
 	constructor(private readonly deps: ConversationLogStoreDeps, private readonly boundaryWaitMs = BOUNDARY_WAIT_MS) {}
@@ -44,6 +44,12 @@ export class ConversationLogStore implements ConversationHistoryStore {
 				await this.deps.log(item.role, text, sessionId, new Date(item.timestamp));
 			}
 		});
+	}
+
+	/** The user hung up and did not come back; `conversation` is what the next call goes on with. */
+	callOver(conversation: Conversation): void {
+		const left = { items: conversation.items.slice(), summary: conversation.summary };
+		void this.chain(() => this.cleaned.callOver(left));
 	}
 
 	/** The session ended at this moment: the marker goes after every item said before it. */

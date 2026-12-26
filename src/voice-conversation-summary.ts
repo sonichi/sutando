@@ -6,7 +6,7 @@
  */
 import type { ConversationItem } from 'bodhi-realtime-agent';
 import { resolveCredential } from './credential-resolver.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { cleanVaultTurns, summaryLeft } from './vault-set-clean.js';
 
 /** The part of bodhi's ConversationContext the summarizer uses. */
 export interface SummarizedContext {
@@ -38,7 +38,7 @@ export const SUMMARY_KEEP_RECENT = 10;
  *  `items`, or all. Cleaned over all of them first, since a line may hold the value of a command before it. */
 export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>, keep = Infinity): string {
 	const spoken = items.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim());
-	const cleaned = cleanVaultTurns(spoken).texts;
+	const cleaned = cleanVaultTurns(spoken, undefined, items).texts;
 	const lines = spoken.map((i, n) => `${i.role}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`);
 	return lines.slice(Math.max(0, lines.length - keep)).join('\n');
 }
@@ -57,11 +57,11 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 			const snapshot = ctx.items.slice();
 			const k = snapshot.length - keep;
 			if (k <= 0) return;
-			// The turn a value is still waited for must stay in the conversation until the value has come.
-			if (cleanVaultTurns(snapshot).open) return;
 			running = true;
 			const gen = generation;
 			try {
+				// The turn a value is still waited for must stay in the conversation until the value has come.
+				if (cleanVaultTurns(snapshot).open) return;
 				const text = (await opts.summarize(ctx.summary, snapshot.slice(0, k))).trim();
 				// A clear while the model was summarizing: the summary belongs to a conversation that is gone.
 				if (!text || gen !== generation || ctx.items[0] !== snapshot[0]) return;
@@ -72,6 +72,7 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 				const evicted = before.length - ctx.items.length;
 				const missed = renderItems(before.slice(k, evicted));
 				if (missed) ctx.setSummary(`${text}\n\nThen, verbatim:\n${missed}`);
+				summaryLeft(ctx.items, before);
 				if (evicted > 0) opts.onEvicted?.(evicted);
 				opts.log?.(`[VoiceSummary] summarized ${k} items; ${evicted} dropped from the live context`);
 			} catch (e) {

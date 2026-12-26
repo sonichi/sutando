@@ -326,7 +326,7 @@ export function _spokenTurns(count = 2, provider: VoiceTurnsProvider | null = _v
 	if (!spoken.length && !late) return [];
 	// Cleaned with every turn before them: these may hold the value of a command given in an earlier turn.
 	const said = items.filter((it) => it && typeof it.content === 'string');
-	const { texts } = cleanVaultTurns(late ? [...said, { role: 'user', content: pending }] : said);
+	const { texts } = cleanVaultTurns(late ? [...said, { role: 'user', content: pending }] : said, undefined, items);
 	const words = at.map((i) => texts[said.indexOf(items[i])].trim());
 	if (late) words.push(texts[texts.length - 1]);
 	return words.slice(-count).map(_capUtterance);
