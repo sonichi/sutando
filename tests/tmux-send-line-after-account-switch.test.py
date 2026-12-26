@@ -81,7 +81,8 @@ class AfterAccountSwitch(OnTmux):
         def goes_on(pane, screen):
             pane.pane(draft="continue", **screen)
             pane.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown", "told": True})
-            pane.until(lambda: pane.got().count("\n") >= 3)
+            # One switch that could not read the screen is tried again after RETRY_S, half a minute.
+            pane.until(lambda: pane.got().count("\n") >= 3, within=100)
             pane.assertEqual(pane.got(), "/model\n/model claude-opus-5-5\ncontinue\n",
                              "the menu is read and closed, the free model set, and the refused turn goes on")
             pane.assertEqual(pane.got("answered"), "", "nothing is chosen in a menu")
