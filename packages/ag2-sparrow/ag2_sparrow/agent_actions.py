@@ -5,6 +5,7 @@ relay's own origin only), then each call is one `tools/call` on the endpoint the
 kept on disk and no value of either token reaches an error text."""
 from __future__ import annotations
 
+import email.utils
 import http.client
 import json
 import urllib.error
@@ -18,6 +19,8 @@ REPLY_MAX = 1024 * 1024
 TIMEOUT_S = 3.0
 # The Action needs the tool the host confirms, not the safe one.
 REQUIRES_EXECUTE = "ACTION_REQUIRES_EXECUTE"
+# The server keeps the call and runs it itself once a person approved it there. `details`: its approval.
+HELD = "approval_required"
 # The server does not take this agent's sign-in; only a new one changes that.
 NO_SIGN_IN = "no_sign_in"
 SIGN_IN_REFUSED = ("http_401", "http_403", "UNAUTHORIZED", NO_SIGN_IN)
@@ -73,10 +76,19 @@ def _refused(env: dict) -> bool:
     return any(isinstance(source, dict) and source.get("code") in REFUSALS for source in (env, env.get("error")))
 
 
+def _stamp(headers) -> "Optional[float]":
+    """The server's own time in an answer's Date header."""
+    try:
+        return email.utils.parsedate_to_datetime(headers["Date"]).timestamp()
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
+
 class Client:
     def __init__(self, relay_url: str, secret: str, timeout: float = TIMEOUT_S):
         self._relay, self._secret, self._timeout = relay_url, secret, timeout
         self._url = self._access = ""
+        self.server_time: "Optional[float]" = None      # as the last answer of the endpoint is stamped
 
     def _connect(self) -> None:
         try:
@@ -98,8 +110,10 @@ class Client:
                     "User-Agent": mcp_auth.USER_AGENT})
                 try:
                     with urllib.request.build_opener(mcp_auth._NoRedirect).open(req, timeout=self._timeout) as resp:
+                        self.server_time = _stamp(resp.headers)
                         reply = json.loads(resp.read(REPLY_MAX))
                 except urllib.error.HTTPError as e:
+                    self.server_time = _stamp(e.headers)
                     e.close()
                     status, reply = e.code, None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
@@ -139,6 +153,8 @@ class Client:
 
     @staticmethod
     def _result(action: str, env: dict) -> dict:
+        if env.get("status") == HELD and isinstance(env.get("approval"), dict):
+            raise ActionError(f"{action} waits for the platform's approval", code=HELD, transient=True, details=env["approval"])
         if not isinstance(env.get("result"), dict):
             raise ActionError(f"{action} gave no result", code=_code(env), transient=True)
         return env["result"]
