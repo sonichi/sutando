@@ -836,6 +836,20 @@ class AfterTheYes(World):
                 self.doCleanups()
                 self.setUp()
 
+    def test_after_an_update_that_rewords_the_card_the_text_still_has_to_be_the_cards(self):
+        for change, line in (({}, SAID["send"]), ({"text": "Something else."}, act.OTHER_WORDS), ({"text": TEXT + "\nOne more."}, act.OTHER_WORDS)):
+            with self.subTest(change):
+                self.ask(block("send"))
+                record = self.record()
+                task_hold.write_ask(self.results, TID, {**record, "act": {**record["act"], **change}})
+                self.yes()
+                with mock.patch.object(req, "WORDING", req.WORDING + 1):
+                    self.passes(2)
+                self.assertEqual(len(self.sent_calls), int(not change))
+                self.to_lin(line)
+            self.doCleanups()
+            self.setUp()
+
     def test_after_a_stop_such_a_record_is_not_called_again(self):
         self.ask()
         self.yes()
@@ -1151,6 +1165,58 @@ class TheCard(World):
             self.doCleanups()
             self.setUp()
 
+    NAMES = "I couldn't ask them: the text names somebody with an @, which would notify them, and the card can't show that. Please ask them directly."
+    LINK = "I couldn't ask them: the text holds a link that they would see as other words than its address. Please ask them directly."
+
+    def test_a_short_name_that_the_server_would_notify_gets_no_card(self):
+        """The server mentions a joined member by the short name, or by that name plus `.agent`, also in a `plain` message."""
+        for text in ("@ada please remove the old page", "ask @ada.", "(@ada)", "hi @ADA!", "a\n@ada", "@ada, @lin", "“@ada”", "`x`@ada", "@pat.r", "@ada-", "so: @ada"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                self.assertEqual((got.asked, self.space.asks()), (False, []))
+                self.assertIn(self.NAMES, got.line)
+            self.doCleanups()
+            self.setUp()
+        for text in ("mail pat@a.example or ada+x@b.example", "5 @ 3 euros", "see a.example/@ada", "x@", "@ada/notes@2"):
+            with self.subTest(text):
+                self.assertTrue(self.ask(block("send", text=text)).asked)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_link_that_a_client_shows_as_other_words_gets_no_card(self):
+        for host in ("to.s.space", "to.ag2.space", "to.space", "TO.S.SPACE", "matrix.to"):
+            for text in (f"https://{host}/#/!r:x/$e", f"see {host}/#/!r:x", f"https://{host}", f"https://a@{host}:443/#/x", f"https://{host}./#/x"):
+                with self.subTest(text):
+                    got = self.ask(block("send", text=text))
+                    self.assertEqual((got.asked, self.space.asks()), (False, []))
+                    self.assertIn(self.LINK, got.line)
+                self.doCleanups()
+                self.setUp()
+        for text in ("https://to.space.example/x", "https://goto.s.space/x", "https://s.space/x", "https://into.space", "go to space"):
+            with self.subTest(text):
+                self.assertTrue(self.ask(block("send", text=text)).asked)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_room_whose_name_only_looks_the_same(self):
+        for name in ("\u0422eam", "Te\u0430m", "\u03a4\u0435\u0430m", "\uff34eam", "TEAM", "\u0422\u0415\u0410\u041c"):
+            for topic, asked in (("Sales", True), ("Launch", False)):
+                with self.subTest(name, topic=topic):
+                    self.rooms[TEAM]["topic"] = "Launch"
+                    self.rooms[OTHER] = {"name": name, "topic": topic, "members": {AGENT: "Blue"}}
+                    self.assertEqual(self.ask(block("send")).asked, asked)
+                    if asked:
+                        self.assertIn("Another room has the same name. This one's topic is “Launch”.", self.card()[0][1])
+                self.doCleanups()
+                self.setUp()
+
+    def test_what_looks_the_same_on_a_card(self):
+        for a, b in (("Plan 1", "Plan l"), ("Plan I", "Plan l"), ("O2", "02"), ("Mail", "MAIL"), ("\u0421\u041e\u041d", "COH"), ("\u0391\u0392", "AB"),
+                     ("\u041c\u0418\u0420", "\u043c\u0438\u0440"), ("\u0397\u03a3", "\u03b7\u03c3")):
+            self.assertTrue(owner_target._same(a, b) and owner_target._same(b, a), (a, b))
+        for a, b in (("Mail", "Mall"), ("Plan 1", "Plan 2"), ("\u041c\u0438\u0440", "\u041c\u043e\u0440"), ("Bob", "\u0432ob"), ("Resume", "R\u00e9sum\u00e9"), ("Team", "Teams")):
+            self.assertFalse(owner_target._same(a, b) or owner_target._same(b, a), (a, b))
+
     def test_7_8_the_message_is_shown_as_it_is_sent_or_refused(self):
         for text in (*self.HOSTILE, "@room now", "@Room", "a\u200bb", "a\u2028b", "a\x07", "tab\there", "\U0001f468\u200d\U0001f469", "see matrix.to for it"):
             with self.subTest(text):
@@ -1163,7 +1229,7 @@ class TheCard(World):
                 else:
                     self.assertEqual((self.space.asks(), got.asked), ([], False))
                     unseen = "matrix" not in text and "@" not in text and "](" not in text
-                    self.assertIn("the text holds hidden characters" if unseen else "the text holds a link hidden behind words, or a mention", got.line)
+                    self.assertIn("the text holds hidden characters" if unseen else self.LINK if req._OTHER_WORDS.search(text) else self.NAMES, got.line)
             self.doCleanups()
             self.setUp()
         self.ask(block("send", text="x", why=""))
@@ -1233,7 +1299,7 @@ class TheCard(World):
             with self.subTest(text):
                 got = self.ask(block("send", text=text))
                 self.assertEqual((got.asked, self.space.asks()), (False, []))
-                self.assertIn("a link hidden behind words", got.line)
+                self.assertIn(self.LINK, got.line)
             self.doCleanups()
             self.setUp()
 

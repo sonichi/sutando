@@ -48,6 +48,12 @@ _TWO_LOOKS = frozenset(chr(c) for part in (
     "1F5B1-1F5B2 1F5BC 1F5C2-1F5C4 1F5D1-1F5D3 1F5DC-1F5DE 1F5E1 1F5E3 1F5E8 1F5EF 1F5F3 1F5FA 1F610 1F687 1F68D 1F691 "
     "1F694 1F698 1F6AD 1F6B2 1F6B9-1F6BA 1F6BC 1F6CB 1F6CD-1F6CF 1F6E0-1F6E5 1F6E9 1F6F0 1F6F3"
 ).split() for low, _, high in (part.partition("-"),) for c in range(int(low, 16), int(high or low, 16) + 1))
+# Letters of other alphabets that look like a Latin one, each in the case in which it does.
+_LOOKS = str.maketrans(
+    "АВЕЅІЈКМНОРСТУҮХԌԚԜӀ" "аеѕіјорсухһԁԛԝӏ" "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ" "αικορυϲν" "ՕՏՍԼ" "օսոհց",
+    "ABESIJKMHOPCTYYXGQWI" "aesijopcyxhdqwl" "ABEZHIKMNOPTYX" "aikopucv" "OSUL" "ounhg")
+# Signs that look alike within the Latin ones.
+_STROKES = str.maketrans("I1|0", "lllO")
 _QUOTES = re.compile("[\"“”„‟«»＂]")
 
 
@@ -205,7 +211,9 @@ def _named(text) -> str:
 
 def _same(a: str, b: str) -> bool:
     """Whether two texts, both as the server gave them, look the same on a card."""
-    return shown(a.replace(EMOJI_SIGN, "")).casefold() == shown(b.replace(EMOJI_SIGN, "")).casefold()
+    one, two = (unicodedata.normalize("NFKC", shown(text.replace(EMOJI_SIGN, ""))) for text in (a, b))
+    alike, too = one.translate(_LOOKS), two.translate(_LOOKS)
+    return one.casefold() == two.casefold() or alike.casefold() == too.casefold() or alike.translate(_STROKES) == too.translate(_STROKES)
 
 
 def read_page(call: agent_actions.Client, room: str, kind: str, new_name: str = "") -> Seen:

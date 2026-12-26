@@ -48,7 +48,11 @@ AGAIN_ACT = "You said yes before, but what I do on a yes has changed since. This
 _FIELD = re.compile(r"[ \t]*(do|target|new_name|to|text|why):(.*)", re.DOTALL)
 _SHAPES = {"remove": {"do", "target"}, "rename": {"do", "target", "new_name"}, "send": {"do", "to", "text"}}
 _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
-_MAY_NOTIFY = re.compile(r"\][(:]|@[^\s:@]+:[^\s:]+|matrix\.to|@room\b", re.IGNORECASE)
+# Who a message notifies: the whole room, a full id, and a short name as the server's own pattern finds one (a mail address
+# is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
+_NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@:]|\.[\w\-])", re.IGNORECASE)
+# Links a client shows as other words than their address: Markdown's, and those that lead to a person, a room or a message.
+_OTHER_WORDS = re.compile(r"\][(:]|matrix\.to|(?<![\w.-])to\.(?:space|s\.space|ag2\.space)(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 
@@ -129,8 +133,10 @@ def _plain(text: str) -> None:
     if any(seen(line) != line or line != line.rstrip() for line in text.split("\n")):
         raise owner_question.NotAsked("the text holds hidden characters or spaces at the end of a line, which I can't show them. Joined emojis have such "
                                       "characters, and so do some words in Persian and several Indian languages")
-    if _MAY_NOTIFY.search(text):
-        raise owner_question.NotAsked("the text holds a link hidden behind words, or a mention")
+    if _OTHER_WORDS.search(text):
+        raise owner_question.NotAsked("the text holds a link that they would see as other words than its address")
+    if _NOTIFIES.search(text):
+        raise owner_question.NotAsked("the text names somebody with an @, which would notify them, and the card can't show that")
 
 
 def who_asks(headers: dict, agent: str) -> str:
@@ -195,7 +201,7 @@ def _quoted(text) -> list:
 
 
 def message_on(card: str) -> str:
-    """The text to send, read back from the card's own lines."""
+    """The text to send, read back from the card's own lines. It has to read the cards of an earlier WORDING too."""
     lines = card.partition("\nThe message:\n")[2].split("\n")
     return "\n".join(line[2:] for line in itertools.takewhile(lambda line: line.startswith(">"), lines))
 
@@ -209,8 +215,8 @@ def words(record: dict, facts: dict, now: float) -> dict:
 def as_shown(record: dict) -> bool:
     """Whether the card the owner answered says what `record` holds now. Its words are made anew, so a yes never counts
     for something else than what the card showed."""
-    if record.get("wording") != WORDING:
-        return True         # an update came between; `verdict` still holds the card on the server to the record's words
+    if record.get("wording") != WORDING:        # an update came between: the text of a message still has to be the card's
+        return record["act"]["do"] != "send" or message_on(record["prompt"]) == record["act"]["text"]
     try:
         card = _card(record, record["facts"], record.get("until") or "", record.get("edited") or "")
     except (KeyError, owner_question.NotAsked):
