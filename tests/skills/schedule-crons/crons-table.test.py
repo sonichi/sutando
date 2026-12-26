@@ -188,7 +188,7 @@ class Base(unittest.TestCase):
         self.state = self.tmp / "room.json"
         self.writes_log = self.tmp / "writes.jsonl"
         env = {k: v for k, v in os.environ.items()
-               if k not in access.IDENTITY_VARS and not k.startswith(("CRONS_TABLE_", "CRONS_FAKE_"))}
+               if k not in access.IDENTITY_VARS and not k.startswith(("SUTANDO_", "CRONS_TABLE_", "CRONS_FAKE_"))}
         env.update({"CRONS_FAKE_STATE": str(self.state), "CRONS_FAKE_WRITES": str(self.writes_log)})
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
