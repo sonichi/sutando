@@ -78,11 +78,11 @@ mtime_stamp() {  # mtime_stamp <-1M|+1H>: a `touch -t` stamp that far from now
 }
 
 echo "watch-tasks-stream start lock:"
-N=6; both_ran=0; none_ran=0; one_ran=0
+N=6; both_ran=0; none_ran=0; one_ran=0; unsettled=0
 for round in $(seq 1 $N); do
   WS="$WORK/r$round"; mkdir -p "$WS/tasks" "$WS/state"
   a="$(start "$WS" a)"; b="$(start "$WS" b)"; PIDS+=("$a" "$b")
-  wait_for settled "$WS" "$a" "$b"
+  wait_for settled "$WS" "$a" "$b" || unsettled=$((unsettled+1))
   live=0; alive "$a" && live=$((live+1)); alive "$b" && live=$((live+1))
   sentinels="$(ls "$WS"/state/*.pid 2>/dev/null | wc -l | tr -d ' ')"
   held="$(cat "$WS"/a.out "$WS"/b.out 2>/dev/null | grep -c '^WATCHER_HELD:')"
@@ -92,7 +92,7 @@ for round in $(seq 1 $N); do
   for p in "$a" "$b"; do kill -TERM -- "-$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; done
   sleep 0.3
 done
-check "(a) $N simultaneous pairs: one announcer every time (both ran: $both_ran, none ran: $none_ran)" "$([ "$one_ran" = "$N" ] && echo 0 || echo 1)"
+check "(a) $N simultaneous pairs: one announcer every time (both ran: $both_ran, none ran: $none_ran, never settled: $unsettled)" "$([ "$one_ran" = "$N" ] && [ "$unsettled" = 0 ] && echo 0 || echo 1)"
 
 # (b) A lock dir left by a dead pid is taken over, not waited out. Its mtime is in
 #     the future and the timeout is 600 s, so only the dead-pid rule can free it.
@@ -123,7 +123,7 @@ wait_for test -d "$WS/mv-once"
 # The other taker: replace the dead lock with this test's own live lock.
 /bin/mv "$LOCK" "$LOCK.gone" && rm -rf "$LOCK.gone"; mkdir "$LOCK"; echo $$ > "$LOCK/pid"
 : > "$WS/mv-once.go"
-wait_for polled_after_give_back "$WS/lock.log" "$p"
+wait_for polled_after_give_back "$WS/lock.log" "$p"; check "(b2) the starter is polling the lock it gave back" $? "$(log_of "$WS")"
 grep -E "\.lock -> .*\.dead\.$p \(pid in source: $$\)" "$WS/lock.log" >/dev/null; check "(b2) ...the delayed rename moved the test's LIVE lock" $? "$(log_of "$WS")"
 grep -E "\.dead\.$p -> .*\.lock \(pid in source: $$\)" "$WS/lock.log" >/dev/null; check "(b2) ...and gave it back by rename (a mutant that deletes it fails here)" $? "$(log_of "$WS")"
 [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; check "(b2) ...so the test still holds the lock" $?
@@ -154,11 +154,11 @@ LOCK="$(lock_of "$WS")"
 # The starter judges an OLD pid-less lock (so its "dead pid" is the empty string).
 mkdir -p "$LOCK"; touch -t "$(mtime_stamp -1M)" "$LOCK"
 p="$(SUTANDO_TEST_MV_ONCE="$WS/mv-once" SUTANDO_TEST_LOCK_LOG="$WS/lock.log" start "$WS" j)"; PIDS+=("$p")
-wait_for test -d "$WS/mv-once"
+wait_for test -d "$WS/mv-once"; check "(b4) the starter judged the old lock dead and its rename is held" $?
 # A winner in its pid gap; the future mtime keeps it young however slow the host is.
 /bin/mv "$LOCK" "$LOCK.gone" && rm -rf "$LOCK.gone"; mkdir "$LOCK"; touch -t "$(mtime_stamp +1H)" "$LOCK"
 : > "$WS/mv-once.go"
-wait_for polled_after_give_back "$WS/lock.log" "$p"
+wait_for polled_after_give_back "$WS/lock.log" "$p"; check "(b4) the starter is polling the lock it gave back" $? "$(log_of "$WS")"
 grep -E "\.dead\.$p -> .*\.lock \(pid in source: \)" "$WS/lock.log" >/dev/null; check "(b4) a young pid-less lock moved in the window is given back, not reclaimed" $? "$(log_of "$WS")"
 [ -d "$LOCK" ] && [ -z "$(ls "$WS"/state/*.pid 2>/dev/null)" ] && alive "$p"; check "(b4) ...the lock stands and the starter waits" $?
 rm -rf "$LOCK"
@@ -181,7 +181,7 @@ rm -rf "$LOCK"
 # (d) A covered exit (second start over a stamped holder) leaves no lock behind.
 WS="$WORK/covered"; mkdir -p "$WS/tasks" "$WS/state"
 p="$(start "$WS" e)"; PIDS+=("$p")
-wait_for stamped "$WS" "$p"
+wait_for stamped "$WS" "$p"; check "(d) the first start has stamped" $?
 q="$(start "$WS" f)"; PIDS+=("$q")
 wait_for exited "$q"
 check "(d) a second start over a stamped holder exits 0 as covered" "$(alive "$q" && echo 1 || echo 0)"
