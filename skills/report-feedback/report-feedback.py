@@ -691,7 +691,8 @@ def post_feedback(url: str, payload: dict, token: str, _hops: int = 0,
         if not got.done:
             raise write_outcome.NotDone(got)
         if receipt is not None:
-            receipt["id"] = got.answer.get("id")
+            ref = got.answer.get("id")
+            receipt["id"] = ref if isinstance(ref, str) and ref else None
         return got.status
     except urllib.error.HTTPError as e:
         if e.code not in (301, 302, 307, 308) or _hops >= 1:
