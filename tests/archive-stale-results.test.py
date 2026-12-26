@@ -45,6 +45,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock, patch
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
 fails: list[str] = []
@@ -106,6 +111,51 @@ def _guard_producer_to_reader() -> None:
         if found is not None:
             check("and it is the same answer",
                   found.read_text() == "DURABLE ANSWER")
+
+
+def _windows_checks(arch, results: Path, old: float) -> None:
+    def refusal(code):
+        error = OSError()
+        error.winerror = code
+        return error
+
+    win = Mock()
+    win.CreateFile.side_effect = [17, refusal(32), refusal(33), refusal(2), refusal(3)]
+    paths = [results / f"probe-{i}.txt" for i in range(5)]
+    with patch.dict(sys.modules, _winapi=win), patch.object(sys, "platform", "win32"), \
+            patch.object(arch.subprocess, "run", side_effect=AssertionError):
+        check("only sharing and lock violations count as held", arch.paths_held_open(paths) == set(paths[1:3]))
+        win.CloseHandle.assert_called_once_with(17)
+        check("read existing without sharing", win.CreateFile.call_args.args[1:] ==
+              (win.GENERIC_READ, 0, 0, win.OPEN_EXISTING, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = Path(tmp)
+            candidates = [queue / name for name in ("first.txt", "second.txt")]
+            for path in candidates:
+                path.write_text("complete")
+                os.utime(path, (old, old))
+            win.CreateFile.side_effect = [18, refusal(5)]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                check("an inconclusive check postpones the sweep", arch.sweep(queue) == 0)
+            check("even the first candidate stays", all(p.exists() for p in candidates))
+            check("the refusal is reported", "cannot verify open writers" in err.getvalue())
+
+    if sys.platform != "win32":
+        return
+    import _winapi
+
+    shared = results / "shared-writer.txt"
+    shared.write_text("header")
+    os.utime(shared, (old, old))
+    handle = _winapi.CreateFile(str(shared), _winapi.GENERIC_WRITE, 7, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        check("a writer sharing read, write and delete is detected", arch.paths_held_open([shared]) == {shared})
+        check("the writer's file stays in the queue", arch.sweep(results) == 0 and shared.exists())
+    finally:
+        _winapi.CloseHandle(handle)
+    check("the same file moves after close", arch.sweep(results) == 0 and not shared.exists()
+          and any(results.glob("archive-*/shared-writer.txt")))
 
 
 def main() -> int:
@@ -203,6 +253,13 @@ def main() -> int:
     check("guard is not a blanket no-op — the closed contentful file DID move",
           "proactive-contentful.txt" in archived_names)
 
+    _windows_checks(arch, results, old)
+    if sys.platform != "win32":
+        _lsof_checks(arch, tmp, results, old)
+    return _finish()
+
+
+def _lsof_checks(arch, tmp: Path, results: Path, old: float) -> None:
     # ---- fail-closed: lsof cannot be consulted -----------------------------
     # Runs IN-PROCESS (same reason as the rest of this file: a subprocess would
     # execute the branch but coverage on the parent would never see it). A real
@@ -287,6 +344,8 @@ def main() -> int:
     check("...and shutil.which was restored (no leak into later assertions)",
           arch.shutil.which is real_which)
 
+
+def _finish() -> int:
     # A sweep with NO stale candidates must not consult lsof at all and must
     # still report cleanly. Separate workspace so the files above don't leak in.
     tmp2 = Path(tempfile.mkdtemp(prefix="archiver-nocand-"))

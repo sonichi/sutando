@@ -56,7 +56,31 @@ DRY_RUN = (config_get("DRY_RUN", "") or "").strip().lower() not in ("", "0", "fa
 
 
 class OpenWriterCheckUnavailable(Exception):
-    """`lsof` could not be consulted, so no file can be proven closed."""
+    """The kernel could not confirm which candidates are open."""
+
+
+def _windows_held_open(paths: "list[Path]") -> "set[Path]":
+    """An exclusive read conflicts even with a writer that permits renames."""
+    held = set()
+    try:
+        import _winapi as win
+
+        for path in paths:
+            name = os.path.abspath(path)
+            if not name.startswith(("\\\\?\\", "\\\\.\\")):
+                name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+            try:
+                handle = win.CreateFile(name, win.GENERIC_READ, 0, 0, win.OPEN_EXISTING, 0, 0)
+            except OSError as exc:
+                if exc.winerror in (32, 33):  # sharing or lock violation
+                    held.add(path)
+                elif exc.winerror not in (2, 3):  # missing file or path
+                    raise
+            else:
+                win.CloseHandle(handle)
+    except (ImportError, AttributeError, OSError, ValueError) as exc:
+        raise OpenWriterCheckUnavailable(str(exc)) from exc
+    return held
 
 
 def paths_held_open(paths: "list[Path]") -> "set[Path]":
@@ -78,12 +102,14 @@ def paths_held_open(paths: "list[Path]") -> "set[Path]":
     actually answers "is anyone still writing this?" is the open-descriptor
     table, so ask the kernel instead of guessing from content.
 
-    Batched into ONE lsof call: the flood this script exists to prevent was 142
+    Windows checks sharing per file. Unix batches one lsof call: the flood was 142
     files (post-mortem 2026-04-15), and one subprocess per candidate would turn
     a startup-path sweep into 142 spawns.
     """
     if not paths:
         return set()
+    if sys.platform == "win32":
+        return _windows_held_open(paths)
     lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     try:
         # -F pn = machine-readable field output: `p<pid>` lines then `n<name>`
