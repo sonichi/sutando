@@ -175,6 +175,13 @@ class EveryBridge(unittest.TestCase):
                 for name in chat.BRIDGES:
                     self.nothing_left(name, Message('vault set KEY "zqmy pass"'), ["VAULT-STORE-FAILED"])
 
+    def test_the_folder_all_this_runs_in_never_has_the_mark_in_its_name(self):
+        names = [chat.BOX / f"chat-bridges-{end}" for end in ("ab12zq9_", "zqhunter", "ab12cd34")]
+        with patch.object(chat.tempfile, "mkdtemp", side_effect=lambda prefix: names[0].mkdir() or str(names.pop(0))):
+            box = chat.new_box()
+        self.assertEqual((box.name, [p.name for p in chat.BOX.glob("chat-bridges-*")]), ("chat-bridges-ab12cd34", ["chat-bridges-ab12cd34"]))
+        box.rmdir()
+
     def forget(self):
         for path in chat.STORE.glob("item.*"):
             path.unlink()
