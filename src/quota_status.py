@@ -260,11 +260,13 @@ def hold_end(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_
     resets = [float(w["resets_at"]) for w in (week, fresh) if w and w["used_pct"] > ceiling
               and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L]
     held = bool(resets)
-    # A used-up 5-hour window with its reset ahead explains the refusal: the week holds only when it is itself at 100%.
+    # As the record names a refusal (the most used window still ahead), a 5-hour window more used than the week, with
+    # its reset ahead, explains this one; the week then holds only when it is itself at 100%.
     five = figs.get("five")
-    if held and isinstance(five, (int, float)) and five > L and (figs.get("five_used") or 0) >= 100 and not any(
-            w and w["used_pct"] >= 100 and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L
-            for w in (week, fresh)):
+    weeks = [w for w in (week, fresh) if w]
+    if held and isinstance(five, (int, float)) and five > L and isinstance(figs.get("five_used"), (int, float)) \
+            and figs["five_used"] > max(w["used_pct"] for w in weeks) and not any(
+                w["used_pct"] >= 100 and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L for w in weeks):
         held, resets = False, []
     try:
         R, used_up, freed = _report_view(L, figs, record, now, ceiling, cap_s, held)

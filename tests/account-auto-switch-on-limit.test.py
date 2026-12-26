@@ -1214,25 +1214,41 @@ class NearestReset(Base):
         self.assertEqual((out["status"], out["to"]), (ls.SWITCHED, key("B")))
         self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.CAP, "five hours: no figure of it was readable")
 
-    def test_an_ordinary_five_hour_limit_with_the_week_above_95_is_named_and_held_to_its_five_hour_reset(self):
+    def test_a_five_hour_window_more_used_than_the_week_explains_the_limit_whether_it_read_97_99_or_100(self):
         import quota_record as qr
         import quota_status as qs
         soon = self.L + 1800
-        for week, want_end in ((96.0, soon), (100.0, self.WEEK5)):
-            with self.subTest(week=week):
+        # (week, 5-hour reading, its reset, what holds): the more used window explains the refusal, as main names it.
+        cases = ((96.0, 97.0, soon, soon), (96.0, 99.0, soon, soon), (96.0, 100.0, soon, soon),
+                 (100.0, 99.0, soon, self.WEEK5),          # a week at 100% still holds
+                 (100.0, 100.0, soon, self.WEEK5),
+                 (96.0, 95.0, soon, self.WEEK5),           # the week is the more used: it holds
+                 (96.0, 96.0, soon, self.WEEK5),           # a tie goes to the week, as main's later reset does
+                 (96.0, 99.0, self.L - 400, self.WEEK5))   # a 5-hour reset already over at the refusal explains nothing
+        for week, five_used, five_reset, want_end in cases:
+            with self.subTest(week=week, five=five_used, reset=five_reset - self.L):
                 self.setUp()
                 self.save("A", "B")
-                self._stored("B", week=week, five=soon, five_used=100.0)
+                self._stored("B", week=week, five=five_reset, five_used=five_used)
                 at = self.L + 120
-                held = ls.quota_resets(self.ws, [key("B")], at)[1][key("B")]
+                full = ls.quota_resets(self.ws, [key("B")], at)[1].get(key("B"))
                 rec = qs.record_for_seat(qr.read(qr.quota_path(self.ws)), key("B"))
-                self.assertEqual((held, qs.project(rec, now=at)["resumes_at"]), (want_end, want_end))
+                self.assertEqual((full, qs.project(rec, now=at)["resumes_at"]), (want_end, want_end))
+
+    def test_a_limit_that_names_the_five_hour_reset_is_held_to_it_at_97_too(self):
+        self.save("A", "B")
+        self._stored("A", week=96.0, five=self.L + 1800, five_used=97.0)
+        self.run_limit(now=self.L, reset_at=self.L + 1800)
+        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 1800)
 
     def test_the_list_holds_an_ordinary_five_hour_limit_to_its_reset_too_with_a_single_account(self):
         self.save("A")
-        self._stored("A", week=96.0, five=self.L + 1800, five_used=100.0)
-        self.run_limit(now=self.L)
-        self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 1800)
+        for five_used in (97.0, 99.0, 100.0):
+            self.setUp()
+            self.save("A")
+            self._stored("A", week=96.0, five=self.L + 1800, five_used=five_used)
+            self.run_limit(now=self.L)
+            self.assertEqual(ls.limited(self.ws, self.L + 120)[key("A")], self.L + 1800, five_used)
 
     def test_a_limit_the_week_itself_explains_is_still_held_to_the_weeks_end(self):
         self.save("A", "B")
