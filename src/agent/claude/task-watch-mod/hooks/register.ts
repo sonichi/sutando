@@ -53,6 +53,10 @@ const LIMIT_KIND_RE = /limit/
 const OTHER_ACCOUNT_RE = /\bbelongs to another account\b/i
 // session_account_gate.KIND, as the input monitor writes it when it sees the account question.
 const ACCOUNT_KIND = 'session-account'
+/** A task whose turns only ever answer in words is announced again so many times, then left where it is. */
+const WORDS_ONLY_AGAIN = 3
+/** How near to the end of a stopped turn our own Escape must have gone out to be the one that stopped it. */
+const OWN_STOP_MS = 10_000
 /** How long a Stop may hold tasks before the owner is told, once per hold. */
 export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
@@ -172,6 +176,16 @@ export function holdNotice(n: number): string {
     `${n} new message${n === 1 ? ' is' : 's are'} waiting for me: my core session was stopped at its terminal (Esc or Stop),`,
     'and it takes no new work until someone types there.',
     'To fix it, type anything (for example "go on") into my core terminal; the waiting messages then go out in order.',
+  ].join(' ')
+}
+
+/** The same after an Escape of our own, for a cancelled task, whose next line could not be typed: nobody pressed Stop. */
+export function ownStopNotice(n: number, worker: string): string {
+  const terminal = worker ? "that worker's terminal" : 'my core terminal'
+  return [
+    `${n} new message${n === 1 ? ' is' : 's are'} waiting for me: I stopped a cancelled task myself, and ${sessionName(worker)} takes nothing new until`,
+    'something is typed there. I could not do that, because text, a question or somebody typing is in the way.',
+    `Please look at ${terminal}, send or clear what stands there, and type "go on"; the waiting messages then go out in order.`,
   ].join(' ')
 }
 
@@ -359,10 +373,14 @@ export class TaskWatch {
   private probing = false
   private bounced = false
   private stillNoted = false
+  // The turn that ended last was stopped by our own Escape (noteOwnStop), not by the person.
+  private ownStop = false
   private stuck: Stuck | null = null
   // The owner was told that the session is stuck, and has not heard since that it works again.
   private toldStuck = false
   private takenInVain = new Set<string>()
+  // How often a task's turn ended with words and no tool call; one that failed is not counted, it was never tried.
+  private wordsOnly = new Map<string, number>()
   private toolsRunning = 0
   private turnTools = 0
   private turnBy: string | undefined
@@ -382,6 +400,7 @@ export class TaskWatch {
     if (agentId !== undefined) return
     if (this.paused) this.lift(this.origin)
     this.turnBy = this.origin
+    this.ownStop = false
     this.origin = undefined
     this.turnRunning = true
     this.turnTools = 0
@@ -403,10 +422,16 @@ export class TaskWatch {
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
     if (ours.length && !this.turnTools) {
       // Whatever it said, no tool call means no result file: its task is looked at again after a later turn.
-      for (const n of ours) this.takenInVain.add(n)
+      for (const n of ours) {
+        const times = answered ? (this.wordsOnly.get(n) ?? 0) + 1 : 0
+        if (answered) this.wordsOnly.set(n, times)
+        if (times <= WORDS_ONLY_AGAIN) this.takenInVain.add(n)
+        else this.note(`${n} was answered in words only ${times} times and still waits; not announced again`)
+      }
       if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
     this.turnBy = undefined
+    if (how.reason === 'aborted') detach(this.noteOwnStop())
     this.turnText = ''
     if (this.paused && this.personSpoke) this.lift('composer')
     this.requeueNoticed()
@@ -456,6 +481,39 @@ export class TaskWatch {
     }
     this.probing = true
     this.note(`a main turn not attested as the person's (${origin ?? 'no origin'}): trying the ${n} held task(s) once when it ends`)
+  }
+
+  /**
+   * After a stopped turn: whether stop_interrupt.py pressed Escape for it, by the mark it leaves for this very pane and
+   * tmux server just before the key and confirms just after. One mark is used up by one stopped turn, so the person's own
+   * Stop is never taken for ours. It changes no hold: it says whom the wait comes from (tellOwner).
+   */
+  private async noteOwnStop(): Promise<void> {
+    const ended = await this.host.now()
+    const turns = this.mainTurns
+    const server = (await this.host.run(['printenv', 'TMUX']))?.trim().split(',')[1]
+    const pane = (await this.host.run(['printenv', 'TMUX_PANE']))?.trim()
+    if (!this.ws || !server || !pane?.startsWith('%')) return
+    const file = `${this.ws.replace(/\/+$/, '')}/state/stop-interrupts/own-stop.${server}-${pane.slice(1)}.json`
+    for (let look = 0; look < 3; look++) {
+      if (look) await this.host.sleep(1_000)
+      let mark: { server?: unknown; pane?: unknown; task?: unknown; sent?: unknown; at?: unknown } | null = null
+      try {
+        mark = JSON.parse((await this.host.run(['cat', file])) ?? 'null')
+      } catch {
+        // Half written, or not a mark: looked at again.
+      }
+      if (!mark || mark.server !== server || mark.pane !== pane || typeof mark.at !== 'number') continue
+      if (Math.abs(mark.at * 1000 - ended) > OWN_STOP_MS) return
+      if (mark.sent !== true) continue
+      if ((await this.host.run(['rm', file])) === null) return
+      // The cancelled task is over: it does not come back with what stopped turns left.
+      for (const n of [...this.takenInVain]) if (n.slice(n.lastIndexOf('/') + 1) === `${mark.task}.txt`) this.takenInVain.delete(n)
+      if (this.mainTurns !== turns) return
+      this.ownStop = true
+      this.note('that turn was stopped by our own Escape, for a cancelled task')
+      return
+    }
   }
 
   /** The Stop is over: the person sent input, or a submit entered. */
@@ -528,8 +586,9 @@ export class TaskWatch {
    */
   private async tellOwner(hold: number, notice: Notice): Promise<boolean> {
     let n = 0
+    const worker = await this.workerId()
     // Input that ended the hold meanwhile means no notice, and the count is current.
-    const { end, rc } = await this.publish(notice, () => (this.holding(hold) && (n = this.ann.count()) ? holdNotice(n) : null))
+    const { end, rc } = await this.publish(notice, () => (this.holding(hold) && (n = this.ann.count()) ? (this.ownStop ? ownStopNotice(n, worker) : holdNotice(n)) : null))
     if (end === 'skipped') return !this.holding(hold)
     if (end === 'sent') {
       this.note(`told the owner: ${n} task(s) held behind a Stop${rc === '0' ? '' : ' (published, its directory sync unconfirmed)'}`)

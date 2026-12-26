@@ -1090,6 +1090,7 @@ class Hooks(unittest.TestCase):
                     self.assertEqual(stops, [])
                 elif state in ("claimed", "running"):
                     self.assertEqual(len(stops), 1, "the core is asked to stop the earlier run")
+                    self.assertEqual(self.replaced(stops[0]), "known", "and its stop handler can tell why")
                 else:
                     self.assertEqual(stops, [], "an answered run has nothing to stop")
                 self.assertEqual(self.all_controls(run), [], "nothing ever stops the newer run")
@@ -1299,6 +1300,7 @@ class Hooks(unittest.TestCase):
                 self.assertNotIn(tid, gw._load_pending_acks(), "its pending ack is retired")
                 closed = code in gw.CLOSED_CODES
                 self.assertEqual(len(self.controls(tid)), 0 if closed else 1, "stopped, or withdrawn untaken")
+                self.assertEqual([self.replaced(c) for c in self.controls(tid)], [] if closed else ["maybe"])
                 self.assertEqual((gw.TASKS_DIR / f"{tid}.txt").exists(), not closed)
                 self.assertTrue(gw._deliver_result_payload(tid, tid, "late"))
                 self.assertEqual(fake.posted("/v1/results"), [], "its result is settled, never posted")
@@ -2642,6 +2644,12 @@ class Hooks(unittest.TestCase):
                          "storage back: the core is asked to stop, once")
 
     # ── round 11: one writer per transition, unknown is held, startup order ──
+    def replaced(self, control):
+        """What the agent-activity stop handler reads in this control task (stop_interrupt.replaced)."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "agent-activity" / "scripts"))
+        import stop_interrupt
+        return stop_interrupt.replaced(control.read_text())
+
     def all_controls(self, tid):
         return [p for p in gw.TASKS_DIR.glob("task-ctl-*") if f"stop processing {tid} " in p.read_text()]
 

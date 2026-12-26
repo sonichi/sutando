@@ -14,6 +14,13 @@ turn is finishing that answer, and Claude Code would take the Escape as the pers
 every plugin prompt until someone types. A close with no reason counts as answered (the reply
 landing is what closes a task mid-turn); any other reason, an expiry among them, is escaped as
 before, since fencing its result does not stop the local work. The control task is still read.
+A stop that only ends a run because the server issued a newer run of the same task sends no Escape either:
+the turn is doing that very task. The bridge says so once the newer run exists here; a run that went stale
+is given REPLACED_WAIT_S for its newer run to arrive, since the server may have given it to another computer.
+
+After its own Escape this types the next announcement, the control task's, through the shared sender:
+Claude Code refuses every plugin prompt after an Escape until something is typed. An own-stop mark tells
+the task-watch Mod that this one was no person's; it is confirmed only once the key went out.
 
 The stop is then ruled, from a durable record this skill's hook re-checks at every turn end: once
 the core has answered the control task, a stopped task with no result is CANCELLED, one with a
@@ -41,11 +48,11 @@ import turns
 from activity_bus import ActivityStore, LifecycleTransition, trusted_cancel_target
 from activity_rows import append as append_row
 from activity_rows import task_from_file
-from delivery.pane_gate import AWAIT_HINT, live_tail, turn_status
+from delivery.pane_gate import AWAIT_HINT, deliver, live_tail, turn_status
 from delivery.session_account_gate import shown as account_screen_shown
 from delivery.task_dispatch import has_ready_result, is_wake_turn, worker_holds
 from file_lock import locked_file
-from local_task_protocol import iter_result_candidates, valid_local_task_id
+from local_task_protocol import RUN_SEPARATOR, iter_result_candidates, split_run_id, valid_local_task_id
 from safe_number import finite
 from skill_config import enabled as config_enabled
 from tmux_pane_keys import fence_keys_argv
@@ -58,6 +65,14 @@ SERVER_CLOSED = re.compile(r"^task: CANCEL_INSTRUCTION: stop processing \S+ if s
                            r"\(closed on the server \(task_already_terminal(?:, ([^()\n]*))?\)\)", re.M)
 # The broker's terminal reasons that mean the task was answered; any other one is escaped.
 ANSWERED_REASONS = frozenset({"completed", "complete", "answered", "replied", "succeeded", "done"})
+# The bridge's words for a run a newer one replaces (remote_gateway_bridge._stop_run), and for one the server calls stale
+# (_fence_owes), which comes first: the newer run is then still on its way, here or to another computer.
+REPLACED = re.compile(r"^task: CANCEL_INSTRUCTION: stop processing \S+ if still in flight \((?:(a newer generation of this task "
+                      r"runs as its own run)|stale_execution_generation)\)", re.M)
+REPLACED_WAIT_S = 30.0
+# How long our line is tried again after our own Escape, while something stands in its way.
+RESUME_EVERY_S, RESUME_MAX_S = 10.0, 300.0
+OWN_STOP = "own-stop."
 CONFIRM_POLL_S = 2.0
 CONFIRM_MAX_S = 3600.0
 MARKER_DIR = ("state", "stop-interrupts")
@@ -120,6 +135,38 @@ def closed_as_answered(control_text: str | None) -> bool:
     that names an answer. An expiry, or any reason not listed, is not."""
     m = SERVER_CLOSED.search(control_text or "")
     return bool(m) and (m.group(1) is None or m.group(1).strip().lower() in ANSWERED_REASONS)
+
+
+def replaced(control_text: str | None) -> str:
+    """"known" when the stop only makes room for a newer run that exists here, "maybe" for a run the server calls
+    stale, "" for every other stop."""
+    m = REPLACED.search(control_text or "")
+    return "" if not m else "known" if m.group(1) else "maybe"
+
+
+def newer_run(tasks_dir: Path, target: str) -> str | None:
+    """A later run of the target's task in this inbox, waiting or taken; None without one."""
+    try:
+        base, mine = split_run_id(target)
+        names = [p.name.split(".", 1)[0] for p in tasks_dir.iterdir() if p.name.startswith(base + RUN_SEPARATOR)]
+    except (OSError, ValueError):
+        return None
+    for name in names:
+        try:
+            if split_run_id(name)[0] == base and split_run_id(name)[1] > mine:
+                return name
+        except ValueError:
+            continue
+    return None
+
+
+def wait_for_newer_run(tasks_dir: Path, target: str, *, sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> str | None:
+    deadline = clock() + REPLACED_WAIT_S
+    while True:
+        found = newer_run(tasks_dir, target)
+        if found or clock() >= deadline:
+            return found
+        sleep(1.0)
 
 
 def decide(target: str, *, turn, pane_text: str | None, held_elsewhere: bool = False,
@@ -216,10 +263,60 @@ def _socket(run: Callable) -> str | None:
     return (out.strip() or None) if out else None
 
 
+def _where(sock: str, pane: str, run: Callable) -> "tuple[str, str, str] | None":
+    """(the tmux server's pid, the pane's id, its session's name), as a process in that pane knows them."""
+    out = run(["tmux", "-S", sock, "display-message", "-p", "-t", pane, "#{pid}\t#{pane_id}\t#{session_name}"])
+    parts = (out or "").strip().split("\t")
+    return (parts[0], parts[1], parts[2]) if len(parts) == 3 and re.fullmatch(r"%\d+", parts[1]) else None
+
+
+def mark_path(workspace: Path, where) -> Path:
+    return workspace.joinpath(*MARKER_DIR) / f"{OWN_STOP}{where[0]}-{where[1][1:]}.json"
+
+
+def _mark(workspace: Path, where, target: str, sent: bool) -> None:
+    """Our own Escape for this pane: written before the key, confirmed after it. The Mod uses one up per stopped turn."""
+    f = mark_path(workspace, where)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"server": where[0], "pane": where[1], "task": target, "sent": sent, "at": time.time()}), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def resume(control_id: str, target: str, *, workspace: Path, tasks_dir: Path, sock: str, where, send: Callable = deliver, run: Callable = _run,
+           log: Callable[[str], None] = lambda m: print(m, file=sys.stderr),
+           sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> bool:
+    """After our own Escape: type the control task's announcement, which ends the engine's Stop and starts the next turn.
+    Tried again while something stands in its way; given up once that task is answered or a new turn has begun. A turn
+    stopped before its first output leaves its prompt in the input box: exactly the watcher's own line for the stopped
+    task is taken out of it, once; any other text stays untouched."""
+    deadline, first, cleared = clock() + RESUME_MAX_S, _pane_turn(sock, where[1], run), False
+    while True:
+        if _result_state(workspace, control_id) is not None or _pane_turn(sock, where[1], run) not in (first, None):
+            return True                     # somebody, or something else, went on already
+        try:
+            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True)
+            code, why = out.code, out.message
+            if code == 5 and not cleared:
+                cleared = True
+                if send(f"TASK_FILE: {target}.txt", where[2], "claude", socket_path=sock, clear_own=True).code == 0:
+                    continue
+        except (OSError, subprocess.SubprocessError) as e:
+            code, why = None, type(e).__name__
+        if code == 0:
+            log(f"stop-interrupt: {control_id}: typed as the next message")
+            return True
+        if code in (9, 10, 125) or clock() >= deadline:      # it may stand there, or be sent: never a second one
+            log(f"stop-interrupt: {control_id}: could not be typed after the stop ({why})")
+            return False
+        sleep(RESUME_EVERY_S)
+
+
 def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = _run,
               log: Callable[[str], None] = lambda m: print(m, file=sys.stderr),
-              now: float | None = None, closed_as_answered: bool = False) -> bool:
-    """Decide, send at most one fenced Escape, and log the decision. True when Escape was sent."""
+              now: float | None = None, closed_as_answered: bool = False, replaced_by: str = "",
+              then: "Callable[[str, tuple], None] | None" = None) -> bool:
+    """Decide, send at most one fenced Escape, and log the decision. True when Escape was sent; `then` is called
+    with the socket and the pane once it was. `replaced_by`: the newer run of the same task that ends this one."""
     now = time.time() if now is None else now
     sock = _socket(run)
     if not sock:
@@ -228,7 +325,9 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
     finished = ("it already has its result, or one being written"
                 if _result_state(workspace, target) is not None
                 else "the server closed it as answered (task_already_terminal); the turn is finishing its answer"
-                if closed_as_answered else None)
+                if closed_as_answered
+                else f"a newer run of the same task takes its place ({replaced_by}); the turn goes on with it"
+                if replaced_by else None)
     held = _held_elsewhere(workspace, tasks_dir, target)
     pane = _pane_target(sock, run) if not (finished or held) else None
     pid = _pane_turn(sock, pane, run) if pane else None
@@ -241,8 +340,15 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
         send, why = False, "already interrupted once for this task"
     if send:
         manager, reqs = _tui_requirements(workspace, _session())
+        where = _where(sock, pane, run)
+        if where:
+            _mark(workspace, where, target, False)
         fence = "#{==:#{%s},%s}" % (turns.PANE_OPTION, pid)
         sent = run(fence_keys_argv(sock, pane, fence, "Escape")) is not None
+        if where and sent:
+            _mark(workspace, where, target, True)
+        elif where:
+            mark_path(workspace, where).unlink(missing_ok=True)
         why = why if sent else f"{why}, but the key was not sent (the turn moved on, or tmux failed)"
         send = sent
         if send and reqs:
@@ -250,6 +356,8 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
     line = f"Stop: {'interrupted the running turn' if send else 'left the turn to finish'} ({why})"
     log(f"stop-interrupt: {target}: {line}")
     _log_row(workspace, tasks_dir, target, line, now)
+    if send and where and then:
+        then(sock, where)
     return send
 
 
@@ -386,11 +494,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--work", action="store_true", help="the detached half: interrupt, then rule")
     ap.add_argument("--closed-as-answered", action="store_true",
                     help="set by the first half: the stop is for a task the server closed as answered")
+    ap.add_argument("--replaced", choices=("known", "maybe"), default="",
+                    help="set by the first half: the stop is for a run a newer run of the same task replaces, or may")
     a = ap.parse_args(argv)
     workspace = Path(a.workspace) if a.workspace else resolve_workspace()
     if a.work:
+        control, tasks_dir = Path(a.control_file).stem, Path(a.tasks_dir)
         try:
-            interrupt(a.target, workspace=workspace, tasks_dir=Path(a.tasks_dir), closed_as_answered=a.closed_as_answered)
+            by = "announced by the bridge" if a.replaced == "known" else \
+                wait_for_newer_run(tasks_dir, a.target) or "" if a.replaced else ""
+            interrupt(a.target, workspace=workspace, tasks_dir=tasks_dir, closed_as_answered=a.closed_as_answered, replaced_by=by,
+                      then=lambda sock, where: resume(control, a.target, workspace=workspace, tasks_dir=tasks_dir, sock=sock, where=where))
         except Exception as e:              # advisory: a Stop still completes cooperatively
             print(f"stop-interrupt: {a.target}: skipped ({e})", file=sys.stderr)
         confirm(a.target, workspace=workspace)
@@ -409,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     open_ruling(workspace, a.target, control.stem)
     # Read here, from the file just trusted: the core may archive it before the detached half runs.
-    closed = ["--closed-as-answered"] if closed_as_answered(text) else []
+    closed = ["--closed-as-answered"] if closed_as_answered(text) else ["--replaced", replaced(text)] if replaced(text) else []
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *(argv or sys.argv[1:]), "--work", *closed,
                       "--workspace", str(workspace)], start_new_session=True, stdin=subprocess.DEVNULL)
     return 0

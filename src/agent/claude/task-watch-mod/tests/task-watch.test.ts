@@ -99,7 +99,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
   let rejects = opts.rejectSubmits ?? 0
   const hook = { on: false }
   const refuse = (n: number) => { rejects = n }
-  const state = { screen: opts.screen }
+  const state = { screen: opts.screen, marks: [] as Record<string, unknown>[] }
   const hang = () => opts.hookCallsHang === true && hook.on
   const host: Host = {
     run: async (argv) => {
@@ -109,6 +109,13 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (argv[0] === 'pgrep') {
         const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
         return state.screen === undefined || opts.monitorDead || !new RegExp(argv[2]).test(line) ? null : '4242\n'
+      }
+      if (argv[0] === 'printenv' && argv[1].startsWith('TMUX')) return argv[1] === 'TMUX' ? '/tmp/t.sock,77,0\n' : '%3\n'
+      if (argv[0] === 'rm' || argv[0] === 'cat' && argv[1].includes('/stop-interrupts/')) {
+        expect(argv[1]).toBe(`${ws}/state/stop-interrupts/own-stop.77-3.json`)
+        const mark = state.marks[0]
+        if (argv[0] === 'rm') return state.marks.shift() === undefined ? null : ''
+        return mark === undefined ? null : JSON.stringify({ server: '77', pane: '%3', task: 'task-1', sent: true, at: clock.now() / 1000, ...mark })
       }
       if (argv[0] === 'cat') {
         expect(argv[1].split('/').slice(-1)).toEqual([`core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json`])
@@ -709,6 +716,79 @@ function personResumes(h: ReturnType<typeof setup>) {
   void h.w.flush()
 }
 
+// Our turn on task-1 is stopped before its first tool call; `mark` is what stop_interrupt.py left, if it was that.
+async function stopped(h: ReturnType<typeof setup>, mark?: Record<string, unknown>) {
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  if (mark) h.state.marks.push(mark)
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  await h.clock.advance(4_000)
+  h.children[0].out('TASK_FILE: task-2.txt\nQUEUE: 0 pending after this\n')      // the engine refuses it: a Stop stands
+  await h.clock.advance(2_000)
+}
+
+test('a turn our own Escape stopped: the hold ends with the typed line, and nobody is told that a person pressed Stop', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  await stopped(h, {})
+  expect(h.attempts.length).toBe(1)
+  expect(h.state.marks).toEqual([])
+  // stop_interrupt.py types the control task's line: input the engine takes for the person's, which ends its Stop.
+  await turn(h, 'TASK_FILE: task-ctl-1.txt', true, 'composer')
+  await h.clock.advance(3_600_000)
+  expect(h.submitted.map((s) => taskNames(s))).toEqual([['task-2.txt']])
+  expect(h.publishes).toEqual([])
+})
+
+test('when that line cannot be typed, the owner hears whose stop it was and what is in the way', async () => {
+  const h = setup({ dropSubmits: 1_000, worker: 'w1234567890' })
+  await h.clock.advance(0)
+  await stopped(h, {})
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0][1]).toMatch(/^1 new message is waiting for me: I stopped a cancelled task myself, and my session \(worker w1234567\) takes nothing new/)
+  expect(h.publishes[0][1]).not.toMatch(/Esc|was stopped at its terminal/)
+})
+
+test('a person\'s Stop stays one: without a mark, with one of another time, pane, server or an unsent key, and right after ours', async () => {
+  const cases: (Record<string, unknown> | undefined)[] = [undefined, { at: -11 }, { at: 1_000 }, { pane: '%4' }, { server: '78' }, { sent: false }, { at: 'now' }]
+  for (const mark of cases) {
+    const h = setup({ dropSubmits: 1_000 })
+    await h.clock.advance(0)
+    await stopped(h, mark)
+    await h.clock.advance(3_600_000)
+    expect(h.publishes.length).toBe(1)
+    expect(h.publishes[0][1]).toContain('was stopped at its terminal (Esc or Stop)')
+  }
+  // Ours, then the typed line starts a turn, and the person stops that one: the mark is used up.
+  const h = setup({ dropSubmits: 1_000 })
+  await h.clock.advance(0)
+  await stopped(h, {})
+  h.w.promptSubmitted('composer')
+  h.w.turnStart(undefined, 'TASK_FILE: task-ctl-1.txt')
+  await h.clock.advance(1_000)
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  void h.w.flush()
+  await h.clock.advance(3_600_000)
+  expect(h.publishes.length).toBe(1)
+  expect(h.publishes[0][1]).toContain('was stopped at its terminal (Esc or Stop)')
+})
+
+test('a mark confirmed a moment after the turn ended still counts, and the cancelled task does not come back', async () => {
+  const h = setup({ dropSubmits: 1 })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt\nTASK_FILE: task-9.txt')
+  h.state.marks.push({ sent: false })
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  await h.clock.advance(500)
+  h.state.marks[0].sent = true
+  await h.clock.advance(3_000)
+  expect(h.state.marks).toEqual([])
+  await turn(h, 'go on', true, 'composer')
+  await turn(h, 'go on', true, 'composer')
+  await h.clock.advance(MINUTE)
+  expect(h.submitted.flatMap((s) => taskNames(s))).toEqual(['task-9.txt'])
+})
+
 test('input that ends the hold while the notice is being named publishes no notice', async () => {
   const h = setup({ dropSubmits: 1, nameDelay: 10_000 })
   await holdOne(h)
@@ -912,6 +992,19 @@ test('a turn that gave an answer or that the person stopped is no dead one; an e
     await turn(h, 'go on', true, 'composer')
     await h.clock.advance(HOURS)
     expect(h.submitted.length).toBe(3)
+  }
+})
+
+test('a task answered in words only is announced again three times and then stays; one whose turns fail is not given up', async () => {
+  for (const [opts, sent] of [[{ answer: 'I see nothing to do.', reason: 'completed' }, 4], [{ answer: '', reason: 'error' }, 21]] as const) {
+    const h = setup({ deadTurns: true, ...opts })
+    await holdOne(h)
+    for (let i = 0; i < 20; i++) {
+      await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(MINUTE)
+    }
+    expect(h.submitted.length).toBe(sent)
+    expect(trailOf(h).filter((l) => l.includes('answered in words only 4 times and still waits')).length).toBe(sent === 4 ? 1 : 0)
   }
 })
 
