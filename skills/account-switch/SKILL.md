@@ -107,6 +107,18 @@ marked expired is replaced; a copy with no sign-in or no account that can be tol
 card runs it once per data folder (copies only); the desktop runs it with `--retire`, which leaves in its own
 index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
+**An owner the profile has not confirmed is not remembered.** When the profile gives no answer, or refuses
+the copy's token (as it does an expired sign-in), a desktop copy can only be filed by the identity the desktop
+kept beside it, which can name another organisation on the same email. Beside an account already saved here,
+working or marked expired, such a copy changes nothing: it is not counted as already held, it replaces no
+expired sign-in, nothing is remembered about it, and `--retire` leaves its desktop entry. It is reported in
+`left`. After no answer, with `retry: true` ("… has not been confirmed yet, so it was left for the next
+start"): the next run asks the profile again and files it under its own organisation. After a refusal (401
+or 403), with `retry: false` ("Anthropic didn't accept it, so whose it is can't be confirmed …"): asking again will not change it, the
+usual case being an older, expired copy of an account that is saved and working, so the import can settle.
+With no account of that name saved here, a copy the profile has not confirmed is still added under the kept
+identity, as before.
+
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
 dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
@@ -118,16 +130,62 @@ of a new sign-in) takes it off the record. If the record exists but is not, as a
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
 workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
+A desktop copy that names only part of an account (an email alone, as an older desktop kept it) has another
+key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
+therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read whole or not at all like the
+record), a short hash each of the removed account's id, organisation id and email; it names no account.
+`import-desktop` compares a copy by those parts when its key is not a removed whole account:
+
+- When both name an account id and an organisation id, those decide and the email does not. The same two ids
+  under another email (another spelling, a changed address) are the removed account: counted in `forgotten`
+  when Anthropic's profile names them, held when only the desktop's kept identity does. Ids that differ (the
+  same email in another organisation) are two accounts: the other one is added, and a saved one is never
+  touched. The store key itself is unchanged.
+- A copy that cannot be told from a removed account is **held**: not added, not counted in `forgotten`, and
+  reported in `left` with `retry: true`, so the import is not settled. That is a part copy that agrees with a
+  removed account on every part both name, and any copy, whole ones included, on the email of an account that
+  was removed while only its email was known.
+- A part copy held against a removed whole account is settled once Anthropic's profile says whose it is:
+  counted in `forgotten`, or added.
+- A copy held against an account removed by its email alone is settled only by the owner signing in to that
+  account again, which saves that one account. The removal stays on record (saving an account takes its own
+  key off the record and no other), so other organisations on that email stay held.
+- A removal recorded before the parts were kept has none on record: while one exists, every part copy is held
+  until the profile answers, and a whole copy is held when one of its part forms is a removed key.
+
 ```bash
-python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
+python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
-    list | save-current | switch KEY [--expect KEY] | forget KEY | adopt STAGING
+    list [--used-by] | save-current | switch KEY [--expect KEY] [--unsaved save|leave] | sign-out [--unsaved save|leave] | forget KEY | adopt STAGING
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS import-desktop STORE [--retire]
 python3 skills/account-switch/scripts/codex_signins.py --workspace WS \
     list [--auth-file F] | save-current --auth-file F | forget KEY [--auth-file F] | import-desktop DIR... [--retire]
 ```
 
 Each prints one JSON object and never a secret.
+
+**A worker's own folder** (`<core folder>-workers/<worker id>`, told by its path) can be the `--config-dir` of
+`claude_signins.py` from `api` 2 on. Give the folder exactly as the worker is started in it: Claude Code names its
+Keychain item by that text. What differs from the core's folder:
+
+- `switch` away from an account that is not saved changes nothing and answers `"unsaved": true`. Ask the owner, then
+  repeat it with `--unsaved save` (the account joins the saved list, also when it was removed from it) or
+  `--unsaved leave` (its sign-in is gone from this computer). `save-current` adds no account for such a folder.
+- An account that was signed in again since the worker took it: the later saved copy is never written over with the
+  worker's older one, and `switch` to the same account gives the worker the later one. When the worker's own copy is
+  one no saved copy knows, that takes `--unsaved leave`.
+- An API key set for the folder (`apiKeyHelper`) is not taken out; a `switch` says that its sessions keep using it.
+- `sign-out` (a worker's folder only) takes its sign-in out, for a worker that is being removed: otherwise its account
+  stays in use there and no other folder can take it. It asks about an account that is not saved in the same way.
+
+For every folder, the core's included: `switch` also works when the folder has no sign-in (one that fails leaves it
+without one). A core with none whose settings still name an account is refused: its sessions may read theirs elsewhere. It refuses an account in use in another of these folders, and `forget` refuses one in use in any.
+Putting a new sign-in in use in the core ("Sign in again") is held to the same rule. A worker without a folder of its
+own shares the core's, so it is no second user. `forget` is also refused while the core's folder is not known.
+`list` gives each account's `email` and reads no Keychain item. `list --used-by` reads each folder's to add `used_by`
+(`"core"` and worker ids; null when the workers' folders could not be read; where only a folder's Keychain item could
+not be, the account its settings name).
+A worker's folder that still holds a sign-in counts as using it, whether that worker is running or not.
 
 A **Claude core** (any; "self-run" below means the same) keeps its saved sign-ins in this computer's Keychain
 (`scripts/claude_signins.py`):

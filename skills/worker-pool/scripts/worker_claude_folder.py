@@ -41,6 +41,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from claude_account import worker_folders  # noqa: E402
+
 OWN = (".claude.json", "settings.json")      # kept per worker, never linked
 
 # The only core entries a worker follows: what it works with, never who it is signed in as
@@ -54,8 +57,7 @@ def folder(core: "str | os.PathLike", worker_id: str) -> Path:
     """Where `worker_id`'s own folder is, made or not. A sibling of the core's, never inside it."""
     if not _ID.match(str(worker_id or "")) or ".." in str(worker_id):
         raise ValueError("not a worker id")
-    core = Path(core)
-    return core.with_name(core.name + "-workers") / str(worker_id)
+    return worker_folders(core) / str(worker_id)
 
 
 def _load(path: Path) -> dict:
