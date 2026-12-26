@@ -58,7 +58,10 @@ _ccd_discord.mkdir(parents=True, exist_ok=True)
 REPO = Path(__file__).resolve().parent.parent
 
 os.environ.setdefault("DISCORD_BOT_TOKEN", "test-token-not-real")
-os.environ.setdefault("SUTANDO_WORKSPACE", tempfile.mkdtemp(prefix="sutando-dm-mp-test-ws-"))
+# This suite's own workspace, not the machine's, which a running core writes to all the time. The resolver
+# reads it only in test mode.
+os.environ["SUTANDO_TEST_MODE"] = "1"
+os.environ["SUTANDO_WORKSPACE"] = tempfile.mkdtemp(prefix="sutando-dm-mp-test-ws-")
 
 _channels_env = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "channels" / "discord" / ".env"
 if not _channels_env.exists():
@@ -518,6 +521,11 @@ def main():
 
     global _LIVE_BASELINE
     live_ws = resolve_workspace()
+    assert live_ws == Path(os.environ["SUTANDO_WORKSPACE"]).resolve(), f"not the suite's own workspace: {live_ws}"
+    # Something to change or delete, so an escape shows as more than a new file.
+    for name in ("state/outbox.log", "results/task-1.txt"):
+        (live_ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (live_ws / name).write_text("seeded\n")
     _LIVE_BASELINE = _workspace_fingerprint(live_ws)
 
     with _outbox_redirected():

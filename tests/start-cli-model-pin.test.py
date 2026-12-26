@@ -22,6 +22,8 @@ REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "agent" / "claude" / "cli" / "start-cli.sh"
 # The model-clear logic under test now lives in the shared session-launch helper.
 SESSION_LAUNCH = REPO / "src" / "agent" / "claude" / "cli" / "session-launch.sh"
+# Only a launch that hangs takes this long; one on a busy machine has taken 40 s.
+LAUNCH_LIMIT_S = 180
 
 
 def _isolated_workspace(td: Path) -> str:
@@ -44,7 +46,7 @@ def _launch_argv(model_env: "str | None", core_pick: "str | None" = None, folder
         ws = _isolated_workspace(td)
         if core_pick is not None:
             (Path(ws) / "state" / "core-model").write_text(core_pick + "\n")
-            # Only what resolving the workspace needs (no tmux, which sits in /usr/bin on CI).
+            # Only what resolving the workspace needs.
             for tool in ("python3", "dirname", "uname", "readlink"):
                 found = sys.executable if tool == "python3" else shutil.which(tool)
                 if found:
@@ -63,10 +65,17 @@ def _launch_argv(model_env: "str | None", core_pick: "str | None" = None, folder
         pgrep.write_text("#!/bin/bash\nexit 1\n")
         pgrep.chmod(0o755)
 
+        # The no-tmux fallback is the target, so every system tool but tmux is linked in: on Ubuntu /bin is
+        # /usr/bin and has tmux, on macOS the launcher needs tools of both folders.
+        for tool in (*Path("/bin").iterdir(), *Path("/usr/bin").iterdir()):
+            if tool.name != "tmux" and not os.path.lexists(bind / tool.name):
+                (bind / tool.name).symlink_to(tool)
+        assert shutil.which("tmux", path=str(bind)) is None, "tmux is still on the launcher's PATH"
+
         env = {
-            # /usr/bin excluded intentionally: tmux lives there on Ubuntu CI
-            # and the test targets the no-tmux fallback exec path.
-            "PATH": f"{bind}:/bin",
+            "PATH": str(bind),
+            # Never the machine's own socket, whatever the launcher finds.
+            "SUTANDO_TMUX_SOCKET": str(td / "no-tmux.sock"),
             "HOME": str(td),
             "ARGS_FILE": str(args_file),
             # start-cli.sh stamps <workspace>/state/session-starts.log; without
@@ -81,7 +90,7 @@ def _launch_argv(model_env: "str | None", core_pick: "str | None" = None, folder
 
         subprocess.run(
             ["/bin/bash", str(SCRIPT)],
-            env=env, capture_output=True, text=True, timeout=30,
+            env=env, capture_output=True, text=True, timeout=LAUNCH_LIMIT_S,
         )
         if not args_file.exists():
             return []
@@ -189,7 +198,7 @@ def case_tmux_defaults_clear_both_scopes() -> list[str]:
     return fails
 
 
-def _run_launcher(env: dict, log: Path, timeout: int = 45) -> "tuple[str, bool]":
+def _run_launcher(env: dict, log: Path, timeout: int = LAUNCH_LIMIT_S) -> "tuple[str, bool]":
     """Run start-cli.sh capturing to a FILE, not a pipe. communicate() waits for EOF,
     so any backgrounded descendant inheriting stdout blocks it until timeout."""
     import signal
