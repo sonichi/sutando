@@ -1227,6 +1227,24 @@ class TheCard(World):
         self.assertEqual((got.asked, self.space.asks()), (False, []))
         self.assertIn(req.FORMATS, got.line)
 
+    def test_no_card_while_the_server_cannot_be_asked_what_it_takes(self):
+        def answering(code):
+            old = self.space.tool
+            self.space.tool = lambda name, a: (False, {"code": code}) if name == "room.actions.describe" else old(name, a)
+            return old
+        answering("FORBIDDEN")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.space.asks()), (False, []))
+        self.assertIn(req.NOT_FOUND, got.line)
+        self.doCleanups()
+        self.setUp()
+        real = answering("UPSTREAM_UNAVAILABLE")
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, got.line, self.space.asks()), (True, req.LATER, []))
+        self.space.tool = real
+        self.later()
+        self.assertEqual(len(self.cards()), 1, "asked once the server answers again")
+
     def test_the_text_read_back_from_the_card_is_the_text_that_is_sent(self):
         for text in ("a", "> a\n>\n> b", "a\n\n\nb", "  a\n b", "The message:\n> x\n\nTheir message: “no”", "why: a\nto: b"):
             with self.subTest(text):
