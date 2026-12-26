@@ -275,6 +275,7 @@ describe('turns that come one after the other', () => {
 			await store.drain();
 		};
 		for (const t of CALL) await say(t.role, t.content);
+		for (let i = 0; i < 4; i++) await say('user', 'and call my sister');  // the watch for the first value ends
 		goodbye = true;  // lines that are not logged still count for the wait
 		await say('user', 'vault set');
 		await say('user', 'DB password');
