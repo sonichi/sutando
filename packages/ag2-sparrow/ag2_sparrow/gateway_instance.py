@@ -18,6 +18,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -78,6 +80,28 @@ def gateway_call(gateway_url: str):
         yield
     except Exception as e:  # noqa: BLE001 - re-raised as the same type, scrubbed
         raise scrub_exception(e, gateway_url) from None
+
+
+class SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the host the request was for, over https; any other 3xx is an HTTPError,
+    a failed answer like the rest."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        follow = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # full_url, not req.host: a proxy replaces the latter by its own.
+        asked = urllib.parse.urlsplit(req.full_url).netloc
+        same = follow is not None and follow.type == "https" and _host_port(follow.host) == _host_port(asked)
+        return follow if same else None
+
+
+def _host_port(netloc: "str | None") -> str:
+    return (netloc or "").lower().removesuffix(":443")
+
+
+def urlopen(req: Any, timeout: float):
+    """urllib's urlopen for a request to the gateway: it stays on the gateway's host."""
+    with gateway_call(req.full_url):
+        return urllib.request.build_opener(SameHostRedirects).open(req, timeout=timeout)
 
 
 def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:

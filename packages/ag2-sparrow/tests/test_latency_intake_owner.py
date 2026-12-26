@@ -50,7 +50,7 @@ class TestIntakeOwner(unittest.TestCase):
         self.response = lambda item, proof: {"tasks": [item], poll_owner.FIELD: proof}
         stack.enter_context(patch.object(poll_owner, "_now_ms", side_effect=lambda: self.now))
         stack.enter_context(patch.object(bridge.urllib.request, "build_opener", return_value=self))
-        stack.enter_context(patch.object(bridge.urllib.request, "urlopen", self.open))
+        stack.enter_context(patch.object(bridge.gateway_instance, "urlopen", self.open))
         stack.enter_context(patch.object(bridge, "_log"))
 
     def open(self, request, timeout):

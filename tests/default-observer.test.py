@@ -6,7 +6,6 @@ import pathlib
 import sys
 import tempfile
 import urllib.error
-import urllib.request
 
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
@@ -16,6 +15,7 @@ isolate_os_environ()
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]
                        / "packages" / "ag2-sparrow"))
 
+from ag2_sparrow import gateway_instance  # noqa: E402
 from ag2_sparrow.default_observer import (  # noqa: E402
     OBSERVE_REACTION, ReactObserverHandler, _SEEN_CAP,
 )
@@ -94,7 +94,7 @@ def _react_sender():
 def _handler(net, inner=None, mxid="@me:hs"):
     h = ReactObserverHandler(inner or _Inner(), _react_sender(), mxid,
                              log=lambda *_: None)
-    urllib.request.urlopen, orig = net, urllib.request.urlopen
+    gateway_instance.urlopen, orig = net, gateway_instance.urlopen
     return h, orig
 
 
@@ -106,7 +106,7 @@ def test_reacts_and_stays_transparent():
         out = h.offer(_msg())
         check(h.flush(5), "queued receipt delivered")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(out == ["settled-e1"], "offer() returns inner result unchanged")
     check(inner.offered == [_msg()], "inner handler saw the event")
     check(len(net.calls) == 1, "one react POST fired")
@@ -135,7 +135,7 @@ def test_skips_self_noise_and_dups():
         h.offer(_msg(eid="s5", mid="dup"))                      # redelivery
         check(h.flush(5), "queued receipts delivered")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(len(net.calls) == 1, "self/non-message/missing-id/dup all skipped (1 react)")
     check(len(inner.offered) == 5, "every event still delegated to inner")
 
@@ -146,7 +146,7 @@ def test_no_mxid_never_reacts():
     try:
         h.offer(_msg())
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(net.calls == [], "without agent mxid the receipt stays off")
 
 
@@ -163,7 +163,7 @@ def test_failures_never_break_the_chain():
             out = h.offer(_msg())
             h.flush(5)
         finally:
-            urllib.request.urlopen = orig
+            gateway_instance.urlopen = orig
         check(out == ["settled-e1"] and len(inner.offered) == 1,
               f"{label} swallowed — inner still ran, result intact")
 
@@ -176,7 +176,7 @@ def test_seen_set_is_bounded():
             h.offer(_msg(eid=f"e{i}", mid=f"m{i}"))
         h.flush(10)
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(len(h._seen) <= _SEEN_CAP and len(h._order) <= _SEEN_CAP,
           "seen-set FIFO-bounded at cap")
 
@@ -188,7 +188,7 @@ def test_room_id_fully_escaped():
         h.offer(_msg(room="!a/b:hs"))
         check(h.flush(5), "receipt for slash-room delivered")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(len(net.calls) == 1, "one react POST for slash-room id")
     url = net.calls[0].full_url
     check("%21a%2Fb%3Ahs" in url and "/%21a/b" not in url,
@@ -212,7 +212,7 @@ def test_slow_reaction_never_delays_inner():
         elapsed = _time.monotonic() - t0
         check(h.flush(5), "slow receipt eventually delivered")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(elapsed < 0.1,
           f"offer() returned in {elapsed:.3f}s with 250ms react I/O — drain not delayed")
     check(len(inner.offered) == 1 and len(net.calls) == 1,
@@ -234,7 +234,7 @@ def test_queue_overflow_drops_never_blocks():
     logs = []
     h = ReactObserverHandler(_Inner(), _react_sender(), "@me:hs",
                              log=logs.append, queue_cap=2)
-    urllib.request.urlopen, orig = net, urllib.request.urlopen
+    gateway_instance.urlopen, orig = net, gateway_instance.urlopen
     try:
         t0 = _time.monotonic()
         # worker takes m0 and blocks; m1+m2 fill the 2-slot queue; m3+ drop
@@ -245,7 +245,7 @@ def test_queue_overflow_drops_never_blocks():
         release.set()
         check(h.flush(5), "queue drains after endpoint unblocks")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
     check(elapsed < 1.0, f"6 offers against a wedged endpoint took {elapsed:.3f}s — never blocked")
     check(any("queue full" in m for m in logs), "overflow drop is logged")
     check(len(net.calls) < 6, "overflow receipts dropped, not queued unboundedly")
@@ -301,8 +301,8 @@ def test_unrelated_shared_room_message_gets_no_reaction_by_default():
     with tempfile.TemporaryDirectory() as d:
         m = _load_bridge(pathlib.Path(d))
         net = _Net()
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = net
+        orig = gateway_instance.urlopen
+        gateway_instance.urlopen = net
         try:
             os.environ["SPARROW_EVENTS"] = "1"
             os.environ["AGENT_MXID"] = "@me:hs"
@@ -318,7 +318,7 @@ def test_unrelated_shared_room_message_gets_no_reaction_by_default():
             check(reacts == [],
                   "default: unrelated shared-room message gets NO react POST")
         finally:
-            urllib.request.urlopen = orig
+            gateway_instance.urlopen = orig
             os.environ.pop("SPARROW_EVENTS", None)
             os.environ.pop("AGENT_MXID", None)
 
@@ -329,8 +329,8 @@ def test_opted_in_still_reacts_so_the_default_test_is_not_vacuous():
     with tempfile.TemporaryDirectory() as d:
         m = _load_bridge(pathlib.Path(d))
         net = _Net()
-        orig = urllib.request.urlopen
-        urllib.request.urlopen = net
+        orig = gateway_instance.urlopen
+        gateway_instance.urlopen = net
         try:
             os.environ["SPARROW_EVENTS"] = "1"
             os.environ["AGENT_MXID"] = "@me:hs"
@@ -347,7 +347,7 @@ def test_opted_in_still_reacts_so_the_default_test_is_not_vacuous():
             check(len(reacts) == 1,
                   "opted in: the same message DOES get exactly one react POST")
         finally:
-            urllib.request.urlopen = orig
+            gateway_instance.urlopen = orig
             for k in ("SPARROW_EVENTS", "AGENT_MXID", "SPARROW_OBSERVE_REACT"):
                 os.environ.pop(k, None)
 
@@ -370,7 +370,7 @@ def test_catchup_guard_skips_backlog():
         check(h.flush(5) and len(net.calls) == 2,
               "fresh + ts-less events still react")
     finally:
-        urllib.request.urlopen = orig
+        gateway_instance.urlopen = orig
 
     net2 = _Net()
     h2, orig2 = _handler(net2)
@@ -380,7 +380,7 @@ def test_catchup_guard_skips_backlog():
         check(h2.flush(5) and len(net2.calls) == 1,
               "max_age_s=0 disables the guard (old event reacts)")
     finally:
-        urllib.request.urlopen = orig2
+        gateway_instance.urlopen = orig2
 
 
 def test_bridge_wiring_is_OPT_IN_not_default_on():

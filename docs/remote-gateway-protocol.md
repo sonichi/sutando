@@ -69,6 +69,9 @@ Gateway task results retain the existing recovery, suppression, and retry behavi
 - All requests carry `Authorization: Bearer <REMOTE_TASK_TOKEN>`.
 - Request/response bodies are JSON.
 - The protocol is versioned under the `/v1` path prefix.
+- **Requests stay on the relay's host.** A redirect is followed only to the same host (name and port; a missing port is
+  443) over https. Any other one is the answer itself, a failed one like any 3xx, and its target is never asked. A relay
+  that moves to another host needs a new `REMOTE_TASK_URL`.
 
 ## Endpoints
 

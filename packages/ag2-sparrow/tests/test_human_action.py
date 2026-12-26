@@ -332,15 +332,15 @@ def test_card_poster_posts_once():
         calls.append(json.loads(req.data.decode()))
         return io.BytesIO(json.dumps({"event_id": "$newcard"}).encode())
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = fake_open
+    orig = ha.gateway_instance.urlopen
+    ha.gateway_instance.urlopen = fake_open
     try:
         poster = ha.CardPoster(store, "https://gw", {"Authorization": "Bearer x"},
                                "!room:hs", log=lambda *_: None, include_a2ui=True)
         n1 = poster.sweep()
         n2 = poster.sweep()
     finally:
-        ha.urllib.request.urlopen = orig
+        ha.gateway_instance.urlopen = orig
     check(n1 == 1 and n2 == 0, "poster: one card per action, never re-posted")
     check(calls[0]["op"] == "message" and calls[0]["room_id"] == "!room:hs"
           and "Ship v1" in calls[0]["body"],
@@ -372,13 +372,13 @@ def test_card_poster_default_omits_a2ui_and_sends_ua():
         seen["ua"] = req.headers.get("User-agent")
         return io.BytesIO(json.dumps({"event_id": "$c"}).encode())
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = fake_open
+    orig = ha.gateway_instance.urlopen
+    ha.gateway_instance.urlopen = fake_open
     try:
         ha.CardPoster(store, "https://gw", {"Authorization": "Bearer x"},
                       "!room:hs", log=lambda *_: None).sweep()
     finally:
-        ha.urllib.request.urlopen = orig
+        ha.gateway_instance.urlopen = orig
     check("```a2ui" not in seen["body"] and "Ship v1" in seen["body"],
           "poster default: plain text card, NO a2ui block (client can't render it yet)")
     check(seen["ua"] == "sutando-gateway-client/1.0",
@@ -399,13 +399,13 @@ def test_card_poster_never_resurrects_terminal_action():
         Path(store.dir, rec["action_id"] + ".json").write_text(json.dumps(cur))
         return io.BytesIO(json.dumps({"event_id": "$card-race"}).encode())
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = expire_during_post
+    orig = ha.gateway_instance.urlopen
+    ha.gateway_instance.urlopen = expire_during_post
     try:
         n = ha.CardPoster(store, "https://gw", {}, "!room:hs",
                           log=lambda *_: None).sweep()
     finally:
-        ha.urllib.request.urlopen = orig
+        ha.gateway_instance.urlopen = orig
     got = json.loads(Path(store.dir, rec["action_id"] + ".json").read_text())
     check(n == 0 and got["status"] == "expired",
           "TERMINAL IMMUTABILITY — a mid-POST expiry is never overwritten back to pending")
@@ -419,14 +419,14 @@ def test_card_poster_failure_retries():
     def boom(req, timeout=None):
         raise OSError("gateway down")
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = boom
+    orig = ha.gateway_instance.urlopen
+    ha.gateway_instance.urlopen = boom
     try:
         poster = ha.CardPoster(store, "https://gw", {}, "!room:hs",
                                log=lambda *_: None)
         n = poster.sweep()
     finally:
-        ha.urllib.request.urlopen = orig
+        ha.gateway_instance.urlopen = orig
     got = json.loads(Path(store.dir, rec["action_id"] + ".json").read_text())
     check(n == 0 and not got.get("card_event_id"),
           "poster: failed post leaves the action card-less (retried next sweep)")

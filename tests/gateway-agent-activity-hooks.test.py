@@ -5095,7 +5095,7 @@ class Hooks(unittest.TestCase):
         def urlopen(req, timeout=None):
             seen.update(req.header_items())
             return Resp()
-        with mock.patch.object(gw.urllib.request, "urlopen", side_effect=urlopen):
+        with mock.patch.object(gw.gateway_instance, "urlopen", side_effect=urlopen):
             try:
                 gw._req("POST", "/v1/tasks/task-key/ack", {"id": "task-key"}, operation_id="ack-0123")
             except Exception:  # noqa: BLE001 — only the request it built is under test

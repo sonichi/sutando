@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Requests to the gateway stay on the gateway's host: a redirect is followed there, over https, and nowhere else.
+Real servers on this computer, with an invented token and a certificate made for the run."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
+
+gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
+import ssl  # noqa: E402
+
+from ag2_sparrow import event_channel, gateway_instance, human_action  # noqa: E402
+
+TOKEN = "invented-for-this-test"
+CODES = (301, 302, 303, 307, 308)
+# What urllib follows at all: 307 and 308 would repeat a post, and it repeats none.
+FOLLOWED = {"GET": CODES[:4] + ((308,) if sys.version_info >= (3, 11) else ()), "POST": CODES[:3]}
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, cert=None):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.asked, self.answer = [], None
+        if cert:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert)
+            self.socket = tls.wrap_socket(self.socket, server_side=True)
+        threading.Thread(target=self.serve_forever, args=(0.01,), daemon=True).start()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.asked.append((self.command, self.path))
+        away = self.server.answer if self.path != "/there" else None
+        body = b'{"ok": true}'
+        self.send_response(away[0] if away else 200)
+        if away:
+            self.send_header("Location", away[1])
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+    def log_message(self, *_a):
+        pass
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl for a certificate")
+class RedirectsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        pem, conf = Path(folder.name, "cert.pem"), Path(folder.name, "conf")
+        conf.write_text("[req]\ndistinguished_name=n\nx509_extensions=v\nprompt=no\n[n]\nCN=localhost\n"
+                        "[v]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", str(conf),
+                        "-keyout", str(pem), "-out", str(pem) + ".crt"], check=True, capture_output=True)
+        pem.write_text(pem.read_text() + Path(str(pem) + ".crt").read_text())
+        # No proxy: each request must reach the server it names.
+        env = mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(pem), "no_proxy": "*"})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        cls.gate, cls.other, cls.plain = Server(pem), Server(pem), Server()
+        for server in (cls.gate, cls.other, cls.plain):
+            cls.addClassCleanup(server.server_close)
+            cls.addClassCleanup(server.shutdown)
+        cls.port = cls.gate.server_port
+        cls.url = f"https://localhost:{cls.port}"
+
+    def setUp(self):
+        for name, value in (("URL", self.url), ("TOKEN", TOKEN)):
+            patch = mock.patch.object(gw, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def ask(self, method, deadline, code, to):
+        """(what came of it, the paths the gateway was asked for, what the other servers were asked)."""
+        for server in (self.gate, self.other, self.plain):
+            server.asked.clear()
+        self.gate.answer = (code, to)
+        try:
+            gw._req(method, "/v1/here", {"n": 1} if method == "POST" else None, timeout=5,
+                    deadline=time.monotonic() + 5 if deadline else None)
+            came = "answered"
+        except urllib.error.HTTPError as e:
+            came = e.code
+        return came, [path for _m, path in self.gate.asked], self.other.asked + self.plain.asked
+
+    def each(self):
+        for method in ("GET", "POST"):
+            for deadline in (False, True):
+                for code in CODES:
+                    yield method, deadline, code
+
+    def test_a_redirect_on_the_same_host_over_https_is_followed(self):
+        for to in ("/there", f"{self.url}/there", f"https://LOCALHOST:{self.port}/there"):
+            for method, deadline, code in self.each():
+                with self.subTest(to=to, method=method, deadline=deadline, code=code):
+                    want = (("answered", ["/v1/here", "/there"], []) if code in FOLLOWED[method]
+                            else (code, ["/v1/here"], []))
+                    self.assertEqual(self.ask(method, deadline, code, to), want)
+
+    def test_a_redirect_to_anywhere_else_is_a_failed_answer_and_nobody_is_asked(self):
+        for to in (f"https://localhost:{self.other.server_port}/there", f"https://127.0.0.1:{self.port}/there",
+                   f"//127.0.0.1:{self.other.server_port}/there", f"http://localhost:{self.plain.server_port}/there",
+                   f"http://localhost:{self.port}/there", f"https://localhost@127.0.0.1:{self.other.server_port}/there",
+                   f"https://name@localhost:{self.port}/there"):
+            for method, deadline, code in self.each():
+                with self.subTest(to=to, method=method, deadline=deadline, code=code):
+                    self.assertEqual(self.ask(method, deadline, code, to), (code, ["/v1/here"], []))
+
+    def test_a_loop_ends_as_a_failed_answer(self):
+        for method, deadline, _code in self.each():
+            with self.subTest(method=method, deadline=deadline):
+                came, asked, others = self.ask(method, deadline, 302, "/v1/here")
+                self.assertEqual((came, others), (302, []))
+                self.assertLess(len(asked), 12)
+
+    def test_the_clients_other_calls_keep_to_the_same_rule(self):
+        base, sign_in, log = self.url, {"Authorization": f"Bearer {TOKEN}"}, []
+        inbox, store = mock.Mock(), mock.Mock()
+        inbox.durable_cursor.return_value = None
+        store.pending.return_value = [{"action_id": "a", "questions": [{"question": "?"}]}]
+        stream = event_channel.EventChannel(inbox, base, sign_in, log=log.append)
+        cards = human_action.CardPoster(store, base, sign_in, "!room:example.org", log=log.append)
+        lane = {"_lane_mcp_url": lambda: f"{base}/v1/here", "_agent_access_token": lambda refresh=False: TOKEN,
+                "_provision_base": lambda: base, "_reenroll_identity": lambda: "@agent:example.org",
+                "REENROLL_ENABLED": True, "_log": log.append,
+                "_reenroll_state": {"code": None, "last_attempt_at": None}}
+
+        def tool():
+            with self.assertRaises(urllib.error.HTTPError):
+                gw._mcp_tool("a.tool", {})
+
+        self.gate.answer = (302, f"https://localhost:{self.other.server_port}/there")
+        with mock.patch.multiple(gw, **lane):
+            for name, call in (("stream", stream._consume_once), ("cards", cards.sweep), ("tool", tool),
+                               ("sign-in", gw._reenroll_claim)):
+                with self.subTest(name):
+                    self.gate.asked.clear()
+                    self.other.asked.clear()
+                    call()
+                    self.assertEqual((len(self.gate.asked), self.other.asked), (1, []))
+
+    def test_the_host_is_the_one_asked_for_also_behind_a_proxy(self):
+        def follow(asked, to):
+            req = urllib.request.Request(asked)
+            req.set_proxy("proxy.example.org:8080", "https")
+            got = gateway_instance.SameHostRedirects().redirect_request(req, None, 302, "", {}, to)
+            return got and got.full_url
+
+        here = "https://gateway.example.org"
+        self.assertEqual(follow(here + "/a", here + ":443/b"), here + ":443/b")
+        self.assertEqual(follow("http://gateway.example.org/a", here + "/b"), here + "/b")
+        self.assertIsNone(follow(here + "/a", "https://proxy.example.org:8080/b"))
+
+
+if __name__ == "__main__":
+    unittest.main()

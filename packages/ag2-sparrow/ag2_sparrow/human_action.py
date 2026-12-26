@@ -278,7 +278,7 @@ class CardPoster:
                         self._url + "/v1/room", data=body,
                         headers={**self._headers, "Content-Type": "application/json"},
                         method="POST")
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with gateway_instance.urlopen(req, timeout=15) as resp:
                         reply = json.loads(resp.read().decode() or "{}")
             except Exception as e:  # noqa: BLE001 — best-effort, retry next sweep
                 self._log(f"human-action: card post failed (will retry): {diagnostics.describe(e)}")
