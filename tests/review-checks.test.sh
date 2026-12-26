@@ -237,6 +237,13 @@ waits "a stdin that never closes ends in usage"      2 "Usage:"  never    --wait
 waits "--allow-empty does not make that a pass"      2 "Usage:"  never    --wait 1 --allow-empty
 waits "a terminal as stdin: usage at once"           2 "Usage:"  terminal
 waits "a diff that takes a moment is still scanned"  0 ""        slow     --wait 15
+# Closed by an inner shell: perl itself would open /dev/null in its place.
+perl -e 'alarm 20; exec @ARGV' bash -c 'exec bash "$0" <&-' "$RUNNER" >"$TMPD/closed.out" 2>"$TMPD/closed.err"; _rc=$?
+if [ "$_rc" = 2 ] && [ ! -s "$TMPD/closed.out" ] && grep -q "stdin is closed" "$TMPD/closed.err"; then
+    echo "ok   a closed stdin: usage at once"; pass=$((pass+1))
+else
+    echo "FAIL a closed stdin: rc=$_rc (142 = still waiting), want 2: $(head -1 "$TMPD/closed.err")"; fail=$((fail+1))
+fi
 for _w in 0 -1 soon; do
     printf '' | bash "$RUNNER" --wait "$_w" >/dev/null 2>&1; _rc=$?
     if [ "$_rc" = 2 ]; then echo "ok   --wait $_w refused"; pass=$((pass+1))
