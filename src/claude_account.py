@@ -100,6 +100,24 @@ def core_config_dir() -> Optional[str]:
         return None
 
 
+WORKERS = "-workers"  # a worker's own config dir is `<the core's>-workers/<worker id>`
+
+
+def worker_folders(core: "str | os.PathLike") -> Path:
+    """The folder that holds the config dirs of the workers of the core running under `core`."""
+    core = Path(core)
+    return core.with_name(core.name + WORKERS)
+
+
+def core_folder_of(config_dir: "str | os.PathLike") -> Optional[Path]:
+    """The core's config dir that the worker's own `config_dir` belongs to; None when it is no such dir."""
+    beside = Path(config_dir).parent
+    if not beside.name.endswith(WORKERS) or beside.name == WORKERS:
+        return None
+    core = beside.with_name(beside.name[:-len(WORKERS)])
+    return core if core.is_dir() else None
+
+
 def is_identified(key: Optional[str]) -> bool:
     """A key from `account_key` that names a signed-in account (a fingerprint), not a directory."""
     return bool(key) and key != "unscoped" and not key.startswith("dir-")

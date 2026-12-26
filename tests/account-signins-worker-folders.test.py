@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""A worker's own Claude folder and the core's saved sign-ins (skills/account-switch/scripts/claude_signins.py).
+
+- A worker folder with no sign-in takes a saved account; a failed switch leaves no sign-in and no name there.
+- An account a worker leaves joins the saved list only on the owner's "save", also when it was removed before;
+  a listed one has its copy renewed as for the core.
+- An account in use in one folder is not put in another, whichever side asks; another organisation is allowed.
+- An account in use in a worker's folder is not forgotten until the worker has left it.
+- `sign_out` frees a removed worker's account, asking first when that is its only copy; a signed-out core can switch.
+- A later sign-in saved for an account is never written over with a worker's older one, and reaches that worker.
+- `list` names each account's email and who uses it, with no secret; the version says this engine can.
+
+Fakes: `security` on PATH, the profile endpoint. No network, no real Keychain.
+
+Run: python3 tests/account-signins-worker-folders.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import contextlib
+import importlib.util
+import io
+import json
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("one_store_suite", ROOT / "tests" / "account-signins-one-store.test.py")
+one = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(one)
+cs = one.cs
+
+A, A2, B = one.ACCT_A, one.ACCT_A2, one.ACCT_B
+KA, KA2, KB = (cs.account_digest(x) for x in (A, A2, B))
+W1, W2 = "1" * 32, "2" * 32
+
+
+def signin(tag):
+    return dict(one.oauth(tag), expiresAt=int(time.time() * 1000) + 3_600_000)
+
+
+class Folders(one.ClaudeBase):
+    def setUp(self):
+        super().setUp()
+        self.core = self.app / "claude-core"
+        self.w1, self.w2 = (self.app / "claude-core-workers" / w for w in (W1, W2))
+        for d in (self.core, self.w1, self.w2):
+            d.mkdir(parents=True)
+            (d / ".claude.json").write_text(json.dumps({"theme": "dark"}))
+        self.posted = mock.patch.object(cs, "_token_post", side_effect=AssertionError("no refresh expected"))
+        self.posted.start()
+        self.addCleanup(self.posted.stop)
+
+    def save(self, acct, tag):
+        cs._keep(self.ws, cs._index(self.ws), cs.account_digest(acct), cs._identity(acct), signin(tag))
+
+    def live(self, folder, acct, tag):
+        self.put_item(cs.keychain_service(str(folder)), json.dumps({"claudeAiOauth": signin(tag), "mcpOAuth": {"s": 1}}))
+        (folder / ".claude.json").write_text(json.dumps({"theme": "dark", "oauthAccount": acct}))
+
+    def token(self, folder):
+        got = [i["p"] for i in self.items() if i["s"] == cs.keychain_service(str(folder))]
+        return json.loads(got[0])["claudeAiOauth"]["accessToken"] if got else None
+
+    def state(self):
+        """Everything a refused switch must leave alone, the saved copies' last-used times included."""
+        files = [f for f in [*self.app.rglob("*"), *self.ws.rglob("*")] if f.is_file() and f.suffix != ".lock"]
+        return sorted(map(json.dumps, self.items())), {str(f): f.read_bytes() for f in files}
+
+    def refused(self, call):
+        before = self.state()
+        ok, words = call()
+        self.assertIs(ok, False, words)
+        self.assertEqual(self.state(), before, "a refusal changes nothing")
+        return words
+
+    def cli(self, folder, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cs.main(["--workspace", str(self.ws), "--config-dir", str(folder), *argv])
+        self.assertNotIn("tok-SECRET-", out.getvalue())
+        return rc, json.loads(out.getvalue())
+
+
+class FirstAccount(Folders):
+    def test_a_folder_with_no_sign_in_takes_a_saved_account(self):
+        self.save(A, "a")
+        ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertIs(ok, True, words)
+        self.assertNotIn("wasn't saved", words, "there was no sign-in to leave")
+        self.assertEqual(self.token(self.w1), signin("a")["accessToken"])
+        self.assertEqual(json.loads((self.w1 / ".claude.json").read_text()), {"theme": "dark", "oauthAccount": A})
+        self.assertIsNone(self.token(self.core))
+
+    def test_a_failed_write_leaves_no_sign_in_and_no_name(self):
+        self.save(A, "a")
+        real, service = cs._write, cs.keychain_service(str(self.w1))
+
+        def written_then_unconfirmed(where, *args):
+            real(where, *args)
+            if where == service:
+                raise cs.KeychainError("it did not read back")
+
+        with mock.patch.object(cs, "_write", side_effect=written_then_unconfirmed):
+            words = self.refused(lambda: cs.switch(self.ws, self.w1, KA))
+        self.assertTrue(cs.left_unchanged(False, words), words)
+
+    def test_a_settings_write_that_failed_before_its_rename_is_undone(self):
+        self.save(A, "a")
+        with mock.patch.object(cs, "_put_identity", side_effect=OSError("no")):
+            words = self.refused(lambda: cs.switch(self.ws, self.w1, KA))
+        self.assertTrue(cs.left_unchanged(False, words), words)
+
+    def test_the_core_signed_out_takes_a_saved_account_again(self):
+        self.save(B, "b")
+        (self.core / ".claude.json").write_text("{}")
+        ok, words = cs.switch(self.ws, self.core, KB)
+        self.assertIs(ok, True, words)
+        self.assertNotIn("wasn't saved", words)
+        self.assertEqual(self.token(self.core), signin("b")["accessToken"])
+
+    def test_a_core_that_names_an_account_with_no_item_may_read_its_sign_in_elsewhere(self):
+        self.save(B, "b")
+        (self.core / ".claude.json").write_text(json.dumps({"oauthAccount": A}))
+        self.assertIn("may not read one there", self.refused(lambda: cs.switch(self.ws, self.core, KB)))
+
+    def test_a_refusal_names_no_account_kept_where_there_was_none(self):
+        cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), dict(signin("a"), expiresAt=1))
+        for posted in ({"side_effect": OSError("no")}, {"return_value": (400, b'{"error":"invalid_grant"}')}):
+            with mock.patch.object(cs, "_token_post", **posted):
+                ok, words = cs.switch(self.ws, self.w1, KA)
+            self.assertIs(ok, False)
+            self.assertNotIn("kept the account", words)
+            self.assertTrue(cs.left_unchanged(ok, words), words)
+        (self.w1 / cs.CREDENTIALS_FILE).write_text("{}")
+        self.assertIn("This worker's folder", self.refused(lambda: cs.switch(self.ws, self.w1, KA)))
+
+    def test_an_undo_leaves_a_login_made_meanwhile(self):
+        self.save(A, "a")
+        real, service = cs._write, cs.keychain_service(str(self.w1))
+
+        def then_a_login(where, *args):
+            real(where, *args)
+            if where == service:
+                self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != service]))
+                self.live(self.w1, B, "b-login")
+                raise cs.KeychainError("it did not read back")
+
+        with mock.patch.object(cs, "_write", side_effect=then_a_login):
+            ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertIs(ok, False)
+        self.assertEqual(self.token(self.w1), signin("b-login")["accessToken"])
+        self.assertFalse(cs.left_unchanged(ok, words), words)
+
+    def test_an_api_key_set_for_the_folder_is_said(self):
+        self.save(A, "a")
+        (self.w1 / "settings.json").write_text(json.dumps({"apiKeyHelper": "x"}))
+        ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertIs(ok, True, words)
+        self.assertIn("API key", words)
+        self.assertNotIn(cs.ADOPT, words)
+
+
+class SignedInAgain(Folders):
+    """The worker holds B's old sign-in; the owner has signed B in again since."""
+
+    def setUp(self):
+        super().setUp()
+        self.save(A, "a")
+        self.save(B, "b-old")
+        self.live(self.w1, B, "b-old")
+        staging = self.app / "staging"
+        staging.mkdir()
+        self.live(staging, B, "b-new")
+        cs.adopt(self.ws, staging, self.core)
+
+    def saved_b(self):
+        return json.loads(self.read_saved(KB))["accessToken"]
+
+    def test_the_worker_gets_the_new_one_by_picking_the_account(self):
+        ok, words = cs.switch(self.ws, self.w1, KB)
+        self.assertIs(ok, True, words)
+        self.assertNotIn("wasn't saved", words)
+        self.assertEqual((self.saved_b(), self.token(self.w1)), (signin("b-new")["accessToken"],) * 2)
+        self.assertIsNone(cs.switch(self.ws, self.w1, KB)[0], "and then it is on it")
+
+    def test_leaving_reading_and_signing_out_keep_the_new_one(self):
+        for go in (lambda: cs.save_current(self.ws, self.w1), lambda: cs.switch(self.ws, self.w1, KA),
+                   lambda: cs.sign_out(self.ws, self.w1)):
+            self.live(self.w1, B, "b-old")
+            go()
+            self.assertEqual(self.saved_b(), signin("b-new")["accessToken"])
+
+    def test_a_sign_in_the_worker_renewed_itself_is_kept_not_replaced(self):
+        self.live(self.w1, B, "b-rotated")
+        self.answers[signin("b-rotated")["accessToken"]] = B
+        self.assertIsNone(cs.switch(self.ws, self.w1, KB)[0])
+        self.assertEqual((self.saved_b(), self.token(self.w1)), (signin("b-rotated")["accessToken"],) * 2)
+
+    def test_one_no_saved_copy_knows_is_replaced_only_on_the_owners_word(self):
+        self.live(self.w1, B, "b-dead-unknown")
+        self.assertIsNone(cs.switch(self.ws, self.w1, KB)[0])
+        self.assertEqual(self.token(self.w1), signin("b-dead-unknown")["accessToken"])
+        self.assertIs(cs.switch(self.ws, self.w1, KB, unsaved="leave")[0], True)
+        self.assertEqual((self.saved_b(), self.token(self.w1)), (signin("b-new")["accessToken"],) * 2)
+
+
+class Leaving(Folders):
+    def setUp(self):
+        super().setUp()
+        self.save(A, "a")
+        self.live(self.w1, B, "b")
+
+    def test_an_unsaved_account_is_asked_about_and_each_answer_does_what_it_says(self):
+        words = self.refused(lambda: cs.switch(self.ws, self.w1, KA))
+        self.assertTrue(cs.said_unsaved(words) and cs.left_unchanged(False, words), words)
+        self.assertIn("bob@work.io", words)
+        rc, out = self.cli(self.w1, "switch", KA)
+        self.assertEqual((rc, out["ok"], out["unsaved"], out["unchanged"]), (1, False, True, True))
+
+        rc, out = self.cli(self.w1, "switch", KA, "--unsaved", "leave")
+        self.assertEqual((rc, out["ok"], out["unsaved"]), (0, True, False))
+        self.assertIn("wasn't saved", out["say"])
+        self.assertEqual(set(cs._index(self.ws)), {KA})
+        self.assertEqual(self.token(self.w1), signin("a")["accessToken"])
+
+    def test_save_adds_it_to_the_list_and_then_switches(self):
+        ok, words = cs.switch(self.ws, self.w1, KA, unsaved="save")
+        self.assertIs(ok, True, words)
+        self.assertEqual(set(cs._index(self.ws)), {KA, KB})
+        self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], signin("b")["accessToken"])
+
+    def test_a_removed_account_comes_back_only_on_save(self):
+        self.save(B, "b")
+        (self.w1 / ".claude.json").write_text("{}")
+        self.put_item(cs.keychain_service(str(self.w1)), "{}")
+        self.assertIs(cs.forget(self.ws, self.core, KB)[0], True)
+        self.live(self.w1, B, "b")
+        note = cs.forgotten_signins.path_of(self.ws, "claude")
+        self.assertTrue(cs.said_unsaved(self.refused(lambda: cs.switch(self.ws, self.w1, KA))))
+        self.assertIn(KB, cs.forgotten_signins.read(note))
+        self.assertIs(cs.switch(self.ws, self.w1, KA, unsaved="save")[0], True)
+        self.assertNotIn(KB, cs.forgotten_signins.read(note))
+
+    def test_a_listed_account_has_its_copy_renewed_without_a_question(self):
+        self.save(B, "b")
+        renewed = dict(signin("b"), accessToken="tok-SECRET-b-renewed")
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"claudeAiOauth": renewed}))
+        self.assertIs(cs.switch(self.ws, self.w1, KA)[0], True)
+        self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], "tok-SECRET-b-renewed")
+
+    def test_a_sign_in_that_names_no_account_can_be_left_but_not_saved(self):
+        (self.w1 / ".claude.json").write_text("{}")
+        self.assertTrue(cs.said_unsaved(self.refused(lambda: cs.switch(self.ws, self.w1, KA))))
+        self.assertEqual(self.refused(lambda: cs.switch(self.ws, self.w1, KA, unsaved="save")), cs.UNNAMED)
+        self.assertIs(cs.switch(self.ws, self.w1, KA, unsaved="leave")[0], True)
+
+    def test_one_that_cannot_be_renewed_is_asked_about_and_can_only_be_left(self):
+        once = dict(signin("b"), refreshToken="")
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"claudeAiOauth": once}))
+        self.assertEqual(cs.users(self.ws, self.core), {KB: [W1]})
+        self.assertTrue(cs.said_unsaved(self.refused(lambda: cs.switch(self.ws, self.w1, KA))))
+        self.assertEqual(self.refused(lambda: cs.switch(self.ws, self.w1, KA, unsaved="save")), cs.UNNAMED)
+        self.assertIn("wasn't saved", cs.switch(self.ws, self.w1, KA, unsaved="leave")[1])
+
+    def test_an_item_with_no_sign_in_in_it_leaves_nothing_behind(self):
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"mcpOAuth": {"s": 1}}))
+        ok, words = cs.switch(self.ws, self.w1, KA)
+        self.assertIs(ok, True, words)
+        self.assertNotIn("wasn't saved", words)
+
+    def test_reading_the_list_on_a_workers_folder_adds_nothing(self):
+        self.assertEqual(cs.save_current(self.ws, self.w1)["current"], KB)
+        self.assertEqual(set(cs._index(self.ws)), {KA})
+
+    def test_the_core_still_saves_the_account_it_leaves_by_itself(self):
+        self.live(self.core, A2, "a2")
+        self.assertIs(cs.switch(self.ws, self.core, KA)[0], True)
+        self.assertEqual(set(cs._index(self.ws)), {KA, KA2})
+
+
+class Held(Folders):
+    def setUp(self):
+        super().setUp()
+        for acct, tag in ((A, "a"), (B, "b"), (A2, "a2")):
+            self.save(acct, tag)
+        self.live(self.core, A, "a")
+        self.live(self.w1, B, "b")
+
+    def test_an_account_in_use_in_another_folder_is_refused_whichever_side_asks(self):
+        self.assertIn("the core", self.refused(lambda: cs.switch(self.ws, self.w1, KA)))
+        self.assertIn("worker 11111111", self.refused(lambda: cs.switch(self.ws, self.core, KB)))
+        self.assertIn("worker 11111111", self.refused(lambda: cs.switch(self.ws, self.w2, KB)))
+
+    def test_a_refreshed_token_is_still_that_accounts(self):
+        self.live(self.w1, B, "b-refreshed-by-claude-code")
+        self.assertIn("worker 11111111", self.refused(lambda: cs.switch(self.ws, self.core, KB)))
+
+    def test_the_same_email_in_another_organisation_is_allowed(self):
+        self.assertEqual(A["emailAddress"], A2["emailAddress"])
+        self.assertIs(cs.switch(self.ws, self.w1, KA2)[0], True)
+
+    def test_a_name_left_behind_by_a_sign_out_holds_nothing(self):
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"mcpOAuth": {}}))
+        self.assertIs(cs.switch(self.ws, self.core, KB)[0], True)
+
+    def test_the_account_already_in_use_there_is_no_refusal(self):
+        self.live(self.w2, B, "b")
+        self.assertIsNone(cs.switch(self.ws, self.w1, KB)[0])
+
+    def test_an_account_a_worker_uses_is_not_forgotten_until_it_left(self):
+        self.assertIn("worker 11111111", self.refused(lambda: cs.forget(self.ws, self.core, KB)))
+        self.assertIn("the core", self.refused(lambda: cs.forget(self.ws, self.w1, KA)))
+        self.assertIs(cs.switch(self.ws, self.w1, KA2)[0], True)
+        self.assertIs(cs.forget(self.ws, self.core, KB)[0], True)
+
+    def test_with_no_folder_known_nothing_is_forgotten(self):
+        self.assertEqual(self.refused(lambda: cs.forget(self.ws, None, KA2)), cs.UNKNOWN_FOLDER)
+
+    def test_a_plain_file_sign_in_is_the_one_the_settings_name(self):
+        self.live(self.w1, A2, "a2")
+        (self.w1 / ".claude.json").write_text(json.dumps({"oauthAccount": B}))
+        (self.w1 / cs.CREDENTIALS_FILE).write_text("{}")
+        self.assertIn("worker 11111111", self.refused(lambda: cs.forget(self.ws, self.core, KB)))
+        self.assertIn("worker 11111111", self.refused(lambda: cs.switch(self.ws, self.core, KB)))
+
+    def test_the_account_a_folders_token_is_cannot_be_forgotten_from_it(self):
+        for folder, key, other in ((self.w1, KB, A2), (self.core, KA, A2)):
+            (folder / ".claude.json").write_text(json.dumps({"oauthAccount": other}))
+            self.assertIn("in use", self.refused(lambda: cs.forget(self.ws, folder, key)))
+
+    def test_a_linked_folder_and_one_named_core_are_seen_for_what_they_are(self):
+        real, linked = self.app / "elsewhere", self.core.with_name("claude-core-workers") / "linked"
+        real.mkdir()
+        linked.symlink_to(real)
+        (self.core.with_name("claude-core-workers") / "core").mkdir()
+        self.live(linked, A2, "a2")
+        self.assertEqual(cs.users(self.ws, self.core), {KA: ["core"], KB: [W1], KA2: ["linked"]})
+
+    def test_a_new_sign_in_is_not_put_in_use_while_a_worker_uses_that_account(self):
+        staging = self.app / "staging"
+        staging.mkdir()
+        self.live(staging, B, "b-new")
+        start, core = cs.live_mark(self.core), self.token(self.core)
+        got = cs.adopt(self.ws, staging, self.core)
+        ok, words = cs.put_in_use(self.ws, self.core, got["key"], got["fp"], start)
+        self.assertIs(ok, False)
+        self.assertIn("worker 11111111", words)
+        self.assertEqual(self.token(self.core), core)
+
+    def test_workers_folders_that_cannot_be_read_are_never_read_as_none(self):
+        with mock.patch.object(cs, "_folders", side_effect=PermissionError("no")):
+            self.assertIn("Nothing changed", self.refused(lambda: cs.switch(self.ws, self.core, KB)))
+            self.refused(lambda: cs.forget(self.ws, self.core, KB))
+            rc, out = self.cli(self.core, "list", "--used-by")
+        self.assertEqual((rc, {s["used_by"] for s in out["saved"]}), (0, {None}))
+
+
+class SignOut(Folders):
+    def setUp(self):
+        super().setUp()
+        self.save(A, "a")
+        self.live(self.w1, B, "b")
+
+    def test_a_removed_workers_only_copy_is_asked_about_and_each_answer_frees_the_account(self):
+        words = self.refused(lambda: cs.sign_out(self.ws, self.w1))
+        self.assertTrue(cs.said_unsaved(words), words)
+        self.assertIn("only copy", words)
+        for answer, kept in (("leave", {KA}), ("save", {KA, KB})):
+            with self.subTest(answer=answer):
+                self.live(self.w1, B, "b")
+                rc, out = self.cli(self.w1, "sign-out", "--unsaved", answer)
+                self.assertEqual((rc, out["ok"], out["unsaved"]), (0, True, False), out)
+                self.assertEqual("wasn't saved" in out["say"], answer == "leave")
+                self.assertEqual(set(cs._index(self.ws)), kept)
+                self.assertIsNone(self.token(self.w1))
+                self.assertEqual(json.loads((self.w1 / ".claude.json").read_text()), {"theme": "dark"})
+        self.assertIs(cs.switch(self.ws, self.w2, KB)[0], True, "free for another worker")
+
+    def test_a_saved_account_is_renewed_and_freed_without_a_question(self):
+        self.save(B, "b")
+        renewed = dict(signin("b"), accessToken="tok-SECRET-b-renewed")
+        self.put_item(cs.keychain_service(str(self.w1)), json.dumps({"claudeAiOauth": renewed}))
+        self.assertIs(cs.sign_out(self.ws, self.w1)[0], True)
+        self.assertEqual(json.loads(self.read_saved(KB))["accessToken"], "tok-SECRET-b-renewed")
+        self.assertIs(cs.forget(self.ws, self.core, KB)[0], True)
+
+    def test_the_core_and_a_plain_file_sign_in_are_left_alone(self):
+        self.live(self.core, A, "a")
+        self.refused(lambda: cs.sign_out(self.ws, self.core))
+        (self.w1 / cs.CREDENTIALS_FILE).write_text("{}")
+        self.refused(lambda: cs.sign_out(self.ws, self.w1))
+
+    def test_a_sign_in_that_changed_meanwhile_is_left_and_said(self):
+        real = cs._settle
+
+        def renewed(*args, **kw):
+            got = real(*args, **kw)
+            self.live(self.w1, B, "b-renewed")
+            return got
+
+        with mock.patch.object(cs, "_settle", side_effect=renewed):
+            ok, words = cs.sign_out(self.ws, self.w1, unsaved="save")
+        self.assertIs(ok, False)
+        self.assertIn("still signed in", words)
+        self.assertNotIn("Nothing changed", words)
+        self.assertEqual(self.token(self.w1), signin("b-renewed")["accessToken"])
+
+    def test_a_sign_out_whose_settings_write_failed_has_freed_the_account_and_a_retry_finishes_it(self):
+        with mock.patch.object(cs, "_put_identity", side_effect=OSError("no")):
+            ok, words = cs.sign_out(self.ws, self.w1, unsaved="save")
+        self.assertIs(ok, False)
+        self.assertNotIn("Nothing changed", words)
+        self.assertEqual(cs.users(self.ws, self.core), {}, "a name without a sign-in holds nothing")
+        self.assertIs(cs.sign_out(self.ws, self.w1)[0], True)
+        self.assertEqual(json.loads((self.w1 / ".claude.json").read_text()), {"theme": "dark"})
+
+    def test_a_sign_out_that_did_not_take_is_not_called_done(self):
+        with mock.patch.object(cs, "_delete"):
+            ok, words = cs.sign_out(self.ws, self.w1, unsaved="leave")
+        self.assertIs(ok, False)
+        self.assertIn("couldn't confirm", words)
+
+
+class Listing(Folders):
+    def test_the_list_names_the_email_and_who_uses_it_and_the_version_says_so(self):
+        for acct, tag in ((A, "a"), (A2, "a2"), (B, "b")):
+            self.save(acct, tag)
+        self.live(self.core, A, "a")
+        self.live(self.w1, B, "b")
+        with mock.patch.object(cs, "_read", side_effect=AssertionError("a plain list reads no Keychain item")):
+            rc, plain = self.cli(self.core, "list")
+        self.assertEqual((rc, {s["key"]: s["email"] for s in plain["saved"]}),
+                         (0, {KA: "alice@example.com", KA2: "alice@example.com", KB: "bob@work.io"}))
+        self.assertNotIn("used_by", plain["saved"][0])
+        rc, out = self.cli(self.core, "list", "--used-by")
+        got = {s["key"]: (s["email"], s["used_by"], s["current"]) for s in out["saved"]}
+        self.assertEqual(got, {KA: ("alice@example.com", ["core"], True), KA2: ("alice@example.com", [], False),
+                               KB: ("bob@work.io", [W1], False)})
+        self.assertGreaterEqual(self.cli(self.core, "version")[1]["api"], 2)
+
+    def test_only_a_folder_beside_a_real_core_folder_is_a_workers(self):
+        lone = self.app / "my-workers" / "claude"
+        lone.mkdir(parents=True)
+        self.assertEqual(cs.core_of(self.w1), self.core)
+        self.assertIsNone(cs.core_of(lone))
+        self.assertIsNone(cs.core_of(self.core))
+        self.assertEqual(cs.core_of(cs.worker_folders(self.core) / W1), self.core)
+
+
+if __name__ == "__main__":
+    unittest.main()

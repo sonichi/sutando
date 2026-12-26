@@ -755,7 +755,7 @@ class PartialSave(AddBase):
                 listed = self.key() in signins._index(self.ws)
                 self.assertEqual(listed, words is signins.LISTED_LATER)
                 if listed:
-                    signins.forget(self.ws, None, self.key())
+                    signins.forget(self.ws, self.ws / "no-sign-in", self.key())
         with mock.patch.object(signins, "_read", side_effect=signins.KeychainError("locked")):
             self.assertFalse(signins._holds_saved(self.key(), "0" * 16), "an unreadable Keychain is never 'saved'")
 

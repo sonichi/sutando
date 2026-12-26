@@ -437,7 +437,7 @@ class ClaudeRemovedByParts(ClaudeBase):
     def removed(self, acct, tag):
         """`acct` saved here, then removed by the owner."""
         cs._keep(self.ws, cs._index(self.ws), cs.account_digest(acct), cs._identity(acct), oauth(tag))
-        ok, words = cs.forget(self.ws, None, cs.account_digest(acct))
+        ok, words = cs.forget(self.ws, self.ws / "no-sign-in", cs.account_digest(acct))
         self.assertTrue(ok, words)
 
     def moved(self):
@@ -603,7 +603,7 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual((got["imported"], [(x["key"], x["retry"]) for x in got["left"]]), ([], [(self.D, True)]))
         self.assertIn("state/claude-signins-forgotten-who.json", got["left"][0]["why"])
         cs._keep(self.ws, cs._index(self.ws), cs.account_digest(ACCT_B), cs._identity(ACCT_B), oauth("b"))
-        ok, _ = cs.forget(self.ws, None, cs.account_digest(ACCT_B))
+        ok, _ = cs.forget(self.ws, self.ws / "no-sign-in", cs.account_digest(ACCT_B))
         self.assertFalse(ok)
         self.assertIn(cs.account_digest(ACCT_B), cs._index(self.ws))
         # Saved again on purpose: off both records.
@@ -731,7 +731,7 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
         self.assertNotIn("dead", cs._index(self.ws)[self.KB])
 
     def test_a_removed_account_named_only_by_the_kept_identity_is_not_remembered_as_removed(self):
-        ok, words = cs.forget(self.ws, None, self.KB)
+        ok, words = cs.forget(self.ws, self.ws / "no-sign-in", self.KB)
         self.assertTrue(ok, words)
         got = cs.import_desktop(self.ws, self.store)
         self.assertEqual((got["imported"], got["forgotten"]), ([], 1))

@@ -154,15 +154,38 @@ record), a short hash each of the removed account's id, organisation id and emai
   until the profile answers, and a whole copy is held when one of its part forms is a removed key.
 
 ```bash
-python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
+python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
-    list | save-current | switch KEY [--expect KEY] | forget KEY | adopt STAGING
+    list [--used-by] | save-current | switch KEY [--expect KEY] [--unsaved save|leave] | sign-out [--unsaved save|leave] | forget KEY | adopt STAGING
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS import-desktop STORE [--retire]
 python3 skills/account-switch/scripts/codex_signins.py --workspace WS \
     list [--auth-file F] | save-current --auth-file F | forget KEY [--auth-file F] | import-desktop DIR... [--retire]
 ```
 
 Each prints one JSON object and never a secret.
+
+**A worker's own folder** (`<core folder>-workers/<worker id>`, told by its path) can be the `--config-dir` of
+`claude_signins.py` from `api` 2 on. Give the folder exactly as the worker is started in it: Claude Code names its
+Keychain item by that text. What differs from the core's folder:
+
+- `switch` away from an account that is not saved changes nothing and answers `"unsaved": true`. Ask the owner, then
+  repeat it with `--unsaved save` (the account joins the saved list, also when it was removed from it) or
+  `--unsaved leave` (its sign-in is gone from this computer). `save-current` adds no account for such a folder.
+- An account that was signed in again since the worker took it: the later saved copy is never written over with the
+  worker's older one, and `switch` to the same account gives the worker the later one. When the worker's own copy is
+  one no saved copy knows, that takes `--unsaved leave`.
+- An API key set for the folder (`apiKeyHelper`) is not taken out; a `switch` says that its sessions keep using it.
+- `sign-out` (a worker's folder only) takes its sign-in out, for a worker that is being removed: otherwise its account
+  stays in use there and no other folder can take it. It asks about an account that is not saved in the same way.
+
+For every folder, the core's included: `switch` also works when the folder has no sign-in (one that fails leaves it
+without one). A core with none whose settings still name an account is refused: its sessions may read theirs elsewhere. It refuses an account in use in another of these folders, and `forget` refuses one in use in any.
+Putting a new sign-in in use in the core ("Sign in again") is held to the same rule. A worker without a folder of its
+own shares the core's, so it is no second user. `forget` is also refused while the core's folder is not known.
+`list` gives each account's `email` and reads no Keychain item. `list --used-by` reads each folder's to add `used_by`
+(`"core"` and worker ids; null when the workers' folders could not be read; where only a folder's Keychain item could
+not be, the account its settings name).
+A worker's folder that still holds a sign-in counts as using it, whether that worker is running or not.
 
 A **Claude core** (any; "self-run" below means the same) keeps its saved sign-ins in this computer's Keychain
 (`scripts/claude_signins.py`):
