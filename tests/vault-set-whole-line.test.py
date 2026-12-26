@@ -27,6 +27,7 @@ import vault_set_grammar as grammar
 
 REPO = Path(__file__).resolve().parent.parent
 MARK = "zq"
+CODE = "ZQSWY3DPEHPK3PXP"  # looks like a two-step sign-in key
 OWNER_ONLY = {"telegram"}  # everyone Telegram lets in is the owner
 
 # In neither accepted form (one word, or one quoted text, alone on the line): refused, and all after it goes.
@@ -70,8 +71,8 @@ REFUSED = {
     "a password in a sentence": "please vault set password zqcorrect zqhorse",
     "my password in a sentence": "please vault set my password zqcorrect zqhorse",
     "no name, one word": "vault set zqhunter2",
-    "a code in capitals where the name belongs": "vault set ZQSWY3DPEHPK3PXP",
-    "such a code in a sentence": "please vault set ZQSWY3DPEHPK3PXP",
+    "a code in capitals where the name belongs": f"vault set {CODE}",
+    "such a code in a sentence": f"please vault set {CODE}",
     "a password named late in a sentence": "please vault set the zqhome wifi password zqcorrect",
     "a second command in a sentence": "the vault set command is vault set zqthing zqword",
     "two lines": "vault\nset KEY zqone zqtwo",
@@ -114,8 +115,9 @@ class EveryBridge(unittest.TestCase):
     def nothing_left(self, name, message, words=()):
         task, rest = deliver(name, message)
         self.assertTrue(task, f"{name}: the message is still answered")
-        self.assertNotIn(MARK, task.lower(), f"{name}: the task file")
-        self.assertNotIn(MARK, rest.lower(), f"{name}: a log, a reply or another file")
+        for mark in (MARK, CODE):
+            self.assertNotIn(mark, task, f"{name}: the task file")
+            self.assertNotIn(mark, rest, f"{name}: a log, a reply or another file")
         for word in words:
             self.assertIn(word, task, name)
         return task
@@ -245,7 +247,7 @@ class Grammar(unittest.TestCase):
 
     def test_a_name_that_may_be_the_value_is_not_said_back(self):
         for text in ("vault set zqhunter2", "vault set zqhunter2 again", "vault set sk-zq1 now", "vault set \u201czqa b\u201d",
-                     "vault set KEY1 x", "vault set ZQSWY3DPEHPK3PXP", "vault set ABCDEFGHIJKLM"):
+                     "vault set KEY1 x", f"vault set {CODE}", "vault set ABCDEFGHIJKLM"):
             self.assertIn("vault set [name] ", grammar.redact_vault_commands(text))
         for name in ("KEY", "API_KEY", "OPENAI_KEY_2", "A_1"):
             self.assertIn(f"vault set {name} [", grammar.redact_vault_commands(f"vault set {name} zqword"))
@@ -274,7 +276,7 @@ class Grammar(unittest.TestCase):
         with patch.object(bridge, "_VAULT_INTERCEPT_FNS", (None, None)):
             for owner in ("owner", "guest"):
                 for case, text in REFUSED.items():
-                    self.assertNotIn(MARK, bridge._vault_handled(text, owner), case)
+                    self.assertNotRegex(bridge._vault_handled(text, owner), f"{MARK}|{CODE}", case)
 
 
 class OwnerActivity(unittest.TestCase):
