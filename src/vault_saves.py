@@ -11,8 +11,8 @@ reason for a log; neither holds a value. The command line over them is skills/se
   over. `current` marks what the index does not describe, an item it does not list included. It never writes the
   index, so asking about a name neither lists nor unlists it.
 
-A request `check` answered with a definite no is closed: it can no longer be carried out, also not by a process
-that is still waiting for the lock. Closed ids are kept for CLOSED_KEEP_S and none is dropped earlier.
+A request is closed once `check` answered it with a definite no, or once its save came out as saved: it can no
+longer be carried out, also not by a process that is still waiting for the lock. Closed ids are kept for CLOSED_KEEP_S and none is dropped earlier.
 
 A `security` write holds the writer lock for as long as it runs, so whoever gets the lock reads what stays.
 """
@@ -40,6 +40,8 @@ LOCK_WAIT_S = 45
 CLOSED_KEEP_S = 86400
 # At the first count new requests are refused; `check` may still close ids up to the second.
 CLOSED_FULL, CLOSED_MAX = 2000, 2500
+# Why an id is closed: a definite no, a save that came out as saved, or an outcome nobody can tell any more.
+ANSWERED, USED, LOST = "answered", "used", "lost"
 
 
 class Answer(NamedTuple):
@@ -87,7 +89,7 @@ def _entry(key: str) -> "dict | None":
 
 class Saves:
     """saves.json: `unsettled` {name: {id, fingerprint, entry}}, `marks` (the same shape) and `closed`
-    {name: {id: [when, whether its outcome was lost]}}. Used under the writer lock only."""
+    {name: {id: [when, ANSWERED, USED or LOST]}}. Used under the writer lock only."""
 
     def __init__(self):
         self.path = _saves_path()
@@ -98,7 +100,7 @@ class Saves:
                 if not {"id", "fingerprint", "entry"} <= set(record):
                     raise KeyError
             now = time.time()
-            kept = {name: {i: [when, lost] for i, (when, lost) in ids.items() if now - when < CLOSED_KEEP_S}
+            kept = {name: {i: [when, why] for i, (when, why) in ids.items() if now - when < CLOSED_KEEP_S}
                     for name, ids in closed.items()}
         except (AttributeError, TypeError, ValueError, KeyError):
             raise Damaged("saves.json is damaged") from None
@@ -125,12 +127,16 @@ class Saves:
     def full(self, at: int) -> bool:
         return sum(len(ids) for ids in self.closed.values()) >= at
 
-    def close(self, key: str, save_id: str, lost: bool = False) -> None:
-        if save_id in self.closed.get(key, {}):
+    def why_closed(self, key: str, save_id: str) -> "str | None":
+        return self.closed.get(key, {}).get(save_id, [0, None])[1]
+
+    def close(self, key: str, save_id: str, why: str) -> None:
+        known = self.why_closed(key, save_id)
+        if known and why != LOST:
             return
-        if self.full(CLOSED_MAX):
+        if not known and self.full(CLOSED_MAX):
             raise Undecided("the list of closed requests is full")
-        self.closed.setdefault(key, {})[save_id] = [time.time(), lost]
+        self.closed.setdefault(key, {})[save_id] = [time.time(), why]
 
 
 def _same(a, b) -> bool:
@@ -206,15 +212,19 @@ class Name:
         if record is None:
             return
         save_id, new = record["id"], record["fingerprint"]
-        if (self.entry or {}).get("save_id") == save_id:
-            self.set_mark(save_id, new)
+        landed = (self.entry or {}).get("save_id") == save_id
+        if landed:
+            pass
         elif self.entry == record["entry"]:
             if not self.fp_key or not _same_key(self.fingerprint(save_id, ""), new):
                 if not give_up:
                     raise Undecided("the fingerprint key was made again")
-                self.saves.close(self.key, save_id, lost=True)
-            elif self.value is not None and _same(self.fingerprint(save_id, self.value), new):
-                self.set_mark(save_id, new)
+                self.saves.close(self.key, save_id, LOST)
+            else:
+                landed = self.value is not None and _same(self.fingerprint(save_id, self.value), new)
+        if landed:
+            self.set_mark(save_id, new)
+            self.saves.close(self.key, save_id, USED)
         del self.saves.unsettled[self.key]
         self.saves.write()
 
@@ -263,6 +273,10 @@ def _request(key: str, save_id: str, expect: str) -> "Answer | None":
     return _misuse(key, save_id, *([] if expect == NONE else [expect]))
 
 
+def _reason(e: Exception) -> str:
+    return str(e) if isinstance(e, (Undecided, Damaged)) else f"the vault cannot be used now ({type(e).__name__})"
+
+
 def _locked(refused: Answer, act) -> Answer:
     """`act()` under the writer lock; `refused`, with the reason, when the lock is not free in time or nothing can
     be told."""
@@ -276,7 +290,7 @@ def _locked(refused: Answer, act) -> Answer:
     except vault.VaultBusy:
         return refused._replace(reason="the writer lock is not free")
     except (RuntimeError, OSError) as e:
-        return refused._replace(reason=f"the vault cannot be used now ({type(e).__name__})")
+        return refused._replace(reason=_reason(e))
 
 
 def current(key: str) -> Answer:
@@ -294,6 +308,8 @@ def current(key: str) -> Answer:
             described = name.holds_its_save()
         except Undecided:
             described = False
+            if name.id:                 # its value may still stand: `check` must not call it replaced
+                name.saves.close(key, name.id, LOST)
         if not described:
             save_id = secrets.token_hex(16)
             name.set_mark(save_id, name.fingerprint(save_id, name.value))
@@ -311,10 +327,7 @@ def _refused(name: Name, save_id: str, expect: str) -> "Answer | None":
     return None
 
 
-def _is_closed(key: str, save_id: str) -> "Answer | None":
-    if save_id in Saves().closed.get(key, {}):
-        return Answer(IS_CLOSED, CLOSED, "this request was already answered")
-    return None
+CLOSED_ALREADY = Answer(IS_CLOSED, CLOSED, "this request was already answered")
 
 
 def save(key: str, save_id: str, expect: str, value: str) -> Answer:
@@ -329,8 +342,8 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
     other_value = Answer(MISUSE, "", "this id was used with another value")
 
     def act() -> Answer:
-        if (closed := _is_closed(key, save_id)) is not None:
-            return closed
+        if Saves().why_closed(key, save_id) in (ANSWERED, LOST):
+            return CLOSED_ALREADY
         name = Name(key)
         name.need_fp_key()
         new = name.fingerprint(save_id, value)
@@ -346,6 +359,8 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
                 return other_value
             name.list_save()
             return Answer(OK, SAVED)
+        if name.saves.why_closed(key, save_id):
+            return CLOSED_ALREADY       # it was saved once, and the name goes by something else now
         if (refused := _refused(name, save_id, expect)) is not None:
             return refused
         name.saves.unsettled[key] = {"id": save_id, "fingerprint": new, "entry": name.entry}
@@ -353,7 +368,7 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
         why = ""
         try:
             vault._store_in_keychain_locked(key, value, line, save_id)
-        except RuntimeError as e:
+        except (RuntimeError, OSError) as e:
             why = f" ({str(e).split(':', 1)[0]})"
         try:                            # by what is there now, not by what the write said
             name.look()
@@ -363,9 +378,9 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
                 return Answer(OK, SAVED)
             if name.moved(expect) is None:
                 return Answer(NOT_DONE, "", "the Keychain did not take it" + why)
-        except (Undecided, Damaged) as e:
-            return Answer(UNSURE, UNKNOWN, str(e))
-        return Answer(UNSURE, UNKNOWN, "something else is there after the write")
+        except (Undecided, Damaged, RuntimeError, OSError) as e:
+            return Answer(UNSURE, UNKNOWN, _reason(e))
+        return Answer(UNSURE, UNKNOWN, f"{'nothing' if name.value is None else 'something else'} is there after the write")
     return _locked(Answer(NOT_DONE), act)
 
 
@@ -374,8 +389,8 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
         return bad
 
     def act() -> Answer:
-        if (closed := _is_closed(key, save_id)) is not None:
-            return closed
+        if Saves().why_closed(key, save_id):
+            return CLOSED_ALREADY
         name = Name(key)
         name.settle()
         if name.value is None:
@@ -384,7 +399,7 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
             return refused
         try:
             vault._delete_from_keychain_locked(key)
-        except RuntimeError:
+        except (RuntimeError, OSError):
             pass                        # what is there now says how it came out
         try:
             name.look()
@@ -392,8 +407,8 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
                 return name.unlist()
             if name.moved(expect) is None:
                 return Answer(NOT_DONE, "", "the Keychain did not remove it")
-        except (Undecided, Damaged) as e:
-            return Answer(UNSURE, UNKNOWN, str(e))
+        except (Undecided, Damaged, RuntimeError, OSError) as e:
+            return Answer(UNSURE, UNKNOWN, _reason(e))
         return Answer(UNSURE, UNKNOWN, "something else is there after the removal")
     return _locked(Answer(NOT_DONE), act)
 
@@ -403,7 +418,7 @@ def check(key: str, save_id: str, expect: str) -> Answer:
         return bad
 
     def act() -> Answer:
-        if Saves().closed.get(key, {}).get(save_id, [0, False])[1]:
+        if Saves().why_closed(key, save_id) == LOST:
             raise Undecided("what became of it could not be told when the name was used again")
         name = Name(key)
         name.settle()
@@ -414,7 +429,7 @@ def check(key: str, save_id: str, expect: str) -> Answer:
             return Answer(OK, SAVED)
         else:
             word = UNCHANGED if name.moved(expect) is None else NEWER
-        name.saves.close(key, save_id)
+        name.saves.close(key, save_id, ANSWERED)
         name.saves.write()
         return Answer(OK, word)
     return _locked(Answer(OK, UNKNOWN), act)

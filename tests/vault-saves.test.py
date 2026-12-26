@@ -215,9 +215,10 @@ class Current(Requests):
                 expect = self.now()
                 self.assertEqual(self.now(), expect, "asked again, the same id")
                 self.assertEqual(self.index.read_bytes() if self.index.exists() else None, before)
+                request = "request-" + make.__name__[:30]
                 self.assertEqual(self.ask("check", C, expect), (0, "unchanged"))
-                self.assertEqual(self.ask("set", B, expect, value=NEW), (0, "saved"))
-                self.assertEqual((self.held(), self.entry()["save_id"], self.names()), (NEW, B, [KEY]))
+                self.assertEqual(self.ask("set", request, expect, value=NEW), (0, "saved"))
+                self.assertEqual((self.held(), self.entry()["save_id"], self.names()), (NEW, request, [KEY]))
                 self.cli("delete", KEY)
 
     def test_it_neither_lists_nor_unlists_a_name(self):
@@ -426,6 +427,7 @@ class Unread(Requests):
         self.ask("set", A, "none", value=OLD)
         self.fault("lose-add")
         self.assertEqual(self.ask("set", B, A, value=NEW), (12, "unknown"))
+        self.assertIn("nothing is there after the write", self.said)
         self.assertEqual(self.ask("check", B, A), (0, "absent"))
 
     def test_a_locked_keychain(self):
@@ -480,7 +482,26 @@ class Unread(Requests):
             self.heal("hang-find")
         self.assertEqual(self.ask("check", B, A), (0, "saved"))
         with mock.patch.object(vault, "_store_in_keychain_locked", lambda *a: then(*a, value=THIRD)):
-            self.assertEqual(vault_saves.save(KEY, C, B, OLD)[:2], (12, "unknown"))
+            self.assertEqual(vault_saves.save(KEY, C, B, OLD),
+                             (12, "unknown", "something else is there after the write"))
+
+    def test_any_error_after_the_write_is_unknown_and_never_not_done(self):
+        self.ask("set", A, "none", value=OLD)
+        for error in (vault.IndexUnreadable("x"), OSError("x"), RuntimeError("x")):
+            for verb, args in (("save", (B, A, NEW)), ("remove", (B, A))):
+                with self.subTest(verb, error=type(error).__name__):
+                    look, seen = vault_saves.Name.look, []
+
+                    def after(name):
+                        seen.append(1)
+                        if len(seen) > 1:
+                            raise error
+                        look(name)
+                    with mock.patch.object(vault, "_store_in_keychain_locked"), \
+                            mock.patch.object(vault, "_delete_from_keychain_locked"), \
+                            mock.patch.object(vault_saves.Name, "look", after):
+                        self.assertEqual(getattr(vault_saves, verb)(KEY, *args)[:2], (12, "unknown"))
+        self.assertEqual(self.ask("check", A, "none"), (0, "saved"))
 
     def test_a_removal_goes_by_what_is_there(self):
         self.ask("set", A, "none", value=OLD)
@@ -509,7 +530,7 @@ class Unread(Requests):
             with self.subTest(again):
                 key_item.write_text(again)
                 self.assertEqual(self.ask("check", C, B), (0, "unknown"))
-                self.assertEqual(self.ask("set", A, B, value=NEW), (11, ""))
+                self.assertEqual(self.ask("set", "request-other-0001", B, value=NEW), (11, ""))
         key_item.unlink()
         self.fault("fail-add")
         self.assertEqual(self.cli("current", KEY), (11, ""), "no usable key: nothing can be marked")
@@ -566,11 +587,59 @@ class Unread(Requests):
             self.assertEqual(vault_saves.save(KEY, A, "none", NEW)[:2], (11, ""))
 
 
+class UsedIds(Requests):
+    """An id whose save came out as saved stores nothing a second time."""
+
+    def test_a_used_id_does_not_bring_back_a_removed_key(self):
+        for how in ("remove", "delete", "by hand"):
+            with self.subTest(how):
+                request = "request-used-" + how.replace(" ", "-")
+                self.assertEqual(self.ask("set", request, "none", value=NEW), (0, "saved"))
+                self.assertEqual(self.ask("set", request, "none", value=NEW), (0, "saved"), "nothing in between")
+                if how == "remove":
+                    self.assertEqual(self.ask("remove", "request-gone-0001", request), (0, "absent"))
+                elif how == "delete":
+                    self.assertEqual(self.cli("delete", KEY)[0], 0)
+                else:
+                    fake_security.item(self.store, "sutando", KEY).unlink()
+                    self.assertEqual(self.ask("check", request, "none"), (0, "absent"))
+                self.assertEqual(self.ask("set", request, "none", value=NEW), (13, "closed"))
+                self.assertEqual((self.held(), self.names()), (None, []))
+                self.assertEqual(self.ask("check", request, "none"), (0, "absent"))
+
+    def test_a_save_another_call_finished_is_used_too(self):
+        self.request("set", A, "none", value=NEW, how="before-index").wait(40)
+        self.assertEqual(self.now(), A)
+        self.assertEqual(self.ask("remove", B, A), (0, "absent"))
+        self.assertEqual(self.ask("set", A, "none", value=NEW), (13, "closed"))
+        self.assertIsNone(self.held())
+
+    def test_a_used_id_after_another_save(self):
+        self.ask("set", A, "none", value=OLD)
+        self.ask("set", B, A, value=NEW)
+        self.assertEqual(self.ask("set", A, "none", value=OLD), (13, "closed"))
+        self.assertEqual(self.ask("check", A, "none"), (0, "newer"))
+        self.assertEqual(self.held(), NEW)
+
+    def test_a_new_fingerprint_key_makes_no_save_look_replaced(self):
+        self.ask("set", A, "none", value=OLD)
+        fake_security.item(self.store, "sutando-vault-index", "fingerprint-key").write_text("0" * 64)
+        self.assertNotEqual(self.now(), A)
+        self.assertEqual(self.ask("check", A, "none"), (0, "unknown"), "its value may still stand")
+        self.assertEqual(self.held(), OLD)
+
+    def test_a_value_that_was_compared_and_differs_is_newer(self):
+        self.ask("set", A, "none", value=OLD)
+        self.by_hand(THIRD)
+        self.assertNotEqual(self.now(), A)
+        self.assertEqual(self.ask("check", A, "none"), (0, "newer"))
+
+
 class ClosedIds(Requests):
     def closed(self, n, age=0):
         path = self.index.parent / "saves.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        ids = {f"request-many-{i:06d}": [time.time() - age, False] for i in range(n)}
+        ids = {f"request-many-{i:06d}": [time.time() - age, "answered"] for i in range(n)}
         path.write_text(json.dumps({"unsettled": {}, "marks": {}, "closed": {"OTHER": ids}}))
 
     def test_a_full_list_refuses_new_requests_and_drops_nothing(self):
@@ -590,7 +659,7 @@ class ClosedIds(Requests):
         self.assertEqual(self.ask("set", A, "none", value=NEW), (11, ""))
         self.closed(vault_saves.CLOSED_FULL, age=vault_saves.CLOSED_KEEP_S + 1)
         self.assertEqual(self.ask("set", A, "none", value=NEW), (0, "saved"))
-        self.assertEqual(self.saves()["closed"], {})
+        self.assertEqual(set(self.saves()["closed"]), {KEY})
 
 
 class Openings(Requests):
@@ -649,6 +718,10 @@ class InterruptedHere(Here, Interrupted):
 
 
 class UnreadHere(Here, Unread):
+    pass
+
+
+class UsedIdsHere(Here, UsedIds):
     pass
 
 
