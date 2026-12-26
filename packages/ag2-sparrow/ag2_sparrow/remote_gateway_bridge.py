@@ -6932,7 +6932,7 @@ def _redact_quoted(value, found: set):
     if isinstance(value, str):
         unvaulted = (_vault_intercept_fns()[1] or _local_redact_vault_set)(value)
         if unvaulted != value:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(unvaulted)
         found.update(r.secret_types)
         return r.text
@@ -8785,7 +8785,7 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
         handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
                             if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
         if handled != out["task"]:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(handled)
         found.update(r.secret_types)
         out["task"] = r.text
