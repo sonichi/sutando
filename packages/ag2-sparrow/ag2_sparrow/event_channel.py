@@ -96,7 +96,7 @@ class EventChannel:
             h["Last-Event-ID"] = str(int(resume))
         with gateway_instance.gateway_call(self._base):
             req = urllib.request.Request(f"{self._base}/v1/events/stream", headers=h, method="GET")
-            return urllib.request.urlopen(req, timeout=STREAM_READ_TIMEOUT)
+            return gateway_instance.urlopen(req, timeout=STREAM_READ_TIMEOUT)
 
     def _consume_once(self) -> bool:
         """One SSE connection. Returns True if it ended retryably (reconnect),
