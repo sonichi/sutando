@@ -212,14 +212,14 @@ TYPED_EPISODE_GAP_S = 2 * TYPED_ANSWER_COOLDOWN_S
 RESUME_AFTER_SIGN_IN = ("/startup", "Enter")
 
 
-def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True):
+def resume_step(state, pane, runtime, seat, resumed_at, now, enabled=True, styled=None):
     """The boot prompt to type now, or None: the core's own seat sits idle-ready with an
     empty composer and nothing has run since "Login successful". Once per cooldown."""
     if not enabled or seat or runtime == "codex" or state != "idle-ready":
         return None
     if resumed_at is not None and now - resumed_at < TYPED_ANSWER_COOLDOWN_S:
         return None
-    if not _composer_is_empty(pane) or not idle_since_sign_in(pane, runtime):
+    if not _composer_is_empty(styled or pane) or not idle_since_sign_in(pane, runtime):
         return None
     return RESUME_AFTER_SIGN_IN
 
@@ -763,7 +763,8 @@ def _composer_is_empty(pane: str) -> bool:
 
     Distinct from `_is_idle_ready`, which classifies gates/turn state and says
     nothing about a partial owner draft sitting in the composer — an idle-ready
-    footer and an unsent "❯ owner draft" line are not mutually exclusive. Mirrors
+    footer and an unsent "❯ owner draft" line are not mutually exclusive. Give it the
+    capture with its colours: without them a grey suggested reply reads as a draft. Mirrors
     `refused_turn`'s own prompt-line predicate (a `_PROMPT_LINE` match with
     non-empty content after stripping the marker means a draft is staged). No
     ❯ line at all is NOT verifiably empty — fails closed (False), never assumed.
@@ -801,7 +802,7 @@ def fable_refusal(pane: str, styled_pane: "str | None" = None):
     quotes the line is excluded by its `⏺ Tool(` header, and any other quote (a command's output, a reply, a paste)
     by its colour in `styled_pane`, the same capture with its colours (drawn_as_own_error)."""
     pane = _EFFORT_ROW.sub("", pane or "")
-    if not (_is_idle_ready(pane) and _composer_is_empty(pane)):
+    if not (_is_idle_ready(pane) and _composer_is_empty(styled_pane or pane)):
         return None
     rows = [i for i, ln in enumerate(pane.splitlines()) if ln.strip()][-_TURN_WINDOW:]
     lines = [pane.splitlines()[i] for i in rows]
@@ -2334,14 +2335,15 @@ def main():
             if kind in _FOLLOW_UP:
                 follow_up = {"key": _FOLLOW_UP[kind], "at": last_answered["at"]}
         elif follow_up:
-            then, follow_up = follow_up_step(follow_up, state, time.time(), pane or "")
+            then, follow_up = follow_up_step(follow_up, state, time.time(), styled_pane or "")
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
         if a.auto_answer and runtime in (None, "claude"):
             core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.
-        rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer)
+        rkey = None if attempted else resume_step(state, pane or "", runtime, a.seat, resumed_at, time.time(), a.auto_answer,
+                                                     styled=styled_pane)
         if rkey and send_keys(a.socket, a.session, rkey):
             resumed_at = time.time()
             last_answered = {"kind": "signed-in", "key": rkey, "at": resumed_at}

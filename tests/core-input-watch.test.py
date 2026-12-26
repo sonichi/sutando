@@ -1699,6 +1699,36 @@ class TestResumeAfterSignIn(unittest.TestCase):
                          ("/startup", "Enter"))
 
 
+class TestGreySuggestionIsNoDraft(unittest.TestCase):
+    """Claude Code can show a grey suggested reply in an empty composer. Only its colour tells it from a typed draft."""
+    _ticks = TestMainAutoAnswerWiring._ticks
+    GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m\n"
+    TYPED = "\x1b[39m❯\xa0run the tests\x1b[39m\n"
+
+    def sent(self, *panes):
+        return [k for _socket, _session, k in self._ticks(list(panes))]
+
+    def both(self, pane):
+        """`pane` with the grey suggestion in its composer, and with the same words typed."""
+        head, _, tail = pane.rpartition("❯ \n")
+        return head + self.GREY + tail, head + self.TYPED + tail
+
+    def test_the_boot_prompt_after_a_sign_in(self):
+        grey, typed = self.both(TestResumeAfterSignIn.SIGNED_IN)
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [("/startup", "Enter")])
+
+    def test_the_continue_after_a_model_switch(self):
+        grey, typed = self.both(_IDLE)
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), typed), [_SWITCH])
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), grey), [_SWITCH, ("continue", "Enter")])
+
+    def test_a_turn_refused_at_the_fable_limit(self):
+        grey, typed = self.both(_own(_FABLE_REFUSED_MONITOR))
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [_SWITCH])
+
+
 class TestSendKeys(unittest.TestCase):
     """send_keys reports what tmux did: True only on a zero exit, False on a
     non-zero exit or when tmux cannot be run at all — never an exception."""
