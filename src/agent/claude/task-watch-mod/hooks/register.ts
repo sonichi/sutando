@@ -395,14 +395,16 @@ export class TaskWatch {
   turnIdle(agentId?: string, how: { reason?: unknown; answer?: unknown } = {}): void {
     if (agentId !== undefined) return
     this.turnRunning = false
-    // One of ours that used no tool and gave no answer came to nothing: refused, or dead at once. The refusal itself is no answer.
+    // Claude Code 2.1.353 ends a turn as 'completed' with the answer, as 'error' with an empty one (sign-in, credit, rate
+    // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
-    if (ours.length && !this.turnTools && !answered) {
+    // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
+    if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
+    if (ours.length && !this.turnTools) {
+      // Whatever it said, no tool call means no result file: its task is looked at again after a later turn.
       for (const n of ours) this.takenInVain.add(n)
-      this.failedStart('a turn without a tool call', ours)
-    } else if (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy)) {
-      this.takeUpAgain()
+      if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
     this.turnBy = undefined
     this.turnText = ''
@@ -643,7 +645,7 @@ export class TaskWatch {
     detach(this.tellRunningAgain())
   }
 
-  /** What dead turns took goes back to be checked and announced when this turn ends; not what this very turn is about. */
+  /** What turns without a tool call took goes back to be checked and announced when this turn ends; not what this very turn is about. */
   private takeUpAgain(): void {
     this.noticed.push(...[...this.takenInVain].filter((n) => !this.turnText.includes(`TASK_FILE: ${n}`)))
     this.takenInVain.clear()

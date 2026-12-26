@@ -894,15 +894,24 @@ test('turns that start with our message and die without a tool call are failed s
   expect(fine.publishes).toEqual([])
 })
 
-test('a turn that gave an answer without a tool call is no dead one; an error, an empty answer or the refusal itself is', async () => {
+test('a turn that gave an answer or that the person stopped is no dead one; an error, an empty answer or the refusal itself is', async () => {
   for (const [opts, notices] of [[{ answer: 'Nothing to do here.', reason: 'completed' }, 0], [{ answer: 'half a wo', reason: 'error' }, 1],
-    [{ answer: '  ', reason: 'completed' }, 1], [{ answer: OTHER_ACCOUNT, reason: 'completed' }, 1], [{}, 1]] as const) {
+    [{ answer: '', reason: 'error' }, 1], [{ answer: '', reason: 'aborted' }, 0], [{ answer: '  ', reason: 'completed' }, 1], [{ answer: OTHER_ACCOUNT, reason: 'completed' }, 1], [{}, 1]] as const) {
     const h = setup({ deadTurns: true, ...opts })
     await holdOne(h)
     more(h, 2)
     await h.clock.advance(HOURS)
     expect(h.submitted.length).toBe(2)
     expect(bodies(h).length).toBe(notices)
+    // Whatever such a turn said, its task still waits: it is announced again once a turn has worked, and then no more.
+    await turn(h, 'go on', true, 'composer')
+    await h.clock.advance(MINUTE)
+    expect(h.submitted.length).toBe(3)
+    expect(taskNames(h.submitted[2])).toEqual(['task-1.txt', 'task-2.txt'])
+    h.dispositions['task-1.txt'] = h.dispositions['task-2.txt'] = 'answered'
+    await turn(h, 'go on', true, 'composer')
+    await h.clock.advance(HOURS)
+    expect(h.submitted.length).toBe(3)
   }
 })
 
