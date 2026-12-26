@@ -230,7 +230,7 @@ URL_PRIMITIVES = {("urllib.request", "urlopen"), ("urllib.request", "Request"),
                   ("urllib.request", "build_opener"), ("urllib.request", "OpenerDirector"),
                   ("http.client", "HTTPConnection"), ("http.client", "HTTPSConnection")}
 OPENER_MAKERS = {"build_opener", "OpenerDirector"}
-GATEWAY_CALL_NAMES = {"gateway_instance.gateway_call", "_gateway_call"}
+GATEWAY_CALL_NAMES = {"gateway_instance.gateway_call", "gateway_call", "_gateway_call"}
 
 
 def url_primitive_uses(source):
@@ -757,7 +757,7 @@ out = []
 for exc in raised:
     def boom(*a, **k):
         raise exc
-    urllib.request.urlopen = boom
+    m.gateway_instance.urlopen = boom
     try:
         m._req("GET", "/v1/tasks?wait=0")
     except Exception as e:  # the poll loop's handlers, as written
@@ -1093,7 +1093,7 @@ for answer in answers:
         body.__enter__ = lambda *a: body
         body.__exit__ = lambda *a: False
         return body
-    urllib.request.urlopen = reply
+    m.gateway_instance.urlopen = reply
     m._reenroll_state.update(last_attempt_at=None, code=None, claimed_at=None)
     m._reenroll_claim()
     m._emit_gateway_status(False, error="auth rejected HTTP 401")

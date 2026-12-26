@@ -16,7 +16,6 @@ import os
 import subprocess
 import sys
 import unittest
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -152,7 +151,7 @@ class Exclusive(fx.AgentRootBase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(sm, "_run", side_effect=jobs))
             if backend is not None:
-                stack.enter_context(mock.patch.object(urllib.request, "urlopen", side_effect=backend))
+                stack.enter_context(mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend))
                 stack.enter_context(mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: None)))
                 stack.enter_context(mock.patch.object(sys, "stdin", stdin or io.StringIO(fx.CODE + "\n")))

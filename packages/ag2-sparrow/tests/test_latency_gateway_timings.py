@@ -87,10 +87,10 @@ class TestGatewayTimings(unittest.TestCase):
                     self.assertEqual(bridge._intake_owner("team"), "")
                     self.assertEqual(lookup.call_count, 3)
                     lookup.assert_called_with(timeout=bridge.INTAKE_OWNER_TIMEOUT_S)
-                with patch.object(bridge.urllib.request, "urlopen", side_effect=TimeoutError("private")):
+                with patch.object(bridge.gateway_instance, "urlopen", side_effect=TimeoutError("private")):
                     with self.assertRaises(TimeoutError):
                         bridge._req("POST", "/v1/results", {"id": "private"})
-                with patch.object(bridge.urllib.request, "urlopen") as send:
+                with patch.object(bridge.gateway_instance, "urlopen") as send:
                     with self.assertRaises(TimeoutError):
                         bridge._req("POST", "/v1/tasks/private/ack", deadline=-1)
                     send.assert_not_called()

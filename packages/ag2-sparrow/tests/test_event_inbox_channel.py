@@ -80,18 +80,18 @@ def _sse_resp(text):
 
 def _run_once(inbox, monkey_resp=None, open_error=None):
     ch = ec.EventChannel(inbox, "https://gw", {"Authorization": "Bearer x"})
-    orig = ec.urllib.request.urlopen
+    orig = ec.gateway_instance.urlopen
 
     def fake_open(req, timeout=None):
         if open_error:
             raise open_error
         return monkey_resp
 
-    ec.urllib.request.urlopen = fake_open
+    ec.gateway_instance.urlopen = fake_open
     try:
         retryable = ch._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     return ch, retryable
 
 
@@ -148,17 +148,17 @@ def test_channel_resumes_from_durable_cursor():
     inbox.insert(_ev("$e3", 3))
     ch = ec.EventChannel(inbox, "https://gw", {"Authorization": "Bearer x"})
     seen = {}
-    orig = ec.urllib.request.urlopen
+    orig = ec.gateway_instance.urlopen
 
     def fake_open(req, timeout=None):
         seen["last_event_id"] = req.headers.get("Last-event-id")
         return _sse_resp("")
 
-    ec.urllib.request.urlopen = fake_open
+    ec.gateway_instance.urlopen = fake_open
     try:
         ch._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     check(seen.get("last_event_id") == "3",
           "channel: resumes with Last-Event-ID = durable_cursor (offline replay)")
 
@@ -210,13 +210,13 @@ def test_channel_auth_retry_survives_401():
     inbox = EventInbox(_tmpdb())
     headers = {"Authorization": "Bearer stale"}
     ch = ec.EventChannel(inbox, "https://gw", headers, auth_retry=True)
-    orig = ec.urllib.request.urlopen
-    ec.urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
+    orig = ec.gateway_instance.urlopen
+    ec.gateway_instance.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
         urllib.error.HTTPError("https://gw", 401, "unauthorized", None, None))
     try:
         retry = ch._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     check(retry is True and ch.health["status"] == "auth_failed",
           "channel: 401 is retryable when auth_retry is armed")
     # The reconnect reads the SHARED dict — a bridge-side rotation is visible.
@@ -225,21 +225,21 @@ def test_channel_auth_retry_survives_401():
     def _capture(req, timeout=None):
         seen["auth"] = req.get_header("Authorization")
         raise urllib.error.HTTPError("https://gw", 401, "unauthorized", None, None)
-    ec.urllib.request.urlopen = _capture
+    ec.gateway_instance.urlopen = _capture
     try:
         ch._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     check(seen.get("auth") == "Bearer rotated",
           "channel: reconnect carries the rotated bearer from the shared dict")
     # 404 remains fatal even with auth_retry (rotation cannot add a route).
     ch404 = ec.EventChannel(inbox, "https://gw", {}, auth_retry=True)
-    ec.urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
+    ec.gateway_instance.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(
         urllib.error.HTTPError("https://gw", 404, "nope", None, None))
     try:
         retry404 = ch404._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     check(retry404 is False, "channel: 404 stays fatal with auth_retry")
 
 
@@ -392,17 +392,17 @@ def test_channel_sends_gateway_user_agent():
     inbox = EventInbox(_tmpdb())
     ch = ec.EventChannel(inbox, "https://gw", {"Authorization": "Bearer x"})
     seen = {}
-    orig = ec.urllib.request.urlopen
+    orig = ec.gateway_instance.urlopen
 
     def fake_open(req, timeout=None):
         seen["ua"] = req.headers.get("User-agent")
         return _sse_resp("")
 
-    ec.urllib.request.urlopen = fake_open
+    ec.gateway_instance.urlopen = fake_open
     try:
         ch._consume_once()
     finally:
-        ec.urllib.request.urlopen = orig
+        ec.gateway_instance.urlopen = orig
     check(seen.get("ua") == "sutando-gateway-client/1.0",
           "channel: SSE request carries the explicit gateway client UA")
 

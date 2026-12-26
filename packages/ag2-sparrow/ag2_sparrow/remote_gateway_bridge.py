@@ -369,7 +369,7 @@ from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
-                                              RESULT_THREAD_FIELD)
+                                              RESULT_THREAD_FIELD, redirected)
 from .result_ready import (identity_of, read_ready_result, read_ready_result_with_identity,
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
@@ -3571,7 +3571,7 @@ def _reenroll_claim() -> None:
                 # The prod edge 403s urllib's default UA — same contract as _req().
                 headers={"Content-Type": "application/json",
                          "User-Agent": "sutando-gateway-client/1.0"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with gateway_instance.urlopen(req, timeout=20) as r:
                 body = json.loads(r.read() or b"{}")
         code = diagnostics.code_field(body.get("approval_code"), URL) or ""
         if body.get("pending") and code:
@@ -3584,6 +3584,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")
@@ -4213,7 +4216,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             try:
-                opened = urllib.request.urlopen(req, timeout=timeout)
+                opened = gateway_instance.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 _log_filter_page(method, path, e)
                 raise
@@ -4235,7 +4238,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, gateway_instance.SameHostRedirects).open(
+                    req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -6043,7 +6047,7 @@ def _mcp_tool(name: str, arguments: dict, timeout: int = 10) -> dict:
                                    ("Accept", "application/json"), ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
                                    ("User-Agent", "sutando-gateway-client/1.0")):
                     req.add_header(key, value)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with gateway_instance.urlopen(req, timeout=timeout) as resp:
                     rpc = json.loads(resp.read(MCP_REPLY_MAX))
         except urllib.error.HTTPError as exc:
             # The safe diagnostic (an error code, never the body) is read here, the one place the
@@ -10229,6 +10233,8 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
         if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
