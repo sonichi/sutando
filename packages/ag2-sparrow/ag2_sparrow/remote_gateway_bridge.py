@@ -10230,7 +10230,9 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
-        if e.code >= 500 or redirected(e.code):
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
+        if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:

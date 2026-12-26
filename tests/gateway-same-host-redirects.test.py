@@ -37,7 +37,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, cert=None):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.asked, self.sent, self.answer = [], [], None
+        self.asked, self.sent, self.answer, self.only = [], [], None, ""
         if cert:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(cert)
@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.server.asked.append((self.command, self.path))
         self.server.sent.append(sent)
-        away = self.server.answer if self.path != "/there" else None
+        away = self.server.answer if self.path != "/there" and self.path.endswith(self.server.only) else None
         body = b'{"ok": true}'
         self.send_response(away[0] if away else 200)
         if away and away[1]:
@@ -89,6 +89,7 @@ class RedirectsTest(unittest.TestCase):
         cls.url = f"https://localhost:{cls.port}"
 
     def setUp(self):
+        self.gate.only = ""
         for name, value in (("URL", self.url), ("TOKEN", TOKEN)):
             patch = mock.patch.object(gw, name, value)
             patch.start()
@@ -176,7 +177,7 @@ class RedirectsTest(unittest.TestCase):
                 self.assertEqual(one_pass(), [], "sent after it was taken")
         self.assertEqual(self.other.asked + self.plain.asked, [])
 
-    def test_a_result_waits_with_its_file_when_that_is_redirected(self):
+    def test_a_result_goes_out_with_a_note_when_only_its_file_is_redirected(self):
         file = gw.RESULTS_DIR / "a.txt"
         file.write_text("a file")
         with mock.patch.object(gw, "is_path_sendable", lambda *_a, **_k: True):
@@ -184,13 +185,12 @@ class RedirectsTest(unittest.TestCase):
                 with self.subTest(to=name, code=code):
                     tid = f"task-with-file-{n}"
                     one_pass = self.result(tid, f"see [file: {file}]")
-                    self.gate.answer = (code, to)
-                    first, = one_pass()
-                    self.assertEqual((first["ordinal"], "body" in first), (0, False), "the answer waits")
-                    self.gate.answer = None
-                    again, answer = one_pass()
-                    self.assertEqual(again, first, "the same file under the same number")
-                    self.assertNotIn("not sent", answer["body"])
+                    self.gate.answer, self.gate.only = (code, to), "/media"
+                    file_sent, answer = one_pass()
+                    self.assertEqual((file_sent["ordinal"], answer["id"]), (0, tid))
+                    self.assertIn("I couldn't confirm that the file arrived", answer["body"])
+                    self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "taken")
+                    self.assertEqual(one_pass(), [], "sent again")
 
     def test_a_redirected_message_is_unclear_and_repeated_only_where_its_key_is_known(self):
         message = json.dumps({"room_id": "!room:example.org", "body": "hello"}).encode()
