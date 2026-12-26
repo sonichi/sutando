@@ -465,6 +465,14 @@ with `vault_changed` and writes nothing. An entry with no id or no fingerprint i
 again. `set_vault_key` still replaces whatever is there; its result's `overtook` (and the chat and CLI
 replies) say when another write of the key in this workspace landed while it waited.
 
+**Requests with an id** (`src/vault_saves.py`; `current`, `set`, `remove` and `check` of
+`skills/secret-vault/secret-vault.py`) let a caller that lost an answer ask how its save or removal came out,
+and write only while the name still is as the caller saw it. They hold the same writer lock. What they must
+remember is in `state/secret-vault/saves.json`, beside the index and never in it: requests not settled yet,
+marks for what the index does not describe, and closed request ids (kept for a day). None of it is a value.
+`security` holds `~/.sutando-secret-vault/helper.lock`, shared, for as long as a write runs, so these commands
+can tell that one is still running; other writers neither wait for it nor need it.
+
 **The value travels on stdin**, as one `security -i` line (`src/keychain_stdin.py`), never as an argument.
 That line holds 4,000 bytes: about 3.9 KB of printable ASCII, or about 1.9 KB of anything with a newline,
 tab or non-ASCII character, which goes as hex. A longer value is refused with `vault_value_refused` and its
