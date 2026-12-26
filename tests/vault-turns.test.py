@@ -171,13 +171,24 @@ class Parts(unittest.TestCase):
         # Right after a command without a value one turn of talk is taken for it, as in English.
         self.assertEqual(vault_turns.clean_turns(turns(["vault set KEY", *self.TALK]))[1].count(True), 1)
 
+    def test_a_long_request_with_a_number_and_its_unit_stays(self):
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for between in ([], ["> 好的。"]):
+                for text in ("帮我订两张100元的票，明天下午", "明日の午後に100人で入れるお店を予約してください", "내일 오후에 표 두 장 100원에 예약해 주세요",
+                             "帮我订两张 100 元的票，明天下午", "2026年12月帮我订两张100元的票，明天下午", "book two tickets for 100 dollars tomorrow"):
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+                for text in ("请保存zqabc123，谢谢", "是4821吧", "是482吧", "帮我记一下482，后面的我等一下再说", "前面的几个数字是482吧，后面的我等一下再说", "我的门锁密码改成482号了，你帮我记一下好吗",
+                             "帮我记一下后面的数字482号然后917号，谢谢", "帮我订两张1000元的票，明天下午", "帮我记一下这个数字48-213号，谢谢你", "帮我记一下这个zq482号，后面的等一下再说", "两张100元的票",
+                             "前面的几个数字是482号，后面的我等一下再说", "先记下 482 还有917人で予約してください", "口令后面还有 100人で予約してください", "2026年我们一起去 zq482 后面还有 917", "帮我记一下是482元，然后还有917元，谢谢你"):
+                    self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
     def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
         for start in (["vault set KEY"], ["vault set KEY zqa1"]):
             for between in ([], ["> 好的。"]):
                 for text in ("请保存zqabc123", "请保存ZQabc123，谢谢", "zqabc123です", "はい、zq-9xです", "是zq4821吧", "请保存zqab!cd，谢谢", "是 zqa1 b2", "请用 zqabc123 这个"):
                     texts, withheld, _still = vault_turns.clean_turns(turns([*start, *between, text]))
                     self.assertTrue(withheld[-1], (start, between, text))
-                for text in ("是4821吧", "是48213，谢谢", "是四八二一九七", "四八二九です"):
+                for text in ("是4821吧", "是48213，谢谢", "是四八二一九七", "是幺三八零", "四八二九です"):
                     self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
 
     def test_digits_in_groups_are_withheld_with_the_agent_in_between(self):

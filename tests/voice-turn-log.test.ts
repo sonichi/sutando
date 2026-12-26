@@ -176,8 +176,8 @@ describe('a long value while the cleaner cannot run', () => {
 
 	it('is hidden when it is spelled the way people spell a key', () => {
 		writeFileSync(BROKEN, '');
-		for (const piece of ['boy as in the boat', 'and then it is t again', 'and then a Capital tree', 'and then the uppercase one', 'and then a dash please', 'the next is what follows', 'and then it is Seven',
-			'and then bravo please', 'and then it is x47', 'please note that it is 47', 'and it is the letter there', '然后是大写的那个字，好吗', '下一个是我的那个，好吧', '然后是七，你记好了吗', '然后是一，你记好了吗', '然后是下划线，你记好了', '然后是T，你记好了吗', '然后是4，你记好了吗',
+		for (const piece of ['boy as in the boat', 'and then it is t again', 'and then a Capital tree', 'and then the uppercase one', 'and then a dash please', 'and then the hyphen please', 'and then the upper please', 'and then the lower please', 'and then it is seventeen', 'and then it is ninety', 'the next is what follows', 'and then it is Seven',
+			'and then bravo please', 'and then it is x47', 'please note that it is 47', 'and it is the letter there', '然后是大写的那个字，好吗', '下一个是我的那个，好吧', '然后是七，你记好了吗', '然后是一，你记好了吗', '然后是幺，你记好了吗', '然后是下划线，你记好了', '然后是T，你记好了吗', '然后是4，你记好了吗',
 			'つぎはエーです、おねがいします', '次は大文字です、お願いします', 'それからななです、お願いします', '河马桌子月亮石头', '好的，谢谢。']) assert.ok(hiddenAfter(piece), piece);
 	});
 

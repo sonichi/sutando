@@ -31,8 +31,11 @@ _QUESTION = re.compile(r"\s*(?:what|which|why|how|who|when|where)\b(?!.*[,;:]|.*
 _SIGNS = ("underscore", "dash", "hyphen", "dot", "slash")
 _QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
 # Digits said in Chinese or Japanese, four or more in a row, as a number read out is; fewer stand in ordinary words.
-_DIGITS_READ_OUT = re.compile("[零〇一二两兩三四五六七八九]{4,}")
+_DIGITS_READ_OUT = re.compile("[零〇幺一二两兩三四五六七八九]{4,}")
+_NUMERALS = "零〇幺一二两兩三四五六七八九十百千"
 _DIGITS = re.compile(r"\d+(?:[-.,/]\d+)*")
+# A number of three digits with its unit, as in 100元; after a value a particle comes there, or a word for "number".
+_WITH_UNIT = re.compile("\\d{3}(?=(?![吧吗嗎呢啊呀哦的でだ이号號番번])[\u3041-\u30ff\u3400-\u9fff\uac00-\ud7a3])")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -51,27 +54,40 @@ def _only_talk(text: str, tokens: "list[str]") -> bool:
             or bool(_QUESTION.fullmatch(text)) and all(map(_plain, tokens)))
 
 
-def _odd(word: str) -> bool:
-    """A word no sentence has: letters with digits or signs in it, no time of day. Chinese and Japanese put no
-    spaces between words, so there it is what stands between their letters that counts, a longer number too."""
+def _too_long_a_number(word: str, turn: str) -> bool:
+    """A number of three digits or more in `word`: no year, and not one such as 100元 when the whole turn is a long
+    sentence with no other such number and no word for a secret."""
+    word, text = (re.sub(r"\d{4}[年년]", "年", t) for t in (word, turn))
+    if not re.search(r"\d{3}", word):
+        return False
+    numbers = [n for n in _DIGITS.finditer(text) if re.search(r"\d{3}", n[0])]
+    letters = sum(c not in _NUMERALS for c in grammar._EAST_ASIAN.findall(text))
+    return not (len(numbers) == 1 and _WITH_UNIT.match(text, numbers[0].start())
+                and letters >= 10 and not grammar._SECRET_EAST_ASIAN.search(text))
+
+
+def _odd(word: str, said: str = "") -> bool:
+    """A word no sentence has: letters with digits or signs in it, no time of day. Chinese and Japanese have no spaces,
+    so there what stands between their letters counts, a longer number too. `said`: the whole turn, if it is more."""
     if not grammar._EAST_ASIAN.search(word):
         return bool(re.search(r"[^\W\d_]", word) and not _LETTERS.fullmatch(word)
                     and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", word, re.IGNORECASE))
     between = [t for part in grammar._EAST_ASIAN.split(word) for t in _tokens(part)]
-    return bool(_DIGITS_READ_OUT.search(word) or re.search(r"\d{3}", re.sub(r"\d{4}[年년]", "", word)) or any(map(_odd, between)))
+    return bool(_DIGITS_READ_OUT.search(word) or _too_long_a_number(word, said or word) or any(map(_odd, between)))
 
 
-def _ordinary(word: str) -> bool:
-    """A word of a sentence: not one letter, not a number."""
+def _ordinary(word: str, said: str = "") -> bool:
+    """A word of a sentence: not one letter, not a number. `said` as for _odd."""
     if grammar._EAST_ASIAN.search(word):
-        return not _odd(word) and not re.fullmatch("[零〇一二两兩三四五六七八九十百千]+", word)
+        return not _odd(word, said) and not re.fullmatch(f"[{_NUMERALS}]+", word)
     return bool(_LETTERS.fullmatch(word)) and _plain(word) and len(word) > 1
 
 
 def _on_its_own(tokens: "list[str]") -> bool:
     """A turn that is little but one odd word; Chinese or Japanese words beside it don't count."""
-    said = [t for t in tokens if t.lower() not in _FILLERS and not (grammar._EAST_ASIAN.search(t) and _ordinary(t))]
-    return len(said) <= 2 and any(map(_odd, said))
+    turn = " ".join(tokens)
+    said = [t for t in tokens if t.lower() not in _FILLERS and not (grammar._EAST_ASIAN.search(t) and _ordinary(t, turn))]
+    return len(said) <= 2 and any(_odd(t, turn) for t in said)
 
 
 def _spelled(tokens: "list[str]") -> bool:
@@ -152,7 +168,7 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
             waiting = LATER if waiting == REST else waiting  # a pause inside a value has no answer in it
         elif waiting in (REST, LATER):
             tokens = _tokens(grammar._seen(text))
-            broken_off = tokens and not any(map(_ordinary, tokens))
+            broken_off = tokens and not any(_ordinary(t, " ".join(tokens)) for t in tokens)
             in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
             hide = bool(waiting == REST and broken_off or _on_its_own(tokens) or in_pieces)
             left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
