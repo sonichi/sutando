@@ -11,10 +11,11 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import types
 from pathlib import Path
+
+from _helpers.watcher_passes import WatcherPasses
 
 REPO = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location(
@@ -127,12 +128,10 @@ def main():
     access_file.write_text(json.dumps({"allowFrom": ["owner-id"]}))
     proactive = bridge.RESULTS_DIR / "proactive-same-slot.txt"
     proactive.write_text("first body")
-    watcher = threading.Thread(target=bridge.result_watcher, daemon=True)
-    watcher.start()
-    time.sleep(0.3)
+    watcher = WatcherPasses(bridge)
     assert len(bridge.app.client.calls) == 1
     proactive.write_text("recreated body")
-    time.sleep(1.2)
+    watcher.next()
     assert len(bridge.app.client.calls) == 1
     assert not proactive.exists()
     audit = bridge.STATE_DIR / "result-audit.log"

@@ -60,7 +60,7 @@ def test_telegram_bridge_aligned():
             f"telegram-bridge.py still surfaces (file not found:) — {pat!r}"
         )
     # access-denied (the security-relevant case) still surfaces.
-    assert "(file access denied: " in SRC_TELEGRAM, (
+    assert "say(file_left_out_line(fpath, NOT_ALLOWED" in SRC_TELEGRAM, (
         "telegram-bridge dropped the security-relevant access-denied warning"
     )
 
@@ -70,7 +70,7 @@ def test_file_not_allowed_still_surfaces_to_user():
     to the user. It's a security signal (someone's trying to exfil a
     file outside the allowlist) and silencing it would degrade
     operator + user awareness."""
-    assert '_say(channel, f"(file not allowed: ' in SRC_DISCORD, (
+    assert "_say(channel, file_left_out_line(" in SRC_DISCORD, (
         "(file not allowed: ...) warning was removed too — that's a "
         "security signal and must stay user-visible"
     )

@@ -96,6 +96,8 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- `scripts/review-checks.sh` started without a diff no longer waits forever: at a terminal at once, and when nothing arrives on its input within 30 seconds (`--wait` changes that), it prints its usage and exits 2. ([#7698])
+- `scripts/review-checks.sh` also ends when it is started with its input closed. `src/result_publish.py` and `scripts/current-track-write.py` give up after 10 minutes when nothing at all arrives on their input, instead of waiting forever; a writer that is slow after its first byte is never cut off. `result_publish.py` refuses an empty body, which it used to publish as an empty result. ([#7706])
 - worker-pool: a claim for a worker's own agent that got no clear answer keeps its secret, and the message prints the command that finishes it; before, the claim could be lost although the owner had approved it. A redirect no longer ends the wait for the owner's approval while their link still works. When an approval card may have been posted, the text that replaces it says "You may have this already".
 - commons-app-builder: research desks and task boards built from the templates notice when the viewer allows the page late, and fill in names and the list of agents, instead of showing "?" until the page is opened again. Apps already built keep the old behavior until rebuilt. ([#7684])
 - commons-app-builder: polls and trackers built from the templates notice when the viewer allows the page late, instead of showing "your vote: ?" or "Added by ?" until it is opened again. Apps already built keep the old behavior until rebuilt. ([#7664])

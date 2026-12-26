@@ -50,6 +50,10 @@ def draw():
     top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
     top += ["✳ Thinking… (2s · esc to interrupt)"] if go_on else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
+    if say.get("continued"):        # a full screen, on which "continue" was sent once before: what is taken now moves it up
+        sent = open(d + "/taken").read().splitlines() if os.path.exists(d + "/taken") else []
+        above = ["  an old line"] * 30 + ["❯ continue"] + ["  what came of it"] * 9 + top[:2] + ["❯ " + t for t in sent]
+        top = (above + top[2:])[-26:]
     if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if go_on else [])
     rows = top + model + ["  a line of work"] * (int((time.time() - began) / 2 + 1).bit_length() % 3 if say.get("moves") else 0) + [RULE, "❯\xa0" + (text or "\x1b[38;5;246m" + say["hint"] + "\x1b[39m") if say.get("hint") else "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
     prompt = len(rows) - 2

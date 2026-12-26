@@ -84,7 +84,7 @@ def _load(name: str, path: Path):
     return mod
 
 
-NEEDLE = "no path"
+NEEDLE = "didn't say which one"
 
 
 def telegram_case(body: str) -> list:
