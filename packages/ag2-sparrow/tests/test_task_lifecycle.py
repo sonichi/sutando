@@ -136,6 +136,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.work = Path(self.tmp.name)
+        self.drop_lock_dir()        # of another root that had this inode, and was removed without its lock directory
         self.addCleanup(self.drop_lock_dir)
         self.clock = Clock()
 
@@ -321,6 +322,14 @@ class LockTest(Base):
             rc, err = self.main()
         self.assertEqual(rc, 3)
         self.assertIn("refusing to start: %s is held by a process whose record is unreadable" % self.work, err)
+
+    def test_a_fresh_root_inherits_no_lock_directory_from_an_older_one_with_its_inode(self):
+        left = Path(holder_lock.lock_dir(str(self.work)))
+        (left / "holder").mkdir(parents=True)
+        fresh = type(self)("test_other_lock_failures_are_exit_2")
+        with mock.patch.object(tempfile, "TemporaryDirectory", return_value=self.tmp):
+            fresh.setUp()
+        self.assertFalse(left.exists())
 
     def test_other_lock_failures_are_exit_2(self):
         d = Path(holder_lock.lock_dir(str(self.work)))
