@@ -598,7 +598,10 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
     task_id = delivery["task_id"]
     if sup.is_paused(workspace, worker_id) or suspension(workspace):
         return {"worker_id": worker_id, "outcome": "rearm-queued", "task_id": task_id}
-    prompt = f"Read {delivery.get('task_file') or pd.payload_path(Path(workspace), task_id)} and complete that routed recovery task."
+    # Short, so that it stays in one row: a line Claude Code breaks between words is typed and never sent. The session
+    # has both folders in its environment; the shared one holds the task, a worker's inbox there only a mark.
+    shared = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent == Path(workspace) / "tasks"
+    prompt = f"TASK_FILE: {'$SUTANDO_WORKSPACE_DIR/tasks' if shared else '$SUTANDO_TASKS_DIR'}/{task_id}.txt"
     try:
         sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),
             refuse_if_pending=True, require_limit=True, runner=run,

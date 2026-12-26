@@ -1,4 +1,5 @@
 """Usage-limit reset parsing and bounded recovery decisions, without a live pane."""
+import json
 import sys
 import subprocess
 import shutil
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "tests"))
+from _helpers.claude_pane import OnTmux  # noqa: E402
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
@@ -360,6 +362,47 @@ class LimitRecovery(unittest.TestCase):
                     self.assertFalse(received.exists() and received.read_text().strip())
                 finally:
                     subprocess.run(cmd + ["kill-server"], capture_output=True)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux required")
+class RecoveryLine(OnTmux):
+    """The line that wakes a worker at its limit, on a real tmux with the shared sender, in a narrow pane as well."""
+
+    def test_it_is_sent_in_a_narrow_pane_and_names_the_task_the_worker_opens(self):
+        import os
+        import spawn_worker as spawn
+        import pool_remedy as remedy
+        import pool_ask
+        for columns in (100, 80):
+            for own in (False, True):
+                with self.subTest(columns=columns, own_folders=own):
+                    self.pane(limit=True, wraps=True, columns=columns)
+                    ws = self.dir / "ws"
+                    wid = sup.wi.new_worker_id()
+                    sup.wi.create_worker(ws, runtime="claude", cwd=str(ws), host="fixture",
+                                         session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
+                    sup.pr.register_worker(ws, wid, "fixture-worker")
+                    if own:
+                        import connections as C
+                        C.record_path(ws).parent.mkdir(parents=True, exist_ok=True)
+                        rows = [{"server": "srv.example", "instance": i, "gateway_url": "https://chat.srv.example",
+                                 "token_ref": f"AG2_REMOTE_TOKEN_{i.upper()}", "primary": not w, "added_by": "owner", "verified": True,
+                                 "added_at": "2026-11-16T00:00:00Z", "server_source": "gateway", "agent_mxid": f"@{i}:srv.example",
+                                 **({"worker": w, "dirs": "own"} if w else {})} for i, w in (("core", ""), ("w", wid))]
+                        C.record_path(ws).write_text(json.dumps({"schema_version": 1, "connections": rows}))
+                        self.assertIsNotNone(C.worker_dirs(wid, ws))
+                    pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
+                    with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                            patch.object(remedy.sup, "work_outstanding", return_value=True):
+                        result = remedy.retry_limit(ws, REPO, wid)
+                    self.assertEqual(result["outcome"], "rearm-sent", self.screen())
+                    line = self.got().strip()
+                    # As the worker's own shell reads it, with the environment its launcher gives the session.
+                    env = {**os.environ, **spawn.inbox_env(ws, wid)}
+                    opened = subprocess.run(["bash", "-c", f'cat "{line.removeprefix("TASK_FILE: ")}"'], env=env,
+                                            capture_output=True, text=True)
+                    self.assertIn(f"id: {result['task_id']}\n", opened.stdout, line + opened.stderr)
+                    self.assertIn("Re-arm your session-role task watcher", opened.stdout)
 
 
 if __name__ == "__main__":
