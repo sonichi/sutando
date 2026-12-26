@@ -30,7 +30,8 @@ import ssl  # noqa: E402
 
 ROOM, TID = "!room:example.org", "task-1"
 START = 1_800_013_800.0
-UNSURE = "[attachment plan.txt: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
+UNSURE = "I couldn't confirm that the file for this message arrived. If you don't see it, ask me for it again."
+NOT_ATTACHED = "I couldn't attach a file to this message."
 _ENDED = subprocess.Popen([sys.executable, "-c", "pass"])
 _ENDED.wait()
 DEAD = _ENDED.pid
@@ -175,7 +176,7 @@ class SentOnce(unittest.TestCase):
                 self.passes(200, tid=tid)
                 self.assertEqual(self.server.files, ["plan.txt"])
                 self.assertIn("Here it is", self.server.replies[tid])
-                self.assertNotIn("attachment", self.server.replies[tid])
+                self.assertNotIn("attach", self.server.replies[tid])
 
     def test_a_refused_sign_in_after_a_sleep_holds_the_file_no_longer_than_its_text(self):
         self.now += 9 * 3600                            # asleep: the sign-in ran out meanwhile
@@ -193,7 +194,7 @@ class SentOnce(unittest.TestCase):
         self.reply()
         self.server.upload = http_error(401, SIGNED_OUT)
         self.passes(300, step=300.0)
-        self.assertIn("Here it is\n[attachment not sent: plan.txt (it could not be sent in a day of trying)]", self.server.replies[TID])
+        self.assertIn(f"Here it is\n{NOT_ATTACHED}", self.server.replies[TID])
 
     def test_once_the_text_is_stored_the_same_text_is_ruled_on(self):
         self.reply(body="")
@@ -217,13 +218,13 @@ class SentOnce(unittest.TestCase):
         self.passes(960, step=1.0)
         self.assertEqual(self.server.files, ["plan.txt"])
         self.assertIn("Here it is", self.server.replies[TID])
-        self.assertNotIn("attachment", self.server.replies[TID])
+        self.assertNotIn("attach", self.server.replies[TID])
 
     def test_a_file_the_server_could_not_be_reached_for_all_day_does_not_hold_the_text(self):
         self.reply()
         self.server.upload = urllib.error.URLError(ConnectionRefusedError())
         self.passes(300, step=300.0)
-        self.assertIn("[attachment not sent: plan.txt (it could not be sent in a day of trying)]", self.server.replies[TID])
+        self.assertIn(NOT_ATTACHED, self.server.replies[TID])
 
     def test_the_wait_for_a_file_ends_after_a_day_of_trying_however_often_the_bridge_restarts(self):
         for every in (6, 20):
@@ -234,7 +235,7 @@ class SentOnce(unittest.TestCase):
                 while tid not in self.server.replies and self.now - start < 10 * 86400:
                     self.passes(every * 12, step=300.0, tid=tid)
                     self.restart()
-                self.assertIn("[attachment not sent: plan.txt", self.server.replies[tid])
+                self.assertIn(NOT_ATTACHED, self.server.replies[tid])
                 self.assertTrue(24 <= (self.now - start) / 3600 <= 24 + 2 * every, (self.now - start) / 3600)
 
     def two_files(self, tid=TID):
@@ -251,7 +252,7 @@ class SentOnce(unittest.TestCase):
         while TID not in self.server.replies and self.now - start < 5 * 86400:
             self.passes(12, step=300.0)
             self.restart()
-        self.assertEqual(self.server.replies[TID].count("attachment not sent"), 2)
+        self.assertEqual(self.server.replies[TID].count(NOT_ATTACHED), 2)
         self.assertLess(self.now - start, 27 * 3600)
 
     def test_one_file_that_ended_and_one_still_open_hold_the_text_once_and_only_the_failed_one_is_named(self):
@@ -357,10 +358,10 @@ class SentOnce(unittest.TestCase):
         for n, (state, upload, status, note) in enumerate((
                 ("waiting", urllib.error.URLError(ConnectionRefusedError()), "READY", None),
                 ("unclear", TimeoutError("cut"), "PARKED", UNSURE),
-                ("refused", http_error(429, b"slow down"), "PARKED", "[attachment not sent: plan.txt (HTTP 429)]"),
-                ("too big for a hop", http_error(413, b"<html>"), "PARKED", "[attachment not sent: plan.txt (HTTP 413)]"),
+                ("refused", http_error(429, b"slow down"), "PARKED", NOT_ATTACHED),
+                ("too big for a hop", http_error(413, b"<html>"), "PARKED", NOT_ATTACHED),
                 ("blocked", http_error(403, BLOCK_PAGE), "PARKED",
-                 "[attachment not sent: plan.txt (it was blocked by a filter in front of s.space)]"),
+                 NOT_ATTACHED),
                 ("sent", None, "DELIVERED", ""))):
             with self.subTest(state):
                 tid = f"task-state{n}"
@@ -416,7 +417,7 @@ class SentOnce(unittest.TestCase):
         self.server.upload = http_error(413, b'{"error": "media exceeds 26214400 bytes"}')
         self.reply()
         self.passes(1)
-        self.assertEqual(self.server.replies[TID], "Here it is\n[attachment not sent: plan.txt (HTTP 413)]")
+        self.assertEqual(self.server.replies[TID], f"Here it is\n{NOT_ATTACHED}")
         for n, why in enumerate(("missing", "folder", "refused", "no room")):
             with self.subTest(why=why):
                 tid = f"task-local{n}"
@@ -431,7 +432,7 @@ class SentOnce(unittest.TestCase):
                     self.passes(1, tid=tid)
                 if why == "folder":
                     self.file.rmdir()
-                self.assertIn("[attachment not sent: plan.txt (", self.server.replies[tid])
+                self.assertIn(NOT_ATTACHED, self.server.replies[tid])
                 self.assertNotIn("/", self.server.replies[tid])
         self.assertEqual(self.server.tries, 1)
 
@@ -464,7 +465,7 @@ class SentOnce(unittest.TestCase):
         with patch.object(gw._delivery_core("file").backend, "publish", side_effect=OSError("disk full")):
             self.passes(1, tid="task-unwritable")
         self.assertEqual((self.server.tries, self.server.replies["task-unwritable"]),
-                         (0, "Here it is\n[attachment not sent: plan.txt (its upload could not be recorded first)]"))
+                         (0, f"Here it is\n{NOT_ATTACHED}"))
         self.reply()
         with patch.object(gw, "_deliver_result_payload", side_effect=Crash()):
             self.passes(1)                              # the file arrives, its text is not stored
@@ -485,9 +486,20 @@ class SentOnce(unittest.TestCase):
         self.passes(1, tid="task-b")
         self.assertEqual(self.server.files, ["plan.txt", "plan.txt"])
 
-    def test_a_reason_that_still_names_a_folder_is_not_shown(self):
-        self.assertEqual(gw._attachment_note("/a/plan.txt", "read failed: /private/a/other"),
-                         "[attachment not sent: plan.txt (it could not be read)]")
+    def test_the_owner_reads_the_name_and_a_reason_in_plain_words(self):
+        for reason, why in (("read failed: /private/a/other", "it couldn't be read"), ("path not allowlisted", "I'm not allowed to send it"),
+                            ("file exceeds 5 bytes", "it is too big"), ("HTTP 413", "it is too big"), ("HTTP 404", "the server refused it"),
+                            ("room is encrypted", "this chat is encrypted"),
+                            ("it could not be sent in a day of trying", "it could not be sent in a day of trying")):
+            self.assertEqual(gw._attachment_note("/a/plan.txt", reason, True), f"I couldn't attach plan.txt: {why}.")
+            self.assertEqual(gw._attachment_note("/a/plan.txt", reason), NOT_ATTACHED)
+        self.assertEqual(gw._attachment_note("/a/plan.txt", gw._MAYBE_SENT, True),
+                         "I couldn't confirm that plan.txt arrived. If you don't see it, ask me for it again.")
+
+    def test_an_agent_is_not_asked_to_ask_again(self):
+        for sender, want in (("@ann:x", UNSURE), ("@dot.agent:x", UNSURE.partition(" If you")[0])):
+            self.assertEqual(gw._attachment_note("/a/plan.txt", gw._MAYBE_SENT, False, f"user_id: {sender}\n"), want)
+
 
 
 if __name__ == "__main__":

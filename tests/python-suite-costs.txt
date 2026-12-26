@@ -98,6 +98,7 @@
 1 tests/ag2-sparrow-mcp-name-shim.test.py
 9 tests/ag2-sparrow-on-task-wake.test.py
 5 tests/ag2-sparrow-openclaw-adapter.test.py
+23 tests/ag2-sparrow-owner-request.test.py
 0 tests/ag2-sparrow-process-gone.test.py
 1 tests/ag2-sparrow-relay-loop.test.py
 5 tests/ag2-sparrow-result-latency.test.py
@@ -1626,6 +1627,7 @@
 1 tests/vault-delete.test.py
 0 tests/vault-exclude-extra-additive.test.py
 8 tests/vault-intercept.test.py
+20 tests/vault-set-whole-line.test.py
 0 tests/vault-skill.test.py
 1 tests/verify-platform-card.test.py
 2 tests/voice-agent-kill-path-gate.test.py

@@ -6,6 +6,7 @@
 packages/ag2-sparrow/*
 .github/workflows/ci.yml
 scripts/parallel-suite-lane.sh
+scripts/real_home_guard.py
 scripts/shard-by-cost.sh
 tests/sparrow-suite-costs.txt
 .coveragerc

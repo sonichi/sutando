@@ -3,6 +3,7 @@
 # switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (host .env > env > manifest; default off).
 # switch-model.sh --auto-on-limit-owner: prints on|off when the owner set it, else unset (the manifest's value, copied into the session or not).
 # switch-model.sh --choices: prints the owner's MODEL_SWITCH_CHOICES (same order of sources), `id=Title;...`.
+# Exit 19: a question or a menu is open on the screen, so nothing was typed.
 # --tell-unsent: a failure (1, 7 or 15) before anything of the switch was typed exits 17 instead.
 # --expect-account FINGERPRINT (core_limit_hold.py signed-in): no key goes once the session's folder is signed in to another; exit 18.
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
@@ -262,6 +263,7 @@ if [ -x "$SENDER" ] || [ -f "$SENDER" ]; then
     0) LIVE=1;;
     3) LIVE="";;
     5) echo "switch-model: refused — $(cat "$REC_DIR/.send-preflight.err"); nothing changed" >&2; exit 5;;
+    11) echo "switch-model: refused — $(cat "$REC_DIR/.send-preflight.err"); nothing changed" >&2; exit 19;;
     *) echo "switch-model: refused — $(cat "$REC_DIR/.send-preflight.err"); nothing changed" >&2; exit 7;;
   esac
 else
@@ -300,12 +302,14 @@ GATE="$REPO/src/self_opened_gate.py"
 TYPED=typed
 bash "$SENDER" "$SESSION" "/model $MODEL" --socket "$SOCK" --refuse-if-pending ${EXPECT[@]+"${EXPECT[@]}"} ${STILL[@]+"${STILL[@]}"} > /dev/null; SEND_RC=$?
 # The sender's own exits for "refused before typing" (pane_gate.REFUSED_BEFORE_TYPING).
-case "$SEND_RC" in 3|4|5|6|8|10|11) TYPED="";; esac
+case "$SEND_RC" in 3|4|5|6|7|8|10|11) TYPED="";; esac
 if [ "$SEND_RC" = 12 ]; then
   "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; account_changed "while its turn to type was awaited; nothing sent"
 elif [ "$SEND_RC" = 125 ]; then
   "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"
   echo "switch-model: send may have applied (rc=125); picker attribution retained, nothing recorded" >&2; exit 7
+elif [ "$SEND_RC" = 11 ]; then
+  "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: a question or a menu came up on the screen; nothing sent, nothing recorded" >&2; exit 19
 elif [ "$SEND_RC" != 0 ]; then
   "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: send failed; nothing recorded" >&2; exit 7
 fi

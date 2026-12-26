@@ -19,6 +19,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 MIGRATE="$REPO/scripts/sutando-migrate.sh"
+# shellcheck source=tests/lib/own-home.sh
+. "$SCRIPT_DIR/lib/own-home.sh"
 
 fail=0
 
@@ -60,23 +62,14 @@ grep -qF <<<"$COMMIT_MAIN_BLOCK" '[ "$NO_CLAUDE_IMPORT" = "0" ]' \
 # Per owner directive 2026-06-06 + feedback_e2e_tests_for_contributions: real
 # E2E proves it works in the user's system, not just structural greps.
 #
-# **Honest scope note:** full destination isolation (asserting the FILES land
-# in a tmp `<dest>/.claude-sutando/projects/<slug>/memory/`) requires either
-# (a) refactoring `sutando-shell-setup.sh` to honor a pre-set CLAUDE_DIR env
-# var, or (b) creating a fake-repo with its own sutando.config.json. Both are
-# out of scope for this fix-PR. Empirically verified in a manual run during
-# development that the auto-import DOES copy `~/.claude/projects/<slug>/*`
-# files to the configured CLAUDE_DIR target (= the live workspace's
-# `.claude-sutando/...`).
+# The import goes to this test's own home and workspace (lib/own-home.sh), never the live one.
 #
 # This test verifies the END-TO-END WIRING in a tmp invocation:
 # 1. Migrate runs to completion (exit 0)
 # 2. The "invoking sutando-shell-setup.sh --import" announcement appears
 # 3. The "Claude memory import: ok" success line appears (proves --import ran)
 #
-# These three together prove the wiring fires end-to-end. Asserting the
-# specific destination path requires the isolation refactor above (filed as
-# follow-up).
+# These three together prove the wiring fires end-to-end.
 TMP_E2E="$(mktemp -d -t sutando-mig-e2e.XXXXXX)"
 mkdir -p "$TMP_E2E/src-c/notes"
 echo "src-c-content" > "$TMP_E2E/src-c/notes/foo.md"
