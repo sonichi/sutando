@@ -6933,11 +6933,23 @@ def _closed_why(error: dict) -> str:
     return f"closed on the server ({error.get('error_code')}{f', {reason}' if reason else ''})"
 
 
-def _holder_of(tid: str) -> str:
-    """The worker this inbox's router gave the task to, "" for the inbox's own agent."""
+def _holder_of(tid: str, text: str) -> str:
+    """The worker a closed task was for, "" for the inbox's own agent: whom the router gave it to, else whom it would have
+    given it to, by the worker the task names or the one its room is bound to. The router decides about the note anew."""
     if TASK_ADDRESSEE is not None:
         return TASK_ADDRESSEE() or ""
-    return next((p.parent.name for p in (_STATE.parent / "deliveries").glob(f"*/{glob.escape(tid)}.txt")), "")
+    held, _blind = _delivery_recipient(tid)
+    if held:
+        return held
+    headers = local_task_protocol.parse_task_headers_by_layout(text).headers
+    if headers.get("requested_worker"):
+        return _one_line(headers["requested_worker"]).strip()
+    try:
+        bound = json.loads((_STATE / "bindings.json").read_text(encoding="utf-8"))["bindings"].get(headers.get("channel_id"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    first = bound[0] if isinstance(bound, list) and bound else bound
+    return first if isinstance(first, str) and first != _CORE_RECIPIENT else ""
 
 
 # A note the agent took up and gave no result to is done with this long after its last activity.
@@ -6989,8 +7001,8 @@ def _withdraw_closed(t, why: str) -> None:
             if (activity is not None and activity >= mtime) or _seat_took(tid, mtime):
                 break                           # the core's turn has touched it: taken
             # The record first: once the file is gone, nothing else here names the room and the sender.
-            if isinstance(lost, str) and not closed_unread.note(
-                    CLOSED_UNREAD_FILE, tid, path.read_text(encoding="utf-8", errors="replace"), lost, _holder_of(tid), _durable_write):
+            text = path.read_text(encoding="utf-8", errors="replace") if isinstance(lost, str) else ""
+            if isinstance(lost, str) and not closed_unread.note(CLOSED_UNREAD_FILE, tid, text, lost, _holder_of(tid, text), _durable_write):
                 if not closed_unread.may_go_unrecorded(tid):
                     _log_backoff((tid, "closed-unrecorded"), f"task {tid}: {why}, and could not be recorded as lost — "
                                  "its task file stays for now")
