@@ -1108,10 +1108,11 @@ class PackagedRepairing(Repairing):
     copy = PACKAGED
 
 
-class WhyNotPrivate(unittest.TestCase):
+class WhyNotPrivate(Case):
     """`why_not_private`: the read-only question a reader asks of the file it has open."""
 
     def setUp(self):
+        super().setUp()
         self.tmp = enter(self, tempfile.TemporaryDirectory())
         self.record = os.path.join(self.tmp, "problems.jsonl")
 
@@ -1138,6 +1139,10 @@ class WhyNotPrivate(unittest.TestCase):
                 (dict(fail={"facts": OSError("denied")}), "its owner and access list could not be read (OSError)")):
             why, win = self.ask(**layer)
             self.assertEqual((why, win.set), (expected, []), layer)
+
+
+class PackagedWhyNotPrivate(WhyNotPrivate):
+    copy = PACKAGED
 
 
 if __name__ == "__main__":

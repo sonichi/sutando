@@ -359,7 +359,13 @@ class TwilioSetupTests(unittest.TestCase):
         p = pathlib.Path(self.tmp, "x.env")
         p.write_text("A=1\n")
         real_unlink = os.unlink
-        for unlink in (real_unlink, mock.Mock(side_effect=OSError("busy"))):
+        leftover = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+
+        def busy(path):
+            # The older version's leftover is absent; only the new temp file cannot be removed.
+            raise FileNotFoundError(path) if pathlib.Path(path).name == leftover.name else OSError("busy")
+
+        for unlink in (real_unlink, mock.Mock(side_effect=busy)):
             with mock.patch.object(self.mod.os, "replace", side_effect=OSError("denied")), \
                     mock.patch.object(self.mod.os, "unlink", unlink):
                 with self.assertRaises(OSError):
