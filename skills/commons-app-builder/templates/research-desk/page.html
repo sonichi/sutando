@@ -336,7 +336,7 @@
   };
 
   // ---- your agents: artifact.agent.list answers [] until the viewer allows the page.
-  let agents = [], agentsShown = false;
+  let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
   const ASK_HELP = $('ask-help').textContent;
   const pendingKeys = new Map();     // what -> key: a retry after an unknown outcome reuses its key
   const maybeSent = new Set();       // what: 'send outcome unknown', so this page does not ask it again
@@ -359,14 +359,16 @@
       const wait = document.createElement('option');
       wait.value = ''; wait.disabled = true; wait.textContent = 'Waiting for you to allow this page…';
       sel.appendChild(wait);
+      wait.selected = true;                            // a disabled only option is not picked by itself
       $('ask-help').textContent = 'Waiting for you to allow this page… Your own agents are listed once you do.';
     }
     // agent.list() answers an array, or {ok: false, reason} when it cannot: never assume an array.
-    let got = [];
-    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = []; }
+    let got = null;
+    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
     const next = Array.isArray(got) ? got : [];
-    const same = next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
+    const same = unread === !Array.isArray(got) && next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
     agents = next;
+    unread = !Array.isArray(got);
     if (same && agentsShown) return false;
     agentsShown = true;
     const sel = $('agent');
@@ -383,10 +385,11 @@
     else {
       const none = document.createElement('option');
       none.value = ''; none.disabled = true;
-      none.textContent = allowed ? 'You have no agent of your own here' : 'Not allowed yet';
+      none.textContent = !allowed ? 'Not allowed yet' : unread ? 'Your agents could not be read' : 'You have no agent of your own here';
       sel.appendChild(none);
+      none.selected = true;
       $('ask-help').textContent = allowed
-        ? 'You have no agent of your own in this room yet. ' + ASK_HELP
+        ? (unread ? 'Your agents could not be read. Open the list to try again. ' : 'You have no agent of your own in this room yet. ') + ASK_HELP
         : 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
     }
     return true;

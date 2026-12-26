@@ -309,7 +309,7 @@
   };
 
   // ---- your own agents. userId is present only when the agent is a member of this room.
-  let agents = [], agentsShown = false;
+  let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
   const NOBODY = () => {
     const none = document.createElement('option');
     none.value = ''; none.textContent = 'No agent (a person does it)';
@@ -340,11 +340,12 @@
       $('who-help').textContent = 'Waiting for you to allow this page… Your own agents are listed once you do. ' + WHO_HELP;
     }
     // agent.list() answers an array, or {ok: false, reason} when it cannot: never assume an array.
-    let got = [];
-    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = []; }
+    let got = null;
+    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
     const next = Array.isArray(got) ? got : [];
-    const same = next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
+    const same = unread === !Array.isArray(got) && next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
     agents = next;
+    unread = !Array.isArray(got);
     if (same && agentsShown) return;
     agentsShown = true;
     const sel = $('who');
@@ -364,6 +365,11 @@
       no.value = 'not-allowed'; no.disabled = true; no.textContent = 'Not allowed yet';
       sel.appendChild(no);
       $('who-help').textContent = 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
+    } else if (unread) {
+      const no = document.createElement('option');
+      no.value = 'unread'; no.disabled = true; no.textContent = 'Your agents could not be read';
+      sel.appendChild(no);
+      $('who-help').textContent = 'Your agents could not be read. Open the list to try again. ' + WHO_HELP;
     }
   };
   // Re-read on demand: after the first allowed write, and whenever the picker is opened.

@@ -1948,6 +1948,39 @@ for (const tpl of ['research-desk', 'task-board']) {
   });
 }
 
+// Allowed, but the list cannot be read: the page says so, never "no agent", and opening the list asks again.
+for (const [tpl, list, help] of [['task-board', 'who', 'who-help'], ['research-desk', 'agent', 'ask-help']]) {
+  for (const [how, bad] of [['rejects', () => { throw new Error('your agents could not be read'); }],
+    ['answers-a-refusal', () => ({ ok: false, reason: 'your agents could not be read' })]]) {
+    let answer = bad;
+    const b = fakeMulti({ dbs: tpl === 'research-desk' ? deskDbs() : boardDbs(), primary: 'd1', agents: (c) => answer(c) });
+    const r = await run(tpl, { bridge: b });
+    await settle(20);
+    const words = () => r.byId.get(list).options.map((o) => o.textContent).join('|') + ' ' + r.byId.get(help).textContent;
+    const failed = words();
+    const picked = r.byId.get(list).options.filter((o) => o.selected).map((o) => o.textContent);
+    answer = () => [];
+    r.byId.get(list).dispatch('focus');
+    await settle(20);
+    const none = words();
+    answer = () => AGENTS;
+    r.byId.get(list).dispatch('focus');
+    await settle(20);
+    const read = words();
+    check(`${tpl}/agents-unread-${how}`, () => {
+      assert.match(failed, /Your agents could not be read.*Open the list to try again/);
+      assert.doesNotMatch(failed, /You have no agent/);
+      assert.doesNotMatch(none, /could not be read/);
+      assert.doesNotMatch(read, /could not be read|You have no agent/);
+      assert.equal(r.byId.get(list).options.length, tpl === 'task-board' ? 3 : 2);
+      if (tpl === 'research-desk') {
+        assert.deepEqual(picked, ['Your agents could not be read']);
+        assert.match(none, /You have no agent of your own/);
+      }
+    });
+  }
+}
+
 /* ===== core review of 901bb356: agents after consent, retry, unchecked State write, mutants ===== */
 // agent.list() answers [] until the page is allowed; the first allowed write is what allows it.
 const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[0] === 'write') ? AGENTS : []);
@@ -2478,7 +2511,7 @@ const mountAsking = async (template, mount, waits, arm = () => {}) => {
   // As the host does: held while the question is open, and [] when the page is not allowed.
   if (b.art.agent) {
     const list = b.art.agent.list;
-    b.art.agent.list = async () => { st.lists += 1; try { await gate(st.heldLists); } catch (e) { return []; } return list(); };
+    b.art.agent.list = async () => { st.lists += 1; try { await gate(st.heldLists); } catch (_e) { return []; } return list(); };
   }
   st.say = (a) => { st.answer = a; st.held.splice(0).concat(st.heldLists.splice(0)).forEach((ok) => ok(a)); };
   const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
