@@ -49,7 +49,7 @@ _WRITES_PLAIN = re.compile(_WRITES.pattern + r"|^[ \t]*task: ?[\w\\]", re.MULTIL
 # Comments, docstrings and definitions are left out; any other text over several lines is read.
 _NOTE = re.compile(r"""^[ \t]*(?:#|//|\*|/\*).*$|(?<=\s)(?:#|//) .*$|^[ \t]*r?\"{3}(?s:.*?)\"{3}|(?P<kept>\"{3}(?s:.*?)\"{3})|\bdef \w+\(""",
                    re.MULTILINE)
-_CLEANS = re.compile(r"\b(?:confine_user_content|confineUserContent|clean_vault|cleanVaultSet|redact_vault_commands|confine)\(")
+_CLEANS = re.compile(r"\b(?:confine_user_content|confineUserContent|clean_vault|cleanVaultSet|withoutVaultCommand|redact_vault_commands|confine)\(")
 NO_ONES_WORDS = {
     "packages/ag2-sparrow/adapters/claude-code/drop-task.sh": "a developer's own test message, typed as an argument",
     "packages/ag2-sparrow/ag2_sparrow/local_task_protocol.py": "the serializer; its callers are found by its name",
@@ -57,7 +57,6 @@ NO_ONES_WORDS = {
     "packages/ag2-sparrow/ag2_sparrow/task_attempts.py": "a fixed sentence with a task id",
     "scripts/sutando_bench.py": "the benchmark's own prompts",
     "scripts/task-watch-mod-witness.sh": "a fixed test sentence",
-    "src/Sutando/main.swift": "the menu-bar app's drop: cleaned in the change that follows this one",
     "src/agent/graceful-restart.sh": "a fixed sentence with the reason the restart command was given",
     "src/health-check.py": "the names and details of failed checks",
     "src/inline-tools.ts": "a fixed sentence with a task id",

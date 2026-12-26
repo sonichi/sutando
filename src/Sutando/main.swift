@@ -1341,7 +1341,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Text-emit helper — captures the AX/clipboard metadata block if
         // present, writes the task, notifies. Returns true on success.
         let emitText: (String, String?, String?, String?, String?, String) -> Void = {
-            [self] (selected, app, windowTitle, urlVal, axPath, source) in
+            [self] (typed, app, windowTitle, urlVal, axPath, source) in
+            let selected = withoutVaultCommand(typed)
             var meta: [String] = []
             if let a = app, !a.isEmpty { meta.append("app: \(a)") }
             if let w = windowTitle, !w.isEmpty { meta.append("window: \(w)") }
@@ -1908,7 +1909,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func writeTask(_ tasksDir: String, timestamp: String, content: String) {
+    func withoutVaultCommand(_ text: String) -> String {
+        SutandoConfig.cleanVaultSet(text, repoRoot: repoRoot, python: SutandoConfig.resolvePython(repoRoot: repoRoot))
+    }
+
+    func writeTask(_ tasksDir: String, timestamp: String, content dropped: String) {
+        let content = withoutVaultCommand(dropped)
         let ts = Int(Date().timeIntervalSince1970 * 1000)
         let taskContent = """
         id: task-\(ts)

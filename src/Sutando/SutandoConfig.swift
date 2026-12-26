@@ -542,4 +542,43 @@ enum SutandoConfig {
         }
         return toolsInstalled() ? systemPython : nil
     }
+
+    static let vaultTextWithheld =
+        "[vault: this text named the vault command and could not be cleaned, so it was withheld]"
+
+    /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
+    /// Only a text that names the command pays for the call; one that cannot be cleaned is withheld.
+    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?) -> String {
+        let plain = text.precomposedStringWithCompatibilityMapping
+        // Not String.range(of:): it finds nothing where the match ends inside a character, before a joiner.
+        let names = try? NSRegularExpression(pattern: "vault[^a-z0-9]*set(?![a-z0-9])", options: .caseInsensitive)
+        if let names = names,
+           names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return text }
+        guard let python = python else { return vaultTextWithheld }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: python)
+        proc.arguments = [repoRoot + "/src/task_body_guard.py", "clean-vault"]
+        let input = Pipe()
+        let output = Pipe()
+        proc.standardInput = input
+        proc.standardOutput = output
+        proc.standardError = FileHandle.nullDevice
+        // A child that ends early must fail the write, not end the app with SIGPIPE.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        do {
+            try proc.run()
+        } catch {
+            return vaultTextWithheld
+        }
+        let tooLong = DispatchWorkItem { proc.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: tooLong)
+        try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+        try? input.fileHandleForWriting.close()
+        let cleaned = output.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        tooLong.cancel()
+        guard proc.terminationReason == .exit, proc.terminationStatus == 0,
+              let result = String(data: cleaned, encoding: .utf8) else { return vaultTextWithheld }
+        return result
+    }
 }
