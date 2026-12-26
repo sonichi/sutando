@@ -22,7 +22,6 @@ import subprocess
 import sys
 import threading
 import unittest
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -828,7 +827,7 @@ class Round5(MultiBase):
         backend = fx.Backend(answer={"relay_url": fx.RELAY, "bearer": fx.BEARER, "agent_id": ALPHA})
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sm, "_run", side_effect=self.host), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(cm.redeem_code, sleep=lambda s: None)), \
                 mock.patch.object(sys, "stdin", io.StringIO(fx.CODE + "\n")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
