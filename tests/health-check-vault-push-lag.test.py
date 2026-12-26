@@ -53,6 +53,7 @@ class VaultPushLag(unittest.TestCase):
         self.commit(hours=24 * 60)
         self.push("me/abc123")
         self.fetched(hours=0.5)
+        self.launchd = (113, "")
 
     def git(self, *args, cwd=None, **env):
         ids = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))}
@@ -72,9 +73,18 @@ class VaultPushLag(unittest.TestCase):
         os.utime(head, (time.time() - hours * 3600,) * 2)
 
     def on_host(self, fn, vault=ON):
+        real = subprocess.run
+
+        def run(cmd, *args, **kw):
+            if cmd[0] != "/bin/launchctl":
+                return real(cmd, *args, **kw)
+            if self.launchd is None:
+                raise subprocess.TimeoutExpired(cmd, 10)
+            return subprocess.CompletedProcess(cmd, *self.launchd)
+
         with patch.object(hc, "WORKSPACE_DIR", self.ws), patch.object(hc, "_host_label", lambda: "me"), \
              patch.object(hc, "_resolved_vault", return_value=vault), \
-             patch.object(hc.sys, "platform", "darwin"), \
+             patch.object(hc.sys, "platform", "darwin"), patch.object(hc.subprocess, "run", run), \
              patch.object(hc, "_plist_via_plutil", read_plist), \
              patch.object(Path, "home", staticmethod(lambda: self.tmp / "home")):
             return fn()
@@ -82,11 +92,13 @@ class VaultPushLag(unittest.TestCase):
     def run_check(self, vault=ON):
         return self.on_host(hc.check_memory_sync, vault)
 
-    def install_job(self, checkout=hc.REPO_DIR):
+    def install_job(self, checkout=hc.REPO_DIR, loaded=True):
         plist = self.tmp / "home" / "Library" / "LaunchAgents" / "com.sutando.workspace-sync.plist"
         plist.parent.mkdir(parents=True, exist_ok=True)
-        plist.write_bytes(plistlib.dumps(
-            {"ProgramArguments": ["/bin/bash", str(checkout / "scripts" / "sync-workspace.sh"), "--default"]}))
+        argv = ["/bin/bash", str(checkout / "scripts" / "sync-workspace.sh"), "--default"]
+        plist.write_bytes(plistlib.dumps({"ProgramArguments": argv}))
+        if loaded:
+            self.launchd = (0, "job = {\n\targuments = {\n" + "".join(f"\t\t{a}\n" for a in argv) + "\t}\n}\n")
         return plist
 
     def peer(self, name, days):
@@ -129,9 +141,33 @@ class VaultPushLag(unittest.TestCase):
         plist = self.install_job()
         self.assertEqual(self.run_check(OFF)["status"], "warn")
         plist.unlink()
+        self.launchd = (113, "")
         self.fetched(hours=0)
+        self.assertEqual(self.run_check(OFF), {"name": "memory-sync", "status": "ok",
+                                               "detail": "cross-machine sync disabled (config opt-out)"})
+
+    def test_an_installed_job_that_is_switched_off_is_not_a_failed_backup(self):
+        self.commit(hours=72)
+        self.fetched(hours=72)
+        self.install_job(loaded=False)
         got = self.run_check(OFF)
-        self.assertEqual((got["status"], "opt-out" in got["detail"]), ("ok", True))
+        self.assertEqual(got["status"], "ok")
+        self.assertIn("installed but not loaded", got["detail"])
+
+    def test_when_launchd_does_not_answer_the_check_says_so(self):
+        self.commit(hours=72)
+        self.fetched(hours=72)
+        self.install_job(loaded=False)
+        for answer in (None, (64, ""), (0, "no arguments block")):
+            self.launchd = answer
+            got = self.run_check(OFF)
+            self.assertEqual(got["status"], "ok")
+            self.assertIn("did not say whether a backup job runs", got["detail"])
+
+    def test_a_job_switched_off_without_an_opt_out_still_warns(self):
+        self.fetched(hours=72)
+        self.install_job(loaded=False)
+        self.assertEqual(self.run_check(ON)["status"], "warn")
 
     def test_a_job_that_stopped_running_is_stale_though_the_config_says_off(self):
         self.install_job()
@@ -140,18 +176,24 @@ class VaultPushLag(unittest.TestCase):
         self.assertEqual((got["status"], "stale" in got["detail"]), ("warn", True))
 
     def test_what_counts_as_a_job_for_this_checkout(self):
-        scheduled = lambda: self.on_host(hc._vault_sync_scheduled)
-        self.assertFalse(scheduled())
+        job = lambda: self.on_host(hc._vault_sync_job)
+        self.assertEqual(job(), "none")
         plist = self.install_job(checkout=self.tmp / "another-checkout")
-        self.assertFalse(scheduled())
+        self.assertEqual(job(), "none")
+        self.launchd = (113, "")
+        self.assertEqual(job(), "none")
         plist.write_bytes(b"not a plist")
-        self.assertFalse(scheduled())
+        self.assertEqual(job(), "none")
+        self.install_job()
+        self.assertEqual(job(), "on")
+        self.launchd = (113, "")
+        self.assertEqual(job(), "not-loaded")
         crons = self.ws / "hosts" / "me" / "crons.json"
         crons.parent.mkdir(parents=True)
         crons.write_text(json.dumps([{"name": "x", "prompt": "/morning"}]))
-        self.assertFalse(scheduled())
+        self.assertEqual(job(), "not-loaded")
         crons.write_text(json.dumps([{"name": "s", "shell_command": "bash scripts/sync-workspace.sh"}]))
-        self.assertTrue(scheduled())
+        self.assertEqual(job(), "on")
 
     def test_a_peer_with_nothing_new_is_named_without_claiming_its_backup_failed(self):
         self.peer("mini", days=14)

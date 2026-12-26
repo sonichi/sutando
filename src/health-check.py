@@ -2881,27 +2881,58 @@ VAULT_UNPUSHED_WARN_H = 24
 VAULT_PEER_QUIET_DAYS = (7, 30)
 
 
-def _vault_sync_scheduled() -> bool:
-    """Whether a job on this host runs this checkout's sync. `vault.enabled` does not say:
-    the sync never reads it, so a host whose config says off can still be backing up."""
-    script = REPO_DIR / "scripts" / "sync-workspace.sh"
-    plist = Path.home() / "Library" / "LaunchAgents" / "com.sutando.workspace-sync.plist"
-    job = _plist_via_plutil(plist) if plist.exists() else None
-    if any(os.path.realpath(a) == os.path.realpath(script) for a in (job or {}).get("ProgramArguments") or []):
-        return True
-    if sys.platform != "darwin":
+# Under an opt-out, a job that is not known to run is reported in words, never as a failed backup.
+_VAULT_JOB_NOTES = {
+    "none": "",
+    "not-loaded": "; a backup job is installed but not loaded, so it does not run",
+    "unknown": "; launchd did not say whether a backup job runs",
+}
+
+
+def _vault_sync_job() -> str:
+    """Does a job on this host run this checkout's sync: "on", "not-loaded" (installed, but
+    launchd does not have it), "unknown" (launchd could not answer), or "none".
+
+    `vault.enabled` does not say: the sync never reads it, so a host whose config says off can
+    still be backing up."""
+    script = os.path.realpath(REPO_DIR / "scripts" / "sync-workspace.sh")
+    state = "none"
+    if sys.platform == "darwin":
+        label = "com.sutando.workspace-sync"
+        try:
+            probe = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                                   capture_output=True, text=True, timeout=10)
+            rc, out = probe.returncode, probe.stdout
+        except (OSError, subprocess.SubprocessError):
+            rc, out = None, ""
+        if rc == 0:
+            executed = _job_executed_script(_launchctl_job_arguments(out) or [])
+            if executed is None:
+                state = "unknown"
+            elif os.path.realpath(executed[0]) == script:
+                return "on"
+        elif rc == _LAUNCHCTL_NOT_FOUND_RC:
+            plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+            job = _plist_via_plutil(plist) if plist.exists() else None
+            executed = _job_executed_script((job or {}).get("ProgramArguments") or [])
+            if executed and os.path.realpath(executed[0]) == script:
+                state = "not-loaded"
+        else:
+            state = "unknown"
+    else:
         try:
             table = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
         except (OSError, subprocess.SubprocessError):
             table = ""
-        if any(str(script) in line for line in table.splitlines() if not line.lstrip().startswith("#")):
-            return True
+        if any(str(REPO_DIR / "scripts" / "sync-workspace.sh") in line for line in table.splitlines() if not line.lstrip().startswith("#")):
+            return "on"
     try:
         crons = json.loads((WORKSPACE_DIR / "hosts" / _host_label() / "crons.json").read_text())
     except (OSError, ValueError):
-        return False
-    return any(isinstance(c, dict) and "sync-workspace.sh" in f"{c.get('prompt')} {c.get('shell_command')}"
-               for c in (crons if isinstance(crons, list) else []))
+        return state
+    declared = any(isinstance(c, dict) and "sync-workspace.sh" in f"{c.get('prompt')} {c.get('shell_command')}"
+                   for c in (crons if isinstance(crons, list) else []))
+    return "on" if declared else state
 
 
 def _vault_push_problem() -> "str | None":
@@ -2960,16 +2991,17 @@ def check_memory_sync() -> dict:
     """
     name = "memory-sync"
     vault = _resolved_vault()
-    scheduled = _vault_sync_scheduled()
+    job = _vault_sync_job()
+    scheduled = job == "on"
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
     if vault.get("_explicit_disable") and not scheduled:
-        return {"name": name, "status": "ok", "detail": "cross-machine sync disabled (config opt-out)"}
+        return {"name": name, "status": "ok", "detail": "cross-machine sync disabled (config opt-out)" + _VAULT_JOB_NOTES[job]}
     repo_url = _vault_remote_url(vault)
     if not repo_url and not scheduled:
         # Not configured anywhere → single-machine mode is a valid choice, not
         # a warn (#2069).
-        return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)"}
+        return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)" + _VAULT_JOB_NOTES[job]}
     problem = _vault_push_problem()
     if problem:
         return {"name": name, "status": "warn", "detail": problem}

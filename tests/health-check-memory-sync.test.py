@@ -34,7 +34,7 @@ spec = importlib.util.spec_from_file_location("health_check", REPO / "src" / "he
 hc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hc)
 # Whether THIS host schedules the sync must not reach these cases.
-hc._vault_sync_scheduled = lambda: False
+hc._vault_sync_job = lambda: "none"
 
 FAILURES = []
 
