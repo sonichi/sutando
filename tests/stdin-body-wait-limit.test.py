@@ -119,6 +119,30 @@ class StdinWait(unittest.TestCase):
                     self.assertIn(says, err.getvalue())
                     self.assertFalse(out.exists())
 
+    def test_an_empty_pipe_is_refused_and_publishes_nothing(self):
+        """An agent that pipes nothing by mistake must not answer the owner with an empty file."""
+        sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
+        import result_publish
+        from ag2_sparrow import result_publish as vendored
+        for result in ("task-1.txt", "proactive-1.txt"):
+            out = self.dir / "results" / result
+            for body in ("", " \n\n"):
+                for run in ("command", result_publish, vendored):
+                    with self.subTest(result=result, body=body, run=getattr(run, "__name__", run)):
+                        if run == "command":
+                            done = subprocess.run([sys.executable, str(REPO / "src" / "result_publish.py"), str(out)],
+                                                  input=body, capture_output=True, text=True, env=isolated_child_env())
+                            rc, said = done.returncode, done.stderr
+                        else:
+                            err = io.StringIO()
+                            with mock.patch.object(sys, "stdin", io.StringIO(body)), contextlib.redirect_stderr(err):
+                                rc = run.main(["result_publish.py", str(out)])
+                            said = err.getvalue()
+                        self.assertEqual(rc, 2, said)
+                        self.assertIn("no text arrived on stdin; nothing was published", said)
+                        self.assertIn("[no-send]", said, "how to end a task without a reply")
+                        self.assertEqual(list((self.dir / "results").iterdir()), [])
+
     def test_the_limit_leaves_minutes_to_a_slow_start(self):
         sys.path.insert(0, str(REPO / "src"))
         import result_publish

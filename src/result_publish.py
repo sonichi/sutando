@@ -45,7 +45,7 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
-The CLI gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
+The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
 `STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
 
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
@@ -597,6 +597,10 @@ def _main(argv: list[str]) -> int:
         text = read_stdin()
     except NoStdin as exc:
         print(f"result_publish: {exc}; nothing was published\n{_USAGE}", file=sys.stderr)
+        return 2
+    if not text.strip():
+        print("result_publish: refused, no text arrived on stdin; nothing was published. Pipe the text in; to end "
+              f"a task without a reply, send a line that starts with [no-send]\n{_USAGE}", file=sys.stderr)
         return 2
     try:
         if is_task_result(path):
