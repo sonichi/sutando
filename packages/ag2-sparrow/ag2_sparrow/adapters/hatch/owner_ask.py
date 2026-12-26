@@ -64,6 +64,10 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
     return owner_question.ensure(Hatch(cfg, result_dir, Path(cfg.get("TASK_DIR") or _dirs.task_dir()), instance), tid, fields, dm, proposal, sleep)
 
 
+def guide_shown(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, guide: GuideUnread) -> None:
+    owner_question.guide_shown(Hatch(cfg, result_dir, task_dir, instance), tid, guide)
+
+
 def _of(cfg: dict) -> Hatch:
     return Hatch(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), Path(cfg.get("TASK_DIR") or _dirs.task_dir()))
 
@@ -131,6 +135,11 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
                 continue
         elif done:
             continue
+        if asks.get(held, {}).get("act"):
+            state = ""          # the listener does what was approved: no worker is told of a yes
+            if held != tid:
+                _cli.answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
+                continue
         if state == "approved" and run_out(asks[held]):
             continue        # closed by the next keepawake run
         if state == "approved":

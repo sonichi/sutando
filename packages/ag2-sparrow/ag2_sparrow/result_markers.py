@@ -439,6 +439,9 @@ _TASK_SOURCE_RE = re.compile(r"^source:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_USER_RE = re.compile(r"^user_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ROOM_RE = re.compile(r"^source_room_id:\s*(\S+)\s*$", re.MULTILINE)
 _TASK_ASKED_BY_RE = re.compile(r"^asked_by:\s*(\S+)\s*$", re.MULTILINE)
+_TASK_FROM_AGENT_RE = re.compile(r"^(?:sender_kind:\s*agent|agent_chain_run:\s*[1-9]\d*)\s*$", re.MULTILINE)
+_TASK_ROSTER_RE = {k: re.compile(rf"^{k}:[ \t]*(\S.*)$", re.MULTILINE) for k in ("room_agent_members", "room_members")}
+_AGENT_NAME_RE = re.compile(r"@[^:\s]+\.agent:\S+")
 
 
 def task_channel_id(task_text: str | None) -> str | None:
@@ -511,6 +514,35 @@ def task_user_id(task_text: str | None) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def asker_and_place(task_text: str | None) -> tuple[str, str]:
+    """Who asked, and in which conversation; "" for what the task does not say. A relay ask has no channel, and its
+    `user_id` is the account it runs for: only `asked_by` says who asked it."""
+    text = task_text or ""
+    channel, asked_by, room = task_channel_id(text), _TASK_ASKED_BY_RE.search(text), _TASK_ROOM_RE.search(text)
+    who = asked_by.group(1) if asked_by else (task_user_id(text) or "") if channel else ""
+    place = channel or (room.group(1) if room else "")
+    return who, place and f"{task_source(text) or ''} {place}"
+
+
+def asker_is_agent(task_text: str | None) -> bool:
+    """Whether an agent, not a person, asked this. The bridge's own headers say it: the sender's kind, the count of
+    agent messages in a row, or the room's roster. Only where none of them does, the account's name decides."""
+    text = task_text or ""
+    if _TASK_FROM_AGENT_RE.search(text):
+        return True
+    asked_by = _TASK_ASKED_BY_RE.search(text)
+    who = asked_by.group(1) if asked_by else task_user_id(text)
+    if not who:
+        return False
+    agents, members = (m.group(1) if (m := _TASK_ROSTER_RE[k].search(text)) else ""
+                       for k in ("room_agent_members", "room_members"))
+    if who in re.split(r"[,\s]+", agents):
+        return True
+    # A list that ends in "(+3 more)" is cut: who is not on it may still be an agent.
+    whole = agents and not re.search(r"\(\+\d+ more\)", agents)
+    return not (whole and who in re.split(r"[,\s]+", members)) and _AGENT_NAME_RE.fullmatch(who) is not None
+
+
 def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> str | None:
     """Sender-aware dedup support — the silence the channel check cannot see.
 
@@ -529,8 +561,8 @@ def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> 
     requeue path re-asks at most once (`dedup_requeue_count >= 1` -> report),
     and a spurious re-ask costs a message where a missed one costs the answer.
     """
-    if not holder_task_text:
-        return None
+    if not holder_task_text or not deduped_user_id:
+        return None                 # who is not named, on either side, proves nothing
     m = _TASK_USER_RE.search(holder_task_text)
     if not m:
         return None
@@ -712,7 +744,7 @@ def build_requeued_task(
 # Every bracket word the patterns above act on; the inverse of the grammar lives
 # beside it so a new marker is added to both at once.
 _MARKER_OPEN_RE = re.compile(
-    r"\[(?=(?:no-send|REPLIED|deduped:|channel:|thread:|reply:|dm-only|file:|send:|attach:))",
+    r"\[(?=(?:no-send|REPLIED|deduped:|channel:|thread:|reply:|dm-only|file:|send:|attach:|/?ask-owner\]))",
     re.IGNORECASE)
 
 # A bare [thread] is a marker only as a line of its own, so only that shape is quoted.
@@ -724,6 +756,37 @@ def neutralize_markers(text: str) -> str:
     opening bracket keeps the words readable and takes the token out of every
     pattern in this module, so parse_markers emits no action for it."""
     return _THREAD_ASK_OPEN_RE.sub(r"\1[ ", _MARKER_OPEN_RE.sub("[ ", text or ""))
+
+
+# An agent's question to its owner, at the very end of its answer: the listener takes it out and sends the card.
+_ASK_OWNER_RE = re.compile(r"^[ \t]*\[(/?)ask-owner\][ \t]*$", re.IGNORECASE)
+
+
+@dataclass
+class OwnerAsk:
+    """`body`: the answer without the block. `words`: what stood in it, None when there is none to act on.
+    `problem`: why a block that is there was not taken."""
+    body: str
+    words: "str | None" = None
+    problem: str = ""
+
+
+def split_owner_ask(text: str) -> OwnerAsk:
+    """The one `[ask-owner]` ... `[/ask-owner]` block that ends `text`, each mark on a line of its own. One shown in a
+    code block is text. More than one, one not at the end or one not closed is taken out and not acted on."""
+    lines, code = (text or "").split("\n"), _code_lines(text or "")
+    marks = [(i, bool(m.group(1))) for i, line in enumerate(lines) if i not in code and (m := _ASK_OWNER_RE.match(line))]
+    if not marks:
+        return OwnerAsk(text or "")
+    first, last = marks[0][0], marks[-1][0]
+    closed = marks[-1][1]
+    body = "\n".join(lines[:first] + (lines[last + 1:] if closed else [])).strip()
+    if [end for _, end in marks] != [False, True]:
+        return OwnerAsk(body, problem="there must be one block, opened and closed once")
+    if any(line.strip() for line in lines[last + 1:]):
+        return OwnerAsk(body, problem="the block must be the last thing in the answer")
+    words = "\n".join(lines[first + 1:last]).strip()
+    return OwnerAsk(body, words) if words else OwnerAsk(body, problem="the block is empty")
 
 
 def first_action(result: ParseResult, kind: ActionKind) -> Action | None:

@@ -67,6 +67,7 @@ REFUSED = {
 NOT_SHOWN_REFUSED = "ask_guide_mode_refused"
 ONE_OPEN = "another question about this is already waiting for them"
 NOT_FOR_OTHERS = "they have written how they want to be asked, and I can't read that for somebody else's request"
+NOT_BY_LISTENER = "they have written how they want to be asked, and I can't follow that on this kind of question yet"
 _GUIDE_HASH = re.compile(r"sha256:[0-9a-f]{64}")
 SWEEP_BUDGET_S = 45.0
 # This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
@@ -77,6 +78,7 @@ OWNER_REFUSED = ("The server doesn't accept my sign-in for question cards. I can
                  "your answers to them. Please give me a new sign-in. Your answers count once it works.")
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
 ANSWERED_BY = {"answerable_by": "targets", "allow_free_text": False, "response_mode": "first"}
+NOT_WRITTEN = "(not written yet)"
 NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
 _ANSWER_BLOCK = "[AG2 Space answer to your room question"
 _QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
@@ -133,13 +135,18 @@ class Host:
         """Tell the asker, once, that the task is not done yet."""
         raise NotImplementedError
 
+    def tell(self, tid: str, key: str, body: str) -> None:
+        """Tell the asker something while the task stays open. Told again under the same `key`, it says nothing. Only an
+        adapter that puts the three acts of owner_request on cards needs it."""
+        raise NotImplementedError
+
 
 class NotAsked(Exception):
-    """No card stands for the item. `why` is one plain clause for the asker's room."""
+    """No card stands for the item. `why` is one plain clause for the asker's room, `line` a whole one in its place."""
 
-    def __init__(self, why: str, detail: str = ""):
+    def __init__(self, why: str, detail: str = "", line: str = ""):
         super().__init__(detail or why)
-        self.why = why
+        self.why, self.line = why, line
 
 
 def read_only(host: Host, tid: str) -> "bool | None":
@@ -163,16 +170,20 @@ class OtherInstall(NotAsked):
 class AlreadyAsked(NotAsked):
     """The very same question waits for the owner as another task's, which tells its outcome."""
 
-    def __init__(self, tid: str):
-        super().__init__("the same question is already with them", f"{tid} asks the same")
+    def __init__(self, tid: str = "another task"):
+        super().__init__("the same question is already with them", f"{tid} asks the same", ALREADY_ASKED)
 
 
 class GuideUnread(NotAsked):
     """The owner has written how they want to be asked, and this question of their own was not worded by it."""
 
-    def __init__(self, text: str, digest: str, cut: bool):
+    def __init__(self, text: str, digest: str, rest: str = ""):
         super().__init__("the question wasn't accepted", "the owner's asking guide was not read")
-        self.text, self.digest, self.cut = text, digest, cut
+        self.text, self.digest, self.rest = text, digest, rest
+
+    def framed(self) -> str:
+        """The text for the agent's terminal, each line marked, so that none can pass for the tool's own words."""
+        return "\n".join(f"> {line}".rstrip() for line in self.text.split("\n"))
 
 
 def _guide(e: agent_actions.ActionError) -> "GuideUnread | None":
@@ -182,7 +193,16 @@ def _guide(e: agent_actions.ActionError) -> "GuideUnread | None":
                                       and _GUIDE_HASH.fullmatch(digest)):
         return None
     shown = "".join(c for c in text if c in "\n\t" or c.isprintable())
-    return GuideUnread(shown, digest, e.details.get("truncated") is True)
+    return GuideUnread(shown, digest, _rest(e.details) if e.details.get("truncated") is True else "")
+
+
+def _rest(details: dict) -> str:
+    """How the agent reads the whole of a guide that came cut."""
+    at = details.get("guide") if isinstance(details.get("guide"), dict) else {}
+    room, page = at.get("room_id"), at.get("page")
+    if not (isinstance(room, str) and re.fullmatch(r"![\w.:-]{1,255}", room) and isinstance(page, str) and re.fullmatch(r"[\w.:-]{1,255}", page)):
+        return "account.ask_guide.get names its page; read that with room.commons.pages.read"
+    return f"room.commons.pages.read, room_id {room}, kind {page}"
 
 
 class NoSignIn(NotAsked):
@@ -268,7 +288,7 @@ def _turn(host: Host, tid: str) -> dict:
 
 def _arguments(record: dict) -> dict:
     """What the card is asked with, kept from its first try: the server refuses a repeat whose arguments differ in anything."""
-    return record.get("arguments") or {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
+    return record.get("arguments") or {"prompt": record["prompt"], "options": record.get("options") or OPTIONS, "target_members": [record["owner"]],
             **ANSWERED_BY, "expires_in_seconds": EXPIRES_S,
             **{k: record[k] for k in ("guide", "guide_hash") if record.get(k)}}
 
@@ -464,6 +484,8 @@ def _guide_says(record: dict, e: agent_actions.ActionError, met: "GuideUnread | 
     if e.code not in (GUIDE_UNREAD, NOT_SHOWN_REFUSED):
         return
     _none_stands(record)
+    if record.get("act"):       # written by the listener: no agent words it, and the server has no name for that
+        raise NotAsked(NOT_BY_LISTENER, str(e)) from None
     if e.code == GUIDE_UNREAD and not record["own"]:
         if record.get("guide") != NOT_SHOWN:
             raise _WithoutGuide(_guide(e)) from None
@@ -474,7 +496,7 @@ def _guide_says(record: dict, e: agent_actions.ActionError, met: "GuideUnread | 
         return
     why = e.details.get("why")
     if why == "owners_own_ask":     # the server knows who asked. Without the guide at hand, the next hold fetches it
-        raise (met or GuideUnread("", "", False)) from None
+        raise (met or GuideUnread("", "")) from None
     raise NotAsked(ONE_OPEN if why == "one_open_per_task" else NOT_FOR_OTHERS, str(e)) from None
 
 
@@ -541,18 +563,15 @@ def _refuse(record: dict, none_stands: bool, again: bool, why: str, e: agent_act
         raise NotAsked(why, str(e)) from None
 
 
-def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep) -> dict:
-    """The item's card record, sending the card when none stands. NotAsked when no card could be sent."""
+def ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str = "", sleep=time.sleep, about=None) -> dict:
+    """The item's card record, sending the card when none stands. NotAsked when no card could be sent. `about`: given
+    this agent and its owner, what the record of a card that owner_request writes holds."""
     with task_hold.ask_lock(host.result_dir, tid):
-        return _ensure(host, tid, fields, dm, proposal, sleep)
+        return _ensure(host, tid, fields, dm, proposal, sleep, about=about)
 
 
-def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0) -> dict:
-    record, guide_hash = task_hold.read_ask(host.result_dir, tid), ""
-    # "Not shown" would no longer be true of an agent that saw the guide, nor of one the server knows the owner asked.
-    shown = bool(record) and (record["state"] == "guide" or bool(record.get("guide_hash")))
-    if record is not None and record["state"] == "guide":
-        record, guide_hash = None, record["guide_hash"]
+def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, tries: int = 0, about=None) -> dict:
+    record, met = task_hold.read_ask(host.result_dir, tid), task_hold.guide_met(host.result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
     known = read_only(host, tid)
@@ -575,23 +594,30 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
         if record is None:
             two = _who_first(call, host, sleep)
             dm = dm or _find_dm(host, call, two["agent"], sleep, tries or TRIES)
-            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
-                      "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT,
-                      "guide_hash": guide_hash}
-            record["arguments"] = _arguments(record)
+            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two, "at": time.time(), "card": NEVER_SENT,
+                      **({"prompt": NOT_WRITTEN, **about(two)} if about else
+                         {"prompt": prompt_for(fields, proposal), "guide_hash": met or ""})}
+            if not about:
+                record["arguments"] = _arguments(record)
             if ahead := _waits_ahead(host, tid):
                 record.update(card=NO_ROOM, not_before=ahead)
                 raise agent_actions.ActionError("an older question waits for a place", code=NO_PLACE, transient=True)
         record.setdefault("card", MAY_STAND)
-        sender = (fields or host.fields(tid) or {}).get("sender") or ""
-        record.update(own=shown or sender.lower() == record["owner"].lower(), turn=_turn(host, tid))
+        if not record.get("act"):
+            # "Not shown" would no longer be true of an agent that met the guide, nor of one the server knows the owner asked.
+            sender = (fields or host.fields(tid) or {}).get("sender") or ""
+            record.update(own=met is not None or sender.lower() == record["owner"].lower(), turn=_turn(host, tid))
+        elif record["card"] != MAY_STAND:
+            from . import owner_request  # it imports this module
+            record = owner_request.renewed(call, host, tid, record)
         task_hold.write_ask(host.result_dir, tid, record)
         # Written right before each call as one that may stand: this process may stop before it hears the answer.
         question_id = _send(host, call, record, sleep, tries or TRIES, first,
                             lambda: task_hold.write_ask(host.result_dir, tid, _unclear(record)))
     except GuideUnread as e:
-        # The agent words it anew: the item is its again, and its next ask carries the hash of what it was shown.
-        task_hold.write_ask(host.result_dir, tid, {**record, "state": "guide", "guide": "", "guide_hash": e.digest})
+        # The agent words it anew: the item is its again. The hash is kept by `guide_shown`, once it saw the text.
+        task_hold.drop_ask(host.result_dir, tid)
+        task_hold.meet_guide(host.result_dir, tid)
         task_hold.release(host.result_dir, tid)
         if (notice := task_hold.notice_record(host.result_dir, tid)) and notice["gen"] is not None:
             task_hold.disarm_notice(host.result_dir, tid, notice["token"])  # the next hold says anew how it stands
@@ -617,6 +643,11 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
               "question_id": question_id or ""}
     task_hold.write_ask(host.result_dir, tid, record)
     return record if question_id or record.get("told") else _tell_owner(host, call, tid, record)
+
+
+def guide_shown(host: Host, tid: str, guide: GuideUnread) -> None:
+    """The agent has the guide's text before it: its next question about this task carries the hash."""
+    task_hold.meet_guide(host.result_dir, tid, guide.digest)
 
 
 def _shown(record: dict) -> list:
@@ -741,6 +772,8 @@ def use(host: Host, tid: str) -> dict:
     with task_hold.ask_lock(host.result_dir, tid):
         if host.settled(tid):
             return {"state": "answered already"}
+        if (task_hold.read_ask(host.result_dir, tid) or {}).get("act"):
+            return {"state": "for the listener itself to do"}     # owner_act spends that yes
         record = _read_again(host, tid)
         if record["state"] != "approved" or run_out(record):
             return {**record, "state": "run out"} if run_out(record) else record
@@ -762,7 +795,9 @@ def _check(host: Host, tid: str, record: dict) -> dict:
         if record["state"] != "open" or time.time() - record.get("sent_at", record["at"]) < EXPIRES_S + EXPIRES_GRACE_S:
             raise
         now = "expired"  # never readable, and past its own end: nobody waits on it for good
-    if now == "approved" and _who(call, host) != {k: record[k] for k in ("agent", "owner")}:
+    if now == "approved" and (two := _who(call, host)) != {k: record[k] for k in ("agent", "owner")}:
+        if two["agent"] != record["agent"]:
+            raise NotAsked("I'm signed in here as another agent", "the relay token is another agent's")
         now = "changed"  # a yes counts only while the one who gave it owns this agent
     if now == "pending" and record["state"] == "approved":
         now = "cancelled"  # the yes was taken back
@@ -772,7 +807,8 @@ def _check(host: Host, tid: str, record: dict) -> dict:
         record = {**record, "state": now, "answered_at": time.time()}
     if now == "approved":
         task_hold.write_ask(host.result_dir, tid, record)  # before the release: an open item always says why
-        task_hold.release(host.result_dir, tid)
+        if not record.get("act"):       # no turn runs on that yes: owner_act does what was approved
+            task_hold.release(host.result_dir, tid)
         return record
     return _end(host, tid, record)
 
@@ -807,10 +843,8 @@ def may_stand(record: dict) -> bool:
 
 
 def not_asked_line(sender: str, e: NotAsked) -> str:
-    if isinstance(e, AlreadyAsked):
-        return (f"{sender} " if valid_mxid(sender) else "") + ALREADY_ASKED + "\n"
     return ((f"{sender} " if valid_mxid(sender) else "")
-            + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+            + (f"{e.line}\n" if e.line else f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n"))
 
 
 def _tell_not_asked(host: Host, tid: str, e: NotAsked) -> None:

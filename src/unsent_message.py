@@ -73,6 +73,26 @@ def given_up(bridge: str) -> str:
     return f"I couldn't deliver one of my messages in {bridge.capitalize()}. I still have the text, so ask me if you want it."
 
 
+def about_an_answer(what: Optional[Fate], whose: str) -> str:
+    """The same for the owner about an answer somebody else waits for: `whose` says to whom, and where."""
+    answer = f"my answer {whose}".rstrip()
+    if what is Fate.PARTLY:
+        return f"Part of {answer} couldn't be sent. I still have the text, so ask me if you want it."
+    if what is Fate.UNCONFIRMED:
+        return f"I couldn't confirm that {answer} arrived. I still have the text, so ask me if you want it."
+    return f"I couldn't deliver {answer}. I still have the text, so ask me if you want it."
+
+
+def too_big(error: Optional[BaseException]) -> bool:
+    """Whether the server refused a post for its size: its status says so, no text is read."""
+    return getattr(error, "status", None) == 413
+
+
+def about_a_big_file(bridge: str, whose: str = "") -> str:
+    answer = f"my answer {whose}".rstrip()
+    return f"A file with {answer} was too big for {bridge.capitalize()}. Ask me if you want it another way."
+
+
 def _is_a(error: BaseException, names: frozenset) -> bool:
     return any(base.__name__ in names for base in type(error).__mro__)
 

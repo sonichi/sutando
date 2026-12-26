@@ -102,7 +102,7 @@ except Exception:  # pragma: no cover — best-effort telemetry
         return None
 from result_markers import parse_markers  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
 from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
@@ -600,7 +600,7 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
                 access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
             if not delivered:
                 send.failed(_srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False)))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         if send.begun:
@@ -1360,6 +1360,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None,
         f"channel_id: {channel}\n"
         f"{reply_thread_header}"
         f"user_id: {user_id}\n"
+        f"{'sender_kind: agent' + chr(10) if event.get('bot_id') else ''}"
         f"access_tier: {access_tier}\n"
         f"priority: {priority}\n"
         f"task: {user_task_text}\n"

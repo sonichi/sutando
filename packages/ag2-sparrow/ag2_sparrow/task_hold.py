@@ -463,7 +463,7 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
 
 
 # The moments a hold or a card record keeps, all of them past when they were written.
-_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at",
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at", "held_at",
             "refused_from", "refused_at")
 
 
@@ -480,7 +480,7 @@ def settle_clock(result_dir: Path) -> None:
     try:
         with _locked(dfd):
             records = {n: _json_at(dfd, n, _ASK_MAX_BYTES)[0] or {} for n in os.listdir(dfd)
-                       if n.endswith((".json", ".ask")) and valid_tid(n.rpartition(".")[0])}
+                       if n.endswith((".json", ".ask", ".act")) and valid_tid(n.rpartition(".")[0])}
             ahead = {n: [k for k in _MOMENTS if _ahead(r.get(k))] for n, r in records.items()}
             times, now = sorted({records[n][k] for n, keys in ahead.items() for k in keys}), time.time()
             settled = {t: now - (len(times) - i) / 1000 for i, t in enumerate(times)}      # a millisecond apart
@@ -498,14 +498,15 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".act", ".guide", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
         os.close(dfd)
 
 
-ASK_STATES = ("guide", "sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused",
+              "doing", "held", "done", "not_done", "unconfirmed", "changed_since")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
@@ -514,12 +515,27 @@ def _ask_name(tid: str) -> str:
     return f"{_name(tid)[:-len('.json')]}.ask"
 
 
+def _act_name(tid: str) -> str:
+    return f"{_name(tid)[:-len('.json')]}.act"
+
+
+# In a `.ask` file: the record is in the `.act` file beside it.
+_ELSEWHERE = "act_elsewhere"
+
+
+def _for_older_code(record: dict) -> dict:
+    """What stands under the name an older version reads. It would hand the owner's yes for an act to a worker, so it
+    finds a card that ended: that asks nobody, tells nobody and frees nothing, and closes the owner's answer quietly."""
+    return {**{k: record[k] for k in ("operation_id", "room", "agent", "owner", "at")}, "prompt": "(kept by a newer version)",
+            "state": "expired", _ELSEWHERE: True, **({"question_id": record["question_id"]} if record.get("question_id") else {})}
+
+
 def _ask_fields(record) -> "dict | None":
     texts = ("operation_id", "room", "agent", "owner", "prompt")
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
             and isinstance(record.get("question_id", ""), str) and bounded_number(record.get("at"), 0, _MAX_EPOCH) is not None
-            and (record["state"] in ("guide", "sending", "unknown", "expired") or record.get("question_id"))):
+            and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record
 
@@ -531,10 +547,12 @@ def read_ask(result_dir: Path, tid: str) -> "dict | None":
     if dfd is None:
         return None
     try:
-        record, why = _json_at(dfd, name, _ASK_MAX_BYTES)
+        record, why = _json_at(dfd, _act_name(tid), _ASK_MAX_BYTES)
+        if record is None and not why:
+            record, why = _json_at(dfd, name, _ASK_MAX_BYTES)
     finally:
         os.close(dfd)
-    if record is None and not why:
+    if (record is None and not why) or (record or {}).get(_ELSEWHERE):
         return None
     fields = _ask_fields(record)
     if fields is None:
@@ -573,14 +591,47 @@ def write_ask(result_dir: Path, tid: str, record: dict) -> None:
     name, dfd = _ask_name(tid), _held_dir(result_dir, create=True)
     try:
         with _locked(dfd):
-            _replace_at(dfd, name, record)
+            if not record.get("act"):
+                _replace_at(dfd, name, record)
+                return
+            older = _for_older_code(record)         # first: no moment shows an older version a card to act on
+            if _json_at(dfd, name, _ASK_MAX_BYTES)[0] != older:
+                _replace_at(dfd, name, older)
+            _replace_at(dfd, _act_name(tid), record)
     finally:
         os.close(dfd)
+
+
+def meet_guide(result_dir: Path, tid: str, digest: str = "") -> None:
+    """Note that the agent met its owner's asking guide on this task, with the hash once it was shown the text. A file of
+    its own: an older version reads the card's record, and knows no card that waits for new words."""
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        with _locked(dfd):
+            _replace_at(dfd, f"{_name(tid)[:-len('.json')]}.guide", {"guide_hash": digest})
+    finally:
+        os.close(dfd)
+
+
+def guide_met(result_dir: Path, tid: str) -> "str | None":
+    """The hash of the guide the agent was shown for the task, "" when it met one and was not shown it, else None."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return None
+    try:
+        note, why = _json_at(dfd, f"{_name(tid)[:-len('.json')]}.guide", _MAX_BYTES)
+    finally:
+        os.close(dfd)
+    if note is None and not why:
+        return None
+    digest = (note or {}).get("guide_hash")
+    return digest if isinstance(digest, str) else ""
 
 
 def drop_ask(result_dir: Path, tid: str) -> None:
     dfd = _held_dir(result_dir, create=False)
     try:
+        _unlink_owned(dfd, _act_name(tid), None)
         _unlink_owned(dfd, _ask_name(tid), None)
     finally:
         os.close(dfd)
@@ -593,10 +644,50 @@ def asks(result_dir: Path) -> dict:
         if dfd is None:
             return {}
         try:
-            names = [n for n in os.listdir(dfd) if n.endswith(".ask") and valid_tid(n[:-len(".ask")])]
-            read = {n[:-len(".ask")]: _ask_fields(_json_at(dfd, n, _ASK_MAX_BYTES)[0]) for n in names}
+            names = sorted(n for n in os.listdir(dfd) if n.endswith((".ask", ".act")) and valid_tid(n[:-len(".ask")]))
+            read = {}
+            for n in reversed(names):       # the `.act` one last: it is the record where both stand
+                record = _json_at(dfd, n, _ASK_MAX_BYTES)[0]
+                read[n[:-len(".ask")]] = None if (record or {}).get(_ELSEWHERE) else _ask_fields(record)
         finally:
             os.close(dfd)
     except (OSError, ValueError):
         return {}
     return {tid: record for tid, record in read.items() if record is not None}
+
+
+_SENDERS_FILE = "ask-senders.json"
+SENDERS_DAY_S, SENDERS_DAY_MAX = 24 * 3600.0, 200
+
+
+def admit_ask(result_dir: Path, tid: str, sender: str, per_day: int, open_each: int, open_all: int) -> str:
+    """"" when `sender`, who is not the owner, may cause one more card, which counts from here on; else "day",
+    "sender" or "all", the limit that is reached. The same task counts once, however often it asks. Counted in one
+    locked step; a count that cannot be read raises, so no card goes out on it."""
+    now, key = time.time(), sender_key(sender)
+    waiting = {t: r.get("sender_key") for t, r in asks(result_dir).items()
+               if r.get("sender_key") and r["state"] in ("sending", "unknown", "open")}
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        with _locked(dfd):
+            record, why = _json_at(dfd, _SENDERS_FILE, _ASK_MAX_BYTES)
+            if record is None and why:
+                raise OSError(f"the count of question cards is unusable: {why}")
+            kept = [row for row in (record or {}).get("cards", []) if now - row[2] < SENDERS_DAY_S]
+            if any(row[0] == tid for row in kept):
+                return ""
+            if sum(row[1] == key for row in kept) >= per_day or len(kept) >= SENDERS_DAY_MAX:
+                return "day"
+            if sum(k == key for t, k in waiting.items() if t != tid) >= open_each:
+                return "sender"
+            if len(waiting.keys() - {tid}) >= open_all:
+                return "all"
+            _replace_at(dfd, _SENDERS_FILE, {"cards": kept + [[tid, key, now]]})
+            return ""
+    finally:
+        os.close(dfd)
+
+
+def sender_key(sender: str) -> str:
+    """How `admit_ask` knows a sender's open cards."""
+    return hashlib.sha256(sender.lower().encode("utf-8")).hexdigest()[:24]
