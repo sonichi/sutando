@@ -9645,6 +9645,7 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     """A claim is a body too: `with_suffix(".sending")` REPLACES `.txt`, the one
     shape a `*.txt` glob cannot see — and the startup sweep restores only it."""
     name = "stale-proactive-backlog"
+    from proactive_routing import is_expired
     results_dir = WORKSPACE_DIR / "results"
     if not results_dir.exists():
         return {"name": name, "status": "ok", "detail": "results/ not yet created"}
@@ -9652,8 +9653,9 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     try:
         # scandir, not glob: glob swallows a directory-level EACCES/EIO and
         # yields nothing, so an unscannable results/ would report a clean one.
+        # One whose time is over is left alone by every bridge on purpose.
         entries = [results_dir / e.name for e in os.scandir(results_dir)
-                   if e.name.startswith("proactive-")]
+                   if e.name.startswith("proactive-") and not is_expired(e.name, now)]
     except OSError as exc:
         return {"name": name, "status": "warn",
                 "detail": f"could not scan results/: {exc}"}
