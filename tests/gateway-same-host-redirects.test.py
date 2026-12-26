@@ -188,7 +188,7 @@ class RedirectsTest(unittest.TestCase):
                     self.gate.answer, self.gate.only = (code, to), "/media"
                     file_sent, answer = one_pass()
                     self.assertEqual((file_sent["ordinal"], answer["id"]), (0, tid))
-                    self.assertIn("I couldn't confirm that the file arrived", answer["body"])
+                    self.assertIn("I couldn't confirm that the file for this message arrived", answer["body"])
                     self.assertFalse((gw.RESULTS_DIR / f"{tid}.txt").exists(), "taken")
                     self.assertEqual(one_pass(), [], "sent again")
 
