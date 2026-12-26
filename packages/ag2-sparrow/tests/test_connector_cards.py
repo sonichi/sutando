@@ -721,7 +721,7 @@ class BridgeWiring(unittest.TestCase):
                     self.left -= 1
                     return self.left < 0
 
-            def req(method, path, payload, timeout=None):
+            def req(method, path, payload, timeout=None, **_kw):
                 calls.append((method, path, payload["extra_content"], timeout))
                 return {"ok": True, "event_id": "$e1"}
 

@@ -55,6 +55,8 @@ import re
 import sys
 from pathlib import Path
 
+from _helpers.repo_files import repo_files
+
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
 
@@ -188,6 +190,8 @@ ALLOWLIST = {
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",
+    # agents_room_notice, likewise: the monitor passes the workspace it writes its own signal under.
+    "src/agents_room_notice.py",
     # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
     "src/card_tap_outcome.py",
     # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
@@ -313,16 +317,11 @@ def _check_file(path: Path) -> list[str]:
 
 def test_no_unauthorized_runtime_state_references():
     failures = []
-    seen: set[str] = set()
     # Per @qingyun-wu obs #4: scan .py + .ts + .tsx.
-    for pat in ("*.py", "*.ts", "*.tsx"):
-        for path in sorted(SRC.rglob(pat)):
-            if "/__pycache__/" in str(path) or "/node_modules/" in str(path):
-                continue
-            if str(path) in seen:
-                continue
-            seen.add(str(path))
-            failures.extend(_check_file(path))
+    sources = [p for p in repo_files(REPO, "src") if p.suffix in (".py", ".ts", ".tsx")]
+    assert sources, "no source files found to scan"
+    for path in sources:
+        failures.extend(_check_file(path))
     if failures:
         msg = "state-paths adoption violations:\n" + "\n".join(f"  - {f}" for f in failures)
         raise AssertionError(msg)

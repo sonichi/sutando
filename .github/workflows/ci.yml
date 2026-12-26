@@ -151,21 +151,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Invalidate before fetching: a survivor from an earlier run would be
-          # indistinguishable from a good fetch if a later attempt half-wrote it.
-          rm -f /tmp/review-pr.diff
-          for attempt in 1 2 3; do
-            if gh pr diff ${{ github.event.pull_request.number }} > /tmp/review-pr.diff; then
-              exit 0
-            fi
-            echo "gh pr diff failed (attempt $attempt/3); retrying" >&2
-            sleep $((attempt * 5))
-          done
-          echo "PRECONDITION FAILED: could not fetch the PR diff after 3 attempts." >&2
-          echo "This is NOT a review-checks finding — nothing was scanned." >&2
-          exit 1
+        run: bash scripts/fetch-pr-diff.sh ${{ github.event.pull_request.number }} /tmp/review-pr.diff
 
       # REVIEW.md's machine-readable `checks:` block over the materialized diff.
       # The runner exits 2 on an empty diff, so nothing passes unscanned.
@@ -588,6 +574,7 @@ jobs:
           # hold two suites — and the regression drives this same script. Under
           # coverage.py, one fragment per file; parallel-suite-lane.sh brings the
           # worktrees' fragments home for the combine below.
+          python3 scripts/real_home_guard.py before "$RECDIR/home-names"
           bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" \
             env SUTANDO_TEST_SUBPROCESS_COVERAGE=1 PYTHONFAULTHANDLER=1 \
             timeout -k 5 -s ABRT "$FILE_TIMEOUT" python3 -m coverage run --rcfile=.coveragerc
@@ -614,6 +601,8 @@ jobs:
               failed=1
             fi
           done < "$RECDIR/files"
+          python3 scripts/real_home_guard.py after "$RECDIR/home-names" || {
+            failed_files+=("scripts/real_home_guard.py"); failed=1; }
           if [ "$failed" -ne 0 ]; then
             # `::notice::`, not `::error::` — the per-file lines above are the real
             # annotations. Making the summary an error too would double every failure

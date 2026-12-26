@@ -59,9 +59,9 @@ from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
 from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
-                           SGR_STRIP, TIP_ROW, PromptLine, _GHOST, _SGR, _prompt_glyph, after_prompt,
+                           SGR_STRIP, TIP_ROW, PromptLine, _SGR, _prompt_glyph, after_prompt,
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
-                           pending_text, prompt_line)
+                           pending_text, prompt_line, self_contained)
 from quota_availability import provider_allows_now  # noqa: E402
 from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
@@ -289,7 +289,7 @@ class Outcome:
 
 def _tail_lines(capture: str) -> List[str]:
     """The last TAIL_LINES non-blank lines, attributes kept (the composer parse needs them)."""
-    return [ln for ln in capture.splitlines() if _SGR.sub("", ln).strip()][-TAIL_LINES:]
+    return [ln for ln in self_contained(capture).splitlines() if _SGR.sub("", ln).strip()][-TAIL_LINES:]
 
 
 # One row of the composer's slash-command completion list ("❯ /model   Set the AI model…").
@@ -862,8 +862,8 @@ EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pend
 
 
 # The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
-# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
-REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 6, 8})}
+# key. What is found after the write has exits of its own (9, 10, 125), on either runtime.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex": frozenset({2, 3, 4, 5, 6, 7, 8, 11})}
 
 
 def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
@@ -871,6 +871,38 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
     the row tmux's cursor_y counts; None when there is none."""
     rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
     return rows[-1] if rows else None
+
+
+def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The last prompt row opens Claude Code's own input box: its glyph stands in the first column, right under a rule
+    (which may carry the session's name) and over another one. A dialog takes the box's place, and its caret row
+    (`❯ No, exit`) then reads like typed text: only what stands in the box is a person's. Codex draws no box."""
+    if adapter is not CLAUDE:
+        return True
+    rows = [_SGR.sub("", raw).rstrip() for raw in (capture or "").splitlines()]
+    at = prompt_row(capture, adapter)
+    return bool(at and rows[at].startswith(adapter.glyph) and rows[at - 1].endswith("─")
+                and any(row.startswith("──") and BORDER_LINE.match(row) for row in rows[at + 1:]))
+
+
+def what_stands(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE, width: int = 0) -> str:
+    """What a line would meet at the last prompt row: "empty", "text" (somebody's, in the box), "dialog" (a question or a
+    menu in the box's place, whose caret row only reads like text) or "unseen" (no input box can be read)."""
+    line = prompt_line(capture or "", adapter, width)
+    if line is not None and not line.text:
+        return "empty"
+    gate = classify_pane(capture, adapter)
+    if line is not None and adapter is CLAUDE and text_is_in_box(capture, adapter):
+        return "text"
+    if gate.state == "busy" and gate.reason != "working":
+        return "dialog"
+    if line is None:
+        return "unseen"
+    if adapter is not CLAUDE:
+        return "text"
+    # A dialog without numbers indents its caret; a box cut by the screen keeps its glyph in the first column.
+    row = _SGR.sub("", capture.splitlines()[prompt_row(capture, adapter)])
+    return "unseen" if row.startswith(adapter.glyph) else "dialog"
 
 
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
@@ -886,9 +918,11 @@ def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False,
+            read_back: bool = False, expected_pid: Optional[int] = None) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
-    The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
+    The prompt read, the queued-input policy and the lock are its; this only maps its exit code.
+    `read_back`: Enter only while Claude Code's composer holds exactly `line`, else it is taken out again."""
     if runtime not in ADAPTERS:
         raise ValueError(f"unknown runtime {runtime!r} (expected one of {sorted(ADAPTERS)})")
     argv = ["bash", str(script), session, line, "--runtime", runtime]
@@ -904,6 +938,10 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv.append("--require-stopped")
     if clear_own:
         argv.append("--clear-own")
+    if read_back:
+        argv += ["--only-while", "true"]      # the sender's strict way, here with nothing more to ask
+    if expected_pid is not None:
+        argv += ["--expected-pid", str(expected_pid)]
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)
@@ -1028,7 +1066,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
-    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe"):
+    for name in ("classify", "pending", "after", "dialog-below", "unknown-below", "safe", "in-box", "what-stands"):
         p = sub.add_parser(name)
         p.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
         p.add_argument("--width", type=int, default=0)
@@ -1149,10 +1187,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             return EXIT_UNSAFE
         print(row)
         return 0
+    if a.cmd == "in-box":
+        return 0 if text_is_in_box(_read_stdin(), adapter) else EXIT_UNSAFE
+    if a.cmd == "what-stands":
+        print(what_stands(_read_stdin(), adapter, a.width))
+        return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.
-        text = composer_text(_read_stdin(), adapter)
+        text = composer_text(frame_plain(_read_stdin(), adapter), adapter)
         if text is None:
             print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
             return EXIT_UNSAFE

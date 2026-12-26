@@ -153,6 +153,7 @@ def report_of_another_account(report: Any, reset_7d: Any, now: float) -> bool:
 USAGE_REPORT = "usage_report"
 MAX_SCOPED_LANES = 4
 SCOPED_KEPT = "weekly_scoped_kept"
+SESSION_KEPT = "session_kept"
 KEEP_LANE_S = 7 * 86400
 
 
@@ -226,6 +227,18 @@ def model_row_missing(workspace, key: str, report: Any) -> bool:
         return False
 
 
+def _last_used_up_row(held: dict, lanes: dict) -> Optional[dict]:
+    """The last 5-hour row a report showed used up, with when it was read, while the new report's row is not used up."""
+    new = lanes.get("session")
+    if isinstance(new, dict) and (_number(new.get("used_pct")) or 0) >= 100:
+        return None
+    row = held.get("session")
+    if isinstance(row, dict) and (_number(row.get("used_pct")) or 0) >= 100:
+        return {**row, "read_at": held.get("read_at")}
+    kept = held.get(SESSION_KEPT)
+    return kept if isinstance(kept, dict) else None
+
+
 def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:
     """The entry with its `usage_report` block replaced by `lanes`, read at `observed_at`; None (no
     write) when the entry already holds a later report. Every other field is left as it is."""
@@ -237,7 +250,9 @@ def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_a
     if report_of_another_account(lanes, prev.get("resets_at_7d"), observed_at):
         return None
     kept = _kept_lanes(held, lanes, observed_at)
-    state = {**prev, USAGE_REPORT: {**lanes, **({SCOPED_KEPT: kept} if kept else {}), "read_at": iso(observed_at),
+    last = _last_used_up_row(held, lanes)
+    state = {**prev, USAGE_REPORT: {**lanes, **({SCOPED_KEPT: kept} if kept else {}), **({SESSION_KEPT: last} if last else {}),
+                                    "read_at": iso(observed_at),
                                     "stale_after_s": int(stale_after_s)}}
     state.setdefault("source", SOURCE)
     return state
