@@ -894,7 +894,7 @@ class BrokenSetupReply(unittest.TestCase):
                 got, said = self.fetch(raw)
                 self.assertFalse(got)
                 self.assertIn(words, said)
-                self.assertNotIn("xxx", said)
+                self.assertNotIn("x" * 9, said, "nine: a temp folder's random name has eight characters")
 
     def test_a_large_whole_reply_is_read_whole(self):
         body = json.dumps({"schema_version": 1, "revision": "rev-1", "kind": "acp", "vendor": "muse", "steps": "x" * 200000}).encode()
