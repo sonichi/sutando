@@ -36,7 +36,7 @@ python3 skills/secret-vault/secret-vault.py get KEY                        # pri
 python3 skills/secret-vault/secret-vault.py env KEY1 KEY2 -- python3 x.py  # inject as env vars
 ```
 
-If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk. The command stands alone on its line: a name, then one word, or one text in quotes of any kind. In any other form nothing is stored, everything after the command is removed, to the end of the message, and the reply says how to send it. A value over several lines, such as a JSON key file, goes in at the computer: `python3 skills/secret-vault/secret-vault.py set KEY < file`.
+If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk. The command stands alone on its line: a name, then one word, or one text in quotes of any kind. In any other form nothing is stored, everything after the command is removed, to the end of the message, and the reply says how to send it. A value over several lines, such as a JSON key file, goes in at the computer: `python3 skills/secret-vault/secret-vault.py set KEY < file`. Anywhere else (web or desktop chat, voice, phone, SMS, the local API) the command stores nothing and is removed; there, the secret goes in at the computer too.
 
 ## Vault python usage
 

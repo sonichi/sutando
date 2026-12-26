@@ -72,6 +72,7 @@ import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
+import { cleanVaultSet } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
@@ -226,7 +227,7 @@ const _CONF_LINE_SEP_RE = /\r\n|[\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/g;
  */
 function confineUserContent(text: string): string {
 	if (!text) return text;
-	const normalized = text.replace(_CONF_LINE_SEP_RE, '\n');
+	const normalized = cleanVaultSet(text.replace(_CONF_LINE_SEP_RE, '\n'));
 	return normalized.split('\n').map(line => {
 		const probe = line.trimStart();
 		if ((_CONF_HEADER_RE.test(probe) || _CONF_FENCE_RE.test(probe)) && !line.startsWith(_ZWSP)) {
@@ -386,7 +387,8 @@ function tryFastPath(callSession: CallSession, task: string): Promise<unknown> |
 // [Task chain] Gemini 'work' tool → write task file → resolve immediately → inject result later
 // The tool resolves instantly so Gemini stays conversational while Claude works.
 // When the result arrives, it's injected via sendContent.
-function delegateTask(callSession: CallSession, taskDescription: string): Promise<unknown> {
+function delegateTask(callSession: CallSession, said: string): Promise<unknown> {
+	const taskDescription = cleanVaultSet(said);
 	// Dedup: if same task was already completed this call, return cached result
 	const cached = callSession.taskResultCache?.get(taskDescription);
 	if (cached) {
@@ -874,25 +876,26 @@ async function createCallSession(params: {
 			? callSession.transcript[callSession.transcript.length - 1].text : null;
 		for (const item of items.slice(lastProcessedIdx)) {
 			// Skip if this exact text was the last thing we recorded (dedup across reconnects)
-			if (item.content === lastTranscriptText) continue;
+			const said = cleanVaultSet(item.content);
+			if (said === lastTranscriptText) continue;
 			if (item.role === 'user') {
-				callSession.transcript.push({ role: 'caller', text: item.content });
+				callSession.transcript.push({ role: 'caller', text: said });
 					// Real-time sqlite mirror so the phone table gets a per-utterance
 					// timestamp (was batch-written at cleanup -> every phone row had the
 					// end-of-call ts, breaking diagnose.py's timeline ordering; #1357 review
 					// -- Echo). The dedup guard above (item.content === lastTranscriptText)
 					// prevents double-writes across reconnects.
-					recordConversation('phone-caller', item.content, callSession.callSid);
+					recordConversation('phone-caller', said, callSession.callSid);
 				// caller event push removed per #1052 — canonical record is
 				// the phone-table row written via recordConversation (called
 				// elsewhere in this server). session_events keeps only
 				// lifecycle entries to stop triple-encoding utterances.
-				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date(Date.now() - 12000).toLocaleTimeString('en-US', {hour12:false})}] Caller: ${item.content}\n`); } catch {}
+				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date(Date.now() - 12000).toLocaleTimeString('en-US', {hour12:false})}] Caller: ${said}\n`); } catch {}
 			} else if (item.role === 'assistant') {
-				callSession.transcript.push({ role: 'sutando', text: item.content });
-					recordConversation('phone-agent', item.content, callSession.callSid);
+				callSession.transcript.push({ role: 'sutando', text: said });
+					recordConversation('phone-agent', said, callSession.callSid);
 				// sutando event push removed per #1052 — see comment above.
-				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] Sutando: ${item.content}\n`); } catch {}
+				try { appendFileSync(`/tmp/sutando-live-transcript-${callSession.callSid}.txt`, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] Sutando: ${said}\n`); } catch {}
 			}
 		}
 		lastProcessedIdx = items.length;

@@ -27,6 +27,7 @@ import { resolvePython } from './python-binary.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
+import { cleanVaultSet } from './vault-set-clean.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
 	emitTaskProcessed,
@@ -50,8 +51,7 @@ function writeOwnerActivity(channel: string, summary: string, docked?: VoiceSess
 		const payload: Record<string, unknown> = {
 			ts: Math.floor(Date.now() / 1000),
 			channel,
-			// A vault command holds a secret: this copy of the message is dropped whole, not parsed here.
-			summary: /\bvault\s+set\b/i.test(summary) ? '' : summary.slice(0, 80),
+			summary: cleanVaultSet(summary).slice(0, 80),
 		};
 		// Where the session is docked: proactive routing follows `bridge`, never the address.
 		if (docked) { payload.bridge = docked.channel; payload.channel_id = docked.target; }
@@ -117,7 +117,7 @@ const _LINE_SEP_RE = /\r\n|[\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/g;
  */
 function confineUserContent(text: string): string {
 	if (!text) return text;
-	const normalized = text.replace(_LINE_SEP_RE, '\n');
+	const normalized = cleanVaultSet(text.replace(_LINE_SEP_RE, '\n'));
 	return normalized.split('\n').map(line => {
 		const probe = line.trimStart();
 		if ((_HEADER_RE.test(probe) || _FENCE_RE.test(probe)) && !line.startsWith(_ZWSP)) {
@@ -1200,11 +1200,13 @@ export const workTool: ToolDefinition = {
 	execution: 'background',
 	behavior: 'NON_BLOCKING',
 	async execute(args) {
-		const { task, timeout_minutes, dm_on_timeout } = args as {
+		const { task: said, timeout_minutes, dm_on_timeout } = args as {
 			task: string;
 			timeout_minutes?: number;
 			dm_on_timeout?: boolean;
 		};
+		// Cleaned once, before any log, table or card keeps it.
+		const task = cleanVaultSet(said);
 
 		// Redirect pure screen-viewing tasks to inline tools (faster, no round-trip)
 		// Narrow match: only "describe/look at my screen" — not scroll, screenshot,
@@ -1380,7 +1382,7 @@ export const submitWorkTask = (args: Record<string, unknown>, at?: WorkOrigin) =
  *  override via SUTANDO_LOG_LINE_MAX_CHARS env if a host wants tighter logs. */
 const LOG_LINE_MAX_CHARS = Number(process.env.SUTANDO_LOG_LINE_MAX_CHARS) || 2000;
 export function logConversation(role: string, text: string, sessionId?: string, at: Date = new Date()): void {
-	const capped = text.replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
 	const line = `${at.toISOString()}|${role}|${capped}\n`;
 	try { appendFileSync(CONVERSATION_LOG, line); } catch { /* best effort */ }
 	recordConversation(role, capped, sessionId, { tsUnix: at.getTime() / 1000 }); // #603 sqlite mirror — best-effort, swallowed inside
@@ -1389,7 +1391,7 @@ export function logConversation(role: string, text: string, sessionId?: string, 
 /** logConversation without blocking: the log line through fs/promises, the sqlite row through
  *  the store's worker. Resolves when both are written; failures are logged, never thrown. */
 export async function logConversationAsync(role: string, text: string, sessionId?: string, at: Date = new Date()): Promise<void> {
-	const capped = text.replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
+	const capped = cleanVaultSet(text).replace(/\n/g, ' ').slice(0, LOG_LINE_MAX_CHARS);
 	try { await appendFile(CONVERSATION_LOG, `${at.toISOString()}|${role}|${capped}\n`); } catch { /* best effort */ }
 	await recordConversationAsync(role, capped, sessionId, { tsUnix: at.getTime() / 1000 });
 }

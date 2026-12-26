@@ -31,11 +31,13 @@ UNRECOGNISED = ("[vault: value not recognized as a secret, so it was NOT STORED 
 NO_SCANNER = "[vault: REFUSED — detect-secrets not installed, can't validate an unquoted value. AGENT: "
 UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
 NO_FILTER = "[VAULT-SET-REDACTED: filter unavailable]"
+NOT_HERE = ("[vault: not stored here, and removed. AGENT: say that a secret is stored at the computer, with "
+            f"{COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
-                                   UNAVAILABLE, NO_FILTER, RESENT)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
+                                   UNAVAILABLE, NO_FILTER, NOT_HERE, RESENT)), re.escape(NO_SCANNER) + r"[^\]\n]*\]"])
 _CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
 
 _MARK = "*_~`|"  # chat formatting that may stand around the command, or around a part of it

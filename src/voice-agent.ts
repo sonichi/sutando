@@ -68,6 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
+import { cleanVaultSet } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -1554,15 +1555,16 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		}
 		for (const item of items.slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
-				console.log(`${ts()}   [${item.role}] ${item.content}`);
+				const said = cleanVaultSet(item.content || '');
+				console.log(`${ts()}   [${item.role}] ${said}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
 				// the voice-table row ConversationLogStore writes
 				// (kind='user'/'agent', ts_unix). session_events keeps only
 				// lifecycle entries to stop triple-encoding the same atom.
-				recorder.transcript.push({ role: evtRole, text: item.content || '' });
+				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${item.content}\n`); } catch {}
+				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1571,7 +1573,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(item.content);
+					relayAgent.onUserTurn(said);
 				}
 			}
 		}
