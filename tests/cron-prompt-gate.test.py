@@ -284,7 +284,21 @@ def main() -> int:
         rc, out, err = run_main(str(f))
         check("main names the paused entries on stderr, and stdout stays JSON",
               rc == 0 and [e["name"] for e in json.loads(out)] == ["live", "said-false", "main-loop"]
-              and "by-field, by-name-DISABLED-2026" in err, (rc, out, err))
+              and err.count("paused, not registered:") == 2
+              and "by-field (cron 0 4 * * *)" in err and "by-name-DISABLED-2026 (cron 0 4 * * *)" in err,
+              (rc, out, err))
+        elsewhere = [{"name": n, "cron": "0 4 * * *", "prompt": "x", "disabled": True, **extra} for n, extra in (
+            ("a", {"launchd": True}), ("b", {"execution": "codex-task"}), ("c", {"owner": "w1"}),
+            ("d", {"monitor": {"command": "x"}}), ("e", {"loop": "dynamic"}), ("f", {"cron": None}))]
+        f.write_text(json.dumps(elsewhere))
+        rc, out, err = run_main(str(f))
+        check("a paused entry another runner owns is not named as a session job",
+              (rc, json.loads(out), err) == (0, [], ""), (rc, out, err))
+        busy = {"name": "busy", "cron": "*/20 * * * *", "prompt": "do it", "disabled": True}
+        f.write_text(json.dumps([busy]))
+        rc, out, err = run_main(str(f))
+        check("the line shows the prompt the old job was registered with",
+              repr(cpg.registered_prompt(busy)[:200]) in err and "--check busy" in err, err)
 
     # ── the shipped example behaves as documented ────────────────────────
     example = json.loads((REPO / "skills" / "schedule-crons" / "crons.example.json").read_text())

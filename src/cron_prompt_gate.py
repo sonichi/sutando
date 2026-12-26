@@ -24,7 +24,7 @@ Never gated, and registered verbatim:
   - a prompt that already runs `bash scripts/cron-gate.sh ...` (never double-wrap).
 
 CLI (prints the owner-filtered entries that are not paused, each with `registered_prompt`;
-names the paused ones on stderr):
+names the paused session jobs on stderr, with what a job registered earlier looks like):
     python3 src/cron_prompt_gate.py <crons.json> [--owner core|<worker id>]
 """
 from __future__ import annotations
@@ -181,6 +181,14 @@ def registration_view(entries: list, owner_id: str = CORE,
     return out
 
 
+def _is_session_job(entry: dict) -> bool:
+    """Whether a session's CronCreate could hold a job for the entry; the other kinds of entry
+    belong to launchd, the Codex runner, a Monitor or a /loop."""
+    return bool(entry.get("cron")) and not (
+        entry.get("launchd") is True or entry.get("execution") == "codex-task"
+        or entry.get("monitor") or entry.get("loop") == "dynamic")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("crons_json", help="path to the host's crons.json")
@@ -196,9 +204,10 @@ def main(argv=None) -> int:
     if not isinstance(cfg, list):
         print(f"{args.crons_json}: expected a JSON list", file=sys.stderr)
         return 2
-    paused = [str(e.get("name")) for e in entries_for_owner(cfg, args.owner) if entry_is_paused(e)]
-    if paused:
-        print(f"paused, not registered (delete a job that is still registered): {', '.join(paused)}", file=sys.stderr)
+    paused = [e for e in entries_for_owner(cfg, args.owner) if entry_is_paused(e) and _is_session_job(e)]
+    for e in paused:
+        print(f"paused, not registered: {e.get('name')} (cron {e['cron']}); its old job, if any, starts: "
+              f"{(registered_prompt(e, args.workspace) or '')[:200]!r}", file=sys.stderr)
     print(json.dumps(registration_view(cfg, args.owner, args.workspace)))
     return 0
 
