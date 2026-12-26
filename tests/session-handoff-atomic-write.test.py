@@ -197,6 +197,37 @@ class TestPublishBehaviour(Harness):
         self.assertEqual((notes / "processed" / followup.name).read_bytes(), b"New follow-up\n")
         self.assertEqual((notes / "processed" / decision.name).read_bytes(), b"Keep the previous decision\n")
 
+    def test_a_relay_note_is_in_the_snapshot_for_one_handoff_only(self):
+        self.assert_isolated()
+        notes = self.ws / "relay"
+        notes.mkdir()
+        header = "## Relay Notes (one cycle only: anything here that must last has to be saved to memory)"
+
+        def handoff(note_name, note_text, said):
+            (notes / note_name).write_text(note_text, encoding="utf-8")
+            transcript = self.repo.parent / f"{note_name}.jsonl"
+            transcript.write_text(json.dumps({"type": "user", "message": {"content": said}}) + "\n",
+                                  encoding="utf-8")
+            payload = json.dumps({"hook_event_name": "PreCompact", "transcript_path": str(transcript)})
+            run = self.run_handoff(hook_input=payload)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return self.state.read_text(encoding="utf-8")
+
+        # Neither transcript mentions the rule, so only the note can carry it.
+        first = handoff("relay-20260101T000000Z.md", "Rule taught: CODE-RULE-ONE\n", "Tidy the notes")
+        self.assertIn("**User:** Tidy the notes", first)
+        self.assertEqual(first.count(header), 1)
+        self.assertIn("CODE-RULE-ONE", first)
+
+        second = handoff("relay-20260102T000000Z.md", "Renaming folders: CODE-UNRELATED\n", "Check the weather")
+        self.assertIn("**User:** Check the weather", second)
+        self.assertNotIn("Tidy the notes", second)
+        self.assertEqual(second.count(header), 1)
+        self.assertIn("CODE-UNRELATED", second)
+        self.assertNotIn("CODE-RULE-ONE", second, "a relay note must not outlive one handoff")
+        kept = [p for p in self.ws.rglob("*") if p.is_file() and "CODE-RULE-ONE" in p.read_text(errors="ignore")]
+        self.assertEqual(kept, [notes / "processed" / "relay-20260101T000000Z.md"])
+
     def test_incomplete_capture_keeps_the_snapshot_and_pending_relay(self):
         self.assert_isolated()
         notes = self.ws / "relay"

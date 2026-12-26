@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# SessionStart(compact) hook — re-inject PERSONAL_CLAUDE.md after context
-# compaction.
+# SessionStart hook, every source — inject PERSONAL_CLAUDE.md whenever a
+# session starts: startup, resume, clear, compact and fork.
 #
-# CLAUDE.md and the memory index are part of the system prompt, so they
-# survive a /compact or a long-session summary. PERSONAL_CLAUDE.md is NOT:
-# it only enters context via an explicit Read at session start, and that
+# CLAUDE.md and the memory index are part of the system prompt, so they are
+# present from the first turn and survive a /compact. PERSONAL_CLAUDE.md is
+# NOT: without this hook it enters context only if the session follows the
+# prose instruction to Read it (CLAUDE.md "Personal overrides"), and that
 # Read lives in the conversation — which is exactly what compaction
-# summarizes away. On long sessions the agent silently loses its per-user
-# rules and re-makes mistakes the file explicitly documents.
+# summarizes away, and what /clear and a fork start without.
 #
-# This hook closes the gap: registered under the SessionStart "compact"
+# This hook closes those gaps: registered under the empty SessionStart
 # matcher (see scripts/install-personal-claude-hook.sh), it emits the
-# resolved PERSONAL_CLAUDE.md as additionalContext so the rules re-enter
-# the fresh post-compaction window. Startup/resume are NOT matched — the
-# session-start Read (CLAUDE.md "Personal overrides") already covers them.
+# resolved PERSONAL_CLAUDE.md as additionalContext. The output is the same
+# for every source; this script is the one place that decides what is
+# injected and it does not read the hook's stdin.
 #
 # Resolution delegates to src/util_paths.py:personal_path() — the same
 # per-host-first order every other reader uses (hosts/<host>/ → legacy
@@ -24,7 +24,10 @@
 # only the content ABOVE the marker is injected, plus a one-line pointer to
 # the full file. This lets a large PERSONAL_CLAUDE.md (the reporting install
 # is ~12k tokens) keep a small always-on core without splitting into two
-# files. No marker → the whole file is injected.
+# files. No marker → the whole file is injected. This script applies no cap of
+# its own, but Claude Code delivers at most 10,000 characters of a hook's
+# additionalContext: over that the session gets a file path and a short
+# preview, so the injected part must stay under it to be in context.
 #
 # Best-effort: any failure exits 0 so the hook never blocks a session start.
 
@@ -86,9 +89,10 @@ else:
     body = content
 
 context = (
-    "PERSONAL_CLAUDE.md (re-injected after context compaction — these "
-    "per-user rules override/extend CLAUDE.md and were lost from the "
-    f"compacted context; source: {p}):\n\n{body}"
+    "PERSONAL_CLAUDE.md (injected whenever a session starts, including "
+    "after a resume, a clear, a fork and a context compaction — these "
+    "per-user rules override/extend CLAUDE.md; "
+    f"source: {p}):\n\n{body}"
 )
 
 print(json.dumps({

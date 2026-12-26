@@ -34,7 +34,7 @@ file therefore hand the hook to whichever launched last.
 
     python3 src/claude_hooks_settings.py install --settings <path> \\
         --event SessionStart --command 'bash "<repo>/src/x.sh"' \\
-        [--matcher compact] [--prepend] [--label "x hook"]
+        [--matcher compact] [--replaces-matcher <old matcher> ...] [--prepend] [--label "x hook"]
     python3 src/claude_hooks_settings.py repair-paths --repo <repo> --settings <path> [...]
 """
 
@@ -202,6 +202,106 @@ def repoint_other_checkouts(settings: dict, event: str, command: str, matcher: s
     return changed
 
 
+def adopt_matcher(settings: dict, event: str, command: str, old: str, new: str) -> int:
+    """Move ``command`` (or its copy on another checkout's path) from matcher ``old`` to ``new``, in place.
+
+    An entry holding only that hook has its matcher rewritten where it stands; one that also holds
+    other hooks keeps them under ``old`` and the hook moves to a new entry after it. When the hook
+    is already registered under ``new`` the old registration is dropped. Returns the hooks moved.
+    """
+    def _ours(hook) -> bool:
+        current = hook.get("command", "") if isinstance(hook, dict) else ""
+        return isinstance(current, str) and (current == command or is_other_checkout_copy(current, command))
+
+    entries = settings.get("hooks", {}).get(event, []) or []
+    have_new = any(isinstance(e, dict) and e.get("matcher", "") == new
+                   and any(_ours(h) for h in e.get("hooks", []) or []) for e in entries)
+    moved = 0
+    out = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("matcher", "") != old:
+            out.append(entry)
+            continue
+        hooks = entry.get("hooks", []) or []
+        mine = [h for h in hooks if _ours(h)]
+        rest = [h for h in hooks if not _ours(h)]
+        if not mine:
+            out.append(entry)
+            continue
+        moved += len(mine)
+        if rest:
+            out.append(dict(entry, hooks=rest))
+        if not have_new:
+            out.append({"matcher": new, "hooks": mine[:1]} if rest else dict(entry, matcher=new, hooks=mine[:1]))
+            have_new = True
+    if moved:
+        settings.setdefault("hooks", {})[event] = out
+    return moved
+
+
+def effective_setting(settings_paths: Iterable[Path], key: str):
+    """``key`` from the first of ``settings_paths`` (highest precedence first) that sets it.
+
+    Returns (value, path), or (None, None) when no file sets it. Raises ValueError for a file
+    that exists and cannot be read as a settings object: its content is then unknown.
+    """
+    for path in settings_paths:
+        if not Path(path).is_file():
+            continue
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path} cannot be read ({exc.__class__.__name__})") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: top level is not an object")
+        if key in data:
+            return data[key], Path(path)
+    return None, None
+
+
+_ALL_SOURCES = ("", "*")
+
+
+def active_hook(settings_paths: Iterable[Path], event: str, script: Path) -> tuple[bool, str]:
+    """Is ``script`` registered for every occurrence of ``event`` and are hooks on? (yes/no, why).
+
+    ``settings_paths`` are the files the CLI reads for the session, highest precedence first.
+    Managed settings and a launch-time ``--settings`` value are not visible from here.
+    """
+    paths = [Path(p) for p in settings_paths]
+    try:
+        off, where = effective_setting(paths, "disableAllHooks")
+    except ValueError as exc:
+        return False, str(exc)
+    if off is True:
+        return False, f"hooks are turned off (disableAllHooks) in {where}"
+    narrower = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            hooks = load(path).get("hooks")
+        except (OSError, ValueError) as exc:
+            return False, f"{path} cannot be read ({exc.__class__.__name__})"
+        entries = hooks.get(event) if isinstance(hooks, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            for hook in entry.get("hooks", []) or []:
+                target = script_path_of(str(hook.get("command", ""))) if isinstance(hook, dict) else None
+                if not target or not _judgeable(target) or not _exists(target, path.resolve().parent.parent):
+                    continue
+                found = Path(target) if Path(target).is_absolute() else path.resolve().parent.parent / target
+                if found.resolve() != Path(script).resolve():
+                    continue
+                if entry.get("matcher", "") in _ALL_SOURCES:
+                    return True, f"registered for every {event} in {path}"
+                narrower.append(str(entry.get("matcher")))
+    if narrower:
+        return False, f"the {event} hook is registered only for {', '.join(narrower)}"
+    return False, f"the {event} hook is not registered in the settings the CLI reads"
+
+
 def install(
     settings_path: Path,
     *,
@@ -209,15 +309,23 @@ def install(
     command: str,
     matcher: str = "",
     prepend: bool = False,
+    replaces_matcher: "str | Iterable[str] | None" = None,
 ) -> tuple[str, list[str]]:
     """Prune dead same-family entries, re-point copies from another checkout, then add ``command`` under ``matcher`` once.
 
+    ``replaces_matcher`` names the matcher, or matchers, an earlier release registered this hook
+    under: that registration is moved to ``matcher`` instead of being kept beside the new one.
     Returns (status, removed); status is "re-pointed" when an existing copy was rewritten.
     """
     settings = load(settings_path)
     # <project>/.claude/settings.json → the project is two levels up.
     project_dir = settings_path.resolve().parent.parent
     removed = prune_dead(settings, event, family_of(command), project_dir=project_dir)
+    adopted = 0
+    olds = [replaces_matcher] if isinstance(replaces_matcher, str) else list(replaces_matcher or [])
+    for old in olds:
+        if old != matcher:
+            adopted += adopt_matcher(settings, event, command, old, matcher)
     repointed = repoint_other_checkouts(settings, event, command, matcher)
     entries = settings.setdefault("hooks", {}).setdefault(event, [])
     present = any(
@@ -227,6 +335,8 @@ def install(
     )
     if repointed:
         status = "re-pointed"
+    elif adopted:
+        status = "matcher updated"
     elif present:
         status = "already installed"
     else:
@@ -236,7 +346,7 @@ def install(
         else:
             entries.append(new_entry)
         status = "installed"
-    if status == "installed" or removed or repointed or not settings_path.is_file():
+    if status == "installed" or removed or repointed or adopted or not settings_path.is_file():
         save(settings_path, settings)
     return status, removed
 
@@ -370,6 +480,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--command", required=True)
     p.add_argument("--matcher", default="")
     p.add_argument("--prepend", action="store_true")
+    p.add_argument("--replaces-matcher", action="append", default=None)
     p.add_argument("--label", default=None)
     r = sub.add_parser("repair-paths")
     r.add_argument("--repo", required=True)
@@ -381,7 +492,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         status, removed = install(
             Path(args.settings), event=args.event, command=args.command,
-            matcher=args.matcher, prepend=args.prepend,
+            matcher=args.matcher, prepend=args.prepend, replaces_matcher=args.replaces_matcher,
         )
     except (OSError, ValueError) as exc:
         print(f"  ✗ {label}: {exc}", file=sys.stderr)

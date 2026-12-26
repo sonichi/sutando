@@ -392,7 +392,7 @@ print(f'5h: {d[\"utilization_5h\"]:.0%} (resets in {m5}min at {r5.strftime(\"%I:
   unprocessed_relay=$(find "$RELAY_DIR" -maxdepth 1 -name 'relay-*.md' 2>/dev/null | sort)
   if [ -n "$unprocessed_relay" ]; then
     echo ""
-    echo "## Relay Notes (from prior sessions)"
+    echo "## Relay Notes (one cycle only: anything here that must last has to be saved to memory)"
     while IFS= read -r relay_file; do
       echo ""
       echo "### $(basename "$relay_file")"

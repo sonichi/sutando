@@ -16,6 +16,10 @@ Pass the baton to the next Sutando session. Where `session-handoff.sh` writes st
 
 The relay note encodes intent + judgment — the thing only the LLM that lived through the session can write.
 
+## One cycle only
+
+A relay note is a briefing for the next session and nothing more: it is in `session-state.md` for one handoff, and the handoff after that rebuilds the file without it. Anything that must hold beyond the next session (a rule, a preference, a correction) is saved first where every session loads it, as [`docs/learn-from-demonstration.md`](../../docs/learn-from-demonstration.md) defines; the note may at most point to it.
+
 ## Folder layout
 
 Mirrors Sutando's existing `tasks/` and `results/` convention:
@@ -24,7 +28,7 @@ Mirrors Sutando's existing `tasks/` and `results/` convention:
 workspace/relay/
 ├── relay-{YYYYMMDD}T{HHMMSS}Z.md  # pending relay notes (drained into session-state.md, then archived)
 └── processed/
-    └── relay-{YYYYMMDD}T{HHMMSS}Z.md # already drained; kept for audit
+    └── relay-{YYYYMMDD}T{HHMMSS}Z.md # already drained; kept for audit, read by nothing
 ```
 
 - **File naming:** `relay-$(date -u +%Y%m%dT%H%M%SZ).md` — UTC ISO basic form, e.g.
@@ -34,7 +38,7 @@ workspace/relay/
   single epoch-named note lands out of order among ISO ones. This file documented the epoch form
   while every note written since 2026-08-30 used ISO; the doc was the stale half.
 - **Multiple files allowed:** `/relay` always creates a NEW file by default. `--append` appends to the LATEST unprocessed `relay-*.md` instead of creating a new one.
-- **Consumption:** `src/session-handoff.sh` reads ALL unprocessed `relay-*.md` files in sorted order, appends them to `session-state.md` under `## Relay Notes (from prior sessions)`, then `mv`s each one to `processed/` — but only after confirming its `### <basename>` header landed in the written file, so an interrupt cannot retire an uncaptured note.
+- **Consumption:** `src/session-handoff.sh` reads ALL unprocessed `relay-*.md` files in sorted order, appends them to `session-state.md` under `## Relay Notes (one cycle only: anything here that must last has to be saved to memory)`, then `mv`s each one to `processed/` — but only after confirming its `### <basename>` header landed in the written file, so an interrupt cannot retire an uncaptured note.
 - **Cleanup:** kept indefinitely on local disk. Tiny files (~200-500 bytes each); a year of relay notes is < 1 MB. Sync via the workspace-sync engine (`scripts/sync-workspace.sh`) for fleet visibility — the legacy `sync-memory.sh` flow is deprecated in v0.3.0 and removed in v0.4.0.
 
 ## What to write

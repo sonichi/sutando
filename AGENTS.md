@@ -145,7 +145,7 @@ Readers prefer canonical paths and fall back to legacy for ~30 days post-migrate
 
 ## Core memory
 
-Core memory files live inside the Codex project tree under the workspace, at `<workspace>/.claude-sutando/projects/<slug>/memory/`. The `.claude-sutando/projects/<slug>/memory/` layout is dictated by Codex (not Sutando) — Sutando hosts the tree under the workspace for sync and per-clone isolation. The `$SUTANDO_MEMORY_DIR` env override is honored if set; otherwise the path is computed from the resolved workspace.
+Core memory files live inside the Codex project tree under the workspace, at `<workspace>/.claude-sutando/projects/<slug>/memory/`. The `$SUTANDO_MEMORY_DIR` env override is honored if set; otherwise the path is computed from the resolved workspace.
 
 Full core-memory index: `<workspace>/.claude-sutando/projects/<slug>/memory/MEMORY.md`
 
@@ -323,7 +323,7 @@ is usable at once through station_find/station_call unless the script printed RE
 
 ## Learn from demonstration
 
-When the user says "learn this" / "remember my preference" / demonstrates a pattern: extract the durable fact, classify (preference → user_profile.md; correction → feedback_*.md memory; workflow → notes/ with [workflow, learned]), update MEMORY.md, confirm briefly. Full procedure + examples: [`docs/learn-from-demonstration.md`](docs/learn-from-demonstration.md).
+When the user says "learn this" / "remember my preference" / demonstrates a pattern: extract the durable fact, classify (preference → user_profile.md; correction → feedback_*.md memory; workflow → notes/ with [workflow, learned]), update MEMORY.md (lasting rule: in its line), run `src/saved_rule_check.py`, name the file. Never keep a rule only in a handoff note. "Standing rule" only on `loaded-every-session`, as "configured to load", not "loaded"; on `load-unverified`/`not-saved` say why. See [procedure](docs/learn-from-demonstration.md).
 
 ## Session Continuity
 
