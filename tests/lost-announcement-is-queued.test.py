@@ -3,7 +3,8 @@
 
 The watcher writes each announcement into a log before it sends it; what is in the log and never arrived is queued. Each
 case runs both notifiers' own loop and their own way of queueing, with the real checks for a claim, a worker and a
-result. Only the typing into the core is replaced: a queued task whose file is still there is noted, and answered at once.
+result, for a background agent and for work in progress. Only the typing into the core is replaced: a queued task whose
+file is still there is noted, and stays in the queue without an answer, so that queueing it again would run it again.
 
 Run: python3 tests/lost-announcement-is-queued.test.py
 """
@@ -14,7 +15,6 @@ from _helpers.process_group import popen_bound
 
 isolate_os_environ()
 
-import ast
 import os
 import re
 import signal
@@ -36,29 +36,67 @@ WORKER = ("mkdir -p \"$DELIVERIES_DIR/w1\"; TASKS_DIR=\"$DELIVERIES_DIR/w1\"; SU
           "SUTANDO_INBOX_RESOLVER=x")
 NOTE = "note_announced \"$WORKSPACE_DIR/tasks/task-1.txt\""
 
-# What the watcher does, what else is there, and what runs in the end. The time limit is one second.
+DELEGATE = "\"$NOTIFIER_PY\" \"$REPO/src/task_delegation.py\" {} task-1 --workspace \"$WORKSPACE_DIR\" >/dev/null"
+ROW = ("printf '{{\"kind\":\"working\",\"ts\":%s,\"task\":{{\"id\":\"task-1\"}}}}\\n' {} > \"$WORKSPACE_DIR/state/agent-activity.jsonl\"")
+ENGAGED = ("mkdir -p \"$WORKSPACE_DIR/state/activity\"; \"$NOTIFIER_PY\" \"$REPO/src/activity_bus.py\" transition RUNNING --task-id task-1 "
+           "--workspace \"$WORKSPACE_DIR\"; " + ROW.format("$(date +%s)"))
+QUEUED, REFUSED, WAITS = "; queued now", "; not queued: ", "; it waits: "
+IN_QUEUE, ANSWERED, GONE = REFUSED + "it is in the queue already", REFUSED + "it is answered", REFUSED + "it is no longer in this inbox"
+HELD = REFUSED + "somebody else has it, or its name could not be checked"
+TURN, AGENT, WORKING = WAITS + "a turn is running", WAITS + "a background agent has it", WAITS + "the core is working on it"
+BLIND, DRAFT = WAITS + "the core's screen can't be read", WAITS + "a draft is on the screen"
+
+# What the watcher does, what else is there, what runs in the end, and what the log says of a line that never came.
+# `looks N` waits until the notifier has looked N more times at what never came. The time limit is one second.
 CASES = {
-    "the line is lost": (LOSE, "", ["task-1.txt"]),
-    "the line arrives": (SEND, "", ["task-1.txt"]),
-    "it arrives a moment after it was noted": (f"{LOSE}; sleep 0.7; echo 'TASK_FILE: task-1.txt'", "", ["task-1.txt"]),
-    "announced twice, one of them lost": (f"{SEND}; {LOSE}", "", ["task-1.txt"]),
-    "two are lost, and one between them arrives": (f"{LOSE}; emit_dispatch_task_file task-2.txt; emit_dispatch_task_file task-3.txt >/dev/null", "", ["task-1.txt", "task-2.txt", "task-3.txt"]),
-    "lost, and still in the queue": (LOSE, "printf normal > \"$queue_dir/task-1.txt\"; printf %s \"$TASKS_DIR/task-1.txt\" > \"$PAYLOAD_DIR/task-1.txt\"; KEEP=1", ["task-1.txt"]),
-    "lost, and claimed by a handler": (LOSE, "mkdir -p \"$CLAIMS_DIR/task-1.txt\"", []),
-    "lost, and handed to a worker": (LOSE, "mkdir -p \"$DELIVERIES_DIR/w1\"; : > \"$DELIVERIES_DIR/w1/task-1.txt\"", []),
-    "lost, and answered but not archived": (LOSE, "echo done > \"$RESULTS_DIR/task-1.txt\"", []),
-    "lost, and gone since": (LOSE, "mv \"$TASKS_DIR/task-1.txt\" \"$TASKS_DIR/archive/\"", []),
-    "lost, while the core is working": (f"{LOSE}; sleep 2.6; rm \"$BUSY\"", ": > \"$BUSY\"", ["task-1.txt"]),
-    "lost, and the core found it itself": (f"{LOSE}; sleep 2.6; echo done > \"$RESULTS_DIR/task-1.txt\"; rm \"$BUSY\"", ": > \"$BUSY\"", []),
-    "lost on its way to a worker": (NOTE, f"{WORKER}; : > \"$DELIVERIES_DIR/w1/task-1.txt\"", ["task-1.txt"]),
-    "announced to a worker, and taken back from it since": (NOTE, WORKER, []),
-    "announced to a worker, and accepted since": (NOTE, f"{WORKER}; : > \"$DELIVERIES_DIR/w1/task-1.accepted\"", []),
-    "never announced: held, routed elsewhere, or another worker's": (":", "", []),
-    "still being written": (":", "mv \"$TASKS_DIR/task-1.txt\" \"$TASKS_DIR/.task-1.txt.tmp\"", []),
+    "the line is lost": (LOSE, "", ["task-1.txt"], [QUEUED]),
+    "the line arrives": (SEND, "", ["task-1.txt"], []),
+    "it arrives, and a time-out lies between the note and the arrival": (f"{LOSE}; looks 1; echo 'TASK_FILE: task-1.txt'", "", ["task-1.txt"], []),
+    "announced twice, and both arrive": (f"{SEND}; {SEND}", "", ["task-1.txt"], []),
+    "announced twice, one of them lost": (f"{SEND}; {LOSE}", "", ["task-1.txt"], [IN_QUEUE]),
+    "two are lost, and one between them arrives": (f"{LOSE}; emit_dispatch_task_file task-2.txt; emit_dispatch_task_file task-3.txt >/dev/null", "", ["task-1.txt", "task-2.txt", "task-3.txt"], [QUEUED, QUEUED]),
+    "lost, and still in the queue": (LOSE, "printf typed > \"$queue_dir/task-1.txt\"; printf %s \"$TASKS_DIR/task-1.txt\" > \"$PAYLOAD_DIR/task-1.txt\"", [], [IN_QUEUE]),
+    "lost, and claimed by a handler": (LOSE, "mkdir -p \"$CLAIMS_DIR/task-1.txt\"", [], [HELD]),
+    "lost, and handed to a worker": (LOSE, "mkdir -p \"$DELIVERIES_DIR/w1\"; : > \"$DELIVERIES_DIR/w1/task-1.txt\"", [], [HELD]),
+    "lost, and answered but not archived": (LOSE, "echo done > \"$RESULTS_DIR/task-1.txt\"", [], [ANSWERED]),
+    "lost, and gone since": (LOSE, "mv \"$TASKS_DIR/task-1.txt\" \"$TASKS_DIR/archive/\"", [], [GONE]),
+    "lost, and a turn is running": (f"{LOSE}; looks 4", "show 'a turn'", [], [TURN]),
+    "lost, and the turn has ended": (f"{LOSE}; looks 3; show 'nothing typed'", "show 'a turn'", ["task-1.txt"], [TURN, QUEUED]),
+    "lost, and the core found it itself": (f"{LOSE}; looks 3; echo done > \"$RESULTS_DIR/task-1.txt\"; show 'nothing typed'", "show 'a turn'", [], [TURN, ANSWERED]),
+    "lost, and a draft is on the screen": (f"{LOSE}; looks 4", "show 'a draft'", [], [DRAFT]),
+    "lost, and the draft is gone": (f"{LOSE}; looks 3; show 'nothing typed'; looks 3", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
+    "lost, and the draft gives way to a suggestion": (f"{LOSE}; looks 3; show 'a grey suggestion'", "show 'a draft'", ["task-1.txt"], [DRAFT, QUEUED]),
+    "lost, and the screen can't be read for a while": (f"{LOSE}; looks 3; show 'nothing typed'", "show nothing", ["task-1.txt"], [BLIND, QUEUED]),
+    "lost, and a background agent has it": (LOSE, DELEGATE.format("mark"), [], [AGENT]),
+    "lost, and the background agent's time is over": (f"{LOSE}; looks 3; {DELEGATE.format('clear')}", DELEGATE.format("mark"), ["task-1.txt"], [AGENT, QUEUED]),
+    "lost, and the core is on it between two turns": (LOSE, ENGAGED, [], [WORKING]),
+    "lost, and the core was on it an hour ago": (LOSE, ENGAGED + "; " + ROW.format("$(( $(date +%s) - 3600 ))"), ["task-1.txt"], [QUEUED]),
+    "lost on its way to a worker": (NOTE, f"{WORKER}; : > \"$DELIVERIES_DIR/w1/task-1.txt\"", ["task-1.txt"], [QUEUED]),
+    "announced to a worker, and taken back from it since": (NOTE, WORKER, [], [GONE]),
+    "announced to a worker, and accepted since": (NOTE, f"{WORKER}; : > \"$DELIVERIES_DIR/w1/task-1.accepted\"", [], [GONE]),
+    "never announced: held, routed elsewhere, or another worker's": (":", "", [], []),
+    "still being written": (":", "mv \"$TASKS_DIR/task-1.txt\" \"$TASKS_DIR/.task-1.txt.tmp\"", [], []),
 }
 
-# Nothing is said of these: the file is gone from the inbox, or it is answered before anybody looks.
-SILENT = ("lost, and gone since",)
+
+# What each core shows. A suggestion is grey, and nobody typed it.
+FOOT = "\n  ⏵⏵ bypass permissions on (shift+tab to cycle){} · ← for agents\n"
+GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m"
+CODEX = "\n\n\x1b[1m›\x1b[0m {}\n\n  gpt-5 · 90% left\n"
+LIMIT = "  Usage limit reached · resets 5pm\n\n"
+BELOW = "────────\n❯ {}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  Usage limit reached · Continuing automatically at 5pm\n"
+MENU = "  You've hit your session limit · resets 5pm\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n    2. Switch to usage credits\n  Enter to confirm · Esc to cancel\n"
+SCREENS = {
+    "claude": {"nothing typed": "❯ " + FOOT.format(""), "a grey suggestion": GREY + FOOT.format(""), "a draft": "❯ a draft of the owner" + FOOT.format(""),
+               "a limit": LIMIT + "❯ " + FOOT.format(""), "a draft under a limit": LIMIT + "❯ a draft of the owner" + FOOT.format(""), "nothing": "",
+               "a limit below": BELOW.format(""), "a draft over a limit": BELOW.format("a draft of the owner"), "a limit's menu": MENU,
+               "a turn": "❯ " + FOOT.format(" · esc to interrupt")},
+    "codex": {"nothing typed": CODEX.format(""), "a grey suggestion": CODEX.format("\x1b[2mAsk Codex to do anything\x1b[0m"),
+              "a draft": CODEX.format("a draft of the owner"), "left by automation": CODEX.format("/startup"), "nothing": "",
+              "a turn": "• Working (3s • esc to interrupt)" + CODEX.format("")},
+}
+HOLDS = {"a turn": "a turn is running", "a draft": "a draft is on the screen", "a draft under a limit": "a draft is on the screen", "a draft over a limit": "a draft is on the screen",
+         "nothing": "the core's screen can't be read"}
 
 
 def _function(source: str, name: str) -> str:
@@ -66,8 +104,8 @@ def _function(source: str, name: str) -> str:
 
 
 class Lost(unittest.TestCase):
-    def ran(self, notifier: Path, does: str, there: str) -> "tuple[list[str], str]":
-        source = notifier.read_text()
+    def ran(self, name: str, does: str, there: str) -> "tuple[list[str], list[str], str]":
+        source = NOTIFIERS[name].read_text()
         loop = re.search(r"^while :; do\n(?:(?!^done).*\n)*?.*read_event.*\n(?:(?!^done).*\n)*^done < \"\$event_dir/events\"$", source, re.M).group(0)
         own = "\n".join(_function(source, n) for n in OWN)
         with tempfile.TemporaryDirectory() as td:
@@ -76,12 +114,22 @@ class Lost(unittest.TestCase):
                 (ws / d).mkdir(parents=True)
             for n in (1, 2, 3):
                 (ws / "tasks" / f"task-{n}.txt").write_text(f"id: task-{n}\nsource: x\ntask: hi\n")
+            (ws / "screens").mkdir()
+            for screen, pane in SCREENS[name].items():
+                (ws / "screens" / screen).write_text(pane)
             script = f'''set -euo pipefail
 . "{REPO}/src/read-event.sh"
+eval "real_$(declare -f queue_lost_announcements)"
+REPO="{REPO}" LOOKS="{ws}/looks"; : > "$LOOKS"
+queue_lost_announcements() {{ real_queue_lost_announcements; echo >> "$LOOKS"; }}
+looks() {{ local want=$(( $(wc -l < "$LOOKS") + $1 )); while [ "$(wc -l < "$LOOKS")" -lt "$want" ]; do sleep 0.05; done; }}
 NOTIFIER_PY="{sys.executable}" DISPATCH_PY="{REPO}/src/delivery/task_dispatch.py" WORKSPACE_DIR="{ws}" TASKS_DIR="{ws}/tasks"
 RESULTS_DIR="{ws}/results" INFLIGHT_DIR="{ws}/state/inflight" CLAIMS_DIR="{ws}/claims" DELIVERIES_DIR="{ws}/deliveries"
-event_dir="{ws}/ev" queue_dir="{ws}/ev/queue" PAYLOAD_DIR="{ws}/ev/payload" RETRY_POLL_SEC=1 KEEP="" BUSY="{ws}/busy"
-core_is_idle() {{ [ ! -e "$BUSY" ]; }}
+event_dir="{ws}/ev" queue_dir="{ws}/ev/queue" PAYLOAD_DIR="{ws}/ev/payload" RETRY_POLL_SEC=1 CORE_RUNTIME={name}
+PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" TMUX_SOCKET=x SESSION=x
+show() {{ cp "$WORKSPACE_DIR/screens/$1" "$WORKSPACE_DIR/next"; mv "$WORKSPACE_DIR/next" "$WORKSPACE_DIR/screen"; }}
+show "nothing typed"
+core_screen() {{ cat "$WORKSPACE_DIR/screen"; }}
 log_notifier() {{ echo "log: $*"; }}; mark_worker_stage() {{ :; }}; pickup_event() {{ :; }}; queue_retry_interval() {{ echo 1; }}
 {own}
 process_announced_queue() {{
@@ -91,40 +139,112 @@ process_announced_queue() {{
     f="${{f##*/}}"
     [ ! -e "$RESULTS_DIR/$f" ] || continue
     if "$NOTIFIER_PY" "$DISPATCH_PY" head-abandoned "$RESULTS_DIR" "$f" "$(cat "$PAYLOAD_DIR/$f")"; then rm -f "$queue_dir/$f"; continue; fi
-    echo "ran: $f"; echo done > "$RESULTS_DIR/$f"; [ -n "$KEEP" ] || rm -f "$queue_dir/$f"
+    [ "$(cat "$queue_dir/$f")" != typed ] || continue
+    echo "ran: $f"; printf typed > "$queue_dir/$f"
   done
 }}
 {there or ":"}
 ANNOUNCED_LOG="$event_dir/announced"; : > "$ANNOUNCED_LOG"; : > "$ANNOUNCED_LOG.read"
 mkfifo "$event_dir/events"
-( set +e; export {LOG}="$ANNOUNCED_LOG"; TASKS_DIR=""; . "{REPO}/src/task-emit.sh"; {does}; sleep 3.6 ) > "$event_dir/events" &
+( set +e; export {LOG}="$ANNOUNCED_LOG"; TASKS_DIR=""; . "{REPO}/src/task-emit.sh"; {does}; looks 3 ) > "$event_dir/events" &
 watcher_pid=$!
 {loop}
 '''
             done = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(done.stderr, "")
-        return [line[5:] for line in done.stdout.split("\n") if line.startswith("ran: ")], done.stdout
+        return [line[5:] for line in done.stdout.split("\n") if line.startswith("ran: ")], \
+            re.findall(r"never arrived(; .*)", done.stdout), done.stdout
 
     def test_every_case_for_both_notifiers(self):
         cases = [(name, case) for name in NOTIFIERS for case in CASES]
         with ThreadPoolExecutor(8) as pool:                     # each only waits for time-outs
-            done = list(pool.map(lambda c: self.ran(NOTIFIERS[c[0]], *CASES[c[1]][:2]), cases))
-        for (name, case), (ran, out) in zip(cases, done):
+            done = list(pool.map(lambda c: self.ran(c[0], *CASES[c[1]][:2]), cases))
+        for (name, case), (ran, said, out) in zip(cases, done):
             with self.subTest(notifier=name, case=case):
                 self.assertEqual(sorted(ran), CASES[case][2], out)
-                self.assertEqual("never arrived" in out, "lost" in case and case not in SILENT, out)
+                self.assertEqual(said, CASES[case][3], out)
 
-    def test_the_claude_core_is_idle_only_with_no_turn_and_an_empty_composer(self):
-        harness = {}
-        for name in ("IDLE_FOOTER", "BUSY_FOOTER", "DRAFT_FOOTER"):
-            harness[name] = ast.literal_eval(re.search(rf"^{name} = (.*)$", (REPO / "tests/claude-task-notifier.test.py").read_text(), re.M).group(1))
-        for name, idle in (("IDLE_FOOTER", True), ("BUSY_FOOTER", False), ("DRAFT_FOOTER", False)):
-            with self.subTest(name), tempfile.TemporaryDirectory() as td:
-                (Path(td) / "pane").write_text(harness[name] + "\n")
-                done = subprocess.run(["/bin/bash", "-c", f'tmux() {{ cat "{td}/pane"; }}; NOTIFIER_PY="{sys.executable}"\n'
-                                       f'PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" WORKSPACE_DIR="{td}" TMUX_SOCKET=x SESSION=x TARGET=x\n'
-                                       + _function(NOTIFIERS["claude"].read_text(), "core_is_idle") + "\ncore_is_idle"], timeout=60)
-                self.assertEqual(done.returncode == 0, idle)
+    def test_what_on_the_screen_holds_a_lost_line_back(self):
+        for name, screens in SCREENS.items():
+            for screen, pane in screens.items():
+                with self.subTest(notifier=name, screen=screen), tempfile.TemporaryDirectory() as td:
+                    (Path(td) / "pane").write_text(pane)
+                    source = NOTIFIERS[name].read_text()
+                    own = re.search(r"^CORE_RUNTIME=.*$", source, re.M).group(0) + "\n" + (
+                        _function(source, "capture_view_esc") + "\ncore_screen() { capture_view_esc; }" if name == "claude" else _function(source, "core_screen"))
+                    done = subprocess.run(["/bin/bash", "-c", f'. "{REPO}/src/read-event.sh"\n'
+                                           f'tmux() {{ echo "$*" >> "{td}/asked"; cat "{td}/pane"; }}; core_target() {{ echo x; }}\n'
+                                           f'NOTIFIER_PY="{sys.executable}" PANE_GATE_PY="{REPO}/src/delivery/pane_gate.py" WORKSPACE_DIR="{td}"\n'
+                                           f'TMUX_SOCKET=x SESSION=x TARGET=x\n{own}\nscreen_holds_lost_line'], capture_output=True, text=True, timeout=60)
+                    self.assertEqual((done.stdout.strip(), done.returncode), (HOLDS[screen], 0) if screen in HOLDS else ("", 1), done.stderr)
+                    self.assertIn(" -e ", (Path(td) / "asked").read_text(), "without its colours a grey suggestion reads as a draft")
+
+    def test_each_whole_notifier_queues_a_lost_line_once_no_draft_is_there(self):
+        for name in NOTIFIERS:
+            for screen in ("nothing typed", "a grey suggestion", "a draft"):
+                with self.subTest(notifier=name, screen=screen), tempfile.TemporaryDirectory() as td:
+                    self.whole(name, screen, Path(td).resolve())
+
+    def until(self, notifier, there, ws: Path) -> None:
+        end = time.monotonic() + 60
+        while not there() and notifier.poll() is None and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertTrue(there(), (ws / "out").read_text())
+
+    def whole(self, name: str, screen: str, ws: Path) -> None:
+        for d in ("repo/src", "tasks", "results", "state", "bin", "tmp"):
+            (ws / d).mkdir(parents=True)
+        (ws / "tasks" / "task-1.txt").write_text("id: task-1\nsource: x\ntask: hi\n")
+        (ws / "pane").write_text(SCREENS[name][screen])
+        (ws / "keys").touch(), (ws / "watcher").touch()
+        for entry in REPO.iterdir():
+            if entry.name != "src":
+                (ws / "repo" / entry.name).symlink_to(entry)
+        for entry in (REPO / "src").iterdir():
+            if entry.name != "watch-tasks-stream.sh":
+                (ws / "repo/src" / entry.name).symlink_to(entry)
+        watch = ws / "repo/src/watch-tasks-stream.sh"      # it notes the line, and the line is lost
+        watch.write_text(f"#!/bin/bash\necho $$ > '{ws}/watcher'\necho 'TASK_FILE: task-1.txt' >> \"$SUTANDO_ANNOUNCED_LOG\"\nexec sleep 100\n")
+        tmux = ws / "bin/tmux"                             # like the real one, it leaves the colours out unless asked with -e
+        tmux.write_text(f"""#!/bin/bash
+case "$*" in
+  *send-keys*) echo "$*" >> '{ws}/keys' ;;
+  *capture-pane*" -e"*) cat '{ws}/pane' ;;
+  *capture-pane*) LC_ALL=C sed $'s/\\x1b\\[[0-9;]*m//g' '{ws}/pane' ;;
+  *list-windows*) echo 0 ;;
+  *pane_id*) echo %1 ;;
+  *pane_pid*) echo {os.getpid()} ;;
+  *window_height*) echo 40 ;;
+esac
+""")
+        watch.chmod(0o755), tmux.chmod(0o755)
+        env = isolated_child_env(PATH=f"{ws}/bin:/usr/bin:/bin", TMPDIR=f"{ws}/tmp", SUTANDO_WORKSPACE_DIR=str(ws), SUTANDO_TASKS_DIR=f"{ws}/tasks",
+                                 SUTANDO_RESULTS_DIR=f"{ws}/results", SUTANDO_TMUX_SOCKET=f"{ws}/sock", SUTANDO_TMUX_SESSION="a-test",
+                                 SUTANDO_NOTIFIER_RETRY_POLL_SEC="1", SUTANDO_NOTIFIER_RETRY_INTERVAL="1", SUTANDO_NOTIFIER_CORE_READY_TIMEOUT="2",
+                                 SUTANDO_PY=sys.executable)
+        if name == "codex":                                # a worker's: the core's own types only with a live observer beside it
+            (ws / "deliver.py").touch()
+            env.update(SUTANDO_INSTANCE_ID="w1", SUTANDO_POOL_DELIVERY_SCRIPT=f"{ws}/deliver.py")
+        with open(ws / "out", "w") as out:
+            notifier = popen_bound(["/bin/bash", str(ws / "repo/src/agent" / name / "cli/task-notifier.sh")], env=env, stdout=out, stderr=out)
+        try:
+            if screen == "a draft":
+                self.until(notifier, lambda: DRAFT in (ws / "out").read_text(), ws)
+                time.sleep(3)                                       # a few more looks
+                self.assertNotIn(QUEUED, (ws / "out").read_text())
+                self.assertEqual((ws / "keys").read_text(), "", "no key goes to a screen with a draft")
+                (ws / "next").write_text(SCREENS[name]["nothing typed"])
+                os.replace(ws / "next", ws / "pane")
+            self.until(notifier, lambda: "task-1.txt" in (ws / "keys").read_text(), ws)
+            self.assertEqual((ws / "out").read_text().count("never arrived" + QUEUED), 1)
+            self.assertEqual((ws / "out").read_text().count(DRAFT), int(screen == "a draft"))
+        finally:
+            for pid in [notifier.pid] + [int(p) for p in (ws / "watcher").read_text().split()]:     # each leads a group of its own
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            notifier.wait()
 
     def test_the_watcher_keeps_the_log_to_itself(self):
         with tempfile.TemporaryDirectory() as td:

@@ -195,6 +195,14 @@ pane_state() {
   printf '%s\n' "$pane" | "$NOTIFIER_PY" "$PANE_GATE_PY" classify --runtime codex --workspace "$WORKSPACE_DIR" --socket "$TMUX_SOCKET" --session "$SESSION" --probe 2>/dev/null
 }
 
+# What src/read-event.sh reads before it makes a lost line good.
+CORE_RUNTIME=codex
+core_screen() {
+  local target
+  target="$(core_target)" || return 1
+  tmux -S "$TMUX_SOCKET" capture-pane -e -p -t "$target" 2>/dev/null
+}
+
 core_pane_is_idle_ready() {
   [ "$(pane_state)" = idle-ready ]
 }
