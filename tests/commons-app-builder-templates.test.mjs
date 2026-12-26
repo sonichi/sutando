@@ -2172,6 +2172,30 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   check('research-desk/state-warning-clears-after-a-successful-state-write', () =>
     assert.ok(!/was not updated/.test(r.text()), r.text()));
 }
+// The list fails at once while the question is still open: nothing has been refused yet.
+await Promise.all(['task-board', 'research-desk'].flatMap((tpl) => [
+  ['no', /Not allowed yet.*This page was not allowed.*"Show names"/], ['yes', /Your agents could not be listed/],
+].map(async ([said, after]) => {
+  let answer;
+  const open = new Promise((yes, no) => { answer = () => (said === 'yes' ? yes() : no(new Error('not allowed by the viewer'))); });
+  open.catch(() => {});
+  const b = fakeMulti({ dbs: tpl === 'research-desk' ? deskDbs() : boardDbs(), primary: 'd1',
+    agents: () => { throw new Error('asking an agent is not available here'); } });
+  const members = b.art.members;
+  b.art.members = async (...a) => { await open; return members(...a); };
+  const r = await run(tpl, { bridge: b });
+  const words = () => r.byId.get(tpl === 'task-board' ? 'who' : 'agent').options.map((o) => o.textContent).join('|')
+    + ' ' + r.byId.get(tpl === 'task-board' ? 'who-help' : 'ask-help').textContent;
+  await wait(1300);                        // the first draw waits a second for names
+  const during = words();
+  answer();
+  await wait(300);
+  check(`${tpl}/agents-unread-while-the-question-is-open-then-${said}`, () => {
+    assert.match(during, /Waiting for you to allow this page/);
+    assert.doesNotMatch(during, /ot allowed|could not be listed/);
+    assert.match(words(), after);
+  });
+})));
 // The access question comes as the page opens; agent.list() waits for its answer.
 for (const tpl of ['task-board', 'research-desk']) {
   let answer = null;
@@ -2184,8 +2208,9 @@ for (const tpl of ['task-board', 'research-desk']) {
     assert.match(pick.options.map((o) => o.textContent).join('|'), /Waiting for you to allow this page/);
     if (tpl === 'task-board') assert.equal(pick.options[0].textContent, 'No agent (a person does it)');
   });
+  b.art.members = async () => { throw new Error('not allowed by the viewer'); };
   answer([]);                              // Cancel: the list is empty and members() is refused
-  await settle(40);
+  await wait(1700);                        // the page asks again every 1.5 s
   check(`${tpl}/after-a-cancel-says-not-allowed-and-how-to-change-it`, () => {
     assert.match(pick.options.map((o) => o.textContent).join('|'), /Not allowed yet/);
     assert.match(r.byId.get(tpl === 'task-board' ? 'who-help' : 'ask-help').textContent, /not allowed[\s\S]*press Allow above the app, then "Show names"/);
@@ -3041,7 +3066,7 @@ const partsOf = (html) => {
   return parts;
 };
 // Each page's own: its data and what it draws.
-const PAGE_OWN = ['id', 'titleProp', 'UNSURE', 'GROUP', 'draw', 'render', 'readAgents', 'refreshAgents'];
+const PAGE_OWN = ['id', 'titleProp', 'UNSURE', 'GROUP', 'draw', 'render', 'readAgents', 'showAgents', 'refreshAgents'];
 // The same within each pair: one asks through the names of rows, the other through its people list.
 const PAIRED = { probe: [['poll', 'tracker'], ['research-desk', 'task-board']],
   askAgain: [['poll', 'tracker'], ['research-desk', 'task-board']] };

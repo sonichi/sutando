@@ -310,6 +310,7 @@
 
   // ---- your own agents. userId is present only when the agent is a member of this room.
   let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
+  let agentsAs = '';                 // what the list was last drawn for
   const NOBODY = () => {
     const none = document.createElement('option');
     none.value = ''; none.textContent = 'No agent (a person does it)';
@@ -330,6 +331,7 @@
     // While the access question is open, agent.list() waits for its answer: say so meanwhile,
     // and keep "No agent" choosable.
     if (!agentsShown) {
+      agentsAs = '';
       const sel = $('who');
       sel.textContent = '';
       sel.appendChild(NOBODY());
@@ -343,11 +345,16 @@
     let got = null;
     try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
     const next = Array.isArray(got) ? got : [];
-    const same = unread === !Array.isArray(got) && next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
     agents = next;
     unread = !Array.isArray(got);
-    if (same && agentsShown) return;
     agentsShown = true;
+    return showAgents();
+  };
+  // Drawn again only when the list, or what the page can say about it, has changed.
+  const showAgents = () => {
+    const state = JSON.stringify([agents.map((a) => a.id), unread, allowed || stopped]);
+    if (state === agentsAs) return false;
+    agentsAs = state;
     const sel = $('who');
     const want = sel.value;
     sel.textContent = '';
@@ -362,15 +369,18 @@
     $('who-help').textContent = WHO_HELP;
     if (!agents.length && !allowed) {
       const no = document.createElement('option');
-      no.value = 'not-allowed'; no.disabled = true; no.textContent = 'Not allowed yet';
+      no.value = 'not-allowed'; no.disabled = true; no.textContent = stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…';
       sel.appendChild(no);
-      $('who-help').textContent = 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
+      $('who-help').textContent = stopped
+        ? 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".'
+        : 'Waiting for you to allow this page… Your own agents are listed once you do. ' + WHO_HELP;
     } else if (unread) {
       const no = document.createElement('option');
       no.value = 'unread'; no.disabled = true; no.textContent = 'Your agents could not be listed';
       sel.appendChild(no);
-      $('who-help').textContent = 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again. ' + WHO_HELP;
+      $('who-help').textContent = 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.';
     }
+    return true;
   };
   // Re-read on demand: after the first allowed write, and whenever the picker is opened.
   const refreshAgents = () => fillAgents();
@@ -391,6 +401,7 @@
   const draw = (snap, actors) => {
     clearNotes();
     hintShown = false;
+    if (agentsShown) showAgents();                 // the answer to the question may have come
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const status = snap.props.find((p) => p.name === 'Status');
     statusOpts = (status && status.options) || [];

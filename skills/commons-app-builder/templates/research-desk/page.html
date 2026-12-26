@@ -337,6 +337,7 @@
 
   // ---- your agents: artifact.agent.list answers [] until the viewer allows the page.
   let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
+  let agentsAs = '';                 // what the list was last drawn for
   const ASK_HELP = $('ask-help').textContent;
   const pendingKeys = new Map();     // what -> key: a retry after an unknown outcome reuses its key
   const maybeSent = new Set();       // what: 'send outcome unknown', so this page does not ask it again
@@ -354,6 +355,7 @@
   const readAgents = async () => {
     // While the access question is open, agent.list() waits for its answer: say so meanwhile.
     if (!agentsShown) {
+      agentsAs = '';
       const sel = $('agent');
       sel.textContent = '';
       const wait = document.createElement('option');
@@ -366,11 +368,16 @@
     let got = null;
     try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
     const next = Array.isArray(got) ? got : [];
-    const same = unread === !Array.isArray(got) && next.length === agents.length && next.every((a, i) => a.id === agents[i].id);
     agents = next;
     unread = !Array.isArray(got);
-    if (same && agentsShown) return false;
     agentsShown = true;
+    return showAgents();
+  };
+  // Drawn again only when the list, or what the page can say about it, has changed.
+  const showAgents = () => {
+    const state = JSON.stringify([agents.map((a) => a.id), unread, allowed || stopped]);
+    if (state === agentsAs) return false;
+    agentsAs = state;
     const sel = $('agent');
     const want = sel.value;
     sel.textContent = '';
@@ -385,11 +392,12 @@
     else {
       const none = document.createElement('option');
       none.value = ''; none.disabled = true;
-      none.textContent = !allowed ? 'Not allowed yet' : unread ? 'Your agents could not be listed' : 'You have no agent of your own here';
+      none.textContent = !allowed ? (stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…') : unread ? 'Your agents could not be listed' : 'You have no agent of your own here';
       sel.appendChild(none);
       none.selected = true;
       $('ask-help').textContent = allowed
-        ? (unread ? 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again. ' : 'You have no agent of your own in this room yet. ') + ASK_HELP
+        ? (unread ? 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.' : 'You have no agent of your own in this room yet. ' + ASK_HELP)
+        : !stopped ? 'Waiting for you to allow this page… Your own agents are listed once you do.'
         : 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
     }
     return true;
@@ -463,6 +471,7 @@
   const draw = (snap, members, decided) => {
     clearNotes();
     hintShown = false;
+    if (agentsShown) showAgents();                 // the answer to the question may have come
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
