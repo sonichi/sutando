@@ -9,13 +9,13 @@ isolate_os_environ()
 import importlib.util
 import json
 import os
-import queue
 import sys
 import tempfile
-import threading
 import time
 import types
 from pathlib import Path
+
+from _helpers.watcher_passes import WatcherPasses
 
 REPO = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location(
@@ -70,27 +70,6 @@ def _load_bridge():
     bridge = importlib.util.module_from_spec(bridge_spec)
     bridge_spec.loader.exec_module(bridge)
     return bridge
-
-
-class _Passes:
-    """Runs a bridge's result_watcher one pass at a time: it ends each with a sleep, which here lasts until next()."""
-
-    def __init__(self, bridge):
-        self.ended, self.go_on = queue.Queue(), threading.Semaphore(0)
-        clock = types.ModuleType("time")
-        clock.__dict__.update(vars(time))
-        clock.sleep = lambda seconds: (self.ended.put(seconds), self.go_on.acquire())
-        bridge.time = clock
-        threading.Thread(target=bridge.result_watcher, daemon=True).start()
-        self._end_of_pass()
-
-    def _end_of_pass(self):
-        slept = self.ended.get(timeout=60)
-        assert slept == 1, f"the pass ended with an error: the watcher waits {slept} s after one"
-
-    def next(self):
-        self.go_on.release()
-        self._end_of_pass()
 
 
 def main():
@@ -149,7 +128,7 @@ def main():
     access_file.write_text(json.dumps({"allowFrom": ["owner-id"]}))
     proactive = bridge.RESULTS_DIR / "proactive-same-slot.txt"
     proactive.write_text("first body")
-    watcher = _Passes(bridge)
+    watcher = WatcherPasses(bridge)
     assert len(bridge.app.client.calls) == 1
     proactive.write_text("recreated body")
     watcher.next()
