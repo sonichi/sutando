@@ -49,11 +49,13 @@ class TestReportFeedbackRedaction(unittest.TestCase):
             logs.mkdir()
             (logs / "made-up-bridge.log").write_text(
                 "started\n  @someone: vault set KEY [vault: ignored] zqone zqtwo\nVAULT  SET MY KEY zqthree\n"
-                "  [msg] vault set KEY \u201czqfour zqfive\nstopped\n")
+                "  [msg] vault set KEY \u201czqfour zqfive\n请vault set KEY zqsix\n"
+                "ＶＡＵＬＴ　ＳＥＴ KEY zqseven\n/vault-set KEY zqeight\n  File vault_set_grammar.py, line 1\nstopped\n")
             text, names = report_feedback.logs_excerpt(Path(tmp))
         self.assertEqual(names, ["made-up-bridge.log"])
         self.assertNotIn("zq", text)
-        self.assertEqual(text.count("<line removed: vault command>"), 3)
+        self.assertEqual(text.count("<line removed: vault command>"), 6)
+        self.assertIn("File vault_set_grammar.py, line 1", text)
         self.assertIn("started\n", text)
         self.assertIn("stopped", text)
 

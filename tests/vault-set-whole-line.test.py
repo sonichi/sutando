@@ -93,9 +93,32 @@ REFUSED = {
     "a zero-width joiner": "vault set\u200cKEY zqone zqtwo",
     "a soft hyphen": "vault set\u00adKEY zqone zqtwo",
     "a direction mark": "vault\u200fset KEY zqone zqtwo",
+    "Chinese right before it": "请vault set OPENAI_API_KEY zqhunter2 zqtail",
+    "Japanese right before it": "これをvault set KEY zqone zqtwo",
+    "Korean right before it": "이것을vault set KEY zqone zqtwo",
+    "Chinese right after it": "请vault set密码 zqone",
+    "Chinese right after the value": "请vault set KEY zqone谢谢",
+    "Japanese right after the value": "vault set KEY zqoneお願いします",
+    "Korean right after the value": "vault set KEY zqone입니다",
+    "a Chinese full stop after the value": "请vault set KEY zqone。",
+    "Chinese for the name": "请vault set 密码 zqone",
+    "a password in a Chinese sentence": "请 vault set wifi 密码是zqone",
+    "a password in a Japanese sentence": "次の vault set wifi パスワードはzqone",
+    "a password in a Korean sentence": "이것 vault set wifi 비밀번호는zqone",
+    "Chinese between the name and the value": "vault set KEY为zqone",
+    "a full-width colon": "请vault set：KEY：zqone",
+    "a full-width equals sign": "vault set　KEY＝zqone　zqtwo",
+    "full-width letters": "请ＶＡＵＬＴ　ｓｅｔ KEY zqone zqtwo",
+    "corner quotes never closed": "请vault set KEY 「zqone zqtwo",
+    "corner quotes in the name's place": "vault set「zqone zqtwo」",
+    "a hyphen, as a slash command": "/vault-set KEY zqone zqtwo",
+    "a hyphen": "vault-set KEY zqone zqtwo",
+    "a hyphen behind Chinese": "请vault-set KEY zqone zqtwo",
+    "a colon between the words": "vault: set KEY zqone zqtwo",
+    "a full-width colon between the words": "vault：set KEY zqone zqtwo",
     "a blank letter": "vault set KEY\u3164zqone zqtwo",
 }
-QUOTES = ['"', "'", "`", "\u201c", "\u201d", "\u2018", "\u2019", "", "", ""]
+QUOTES = ["「", "」", '"', "'", "`", "\u201c", "\u201d", "\u2018", "\u2019", "", "", ""]
 # One quoted text, so stored as typed.
 STORED = {
     "straight": ('"zqmy pass phrase"', "zqmy pass phrase"),
@@ -105,6 +128,9 @@ STORED = {
     "angle": ("«zqmy pass phrase»", "zqmy pass phrase"),
     "single": ("'zqmy pass phrase'", "zqmy pass phrase"),
     "backtick": ("`zqmy pass phrase`", "zqmy pass phrase"),
+    "corner": ("「zqmy pass phrase」", "zqmy pass phrase"),
+    "double corner": ("『zqmy 密码 phrase』", "zqmy 密码 phrase"),
+    "full-width": ("＂zqmy pass phrase＂", "zqmy pass phrase"),
 }
 MENTION = "the vault set command works fine, thanks"
 
@@ -243,6 +269,19 @@ class EveryBridge(unittest.TestCase):
 
 
 class Grammar(unittest.TestCase):
+    def test_next_to_letters_outside_a_to_z_it_is_read_as_anywhere_else(self):
+        for text, stays in (("请vault set KEY “zqmy pass”\n然后重启", "请vault set KEY {}\n然后重启"),
+                            ("请ＶＡＵＬＴ　ＳＥＴ　ＫＥＹ　「zqmy pass」", "请vault set KEY {}"),
+                            ("/vault-set KEY 'zqmy pass'", "/vault set KEY {}"),
+                            ("これをvault: set KEY \"zqmy pass\"\nThanks", "これをvault set KEY {}\nThanks")):
+            seen = []
+            out = grammar.replace_commands(text, lambda c: seen.append((c.key, c.value)) or "vault set KEY {}")
+            self.assertEqual((out, seen), (stays, [("KEY", "zqmy pass")]), text)
+        for text in ("请问vault set怎么用？", "使用「vault set」保存", "请问什么是vault set。", "the vault-set command works fine",
+                     "open tests/vault-set-whole-line.test.py and src/vault-set.py", "vault_set_grammar.py has it", "设置vault settings",
+                     "the default vault: settings", "tests of secret-vault-set-up"):
+            self.assertEqual(grammar.redact_vault_commands(text), text)
+
     def test_cleaning_a_cleaned_text_changes_nothing(self):
         import vault_intercept
         for text in [*REFUSED.values(), 'vault set K "a b"\nand more', "vault set KEY unknownvalue1", 'vault set K ""']:
@@ -270,11 +309,12 @@ class Grammar(unittest.TestCase):
         words = ["zqword1", "zqplain", "zqPlain", "zq-9_x", "zqend.", "{", "[zq"]
         for _ in range(20000):
             text = "".join([
-                pick(["", "please ", "can you do a ", "> ", "**", "`", 'use "', "the ", "1. ", "user: "]), "vault",
-                pick([" ", "  ", "\u00a0", "\n", "** "]), "set", pick([" ", " ", ": ", ":", ", ", "=", "** ", "` ", '" ', "\n", "-", "/"]),
-                pick(["KEY", "API_KEY", "MY KEY", '"KEY"', "ZQNAME7", "password", "thing", "zqname1", "", "`KEY`"]), pick([" ", "=", " = ", "\n", ""]),
+                pick(["", "please ", "can you do a ", "> ", "**", "`", 'use "', "the ", "1. ", "user: ", "请", "これを", "이것을", "/"]),
+                "vault", pick([" ", "  ", "\u00a0", "\n", "** ", "-", ": ", "　"]), "set", pick([" ", " ", "　", "：", "密码", ": ", ":", ", ", "=", "** ", "` ", '" ', "\n", "-", "/"]),
+                pick(["KEY", "API_KEY", "MY KEY", '"KEY"', "ZQNAME7", "password", "thing", "zqname1", "", "`KEY`"]), pick([" ", "=", " = ", "\n", "", "　", "＝", "为"]),
                 pick(QUOTES), pick([" ", "\n"]).join(pick(words) for _ in range(pick([1, 2, 3]))), pick(QUOTES),
-                pick(["", "\nzqlast line", "\nAPI_KEY zqvalue9", " vault set B_KEY zqb2", "\nset KEY zqset3", " and zqmore"])])
+                pick(["", "\nzqlast line", "\nAPI_KEY zqvalue9", " vault set B_KEY zqb2", "\nset KEY zqset3", " and zqmore", "谢谢", "。", "\n然后重启zqend"])])
+            text = text.replace("vault-set-", "vault-set ")  # that would be the name of a file
             out = grammar.redact_vault_commands(text)
             line = text[text.index("vault"):].split("set", 1)[1].split("\n")[0]
             kept = text[:text.index("vault")] + "vault" + text[text.index("vault") + 5:].split("set", 1)[0] + "set" + line
