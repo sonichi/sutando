@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/vault_*.py'
       - 'src/keychain_stdin.py'
+      - 'src/keychain_status.py'
       - 'skills/secret-vault/**'
       - 'tests/vault-replace-if.test.py'
       - 'tests/vault-saves.test.py'

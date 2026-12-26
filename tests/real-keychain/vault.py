@@ -86,6 +86,10 @@ if verb == "add":
         if "hang-add" in fault:
             time.sleep(60)
         sys.exit(0 if "exit-0" in fault else 1)
+if verb == "find" and "lock-after-look" in fault and "fingerprint-key" in args:
+    code = command(args)
+    command(["lock-keychain", DB])
+    sys.exit(code)
 if verb == "find" and "hang-find" in fault or ("hang-find-key" in fault and "fingerprint-key" in args):
     time.sleep(60)
 if verb == "delete":
@@ -482,12 +486,60 @@ def suites():
             real("default-keychain", "-d", "user", "-s", Current.db)
             self.assertEqual(self.raw(), OLD)
 
+    class LockedKeychain(saves.Requests):
+        """The answer `locked`. The other cases run in an empty home folder, where macOS knows no default keychain and
+        the code cannot tell; these run in the machine's own, as a person's engine does."""
+
+        def setUp(self):
+            super().setUp()
+            self.env["HOME"] = machine.HOME
+            p = mock.patch.dict(os.environ, {"HOME": machine.HOME})
+            p.start()
+            self.addCleanup(p.stop)
+
+        def test_nothing_is_tried_on_a_locked_keychain(self):
+            self.assertEqual(self.ask("set", A, "none", value=OLD), (0, "saved"))
+            real("lock-keychain", Current.db)
+            log = (self.store / "argv.log").read_text()
+            started = time.monotonic()
+            for verb, value in (("set", NEW), ("remove", None), ("check", None)):
+                self.assertEqual(self.ask(verb, B, A, value=value), (15, "locked"))
+            self.assertEqual(self.cli("current", KEY), (15, "1 locked\n"))
+            took = time.monotonic() - started
+            for args, value in ((("set", KEY), NEW), (("delete", KEY), None)):
+                self.assertEqual(self.cli(*args, value=value), (1, ""))
+                self.assertIn("vault_keychain_locked", self.said)
+            print(f"[locked: four requests answered in {took:.1f} s; still running: {RealOnly.agents(self)}]", flush=True)
+            self.assertEqual((self.store / "argv.log").read_text(), log, "`security` was never started")
+            unlock()
+            self.assertEqual(self.held(), OLD)
+            self.assertEqual(self.ask("check", A, "none"), (0, "saved"))
+            self.assertEqual(self.ask("set", B, A, value=NEW), (0, "saved"), "the same request may be sent again")
+
+        def test_locked_between_the_look_and_the_write(self):
+            self.ask("set", A, "none", value=OLD)
+            self.fault("lock-after-look")
+            self.assertEqual(self.ask("set", B, A, value=NEW), (15, "locked"))
+            self.heal("lock-after-look")
+            unlock()
+            self.assertEqual((self.held(), self.saves()["unsettled"]), (OLD, {}))
+            self.assertEqual(self.ask("check", B, A), (0, "unchanged"))
+
+        def test_locked_just_after_the_write_stays_unknown_until_the_unlock(self):
+            self.ask("set", A, "none", value=OLD)
+            self.fault("lock-after-add")
+            self.assertEqual(self.ask("set", B, A, value=NEW), (12, "unknown"))
+            self.heal("lock-after-add")
+            self.assertEqual(self.ask("check", B, A), (15, "locked"))
+            unlock()
+            self.assertEqual(self.ask("check", B, A), (0, "saved"))
+
     loader = unittest.defaultTestLoader
     found = [t for module in (replace, saves) for case in loader.loadTestsFromModule(module) for t in case
              if not type(t).__name__.endswith("Here")]          # the same cases again, in one process
-    for case in (UpdateTokenOnARealKeychain, RealOnly):
+    for case in (UpdateTokenOnARealKeychain, RealOnly, LockedKeychain):
         own = [n for n in loader.getTestCaseNames(case)
-               if case is not RealOnly or n in vars(RealOnly)]
+               if case is UpdateTokenOnARealKeychain or n in vars(case)]
         found += [case(n) for n in own]
     return found
 
