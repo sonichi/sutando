@@ -18,7 +18,8 @@ SENDER = os.environ.get("SEND_LINE_UNDER_TEST") or str(REPO / "scripts" / "tmux-
 HAS_TMUX = bool(shutil.which("tmux"))
 RULE, MODE = "─" * 60 + "\n", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n"
 # A stand-in Claude Code, stopped at its limit. argv: a folder with say.json {late, ignore, busy}: seconds until typed
-# text is drawn, Enters it does not take, whether typing starts a turn. Each line it takes is appended to `taken`.
+# text is drawn, Enters it does not take, whether typing starts a turn; `hint`: the grey suggestion of an empty box, which an
+# Enter alone takes; `deaf`: typed text is swallowed. Each line it takes is appended to `taken`.
 PANE = r'''
 import json, os, select, sys, termios, time, tty
 d = sys.argv[1]; say = json.load(open(d + "/say.json"))
@@ -50,7 +51,7 @@ def draw():
     top += ["✳ Thinking… (2s · esc to interrupt)"] if go_on else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
     if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if go_on else [])
-    rows = top + model + ["  a line of work"] * (int((time.time() - began) / 2 + 1).bit_length() % 3 if say.get("moves") else 0) + [RULE, "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
+    rows = top + model + ["  a line of work"] * (int((time.time() - began) / 2 + 1).bit_length() % 3 if say.get("moves") else 0) + [RULE, "❯\xa0" + (text or "\x1b[38;5;246m" + say["hint"] + "\x1b[39m") if say.get("hint") else "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
     prompt = len(rows) - 2
     if say.get("helpers"):          # as with running helpers: clocks, token counts and the length of the list change all the time
         n = int(time.time() * 5)
@@ -84,7 +85,8 @@ while True:
                 elif ignore:
                     ignore -= 1
                     redraw = time.time() + 1.2
-                elif text:
+                elif text or say.get("hint"):
+                    text = text or say["hint"]
                     open(d + "/taken", "a").write(text + "\n")
                     if text == "/model": models = True
                     elif text.startswith("/model"):
@@ -93,7 +95,7 @@ while True:
                     else: turn = True
                     text = ""
             elif ch in "\x7f\x08": text = text[:-1]
-            else: text += ch
+            elif not say.get("deaf"): text += ch
         if say.get("busy"): turn = True
         if not (say.get("frozen") and text and ignore < say["ignore"]) and not pending: due = due or time.time() + say.get("late", 0)
     if pending and time.time() >= pending:

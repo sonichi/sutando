@@ -72,6 +72,7 @@ _sys.path.insert(0, _osp.dirname(_osp.abspath(__file__)))
 from gateway_serving import read_verdict as read_gateway_verdict, status_path as gateway_status_path  # noqa: E402
 from worker_auth_state import authenticated_turn, idle_since_sign_in, login_expired, refusal_answered  # noqa: E402
 import cli_wedge  # noqa: E402
+import pane_composer  # noqa: E402
 import core_block_signal  # noqa: E402
 import core_gate_notice  # noqa: E402
 import core_limit_hold  # noqa: E402
@@ -164,10 +165,6 @@ _PROMPT_LINE = re.compile(r"^\s*❯")
 # The CLI's hint in an EMPTY composer (`❯ Try "refactor <filepath>"`); it vanishes
 # on the first typed character, so it is never a draft. Plain capture loses its dimming.
 _COMPOSER_PLACEHOLDER = COMPOSER_PLACEHOLDER
-# With `capture-pane -e` the CLI's ghost text (that hint, a suggested reply) is dimmed:
-# SGR 2 on some builds, a 256-colour grey (232-255) on others. Typed text never is.
-# `_ANSI_SGR` is `pane_gate.SGR_STRIP`, imported above -- one pattern, not a copy.
-_DIM_SPAN = re.compile(r"\x1b\[(?:2|38;5;2(?:3[2-9]|4\d|5[0-5]))m.*?(?=\x1b\[(?:0|22|39)m|$)")
 #: Non-empty pane lines searched for the nearest completed turn (a result line may wrap).
 _TURN_WINDOW = 40
 
@@ -202,6 +199,8 @@ FOLLOW_UP_WINDOW_S = 120.0
 #: A typed answer re-arms only after this long: a switch that did not take would otherwise
 #: be refused again, re-detected and re-typed on every tick.
 TYPED_ANSWER_COOLDOWN_S = 600.0
+#: A line that the sender refused is tried again after this long, not at every tick.
+SEND_RETRY_S = 30.0
 #: A re-type within this long of the last one continues its episode: a switch that did not
 #: take is re-typed each cooldown, and the owner hears about the episode once.
 TYPED_EPISODE_GAP_S = 2 * TYPED_ANSWER_COOLDOWN_S
@@ -668,7 +667,7 @@ def _live_tails(pane: str, styled_pane: "str | None" = None):
     kept = [i for i, ln in enumerate(plain_lines) if ln.strip()][-14:]
     kept = kept[len(kept) - len(live_tail([plain_lines[i] for i in kept])):]
     tail = "\n".join(plain_lines[i] for i in kept)
-    styled_lines = styled_pane.splitlines() if styled_pane is not None else None
+    styled_lines = pane_composer.self_contained(styled_pane).splitlines() if styled_pane is not None else None
     styled_tail = ("\n".join(styled_lines[i] for i in kept)
                    if styled_lines is not None and kept and max(kept) < len(styled_lines)
                    else tail)
@@ -722,7 +721,7 @@ def _under_the_box(pane, styled_pane=None):
     rule = lambda i: 0 <= i < len(lines) and lines[i].strip().startswith("─")  # noqa: E731
     if at is None or text or not rule(at - 1) or not rule(at + 1) or not _IDLE.search("\n".join(lines[at:])):
         return pane, styled_pane
-    drawn = (styled_pane or "").splitlines()
+    drawn = pane_composer.self_contained(styled_pane or "").splitlines()
     return "\n".join(lines[at - 1:]), "\n".join(drawn[at - 1:]) if len(drawn) == len(lines) else None
 
 
@@ -759,28 +758,28 @@ def _is_idle_ready(pane: str, runtime: "str | None" = None, hook=None) -> bool:
 
 
 def _composer_is_empty(pane: str) -> bool:
-    """True iff the bottommost ❯ prompt line carries no unsent draft text.
-
-    Distinct from `_is_idle_ready`, which classifies gates/turn state and says
-    nothing about a partial owner draft sitting in the composer — an idle-ready
-    footer and an unsent "❯ owner draft" line are not mutually exclusive. Mirrors
-    `refused_turn`'s own prompt-line predicate (a `_PROMPT_LINE` match with
-    non-empty content after stripping the marker means a draft is staged). No
-    ❯ line at all is NOT verifiably empty — fails closed (False), never assumed.
-    """
-    for raw in reversed([ln for ln in pane.splitlines() if ln.strip()]):
-        ln = _ANSI_SGR.sub("", raw)
-        if _PROMPT_LINE.match(ln):
-            undimmed = _ANSI_SGR.sub("", _DIM_SPAN.sub("", raw))
-            return (bool(_COMPOSER_PLACEHOLDER.match(ln))
-                    or not undimmed.strip().lstrip("❯").strip())
-    return False
+    """True iff the composer carries no unsent draft, on any of its rows; no ❯ line at all is
+    not verifiably empty. An idle-ready footer and a draft are not mutually exclusive, so
+    `_is_idle_ready` does not say this. In a plain capture a grey suggestion reads as a draft:
+    give this one with its colours."""
+    return _pg_composer_text(pane_composer.frame_plain(pane)) == ""
 
 
 # Aliases src/delivery/pane_gate.py's composer_text(), the one parser also
 # reachable via `pane_gate.py composer-text` for task-notifier.sh's staging checks.
 def _composer_text(pane: str) -> "str | None":
     return _pg_composer_text(pane)
+
+
+def _plain(styled):
+    """A styled capture's text without the grey suggestion in its composer: nobody typed it, and
+    without the colours nothing tells it from a draft. Row for row the same as `styled`."""
+    rows = _ANSI_SGR.sub("", pane_composer.frame_plain(styled)).split("\n")
+    at = next((i for i in range(len(rows) - 1, -1, -1) if _PROMPT_LINE.match(rows[i])), None)
+    if at is None or not _composer_is_empty(styled):
+        return _ANSI_SGR.sub("", styled)
+    rows[at] = "❯ "
+    return "\n".join(rows)
 
 
 # The CLI's line when a turn is refused at the Fable weekly limit without its dialog.
@@ -832,28 +831,6 @@ def fable_refusal(pane: str, styled_pane: "str | None" = None):
     return text
 
 
-_SGR_CODES = re.compile(r"\x1b\[([0-9;]*)m")
-
-
-def _text_colours(styled_line, fg):
-    """([(character, its foreground), ...] without spaces, the foreground after the row); None is the default one."""
-    cells, at = [], 0
-    for m in [*_SGR_CODES.finditer(styled_line), None]:
-        cells += [(ch, fg) for ch in styled_line[at:m.start() if m else None] if not ch.isspace()]
-        if m is None:
-            return cells, fg
-        at, codes = m.end(), (m.group(1) or "0").split(";")
-        while codes:
-            c = codes.pop(0)
-            if c in ("38", "48") and codes:
-                n = 2 if codes[0] == "5" else 4
-                fg, codes = (";".join(codes[:n]) if c == "38" else fg), codes[n:]
-            elif c in ("0", "", "39"):
-                fg = None
-            elif re.fullmatch(r"[39][0-7]", c):
-                fg = c
-
-
 def _is_error_colour(fg):
     """A colour, neither the default one nor black, white or a grey."""
     if fg is None or fg in ("30", "37", "90", "97"):
@@ -874,11 +851,10 @@ def drawn_as_own_error(pane, styled, rows):
     plain, drawn = (pane or "").splitlines(), (styled or "").splitlines()
     if not rows or len(plain) != len(drawn) or any(_ANSI_SGR.sub("", drawn[i]) != plain[i] for i in rows):
         return False
-    fg, colours = None, set()
-    for i, line in enumerate(drawn[:max(rows) + 1]):
-        cells, fg = _text_colours(line, fg)
-        if i in rows:
-            colours |= {c for n, (ch, c) in enumerate(cells) if not (i == rows[0] and n == 0 and ch in "⎿⏺●∷")}
+    cells, colours = pane_composer.styled_cells(styled), set()
+    for i in rows:
+        shown = [(ch, style.fg) for ch, style in cells[i] if not ch.isspace()]
+        colours |= {c for n, (ch, c) in enumerate(shown) if not (i == rows[0] and n == 0 and ch in "⎿⏺●∷")}
     return len(colours) == 1 and _is_error_colour(colours.pop())
 
 
@@ -1260,7 +1236,7 @@ def capture_history(socket, session, lines=300):
 
 def capture_styled(socket, session):
     """Styled capture (escapes kept) -- the one tmux call the main loop makes;
-    its plain text is derived via `_ANSI_SGR.sub()`, not a second capture."""
+    its plain text is derived via `_plain()`, not a second capture."""
     target = cli_wedge.core_target(socket, session)
     return cli_wedge.capture_pane(socket, target, escapes=True) if target else None
 
@@ -1293,29 +1269,60 @@ def _send_step_held(socket, pane, keys):
     return not _held(repr(keys[-1])) and _send_step(socket, pane[0], keys, expected_pid=pane[1])
 
 
+#: The sender's exits after which nothing of the line stands in the composer and no Enter went.
+_NOTHING_WENT = frozenset({2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 75, 124})
+#: (socket, session, line) -> when it was last refused; the same line waits SEND_RETRY_S, whoever asks for it.
+_refused_at = {}
+
+
+def _send_line(socket, session, line):
+    """Type `line` and Enter through the one guarded sender: Enter goes only while the composer holds
+    exactly `line`. An Enter alone would run the grey suggestion Claude Code may show there.
+    True sent, None nothing went, False it may stand there or have gone."""
+    at = (socket, session, line)
+    if _held(repr(line)) or time.monotonic() - _refused_at.get(at, -SEND_RETRY_S) < SEND_RETRY_S:
+        return None
+    pid = None
+    if _HOLD_FILE:
+        target = cli_wedge.core_target(socket, session)
+        pane = _hold_pane(socket, target) if target else None
+        if pane is None:
+            return None
+        pid = pane[1]
+    try:
+        out = _pg_deliver(line, session, session_runtime(socket, session) or "claude", socket_path=socket,
+                          refuse_if_pending=True, read_back=True, expected_pid=pid, runner=subprocess.run)
+        code, why = out.code, out.message
+    except Exception as exc:  # noqa: BLE001 - as for a single key: a failed send never ends the monitor
+        code, why = -1, type(exc).__name__
+    if code == 0:
+        _refused_at.pop(at, None)
+        return True
+    _refused_at[at] = time.monotonic()
+    print(f"{line!r} was not sent: {why}", file=_sys.stderr, flush=True)
+    return None if code in _NOTHING_WENT else False
+
+
 def send_keys(socket, session, key):
-    """Type one key, or a tuple of text and `Enter` steps, into the core pane. True only
-    when tmux accepted every step; under --hold-file, False whenever a hold was seen."""
+    """Press one key in the core pane, or type a line: (text, "Enter"). True only when tmux took all of
+    it. Else False; of a line, None when nothing of it went. A hold that was seen never gives True."""
+    if isinstance(key, tuple):
+        if len(key) != 2 or key[1] != "Enter":
+            raise ValueError(f"not a line with its Enter: {key!r}")
+        return _send_line(socket, session, key[0])
     target = cli_wedge.core_target(socket, session)
     if not target:
         return False
     pane = _hold_pane(socket, target) if _HOLD_FILE else None
     if _HOLD_FILE and pane is None:
         return False
-    steps = key if isinstance(key, tuple) else (key,)
-    for i, step in enumerate(steps):
-        literal = isinstance(key, tuple) and step != "Enter"
-        keys = (["-l"] if literal else []) + [step]
-        if not (_send_step_held(socket, pane, keys) if _HOLD_FILE else _send_step(socket, target, keys)):
-            return False
-        if step == "Enter" and i < len(steps) - 1:
-            time.sleep(1.0)  # let the command settle before the next line is typed
-    return True
+    return _send_step_held(socket, pane, [key]) if _HOLD_FILE else _send_step(socket, target, [key])
 
 
 def follow_up_step(pending, state, now, pane):
     """(key to send now or None, pending to keep). A follow-up waits for idle-ready with an
-    empty composer, so a typed draft is never submitted with it; dropped after FOLLOW_UP_WINDOW_S."""
+    empty composer, so a typed draft is never submitted with it; dropped after FOLLOW_UP_WINDOW_S.
+    The caller keeps a given key when its send let nothing go."""
     if not pending or now - pending["at"] > FOLLOW_UP_WINDOW_S:
         return None, None
     if state == "idle-ready" and _composer_is_empty(pane):
@@ -1491,7 +1498,7 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
             memo, workspace, socket, session, runtime, prompt if at_limit else None, seat=seat, current=current,
             menu=at_limit and tui_gate.parse_options(prompt)[1] is not None,
             send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now, pane=pane, own=own,
-            look=look or (lambda: _ANSI_SGR.sub("", capture_styled(socket, session) or "")), press=press,
+            look=look or (lambda: _plain(capture_styled(socket, session) or "")), press=press,
             ready=bool(at_limit or state == "idle-ready"), moving=moving)
     except Exception as exc:  # noqa: BLE001 - the card follows as before
         print(f"limit auto-switch failed: {exc}", file=_sys.stderr, flush=True)
@@ -2228,7 +2235,7 @@ def main():
         # One capture, not two: deriving `pane` from `styled_pane` guarantees
         # both views describe the exact same frame (no plain/styled race).
         styled_pane = capture_styled(a.socket, a.session)
-        pane = _ANSI_SGR.sub("", styled_pane) if styled_pane is not None else None
+        pane = _plain(styled_pane) if styled_pane is not None else None
         base = rh.derive()  # shared: offline|needs_login|working|idle|unknown
         runtime = session_runtime(a.socket, a.session) or last_runtime
         last_runtime = runtime
@@ -2334,10 +2341,13 @@ def main():
             if kind in _FOLLOW_UP:
                 follow_up = {"key": _FOLLOW_UP[kind], "at": last_answered["at"]}
         elif follow_up:
-            then, follow_up = follow_up_step(follow_up, state, time.time(), pane or "")
+            owed = follow_up
+            then, follow_up = follow_up_step(owed, state, time.time(), pane or "")
             if then:
                 attempted = True
                 sent = send_keys(a.socket, a.session, then)
+                if sent is None:
+                    follow_up = owed    # nothing went: it is still owed for the rest of its time
         if a.auto_answer and runtime in (None, "claude"):
             core_limit_hold.observe_session_switch(workspace, a.session if a.seat else None)  # every switch counts
         # Any typed input, even a send that failed part-way, makes this capture stale.

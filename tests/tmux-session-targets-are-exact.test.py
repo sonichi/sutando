@@ -39,7 +39,7 @@ BARE = [
 
 # Launchers, attach helpers and the shared sender: a separate fix, so the number here can only fall.
 FOLLOW_UP = {
-    "scripts/tmux-send-line.sh": 2,
+    "scripts/tmux-send-line.sh": 1,
     "src/Sutando/main.swift": 1,
     "src/agent/agy/cli/start-cli.sh": 3,
     "src/agent/claude/cli/start-cli.sh": 9,
