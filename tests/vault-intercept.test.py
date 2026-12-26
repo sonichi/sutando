@@ -597,7 +597,7 @@ class TestErrorHandling(unittest.TestCase):
         run = fake_security.run({})
 
         def _side_effect(cmd, **kw):
-            if b'-s "B"' in (kw.get("input") or b""):
+            if b'-s "NEVER_LISTED"' in (kw.get("input") or b""):
                 return MagicMock(returncode=1, stderr=b"fail")
             return run(cmd, **kw)
 
@@ -605,11 +605,11 @@ class TestErrorHandling(unittest.TestCase):
         v2 = "ghp_" + "x" * 36
         with patch("vault_intercept.subprocess.run", side_effect=_side_effect), \
              patch.object(vault_intercept, "_register_key"):
-            result = intercept_vault_commands(f"vault set A {v1}\nvault set B {v2}")
+            result = intercept_vault_commands(f"vault set A {v1}\nvault set NEVER_LISTED {v2}")
         self.assertNotIn(v1, result.text)
         self.assertNotIn(v2, result.text)
         self.assertIn("A", result.stored)
-        self.assertIn("B", result.failed)
+        self.assertIn("NEVER_LISTED", result.failed)
 
     def test_returns_namedtuple(self):
         result = intercept_vault_commands("no vault command here")

@@ -151,7 +151,8 @@ class NotWritten(RuntimeError):
 
 
 class StateUnknown(RuntimeError):
-    """A Keychain write whose outcome could not be read back; the index is unchanged."""
+    """A Keychain write whose outcome could not be read back, or that left no item where one was listed; the
+    index is unchanged."""
 
     CODE = "vault_keychain_state_unknown"
 
@@ -166,6 +167,18 @@ class VaultBusy(RuntimeError):
     """Another vault writer held the writer lock past _WRITER_LOCK_WAIT_S; nothing was written."""
 
     CODE = "vault_busy"
+
+
+class LockUnavailable(RuntimeError):
+    """The writer lock's file could not be opened; nothing was written."""
+
+    CODE = "vault_lock_unavailable"
+
+
+class IndexUnreadable(RuntimeError):
+    """The names index is there and could not be read; nothing was written."""
+
+    CODE = "vault_index_unreadable"
 
 
 class VaultChanged(RuntimeError):
@@ -252,8 +265,9 @@ def writer_lock(wait_s=None):
     CLI): a cross-process lock per workspace and one per Mac user, re-entrant within a thread, so a
     caller can hold it across a read, a write and a compare. Lock order: a caller holding
     connections.lock may take this; code holding this never takes connections.lock. A lock that cannot
-    be taken is a RuntimeError, so the write fails; one still held by another writer after `wait_s`
-    (default _WRITER_LOCK_WAIT_S) is VaultBusy."""
+    be opened is LockUnavailable; one still held by another writer after `wait_s` (default
+    _WRITER_LOCK_WAIT_S) is VaultBusy. A running `security` write holds the lock too (_keychain_write), so a
+    writer that is killed frees it only once that write has ended."""
     if getattr(_WRITER, "depth", 0):
         _WRITER.depth += 1
         try:
@@ -264,22 +278,26 @@ def writer_lock(wait_s=None):
     try:
         fds = _take_writer_locks(wait_s)
     except OSError as e:
-        raise RuntimeError(f"vault: writer lock unavailable ({type(e).__name__})") from None
-    _WRITER.depth = 1
+        raise LockUnavailable(f"{LockUnavailable.CODE}: the vault's lock file could not be opened "
+                              f"({type(e).__name__}); nothing was written") from None
+    _WRITER.depth, _WRITER.fds = 1, tuple(fds)
     try:
         yield
     finally:
-        _WRITER.depth = 0
+        _WRITER.depth, _WRITER.fds = 0, ()
         _release(fds)
 
 
-def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT) -> None:
+def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT,
+                    replaces: bool = False) -> None:
     """Run a `security` write, then read the key back whatever it answered: no exit status is taken as
     proof either way. Returns only when `landed(read)`; else NotWritten, or StateUnknown when the
-    read-back gives no answer."""
+    read-back gives no answer, or finds no item where this write `replaces` a listed one."""
     code = NOT_WRITTEN_CODE
     try:
-        done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
+        # flock belongs to the open file: with a copy in `security`, a killed writer's lock stays until it ends.
+        held = {"pass_fds": getattr(_WRITER, "fds", ())} if os.name == "posix" else {}
+        done = subprocess.run(argv, input=stdin.encode("utf-8"), capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S, **held)
         answer = f"security exited {done.returncode}"
     except subprocess.TimeoutExpired:
         code, answer = KEYCHAIN_TIMEOUT_CODE, f"security gave no answer within {_KEYCHAIN_WRITE_TIMEOUT_S}s"
@@ -287,19 +305,27 @@ def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", ac
         raise NotWritten(f"{code}: could not {verb} '{key}': security could not be run ({type(e).__name__}); "
                          "nothing was written") from None
     try:
-        took = landed(_lookup(account, key))
+        read = _lookup(account, key)
     except RuntimeError:
         raise StateUnknown(f"{StateUnknown.CODE}: could not {verb} '{key}' for certain: {answer} and reading it "
                            "back failed; the manifest is unchanged and the Keychain item may or may not hold "
                            "the write") from None
-    if not took:
-        raise NotWritten(f"{code}: could not {verb} '{key}': {answer} and reading it back shows it did not take "
-                         "effect; nothing was changed")
+    if landed(read):
+        return
+    if read is None and replaces:
+        raise StateUnknown(f"{StateUnknown.CODE}: could not {verb} '{key}': {answer} and reading it back finds no "
+                           "item of that name, neither the new value nor the one that was listed")
+    raise NotWritten(f"{code}: could not {verb} '{key}': {answer} and reading it back shows it did not take effect")
 
 
 def _entry(key: str) -> "dict | None":
-    """The index entry of `key`, {} for one of an unexpected shape, None when there is none."""
-    manifest = _read_manifest()
+    """The index entry of `key`, {} for one of an unexpected shape, None when there is none; IndexUnreadable
+    when the index cannot be read."""
+    try:
+        manifest = _read_manifest()
+    except (OSError, UnicodeDecodeError) as e:
+        raise IndexUnreadable(f"{IndexUnreadable.CODE}: the vault's list of names could not be read "
+                              f"({type(e).__name__}); nothing was written") from None
     if not isinstance(manifest, dict) or key not in manifest:
         return None
     return manifest[key] if isinstance(manifest[key], dict) else {}
@@ -362,7 +388,8 @@ def _store_in_keychain(key: str, value: str) -> Saved:
 
 
 def _store_in_keychain_locked(key: str, value: str, line: str) -> str:
-    _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line)
+    _keychain_write(["security", "-i"], key, "store", lambda read: read is not None and _same(read, value), stdin=line,
+                    replaces=_entry(key) is not None)
     save_id = secrets.token_hex(16)
     try:
         fp_key = _fingerprint_key(make=True)
@@ -382,9 +409,9 @@ def replace_if(name: str, expected_id: str, new_value: str) -> str:
     """Replace the secret under `name` only while it is still the save `expected_id` names: the index
     entry has that id and the Keychain holds what that save wrote. Returns the new save's id.
 
-    Nothing was written on ValueError, VaultBusy, ValueRefused, vault_keychain_unreadable, and
-    VaultChanged (also raised when the entry has no id or no fingerprint to tell by), nor on
-    NotWritten. StateUnknown means the write may or may not have landed; IndexNotWritten that the
+    Nothing was written on ValueError, VaultBusy, LockUnavailable, IndexUnreadable, ValueRefused,
+    vault_keychain_unreadable, and VaultChanged (also raised when the entry has no id or no fingerprint to
+    tell by), nor on NotWritten. StateUnknown means the write may or may not have landed; IndexNotWritten that the
     Keychain DOES hold the new value but its id was not recorded.
     """
     _check_set(name, new_value)
@@ -513,6 +540,12 @@ def _check_set(key: str, value: str) -> None:
         raise ValueError("vault: refusing to store an empty value")
 
 
+def require_fits(key: str, value: str) -> None:
+    """ValueRefused when `value` could not be written under `key`: asked before a value is overwritten that a
+    caller may have to put back, since one saved by an older version can be longer than what is written now."""
+    _add_line(_ACCOUNT, key, value)
+
+
 def set_vault_key(key: str, value: str) -> Saved:
     """Store a secret in Keychain + manifest — the public, non-chat write path.
 
@@ -522,7 +555,7 @@ def set_vault_key(key: str, value: str) -> Saved:
     `set` verb, desktop Settings' BYO-key entry). It replaces whatever is there;
     the returned `overtook` says another write landed while this one waited.
     Raises ValueError on an invalid key or empty value, else RuntimeError:
-    nothing written (VaultBusy, ValueRefused, NotWritten), StateUnknown, or
+    nothing written (VaultBusy, LockUnavailable, IndexUnreadable, ValueRefused, NotWritten), StateUnknown, or
     IndexNotWritten when the Keychain holds the value but the index does not.
     """
     _check_set(key, value)
@@ -683,7 +716,7 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             return f"vault set {shown} {grammar.UNCERTAIN}"
         except ValueRefused as e:
             return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
-        except (NotWritten, VaultBusy):
+        except (NotWritten, VaultBusy, LockUnavailable, IndexUnreadable):
             return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
             return _failed(grammar.FAILED)

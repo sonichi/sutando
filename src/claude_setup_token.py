@@ -233,8 +233,9 @@ def remove(config_dir: str, index: Path, delete: Callable = vault_intercept.dele
             print("Not removed for certain: the Keychain gave no answer. The entry stays; run this again.", file=sys.stderr)
             return 1
         except RuntimeError as e:
-            busy = isinstance(e, vault_intercept.VaultBusy)
-            print("Not removed: " + ("another secret is being saved" if busy else "the Keychain still holds the token")
+            why = {vault_intercept.VaultBusy: "another secret is being saved",
+                   vault_intercept.LockUnavailable: "the vault's lock file could not be opened"}
+            print("Not removed: " + why.get(type(e), "the Keychain still holds the token")
                   + ". The entry stays; run this again.", file=sys.stderr)
             return 1
     data = read_index(index)

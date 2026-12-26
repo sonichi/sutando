@@ -324,6 +324,37 @@ class NoAnswer(Box):
                 (self.store / name).unlink()
         vault.replace_if(KEY, self.save_id, "two")
 
+    def test_an_item_that_is_gone_after_a_replace_is_unknown_and_not_unchanged(self):
+        self.fault("lose-add")
+        self.fails("vault_keychain_state_unknown")
+        self.assertIsNone(self.held())
+        with self.assertRaises(vault.StateUnknown) as again:
+            vault.set_vault_key(KEY, "two")
+        self.assertIn("neither the new value nor the one that was listed", str(again.exception))
+        with self.assertRaises(vault.NotWritten) as fresh:
+            vault.set_vault_key("NEVER_SAVED", "two")
+        for e in (again, fresh):
+            self.assertNotIn("nothing was changed", str(e.exception))
+
+    def test_an_index_or_a_lock_that_cannot_be_opened_is_a_plain_answer(self):
+        import vault_set_grammar as grammar
+        for path, code in ((self.index, "vault_index_unreadable"), (Path(vault.user_writer_lock_path()), "vault_lock_unavailable")):
+            mode = path.stat().st_mode
+            for broken in (lambda: path.chmod(0), lambda: path.chmod(mode)):
+                broken()
+                if path.stat().st_mode == mode:
+                    continue
+                for write in (lambda: vault.set_vault_key(KEY, "two"), lambda: vault.replace_if(KEY, self.save_id, "two")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        write()
+                    self.assertRegex(str(ctx.exception), rf"^{code}: .*nothing was written$")
+                chat = vault.intercept_vault_commands(f'vault set {KEY} "s3cret"')
+                self.assertEqual((chat.text, chat.failed), (f"vault set {KEY} {grammar.FAILED} {grammar.NOTHING_WRITTEN}", [KEY]))
+        self.assertEqual(self.held(), "one")
+        self.index.write_bytes(b"\xff\xfe")
+        with self.assertRaises(vault.IndexUnreadable):
+            vault.set_vault_key(KEY, "two")
+
     def test_an_error_after_the_write_landed_is_a_replacement(self):
         self.fault("fail-add", "commits")
         self.assertEqual(vault.replace_if(KEY, self.save_id, "two"), vault.vault_save_id(KEY))
@@ -471,6 +502,22 @@ class TwoProcesses(Box):
         again = vault.set_vault_key(KEY, "typed value").save_id
         vault.replace_if(KEY, again, "next")
         self.assertEqual(self.held(), "next")
+
+    def test_a_killed_writers_lock_is_held_until_its_write_has_ended(self):
+        vault.set_vault_key(KEY, "start")
+        self.fault("slow-add")
+        first = self.child("typed", "of the killed writer")
+        self.go(first)
+        while not (self.store / "adding").exists():
+            time.sleep(0.02)
+        first.kill()
+        first.wait()
+        with self.assertRaises(vault.VaultBusy):
+            with vault.writer_lock(0.3):
+                pass
+        vault.set_vault_key(KEY, "of the second writer")
+        time.sleep(0.5)
+        self.assertEqual(self.held(), "of the second writer", "nothing lands after it")
 
     def test_the_command_line_tool_says_it_too(self):
         save_id = vault.set_vault_key(KEY, "start").save_id

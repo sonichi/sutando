@@ -4,7 +4,7 @@ In process, `run(items)` replaces `subprocess.run` over a dict. As a program, `i
 writes a `security` for PATH. Both read the `security -i` line as the real one does and refuse one longer
 than its 4096-byte buffer. As a program, a file in the store switches a fault on: `hang-add`, `hang-find`,
 `hang-find-key` (the fingerprint key only), `fail-add`, `exit-0` (a failed add still exits 0), `hang-find-after-add`,
-`hang-delete`, `fail-delete`;
+`hang-delete`, `fail-delete`, `slow-add` (it lands after 3 s), `lose-add` (the item is gone afterwards);
 with `commits` a hanging or failing add lands first. Every argv is appended to `argv.log`.
 """
 from __future__ import annotations
@@ -101,6 +101,13 @@ def main(argv: list, store: str) -> int:
     words = command(argv, sys.stdin.buffer.read() if argv[1:] == ["-i"] else None)
     path = item(store, opt(words, "-a"), opt(words, "-s"))
     if words[0] == "add-generic-password":
+        if "slow-add" in fault:
+            (box / "slow-add").unlink()
+            (box / "adding").write_text("")
+            time.sleep(3)
+        if "lose-add" in fault:
+            path.unlink(missing_ok=True)
+            return 0
         if "hang-find-after-add" in fault:
             (box / "hang-find").write_text("")
         if not fault & {"hang-add", "fail-add"} or "commits" in fault:

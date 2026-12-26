@@ -454,7 +454,11 @@ fails and restores: two stores (each a write, its read-back and a read of the fi
 key made once, plus three reads (85 s), plus 10 s margin.
 The bridge stop is outside the lock, so it does not count. Through `connections` both surface as `vault_unavailable` (HTTP 503), the
 message naming the code; only a leading `vault_*` code is passed through from the vault's error,
-never its free text, so no Keychain output or secret reaches the message.
+never its free text, so no Keychain output or secret reaches the message. A `security` write holds a copy of the lock: when
+its writer is killed, the lock is freed only once that write has ended, so nothing lands after the next
+writer's save. While such a write waits on a Keychain prompt, other writers get `vault_busy`.
+`update_token` first makes sure that the current secret could be written back; one saved by an older
+version can be too long for that, and is refused before the bridge is stopped.
 
 **Replacing one save.** Each save writes a random `save_id` into its index entry (`vault_save_id(name)`
 reads it; an entry from an older version has none) and a fingerprint of the value: an HMAC bound to that
