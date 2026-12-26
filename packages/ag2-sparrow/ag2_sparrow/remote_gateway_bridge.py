@@ -341,6 +341,7 @@ from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
+from . import closed_unread
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
@@ -6693,7 +6694,7 @@ def _fence_owes(wire_tid: str, code: str, error: dict) -> dict:
     """What a new fence owes the core, saved in the fence's own write: a closed task's withdrawal,
     else a cancel under an id fixed now (kept in `fence_ctl`: the control that stops this run)."""
     if code in CLOSED_CODES or code == "task_cancelled":
-        return {"owed_close": {"why": _closed_why(error)}}
+        return {"owed_close": {"why": _closed_why(error), "lost": closed_unread.lost_reason({**error, "error_code": code})}}
     ctl = _new_ctl_id()
     return {"owed_ctl": {"id": ctl, "reason": code}, "fence_ctl": ctl}
 
@@ -6741,6 +6742,7 @@ def _settle_ledger(inflight: "set[str]") -> None:
     """The retry owner of owed work is the ledger, not the in-flight set: every record that owes is
     held in flight (its failure result is posted from there) and settled each pass. One newly held
     is settled only once the in-flight set naming it is on disk."""
+    _tell_closed_unread()                       # a note a crash or a full disk kept back
     owing = _ATTEMPTS.owing()
     if not owing:
         return
@@ -6929,6 +6931,34 @@ def _closed_why(error: dict) -> str:
     return f"closed on the server ({error.get('error_code')}{f', {reason}' if reason else ''})"
 
 
+def _holder_of(tid: str) -> str:
+    """The worker this inbox's router gave the task to, "" for the inbox's own agent."""
+    if TASK_ADDRESSEE is not None:
+        return TASK_ADDRESSEE() or ""
+    return next((p.parent.name for p in (_STATE.parent / "deliveries").glob(f"*/{glob.escape(tid)}.txt")), "")
+
+
+def _waits_untaken(tid: str) -> "bool | None":
+    """Whether this task's file is in the inbox and no turn has touched it; None when that can't be told."""
+    try:
+        mtime = (TASKS_DIR / f"{tid}.txt").stat().st_mtime
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    activity = task_attempts.last_activity(_STATE, tid)
+    return not ((activity is not None and activity >= mtime) or _seat_took(tid, mtime))
+
+
+def _tell_closed_unread() -> None:
+    for note in closed_unread.tell(_STATE, TASKS_DIR, _new_note_id, _task_pending, _waits_untaken, _durable_write):
+        _log(f"note {note}: names the messages the server closed before they were taken up")
+
+
+def _new_note_id() -> str:
+    return _new_ctl_id().replace("task-ctl-", "task-closed-", 1)
+
+
 def _withdraw_closed(t, why: str) -> None:
     """A task the broker closed leaves the inbox if the core has not taken it up; once taken, the
     core is asked to stop. Its result is settled by the fence either way, never posted. Its
@@ -6938,8 +6968,10 @@ def _withdraw_closed(t, why: str) -> None:
     if answered is None:
         return                                  # cannot be told: its marker stays for the next pass
     if answered or _own_copy_exists(tid):
+        closed_unread.forget(_STATE, tid, _durable_write)
         t.put(owed_close=None)
         return
+    lost = (t.rec.get("owed_close") or {}).get("lost")
     queued = [TASKS_DIR / f"{tid}.txt", *TASKS_DIR.glob(f"{glob.escape(tid)}.assigned-*")]
     activity = task_attempts.last_activity(_STATE, tid)
     for path in queued:
@@ -6947,6 +6979,14 @@ def _withdraw_closed(t, why: str) -> None:
             mtime = path.stat().st_mtime
             if (activity is not None and activity >= mtime) or _seat_took(tid, mtime):
                 break                           # the core's turn has touched it: taken
+            # The record first: once the file is gone, nothing else here names the room and the sender.
+            if isinstance(lost, str) and not closed_unread.note(
+                    _STATE, tid, path.read_text(encoding="utf-8", errors="replace"), lost, _holder_of(tid), _durable_write):
+                if not closed_unread.may_go_unrecorded(tid):
+                    _log_backoff((tid, "closed-unrecorded"), f"task {tid}: {why}, and could not be recorded as lost — "
+                                 "its task file stays for now")
+                    return
+                _log(f"task {tid}: {why}; it was never taken up and could not be recorded as lost")
             path.unlink()
         except FileNotFoundError:
             continue
@@ -6955,7 +6995,9 @@ def _withdraw_closed(t, why: str) -> None:
             break
         _log(f"task {tid}: {why} — its untaken task file was withdrawn")
         t.put(owed_close=None)
+        _tell_closed_unread()
         return
+    closed_unread.forget(_STATE, tid, _durable_write)
     if t.rec.get("answer_offered"):
         answered = t.answered_here()
         if answered is None:
