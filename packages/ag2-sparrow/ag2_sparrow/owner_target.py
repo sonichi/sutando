@@ -22,7 +22,30 @@ _ROOM_ID = r"![A-Za-z0-9._=/+-]{1,200}(?::[A-Za-z0-9.:-]{1,200})?"
 _PAGE = re.compile(rf"page (?P<page>\S{{1,80}}) in (?P<room>{_ROOM_ID})")
 _LISTED = re.compile(r"(markdown|html)-[a-z0-9]{8}")
 _KINDS = {"markdown": "Doc page", "html": "HTML page"}
-_BLANK = frozenset("͏ᅟᅠ឴឵⠀ㅤﾠ")
+# What a person sees: letters, digits, punctuation, symbols, and marks on a letter. Within these kinds Unicode still has
+# characters that draw nothing (its Default_Ignorable ones, and six that are blank).
+_SEEN = frozenset(("Lu", "Ll", "Lt", "Lm", "Lo", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po", "Sm", "Sc", "Sk", "So"))
+_NOTHING = ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800), (0x3164, 0x3164),
+            (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xFFFC, 0xFFFC), (0x16FE4, 0x16FE4), (0x1D159, 0x1D159),
+            (0x13441, 0x13442), (0xE0000, 0xE0FFF))
+MARKS_MAX = 4
+# U+FE0F asks for a character's coloured look. Unicode 16.0 lists it after these (emoji-variation-sequences.txt); its digits,
+# # and * are left out, since they look the same with it: there it could carry what nobody sees.
+EMOJI_SIGN = "\ufe0f"
+_TWO_LOOKS = frozenset(chr(c) for part in (
+    "A9 AE 203C 2049 2122 2139 2194-2199 21A9-21AA 231A-231B 2328 23CF 23E9-23F3 23F8-23FA 24C2 25AA-25AB 25B6 25C0 "
+    "25FB-25FE 2600-2604 260E 2611 2614-2615 2618 261D 2620 2622-2623 2626 262A 262E-262F 2638-263A 2640 2642 2648-2653 "
+    "265F-2660 2663 2665-2666 2668 267B 267E-267F 2692-2697 2699 269B-269C 26A0-26A1 26A7 26AA-26AB 26B0-26B1 26BD-26BE "
+    "26C4-26C5 26C8 26CE-26CF 26D1 26D3-26D4 26E9-26EA 26F0-26F5 26F7-26FA 26FD 2702 2705 2708-270D 270F 2712 2714 2716 "
+    "271D 2721 2728 2733-2734 2744 2747 274C 274E 2753-2755 2757 2763-2764 2795-2797 27A1 27B0 27BF 2934-2935 2B05-2B07 "
+    "2B1B-2B1C 2B50 2B55 3030 303D 3297 3299 1F004 1F170-1F171 1F17E-1F17F 1F202 1F21A 1F22F 1F237 1F30D-1F30F 1F315 1F31C "
+    "1F321 1F324-1F32C 1F336 1F378 1F37D 1F393 1F396-1F397 1F399-1F39B 1F39E-1F39F 1F3A7 1F3AC-1F3AE 1F3C2 1F3C4 1F3C6 "
+    "1F3CA-1F3CE 1F3D4-1F3E0 1F3ED 1F3F3 1F3F5 1F3F7 1F408 1F415 1F41F 1F426 1F43F 1F441-1F442 1F446-1F449 1F44D-1F44E "
+    "1F453 1F46A 1F47D 1F4A3 1F4B0 1F4B3 1F4BB 1F4BF 1F4CB 1F4DA 1F4DF 1F4E4-1F4E6 1F4EA-1F4ED 1F4F7 1F4F9-1F4FB 1F4FD "
+    "1F508 1F50D 1F512-1F513 1F549-1F54A 1F550-1F567 1F56F-1F570 1F573-1F579 1F587 1F58A-1F58D 1F590 1F5A5 1F5A8 "
+    "1F5B1-1F5B2 1F5BC 1F5C2-1F5C4 1F5D1-1F5D3 1F5DC-1F5DE 1F5E1 1F5E3 1F5E8 1F5EF 1F5F3 1F5FA 1F610 1F687 1F68D 1F691 "
+    "1F694 1F698 1F6AD 1F6B2 1F6B9-1F6BA 1F6BC 1F6CB 1F6CD-1F6CF 1F6E0-1F6E5 1F6E9 1F6F0 1F6F3"
+).split() for low, _, high in (part.partition("-"),) for c in range(int(low, 16), int(high or low, 16) + 1))
 _QUOTES = re.compile("[\"“”„‟«»＂]")
 
 
@@ -55,22 +78,42 @@ class Seen(NamedTuple):
     bound: dict
 
 
-def hidden(char: str) -> bool:
-    """Whether a person can't see that `char` is there."""
-    return char in _BLANK or not (char.isprintable() or char == "\n")
+def seen(line: str) -> str:
+    """The part of `line` a person sees, every kind of space as a plain one. A mark counts on a letter of its own writing
+    only, since it may draw nothing on another, and no more than MARKS_MAX of them, since more run over the lines around
+    them. The emoji sign counts right after a character of its list."""
+    out, marks, letter = [], MARKS_MAX, ""
+    for char in line:
+        kind = unicodedata.category(char)
+        if char.isspace():
+            out.append(" ")
+            marks = MARKS_MAX
+        elif char == EMOJI_SIGN and out and out[-1] in _TWO_LOOKS:
+            out.append(char)
+            marks = MARKS_MAX
+        elif any(low <= ord(char) <= high for low, high in _NOTHING):
+            continue
+        elif kind in ("Mn", "Mc"):
+            writing = unicodedata.name(char, "").partition(" ")[0]
+            if marks < MARKS_MAX and writing and writing in ("COMBINING", letter):
+                out.append(char)
+            marks += 1
+        elif kind in _SEEN:
+            out.append(char)
+            marks, letter = (0, unicodedata.name(char, "").partition(" ")[0]) if kind[0] == "L" else (MARKS_MAX, "")
+    return "".join(out)
 
 
 def shown(text: str, limit: int = SHOWN_MAX) -> str:
     """`text` as a card shows it: one line, nothing hidden, no quotation mark that could end ours, nothing a client
     turns into a link or a mention."""
-    text = "".join(" " if c.isspace() else "" if hidden(c) else c for c in unicodedata.normalize("NFC", text or ""))
-    text = " ".join(_QUOTES.sub("'", text).split())
+    text = " ".join(_QUOTES.sub("'", seen(unicodedata.normalize("NFC", text or ""))).split())
     return broken_up(text if len(text) <= limit else text[:limit - 1] + "…")
 
 
 def broken_up(text: str) -> str:
     """`text` without a link, an address or a mention for a client to find."""
-    return re.sub(r"@(?=\S)", "@ ", text.replace("](", "] (").replace("://", ": //"))
+    return re.sub(r"@(?=\S)", "@ ", re.sub(r"\](?=[(\[:])", "] ", text).replace("://", ": //"))
 
 
 def account(mxid: str, mine: str) -> str:
@@ -131,14 +174,18 @@ def _mine(call: agent_actions.Client, room: str) -> dict:
 
 
 def _named(text) -> str:
-    name = shown(str(text or ""))
+    """The name for the card. Unfit when it holds what nobody sees: the owner would not know which thing it is."""
+    text = str(text or "")
+    if len(seen(text)) != len(text):
+        raise Unfit("its name holds hidden characters")
+    name = shown(text)
     if not name:
         raise Unfit("it has no name")
     return name
 
 
 def _same(a: str, b: str) -> bool:
-    return shown(a).casefold() == shown(b).casefold()
+    return shown(a.replace(EMOJI_SIGN, "")).casefold() == shown(b.replace(EMOJI_SIGN, "")).casefold()
 
 
 def read_page(call: agent_actions.Client, room: str, kind: str, new_name: str = "") -> Seen:
