@@ -343,7 +343,8 @@ def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks
         if code == 0:
             log(f"stop-interrupt: {control_id}: typed as the next message")
             return True
-        if code in (9, 10, 125) or clock() >= deadline:      # it may stand there, or be sent: never a second one
+        # After 9 and 125 it may stand there, or be sent: never a second one. After 10 it was taken out again, unsent.
+        if code in (9, 125) or clock() >= deadline:
             log(f"stop-interrupt: {control_id}: could not be typed after the stop ({why})")
             return False
         sleep(RESUME_EVERY_S)

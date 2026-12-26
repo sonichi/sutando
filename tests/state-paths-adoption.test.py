@@ -187,6 +187,8 @@ ALLOWLIST = {
     "src/agent_card.py",
     # The Mod's own tests resolve nothing: they spell out made-up workspaces for a stand-in host.
     "src/agent/claude/task-watch-mod/tests/task-watch.test.ts",
+    # The workspace is its caller's, given as --workspace; it resolves none itself.
+    "src/task_watch_owner.py",
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",

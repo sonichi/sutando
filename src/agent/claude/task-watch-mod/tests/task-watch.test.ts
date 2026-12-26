@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; noTmux?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; checkDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; senderExits?: (string | null)[]; which?: string; noTmux?: boolean } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -150,6 +150,10 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (argv[2] === 'workspace') return `${ws}\n`
       if (argv[2] === 'watch-argv') return WATCH_ARGV.join('\n') + '\n'
       if (argv[2] === 'role-present') return `${held.length ? held.shift() : 'no'}\n`
+      if (argv[1] === '/repo/src/task_watch_owner.py' && argv.includes('--which')) {
+        expect(argv.slice(2)).toEqual(['--workspace', '/ws', '--which', '--', `${INBOX}/task-1.txt`])
+        return opts.which === undefined ? null : `${opts.which}\n`
+      }
       if (argv[1] === '/repo/src/task_watch_owner.py') {
         expect(argv.slice(2, 5)).toEqual(['--workspace', '/ws', '--'])
         const paths = argv.slice(5)
@@ -880,7 +884,7 @@ test('text in the box is left alone and the line tried again; the hint asks to t
 })
 
 test('a line that may stand in the box, or a session outside tmux: typed once at most, and the hint asks to type once more', async () => {
-  for (const opts of [{ senderExits: ['9'] }, { senderExits: ['10'] }, { senderExits: ['125'] }, { senderExits: [null] }, { noTmux: true }]) {
+  for (const opts of [{ senderExits: ['9'] }, { senderExits: ['125'] }, { senderExits: [null] }, { noTmux: true }]) {
     const h = setup({ dropSubmits: 1, ...opts })
     await typesDuringATurn(h)
     await h.clock.advance(200_000)
@@ -890,6 +894,23 @@ test('a line that may stand in the box, or a session outside tmux: typed once at
     await h.clock.advance(60_000)
     expect(taskNames(h.submitted.join('\n'))).toEqual(['task-1.txt', 'task-2.txt'])
   }
+})
+
+test('our line was typed and taken out again: it is typed once more after ten seconds, unless the person has gone on', async () => {
+  const h = setup({ dropSubmits: 1, senderExits: ['10'] })
+  await typesDuringATurn(h)
+  await h.clock.advance(5_000)
+  expect(h.typed.length).toBe(1)
+  await h.clock.advance(60_000)
+  expect(h.typed).toEqual(['TASK_FILE: task-1.txt', 'TASK_FILE: task-1.txt'])
+  expect(h.submitted.length).toBe(1)
+  const gone = setup({ dropSubmits: 1, senderExits: ['10'] })
+  await typesDuringATurn(gone)
+  await gone.clock.advance(5_000)
+  personResumes(gone)
+  await gone.clock.advance(60_000)
+  expect(gone.typed.length).toBe(1)
+  expect(taskNames(gone.submitted.join('\n'))).toEqual(['task-1.txt', 'task-2.txt'])
 })
 
 test('the running turn answered every held task: the hold ends, and a later task still gets through the Stop', async () => {
@@ -1206,7 +1227,21 @@ test('a task answered in words only is announced again three times and then stay
     expect(h.submitted.length).toBe(sent)
     expect(trailOf(h).filter((l) => l.includes('answered in words only 4 times and still waits')).length).toBe(sent === 4 ? 1 : 0)
     // The owner hears of the one that is given up, once.
-    expect(bodies(h).filter((b) => b.includes('got no answer')).length).toBe(sent === 4 ? 1 : 0)
+    expect(bodies(h).filter((b) => b.includes('I gave no answer')).length).toBe(sent === 4 ? 1 : 0)
+  }
+})
+
+test('the notice about a message given up says which one, and asks the owner to ask again only when it was theirs', async () => {
+  const rest = "my core session took it up 4 times and wrote none. I'm not trying it again by myself."
+  for (const [which, body] of [['your message from 9:05 AM in "Kitchen"', `I gave no answer to your message from 9:05 AM in "Kitchen": ${rest} If you still need the answer, please ask me again.`],
+    ['a message from 9:05 AM in "Kitchen"', `I gave no answer to a message from 9:05 AM in "Kitchen": ${rest}`], [undefined, `I gave no answer to a message: ${rest}`]] as const) {
+    const h = setup({ deadTurns: true, answer: 'I see nothing to do.', reason: 'completed', which })
+    await holdOne(h)
+    for (let i = 0; i < 8; i++) {
+      await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(MINUTE)
+    }
+    expect(bodies(h)).toEqual([body])
   }
 })
 
