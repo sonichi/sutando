@@ -547,9 +547,10 @@ class Chat:
 
     def ask(self, tid, who="U1", text=None):
         # The files' own times are the real clock's, which this test's clock is far ahead of.
-        p = mock.patch.object(dedup_recovery, "ASK_AGAIN_EVERY_S", 1e10)
-        p.start()
-        self.addCleanup(p.stop)
+        for where, name in ((dedup_recovery, "ASK_AGAIN_EVERY_S"), (um, "_ASKERS_KEPT_S")):
+            p = mock.patch.object(where, name, 1e9)
+            p.start()
+            self.addCleanup(p.stop)
         there = self.somebody_else_asks(tid, text or f"The answer {tid}")
         self.headers(tid, f"user_id: {who}\nchannel_id: {there[0]}")
         return there
@@ -592,6 +593,21 @@ class Chat:
         said = [m[2] for m in self.chat if m[:2] == there]
         self.assertTrue(said in ([um.not_here(2)], [um.not_here(), "I couldn't send my answer here."],
                                  ["I couldn't send my answer here.", um.not_here()]), said)
+
+    def test_an_answer_that_could_not_be_counted_in_the_waiting_line_is_tried_again(self):
+        for tid in ("task-1", "task-2", "task-3"):
+            self.ask(tid)
+        line = lambda tid: self.results / f"note-{tid}.txt"
+        tell = lambda tid: um.tell_asker(self.results, self.tasks, self.name, tid, "here", line(tid))
+        self.assertTrue(tell("task-1"))
+        with mock.patch.object(pr, "write_flushed", side_effect=OSError(errno.ENOSPC, "no space left")):
+            self.assertFalse(tell("task-2"), "the answer is held, and only its line is tried again")
+        self.assertEqual(line("task-1").read_text(), um.not_here() + "\n")
+        real = pr.write_flushed
+        with mock.patch.object(pr, "write_flushed", lambda t, *a: real(t, *a) if t == line("task-1") else (_ for _ in ()).throw(OSError("full"))):
+            self.assertTrue(tell("task-2"))                     # counted, but that could not be noted
+        self.assertTrue(tell("task-3"))
+        self.assertEqual((line("task-1").read_text(), line("task-3").exists()), (um.not_here(2) + "\n", False), "one too few, nobody is left out")
 
     def test_an_answer_that_is_counted_is_not_counted_twice_after_a_crash(self):
         for tid in ("task-1", "task-2"):
