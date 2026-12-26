@@ -475,6 +475,10 @@ and write only while the name still is as the caller saw it. They hold the same 
 remember is in `state/secret-vault/saves.json`, beside the index and never in it: requests not settled yet,
 marks for what the index does not describe, and closed request ids (kept for a day). None of it is a value.
 
+**A locked keychain** is asked about before every write (`src/keychain_status.py`), without waiting and without a
+dialog: `security` would only wait there. Such a write is `vault_keychain_locked`, a kind of not written; the
+requests with an id answer `locked`. A status that cannot be read counts as not locked.
+
 **The value travels on stdin**, as one `security -i` line (`src/keychain_stdin.py`), never as an argument.
 That line holds 4,000 bytes: about 3.9 KB of printable ASCII, or about 1.9 KB of anything with a newline,
 tab or non-ASCII character, which goes as hex. A longer value is refused with `vault_value_refused` and its

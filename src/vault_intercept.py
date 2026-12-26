@@ -48,6 +48,7 @@ import threading
 from datetime import datetime, timezone
 from typing import NamedTuple
 
+import keychain_status
 import keychain_stdin
 import vault_set_grammar as grammar
 from vault_set_grammar import Command, ToTheEnd, replace_commands
@@ -148,6 +149,12 @@ _FINGERPRINT_KEY_RE = re.compile(r"[0-9a-f]{64}")
 
 class NotWritten(RuntimeError):
     """A Keychain write that could not be started, or that reading back shows did not take effect."""
+
+
+class KeychainLocked(NotWritten):
+    """The keychain is locked, so `security` was not started: it would only wait, with a question on the screen."""
+
+    CODE = "vault_keychain_locked"
 
 
 class StateUnknown(RuntimeError):
@@ -291,9 +298,13 @@ def writer_lock(wait_s=None):
 def _keychain_write(argv: list, key: str, verb: str, landed, stdin: str = "", account: str = _ACCOUNT,
                     replaces: bool = False) -> None:
     """Run a `security` write, then read the key back whatever it answered: no exit status is taken as
-    proof either way. Returns only when `landed(read)`; else NotWritten, or StateUnknown when the
+    proof either way. Returns only when `landed(read)`; else NotWritten (KeychainLocked when it was not even
+    started), or StateUnknown when the
     read-back gives no answer, or finds no item where this write `replaces` a listed one."""
     code = NOT_WRITTEN_CODE
+    if keychain_status.locked():
+        raise KeychainLocked(f"{KeychainLocked.CODE}: could not {verb} '{key}': the keychain is locked; nothing was "
+                             "written")
     try:
         # flock belongs to the open file: with a copy in `security`, a killed writer's lock stays until it ends.
         held = {"pass_fds": getattr(_WRITER, "fds", ())} if os.name == "posix" else {}
@@ -581,8 +592,15 @@ _ERRSEC_ITEM_NOT_FOUND = 44  # errSecItemNotFound
 
 
 def _delete_from_keychain(key: str) -> None:
+    import vault_saves                  # it builds on this module
     with writer_lock():
-        _delete_from_keychain_locked(key)
+        request = vault_saves.open_request(key)
+        try:
+            _delete_from_keychain_locked(key)
+        except IndexNotWritten:         # the item is gone all the same
+            vault_saves.close_request(key, request)
+            raise
+        vault_saves.close_request(key, request)
 
 
 def delete_unlisted_item(service: str) -> None:
@@ -716,6 +734,8 @@ def intercept_vault_commands(text: str) -> InterceptResult:
             return f"vault set {shown} {grammar.UNCERTAIN}"
         except ValueRefused as e:
             return _failed(f"{grammar.FAILED} {grammar.NOT_TAKEN}{e.reason}]")
+        except KeychainLocked:
+            return _failed(f"{grammar.FAILED} {grammar.LOCKED}")
         except (NotWritten, VaultBusy, LockUnavailable, IndexUnreadable):
             return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
         except Exception:  # noqa: BLE001 - whatever failed, the value never goes on

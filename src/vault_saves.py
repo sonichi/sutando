@@ -26,14 +26,15 @@ import secrets
 import time
 from typing import NamedTuple
 
+import keychain_status
 import vault_intercept as vault
 from keychain_stdin import Refused, add_line
 
 CONTRACT = "1"
 NONE = "none"
 SAVED, UNCHANGED, ABSENT, NEWER = "saved", "unchanged", "absent", "newer"
-UNKNOWN, CLOSED, DAMAGED = "unknown", "closed", "damaged"
-OK, MISUSE, MOVED, NOT_DONE, UNSURE, IS_CLOSED, IS_DAMAGED = 0, 2, 10, 11, 12, 13, 14
+UNKNOWN, CLOSED, DAMAGED, LOCKED = "unknown", "closed", "damaged", "locked"
+OK, MISUSE, MOVED, NOT_DONE, UNSURE, IS_CLOSED, IS_DAMAGED, IS_LOCKED = 0, 2, 10, 11, 12, 13, 14, 15
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,63}")
 LOCK_WAIT_S = 45
@@ -52,6 +53,13 @@ class Answer(NamedTuple):
 
 class Undecided(Exception):
     """What is there cannot be read or compared now."""
+
+
+class Locked(Undecided):
+    """The keychain is locked: nothing was read and nothing tried."""
+
+    def __init__(self):
+        super().__init__("the keychain is locked")
 
 
 class Damaged(Exception):
@@ -158,6 +166,8 @@ class Name:
 
     def look(self) -> None:
         self.entry = _entry(self.key)
+        if keychain_status.locked():
+            raise Locked
         try:
             self.value, self.fp_key = vault.lookup_vault_key(self.key), vault._fingerprint_key(make=False)
         except RuntimeError:
@@ -225,6 +235,8 @@ class Name:
         if landed:
             self.set_mark(save_id, new)
             self.saves.close(self.key, save_id, USED)
+        elif self.entry != record["entry"]:     # another save or a removal came since, whether this one landed or not
+            self.saves.close(self.key, save_id, ANSWERED)
         del self.saves.unsettled[self.key]
         self.saves.write()
 
@@ -281,10 +293,14 @@ def _locked(refused: Answer, act) -> Answer:
     """`act()` under the writer lock; `refused`, with the reason, when the lock is not free in time or nothing can
     be told."""
     try:
+        if keychain_status.locked():        # before waiting for the lock, and again in Name.look and at the write
+            raise Locked
         with vault.writer_lock(LOCK_WAIT_S):
             return act()
     except Damaged as e:
         return Answer(IS_DAMAGED, DAMAGED, str(e))
+    except Locked as e:
+        return Answer(IS_LOCKED, LOCKED, str(e))
     except Undecided as e:
         return refused._replace(reason=str(e))
     except vault.VaultBusy:
@@ -338,7 +354,7 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
     try:
         line = add_line(key, vault._ACCOUNT, value)
     except Refused as e:
-        return Answer(MISUSE, "", str(e))
+        return Answer(MISUSE, "", str(e).split(" (", 1)[0])       # without the sizes: no command here tells a length
     other_value = Answer(MISUSE, "", "this id was used with another value")
 
     def act() -> Answer:
@@ -354,7 +370,7 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
         name.settle()
         if name.id == save_id:
             if name.value is None or not name.holds_its_save():
-                return Answer(MOVED, NEWER if name.value is not None else ABSENT, "saved, and changed since")
+                return CLOSED_ALREADY   # saved, and removed or changed since
             if not _same(name.mark["fingerprint"], new):
                 return other_value
             name.list_save()
@@ -368,6 +384,10 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
         why = ""
         try:
             vault._store_in_keychain_locked(key, value, line, save_id)
+        except vault.KeychainLocked:
+            del name.saves.unsettled[key]
+            name.saves.write()
+            raise Locked from None
         except (RuntimeError, OSError) as e:
             why = f" ({str(e).split(':', 1)[0]})"
         try:                            # by what is there now, not by what the write said
@@ -378,6 +398,8 @@ def save(key: str, save_id: str, expect: str, value: str) -> Answer:
                 return Answer(OK, SAVED)
             if name.moved(expect) is None:
                 return Answer(NOT_DONE, "", "the Keychain did not take it" + why)
+            name.saves.close(key, save_id, ANSWERED)
+            name.saves.write()
         except (Undecided, Damaged, RuntimeError, OSError) as e:
             return Answer(UNSURE, UNKNOWN, _reason(e))
         return Answer(UNSURE, UNKNOWN, f"{'nothing' if name.value is None else 'something else'} is there after the write")
@@ -399,6 +421,8 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
             return refused
         try:
             vault._delete_from_keychain_locked(key)
+        except vault.KeychainLocked:
+            raise Locked from None
         except (RuntimeError, OSError):
             pass                        # what is there now says how it came out
         try:
@@ -411,6 +435,36 @@ def remove(key: str, save_id: str, expect: str) -> Answer:
             return Answer(UNSURE, UNKNOWN, _reason(e))
         return Answer(UNSURE, UNKNOWN, "something else is there after the removal")
     return _locked(Answer(NOT_DONE), act)
+
+
+def open_request(key: str) -> str:
+    """For a plain delete, before it, under the writer lock: the id of a request for `key` nobody settled yet, settled
+    now if it can be; '' when there is none. Nothing here, no odd record either, stops the delete."""
+    try:
+        record = Saves().unsettled.get(key)
+        if record is None:
+            return ""
+    except Exception:  # noqa: BLE001 - as said
+        return ""
+    try:
+        Name(key).settle()
+    except Exception:  # noqa: BLE001 - it stays open until the delete has happened
+        pass
+    return record["id"]
+
+
+def close_request(key: str, save_id: str) -> None:
+    """After that delete: whether the request landed or not, a second copy of it must not store the value again."""
+    if not save_id:
+        return
+    try:
+        saves = Saves()
+        saves.close(key, save_id, ANSWERED)
+        if (saves.unsettled.get(key) or {}).get("id") == save_id:
+            del saves.unsettled[key]
+        saves.write()
+    except Exception:  # noqa: BLE001 - the value is gone all the same
+        pass
 
 
 def check(key: str, save_id: str, expect: str) -> Answer:
