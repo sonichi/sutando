@@ -93,6 +93,8 @@ class Typist:
     def take(self) -> bool:
         """Take the pane, from another person too, once the automated line in progress has its Enter.
         False, holding nothing, when that takes longer than TAKE_S."""
+        if os.name == "nt":
+            return False  # The pane's shell pids cannot establish a native lease.
         give_up = time.monotonic() + TAKE_S
         try:
             with pane_keys.line_lock_path(self._session.socket, self._session.name).open("ab") as line:

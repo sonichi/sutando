@@ -8,6 +8,11 @@ produce two notifications for one pending task; it is named under "Known issues 
 issue that closes it. This page is the design as it stands on `main` after #4477, #4585 and #4602;
 the behaviour is pinned by the tests named at the end.
 
+On native Windows, a shell watcher PID cannot establish Windows process identity.
+The Task Watcher badge reports `unknown` and a bound room stays reserved.
+Interactive pane typing declines a lease for the same reason. The journal clears a lock only
+when its native writer is confirmed dead. A busy file or uncertain owner makes it wait.
+
 ## The hosting modes
 
 | mode | who runs the watcher | how tasks reach the agent | when it is used |

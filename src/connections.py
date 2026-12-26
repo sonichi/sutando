@@ -3764,12 +3764,17 @@ def _writer_gone(sidecar: Mapping[str, object]) -> bool:
     pid = sidecar.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return False
+    if os.name == "nt":
+        from outbox import pid_alive
+        if pid_alive(pid) is False:
+            return True
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
     started = sidecar.get("proc_start")
     if not isinstance(started, str) or not started:
         return False
@@ -4297,6 +4302,9 @@ def _exited_while_waited(pid: int) -> bool:
 def _no_longer_our_child(pid: int) -> bool:
     """Whether our child's pid is gone from the kernel or now names another parent's process (reaped,
     then reused); False when either probe cannot answer."""
+    if os.name == "nt":
+        from outbox import pid_alive
+        return pid_alive(pid) is False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
