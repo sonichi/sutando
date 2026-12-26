@@ -93,7 +93,7 @@ class Harness:
         self.state_file = state_file
         self.sent: list[str] = []
         self.nudges = 0
-        self.nudge_ok = True
+        self.refused, self.hour = "", 12
         self.send_ok = True
 
     def sender(self, text):
@@ -102,7 +102,7 @@ class Harness:
 
     def nudge(self):
         self.nudges += 1
-        return self.nudge_ok
+        return self.refused
 
     def run(self, now, alive=True, status_ts=None, booted=False):
         return hc.recover_cron_if_dead(
@@ -113,6 +113,7 @@ class Harness:
             just_booted_fn=lambda: booted,
             nudge_fn=self.nudge,
             sender=self.sender,
+            hour_fn=lambda at: self.hour,
         )
 
 
@@ -154,8 +155,8 @@ def case_b_stale_stamp_alive_core_nudges() -> list[str]:
             fails.append(f"b) nudge should DM owner once, sent {len(h.sent)}")
         if h.sent:
             msg = h.sent[0].lower()
-            if "cron layer" not in msg:
-                fails.append(f"b) DM must say the CRON layer died, got: {h.sent[0]}")
+            if "schedule had stopped" not in msg or "i restarted it" not in msg:
+                fails.append(f"b) DM must say that the schedule had stopped and runs again, got: {h.sent[0]}")
             if "core is down" in msg or "core died" in msg:
                 fails.append(f"b) DM must NOT claim the core died, got: {h.sent[0]}")
         if r2 and r2.get("dm_sent") is not True:
@@ -259,7 +260,7 @@ def case_i_failed_nudge_does_not_burn_state() -> list[str]:
     with tempfile.TemporaryDirectory() as td:
         sf = Path(td) / "cron.json"
         h = Harness(sf)
-        h.nudge_ok = False
+        h.refused = "There's unsent text in the core's input"
         frozen = 1_000_000 - 3600
         h.run(now=1_000_000, status_ts=frozen)
         r = h.run(now=1_000_200, status_ts=frozen)            # confirmed → nudge FAILS
@@ -272,17 +273,48 @@ def case_i_failed_nudge_does_not_burn_state() -> list[str]:
             fails.append("i) failed nudge recorded history (would count toward give-up)")
         if not st.get("cron_first_seen"):
             fails.append("i) failed nudge cleared the confirmation, would re-delay retry")
-        for later in (300, 3500):                           # e.g. a draft that stays in the core's box
-            h.run(now=1_000_200 + later, status_ts=frozen)
-        if len(h.sent) != 1:
-            fails.append(f"i) the owner should hear once an hour of a nudge that can't go, sent {len(h.sent)}")
-        h.run(now=1_000_200 + 3700, status_ts=frozen)
-        if len(h.sent) != 2:
-            fails.append(f"i) and again after an hour, sent {len(h.sent)}")
-        h.nudge_ok = True
+        if [m.split(": ")[-1] for m in h.sent] != [h.refused]:
+            fails.append(f"i) the owner should hear the reason and nothing else, got {h.sent}")
+        h.refused = ""
         r2 = h.run(now=1_004_000, status_ts=frozen)
         if not r2 or r2.get("action") != "nudged":
             fails.append(f"i) retry after failed nudge did not nudge, got {r2}")
+    return fails
+
+
+def case_i2_the_owner_hears_of_a_refusal_once_a_day_and_not_at_night() -> list[str]:
+    fails = []
+    draft, question = "There's unsent text in the core's input", "A question is open on the core's screen"
+    with tempfile.TemporaryDirectory() as td:
+        h, t = Harness(Path(td) / "cron.json"), 1_000_000
+        frozen = t - 3600
+
+        def passes(hours, start):
+            for n in range(hours * 12):
+                h.run(now=start + n * 300, status_ts=frozen)
+            return start + hours * 3600
+        h.refused, h.hour = draft, 3
+        t = passes(4, t)
+        if h.sent:
+            fails.append(f"i2) nothing at night, sent {h.sent}")
+        h.hour = 9
+        t = passes(23, t)
+        if len(h.sent) != 1 or draft not in h.sent[0]:
+            fails.append(f"i2) one message in a day of refusals, sent {len(h.sent)}: {h.sent[:3]}")
+        h.refused = question
+        t = passes(1, t)
+        if len(h.sent) != 2 or question not in h.sent[1]:
+            fails.append(f"i2) another reason is another message, sent {h.sent}")
+        h.refused = hc.NUDGE_BUSY
+        t = passes(1, t)
+        if len(h.sent) != 2:
+            fails.append("i2) busy passes by itself and is not told")
+        # The schedule runs again, by whoever's hand, and stops again within the hour: that is a new case.
+        h.run(now=t, status_ts=t - 10)
+        h.refused, frozen = question, t - 10
+        t = passes(2, t + hc.CRON_STALE_SEC)
+        if len(h.sent) != 3:
+            fails.append(f"i2) a new failure after a healthy time is told, sent {len(h.sent)}")
     return fails
 
 
@@ -342,7 +374,7 @@ def case_k_end_to_end_failure_mode() -> list[str]:
             sent = []
             kw = dict(
                 state_file=ws / "state" / "cron-recovery.json",
-                nudge_fn=lambda: nudges.append(1) or True,
+                nudge_fn=lambda: nudges.append(1) or "",
                 sender=lambda t: sent.append(t) or True,
             )
             r0 = hc.recover_cron_if_dead(now=now, **kw)
@@ -461,14 +493,17 @@ def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
                 raise rc
             return type("R", (), {"returncode": rc})()
         return run
-    if not hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(0)):
-        fails.append("n) a line that was sent should return True")
+    if hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(0)) != "":
+        fails.append("n) a line that was sent has no refusal")
     if asked[0][1].rsplit("/", 1)[1] != "tmux-send-line.sh" or asked[0][2:] != [
             "sutando-core", "/schedule-crons", "--socket", "/s", "--runtime", "claude", "--refuse-if-pending"]:
         fails.append(f"n) the shared sender should be asked for /schedule-crons, got: {asked[0]!r}")
-    for rc in (3, 5, 7, 9, 10, 11, 75, 125, OSError("no bash")):
-        if hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(rc)):
-            fails.append(f"n) exit {rc!r} of the sender should return False")
+    for rc, words in ((3, "couldn't type"), (5, "unsent text"), (7, "couldn't type"), (9, "may still stand there"), (10, "couldn't type"),
+                      (11, "A question is open"), (75, hc.NUDGE_BUSY), (124, hc.NUDGE_BUSY), (125, "may still stand there"),
+                      (OSError("no bash"), "may still stand there")):
+        said = hc._default_cron_nudge(tmux_bin="/x/tmux", sock="/s", session="sutando-core", runner=sender(rc))
+        if words not in said:
+            fails.append(f"n) exit {rc!r} of the sender should say {words!r}, got {said!r}")
     # With nothing given, the socket comes from the live heartbeat and the session from the default.
     saved_ws, saved_session_env = hc.WORKSPACE_DIR, os.environ.pop("SUTANDO_TMUX_SESSION", None)
     try:
@@ -481,8 +516,9 @@ def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
             if asked[-1][2] != "sutando-core" or asked[-1][5] != "/tmp/hb.sock":
                 fails.append(f"n) defaults must resolve heartbeat socket + canonical session, got: {asked[-1]!r}")
             # The real sender against a socket no server listens on: fails closed, never raises.
-            if hc._default_cron_nudge(sock=str(Path(td) / "no-server.sock"), session="sutando-core-test"):
-                fails.append("n) a serverless socket should return False")
+            if not hc._default_cron_nudge(sock=str(Path(td) / "no-server.sock"), session="sutando-core-test"):
+                fails.append("n) a serverless socket should be a refusal")
+            fails += _real_tmux_nudge_targets_only_the_core(Path(td))
     finally:
         hc.WORKSPACE_DIR = saved_ws
         if saved_session_env is not None:
@@ -491,34 +527,20 @@ def case_n_nudge_goes_through_the_shared_sender() -> list[str]:
 
 
 def _real_tmux_nudge_targets_only_the_core(tdp: Path) -> list[str]:
-    """With the core gone, a bare target prefix-matches its `-watcher` session: the nudge
-    must not type there, and must type into the core's own pane when it exists."""
+    """With the core gone, a bare target prefix-matches its `-watcher` session: the nudge must not type there."""
     tmux = shutil.which("tmux")
     if tmux is None:
         print("  skip  real tmux nudge target (tmux not installed)")
         return []
-    fails = []
-    sock = str(tdp / "real.sock")
-    pane = lambda s: subprocess.run([tmux, "-S", sock, "capture-pane", "-p", "-t", f"={s}:"],
-                                    capture_output=True, text=True).stdout
+    fails, sock = [], str(tdp / "real.sock")
     try:
         subprocess.run([tmux, "-S", sock, "new-session", "-d", "-s", "sutando-core-watcher", "cat"], check=True)
-        if hc._default_cron_nudge(tmux_bin=tmux, sock=sock, session="sutando-core"):
+        if not hc._default_cron_nudge(tmux_bin=tmux, sock=sock, session="sutando-core"):
             fails.append("n) with only the watcher session, the nudge must report the core missing")
         time.sleep(0.2)
-        if "/schedule-crons" in pane("sutando-core-watcher"):
+        shown = subprocess.run([tmux, "-S", sock, "capture-pane", "-p", "-t", "=sutando-core-watcher:"], capture_output=True, text=True).stdout
+        if "/schedule-crons" in shown:
             fails.append("n) the nudge typed into the watcher pane")
-        subprocess.run([tmux, "-S", sock, "new-session", "-d", "-s", "sutando-core", "cat"], check=True)
-        if not hc._default_cron_nudge(tmux_bin=tmux, sock=sock, session="sutando-core"):
-            fails.append("n) a live core session should be nudged")
-        for _ in range(20):
-            if "/schedule-crons" in pane("sutando-core"):
-                break
-            time.sleep(0.1)
-        else:
-            fails.append("n) the nudge never reached the core pane")
-        if "/schedule-crons" in pane("sutando-core-watcher"):
-            fails.append("n) the nudge reached the watcher pane")
     finally:
         subprocess.run([tmux, "-S", sock, "kill-server"], check=False)
     return fails
@@ -684,6 +706,7 @@ def main() -> int:
         ("g", case_g_give_up_cap),
         ("h", case_h_no_stamp_no_action),
         ("i", case_i_failed_nudge_does_not_burn_state),
+        ("i2", case_i2_the_owner_hears_of_a_refusal_once_a_day_and_not_at_night),
         ("j", case_j_lock_prevents_concurrent_nudge),
         ("k", case_k_end_to_end_failure_mode),
         ("l", case_l_socket_resolution_fallbacks),

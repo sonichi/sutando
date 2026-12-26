@@ -35,7 +35,7 @@ class ReadBack(OnTmux):
         "the shared sender": (lambda t: t.send("--refuse-if-pending") == 0, "continue"),
         "the shared sender, whatever stands there": (lambda t: t.send("--runtime", "claude") == 0, "continue"),
         "the session class": (lambda t: TerminalSession(t.sock, t.SEAT).send_line("/model", refuse_if_pending=True) == 0, "/model"),
-        "the health check": (lambda t: hc._default_cron_nudge(tmux_bin=shutil.which("tmux"), sock=t.sock, session=t.SEAT), "/schedule-crons"),
+        "the health check": (lambda t: hc._default_cron_nudge(tmux_bin=shutil.which("tmux"), sock=t.sock, session=t.SEAT) == "", "/schedule-crons"),
     }
 
     def test_a_line_that_the_screen_swallows_gets_no_enter(self):

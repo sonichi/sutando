@@ -37,9 +37,12 @@ PROBE_TIMEOUT_S = 10
 UNKNOWN_WAIT_S = 90.0      # three throttles
 CLAUDE_GRACE_S = 30.0
 TYPED_S = 10.0   # how long Claude Code may take to draw what was typed
+TAKE_BACK_S = 5.0   # how long a typed line of ours is tried to be taken out again
+MAY_STAND = "; %s may still stand in its input box"
+STOPPED, UNCLEAN = "stopped", "stopped, ended without a clean exit"
 SERVER_EXIT_S = 20.0
 CONSUMER_WAIT_S = 30.0
-INNER_STOP_S = 120.0
+INNER_STOP_S = 150.0
 TITLE_CHANGED = "title changed"
 MODEL_ACCEPT_S = 20.0
 SIGNIN_CHECK_S = 5.0       # how often the sign-in file's stat is looked at
@@ -649,7 +652,7 @@ class Launcher:
             req.subject = dict(req.subject, **{card.SUBJECT: sub})
             store.save(req, store.projection(req.id))
             mgr.resolve(req.id)
-            stopped = outcome == "stopped"
+            stopped = outcome in (STOPPED, UNCLEAN)
             return self._mutate_held(lambda r: dict(r, effect=evidence, hitl=None, incident=None, stall=None,
                                                     deadline=None, generation=None if stopped else r.get("generation")))
 
@@ -675,20 +678,25 @@ class Launcher:
         started = self.clock()
         self.log("stopping (%s): /exit to pane %s" % (why, gen["pane_id"]))
         # A viewer's scroll can leave the pane in copy mode, where /exit would be swallowed: leave it first.
-        pane = tmux_pane_keys.tmux_quote(gen["pane_id"])
-        rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit" % (pane, pane))
-        landed = rc == 0 and self.holds_typed(gen, "/exit")
-        if landed:
-            rc = self.fenced(gen, title, "send-keys -t %s Enter" % pane)
+        pane, rc, typed, went = tmux_pane_keys.tmux_quote(gen["pane_id"]), 0, False, False
+        # Into an open dialog the letters would go as keys, and a session still starting has no box yet.
+        if self.box_is_empty(gen):
+            rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit" % (pane, pane))
+            typed = rc not in (tmux_pane_keys.WITHHELD, tmux_pane_keys.BUSY)
+            if rc == 0 and self.holds_typed(gen, "/exit"):
+                rc = self.fenced(gen, title, "send-keys -t %s Enter" % pane)
+                went = rc == 0
         person = rc == tmux_pane_keys.BUSY and tmux_pane_keys.person_typing(
             self.tm.sock, ["--tmux", str(self.tm.tmux), "-t", gen["pane_id"]])
         if person:
             self.log("a person is typing in pane %s, or left text unsent there: ending the session without /exit" % gen["pane_id"])
         elif rc != 0:
-            return self.unsent(gen, title, rc, "/exit") or self.stopped(started)
-        elif not landed:
-            self.log("/exit did not show in the input box of pane %s: ending the session without its Enter" % gen["pane_id"])
-        deadline = time.monotonic() + (CLAUDE_GRACE_S if landed else 0)
+            refused = self.unsent(gen, title, rc, "/exit")
+            left = self.take_back(gen, title, "/exit") if refused and typed else ""    # the session goes on
+            return refused + left if refused else self.stopped(started)
+        elif not went:
+            self.log("pane %s shows no empty input box, or /exit did not show in it: ending the session without /exit" % gen["pane_id"])
+        deadline = time.monotonic() + (CLAUDE_GRACE_S if went else 0)
         consumer = task_io.holder_consumer(self.root)
         while consumer and consumer.get("live") is not False and time.monotonic() < deadline:
             self.sleep(0.5)
@@ -701,7 +709,25 @@ class Launcher:
             self.sleep(0.5)
         if self.tm.has_session() is True:
             return "kill-session sent but the session still answers after %d s" % SERVER_EXIT_S
-        return self.stopped(started)
+        return self.stopped(started, clean=went)
+
+    def box_is_empty(self, gen: dict) -> bool:
+        """An empty input box stands in its frame: only there does typed text become a line."""
+        styled = self.tm.capture(gen["pane_id"], styled=True)
+        return composer_text(styled) == "" and composer_boxed(styled) and composer_typed(styled) == ""
+
+    def take_back(self, gen: dict, title: str, line: str) -> str:
+        """Take our own typed `line`, or the beginning of it, out of the input box again: "" once nothing of it
+        is seen there, else the words that say it may still stand there. Anybody's further text stays."""
+        deadline = time.monotonic() + TAKE_BACK_S
+        while True:
+            held = composer_text(self.tm.capture(gen["pane_id"], styled=True)) or ""
+            if not held or not line.startswith(held):
+                return "" if line not in held else MAY_STAND % line
+            self.send_keys(gen, title, *["BSpace"] * len(held))
+            if time.monotonic() >= deadline or self.tm.has_session() is False:
+                return MAY_STAND % line
+            self.sleep(0.25)
 
     def holds_typed(self, gen: dict, line: str) -> bool:
         """The input box shows exactly `line` within TYPED_S. An Enter behind text that the screen
@@ -778,14 +804,15 @@ class Launcher:
 
         rc, line = keys("/model", "Space", model), "/model " + model
         if rc == 0 and not self.holds_typed(gen, line):
-            held = composer_text(self.tm.capture(gen["pane_id"], styled=True)) or ""
-            left = held and line.startswith(held) and keys(*["BSpace"] * len(held)) != 0
             return False, ("not switched: /model %s did not show in the session's input box, so Enter was not pressed%s"
-                           % (model, "; some of it may still stand there" if left else ""))
+                           % (model, self.take_back(gen, title, line)))
+        typed = rc not in (tmux_pane_keys.WITHHELD, tmux_pane_keys.BUSY)
         if rc == 0:
             rc = keys("Enter")
         if rc != 0:
-            return False, self.unsent(gen, title, rc, "/model") or "the session ended before /model; nothing switched"
+            refused = self.unsent(gen, title, rc, "/model")
+            left = self.take_back(gen, title, line) if refused and typed else ""
+            return False, refused + left if refused else "the session ended before /model; nothing switched"
         answered, deadline, text = False, time.monotonic() + wait_s, shown
         while time.monotonic() < deadline:
             text = self.tm.capture(gen["pane_id"]) or ""
@@ -866,7 +893,7 @@ class Launcher:
             self.signin_wait("restarting once its input box is empty and readable")
             return False, rec
         outcome = self.stop_session(rec, "the account it is signed in with changed")
-        if outcome != "stopped":
+        if outcome not in (STOPPED, UNCLEAN):
             self.signin_wait("restart not done (%s); trying again" % outcome)    # said once per reason
             return False, rec
         self.signin_waiting = False
@@ -880,9 +907,9 @@ class Launcher:
             self.log("sign-in: the account changed; " + what)
             self.signin_waiting = what
 
-    def stopped(self, started) -> str:
-        self.log("stopped in %.1f s" % (self.clock() - started))
-        return "stopped"
+    def stopped(self, started, clean=True) -> str:
+        self.log("stopped in %.1f s%s" % (self.clock() - started, "" if clean else ", without a clean exit"))
+        return STOPPED if clean else UNCLEAN
 
     def unsent(self, gen: dict, title: str, rc: int, what: str) -> str:
         """A fenced action that did not report sent: '' when the session is already gone (a /exit
@@ -976,7 +1003,7 @@ class Launcher:
             if self.state["sig"] is not None:
                 outcome = self.stop_session(rec, "the manager asked for a stop")
                 self.log("stop: %s" % outcome)
-                return 0 if outcome in ("stopped", "nothing to stop") else EXIT_RETRY
+                return 0 if outcome in (STOPPED, UNCLEAN, "nothing to stop") else EXIT_RETRY
             rc, rec = self.tick(rec)
             if rc is not None:
                 return rc

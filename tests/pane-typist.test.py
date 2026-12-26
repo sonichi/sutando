@@ -46,7 +46,7 @@ print("up", end="\r\n")
 while True:
     if view: print("\x1b[2J\x1b[Hanother view", end="", flush=True)
     glyph = "!" if shell else "\u276f"
-    if not view: print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  footer"]), end="", flush=True)
+    if not view: print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  \u23f5\u23f5 bypass permissions on"]) + "\x1b[3;%dH" % (3 + len(text)), end="", flush=True)
     while "busy" in how and not os.path.exists(sys.argv[1] + ".go"): time.sleep(0.05)
     read = os.read(0, 4096).decode()
     if "late" in how: time.sleep(1)

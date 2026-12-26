@@ -39,7 +39,7 @@ from claude_code_fixtures import (  # noqa: E402
     FakeTmux, fd_path, GEN, hermetic_env, hmac_policy, hold_consumer, hold_mod, holder_lock, HOST_PATH_RE, inbox,
     isolated_child_env, launcher, MOD, NONCE, OWNER_MXID, parse_task_headers, PKG, raises, ran, READY_PANE, real_ids,
     REAL_TMUX_VERSION, records, REGISTER, resolve_access_tier, ROOM, run_verifier, Runner, SESSION_ID, sm, SRC, STALL,
-    stamp, STAMP, STUB_SH, StubTm, task_io, TMUX_DIR, tmux_pane_keys, tmux_probe, tree_bytes, trust, TRUST_PANE,
+    EMPTY_BOX, stamp, STAMP, STUB_SH, StubTm, task_io, TMUX_DIR, tmux_pane_keys, tmux_probe, tree_bytes, trust, TRUST_PANE,
     unhold, verify_py, wait_for, wait_gone, write_fake_claude, write_isolated_stub, ISOLATED_REPLY,
 )
 
@@ -2867,7 +2867,9 @@ class LauncherUnit(ConnectBase):
 
     def test_the_stop_bounds_nest_inside_the_managers(self):
         send = tmux_pane_keys.TIMEOUT_S + 5
-        inner = 2 * send + launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S
+        # /exit and its Enter, then either the wait for a clean end or the taking back, and kill-session.
+        inner = 3 * send + launcher.TYPED_S + launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S
+        self.assertLess(launcher.TAKE_BACK_S + send, launcher.CLAUDE_GRACE_S + launcher.SERVER_EXIT_S)
         self.assertLessEqual(inner, launcher.INNER_STOP_S)
         self.assertLess(launcher.INNER_STOP_S, cli.LOCAL.stop_timeout_s)
         self.assertLess(cli.LOCAL.stop_timeout_s, cli.LOCAL.manager_timeout_s, "the installer outlasts the stop it waits on")
@@ -3053,6 +3055,49 @@ class LauncherBranches(ConnectBase):
             lc.stop_session({"generation": GEN, "title_token": None}, "test")
         self.assertEqual([a.split()[0] for a in done], ["copy-mode", "kill-session"])
         self.assertFalse(any("Enter" in a for a in done), done)
+
+    def stopping(self, enter=0, person=False, screen=None, takes=True):
+        """A stop on a pane whose box holds what is typed. (the outcome, the fenced actions, the box, seconds asked to wait)"""
+        lc, done, slept = self.launcher(), [], []
+        lc.tm, typed = StubTm(present=True), [""]
+        lc.sleep = slept.append
+        show = lambda: EMPTY_BOX.replace("\u276f ", "\u276f " + typed[0]) if screen is None else screen  # noqa: E731
+        lc.tm.capture = lambda pane_id, styled=False: show()
+
+        def fenced(gen, title, action):
+            done.append(action)
+            if action.endswith("/exit"):
+                typed[0] = "/exit"
+            return enter if action.endswith("Enter") else 0
+
+        def keys(gen, title, *names):
+            typed[0] = typed[0][:-len(names)] if takes else typed[0]
+            return 0 if takes else tmux_pane_keys.BUSY
+        clock = iter(range(10 ** 6))
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(lc, "send_keys", keys), \
+                mock.patch.object(tmux_pane_keys, "person_typing", return_value=person), \
+                mock.patch.object(task_io, "holder_consumer", return_value={"live": True}), \
+                mock.patch.object(launcher.time, "monotonic", lambda: float(next(clock))):
+            lc.tm.has_session = lambda name=None: not any(a.startswith("kill-session") for a in done)
+            out = lc.stop_session({"generation": GEN, "title_token": None}, "test")
+        return out, [a.split()[0 if a.startswith(("copy", "kill")) else -1] for a in done], typed[0], len(slept)
+
+    def test_every_way_a_stop_can_go(self):
+        dialog = "  Do you want to proceed?\n  \u276f 1. Yes\n    2. No\n"
+        for what, kw, outcome, actions, box, waits in (
+                ("a clean end", {}, launcher.STOPPED, ["copy-mode", "Enter", "kill-session"], "/exit", True),
+                ("a dialog is open: no letter goes into it", {"screen": dialog}, launcher.UNCLEAN, ["kill-session"], "", False),
+                ("it is still starting", {"screen": ""}, launcher.UNCLEAN, ["kill-session"], "", False),
+                ("a person types right after /exit landed", {"enter": tmux_pane_keys.BUSY, "person": True}, launcher.UNCLEAN,
+                 ["copy-mode", "Enter", "kill-session"], "/exit", False),
+                ("another sender has the pane", {"enter": tmux_pane_keys.BUSY}, "busy:", ["copy-mode", "Enter"], "", None),
+                ("and /exit can't be taken out", {"enter": tmux_pane_keys.BUSY, "takes": False}, "busy:", ["copy-mode", "Enter"], "/exit", None)):
+            with self.subTest(what):
+                out, done, left, slept = self.stopping(**kw)
+                self.assertTrue(out.startswith(outcome), out)
+                self.assertEqual((done, left, "/exit may still stand" in out), (actions, box, kw.get("takes") is False), out)
+                if waits is not None:
+                    self.assertEqual(slept > 5, waits, "the wait for a clean end hangs on the Enter")
 
     def test_an_unconfirmed_send_fences_creation_and_is_never_stopped(self):
         lc = self.launcher()

@@ -962,17 +962,23 @@ class CardBase(ConnectBase):
         return card.manager(self.store_root)[0].load(req_id)
 
 
+EMPTY_BOX = "\u2500" * 40 + "\n\u276f \n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on\n"
+
+
 class FakeTmux:
     """A Tmux stand-in for the classifier: what has-session answers and the pane's fields."""
 
     def __init__(self, present=True, fields=None):
-        self.sock, self.present, self.fields = "/tmp/fake.sock", present, fields
+        self.sock, self.present, self.fields, self.screen = "/tmp/fake.sock", present, fields, EMPTY_BOX
 
     def has_session(self, name=None):
         return self.present
 
     def pane_fields(self, pane_id):
         return self.fields
+
+    def capture(self, pane_id, styled=False):
+        return self.screen
 
 
 GEN = {"pane_id": "%0", "pane_pid": 1, "session_id": "$0", "session_created": 1, "server_pid": 1, "server_start": "s",
@@ -992,6 +998,7 @@ class StubTm:
 
     def __init__(self, fields=None, present=True):
         self.tmux, self.sock, self.fields, self.present, self.calls = "tmux", "/tmp/stub.sock", fields, present, []
+        self.screen = EMPTY_BOX
 
     def run(self, *args, **_):
         self.calls.append(args)
@@ -999,11 +1006,11 @@ class StubTm:
     def pane_fields(self, pane_id):
         return self.fields
 
+    def capture(self, pane_id, styled=False):
+        return self.screen
+
     def has_session(self, name=None):
         return self.present
-
-    def capture(self, pane_id):
-        return None
 
 
 # The pane of a fresh install, as the live witness captured it from Claude Code 2.1.303.

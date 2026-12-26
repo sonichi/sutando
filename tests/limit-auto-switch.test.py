@@ -448,14 +448,33 @@ class Free(Base):
             with self.subTest(code=code):
                 run, memo = Runner(ask=code), {}
                 self.assertEqual(self.step(memo, run), las.HELD)
+                self.assertIn(las._UNSENT[code], memo["note"])
                 self.step(memo, run, now=1001.0)
                 self.assertEqual(len(run.asked), 1, "not at once")
-                self.step(memo, run, now=1000.0 + las.RETRY_S)
-                self.assertEqual(len(run.asked), 2)
-        run, memo = Runner(ask=9), {}
-        for i in range(3):
-            self.step(memo, run, now=1000.0 + i * las.RETRY_S)
-        self.assertEqual(len(run.asked), 1, "it may still stand there")
+                run.ask = 0
+                self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
+                las._write(self.ws, "sutando-core", None, 1000.0)
+
+    def test_after_a_line_that_may_still_stand_there_the_owner_hears_that(self):
+        for code, ours in ((9, False), (125, True), (1, False)):
+            with self.subTest(code=code):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                run, memo = Runner(ask=code), {}
+                with mock.patch.object(las.self_opened_gate, "clear") as cleared:
+                    for i in range(3):
+                        self.step(memo, run, now=1000.0 + i * las.RETRY_S)
+                self.assertEqual((len(run.asked), cleared.called), (1, not ours), "125: the menu may still come up, and it is ours")
+                self.assertEqual("/model may still stand in its input box" in memo["note"], code != 1, memo["note"])
+
+    def test_an_open_question_is_not_told_as_a_screen_nobody_could_read(self):
+        run, memo = Runner(ask=11), {"mine": True}      # its menu had taken the refusal off the screen, so no card follows
+        for i in range(las.TRIES):
+            self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
+        (line,) = self.lines()
+        said = line.read_text()
+        self.assertIn("a question is open on its screen", said)
+        self.assertIn("answer or close that question, type /model", said)
+        self.assertNotIn("text left in the input box", said)
 
     def test_a_refusal_of_ours_is_tried_again_and_spends_nothing(self):
         for rc, why in las.OURS_RC.items():
@@ -872,9 +891,9 @@ class Scrolled(Base):
         self.assertFalse(gate.attended({**rec, "attended_s": "x"}, session="sutando-core", kind="selection", now=now + 1))
         self.assertEqual(self.one(memo, run, pane=self.shown()), las.READ)
         self.assertIsNone(gate.load(state, "sutando-core"), "cleared once it is closed")
-        for bad in (Runner(ask=5), Runner(ask=125)):
+        for bad, ours in ((Runner(ask=5), False), (Runner(ask=9), False), (Runner(ask=125), True)):
             self.one({}, bad, pane="")
-            self.assertIsNone(gate.load(state, "sutando-core"), "and when it was never opened")
+            self.assertEqual(gate.load(state, "sutando-core") is not None, ours, "never opened, or nobody knows")
             las._write(self.ws, "sutando-core", None, 1000.0)
         memo = {}
         self.assertEqual(self.one(memo, run, pane=""), las.ASKED)

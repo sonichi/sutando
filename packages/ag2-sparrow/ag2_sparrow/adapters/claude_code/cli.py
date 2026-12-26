@@ -730,7 +730,7 @@ def stop_stray(cfg: dict, local: Shape = LOCAL) -> str:
     if lc.tm.has_session() is not True:
         return ""
     outcome = lc.stop_session(rec, "uninstall")
-    return "" if outcome == "stopped" else f"the session could not be stopped ({outcome})"
+    return "" if outcome in (launcher.STOPPED, launcher.UNCLEAN) else f"the session could not be stopped ({outcome})"
 
 
 def _stop_and_unregister(cfg: dict, local: Shape = LOCAL) -> str:

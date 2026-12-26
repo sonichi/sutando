@@ -40,7 +40,7 @@ def box(*rows):
 class Pane:
     """What the pane shows, and the keys sent to it; `react(keys, pane)` is the stand-in Claude Code. A line typed into
     it shows in its box, unless it is `deaf`, and goes to `react` with its Enter, as one entry of `sent`."""
-    deaf = False
+    deaf, busy = False, 0
 
     def __init__(self, react=None, session=True, rc=0):
         self.text, self.sent, self.react, self.session, self.rc = box(), [], react, session, rc
@@ -60,6 +60,12 @@ class Pane:
             self.typed, self.before = keys, self.text
             self.text = self.text if self.deaf else self.text + "\n" + box(" ".join([keys[0], *keys[2:]]))
             return types.SimpleNamespace(returncode=0)
+        if keys[0] == "BSpace":
+            self.typed, self.text = None, self.before
+            return types.SimpleNamespace(returncode=0)
+        if keys == ["Enter"] and self.typed and self.busy:
+            self.busy -= 1
+            return types.SimpleNamespace(returncode=tmux_pane_keys.BUSY)
         if keys == ["Enter"] and self.typed:
             keys, self.typed, self.text = [*self.typed, "Enter"], None, self.before
         self.sent.append(keys)
@@ -102,6 +108,20 @@ class SwitchModel(unittest.TestCase):
         for body in ("[", "[1]", json.dumps({"model": None})):
             record.write_text(body)
             self.assertEqual(launcher.switched_model(self.root), "", body)
+
+    def test_a_refused_enter_leaves_no_line_behind(self):
+        """What stayed in the box was our own, and every later switch was refused for it."""
+        pane = Pane(says)
+        pane.busy, lc = 1, lc_for(pane, self.root)
+        switched, line = lc.switch_model(REC, "opus")
+        self.assertEqual((switched, "may still stand" in line, pane.text), (False, False, box()), line)
+        self.assertEqual(lc.switch_model(REC, "opus"), (True, "switched to opus"))
+        # It can't be taken out again: that is said.
+        stuck = Pane(says)
+        stuck.busy, lc = 1, lc_for(stuck, self.root)
+        with mock.patch.object(lc, "send_keys", return_value=tmux_pane_keys.BUSY), mock.patch.object(launcher, "TAKE_BACK_S", 0.0):
+            switched, line = lc.switch_model(REC, "opus")
+        self.assertEqual((switched, line.endswith("; /model opus may still stand in its input box")), (False, True), line)
 
     def test_a_line_the_screen_swallowed_gets_no_enter(self):
         pane = Pane(says)
