@@ -337,10 +337,11 @@ from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers
                setup_fetch)
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
 from .result_markers import parse_markers, render_skill_prelude
-from .result_markers import has_skip_action
+from .result_markers import for_asker, has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
+from . import closed_unread
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
@@ -545,6 +546,8 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
 # Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
+# Messages the server closed before the agent took them up; this bridge's own alone.
+CLOSED_UNREAD_FILE = _STATE / f"closed-unread{_INST_SUFFIX}.json"
 # Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
 BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
@@ -2449,7 +2452,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
         # gap the guard used to answer with a refusal.
         verdict = journal_suppression(
             verdict, body, _STATE, tid, context=context, agent_id=agent_id,
-            now=time.time())
+            now=time.time(), task_text=team_result_guard.task_text_of(TASKS_DIR, tid))
     if is_leak:
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
@@ -6721,6 +6724,13 @@ def _seat_lock_held(path: Path) -> bool:
         os.close(fd)
 
 
+def _core_took(tid: str, activity: "float | None", since: float) -> bool:
+    """Whether a turn has worked on this task since `since`, its file's mtime. `activity` is the live log's answer; a
+    turn's rows are gone from there within hours on a busy machine, so without one the older rows are asked too."""
+    return (activity is not None and activity >= since or _seat_took(tid, since)
+            or task_attempts.last_touched(_STATE, tid, since) is not None)
+
+
 def _stop_run(t, run: "str | None", why: str) -> bool:
     """Stop a run a newer generation replaces: its untaken task file is withdrawn; once the core has
     taken it, a cancel naming that run asks the core to stop it. Its result, whenever it comes, has no
@@ -6734,7 +6744,7 @@ def _stop_run(t, run: "str | None", why: str) -> bool:
     for path in [TASKS_DIR / f"{run}.txt", *TASKS_DIR.glob(f"{glob.escape(run)}.assigned-*")]:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(run, mtime):
+            if _core_took(run, activity, mtime):
                 break                           # the core's turn has touched it: taken
             path.unlink()
         except FileNotFoundError:
@@ -6813,7 +6823,7 @@ def _fence_owes(wire_tid: str, code: str, error: dict) -> dict:
     """What a new fence owes the core, saved in the fence's own write: a closed task's withdrawal,
     else a cancel under an id fixed now (kept in `fence_ctl`: the control that stops this run)."""
     if code in CLOSED_CODES or code == "task_cancelled":
-        return {"owed_close": {"why": _closed_why(error)}}
+        return {"owed_close": {"why": _closed_why(error), "lost": closed_unread.lost_reason({**error, "error_code": code})}}
     ctl = _new_ctl_id()
     return {"owed_ctl": {"id": ctl, "reason": code}, "fence_ctl": ctl}
 
@@ -6861,6 +6871,7 @@ def _settle_ledger(inflight: "set[str]") -> None:
     """The retry owner of owed work is the ledger, not the in-flight set: every record that owes is
     held in flight (its failure result is posted from there) and settled each pass. One newly held
     is settled only once the in-flight set naming it is on disk."""
+    _tell_closed_unread()                       # a note a crash or a full disk kept back
     owing = _ATTEMPTS.owing()
     if not owing:
         return
@@ -7049,6 +7060,53 @@ def _closed_why(error: dict) -> str:
     return f"closed on the server ({error.get('error_code')}{f', {reason}' if reason else ''})"
 
 
+def _holder_of(tid: str, text: str) -> str:
+    """The worker a closed task was for, "" for the inbox's own agent: whom the router gave it to, else whom it would have
+    given it to, by the worker the task names or the one its room is bound to. The router decides about the note anew."""
+    if TASK_ADDRESSEE is not None:
+        return TASK_ADDRESSEE() or ""
+    held, _blind = _delivery_recipient(tid)
+    if held:
+        return held
+    headers = local_task_protocol.parse_task_headers_by_layout(text).headers
+    if headers.get("requested_worker"):
+        return _one_line(headers["requested_worker"]).strip()
+    try:
+        bound = json.loads((_STATE / "bindings.json").read_text(encoding="utf-8"))["bindings"].get(headers.get("channel_id"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    first = bound[0] if isinstance(bound, list) and bound else bound
+    return first if isinstance(first, str) and first != _CORE_RECIPIENT else ""
+
+
+# A note the agent took up and gave no result to is done with this long after its last activity.
+NOTE_QUIET_S = 1800
+
+
+def _note_open(tid: str) -> bool:
+    """Whether the agent still has this note before it: in the inbox, without a result, and not left lying."""
+    if not _task_pending(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") or _delivered_copy_exists(tid):
+        return False
+    activity = task_attempts.last_activity(_STATE, tid) or task_attempts.last_touched(_STATE, tid, _queued_at(tid) or 0.0)
+    return activity is None or time.time() - activity < NOTE_QUIET_S
+
+
+def _note_known(tid: str) -> bool:
+    """Whether this note was ever written: it is in the inbox or an archive, or there is a result for it."""
+    return (_task_pending(tid) or _task_archived(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") is not False
+            or _delivered_copy_exists(tid))
+
+
+def _tell_closed_unread() -> None:
+    for note in closed_unread.tell(CLOSED_UNREAD_FILE, TASKS_DIR, _new_note_id, _task_pending, _note_open, _note_known,
+                                   _durable_write):
+        _log(f"note {note}: names the messages the server closed before they were taken up")
+
+
+def _new_note_id() -> str:
+    return _new_ctl_id().replace("task-ctl-", "task-closed-", 1)
+
+
 def _withdraw_closed(t, why: str) -> None:
     """A task the broker closed leaves the inbox if the core has not taken it up; once taken, the
     core is asked to stop. Its result is settled by the fence either way, never posted. Its
@@ -7058,15 +7116,25 @@ def _withdraw_closed(t, why: str) -> None:
     if answered is None:
         return                                  # cannot be told: its marker stays for the next pass
     if answered or _own_copy_exists(tid):
+        closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
         t.put(owed_close=None)
         return
+    lost = (t.rec.get("owed_close") or {}).get("lost")
     queued = [TASKS_DIR / f"{tid}.txt", *TASKS_DIR.glob(f"{glob.escape(tid)}.assigned-*")]
     activity = task_attempts.last_activity(_STATE, tid)
     for path in queued:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(tid, mtime):
+            if _core_took(tid, activity, mtime):
                 break                           # the core's turn has touched it: taken
+            # The record first: once the file is gone, nothing else here names the room and the sender.
+            text = path.read_text(encoding="utf-8", errors="replace") if isinstance(lost, str) else ""
+            if isinstance(lost, str) and not closed_unread.note(CLOSED_UNREAD_FILE, tid, text, lost, _holder_of(tid, text), _durable_write):
+                if not closed_unread.may_go_unrecorded(tid):
+                    _log_backoff((tid, "closed-unrecorded"), f"task {tid}: {why}, and could not be recorded as lost — "
+                                 "its task file stays for now")
+                    return
+                _log(f"task {tid}: {why}; it was never taken up and could not be recorded as lost")
             path.unlink()
         except FileNotFoundError:
             continue
@@ -7075,7 +7143,9 @@ def _withdraw_closed(t, why: str) -> None:
             break
         _log(f"task {tid}: {why} — its untaken task file was withdrawn")
         t.put(owed_close=None)
+        _tell_closed_unread()
         return
+    closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
     if t.rec.get("answer_offered"):
         answered = t.answered_here()
         if answered is None:
@@ -11483,7 +11553,7 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
     if withheld is None:
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
-    return team_result_guard.TEAM_LEAK_RESULT, True
+    return team_result_guard.HELD_BACK_MESSAGE, True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,
@@ -11788,17 +11858,34 @@ def _answer_digest(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _attachment_note(path: str, reason: str) -> str:
-    """The line a reply carries about a file that is not known to have arrived. A room reads it, so
-    it names the file and never where it lies on this machine."""
-    name = team_result_guard.attachment_notice_name(path, "guest")
+# What the owner reads for a reason that is worded for the log.
+_FILE_REASONS = {
+    "path not allowlisted": team_result_guard.NOT_ALLOWED,
+    "outside the task's media directory": team_result_guard.NOT_ALLOWED,
+    "HTTP 413": "it is too big",
+    "HTTP 429": "the server had too much to do",
+    "content conflicts with the recorded upload": "another file was already sent in its place",
+    "room is encrypted": "this chat is encrypted",
+    "origin room unknown": "I don't know which chat it belongs to",
+    "its upload could not be recorded first": "something went wrong on my computer",
+    "task provenance unavailable": "something went wrong on my computer",
+}
+
+
+def _attachment_note(path: str, reason: str, owner_alone: bool = False, task_text: str = "") -> str:
+    """The line a reply carries about a file that is not known to have arrived. The words, and who may read the file's
+    name, are `team_result_guard`'s; the reason as it is goes to the log."""
     if reason == _MAYBE_SENT:
-        return f"[attachment {name}: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
-    for shown in filter(None, (resolve_attachment_path(path), path.strip())):
-        reason = reason.replace(shown, name)
-    if "/" in reason or "\\" in reason:
-        reason = "it could not be read"
-    return f"[attachment not sent: {name} ({reason})]"
+        return for_asker(team_result_guard.file_unsure_line(path, owner_alone), task_text)
+    if reason.startswith("file exceeds"):
+        why = "it is too big"
+    elif reason.startswith("read failed") or "/" in reason or "\\" in reason:
+        why = "it couldn't be read"
+    elif reason.startswith("HTTP "):
+        why = "the server refused it"
+    else:
+        why = reason
+    return team_result_guard.file_left_out_line(path, _FILE_REASONS.get(reason, why), owner_alone)
 
 
 def _holder_delivery_state(holder_id: str) -> str:
@@ -14070,6 +14157,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
+        owner_alone = bool(room) and not away and room == _ROUTING["owner_dm"]
+        task_text = team_result_guard.task_text_of(TASKS_DIR, tid)
         digest = _answer_digest(raw)
         sent = 0
         deferred = False
@@ -14106,7 +14195,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                out_body += f"\n{_attachment_note(fp, reason)}"
+                out_body += f"\n{_attachment_note(fp, reason, owner_alone, task_text)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
