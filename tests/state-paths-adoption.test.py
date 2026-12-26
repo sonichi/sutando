@@ -157,6 +157,9 @@ ALLOWLIST = {
     # the seat's host declaration: "results" and "state" are its JSON keys, and every
     # directory is the absolute path the launcher wrote there; it resolves no workspace.
     "src/agent/codex/app-server/supervised_host.py",
+    # proactive_routing never resolves the workspace: tasks/ is beside the state folder of the
+    # activity file its caller names; vendored where src/ (the resolver) is not importable.
+    "src/proactive_routing.py",
     # watched_tasks never resolves the workspace: its folders are the caller's, or those around the
     # task file its caller names; vendored where src/ (the resolver) is not importable.
     "src/watched_tasks.py",

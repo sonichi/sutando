@@ -602,6 +602,172 @@ class HostResults(Base):
                 self.assertEqual(self.sent(), [])
                 (self.m.TASKS_DIR / f"{tid}.txt").unlink(missing_ok=True)
 
+    def mark(self, tid):
+        return self.m.watched_tasks.mark_path(self.m._STATE, tid)
+
+    def closed(self, tid, days=8):
+        """A watched task answered with silence and archived, its mark last used so many days ago."""
+        result = self.answered(tid, OWNER)
+        result.write_text("[no-send]")
+        self.drain(tid, result)
+        self.assertIsNone(self.m.find_task_file(self.m.TASKS_DIR, tid), "archived")
+        self.aged(tid, days)
+        return self.m._archived_task_file(tid)
+
+    def aged(self, tid, days=8):
+        os.utime(self.mark(tid), (self.now - days * 86400,) * 2)
+
+    def swept(self, tid):
+        """Whether the bridge's own round removes the mark."""
+        self.m._watched_marks_next = 0.0
+        self.m._outbound_cycle(set(), {})
+        return not self.mark(tid).exists()
+
+    def test_a_mark_goes_once_its_archived_task_says_the_same(self):
+        for days, gone in ((0, False), (6, False), (8, True)):
+            with self.subTest(days=days):
+                self.closed(f"task-old{days}", days)
+                self.assertEqual(self.swept(f"task-old{days}"), gone)
+
+    def test_the_mark_of_a_task_made_from_a_watched_one_goes_the_same_way(self):
+        self.answered("task-above", OWNER)
+        self.handed_on("task-above", "task-below")
+        result = self.m.RESULTS_DIR / "task-below.txt"
+        result.write_text("[no-send]\nthe answer for the one who asked")
+        self.drain("task-below", result)
+        self.aged("task-below")
+        self.assertTrue(self.swept("task-below"))
+        self.assertTrue(self.m._is_only_read("task-below"), "its archived file says so")
+
+    def test_a_result_that_comes_after_the_archive_finds_its_mark(self):
+        for n, (days, now, told) in enumerate(((1, OWNER, True), (8, OWNER, True), (1, self.KIM[0], False), (8, self.KIM[0], False))):
+            with self.subTest(days=days, now=now):
+                self.setUp()
+                tid = f"task-later{n}"
+                self.closed(tid, days)
+                self.assertEqual(self.swept(tid), days == 8)
+                self.assertTrue(self.m._is_only_read(tid), "by its mark or by its archived task")
+                self.owned_by(*((OWNER, DM) if told else self.KIM))
+                (self.m.RESULTS_DIR / f"{tid}.txt").write_text(self.SAID)
+                self.m._quarantine_unsent(self.m.RESULTS_DIR / f"{tid}.txt", tid, tid)
+                self.assertEqual(self.mark(tid).exists(), told or days == 1, "noted again for the message it queues")
+                self.assertEqual(self.sent(), [(DM, self.SAID)] if told else [])
+
+    def test_a_mark_goes_last_and_only_once_the_result_is_settled(self):
+        """A task whose archive is there but whose answer never came keeps its mark: were its file lost too, only
+        the mark would still say that the room was watched."""
+        def file_away(tid):
+            home = self.m.TASKS_DIR / "archive" / "2026-12"
+            home.mkdir(parents=True, exist_ok=True)
+            (self.m.TASKS_DIR / f"{tid}.txt").rename(home / f"{tid}.txt")
+        for n, lost in enumerate((False, True)):
+            tid = f"task-order{n}"
+            result = self.answered(tid, OWNER)
+            result.unlink()
+            file_away(tid)
+            self.aged(tid, 400)
+            self.assertFalse(self.swept(tid), "archived, not answered")
+            if lost:
+                self.m._archived_task_file(tid).unlink()
+                self.assertFalse(self.swept(tid), "and its file lost")
+            self.gw.results.clear()
+            result.write_text(self.SAID)
+            self.drain(tid, result)
+            self.assertEqual([r["body"] for r in self.gw.results if r["id"] == tid], ["[no-send]"], "nothing for the room")
+            self.assertEqual(self.sent(), [] if lost else [(DM, self.SAID)])
+            self.aged(tid)
+            self.assertEqual(self.swept(tid), not lost, "settled: gone, unless its archived task is lost")
+        # Even with mark and task file gone afterwards, a later answer to a settled one is not posted.
+        self.m._archived_task_file("task-order0").unlink()
+        result = self.m.RESULTS_DIR / "task-order0.txt"
+        result.write_text("Another secret plan")
+        self.gw.results.clear()
+        for way in (self.drain, self.orphan):
+            if result.exists():
+                way("task-order0", result)
+        self.assertEqual((self.sent(), self.gw.results), ([], []))
+
+    def test_a_mark_stays_while_anything_of_its_task_may_still_be_sent(self):
+        token = self.m.watched_tasks.token
+        folder = self.m.RESULTS_DIR
+        proactive, results = folder / ".outbox-ag2space-proactive/.items", folder / ".outbox/.items"
+        for n, (place, name, text) in enumerate((
+                (folder, "{tid}.txt", "late"), (folder, "{tid}.sending.1", "late"), (folder / self.m.disposal.PIN_DIRNAME, "{tid}.pin", "x"),
+                (folder, "proactive-owner-notice-{token}-b0123456789abcdef.to-ag2space.sending", "x"),
+                (folder, "proactive-about-{tid}--17.to-ag2space.txt", "x"), (folder / "undelivered", "{tid}-1.txt", "x"),
+                (proactive, "proactive-owner-notice-{token}-b0.to-ag2space_1.2.json", '{"status": "QUEUED"}'),
+                (proactive, "proactive-owner-notice-{token}-b0.to-ag2space_1.2.json", '{"status": "PARKED"}'),
+                (results, "{tid}.0123.json", '{"status": "READY"}'), (results, "{tid}.0123.json", "{"))):
+            with self.subTest(name=name, text=text):
+                tid = f"task-stay{n}x"
+                self.closed(tid)
+                path = place / name.format(tid=tid, token=token(tid))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                before = path.read_text() if path.exists() else None
+                path.write_text(text)
+                with mock.patch.object(self.m, "_post_ready_results"), mock.patch.object(self.m, "_post_proactive"):
+                    self.assertFalse(self.swept(tid))
+                    path.unlink()
+                    if before is not None:
+                        path.write_text(before)
+                    self.assertTrue(self.swept(tid), "nothing left to send")
+
+    def test_a_mark_stays_when_its_archived_task_does_not_say_the_same(self):
+        def without(path, word):
+            path.write_text("".join(ln for ln in path.read_text().splitlines(True) if not ln.startswith(word)))
+        for n, hurt in enumerate((Path.unlink, lambda p: p.chmod(0), lambda p: without(p, "watched_for"),
+                                  lambda p: without(p, ("watch_mode", "room_watch", "sender_may_ask")),
+                                  lambda p: p.rename(self.m.TASKS_DIR / p.name),
+                                  lambda p: self.mark(p.stem).write_text("{"),
+                                  lambda p: self.mark(p.stem).write_text('{"watched_for": "@robin:example.org"}'))):
+            with self.subTest(n):
+                tid = f"task-hurt{n}"
+                hurt(self.closed(tid))
+                self.aged(tid)
+                self.assertFalse(self.swept(tid))
+        self.closed("task-flying")
+        self.m._watched_marks_next = 0.0
+        self.m._sweep_watched_marks({"task-flying"})
+        self.assertTrue(self.mark("task-flying").exists(), "still in flight")
+        with mock.patch.object(self.m.os, "listdir", side_effect=PermissionError("results")):
+            self.assertFalse(self.swept("task-flying"))
+        with mock.patch.object(self.m, "_load_held", return_value=None):
+            self.assertFalse(self.swept("task-flying"))
+        self.assertTrue(self.swept("task-flying"))
+
+    def test_a_clean_up_that_fails_stops_nothing(self):
+        self.closed("task-fail")
+        with mock.patch.object(self.m, "_load_held", side_effect=ValueError("torn")):
+            self.assertFalse(self.swept("task-fail"), "and the round goes on")
+        item = self.m.RESULTS_DIR / ".outbox/.items/task-fail.0123.json"       # listed, then gone
+        with mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertFalse(self.m._unsent_item([item], "watched-x", "task-fail"))
+        with mock.patch.object(self.m.os, "utime", side_effect=PermissionError("mark")):
+            self.assertFalse(self.m._mark_watched("task-fail", OWNER), "a mark that cannot be renewed: not queued")
+
+    def test_a_file_another_process_takes_first_is_left_to_it(self):
+        self.answered("task-raced", OWNER).unlink()
+        path = self.m.RESULTS_DIR / (ABOUT % ("task-raced", 1_700_000_000_000))
+        path.write_text(self.SAID)
+        with mock.patch.object(Path, "rename", side_effect=FileNotFoundError):
+            self.assertEqual(self.sent(), [])
+
+    def test_a_task_served_again_keeps_its_mark(self):
+        self.closed("task-again")
+        self.assertTrue(self.m._mark_watched("task-again", self.KIM[0]))
+        self.assertFalse(self.swept("task-again"))
+        self.assertEqual(self.m._marked_for(self.m.watched_tasks.token("task-again")), OWNER, "what was noted first stands")
+
+    def test_many_marks_go_in_portions(self):
+        for n in range(5):
+            self.closed(f"task-many{n}")
+        with mock.patch.object(self.m, "_WATCHED_MARKS_A_SWEEP", 2):
+            left = []
+            for _ in range(4):
+                self.m._sweep_watched_marks(set())
+                left.append(len(list(self.mark("x").parent.iterdir())))
+        self.assertEqual(left, [3, 1, 0, 0])
+
     def handed_on(self, parent, tid):
         """A task made from this one as pool_ask makes it: its own words, and the mark."""
         sys.path.insert(0, str(REPO / "skills" / "worker-pool" / "scripts"))
@@ -861,11 +1027,14 @@ class HostResults(Base):
 
     def test_a_message_the_engine_writes_about_the_task_goes_nowhere(self):
         """One about a task goes to its room or nowhere, and a watched room gets nothing."""
-        for n, (now, start) in enumerate(((OWNER, ""), (self.KIM[0], ""), (OWNER, f"[channel: {ROOM}]\n"))):
+        for n, (now, start, to) in enumerate(((OWNER, "", ""), (self.KIM[0], "", ""), (OWNER, f"[channel: {ROOM}]\n", ""),
+                                              (OWNER, "", "discord"), (OWNER, "[channel: 123456789012345678]\n", ""),
+                                              (OWNER, "[channel: C0123456789]\n", "slack"))):
             with self.subTest(now=now, start=start):
                 self.answered(f"task-about{n}", OWNER).unlink()
                 self.owned_by(now, DM)
                 name = ABOUT % (f"task-about{n}", 1_700_000_000_000 + n)
+                name = name.replace("to-ag2space", f"to-{to}") if to else name
                 self.assertEqual(self.m.about_task(name), f"task-about{n}", "the name an engine gives one")
                 (self.m.RESULTS_DIR / name).write_text(start + self.SAID)
                 self.assertEqual((self.sent(), (self.m.RESULTS_DIR / name).exists()), ([], False))

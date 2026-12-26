@@ -69,6 +69,20 @@ _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
 # writer (older than ARCHIVE_STATUS_STALE_S) from a steady state.
 ARCHIVE_STATUS_REFRESH_S = 300
 ARCHIVE_STATUS_STALE_S = 600
+# Windows cannot open a directory to fsync it; a save there makes the replace itself write through.
+_DIR_FSYNC = os.name != "nt"
+
+
+def _replace_write_through(src: str, dst: str) -> None:
+    """Windows: replace `dst` with `src`, asking not to return until the file is moved on the disk."""
+    import ctypes
+
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    move.restype = ctypes.c_int
+    # MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if not move(src, dst, 0x1 | 0x8):
+        raise ctypes.WinError(ctypes.get_last_error())
 # Ledger fields of a refused projection; a projection that lands clears them.
 REFUSAL_KEYS = ("refused_revision", "refusals", "retry_at", "refused_error", "failed_revision")
 
@@ -213,11 +227,16 @@ class HitlStore:
                 json.dump(payload, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self._path(req.id))
+            if _DIR_FSYNC:
+                os.replace(tmp, self._path(req.id))
+            else:
+                _replace_write_through(tmp, str(self._path(req.id)))
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         # The replace is visible before it is durable; the directory fsync makes it so, or says it could not.
+        if not _DIR_FSYNC:
+            return
         dfd = os.open(str(self.root), os.O_RDONLY)
         try:
             os.fsync(dfd)
