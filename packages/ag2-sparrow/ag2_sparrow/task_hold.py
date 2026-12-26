@@ -498,7 +498,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".act", ".asklock") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".act", ".guide", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
@@ -600,6 +600,32 @@ def write_ask(result_dir: Path, tid: str, record: dict) -> None:
             _replace_at(dfd, _act_name(tid), record)
     finally:
         os.close(dfd)
+
+
+def meet_guide(result_dir: Path, tid: str, digest: str = "") -> None:
+    """Note that the agent met its owner's asking guide on this task, with the hash once it was shown the text. A file of
+    its own: an older version reads the card's record, and knows no card that waits for new words."""
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        with _locked(dfd):
+            _replace_at(dfd, f"{_name(tid)[:-len('.json')]}.guide", {"guide_hash": digest})
+    finally:
+        os.close(dfd)
+
+
+def guide_met(result_dir: Path, tid: str) -> "str | None":
+    """The hash of the guide the agent was shown for the task, "" when it met one and was not shown it, else None."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return None
+    try:
+        note, why = _json_at(dfd, f"{_name(tid)[:-len('.json')]}.guide", _MAX_BYTES)
+    finally:
+        os.close(dfd)
+    if note is None and not why:
+        return None
+    digest = (note or {}).get("guide_hash")
+    return digest if isinstance(digest, str) else ""
 
 
 def drop_ask(result_dir: Path, tid: str) -> None:

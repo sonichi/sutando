@@ -1320,6 +1320,19 @@ class TheCard(World):
         self.blind = True
         self.assertIn(req.NOT_FOUND, self.ask().line)
 
+    def test_an_owner_with_an_asking_guide_gets_no_card_that_no_agent_worded(self):
+        for sender in (OWNER, None):
+            for do in ("remove", "rename", "send"):
+                with self.subTest(do=do, sender=sender):
+                    self.space.guide, self.space.senders = ("Say what it costs.", "sha256:" + "a" * 64), {TID: sender} if sender else {}
+                    got = self.ask(block(do))
+                    self.assertEqual((got.asked, self.space.posted, task_hold.read_ask(self.results, TID)), (False, [], None))
+                    self.assertIn("they have written how they want to be asked, and I can't follow that on this kind of question yet", got.line)
+                    self.assertEqual(len(self.space.asks()), 1)
+                    self.assertIsNone(task_hold.guide_met(self.results, TID), "no turn starts, and no agent saw a guide")
+                self.doCleanups()
+                self.setUp()
+
 
 class WhoMayAsk(World):
     def test_off_unless_the_install_switches_it_on(self):
