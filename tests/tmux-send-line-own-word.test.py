@@ -117,7 +117,7 @@ class OwnWord(OnTmux):
             pane.assertIn(pane.got(), ("", "continue\n"))
         self.each(types, (None, 0.2, 0.4, 0.6, 0.8, 1.0))
 
-    def held_at_key(self, nth, *flags):
+    def held_at_key(self, nth, *flags, line="continue"):
         """The sender, stopped after its look, as its `nth` key is on the way to the server; it goes on at `<dir>/go`."""
         bin_ = self.dir / "bin"
         bin_.mkdir()
@@ -127,7 +127,7 @@ case " $* " in *" if-shell "*) echo x >> {self.dir}/keys
 exec {shutil.which("tmux")} "$@"
 """)
         (bin_ / "tmux").chmod(0o755)
-        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, *flags], text=True,
+        sender = subprocess.Popen(["bash", SENDER, self.SEAT, line, "--socket", self.sock, *flags], text=True,
                                   env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"},
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.until((self.dir / "held").exists)
@@ -152,6 +152,23 @@ exec {shutil.which("tmux")} "$@"
             pane.assertEqual((pane.box(), pane.got()), ("could yo", "continue\n"), pane.said)
         clear, send = (1, ("--clear-own",), "continue"), (2, ("--refuse-if-pending", "--require-stopped"), "")
         self.each(types, [(*key, screen) for key in (clear, send) for screen in ("helpers", "continued")])
+
+    def test_the_same_for_the_line_that_announces_a_task(self):
+        """It has a colon, and many a task's id a tilde."""
+        line = "TASK_FILE: task-a~b~~2.txt"
+        words = "could you look at the oven"
+        self.assertEqual(len(words), len(line))
+
+        def types(pane, case):
+            nth, flags, draft = case
+            pane.pane(draft=draft)
+            sender = pane.held_at_key(nth, *flags, line=line)
+            pane.person(words)
+            (pane.dir / "go").touch()
+            pane.said = sender.communicate(timeout=90)[1]
+            time.sleep(0.5)
+            pane.assertEqual((pane.box(), pane.got()), (words, line + "\n"), pane.said)
+        self.each(types, ((1, ("--clear-own",), line), (2, ("--refuse-if-pending", "--only-while", "true"), "")))
 
     def test_our_word_is_sent_and_removed_where_an_earlier_one_is_in_view(self):
         def alone(pane, case):
