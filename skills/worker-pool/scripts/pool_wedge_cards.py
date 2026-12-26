@@ -12,10 +12,13 @@ a card instead, through the engine's hitl store:
 - a frozen turn: the card offers "Send Escape". Nothing is typed unless the owner
   presses it, and `drive_escapes` re-reads the pane first: a pane that no longer
   shows the same frozen frame is refused and nothing is typed.
+- a session older than the worker's own folders: the card offers "Restart this worker",
+  the one card whose press restarts a session (`drive_restarts`).
 """
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,6 +44,7 @@ import tmux_pane_keys  # noqa: E402
 SOURCE = "pool-wedge"
 ESCAPE_ACTION = "send_escape"
 PROXY_ACTION = "restart_credential_proxy"
+RESTART_ACTION = "restart_worker"
 PROXY_LABEL = "com.sutando.credential-proxy"
 # What src/restart.sh runs for a launchd-supervised proxy; named, never run from here.
 PROXY_REMEDY = f"launchctl kickstart -k gui/$(id -u)/{PROXY_LABEL}"
@@ -146,6 +150,27 @@ def live_owed_tasks(workspace, worker_id) -> list[str]:
     return [t for t in owned if f"{t}.txt" not in ready and find_task_file(tasks, t) is not None]
 
 
+def session_inbox(socket, session, runner=None) -> "str | None":
+    """The inbox this session was started with, from tmux; None when tmux doesn't say, asked twice."""
+    from recovery_actions import session_env
+    return next((v for v in (session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=runner) for _ in range(2)) if v), None)
+
+
+def older_than_its_folders(workspace, worker_id, runner=None) -> "bool | None":
+    """Whether a live session still has another inbox than its worker's own folder; None when it can't be told."""
+    import connections
+    own = connections.worker_dirs(worker_id, Path(workspace))
+    if not own:
+        try:                                    # on the shared folders (again), or a record that can't be read now?
+            connections._read_record(connections.record_path(Path(workspace)))
+        except (connections.ConnectionsError, OSError):
+            return None
+        return False
+    socket, session = sup._open_tmux(workspace, worker_id)
+    inbox = session_inbox(socket, session, runner) if socket else None
+    return None if inbox is None else os.path.realpath(inbox) != os.path.realpath(own[0])
+
+
 def _jump(session):
     from hitl.schema import Action
     return Action(id="open_terminal", kind="open_terminal", label=f"Open terminal ({session})")
@@ -193,6 +218,14 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)
+    elif which == ps.CARD_RESTART:
+        req = choice_request(
+            (f"{seat} (tmux session {session}) has hit its usage limit and owes work, and I can't wake it when the limit "
+             "lifts: its session was started before it got its own folders, so it doesn't see its new inbox. "
+             "A restart fixes that. The work it owes is kept and delivered again. It restarts within five minutes of your press."),
+            [Action(id=RESTART_ACTION, kind="confirmation", label="Restart this worker"), _jump(session)],
+            f"{SOURCE}:{session}:restart", subject, runtime=runtime, title=f"{seat} · needs a restart",
+            device=device, kind="confirmation", turn_on_action=False)
     elif which in (ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
         background = which == ps.CARD_BACKGROUND
         if pane != ps.PANE_IDLE and not (background and pane == ps.PANE_BACKGROUND):
@@ -311,6 +344,30 @@ def drive_escapes(workspace, *, runner=subprocess.run, manager=None) -> dict:
     return out
 
 
+def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None) -> dict:
+    """Restart each worker whose card was pressed, by the owner's own `retry` (owed work kept; it tells him a failure).
+    One that has its own inbox by now is left alone."""
+    from hitl.schema import STATUS_IN_PROGRESS
+    manager = manager or manager_for(workspace)
+    out = {}
+    for r in manager.active():
+        subj = r.subject or {}
+        if (subj.get("source") != SOURCE or subj.get("wedge") != ps.CARD_RESTART
+                or r.status != STATUS_IN_PROGRESS or r.chosen_action != RESTART_ACTION):
+            continue
+        w = subj.get("worker_id")
+        old = older_than_its_folders(workspace, w, runner)
+        if old is None:
+            continue                            # tmux does not answer now: the next sweep decides
+        if old:
+            dispatch = dispatch or _sibling("pool_manage").dispatch_retry
+            out[r.id] = dispatch(workspace, repo, w).get("result")
+        else:
+            out[r.id] = "not-needed"
+        (manager.expire if out[r.id] == "failed" else manager.resolve)(r.id)
+    return out
+
+
 def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observations=None, recovered=None,
                     runner=None) -> list:
     """Close the pending cards of seats that are no longer wedged, and of seats still
@@ -326,6 +383,12 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
     for r in manager.active():
         subj = r.subject or {}
         w = subj.get("worker_id")
+        if subj.get("source") == SOURCE and subj.get("wedge") == ps.CARD_RESTART:
+            # Its pane says nothing about it: it closes once the session has the worker's own inbox, however it got there.
+            if r.status != STATUS_IN_PROGRESS and older_than_its_folders(workspace, w, runner) is False:
+                manager.resolve(r.id)
+                closed.append(r.id)
+            continue
         if subj.get("wedge") == ps.CARD_HUMAN and observations is not None:
             o = observations.get(w, {})
             if (o.get("paused") or o.get("session_alive") is not True

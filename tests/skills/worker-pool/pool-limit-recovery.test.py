@@ -384,7 +384,102 @@ class RecoveryLine(OnTmux):
         for name, value in env.items():
             subprocess.run(["tmux", "-S", self.sock, "set-environment", "-t", self.SEAT, name, value], check=True)
 
+    def worker(self):
+        """(workspace, id) of a worker at its limit that owes work, on the shared folders."""
+        import pool_ask
+        import spawn_worker as spawn
+        self.pane(limit=True)
+        ws, wid = self.dir / "ws", sup.wi.new_worker_id()
+        sup.wi.create_worker(ws, runtime="claude", cwd=str(ws), host="fixture",
+                             session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
+        sup.pr.register_worker(ws, wid, "fixture-worker")
+        self.started(spawn.inbox_env(ws, wid))
+        pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
+        return ws, wid
+
+    def test_the_owner_gets_a_card_at_the_first_try_and_its_press_restarts_the_worker_once(self):
+        import pool_remedy as remedy
+        import spawn_worker as spawn
+        from hitl.schema import ActionReply
+        wc = remedy.wc
+        ws, wid = self.worker()
+        self.own_folders(ws, wid)
+        asked = []
+
+        def dispatch(_ws, _repo, worker):
+            asked.append(worker)
+            return {"result": "dispatched"}
+        with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                patch.object(remedy.sup, "work_outstanding", return_value=True):
+            for _ in range(2):
+                out = remedy.apply(ws, REPO, {wid: ps.RETRY_LIMIT})["rearms"][wid]
+                self.assertEqual((out["outcome"], out["card"]), ("restart-needed", "carded"))
+            card, = wc.manager_for(ws).active()
+            self.assertIn("started before it got its own folders", card.message)
+            self.assertEqual([a.label for a in card.actions][0], "Restart this worker")
+            self.assertEqual(wc.resolve_cleared(ws, {wid}), [], "its pane says nothing about it")
+            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({}, []), "not without a press")
+            press = lambda: wc.manager_for(ws).apply_action(ActionReply(
+                hitl_id=card.id, expected_revision=card.revision, action_id=wc.RESTART_ACTION, guard=card.guard))
+            press()
+            with patch.object(wc, "session_inbox", return_value=None):
+                self.assertEqual(wc.drive_restarts(ws, REPO, dispatch=dispatch), {}, "tmux does not answer: the next sweep decides")
+            self.assertEqual(wc.drive_restarts(ws, REPO, dispatch=dispatch), {card.id: "dispatched"})
+            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({}, [wid]), "once")
+            # A new card, and the worker is restarted some other way before the press is seen.
+            remedy.apply(ws, REPO, {wid: ps.RETRY_LIMIT})
+            card, = wc.manager_for(ws).active()
+            press()
+            self.started(spawn.inbox_env(ws, wid))
+            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({card.id: "not-needed"}, [wid]))
+
+    def test_the_card_goes_once_the_session_has_the_right_inbox_again(self):
+        import connections as C
+        import pool_remedy as remedy
+        import spawn_worker as spawn
+        for way in ("restarted", "switched back"):
+            with self.subTest(way):
+                ws, wid = self.worker()
+                self.own_folders(ws, wid)
+                with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                        patch.object(remedy.sup, "work_outstanding", return_value=True):
+                    remedy.apply(ws, REPO, {wid: ps.RETRY_LIMIT})
+                    card, = remedy.wc.manager_for(ws).active()
+                    record = C.record_path(ws).read_text()
+                    C.record_path(ws).write_text("{broken")
+                    self.assertEqual(remedy.wc.resolve_cleared(ws, {wid}), [], "a record that can't be read says nothing")
+                    C.record_path(ws).write_text(record if way == "restarted" else record.replace(', "dirs": "own"', ""))
+                    if way == "restarted":
+                        self.started(spawn.inbox_env(ws, wid))
+                    self.assertEqual(remedy.wc.resolve_cleared(ws, set()), [card.id])
+
+    def test_a_healthy_worker_whose_record_could_not_be_read_for_a_moment_is_woken(self):
+        import connections as C
+        import pool_ask
+        import pool_remedy as remedy
+        import spawn_worker as spawn
+        ws, wid = self.worker()
+        self.own_folders(ws, wid)
+        self.started(spawn.inbox_env(ws, wid))
+        real, blind = C._read_record, [True]
+        written = pool_ask.ask
+
+        def ask(*a, **k):
+            blind.clear()
+            return written(*a, **k)
+
+        def read(path):
+            if blind:
+                raise OSError("busy")
+            return real(path)
+        with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
+                patch.object(remedy.sup, "work_outstanding", return_value=True), \
+                patch.object(C, "_read_record", read), patch.object(pool_ask, "ask", ask):
+            result = remedy.retry_limit(ws, REPO, wid)
+        self.assertEqual((result["outcome"], self.got()), ("rearm-sent", f"TASK_FILE: $SUTANDO_TASKS_DIR/{result['task_id']}.txt\n"))
+
     def test_a_worker_switched_while_its_task_is_written_gets_no_line(self):
+        import spawn_worker as spawn
         import pool_remedy as remedy
         import pool_ask
         self.pane(limit=True)
@@ -393,6 +488,7 @@ class RecoveryLine(OnTmux):
         sup.wi.create_worker(ws, runtime="claude", cwd=str(ws), host="fixture",
                              session_id="11111111-1111-4111-8111-111111111111", worker_id=wid)
         sup.pr.register_worker(ws, wid, "fixture-worker")
+        self.started(spawn.inbox_env(ws, wid))
         real = pool_ask.ask
 
         def switched(*a, **k):
@@ -408,7 +504,8 @@ class RecoveryLine(OnTmux):
         import spawn_worker as spawn
         import pool_remedy as remedy
         import pool_ask
-        for started, why in ((True, "started before the worker got its own folders"), (False, "could not be read")):
+        for started, why, outcome in ((True, "started before the worker got its own folders", "restart-needed"),
+                                      (False, "did not say which inbox", "inbox-unread")):
             with self.subTest(why):
                 self.pane(limit=True)
                 ws = self.dir / "ws"
@@ -427,7 +524,7 @@ class RecoveryLine(OnTmux):
                     results = [remedy.retry_limit(ws, REPO, wid) for _ in range(3)]
                 result = results[-1]
                 self.assertEqual(waiting(), before, "no recovery task piles up")
-                self.assertEqual({r["outcome"] for r in results}, {"restart-needed"}, results)
+                self.assertEqual({r["outcome"] for r in results}, {outcome}, results)
                 self.assertIn(why, result["why"])
                 self.assertEqual((self.box(), self.got("enters")), ("", ""))
 
