@@ -379,7 +379,8 @@ class ShownWeek(unittest.TestCase):
         rec = qr.record_with_rate_limit(self._stored(), T0 - 300)
         rec = qr.record_from_usage_report(rec, _week(36), T0, 1800)
         shown = qs.project(rec, now=T0 + 600, shown=True)
-        self.assertEqual((shown["seven_day"]["used_pct"], shown["limit_state"], shown["resumes_at"]), (99.0, "rejected", int(WEEK)))
+        self.assertEqual((shown["seven_day"]["used_pct"], shown["limit_state"]), (99.0, "rejected"))
+        self.assertEqual(shown["resumes_at"], int(T0 + 3600), "the time the switch goes by: the report freed the week part")
         self.assertEqual(shown, qs.project(rec, now=T0 + 600))
 
     def test_a_report_that_is_old_stale_without_a_reset_or_not_newer_is_not_shown(self):
@@ -452,6 +453,24 @@ class ShownWeek(unittest.TestCase):
                 mock.patch.object(qs, "project", return_value=None) as project:
             qs.read(Path("/nonexistent"), now=T0)
         self.assertTrue(project.call_args.kwargs.get("shown"))
+
+
+class HoldEnd(unittest.TestCase):
+    def test_the_week_is_held_when_either_figure_is_above_the_ceiling_and_names_a_reset_ahead(self):
+        L, WK = T0, T0 + 5 * 86400
+        for name, week, fresh, want in (
+                ("stored 97 with no reset, fresher 96 with one", {"used_pct": 97.0, "resets_at": None}, {"used_pct": 96.0, "resets_at": WK}, WK),
+                ("stored 96 with one, fresher 97 with none", {"used_pct": 96.0, "resets_at": WK}, {"used_pct": 97.0, "resets_at": None}, WK),
+                ("stored 97 passed, fresher 96 ahead", {"used_pct": 97.0, "resets_at": L - 5}, {"used_pct": 96.0, "resets_at": WK}, WK),
+                ("both above, the later reset", {"used_pct": 97.0, "resets_at": WK - 86400}, {"used_pct": 96.0, "resets_at": WK}, WK),
+                ("neither above 95", {"used_pct": 90.0, "resets_at": WK}, {"used_pct": 95.0, "resets_at": WK}, L + 18000),
+                ("none has a reset ahead", {"used_pct": 97.0, "resets_at": None}, {"used_pct": 96.0, "resets_at": L - 5}, L + 18000)):
+            with self.subTest(name):
+                figs = {"five": None, "week": dict(week, at=L - 600), "fresh": fresh}
+                self.assertEqual(qs.hold_end(L, figs, None, L + 60, 95.0, 18000.0)[0], WK if want == WK else want)
+
+    def test_no_record_holds_for_the_floor_from_the_limit(self):
+        self.assertEqual(qs.hold_end(T0, qs.figures_at(None, T0), None, T0 + 60, 95.0, 18000.0), (T0 + 18000, True))
 
 
 class Projection(unittest.TestCase):

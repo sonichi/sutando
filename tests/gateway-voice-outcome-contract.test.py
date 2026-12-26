@@ -41,7 +41,7 @@ if str(_PKG) not in sys.path:
 sys.path.insert(0, str(_TESTS))
 
 from _helpers.gateway_relay import Bridges, Relay  # noqa: E402
-from ag2_sparrow import outbox, remote_gateway_bridge as gw  # noqa: E402
+from ag2_sparrow import dedup_recovery, outbox, remote_gateway_bridge as gw  # noqa: E402
 
 CONTRACT = ["voice-outcome-v1"]
 OWNER = "@owner:ag2.space"
@@ -53,8 +53,7 @@ SKIP = "task-skip0000000000000"
 EMPTY_HOLDER = "task-0e5d1c2b3a4f5e6d7c"
 SIGNAL = {"v": 1, "cid": "cid-1", "route_attempt": 1,
           "source_root": "$root:ag2.space", "source_room": ROOM}
-UNVERIFIED = ("⚠️ The holder's delivery destination or sender could not be verified. "
-              "This question needs a direct answer.")
+UNVERIFIED = dedup_recovery.NOT_CONFIRMED
 
 # Every per-instance ledger the drain reads, named as the bridge names it.
 _LEDGERS = {"INFLIGHT_FILE": "remote-task-inflight", "TASK_ROOMS_FILE": "remote-task-rooms",
