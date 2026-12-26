@@ -421,9 +421,12 @@ The vault has **one writer transaction**, `vault_intercept.writer_lock`: two cro
 re-entrant within the thread that holds them and always taken in this order: `writer.lock` beside the
 canonical manifest (`state/secret-vault/`), the only one older versions take, then the Mac user's
 `~/.sutando-secret-vault/writer.lock`, because the Keychain is one per user and a workspace is not. An
-older version is kept out in its own workspace only, until it is updated. Every vault write runs inside it, Keychain and manifest alike: `set_vault_key`,
-`delete_vault_key`, chat interception (`vault set` in a message) and the secret-vault CLI all reach
-the same locked writer. Before it stops the bridge, `update_token` probes the lock, waiting at
+older version is kept out in its own workspace only, until it is updated. Every vault write runs
+inside it, Keychain and manifest alike: `set_vault_key`, `delete_vault_key`, chat interception
+(`vault set` in a message) and the secret-vault CLI all reach the same locked writer. **The one
+exception** is `src/claude_setup_token.py enroll`: `security` itself asks for that token on the
+terminal, and a lock held while a person pastes would block every other writer. (Its `remove` takes
+the lock.) Before it stops the bridge, `update_token` probes the lock, waiting at
 most 2 s so a chat interception's brief write is absorbed: a lock still held after that refuses the
 update with `vault_busy` and the bridge is never stopped. The probe is released before the stop, because a stopping bridge may be finishing its own
 vault write. After the stop it takes the lock again (bounded, below) and holds it from the
@@ -438,10 +441,12 @@ The tradeoff is that vault writes are serialized: every other vault writer waits
 of an `update_token` transaction (about 7 s in the live receipt). Both waits are bounded, so a
 hung Keychain prompt cannot block every vault writer on the host: a writer that cannot take the
 lock within `_WRITER_LOCK_WAIT_S` fails with `vault_busy` and writes nothing, and a `security`
-store or delete that gives no answer within 15 s is killed and the key is read back (5 s), so
-the manifest follows what the Keychain holds: a write that took effect anyway is kept (a store
-registered, a delete dropped) and succeeds; one that did not fails with `vault_keychain_timeout`,
-nothing changed; a read-back that also fails is `vault_keychain_state_unknown`, the manifest
+store or delete that gives no answer within 15 s is killed. The key is read back (5 s) after
+**every** store or delete, whatever `security` answered: neither a failed exit nor exit 0 counts as
+proof. So the manifest follows what the Keychain holds: a write that took effect is kept (a store
+registered, a delete dropped) and succeeds; one that did not fails with `vault_not_written`
+(`vault_keychain_timeout` when `security` gave no answer),
+nothing changed; a read-back that fails is `vault_keychain_state_unknown`, the manifest
 unchanged (a delete's entry is kept, so no secret is stranded; an `add` that saw it also deletes
 the key it may have stored). The lock is released either way. `_WRITER_LOCK_WAIT_S` (95 s) is
 derived from those bounds to exceed the longest legitimate hold, an `update_token` that stores,
@@ -460,22 +465,28 @@ with `vault_changed` and writes nothing. An entry with no id or no fingerprint i
 again. `set_vault_key` still replaces whatever is there; its result's `overtook` (and the chat and CLI
 replies) say when another write of the key in this workspace landed while it waited.
 
-**A `vault set` typed in a chat only creates.** Every bridge calls the one `intercept_vault_commands`, which
-refuses a name the Keychain already holds and a name a service writes (`src/vault_reserved.py`: fixed names,
-prefixes, and every `token_ref` in this record), changes nothing, and names the local command
-(`skills/secret-vault/secret-vault.py set KEY`). That command, settings and the services still replace.
+**A `vault set` typed in a chat only creates.** Every bridge calls the one `intercept_vault_commands`. It
+refuses a name the Keychain already holds, a name a service writes (`src/vault_reserved.py`: fixed names,
+families, and every `token_ref` in this record) and a name the local command could not change or delete
+(both use one rule: letters, digits and underscores, not starting with a digit). The item is written
+without the replace flag, so the Keychain itself refuses one that appeared after the check. Nothing is
+changed, and the answer names the local command (`skills/secret-vault/secret-vault.py set KEY`); that
+command, settings and the services still replace. An outcome that is not certain is said as that, with
+`secret-vault.py check KEY`, which says whether an item is there and never shows it.
 
 **The value travels on stdin**, as one `security -i` line (`src/keychain_stdin.py`), never as an argument.
 That line holds 4,000 bytes: about 3.9 KB of printable ASCII, or about 1.9 KB of anything with a newline,
 tab or non-ASCII character, which goes as hex. A longer value is refused with `vault_value_refused` and its
-sizes; there is no fallback to an argument.
+sizes; there is no fallback to an argument. Such a value **reads back as hex**, not as typed: that is
+how `security` prints one, and `get_vault_key`, the CLI's `get` and `env`, and `src/vault-secret.ts` pass
+it on. A reader that needs it must decode it; a key or token in plain ASCII is not affected.
 
-The lock lives beside the manifest of the **configured** workspace (`resolve_workspace`), not
+The first lock lives beside the manifest of the **configured** workspace (`resolve_workspace`), not
 the `workspace=` a `connections` call is given: the record and the vault lock can sit in different
-workspaces. Keychain items are per host and per key, not per workspace, so two checkouts on one
-host with different workspaces share the same `AG2_REMOTE_TOKEN_<INST>` items under two different
-locks, and their writes to the same key are not serialized against each other. Give each
-checkout's rows distinct instance names, or point both at one workspace.
+workspaces. Keychain items are per user and per key, not per workspace, so two checkouts of one user
+with different workspaces share the same `AG2_REMOTE_TOKEN_<INST>` items. The per-user lock serializes
+their writes, but the later one still replaces the other's value. Give each checkout's rows distinct
+instance names, or point both at one workspace.
 
 The restore is still a compare-and-swap on the stored value: the previous secret is written back
 only when a read shows exactly the new code this update wrote, then read back again. Read back

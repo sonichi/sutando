@@ -42,6 +42,21 @@ class TestReportFeedbackRedaction(unittest.TestCase):
         # Empty/falsy input returns unchanged without touching the regexes.
         self.assertEqual(report_feedback._redact(""), "")
 
+    def test_a_log_line_that_carries_the_vault_command_is_dropped_whole(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            (logs / "made-up-bridge.log").write_text(
+                "started\n  @someone: vault set KEY [vault: ignored] zqone zqtwo\nVAULT  SET MY KEY zqthree\n"
+                "  [msg] vault set KEY \u201czqfour zqfive\nstopped\n")
+            text, names = report_feedback.logs_excerpt(Path(tmp))
+        self.assertEqual(names, ["made-up-bridge.log"])
+        self.assertNotIn("zq", text)
+        self.assertEqual(text.count("<line removed: vault command>"), 3)
+        self.assertIn("started\n", text)
+        self.assertIn("stopped", text)
+
     def test_redacts_slack_app_token(self):
         token = "xapp-" + "1-" + "A" * 12 + "-" + "B" * 12 + "-" + "C" * 20
         redacted = report_feedback._redact(f"slack app token {token}")

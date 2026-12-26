@@ -187,7 +187,7 @@ class ReplaceIf(Box):
         save_id = vault.set_vault_key(KEY, "one").save_id
         path = fake_security.item(self.store, "sutando", KEY)
         path.write_text("by hand")
-        self.refused(save_id, words="does not know of")
+        self.refused(save_id, words="no longer holds")
         path.unlink()
         self.refused(save_id)
 
@@ -212,10 +212,35 @@ class ReplaceIf(Box):
             with self.assertRaises(ValueError):
                 vault.replace_if(name, save_id, value)
 
+    def test_deleted_and_saved_again_with_the_same_value_is_another_save(self):
+        save_id = vault.set_vault_key(KEY, "one").save_id
+        vault.delete_vault_key(KEY)
+        again = vault.set_vault_key(KEY, "one").save_id
+        self.refused(save_id, words="saved again")
+        vault.replace_if(KEY, again, "two")
+
+    def test_a_save_replaces_a_damaged_fingerprint_key(self):
+        fp_key = fake_security.item(self.store, "sutando-vault-index", "fingerprint-key")
+        for damaged in ("not a key", "", "ab" * 31):
+            vault.set_vault_key(KEY, "one")
+            fp_key.write_text(damaged)
+            self.refused(vault.vault_save_id(KEY), words="until it is saved once more")
+            save_id = vault.set_vault_key(KEY, "one").save_id
+            self.assertRegex(fp_key.read_text(), r"^[0-9a-f]{64}$")
+            vault.replace_if(KEY, save_id, "two")
+            self.assertEqual(self.held(), "two")
+
+    def test_a_lost_fingerprint_key_blames_no_writer(self):
+        save_id = vault.set_vault_key(KEY, "one").save_id
+        fake_security.item(self.store, "sutando-vault-index", "fingerprint-key").unlink()
+        vault.set_vault_key("OTHER", "x")  # makes a new key
+        self.refused(save_id, words="cannot be compared with what its last save wrote, until it is saved once more")
+        vault.replace_if(KEY, vault.set_vault_key(KEY, "one").save_id, "two")
+
     def test_another_installs_save_is_seen_through_the_keychain(self):
         save_id = vault.set_vault_key(KEY, "one").save_id
         self.assertEqual(self.finish(self.child("typed", "theirs", ws="ws-b")), "typed alone")
-        self.refused(save_id, words="does not know of")
+        self.refused(save_id, words="no longer holds")
         self.assertEqual(self.held(), "theirs")
 
     def test_a_save_stands_when_the_fingerprint_key_cannot_be_read_and_is_then_not_replaceable(self):
@@ -248,6 +273,15 @@ class NoAnswer(Box):
         self.assertEqual(self.index.read_bytes(), index)
         self.assertEqual(getattr(vault._WRITER, "depth", 0), 0)
 
+    def test_a_lock_that_stays_busy_writes_nothing(self):
+        holder = subprocess.Popen([sys.executable, "-c", OLD_WRITER, str(REPO / "src"), str(self.index), "OLD_KEY", "30", "1"],
+                                  stdout=subprocess.PIPE, text=True, env=isolated_child_env(**self.env))
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        with patch.object(vault, "_WRITER_LOCK_WAIT_S", 0.3):
+            self.fails("vault_busy")
+        self.assertEqual(self.held(), "one")
+
     def test_an_unreadable_keychain_is_no_change_and_nothing_written(self):
         self.fault("hang-find")
         self.fails("vault_keychain_unreadable")
@@ -277,13 +311,47 @@ class NoAnswer(Box):
         with patch.object(vault, "_lookup", lookup):
             self.fails("vault_keychain_state_unknown")
         self.assertEqual(self.held(), "s3cret-two", "it had landed")
-        self.refused(self.save_id, words="does not know of")
+        self.refused(self.save_id, words="no longer holds")
 
-    def test_a_refused_write_leaves_the_save_replaceable(self):
-        self.fault("fail-add")
-        self.fails("vault")
-        (self.store / "fail-add").unlink()
+    def test_a_write_the_store_refused_says_not_written_whatever_the_exit_status(self):
+        for faults in (("fail-add",), ("fail-add", "exit-0")):
+            self.fault(*faults)
+            self.fails("vault_not_written")
+            self.assertEqual(self.held(), "one", faults)
+            for name in faults:
+                (self.store / name).unlink()
         vault.replace_if(KEY, self.save_id, "two")
+
+    def test_an_error_after_the_write_landed_is_a_replacement(self):
+        self.fault("fail-add", "commits")
+        self.assertEqual(vault.replace_if(KEY, self.save_id, "two"), vault.vault_save_id(KEY))
+        self.assertEqual(self.held(), "two")
+
+    def test_no_read_back_is_unknown_whatever_the_exit_status(self):
+        for faults in ((), ("fail-add",), ("fail-add", "commits")):
+            self.fault("hang-find-after-add", *faults)
+            self.fails("vault_keychain_state_unknown")
+            for name in ("hang-find-after-add", "hang-find", *faults):
+                (self.store / name).unlink()
+            self.save_id = vault.set_vault_key(KEY, "one").save_id
+
+    def test_the_command_at_the_computer_says_the_same(self):
+        for faults, code, says in ((("fail-add", "commits"), 0, "stored 'PAGE_KEY'"), (("fail-add", "exit-0"), 1, "vault_not_written"),
+                                   (("fail-add",), 1, "vault_not_written"), (("hang-find-after-add",), 1, "vault_keychain_state_unknown")):
+            vault.set_vault_key(KEY, "one")
+            self.fault(*faults)
+            done = subprocess.run([sys.executable, str(REPO / "skills" / "secret-vault" / "secret-vault.py"), "set", KEY],
+                                  input="s3cret-two", capture_output=True, text=True, env=isolated_child_env(**self.env))
+            for name in {*faults, "hang-find"} & {p.name for p in self.store.iterdir()}:
+                (self.store / name).unlink()
+            self.assertEqual(done.returncode, code, (faults, done.stderr))
+            self.assertIn(says, done.stdout + done.stderr)
+            self.assertNotIn("s3cret", done.stdout + done.stderr)
+
+    def test_a_delete_that_did_not_happen_keeps_the_entry(self):
+        with patch.object(vault, "_lookup", return_value="one"), self.assertRaises(vault.NotWritten):
+            vault.delete_vault_key(KEY)
+        self.assertIn(KEY, vault.list_vault_keys())
 
     def test_an_index_that_cannot_be_written_says_the_keychain_holds_the_new_value(self):
         with patch.object(vault, "_register_key", side_effect=OSError("disk")):
@@ -292,7 +360,8 @@ class NoAnswer(Box):
         self.refused(self.save_id)
         with patch.object(vault, "_register_key", side_effect=OSError("disk")):
             result = vault.intercept_vault_commands('vault set FROM_CHAT "s3cret-chat"')
-        self.assertEqual((result.failed, "s3cret-chat" in result.text), (["FROM_CHAT"], False), "the chat path redacts it")
+        self.assertEqual((result.stored, "s3cret-chat" in result.text), (["FROM_CHAT"], False), "the chat path redacts it")
+        self.assertIn("not listed", result.text)
 
     def test_a_security_that_cannot_be_run_writes_nothing(self):
         (self.box / "bin" / "security").unlink()
@@ -322,16 +391,16 @@ class TwoProcesses(Box):
     def test_a_chat_command_beside_a_replace_never_overwrites_it(self):
         typed, page = self.pair("chat")
         self.assertTrue(self.finish(page).startswith("replaced "))
-        self.assertIn("already exists", self.finish(typed))
+        self.assertIn("exists already", self.finish(typed))
         self.assertEqual(self.held(), "page value")
 
     def test_two_chat_commands_creating_one_name_make_exactly_one(self):
-        for n in range(4):
-            both = {value: self.child("chat", value, key=f"NEW_{n}") for value in ("a", "b")}
+        for name in ("NEW_A", "NEW_B", "NEW_C", "NEW_D"):
+            both = {value: self.child("chat", value, key=name) for value in ("a", "b")}
             for p in both.values():
                 self.go(p)
             stored = [value for value, p in both.items() if "[STORED-IN-KEYCHAIN]" in self.answer(p)]
-            self.assertEqual(stored, [self.held(f"NEW_{n}")])
+            self.assertEqual(stored, [self.held(name)])
 
     def test_released_together_exactly_one_is_told_whichever_comes_first(self):
         for _ in range(6):
@@ -385,7 +454,7 @@ class TwoProcesses(Box):
         self.assertEqual((self.held(), vault.vault_save_id(KEY)), ("page value", save_id), "written, not recorded")
         with vault.writer_lock(0):
             pass
-        self.refused(save_id, words="does not know of")
+        self.refused(save_id, words="no longer holds")
         again = vault.set_vault_key(KEY, "typed value").save_id
         vault.replace_if(KEY, again, "next")
         self.assertEqual(self.held(), "next")
@@ -491,13 +560,35 @@ class OnStdin(Box):
         vault.set_vault_key(KEY, "x" * 3900)
         self.assertEqual(self.held(), "x" * 3900)
 
+    def test_the_line_holds_exactly_4000_bytes(self):
+        from keychain_stdin import LINE_MAX, add_line
+        room = LINE_MAX - len(add_line(KEY, "sutando", ""))
+        accented = (LINE_MAX - len(add_line(KEY, "sutando", "")) + len('-w ""') - len("-X ")) // 4
+        self.assertEqual(LINE_MAX, 4000)
+        save_id = vault.set_vault_key(KEY, "one").save_id
+        for fits, over in (("x" * room, "x" * (room + 1)), ("x" * (room - 2) + '"', "x" * (room - 1) + '"'),
+                           ("\u00e9" * accented, "\u00e9" * (accented + 1))):
+            if fits.isascii():
+                self.assertEqual(len(add_line(KEY, "sutando", fits).encode()), 4000)
+            save_id = vault.replace_if(KEY, save_id, fits)
+            self.assertEqual(self.held(), fits)
+            for attempt in (lambda: vault.set_vault_key(KEY, over), lambda: vault.replace_if(KEY, save_id, over)):
+                with self.assertRaises(vault.ValueRefused):
+                    attempt()
+            self.assertEqual((self.held(), vault.vault_save_id(KEY)), (fits, save_id))
+
+    def test_a_line_break_or_an_accent_comes_back_as_hex(self):
+        for value in ("line\nbreak", "h\u00e9llo"):
+            vault.set_vault_key(KEY, value)
+            self.assertEqual(vault.get_vault_key(KEY), value.encode("utf-8").hex(), "as docs/connections.md says")
+
     def test_a_chat_command_refused_for_its_value_is_redacted_and_told_why(self):
         result = vault.intercept_vault_commands(f'vault set {KEY} "{"x" * 4600}"')
         self.assertEqual((result.stored, result.failed), ([], [KEY]))
         self.assertIn("[VAULT-STORE-FAILED]", result.text)
         self.assertIn("too large to write safely (it is 4.6 KB", result.text)
         self.assertNotIn("xxx", result.text)
-        self.assertEqual(vault.intercept_vault_commands("vault set K\"Q 'v v'").failed, ['K"Q'])
+        self.assertEqual(vault.intercept_vault_commands("vault set K\"Q 'v v'").failed, ["[name]"])
 
 
 if __name__ == "__main__":

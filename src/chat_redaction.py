@@ -24,8 +24,14 @@ from __future__ import annotations
 
 # Eager, not lazy: the reader picks its redactor once and degrades if this module
 # will not import — a lazy import defers that past the ladder built to catch it.
-from chat_secret_filter import filter_chat_secrets
+from chat_secret_filter import ChatSecretFilterResult, filter_chat_secrets
 from vault_intercept import redact_vault_commands
+
+
+def clean_chat_copy(text: str) -> ChatSecretFilterResult:
+    """`redact_chat_body` with the secret types found: for a copy of a message (a quote, its history, a
+    preview), where a vault command is only ever removed, never stored."""
+    return filter_chat_secrets(redact_vault_commands(text))
 
 
 def redact_chat_body(text: str) -> str:
@@ -39,4 +45,4 @@ def redact_chat_body(text: str) -> str:
 
     Both orders agree when only one filter matches, so this is strictly better.
     """
-    return filter_chat_secrets(redact_vault_commands(text)).text
+    return clean_chat_copy(text).text

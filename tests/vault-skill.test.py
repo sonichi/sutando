@@ -182,7 +182,7 @@ class TestStoreRegistersKey(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_successful_store_calls_register(self):
-        mock_result = MagicMock(returncode=0, stdout=b"", stderr=b"")
+        mock_result = MagicMock(returncode=0, stdout=b"bar\n", stderr=b"")
         with patch("subprocess.run", return_value=mock_result), \
              patch.object(vault_intercept, "_register_key") as mock_reg:
             vault_intercept._store_in_keychain("FOO", "bar")

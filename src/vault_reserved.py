@@ -10,8 +10,8 @@ import re
 from pathlib import Path
 
 # The gateway's own token under each of its names, then the per-server, per-agent and per-account families.
-_RESERVED = re.compile(r"(?:GATEWAY|RELAY|REMOTE_TASK|AG2_REMOTE)_TOKEN"
-                       r"|(?:AG2_(?:REMOTE_TOKEN|RELAY_TOKEN|RELAY_URL|PROVISION_CLAIM)|CLAUDE_CODE_OAUTH_TOKEN)_.*",
+_RESERVED = re.compile(r"(?:GATEWAY|RELAY|REMOTE_TASK|AG2_REMOTE|AG2_CLOUD)_TOKEN"
+                       r"|(?:AG2_(?:REMOTE_TOKEN|RELAY_TOKEN|RELAY_URL|PROVISION_CLAIM|CLOUD_TOKEN)|CLAUDE_CODE_OAUTH_TOKEN)_.*",
                        re.IGNORECASE | re.DOTALL)
 
 

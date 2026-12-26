@@ -1,25 +1,197 @@
-"""Pure, dependency-free `vault set KEY VALUE` grammar — regex + redact-only.
+"""Pure `vault set KEY VALUE` grammar: finds each command, reads its value, or redacts it.
 
-Canonical source for `vault_intercept.py` and the vendored ag2-sparrow copy; no imports beyond `re`.
+Canonical source for `vault_intercept.py` and the vendored ag2-sparrow copy; standard library only.
+
+A command is accepted in two forms, each filling its line to the end: `vault set KEY word`, and
+`vault set KEY "text"` with any kind of quotes, where the text may run over lines. In any other form it
+cannot be told where the value ends, so the command has no value and everything after it goes, to the end
+of the message. Only a sentence that mentions the command is left alone (`_is_mention`).
 """
 from __future__ import annotations
 
 import re
+import unicodedata
+from typing import Callable, NamedTuple, Optional
 
-# Separator is whitespace or `=`; KEY stops at the first space/`=` so `=` isn't swallowed. Unquoted
-# value is lazy with an optional trailing-punctuation lookahead so `.,!?;` isn't captured into the secret.
-VAULT_SET_RE = re.compile(
-    r'\bvault\s+set\s+([^\s=]+)(?:\s*=\s*|\s+)(?:"([^"]*)"|\'([^\']*)\'|`([^`]*)`|(\S+?))'
-    r'(?=[.,!?;]?(?:\s|$))',
-    re.IGNORECASE,
-)
+COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
+NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
+STORED = "[STORED-IN-KEYCHAIN]"
+CHECK = "`python3 skills/secret-vault/secret-vault.py check KEY`"
+NOT_LISTED = ("[vault: it is stored, but the list of names could not be written, so it is not listed. AGENT: tell the owner "
+              f"both, and that at the computer {CHECK} says whether it is there, without showing it]")
+UNCERTAIN = ("[VAULT-STATE-UNKNOWN] [vault: the value may be in the Keychain: the store gave no answer that tells. AGENT: say "
+             f"exactly that, not that it failed, and that at the computer {CHECK} says whether it is there, without showing it]")
+_LEFT = f"AGENT: say so in one plain sentence, and that a secret is replaced at the computer with {COMPUTER}; never ask for the value here]"
+EXISTS = f"[VAULT-NOT-STORED] [vault: a secret of this name exists already and was left as it was. {_LEFT}"
+RESERVED = f"[VAULT-NOT-STORED] [vault: this name is reserved for a secret Sutando itself keeps. {_LEFT}"
+NOT_A_NAME = ("[VAULT-NOT-STORED] [vault: nothing was stored, because a name is made of the letters A to Z, digits and "
+              "underscores, and does not start with a digit. AGENT: tell the owner this rule]")
+EMPTY = "[VAULT-EMPTY-VALUE]"
+FAILED = "[VAULT-STORE-FAILED]"
+OVERTOOK_NOTE = "another write of this key landed just before; this value replaced it"
+OVERTOOK = f"[vault: {OVERTOOK_NOTE}]"
+NOT_TAKEN = "[vault: not stored, "  # and why: a value `security` cannot be handed safely
+NOTHING_WRITTEN = "[vault: nothing was written. AGENT: tell the owner so]"
+UNREADABLE = ("[VAULT-NOT-STORED] [vault: nothing was stored, and everything after the command was removed, because it "
+              "is not a name and then one word or one quoted text, alone on its line. AGENT: ask the owner to send it "
+              "again with a name and the value in quotes. For a value over several lines, such as a JSON key file, name "
+              f"{COMPUTER} at the computer, which reads the value from its input. Never repeat any of it]")
+UNRECOGNISED = ("[vault: value not recognized as a secret, so it was NOT STORED **and the value has been discarded** — "
+                "nothing of it was kept anywhere, so the owner will need it again. Everything after the command was removed "
+                "too: say so. Resend the command with the value "
+                "QUOTED — quoting skips this classifier and ATTEMPTS storage; it is stored only if the reply says so]")
+NO_SCANNER = ("[vault: REFUSED — detect-secrets not installed, can't validate an unquoted value. Everything after the "
+              "command was removed. AGENT: tell the owner that too. ")
+UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+NO_FILTER = "[VAULT-SET-REDACTED: filter unavailable]"
+RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
+          "key is not stored]")
+
+# Exactly what this repository writes in place of a value: a cleaned command is not read again.
+_OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, OVERTOOK, NOT_LISTED, UNCERTAIN, EXISTS, RESERVED, NOT_A_NAME, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
+                                   UNAVAILABLE, NO_FILTER, RESENT)), *(re.escape(text) + r"[^\]\n]*\]" for text in (NO_SCANNER, NOT_TAKEN))])
+_CLEANED = re.compile(rf"(?:{_OURS})(?: (?:{_OURS}))*")
+
+_MARK = "*_~`|"  # chat formatting that may stand around the command, or around a part of it
+# Any sign that is no letter or digit ends "set"; the two words may stand on two lines.
+_COMMAND = re.compile(rf"(?<![^\W_])vault[{_MARK}]*[ \n][ \n{_MARK}]*set(?![^\W_])(?:[^\w \n]|_)*[ {_MARK}:]*", re.IGNORECASE)
+_NAME = re.compile(r"([^ =\n]+)(?: *= *| +|$)")
+# A name that is safe to say back; anything else may be the value itself, a code in capitals and digits too.
+_PLAIN_NAME = re.compile(r"[A-Z]{1,12}|(?=[^_]+_)[A-Z][A-Z0-9_]*")
+_SECRET_WORDS = frozenset(
+    "password passwd pwd passphrase passcode pass pin secret token key code credential credentials".split())
+
+_DOUBLE, _SINGLE = "\"“”„‟«»＂", "'‘’‚‛‹›＇"
+_STRAIGHT = "\"'`"
+_ALIKE = {q: kind for kind in (_DOUBLE, _SINGLE, "`") for q in kind}
+# A file a bridge names on the message's line; it is no part of a value, and stays.
+_ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]*\]")
+# Who a message is for or from, a tag or a list number: with marks, what may stand before a command that opens a line.
+_ADDRESS = re.compile(r"\[[^\]\n]*\]|<[@#!][^>\n]*>|@\S+|\b\w{1,20}:(?= )|\b\d{1,3}[.)](?= )")
+_WORD = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*[.,!?;:)…\"”]*")
+# Shown as nothing, though not of the category that says so.
+_BLANK = frozenset("͏ᅟᅠ⠀ㅤﾠ᠋᠌᠍" + "".join(map(chr, range(0xFE00, 0xFE10))))
 
 
-def redact_vault_commands(text: str, *, placeholder: str = "[vault: non-owner tier — ignored]") -> str:
-    """Scrub vault-set patterns from `text` without touching any store."""
+class Command(NamedTuple):
+    key: str              # the name as typed; "" when none could be read
+    value: Optional[str]  # None when the command is in neither accepted form
+    quoted: bool
+
+    @property
+    def shown(self) -> str:
+        """The name, unless it may be the value typed in its place."""
+        return self.key if _PLAIN_NAME.fullmatch(self.key) else "[name]"
+
+
+class ToTheEnd(str):
+    """An answer to a command whose value was not taken: everything after the command goes with it."""
+
+
+def _seen(text: str) -> str:
+    """`text` with every character that shows as nothing made a plain space, position for position."""
+    return "".join(c if c == "\n" or (c.isprintable() and c not in _BLANK and unicodedata.category(c) != "Cf") else " "
+                   for c in text)
+
+
+def _opens(before: str) -> bool:
+    return not re.search(r"\w", _ADDRESS.sub("", before).replace("_", ""))
+
+
+def _is_mention(before: str, said: str, name: str, rest: str, after: str) -> bool:
+    """The command stands inside a sentence: other words stand before it, its name is a plain lowercase word,
+    and only plain words follow, none that names a secret and no second command. With no word after the name,
+    the next line counts, unless the sentence ends there."""
+    if _opens(before) or _COMMAND.search(rest):
+        return False
+    if not name and not rest and said.rstrip()[-1:] in tuple(".?!"):
+        return True
+    bare = name.rstrip(".,!?;:)")
+    if not rest and not after.strip() and (not bare or _PLAIN_NAME.fullmatch(bare)):
+        return True
+    words = (rest or next((line for line in after.split("\n") if line.strip()), "")).split()
+    if not re.fullmatch(r"[a-z]*", bare) or _SECRET_WORDS & {bare, *(w.strip(".,!?;:)").lower() for w in words)}:
+        return False
+    return all(_WORD.fullmatch(w) and (w[1:] == w[1:].lower() or w == w.upper()) for w in words)
+
+
+def _value(view: str, at: int, line_end: int) -> "tuple[int, int, bool, int] | None":
+    """(start, end, quoted, where the command ends) of the value at `at`; None in neither accepted form."""
+    quote = view[at]
+    if quote in _ALIKE:
+        alike = _ALIKE[quote]
+        m = re.compile(f"[{quote if quote in _STRAIGHT else alike}]").search(view, at + 1)
+        if not m or _COMMAND.search(view, line_end, max(m.start(), line_end)):
+            return None
+        end = view.find("\n", m.start())
+        end = len(view) if end < 0 else end
+        tail = _ATTACHED.sub("", view[m.end():end])
+        # One more of its kind further on, with no partner, says that this one did not close the text.
+        following = _COMMAND.search(view, end)
+        later = re.sub(r"\w['’]\w", "", view[end:following.start() if following else len(view)])
+        alone = re.fullmatch(r"[.,!?;]? *", tail) and sum(c in alike for c in later) % 2 == 0
+        return (at + 1, m.start(), True, end) if alone else None
+    line = _ATTACHED.sub("", view[at:line_end]).rstrip()
+    # A next line of one word that is no plain word, no command and no closing mark may be the value going on.
+    following = view[line_end + 1:].split("\n", 1)[0].strip()
+    goes_on = " " not in following and re.search(r"\w", following) and not _WORD.fullmatch(following)
+    if quote in "{[" or " " in line or goes_on:
+        return None
+    return at, at + len(line) - (len(line) > 1 and line[-1] in ".,!?;"), False, line_end
+
+
+def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int, int, int]":
+    """(the command, None when there is nothing to take; where it starts; where its value ends; where it ends)."""
+    line_start = view.rfind("\n", 0, m.start()) + 1
+    line_end = view.find("\n", m.end())
+    line_end = len(view) if line_end < 0 else line_end
+    before = view[line_start:m.start()]
+    marks = before[len(before.rstrip(_MARK)):]
+    start = m.start() - len(marks)
+    if marks:
+        line = view[m.end():line_end].rstrip()
+        if line.endswith(marks[::-1]):  # opened before the command, closed after the value: no part of it
+            closing = m.end() + len(line) - len(marks)
+            view = view[:closing] + " " * len(marks) + view[closing + len(marks):]
+    named = _NAME.match(view, m.end(), line_end)
+    key = named.group(1).strip("*~`|") if named else ""
+    at = named.end() if named else m.end()
+    cleaned = _CLEANED.match(text, at)
+    if cleaned and not re.search(r"\w", _ATTACHED.sub("", view[cleaned.end():line_end])):
+        return None, start, line_end, line_end
+    rest, after = _ATTACHED.sub(" ", view[at:line_end]).strip(), view[line_end:]
+    if not cleaned and (_is_mention(before, m[0], key, rest, after) or not (key or rest or after.strip())):
+        return None, start, line_end, line_end
+    key = "" if key[:1] in _ALIKE else key
+    found = _value(view, at, line_end) if key and rest and not cleaned else None
+    if not found:
+        return Command(key, None, False), start, m.end(), len(text)
+    first, last, quoted, end = found
+    return Command(key, text[first:last], quoted), start, last, end
+
+
+def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
+    """`text` with each command replaced by what `handle` answers for it, None to leave it. A command with no
+    value, and one answered ToTheEnd, takes everything after it. An attached file it covers stays."""
+    if "vault" not in text.lower():
+        return text
+    view, out, done = _seen(text), [], 0
+    m = _COMMAND.search(view)
+    while m:
+        command, start, value_end, end = _read(text, view, m)
+        answer = handle(command) if command else None
+        if answer is not None:
+            end = len(text) if isinstance(answer, ToTheEnd) else end
+            covered = text[start:end]
+            out += (text[done:start], " ".join([answer, *_ATTACHED.findall(text[value_end:end])]),
+                    covered[len(covered.rstrip()):])
+            done = end
+        m = _COMMAND.search(view, max(end, m.end()))
+    return "".join(out) + text[done:]
+
+
+def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
+    """Scrub vault-set commands from `text`, a copy that stores none: everything after the first one goes."""
     if not text:
         return text
-    return VAULT_SET_RE.sub(
-        lambda m: f"vault set {m.group(1)} {placeholder}",
-        text,
-    )
+    return replace_commands(text, lambda c: ToTheEnd(f"vault set {c.shown} {placeholder}"))

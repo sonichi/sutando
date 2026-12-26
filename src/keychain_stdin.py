@@ -18,13 +18,14 @@ class Refused(RuntimeError):
     """The item cannot be written this way; `security` was not asked. The words name no secret."""
 
 
-def add_line(service: str, account: str, secret: str) -> str:
-    """The line that creates or replaces the item, newline included; Refused when it cannot carry it."""
+def add_line(service: str, account: str, secret: str, *, update: bool = True) -> str:
+    """The line that creates or replaces the item, newline included; without `update` the Keychain itself refuses
+    an item that exists. Refused when it cannot carry it."""
     if not (_SAFE_NAME.fullmatch(service) and _SAFE_NAME.fullmatch(account)):
         raise Refused("an item name it cannot quote")
     try:
         size = len(secret.encode("utf-8"))
-        line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
+        line = f'add-generic-password {"-U " if update else ""}-a "{account}" -s "{service}" {_secret_arg(secret)}\n'
         over = len(line.encode("utf-8")) - LINE_MAX
     except UnicodeEncodeError:
         raise Refused("it holds characters that are not valid text") from None
