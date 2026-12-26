@@ -423,6 +423,105 @@ class NearestReset(Base):
         self.assertEqual(self.tried(), [label("D"), label("C"), label("B")])
         self.assertEqual(self.run_limit()["to"], key("D"))
 
+    def _switches_in_five_hours(self, names, row):
+        """Every account really limited, none naming a reset: each limit comes with the account's week at 96% read
+        just before it, and a lagging report a minute after it (week 90%, 5-hour row `row`: None, or (percent, reset
+        seconds after the limit or None)). One limit event every 11 minutes, on the account in use."""
+        import quota_record as qr
+        path = qr.quota_path(self.ws)
+        on, switched = names[0], 0
+        for step in range(0, 5 * 3600, 11 * 60):
+            now = T0 + step
+
+            def limit(seed):
+                rec = qr.record_from_statusline(seed, {"rate_limits": {"seven_day": {
+                    "used_percentage": 96.0, "resets_at": T0 + 86400}}}, now - 60, by_reply=True)
+                return qr.record_with_rate_limit(rec, now - 5)
+            qr.write_atomic(path, qr.route(qr.read(path), key(on), False, limit, identity=None))
+            out = self.run_limit(now=now)
+            rows = [{"kind": "weekly_all", "percent": 90, "resets_at": qr.iso(T0 + 86400)}]
+            if row is not None:
+                rows.append({"kind": "session", "percent": row[0],
+                             "resets_at": None if row[1] is None else qr.iso(now + row[1])})
+            lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+            qr.write_atomic(path, qr.route(qr.read(path), key(on), False, lambda e: qr.record_from_usage_report(
+                e, lanes, now + 60, 1800) or e, identity=None))
+            if out["status"] == ls.SWITCHED:
+                switched += 1
+                on = next(w for w in names if key(w) == out["to"])
+                self.moved_to(on, now)
+        return switched
+
+    def test_the_number_of_switches_with_lagging_reports_is_main_s_in_every_case(self):
+        # main's counts, measured by running this same simulation on origin/main at 820ccaaf: stored refusals hold
+        # both accounts and reports free nothing there, so the deciding side must give the same numbers here
+        for names, want in (("AB", 1), ("ABC", 2)):
+            for rname, row in (("20%", (20, 3 * 3600)), ("100%, no reset", (100, None)), ("absent", None)):
+                with self.subTest(accounts=names, row=rname):
+                    self.setUp()
+                    self.save(*names)
+                    self.assertEqual(self._switches_in_five_hours(list(names), row), want)
+
+    def test_the_account_choice_reads_what_main_reads_for_records_with_and_without_reports(self):
+        import quota_record as qr
+        T = T0
+
+        def line(w, five=None):
+            limits = {"seven_day": {"used_percentage": w, "resets_at": T + 86400}}
+            if five is not None:
+                limits["five_hour"] = {"used_percentage": five, "resets_at": T + 7200}
+            return {"rate_limits": limits}
+
+        def rep(rows):
+            return qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+
+        def wk(p):
+            return {"kind": "weekly_all", "percent": p, "resets_at": qr.iso(T + 86400)}
+
+        def ses(p, r):
+            return {"kind": "session", "percent": p, "resets_at": qr.iso(r)}
+
+        def stored(w, five=None, at=T - 600):
+            return qr.record_from_statusline({}, line(w, five), at, by_reply=True)
+        refused = qr.record_with_rate_limit(stored(96), T - 300)
+        cases = {
+            "none": {}, "stored96": stored(96, 40), "stored100": stored(100, 40),
+            "stored99_report36": qr.record_from_usage_report(stored(99, 40), rep([wk(36)]), T - 30, 1800),
+            "stored100_report36": qr.record_from_usage_report(stored(100, 40), rep([wk(36)]), T - 30, 1800),
+            "refused_report90_row20": qr.record_from_usage_report(refused, rep([wk(90), ses(20, T + 3 * 3600)]), T - 200, 1800),
+            "refused_report90_row100": qr.record_from_usage_report(refused, rep([wk(90), ses(100, T + 4 * 3600)]), T - 200, 1800),
+            "report_only_100row": qr.record_from_usage_report(qr.record_from_statusline({}, line(50, 10), T - 600),
+                                                              rep([wk(50), ses(100, T + 3600)]), T - 100, 1800),
+            "stale_report": qr.record_from_usage_report(stored(99, 40, T - 9000), rep([wk(36)]), T - 8000, 1800)}
+        main = {"none": [{}, {}], "stored96": [{"A": T + 86400}, {}], "stored100": [{"A": T + 86400}, {"A": T + 86400}],
+                "stored99_report36": [{"A": T + 86400}, {}], "stored100_report36": [{"A": T + 86400}, {"A": T + 86400}],
+                "refused_report90_row20": [{"A": T + 86400}, {"A": T + 86400}],
+                "refused_report90_row100": [{"A": T + 86400}, {"A": T + 86400}],
+                "report_only_100row": [{"A": T + 86400}, {}], "stale_report": [{"A": T + 86400}, {}]}   # measured on origin/main at 820ccaaf
+        for name, rec in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.save("A", "B")
+                if rec:
+                    path = qr.quota_path(self.ws)
+                    qr.write_atomic(path, qr.route(qr.read(path), key("A"), False, lambda e: rec, identity=None))
+                soonest, full = ls.quota_resets(self.ws, [key("A")], T)
+                got = [{"A": v for v in d.values()} for d in (soonest, full)]
+                self.assertEqual(got, main[name])
+
+    def test_the_account_choice_cannot_see_the_shown_week(self):
+        import quota_record as qr
+        import quota_status as qs
+        self.save("A", "B")
+        rec = qr.record_from_statusline({}, {"rate_limits": {"seven_day": {
+            "used_percentage": 100, "resets_at": T0 + 86400}}}, T0 - 600, by_reply=True)
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("A"), False, lambda e: rec, identity=None))
+        fake = ({"used_pct": 1.0, "resets_at": int(T0 + 60)}, T0)
+        with mock.patch.object(qs, "shown_week", return_value=fake):
+            soonest, full = ls.quota_resets(self.ws, [key("A")], T0)
+        self.assertEqual((soonest, full), ({key("A"): T0 + 86400}, {key("A"): T0 + 86400}))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
