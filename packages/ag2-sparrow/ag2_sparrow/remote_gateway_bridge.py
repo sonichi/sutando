@@ -1893,6 +1893,13 @@ def _retry_review_control_results() -> None:
             return
 
 
+def _record_age_s(path: Path) -> float:
+    try:
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _post_control_result(path: Path) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
@@ -1912,10 +1919,15 @@ def _post_control_result(path: Path) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
-        if code not in (404, 410):
+        if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
+            _log(f"review control result {record.get('id')} set aside: the gateway knows no room for its task")
+        elif isinstance(code, int) and 500 <= code <= 599 and _record_age_s(path) > REPLY_RETRY.window_s:
+            _log(f"review control result {record.get('id')} dropped: the gateway answered HTTP {code} for a day")
+        elif code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
-        _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
+        else:
+            _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
     return True
 
