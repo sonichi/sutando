@@ -914,7 +914,7 @@ class Escalate(_Clocked):
                 commitments.on_click(self.ws, self.h, commitments.ESCALATE, commitments.owner_question(self.rec(a))[1])
         self.h.escalate_holder = lambda rec, room: "uncertain"
         with redirect_stderr(err):
-            self.assertEqual(self.escalate(a)[0], 0)
+            self.assertEqual(self.escalate(a)[0], 1)
         self.assertIn("may not have reached them", err.getvalue())
         self.assertNotIn("not escalated", err.getvalue())
         b = self.late_row()

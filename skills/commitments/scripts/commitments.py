@@ -757,8 +757,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(f"{rid} is held by this agent itself: act on it now; no mention was sent.")
             for e in out["errors"]:
                 print(f"commitments: {e}", file=sys.stderr)
-            if not (out["escalated"] or out["self_due"] or out["unsure"]):
-                print("commitments: not escalated (already escalated, or the send failed)", file=sys.stderr)
+            if not (out["escalated"] or out["self_due"]):
+                if not out["unsure"]:
+                    print("commitments: not escalated (already escalated, or the send failed)", file=sys.stderr)
                 return 1
         else:
             if not store.ID_RE.match(a.id):
