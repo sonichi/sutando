@@ -23,8 +23,10 @@ It stays so until the file is put right by hand: both answers name it by its pat
 Beside it, `<store>-signins-forgotten-who.json` (0600): {"v": 1, "who": {<store key>: [a, o, e]}}, a short
 hash each of the removed account's id, organisation id and email ("" for a part it did not have). A desktop
 copy that names only part of an account (an email alone) gets another key than the whole account does, so
-the key cannot tell it is the one removed; `could_be` compares the parts. It names no account either. It is
-written before the key is recorded, and read whole or not at all, as the record is.
+the key cannot tell it is the one removed; `could_be` compares the parts, and what cannot be told apart is
+held, never added and never counted as removed. It names no account either. It is written before the key is
+recorded, and read whole or not at all, as the record is. Saving an account again takes its own key off both
+files and no other: an account removed while only its email was known stays on record.
 
 Call under the store's lock. Stdlib and src/local_record.py only.
 """
@@ -116,7 +118,6 @@ def clear(path: Path, key: str) -> None:
 
 # ── whose each removed account was, for a copy that names only part of one ───────────────────────
 
-SAME, MAYBE = "same", "maybe"
 _PARTS = ("accountUuid", "organizationUuid", "emailAddress")
 
 
@@ -163,24 +164,32 @@ def note_who(path: Path, key: str, acct: object) -> None:
     _write_who(path, {**who, key: who_of(acct)})
 
 
-def could_be(who: dict, removed: dict, acct: object) -> str:
-    """Whether a copy naming `acct` could be a removed account its own key does not match. SAME: a removed
-    account names nothing the copy contradicts, and the copy names a whole account or the removed one did not.
-    MAYBE: the copy names only part of an account and agrees with a removed one on every part both name, so
-    another organisation on that email cannot be ruled out. "": neither. Two whole accounts that differ are
-    two accounts."""
+def whole(acct: object) -> bool:
+    """Whether `acct` names a whole account: its id, its organisation's id and its email."""
+    return all(who_of(acct))
+
+
+def removed_whole(who: Optional[dict], key: str) -> bool:
+    """Whether the removed account `key` was recorded as a whole account."""
+    return bool(who) and all(who.get(key) or [""])
+
+
+def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> bool:
+    """Whether a copy naming `acct`, whose own key is not a removed whole account, cannot be told from a
+    removed one: it is then held, neither added nor counted as removed. Two whole accounts that differ are
+    two accounts (False). Held: a copy and a removed account that agree on every part both name, when
+    either names only part; a part copy while a removed key has no parts on record (one from before they
+    were kept); a whole copy one of whose part forms (`part_keys`) is a removed key."""
     mine = who_of(acct)
-    found = ""
+    if not all(mine) and any(key not in who for key in removed):
+        return True
+    if all(mine) and any(key in removed for key in part_keys):
+        return True
     for key in removed:
         theirs = who.get(key)
         if not theirs:
             continue
         both = [(a, b) for a, b in zip(mine, theirs) if a and b]
-        if not both or any(a != b for a, b in both):
-            continue
-        if all(mine) and all(theirs):
-            continue  # the same whole account has the same key: the caller matched it already
-        if all(mine):
-            return SAME
-        found = MAYBE
-    return found
+        if both and all(a == b for a, b in both) and not (all(mine) and all(theirs)):
+            return True
+    return False

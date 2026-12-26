@@ -122,13 +122,21 @@ A desktop copy that names only part of an account (an email alone, as an older d
 key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
 therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read whole or not at all like the
 record), a short hash each of the removed account's id, organisation id and email; it names no account.
-`import-desktop` compares a copy by those parts when its key is not recorded. Two whole accounts that differ
-(the same email in another organisation) are two accounts: the other one is added. A part copy that agrees
-with a removed account on every part both name is not added and not settled: it is reported in `left` with
-`retry: true` until Anthropic's profile says whose it is, then counted in `forgotten` or added. An account
-removed while only part of it was known (an email alone) holds back every later copy on that email, whole
-ones included, since what was removed cannot be told from them; signing in to one again saves it and takes
-it off the record.
+`import-desktop` compares a copy by those parts when its key is not a removed whole account:
+
+- Two whole accounts that differ (the same email in another organisation) are two accounts: the other one is
+  added, and a saved one is never touched.
+- A copy that cannot be told from a removed account is **held**: not added, not counted in `forgotten`, and
+  reported in `left` with `retry: true`, so the import is not settled. That is a part copy that agrees with a
+  removed account on every part both name, and any copy, whole ones included, on the email of an account that
+  was removed while only its email was known.
+- A part copy held against a removed whole account is settled once Anthropic's profile says whose it is:
+  counted in `forgotten`, or added.
+- A copy held against an account removed by its email alone is settled only by the owner signing in to that
+  account again, which saves that one account. The removal stays on record (saving an account takes its own
+  key off the record and no other), so other organisations on that email stay held.
+- A removal recorded before the parts were kept has none on record: while one exists, every part copy is held
+  until the profile answers, and a whole copy is held when one of its part forms is a removed key.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}

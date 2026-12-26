@@ -468,20 +468,67 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual(set(cs._index(self.ws)), {self.KA2})
         self.assertEqual(set(cs.forgotten_signins.read(cs.forgotten_signins.path_of(self.ws, "claude"))), {self.KA})
 
-    def test_removed_as_a_part_then_no_copy_on_that_email_comes_back_by_itself(self):
+    def test_removed_as_a_part_then_copies_on_that_email_wait_for_the_owner_and_are_never_counted_removed(self):
         self.removed(self.PART, "gone")
-        # The same part again, with no profile answer: the same key.
+        record = cs.forgotten_signins.path_of(self.ws, "claude")
+        B = "b" * 16
+        # The same part again, the profile naming a whole account for it, and the other organisation whole:
+        # what was removed named an email only, so none of them is told from it. Held, not counted, not settled.
         self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
-        self.assertEqual(self.moved(), (False, 1, []))
-        # The profile now names a whole account on that email: what was removed named nothing it contradicts.
+        self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
         self.answer("a1", ACCT_A)
-        self.assertEqual(self.moved(), (False, 1, []))
-        self.desktop("b" * 16, "alice@example.com", oauth("a2"), meta=ACCT_A2)
-        self.assertEqual(self.moved(), (False, 2, []))
-        self.assertEqual(cs._index(self.ws), {})
+        self.desktop(B, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        for _ in range(2):
+            self.assertEqual(self.moved(), (False, 0, [(self.D, True), (B, True)]))
+            self.assertEqual(cs._index(self.ws), {})
         # Another email is another account.
         self.desktop("c" * 16, "bob@work.io", oauth("b1"), meta=ACCT_B)
-        self.assertEqual(self.moved(), (True, 2, []))
+        self.assertEqual(self.moved(), (True, 0, [(self.D, True), (B, True)]))
+        kb = cs.account_digest(ACCT_B)
+        self.assertEqual(set(cs._index(self.ws)), {kb})
+        # The owner signs in to one of them again: that one is saved, and only that one. What was removed
+        # stays on record, so the other organisation is still held, at each later start as well.
+        cs._keep(self.ws, cs._index(self.ws), self.KA, cs._identity(ACCT_A), oauth("fresh"))
+        self.assertEqual(set(cs.forgotten_signins.read(record)), {self.KPART})
+        for _ in range(2):
+            got = cs.import_desktop(self.ws, self.store)
+            self.assertEqual((got["imported"], got["forgotten"], [(x["key"], x["retry"]) for x in got["left"]]),
+                             ([], 0, [(B, True)]))
+            self.assertEqual(set(cs._index(self.ws)), {self.KA, kb})
+            self.assertEqual(json.loads(self.read_saved(self.KA)), oauth("fresh"), "the fresh sign-in is kept")
+        # Signing in to the other one saves it too; nothing is left to hold.
+        cs._keep(self.ws, cs._index(self.ws), self.KA2, cs._identity(ACCT_A2), oauth("fresh-2"))
+        self.assertEqual(self.moved(), (False, 0, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA, self.KA2, kb})
+        self.assertEqual(set(cs.forgotten_signins.read(record)), {self.KPART})
+
+    def test_a_removal_recorded_before_the_parts_were_kept_holds_what_it_cannot_tell(self):
+        gone = cs.forgotten_signins
+        record = gone.path_of(self.ws, "claude")
+        # A whole account removed by an earlier version: its key alone, no parts on record.
+        record.parent.mkdir(exist_ok=True)
+        gone._write(record, {self.KA: 1})
+        self.assertEqual(gone.read_who(record), {})
+        self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
+        for _ in range(2):  # a part copy, no profile answer: it could be that account
+            self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
+            self.assertEqual(cs._index(self.ws), {})
+        self.answer("a1", ACCT_A)
+        self.assertEqual(self.moved(), (False, 1, []), "the profile names the removed account: its own key")
+        # The other organisation, whole, is told from it.
+        self.desktop("b" * 16, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        self.assertEqual(self.moved(), (True, 1, []))
+        self.assertEqual(set(cs._index(self.ws)), {self.KA2})
+
+    def test_a_part_removed_before_the_parts_were_kept_holds_a_whole_copy_on_that_email(self):
+        gone = cs.forgotten_signins
+        gone.path_of(self.ws, "claude").parent.mkdir(exist_ok=True)
+        gone._write(gone.path_of(self.ws, "claude"), {self.KPART: 1})
+        self.assertIn(self.KPART, cs._part_keys(ACCT_A))
+        self.assertNotIn(self.KA, cs._part_keys(ACCT_A))
+        self.desktop(self.D, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        self.desktop("c" * 16, "bob@work.io", oauth("b1"), meta=ACCT_B)
+        self.assertEqual(self.moved(), (True, 0, [(self.D, True)]))
         self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_B)})
 
     def test_another_organisation_on_the_email_never_removed_is_untouched_throughout(self):

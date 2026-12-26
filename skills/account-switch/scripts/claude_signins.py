@@ -956,6 +956,16 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 # Its store: `<app data>/accounts/claude/index.json` (key → label) and Keychain items DESKTOP_PREFIX + key.
 
 UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
+
+
+def _part_keys(acct: Optional[dict]) -> tuple:
+    """The keys `acct` would have had with only some of its three identity parts kept."""
+    parts = ("accountUuid", "organizationUuid", "emailAddress")
+    kept = [(a,) for a in parts] + [(a, b) for i, a in enumerate(parts) for b in parts[i + 1:]]
+    keys = (account_digest({k: (acct or {}).get(k) for k in some}) for some in kept)
+    return tuple(k for k in keys if k)
+
+
 DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
 # {desktop key: {fp, key}}: the account a desktop copy was found to be, so it is not asked about again while unchanged.
@@ -1017,8 +1027,9 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
     A copy of an account the owner removed here (forgotten_signins) is not added again, and counted in
     `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
-    A copy that names only part of an account (an email alone) and could be a removed one is not added
-    either: it is left with `retry` until the profile says whose it is, then counted or added.
+    A copy that cannot be told from a removed account (either names only part of one, an email alone) is
+    neither added nor counted: it is left with `retry` until the profile says whose it is, or, when what was
+    removed named only part, until the owner signs in to that account again.
 
     With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
     that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
@@ -1048,7 +1059,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 duplicates += 1
                 moved.append((dkey, owner, ""))
                 continue
-            if removed and owner in removed:
+            if removed and owner in removed and forgotten_signins.removed_whole(who, owner):
                 forgotten += 1
                 continue
             meta, proven = _desktop_meta(store, dkey), _profile_account(oauth)
@@ -1067,20 +1078,17 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if entry is None and removed is None:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.path_of(ws, "claude")), "retry": True})
                 continue
-            if entry is None and key in removed:
+            # Only a whole account is the removed one by its key; a part of one cannot say which it is.
+            if entry is None and key in removed and forgotten_signins.whole(acct):
                 forgotten += 1
                 seen[dkey] = {"fp": fp, "key": key}
                 continue
-            # A copy naming part of an account has another key than the whole account: compared by its parts.
             if entry is None and removed and who is None:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.who_path(
                     forgotten_signins.path_of(ws, "claude"))), "retry": True})
                 continue
-            held = forgotten_signins.could_be(who or {}, removed, acct) if entry is None else ""
-            if held == forgotten_signins.SAME:
-                forgotten += 1
-                continue
-            if held == forgotten_signins.MAYBE:
+            if entry is None and removed and (key in removed or forgotten_signins.could_be(
+                    who, removed, acct, _part_keys(acct))):
                 left.append({"key": dkey, "why": UNRESOLVED, "retry": True})
                 continue
             try:
