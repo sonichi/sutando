@@ -74,11 +74,13 @@ def digest_map(entries) -> dict:
     return out
 
 
-def stamp_map(entries) -> dict:
-    """The digest map to stamp: without paused entries, so that a stamped name was registered."""
+def stamp_map(entries, pending=()) -> dict:
+    """The digest map to stamp: a paused entry is in it only when `pending` names it, so that a
+    stamped name has, or may still have, a job in this session."""
     if not isinstance(entries, list):
         return {}
-    return digest_map([e for e in entries if isinstance(e, dict) and not entry_is_paused(e)])
+    return digest_map([e for e in entries if isinstance(e, dict)
+                       and (not entry_is_paused(e) or e.get("name") in pending)])
 
 
 def drifted(stamped: dict, current: dict, names=None) -> list:
@@ -106,10 +108,12 @@ def main() -> int:  # pragma: no cover — thin CLI glue over the pure functions
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("crons_file", help="path to hosts/<host>/crons.json")
+    ap.add_argument("--pending", action="append", default=[], metavar="NAME",
+                    help="a paused entry whose old job may still be running (repeatable)")
     args = ap.parse_args()
     with open(args.crons_file, encoding="utf-8") as fh:
         entries = json.load(fh)
-    print(json.dumps(stamp_map(entries), sort_keys=True))
+    print(json.dumps(stamp_map(entries, args.pending), sort_keys=True))
     return 0
 
 

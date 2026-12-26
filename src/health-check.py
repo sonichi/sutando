@@ -1451,7 +1451,7 @@ def check_session_cron_registration(
             "status": "warn",
             "detail": (
                 f"paused since they were registered: {', '.join(still_firing)} — not confirmed stopped, the "
-                f"old job may still be firing; re-run /schedule-crons, which deletes it"
+                f"old job may still be firing; it ends when a new session starts"
             ),
         }
 
