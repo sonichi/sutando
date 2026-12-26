@@ -377,7 +377,7 @@ class TestTheLockIsTheOneItWas(unittest.TestCase):
 
 class TestWithoutPosixModules(unittest.TestCase):
     def test_it_and_the_supervisor_load_as_on_windows(self):
-        load = ("import importlib.util, sys, types\n"
+        load = ("import ctypes.util, importlib.util, sys, types\n"
                 "class Gone:\n"
                 "    def find_spec(self, name, path=None, target=None):\n"
                 "        if name in ('fcntl', 'termios', 'tty', 'pty', 'pwd', 'grp', 'resource'):\n"
@@ -386,10 +386,15 @@ class TestWithoutPosixModules(unittest.TestCase):
                 "for name in ('fcntl', 'pwd', 'grp', 'resource'): sys.modules.pop(name, None)\n"
                 "sys.meta_path.insert(0, Gone())\n"
                 "sys.modules['msvcrt'] = types.ModuleType('msvcrt')\n"
+                "def cdll(name, *args, **kwargs):\n"
+                "    if name is None: raise TypeError(\"argument of type 'NoneType' is not iterable\")\n"
+                "    raise FileNotFoundError(f'Could not find module {name!r}')\n"
+                "ctypes.CDLL = cdll\n"
+                "sys.platform = 'win32'\n"
                 "spec = importlib.util.spec_from_file_location('loaded', sys.argv[1])\n"
                 "module = importlib.util.module_from_spec(spec); sys.modules['loaded'] = module\n"
                 "spec.loader.exec_module(module)\n")
-        for name in ("core_block_signal.py", "core-input-watch.py"):
+        for name in ("core_block_signal.py", "core-input-watch.py", "recovery_gate.py"):
             with self.subTest(name):
                 src = Path(cbs.__file__).resolve().parent
                 r = subprocess.run([sys.executable, "-c", load, str(src / name)], capture_output=True, text=True,
