@@ -26,7 +26,8 @@ Supported syntax (all case-insensitive):
     vault set KEY `value`         (backtick-quoted — backticks stripped)
     vault set KEY `value with spaces`  (backtick-quoted with spaces)
 
-Multiple commands in one message are all intercepted in a single pass.
+Multiple commands in one message are all intercepted in a single pass. A command in neither accepted
+form is refused, and everything after it is removed (vault_set_grammar).
 
 `redact_vault_commands(text)` is the non-storing variant: it scrubs vault-set
 patterns from text without touching the Keychain.  Use it for non-owner-tier
@@ -44,7 +45,8 @@ import threading
 from datetime import datetime, timezone
 from typing import NamedTuple
 
-from vault_set_grammar import VAULT_SET_RE as _VAULT_SET_RE
+import vault_set_grammar as grammar
+from vault_set_grammar import Command, ToTheEnd, replace_commands
 from vault_set_grammar import redact_vault_commands as _grammar_redact_vault_commands
 
 _ACCOUNT = "sutando"
@@ -110,41 +112,8 @@ def _read_manifest() -> dict:
 #   - FP: "the vault set command works fine" → key="command" (not env-shaped),
 #     value="works" (not a secret) → skip, left as prose
 #   - FN: "hey vault set APOLLO_KEY sk-..." mid-prose → "sk-..." is OpenAI → store
-# Grammar is canonical in vault_set_grammar.py, imported above as _VAULT_SET_RE — not
+# Grammar is canonical in vault_set_grammar.py, imported above — not
 # redefined here. This file adds the storage half (Keychain, detect-secrets) on top.
-
-# #2074: an unquoted value the FP guard doesn't recognize isn't proof of
-# prose — it can be a real secret the classifier missed (a 32-char Discord
-# client secret, a pa-/al-prefixed API key, ...). Used as a second signal
-# alongside scan_secrets(): only treat the match as prose (leave it alone)
-# when the key is a single plain lowercase-ASCII word; fail closed (redact +
-# report failed) for every other key shape, so ordinary sentences that
-# happen to match the loose regex still pass through untouched while any
-# deliberately-named key gets the fail-closed treatment.
-#
-# This is an EXCLUSION test, not an inclusion list: "prose" = the key
-# fullmatches `[a-z]+` and nothing else. Anything that isn't a single plain
-# lowercase word — digits, underscores, dashes, uppercase letters, or ANY
-# other punctuation (periods, slashes, colons, plus signs, @-signs, ...) —
-# counts as a deliberate key. Enumerating "deliberate" characters instead
-# (as the first version of this fix did) is an allowlist that will always
-# miss some real-world key shape; enumerating "prose" is a much smaller,
-# closed set (english words are just letters) so the exclusion is exhaustive
-# by construction.
-#
-# PR #2052 review history:
-# - qingyun-wu (2026-07-12, round 1): the original version only matched
-#   SCREAMING_SNAKE_CASE (`^[A-Z][A-Z0-9_]{1,}$`), so `pr_triage_activity_secret`,
-#   `PrTriageActivitySecret`, and `SOME-KEY` all still leaked.
-# - qingyun-wu (2026-07-12, round 2): the round-1 fix's own docstring said
-#   "deliberate = anything that isn't a single all-lowercase word," but the
-#   regex (`[A-Z0-9_-]`, an inclusion list) didn't actually implement that —
-#   lowercase keys with OTHER punctuation (`apikey.vault`, `apikey/vault`,
-#   `user:id`, `token+name`, `@token`) still slipped through as "prose" and
-#   leaked. This version finally matches the documented rule exactly: prose
-#   is defined as the narrow case (plain lowercase word), everything else
-#   fails closed.
-_LOOKS_LIKE_PLAIN_LOWERCASE_WORD = re.compile(r"[a-z]+")
 
 
 class InterceptResult(NamedTuple):
@@ -162,6 +131,18 @@ _KEYCHAIN_WRITE_TIMEOUT_S = 15
 _WRITER_LOCK_WAIT_S = 2 * (_KEYCHAIN_WRITE_TIMEOUT_S + _KEYCHAIN_READ_TIMEOUT_S) + 3 * _KEYCHAIN_READ_TIMEOUT_S + 10
 KEYCHAIN_TIMEOUT_CODE = "vault_keychain_timeout"
 KEYCHAIN_STATE_UNKNOWN_CODE = "vault_keychain_state_unknown"
+
+
+class NotWritten(RuntimeError):
+    """`security` could not be run: nothing was written."""
+
+    CODE = "vault_not_written"
+
+
+class IndexNotWritten(RuntimeError):
+    """The Keychain holds the value, but the names index could not record it."""
+
+    CODE = "vault_index_not_written"
 
 
 class VaultBusy(RuntimeError):
@@ -231,9 +212,12 @@ def _keychain_write(argv: list, key: str, verb: str, landed):
         return subprocess.run(argv, capture_output=True, timeout=_KEYCHAIN_WRITE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         pass
+    except (OSError, ValueError) as e:
+        raise NotWritten(f"{NotWritten.CODE}: could not {verb} '{key}' — security could not be run "
+                         f"({type(e).__name__}); nothing was written") from None
     try:
         took = landed(lookup_vault_key(key))
-    except RuntimeError:
+    except (RuntimeError, OSError):
         took = None
     if took:
         return None
@@ -269,7 +253,11 @@ def _store_in_keychain_locked(key: str, value: str) -> None:
             f"vault: failed to store '{key}': "
             f"{result.stderr.decode(errors='replace').strip()}"
         )
-    _register_key(key)
+    try:
+        _register_key(key)
+    except (OSError, ValueError, TypeError) as e:
+        raise IndexNotWritten(f"{IndexNotWritten.CODE}: the Keychain holds '{key}', but the names index "
+                              f"could not be written ({type(e).__name__})") from None
 
 
 def _register_key(key: str) -> None:
@@ -432,24 +420,25 @@ def intercept_vault_commands(text: str) -> InterceptResult:
     stored: list[str] = []
     failed: list[str] = []
 
-    def _replacer(m: re.Match) -> str:
-        key = m.group(1)
-        # Groups 2/3/4/5: double-quoted / single-quoted / backtick / bare token.
-        value = next(
-            (g for g in (m.group(2), m.group(3), m.group(4), m.group(5)) if g is not None),
-            "",
-        )
-        if not value:
+    def _replacer(command: Command) -> str:
+        key, value, is_quoted, shown = command.key, command.value, command.quoted, command.shown
+
+        def _refused(answer: str) -> str:
+            failed.append(shown)
+            return ToTheEnd(f"vault set {shown} {answer}")
+
+        if value is None:
+            return _refused(grammar.UNREADABLE)
+        def _failed(answer: str) -> str:
+            # The form was accepted, so where the value ends is known: what follows stays.
+            failed.append(shown)
+            return f"vault set {shown} {answer}"
+
+        if value == "":
             # Reject empty value — ambiguous and almost certainly a mistake.
-            failed.append(key)
-            return f"vault set {key} [VAULT-EMPTY-VALUE]"
-        # FP guard: validate the VALUE field is actually a known secret pattern
-        # via detect-secrets. Genuine prose matches like "the vault set command
-        # works fine" (key="command", value="works") are left alone — see the
-        # _LOOKS_LIKE_PLAIN_LOWERCASE_WORD check below for why "not a known
-        # secret" alone no longer means "assume prose" (#2074). Quoted values bypass the guard
-        # entirely (user explicitly delimited the value).
-        is_quoted = m.group(2) is not None or m.group(3) is not None or m.group(4) is not None
+            return _refused(grammar.EMPTY)
+        # A value nobody quoted must look like a secret to be stored. One that does not is removed all the
+        # same: the scanner may have missed it.
         if not is_quoted:
             try:
                 from secret_scanner import DETECT_SECRETS_ACTIVE, install_hint, scan_secrets
@@ -476,11 +465,10 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # the refusal rides the normal task to core, channel context intact.
                 print(
                     f"vault: detect-secrets not installed in {sys.executable} — refused "
-                    f"unquoted `vault set {key}` (can't validate). Quote the value to "
+                    f"unquoted `vault set {shown}` (can't validate). Quote the value to "
                     f"store immediately; see the task text for the install command.",
                     flush=True,
                 )
-                failed.append(key)
                 # The install hint must name THIS interpreter (sys.executable),
                 # not a bare `python3`: the bridges are launched with whichever
                 # interpreter had their client library (see the probes in
@@ -493,59 +481,31 @@ def intercept_vault_commands(text: str) -> InterceptResult:
                 # `pip install --user` are refused by PEP 668, so the previous
                 # bare `python3 -m pip install detect-secrets` could not succeed
                 # on the most common Sutando host. Verified 2026-07-20.
-                return (
-                    f"vault set {key} [vault: REFUSED — detect-secrets not installed, "
-                    f"can't validate an unquoted value. AGENT: {install_hint(sys.executable)}. "
-                    f"Then tell the owner to re-send this vault set (or quote the value next "
-                    f"time). Never echo or ask for the value.]"
-                )
+                return _refused(f"{grammar.NO_SCANNER}{install_hint(sys.executable)}. Then tell the owner to send "
+                                f"this command again (or quote the value next time). Never echo or ask for the value.]")
             if not scan_secrets(value):
-                if _LOOKS_LIKE_PLAIN_LOWERCASE_WORD.fullmatch(key):
-                    # Key is nothing but a plain lowercase word (no digits,
-                    # underscores, dashes, uppercase, or other punctuation) —
-                    # this is almost certainly prose ("the vault set command
-                    # works fine" → key="command"), not a real command. Leave
-                    # it alone; redacting it would mangle ordinary sentences.
-                    # NOTE: this is a .fullmatch() exclusion test ("is the
-                    # WHOLE key just a lowercase word?"), not a .search() for
-                    # qualifying characters — the earlier version enumerated
-                    # "deliberate" characters (digit/underscore/dash/upper)
-                    # and missed lowercase-with-other-punctuation keys like
-                    # "apikey.vault" or "user:id", which still leaked.
-                    return m.group(0)
-                # Key is NOT a plain lowercase word (SCREAMING_SNAKE_CASE,
-                # lowercase snake_case, camelCase, PascalCase, dash-separated,
-                # or any other punctuation-containing shape) but the value
-                # wasn't recognized as a known secret shape. That's a classifier
-                # miss, not proof of prose — issue #2074: a real Discord
-                # client secret and pa-/al-prefixed API keys both slipped
-                # through here as unrecognized-therefore-untouched, leaking
-                # plaintext to disk (same root cause #2052 hit for bare
-                # UUIDs, fixed by widening recognition — but recognition can
-                # never be exhaustive, so THIS branch must fail closed too).
-                # Never store an unvalidated value; redact and surface it so
-                # the owner can resend quoted (which bypasses the guard
-                # entirely) to store it for real.
-                failed.append(key)
-                return (
-                    f"vault set {key} [vault: value not recognized as a secret, so it was "
-                    f"NOT STORED **and the text you sent has been discarded** — nothing was "
-                    f"kept anywhere, so you will need the value again. Resend it QUOTED: "
-                    f"vault set {key} \"value\" — quoting skips this classifier and "
-                    f"ATTEMPTS storage; you are stored only if the reply says "
-                    f"[STORED-IN-KEYCHAIN].]"
-                )
+                # A classifier miss is no proof of prose (#2074), so this fails closed.
+                return _refused(grammar.UNRECOGNISED)
         try:
             _store_in_keychain(key, value)
             stored.append(key)
-            return f"vault set {key} [STORED-IN-KEYCHAIN]"
-        except RuntimeError:
-            # Store failed — redact anyway so plaintext never reaches disk.
-            failed.append(key)
-            return f"vault set {key} [VAULT-STORE-FAILED]"
+            return f"vault set {key} {grammar.STORED}"
+        except IndexNotWritten:
+            stored.append(key)
+            return f"vault set {key} {grammar.STORED} {grammar.NOT_LISTED}"
+        except (NotWritten, VaultBusy):
+            return _failed(f"{grammar.FAILED} {grammar.NOTHING_WRITTEN}")
+        except Exception:  # noqa: BLE001 - whatever failed, the value never goes on
+            return _failed(grammar.FAILED)
 
-    sanitized = _VAULT_SET_RE.sub(_replacer, text)
-    return InterceptResult(text=sanitized, stored=stored, failed=failed)
+    def _handled(command: Command) -> str:
+        try:
+            return _replacer(command)
+        except Exception:  # noqa: BLE001 - as above
+            failed.append(command.shown)
+            return ToTheEnd(f"vault set {command.shown} {grammar.UNREADABLE}")
+
+    return InterceptResult(text=replace_commands(text, _handled), stored=stored, failed=failed)
 
 
 def redact_vault_commands(text: str) -> str:
@@ -553,7 +513,6 @@ def redact_vault_commands(text: str) -> str:
 
     Use for non-owner-tier messages: prevents secrets from landing in task files
     while ensuring the Keychain is never written by an untrusted sender. Delegates
-    to the canonical vault_set_grammar implementation (single source, see the
-    module-level note above _VAULT_SET_RE) rather than reimplementing it here.
+    to the canonical vault_set_grammar implementation (single source) rather than reimplementing it here.
     """
-    return _grammar_redact_vault_commands(text, placeholder="[vault: non-owner tier — ignored]")
+    return _grammar_redact_vault_commands(text, placeholder=grammar.NOT_OWNER)
