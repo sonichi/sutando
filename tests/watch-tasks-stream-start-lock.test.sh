@@ -25,9 +25,15 @@ printf '%s\n' '#!/bin/bash' \
 printf '%s\n' '#!/bin/bash' \
   '[ "${1:-}" = 0.1 ] && [ -n "${SUTANDO_TEST_LOCK_LOG:-}" ] && echo poll >> "$SUTANDO_TEST_LOCK_LOG"' \
   'exec /bin/sleep "$@"' > "$WORK/stubbin/sleep"
-chmod +x "$WORK/stubbin/mv" "$WORK/stubbin/sleep"
+# A mkdir that stamps each attempt on the start lock: first to last attempt is the
+# takeover window, which leaves the watcher's startup out of the time.
+printf '%s\n' '#!/bin/bash' \
+  'case "$*" in */watch-tasks-stream.start-*.lock) [ -n "${SUTANDO_TEST_LOCK_LOG:-}" ] && date +%s >> "$SUTANDO_TEST_LOCK_LOG.tries" ;; esac' \
+  'exec /bin/mkdir "$@"' > "$WORK/stubbin/mkdir"
+chmod +x "$WORK/stubbin/mv" "$WORK/stubbin/sleep" "$WORK/stubbin/mkdir"
 PIDS=()
 WAIT_S=60
+TAKEOVER_MAX_S=10   # well over the handful of commands a takeover runs, far under the 30 s lock timeout
 cleanup() {
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null; [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
   sleep 0.5
@@ -61,6 +67,9 @@ polled_after_give_back() {  # the starter is back in its wait, on the lock it re
   awk -v dead=".dead.$2 -> " 'index($0, dead) { back = 1; next } back && $0 == "poll" { n++ } END { exit n < 3 }' "$1" 2>/dev/null
 }
 first_line_takes_over() { head -1 "$1" 2>/dev/null | grep -q "\.lock -> .*\.dead\.$2 "; }
+takeover_s() {  # seconds from the first lock attempt to the last; -1 if it never retried
+  awk 'NR == 1 { a = $1 } { b = $1 } END { print (NR > 1 ? b - a : -1) }' "$1/lock.log.tries" 2>/dev/null || echo -1
+}
 log_of() { sed "s#$1/state/##g" "$1/lock.log" 2>/dev/null | head -20 | tr '\n' '|'; }
 lock_of() { printf '%s/state/watch-tasks-stream.start-%s.lock' "$1" "$(printf '%s' "$(cd "$1/tasks" && pwd -P)" | cksum | cut -d' ' -f1)"; }
 mtime_stamp() {  # mtime_stamp <-1M|+1H>: a `touch -t` stamp that far from now
@@ -95,6 +104,8 @@ p="$(SUTANDO_TEST_LOCK_LOG="$WS/lock.log" start "$WS" c)"; PIDS+=("$p")
 wait_for stamped "$WS" "$p"
 check "(b) a lock left by a dead pid is taken over: watcher stamped in $((SECONDS - t0))s" "$(stamped "$WS" "$p" && echo 0 || echo 1)" "$(tail -2 "$WS/c.err" | tr '\n' '|')"
 first_line_takes_over "$WS/lock.log" "$p"; check "(b) ...without polling the lock first" $? "$(log_of "$WS")"
+t="$(takeover_s "$WS")"
+check "(b) ...and the takeover itself took ${t}s (at most ${TAKEOVER_MAX_S}s)" "$([ "$t" -ge 0 ] && [ "$t" -le "$TAKEOVER_MAX_S" ] && echo 0 || echo 1)"
 grep -q 'left by dead pid 999999; taking it over' "$WS/c.err"; check "(b) ...and says so on stderr" $?
 [ ! -d "$LOCK" ]; check "(b) ...and the lock is released after the stamp" $?
 kill -TERM -- "-$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; sleep 0.3
@@ -131,6 +142,8 @@ p="$(SUTANDO_TEST_LOCK_LOG="$WS/lock.log" start "$WS" i)"; PIDS+=("$p")
 wait_for stamped "$WS" "$p"
 check "(b3) a pid-less lock older than a few seconds is reclaimed (stamped in $((SECONDS - t0))s)" "$(stamped "$WS" "$p" && echo 0 || echo 1)" "$(tail -2 "$WS/i.err" | tr '\n' '|')"
 first_line_takes_over "$WS/lock.log" "$p"; check "(b3) ...without polling the lock first" $? "$(log_of "$WS")"
+t="$(takeover_s "$WS")"
+check "(b3) ...and the takeover itself took ${t}s (at most ${TAKEOVER_MAX_S}s)" "$([ "$t" -ge 0 ] && [ "$t" -le "$TAKEOVER_MAX_S" ] && echo 0 || echo 1)"
 kill -TERM -- "-$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; sleep 0.3
 
 # (b4) A brand-new pid-less lock (a winner between mkdir and its pid write) is
