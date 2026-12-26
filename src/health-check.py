@@ -2877,21 +2877,39 @@ def check_memory_index_integrity() -> "dict | None":
 
 VAULT_FETCH_STALE_H = 48
 VAULT_UNPUSHED_WARN_H = 24
-# A peer quiet for longer than the upper bound is taken as retired, so it stops warning.
+# A peer with nothing new for longer than the upper bound is taken as retired, so it stops warning.
 VAULT_PEER_QUIET_DAYS = (7, 30)
+
+
+def _vault_sync_scheduled() -> bool:
+    """Whether a job on this host runs this checkout's sync. `vault.enabled` does not say:
+    the sync never reads it, so a host whose config says off can still be backing up."""
+    script = REPO_DIR / "scripts" / "sync-workspace.sh"
+    plist = Path.home() / "Library" / "LaunchAgents" / "com.sutando.workspace-sync.plist"
+    job = _plist_via_plutil(plist) if plist.exists() else None
+    if any(os.path.realpath(a) == os.path.realpath(script) for a in (job or {}).get("ProgramArguments") or []):
+        return True
+    if sys.platform != "darwin":
+        try:
+            table = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            table = ""
+        if any(str(script) in line for line in table.splitlines() if not line.lstrip().startswith("#")):
+            return True
+    try:
+        crons = json.loads((WORKSPACE_DIR / "hosts" / _host_label() / "crons.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return any(isinstance(c, dict) and "sync-workspace.sh" in f"{c.get('prompt')} {c.get('shell_command')}"
+               for c in (crons if isinstance(crons, list) else []))
 
 
 def _vault_push_problem() -> "str | None":
     """What is wrong with backups LEAVING this workspace, or a peer's arriving; None when fine.
 
-    Read from local git state only, and only while the sync demonstrably runs here (a recent
-    fetch), whatever `vault.enabled` says: the sync also runs on a remote it recovers itself."""
+    Read from local git state only. The caller asks only when the sync is on."""
     git_dir = WORKSPACE_DIR / ".git"
-    try:
-        fetched = (git_dir / "FETCH_HEAD").stat().st_mtime
-        if time.time() - fetched > VAULT_FETCH_STALE_H * 3600 or not (git_dir / "HEAD").exists():
-            return None
-    except OSError:
+    if not (git_dir / "HEAD").exists() or not (git_dir / "FETCH_HEAD").exists():
         return None
 
     def _git(*args) -> "list[str] | None":
@@ -2922,7 +2940,8 @@ def _vault_push_problem() -> "str | None":
         stamp, _, peer = line.partition(" ")
         days = (time.time() - int(stamp)) / 86400
         if peer != own and low < days < high:
-            problems.append(f"no backup from {peer.split('/')[0]} for {days:.0f}d")
+            problems.append(f"nothing new from {peer.split('/')[0]} in the vault for {days:.0f}d "
+                            f"(idle, switched off, or its backup stopped)")
     return "; ".join(problems) or None
 
 
@@ -2940,19 +2959,20 @@ def check_memory_sync() -> dict:
     .env kept as a backward-compat fallback (#1446 window).
     """
     name = "memory-sync"
-    problem = _vault_push_problem()
-    if problem:
-        return {"name": name, "status": "warn", "detail": problem}
     vault = _resolved_vault()
+    scheduled = _vault_sync_scheduled()
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
-    if vault.get("_explicit_disable"):
+    if vault.get("_explicit_disable") and not scheduled:
         return {"name": name, "status": "ok", "detail": "cross-machine sync disabled (config opt-out)"}
     repo_url = _vault_remote_url(vault)
-    if not repo_url:
+    if not repo_url and not scheduled:
         # Not configured anywhere → single-machine mode is a valid choice, not
         # a warn (#2069).
         return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)"}
+    problem = _vault_push_problem()
+    if problem:
+        return {"name": name, "status": "warn", "detail": problem}
     # Current model (sync-workspace.sh): the workspace ITSELF is a git repo with
     # the vault as a remote — sync = git fetch/merge/push on the workspace, no
     # separate clone dir. So the freshness signal is the workspace's own

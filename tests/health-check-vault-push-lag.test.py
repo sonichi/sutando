@@ -12,7 +12,9 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import importlib.util
+import json
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +30,14 @@ spec.loader.exec_module(hc)
 
 OFF = {"enabled": False, "remote_url": "", "_explicit_disable": True}
 ON = {"enabled": True, "remote_url": "https://vault.example/v.git", "_explicit_disable": False}
+
+
+def read_plist(path):
+    """Stands in for the macOS-only plutil reader, with its None-on-failure contract."""
+    try:
+        return plistlib.loads(path.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
 
 
 class VaultPushLag(unittest.TestCase):
@@ -61,10 +71,23 @@ class VaultPushLag(unittest.TestCase):
         head.write_text("")
         os.utime(head, (time.time() - hours * 3600,) * 2)
 
-    def run_check(self, vault=ON):
+    def on_host(self, fn, vault=ON):
         with patch.object(hc, "WORKSPACE_DIR", self.ws), patch.object(hc, "_host_label", lambda: "me"), \
-             patch.object(hc, "_resolved_vault", return_value=vault):
-            return hc.check_memory_sync()
+             patch.object(hc, "_resolved_vault", return_value=vault), \
+             patch.object(hc.sys, "platform", "darwin"), \
+             patch.object(hc, "_plist_via_plutil", read_plist), \
+             patch.object(Path, "home", staticmethod(lambda: self.tmp / "home")):
+            return fn()
+
+    def run_check(self, vault=ON):
+        return self.on_host(hc.check_memory_sync, vault)
+
+    def install_job(self, checkout=hc.REPO_DIR):
+        plist = self.tmp / "home" / "Library" / "LaunchAgents" / "com.sutando.workspace-sync.plist"
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist.write_bytes(plistlib.dumps(
+            {"ProgramArguments": ["/bin/bash", str(checkout / "scripts" / "sync-workspace.sh"), "--default"]}))
+        return plist
 
     def peer(self, name, days):
         self.git("checkout", "-q", "-b", name)
@@ -82,8 +105,9 @@ class VaultPushLag(unittest.TestCase):
         self.assertEqual(got["status"], "warn")
         self.assertIn("2 commit(s) unpushed, oldest 57d ago", got["detail"])
 
-    def test_warns_when_the_config_says_off_but_the_sync_runs(self):
+    def test_warns_when_the_config_says_off_but_a_job_runs_the_sync(self):
         self.commit(hours=72)
+        self.install_job()
         self.assertEqual(self.run_check(OFF)["status"], "warn")
 
     def test_a_commit_waiting_for_the_next_run_is_ok(self):
@@ -100,16 +124,41 @@ class VaultPushLag(unittest.TestCase):
         self.push("other/ffffff")
         self.assertEqual(self.run_check()["status"], "ok")
 
-    def test_switched_off_and_not_running_stays_quiet(self):
+    def test_quiet_as_soon_as_the_job_is_removed(self):
         self.commit(hours=72)
-        self.fetched(hours=72)
+        plist = self.install_job()
+        self.assertEqual(self.run_check(OFF)["status"], "warn")
+        plist.unlink()
+        self.fetched(hours=0)
         got = self.run_check(OFF)
         self.assertEqual((got["status"], "opt-out" in got["detail"]), ("ok", True))
 
-    def test_a_peer_gone_quiet_is_named(self):
+    def test_a_job_that_stopped_running_is_stale_though_the_config_says_off(self):
+        self.install_job()
+        self.fetched(hours=72)
+        got = self.run_check(OFF)
+        self.assertEqual((got["status"], "stale" in got["detail"]), ("warn", True))
+
+    def test_what_counts_as_a_job_for_this_checkout(self):
+        scheduled = lambda: self.on_host(hc._vault_sync_scheduled)
+        self.assertFalse(scheduled())
+        plist = self.install_job(checkout=self.tmp / "another-checkout")
+        self.assertFalse(scheduled())
+        plist.write_bytes(b"not a plist")
+        self.assertFalse(scheduled())
+        crons = self.ws / "hosts" / "me" / "crons.json"
+        crons.parent.mkdir(parents=True)
+        crons.write_text(json.dumps([{"name": "x", "prompt": "/morning"}]))
+        self.assertFalse(scheduled())
+        crons.write_text(json.dumps([{"name": "s", "shell_command": "bash scripts/sync-workspace.sh"}]))
+        self.assertTrue(scheduled())
+
+    def test_a_peer_with_nothing_new_is_named_without_claiming_its_backup_failed(self):
         self.peer("mini", days=14)
         got = self.run_check()
-        self.assertEqual((got["status"], got["detail"]), ("warn", "no backup from mini for 14d"))
+        self.assertEqual(got["status"], "warn")
+        self.assertEqual(got["detail"], "nothing new from mini in the vault for 14d "
+                                        "(idle, switched off, or its backup stopped)")
 
     def test_an_active_or_long_retired_peer_is_not(self):
         self.peer("laptop", days=2)
