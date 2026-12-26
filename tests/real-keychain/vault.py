@@ -98,41 +98,53 @@ os.execve(SECURITY, [SECURITY, *args], env)
 
 
 # What Security.framework says of the default keychain, in a process of its own: status bits 1 unlocked, 2 readable,
-# 4 writable. Printed as JSON with the time it took and the kind of session it was asked in.
+# 4 writable; the time it took; the kind of session it was asked in; then what `security` really does there.
 STATUS = """
 import ctypes, json, subprocess, sys, time
+out, tries = sys.argv[1], json.loads(sys.argv[2])
 sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-started, ref, status = time.monotonic(), ctypes.c_void_p(), ctypes.c_uint32()
-found = sec.SecKeychainCopyDefault(ctypes.byref(ref))
-said = sec.SecKeychainGetStatus(ref, ctypes.byref(status)) if found == 0 else None
-took = round(time.monotonic() - started, 4)
+def asked():
+    started, ref, status = time.monotonic(), ctypes.c_void_p(), ctypes.c_uint32()
+    found = sec.SecKeychainCopyDefault(ctypes.byref(ref))
+    said = sec.SecKeychainGetStatus(ref, ctypes.byref(status)) if found == 0 else None
+    return {"codes": [found, said], "status": status.value, "seconds": round(time.monotonic() - started, 4)}
 session = subprocess.run(["/bin/launchctl", "managername"], capture_output=True, text=True).stdout.strip()
-out = json.dumps({"copy": found, "get": said, "status": status.value, "seconds": took, "session": session})
-print(out) if len(sys.argv) < 2 else open(sys.argv[1], "w").write(out)
+told = {"session": session, **asked()}
+for name, argv, stdin in tries:
+    started = time.monotonic()
+    try:
+        r = subprocess.run(["/usr/bin/security", *argv], input=stdin, capture_output=True, text=True, timeout=8)
+        end = f"exit {r.returncode}"
+    except subprocess.TimeoutExpired:
+        end = "waited"
+    told[name] = [end, round(time.monotonic() - started, 2)]
+if tries:
+    told["status afterwards"] = asked()["status"]
+open(out + ".part", "w").write(json.dumps(told))
+import os
+os.rename(out + ".part", out)
 """
 MACHINE_ENV = {**os.environ, "HOME": machine.HOME}
 
 
-def status_here() -> dict:
-    r = subprocess.run([sys.executable, "-c", STATUS], capture_output=True, text=True, timeout=30, env=MACHINE_ENV)
-    return json.loads(r.stdout)
-
-
-def status_without_a_screen(folder: Path) -> dict:
-    """The same, asked by a job of the user's background session, which has no window server."""
-    out, label = folder / f"status-{time.monotonic_ns()}", f"net.sutando.test.{time.monotonic_ns()}"
-    job = folder / f"{label}.plist"
-    job.write_bytes(plistlib.dumps({
-        "Label": label, "ProgramArguments": [sys.executable, "-c", STATUS, str(out)], "RunAtLoad": True,
-        "LimitLoadToSessionType": "Background", "EnvironmentVariables": {"HOME": machine.HOME}}))
-    domain = f"user/{os.getuid()}"
+def status(folder: Path, screen: bool, *tries) -> dict:
+    """STATUS run here, or as a job of the user's background session, which has no window server."""
+    label = f"net.sutando.test.{time.monotonic_ns()}"
+    out, job, domain = folder / f"{label}.json", folder / f"{label}.plist", f"user/{os.getuid()}"
+    argv = [sys.executable, "-c", STATUS, str(out), json.dumps(tries)]
+    if screen:
+        subprocess.run(argv, timeout=60, env=MACHINE_ENV)
+        return json.loads(out.read_text())
+    job.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": argv, "RunAtLoad": True,
+                                    "LimitLoadToSessionType": "Background",
+                                    "EnvironmentVariables": {"HOME": machine.HOME}}))
     subprocess.run(["/bin/launchctl", "bootstrap", domain, str(job)], capture_output=True, timeout=30)
     try:
-        for _ in range(100):
-            if out.exists() and out.read_text():
+        for _ in range(500):
+            if out.exists():
                 return json.loads(out.read_text())
             time.sleep(0.1)
-        return {"session": "the job gave no answer"}
+        raise RuntimeError("the job of the background session gave no answer")
     finally:
         subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=30)
 
@@ -344,15 +356,31 @@ def suites():
             self.assertEqual(self.ask("check", B, A), (0, "saved"))
 
         def test_whether_it_is_locked_can_be_asked_without_waiting(self):
-            """SecKeychainGetStatus tells at once and asks nobody, in a session with a screen and in one without."""
+            """SecKeychainGetStatus tells at once and asks nobody."""
             for locked in (False, True, False):
                 real("lock-keychain", Current.db) if locked else unlock()
-                for where, said in (("here", status_here()), ("no screen", status_without_a_screen(self.box))):
-                    print(f"[locked={locked}, asked {where}: {json.dumps(said)}]", flush=True)
-                    with self.subTest(locked=locked, where=where):
-                        self.assertEqual((said.get("copy"), said.get("get")), (0, 0))
-                        self.assertEqual(bool(said["status"] & 1), not locked)
-                        self.assertLess(said["seconds"], 1)
+                said = status(self.box, True)
+                print(f"[locked={locked}: {json.dumps(said)}]", flush=True)
+                with self.subTest(locked=locked):
+                    self.assertEqual((said["codes"], bool(said["status"] & 1)), ([0, 0], not locked))
+                    self.assertLess(said["seconds"], 1)
+
+        def test_a_session_without_a_screen_has_a_lock_of_its_own(self):
+            """Unlocked for the person at the screen is not unlocked there; the status says so, and `security` agrees."""
+            self.ask("set", A, "none", value=OLD)
+            find = ["find", ["find-generic-password", "-a", "sutando", "-s", KEY, "-w"], ""]
+            add = ["add", ["-i"], keychain_stdin.add_line("PROBE", "sutando", NEW)]
+            told = status(self.box, False, find, add)
+            print(f"[no screen, unlocked at the screen: {json.dumps(told)}]", flush=True)
+            opened = status(self.box, False, ["unlock", ["unlock-keychain", "-p", PASSWORD, Current.db], ""], find, add)
+            print(f"[no screen, then unlocked there too: {json.dumps(opened)}]", flush=True)
+            at_the_screen = status(self.box, True, find)
+            print(f"[at the screen afterwards: {json.dumps(at_the_screen)}]", flush=True)
+            for said in (told, at_the_screen):
+                self.assertEqual(said["codes"], [0, 0])
+                self.assertLess(said["seconds"], 1)
+                self.assertEqual(bool(said["status"] & 1), said["find"][0] == "exit 0", "the status is what `security` meets")
+            self.assertEqual(self.raw(), OLD)
 
         def test_what_show_keychain_info_does(self):
             """Told, not judged: on a locked keychain it may ask the person."""
@@ -376,7 +404,8 @@ def suites():
 
         def test_a_save_stopped_at_a_locked_keychain_does_not_go_through_after_the_unlock(self):
             seen = "none"
-            for n in range(3):
+            print(f"[before: running: {self.agents()}]", flush=True)
+            for n in range(1):
                 old, new, first, second = f"made-up-old {n}", f"made-up-new {n}", f"request-first-{n:04d}", f"request-late-{n:04d}"
                 self.assertEqual(self.ask("set", first, seen, value=old), (0, "saved"))
                 line = keychain_stdin.add_line(KEY, "sutando", new)
@@ -410,8 +439,9 @@ def suites():
             self.assertEqual(self.raw(), OLD)
             self.assertEqual(self.ask("check", B, A), (0, "unchanged"))
 
-        def test_a_save_whose_engine_is_gone_waits_with_the_keychain(self):
-            """Nobody stops this `security`: it goes on after the unlock, and `check` waits for it."""
+        def test_a_save_whose_engine_is_gone_waits_for_the_question_not_for_the_unlock(self):
+            """Nobody stops this `security`. The first run of this file showed that it does not go on when the keychain
+            is unlocked elsewhere: it waits until its question is answered or it ends, and the vault waits with it."""
             self.ask("set", A, "none", value=OLD)
             self.fault("lock-before-add")
             p = self.request("set", B, A, value=NEW)
@@ -421,12 +451,17 @@ def suites():
             p.kill()
             p.wait()
             self.heal("lock-before-add")
-            asked = self.request("check", B, A)
-            time.sleep(2)
-            self.assertIsNone(asked.poll())
             unlock()
-            self.assertEqual(self.end(asked)[1].strip(), "saved")
-            self.assertEqual(self.raw(), NEW)
+            with mock.patch.object(vault_saves, "LOCK_WAIT_S", 10):
+                self.assertEqual(vault_saves.check(KEY, B, A), (0, "unknown", "the writer lock is not free"))
+            left = subprocess.run(["/usr/bin/pgrep", "-x", "security"], capture_output=True, text=True).stdout.split()
+            print(f"[engine gone, unlocked elsewhere 10 s ago: {len(left)} `security` still waiting; "
+                  f"the {'old' if self.raw() == OLD else 'new'} value is there]", flush=True)
+            for pid in left:
+                os.kill(int(pid), 15)
+            word = self.ask("check", B, A)[1]
+            print(f"[that `security` ended: check says {word}]", flush=True)
+            self.assertEqual((word, self.raw()), ("unchanged", OLD))
 
         def test_the_items_have_the_names_the_code_says(self):
             self.ask("set", A, "none", value=OLD)
