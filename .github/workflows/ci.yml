@@ -34,6 +34,7 @@ jobs:
     outputs:
       code: ${{ steps.classify.outputs.code }}
       sparrow: ${{ steps.sparrow.outputs.sparrow }}
+      tests: ${{ steps.tests.outputs.tests }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -97,6 +98,23 @@ jobs:
           fi
           echo "sparrow=$sparrow" >> "$GITHUB_OUTPUT"
           echo "sparrow=$sparrow"
+
+      # For scripts/slow_test_files.py: only a file this pull request adds or changes may fail for its time.
+      - name: Which Python test files does the diff touch?
+        id: tests
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          tests=""
+          if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git fetch -q origin "$BASE_REF"
+            tests="$(git diff --name-only --no-renames --diff-filter=d "origin/$BASE_REF...HEAD" \
+              | { grep -E '(\.test|/test_[^/]*)\.py$' || true; } | tr '\n' ' ')"
+          fi
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          echo "tests=$tests"
 
   typecheck-and-test:
     name: lints + typecheck
@@ -515,6 +533,7 @@ jobs:
       - name: Run Python standalone tests
         env:
           SHARD: ${{ matrix.shard }}
+          CHANGED_TESTS: ${{ needs.changes.outputs.tests }}
           # Python's own monitoring records the same lines as the default tracer for less CPU.
           COVERAGE_CORE: sysmon
         run: |
@@ -601,6 +620,8 @@ jobs:
               failed=1
             fi
           done < "$RECDIR/files"
+          python3 scripts/slow_test_files.py "$RECDIR" tests/python-suite-costs.txt || {
+            failed_files+=("a slow test file of this pull request, named above"); failed=1; }
           python3 scripts/real_home_guard.py after "$RECDIR/home-names" || {
             failed_files+=("scripts/real_home_guard.py"); failed=1; }
           if [ "$failed" -ne 0 ]; then
