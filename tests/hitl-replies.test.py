@@ -362,6 +362,37 @@ class ReplyHandlerTests(unittest.TestCase):
         self.h.offer(event(reply_for(other, "allow"), eid="$e3"))
         self.assertEqual(self.h.last_outcome, "rejected")
 
+    def test_a_card_without_a_room_of_its_own_is_answered_only_where_it_was_posted(self):
+        self.mgr.record_projection(self.req.id, self.req.revision, "$card", {"room_id": "!dm:x"})
+        tap = event(reply_for(self.req, "allow"))
+        self.h.offer({**tap, "room_id": "!other:x"})
+        self.assertEqual((self.h.last_outcome, self.h.last_reason, self.mgr.get(self.req.id).status),
+                         ("rejected", "the card belongs to another room", "pending"))
+        self.h.offer({**tap, "room_id": "!dm:x"})
+        self.assertEqual(self.h.last_outcome, "applied")
+        self.h.offer({**tap, "room_id": "!other:x"})
+        self.assertEqual(self.h.last_outcome, "rejected", "not taken for the same tap again")
+
+    def test_a_press_that_names_no_room_or_a_card_with_no_posting_is_judged_as_before(self):
+        tap = event(reply_for(self.req, "allow"))
+        self.h.offer({**tap, "room_id": "!anywhere:x"})
+        self.assertEqual(self.h.last_outcome, "applied", "no posting recorded: nothing says elsewhere")
+        again = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="again", guard="hook:two",
+            actions=[Action(id="allow", kind="allow_once", label="Allow")]))
+        self.mgr.record_projection(again.id, again.revision, "$card2", {"room_id": "!dm:x"})
+        self.h.offer({**event(reply_for(again, "allow"), eid="$e9"), "room_id": ""})
+        self.assertEqual(self.h.last_outcome, "applied", "an older relay's press carries no room")
+
+    def test_a_card_with_its_own_room_still_answers_there_and_only_there(self):
+        own = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="own", guard="hook:own", room="!dm:x",
+            actions=[Action(id="allow", kind="allow_once", label="Allow")]))
+        self.h.offer({**event(reply_for(own, "allow"), eid="$e7"), "room_id": "!other:x"})
+        self.assertEqual(self.h.last_outcome, "rejected")
+        self.h.offer({**event(reply_for(own, "allow"), eid="$e8"), "room_id": "!dm:x"})
+        self.assertEqual(self.h.last_outcome, "applied")
+
     def test_unknown_action_and_unknown_requirement_are_rejected(self):
         self.h.offer(event(reply_for(self.req, "nope")))
         self.assertEqual(self.mgr.get(self.req.id).status, "pending")
