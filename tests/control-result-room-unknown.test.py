@@ -131,10 +131,12 @@ class ControlResultRefusals(unittest.TestCase):
     def test_a_settled_mark_closes_its_task_when_it_is_served_again_and_goes_when_taken(self):
         self.answer = refusal(503, {"error": "x"})
         record = json.loads(self.path.read_text())
+        record["body"] = "[no-send]"                 # nothing but a close: no text was kept
         record["failing"] = {"first": 1, "last": time.time(), "tried_s": rgb.REPLY_RETRY.window_s + 1}
         self.path.write_text(json.dumps(record))
         rgb._post_control_result(self.path)
         self.assertTrue(json.loads(self.path.read_text())["settled"])
+        self.assertEqual(self.undelivered(), [])
         self.posts.clear()
         self.answer = None
         patch = mock.patch.object(rgb, "_handle_hitl_action", lambda t: "click")
@@ -142,6 +144,21 @@ class ControlResultRefusals(unittest.TestCase):
             self.serve()
         self.assertEqual([p["body"] for p in self.posts], ["[no-send]"])
         self.assertFalse(self.path.exists())
+
+    def test_the_text_set_aside_after_a_day_goes_out_with_the_second_serve(self):
+        self.answer = refusal(503, {"error": "x"})
+        record = json.loads(self.path.read_text())
+        record["failing"] = {"first": 1, "last": time.time(), "tried_s": rgb.REPLY_RETRY.window_s + 1}
+        self.path.write_text(json.dumps(record))
+        rgb._post_control_result(self.path)
+        [kept] = self.undelivered()
+        self.posts.clear()
+        self.answer = None
+        with mock.patch.object(rgb, "_handle_hitl_action", lambda t: "click"), \
+                mock.patch.object(rgb, "_hitl_control_body", lambda out: "ignored"):
+            self.serve()
+        self.assertEqual([p["body"] for p in self.posts], ["the owner's words, to be posted"])
+        self.assertFalse(self.path.exists() or kept.exists(), "the mark and the kept text are settled")
 
     def test_marks_and_held_records_do_not_use_up_the_rounds_cut(self):
         folder = rgb._WITHHELD_CONTROL_DIR

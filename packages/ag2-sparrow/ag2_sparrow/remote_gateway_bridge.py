@@ -1994,10 +1994,16 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
         return True
     if not own and (record.get("settled") or isinstance(record.get("held_at"), (int, float))):
         return True
+    kept = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+    said = record.get("body") or "[no-send]"
+    if record.get("settled"):
+        # The text set aside when it ended goes out with the second serve; the mark's [no-send] only without it.
+        aside = _read_private_json(kept)
+        if aside and str(aside.get("body") or "").strip() not in ("", "[no-send]"):
+            said = aside["body"]
     try:
         answer = _req("POST", "/v1/results", {
-            "id": record["id"], "body": record.get("body") or "[no-send]",
-            **_result_contract(False)})
+            "id": record["id"], "body": said, **_result_contract(False)})
         if not answer and _empty_is_lost():
             _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
             return True
@@ -2030,6 +2036,8 @@ def _post_control_result(path: Path, own: bool = True) -> bool:
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
         _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
+    if record.get("settled"):
+        kept.unlink(missing_ok=True)
     return True
 
 
