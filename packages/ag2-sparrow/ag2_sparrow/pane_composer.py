@@ -36,8 +36,9 @@ _SGR = re.compile(r"\x1b\[[0-9:;]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 SGR_STRIP = _SGR
 # Dim (SGR 2) or the 256-colour GREYSCALE RAMP (232-255): styled runs are hint/ghost
 # text only. 200-231 are colour-cube entries, so real coloured input must not match.
+# A run ends at a reset or at any other colour: a typed `/command` is drawn in one.
 _GHOST = re.compile(
-    r"\x1b\[(?:2|38;5;(?:23[2-9]|24[0-9]|25[0-5]))m.*?(?=\x1b\[(?:0|22|39)m|$)")
+    r"\x1b\[(?:2|38;5;(?:23[2-9]|24[0-9]|25[0-5]))m.*?(?=\x1b\[(?:0|22|39|3[0-7]|9[0-7]|38;[\d;]+)m|$)")
 
 # Claude Code's idle footer; pane_gate and core-input-watch.py read it from here.
 CLAUDE_IDLE = re.compile(r"⏵⏵\s*bypass permissions on|←\s*for agents\b", re.I)

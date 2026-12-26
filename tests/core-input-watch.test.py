@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path as _Path
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -344,25 +345,30 @@ class TestClassify(unittest.TestCase):
         pane = _FABLE_REFUSED_MONITOR.replace("❯ \n", "❯ half-typed reply\n")
         self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
-    def test_send_keys_types_a_tuple_literally_and_enter_as_a_key(self):
+    def test_send_keys_gives_each_line_to_the_guarded_sender_and_presses_a_key_itself(self):
         from unittest.mock import patch
         calls = []
 
         class _R:
-            returncode = 0
+            returncode, stdout, stderr = 0, "", ""
         orig_run, orig_sleep = _mod.subprocess.run, _mod.time.sleep
         _mod.subprocess.run = lambda argv, **kw: calls.append(argv) or _R()
         _mod.time.sleep = lambda s: None
         try:
             with patch.object(_mod.cli_wedge, "core_target", return_value="=seat:0"):
-                self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter", "continue", "Enter")))
                 self.assertTrue(_mod.send_keys("/s", "seat", "Enter"))
+                with patch.object(_mod, "session_runtime", return_value=None):
+                    self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter", "continue", "Enter")))
+                with self.assertRaises(ValueError):
+                    _mod.send_keys("/s", "seat", ("/model opus",))
         finally:
             _mod.subprocess.run, _mod.time.sleep = orig_run, orig_sleep
         argv = __import__("tmux_pane_keys").argv
-        self.assertEqual(calls, [argv("/s", "=seat:0", "-l", "/model opus"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "-l", "continue"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "Enter")])
+        self.assertEqual(calls[0], argv("/s", "=seat:0", "Enter"))
+        self.assertEqual([c[2:4] for c in calls[1:]], [["seat", "/model opus"], ["seat", "continue"]])
+        for call in calls[1:]:
+            self.assertTrue(call[1].endswith("scripts/tmux-send-line.sh"))
+            self.assertEqual(call[4:], ["--runtime", "claude", "--socket", "/s", "--refuse-if-pending", "--only-while", "true"])
 
     def test_fable_limit_and_session_limit_stay_distinct(self):
         # One is a switch the monitor may take; the other is a wait/spend decision.
@@ -1727,6 +1733,33 @@ class TestGreySuggestionIsNoDraft(unittest.TestCase):
         grey, typed = self.both(_own(_FABLE_REFUSED_MONITOR))
         self.assertEqual(self.sent(typed), [])
         self.assertEqual(self.sent(grey), [_SWITCH])
+
+    def test_a_turn_refused_at_any_other_limit(self):
+        refused = _REFUSED_TURNS + _IDLE_FOOTER
+        own = "❯ go on\n  ⎿ \xa0\x1b[38;5;211mYou've hit your usage limit · resets 3am\x1b[39m\n" + _IDLE_FOOTER    # no completion line
+        for pane in (refused, own):
+            for shown, kind in zip((pane, *self.both(pane)), ("turn-rejected", "turn-rejected", None)):
+                with self.subTest(shown):
+                    kinds, real = [], _mod.compose_state
+
+                    def spy(*args, **kw):
+                        said = real(*args, **kw)
+                        kinds.append(said[3])
+                        return said
+                    with unittest.mock.patch.object(_mod, "compose_state", spy):
+                        self.sent(shown)
+                    self.assertEqual(kinds, [kind])
+
+    def test_what_a_person_typed_is_a_draft_in_any_colour_and_on_any_row(self):
+        rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m\n"
+        foot = rule + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+        # The first two as Claude Code 2.1.353 drew them.
+        for box, empty in (("\x1b[39m❯\xa0\x1b[7m \x1b[0m\n", True), ("\x1b[39m❯\xa0\x1b[38;5;153m/compact\x1b[7m\x1b[39m \x1b[0m\n", False),
+                           ("\x1b[38;5;246m❯\xa0\x1b[38;5;153m/compact\x1b[39m\n", False), ("\x1b[39m❯\xa0\n  a second row\n", False),
+                           (self.GREY, True), (self.TYPED, False), ("\x1b[39m❯\xa0run\x1b[38;5;246m the tests\x1b[39m\n", False)):
+            with self.subTest(box):
+                self.assertEqual(_mod._composer_is_empty(rule + box + foot), empty)
+                self.assertEqual(_mod._composer_is_empty(_mod._plain(rule + box + foot)), empty)
 
 
 class TestSendKeys(unittest.TestCase):

@@ -886,9 +886,11 @@ def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False,
+            read_back: bool = False, expected_pid: Optional[int] = None) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
-    The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
+    The prompt read, the queued-input policy and the lock are its; this only maps its exit code.
+    `read_back`: Enter only while Claude Code's composer holds exactly `line`, else it is taken out again."""
     if runtime not in ADAPTERS:
         raise ValueError(f"unknown runtime {runtime!r} (expected one of {sorted(ADAPTERS)})")
     argv = ["bash", str(script), session, line, "--runtime", runtime]
@@ -904,6 +906,10 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv.append("--require-stopped")
     if clear_own:
         argv.append("--clear-own")
+    if read_back:
+        argv += ["--only-while", "true"]      # the sender's strict way, here with nothing more to ask
+    if expected_pid is not None:
+        argv += ["--expected-pid", str(expected_pid)]
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)

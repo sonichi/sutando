@@ -118,9 +118,10 @@ class HostSeams(unittest.TestCase):
             sent.append(argv)
             if on_key:
                 on_key(len(sent), hold)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
         with patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
                 patch.object(M.subprocess, "run", run), \
+                patch.object(M, "session_runtime", lambda *a: "claude"), \
                 patch.object(M.time, "sleep", lambda s: None):
             return M.send_keys("/tmp/x.sock", "sutando-core", key), sent, probes
 
@@ -145,23 +146,23 @@ class HostSeams(unittest.TestCase):
         self.assertEqual(len(probes), 1)
         self.assertEqual((ok, sent), (False, []))
 
-    def test_a_hold_that_arrives_after_the_first_enter_stops_the_second_line(self):
-        ok, sent, _ = self._send(on_key=lambda n, hold: n == 2 and self._touch(hold))
+    def test_a_hold_that_arrives_after_the_first_line_stops_the_second(self):
+        ok, sent, _ = self._send(on_key=lambda n, hold: self._touch(hold))
         self.assertFalse(ok)
-        self.assertEqual([self._keys(a) for a in sent], [["-l", "/model opus"], ["Enter"]])
+        self.assertEqual([a[3] for a in sent], ["/model opus"])
 
     def test_every_key_goes_to_the_pane_id_fenced_on_its_pid(self):
         """`respawn-pane` keeps the pane id and changes its pid: the id alone would still
-        type into the re-launched core, so tmux compares the pid as it sends."""
-        ok, sent, probes = self._send()
+        type into the re-launched core, so the pid is compared as the key goes."""
+        ok, (argv,), probes = self._send("Enter")
         self.assertTrue(ok)
-        self.assertEqual(len(probes), 1, "the pane is read once, never re-resolved per key")
-        self.assertEqual(len(sent), 4)
-        for argv in sent:
-            head = argv[:argv.index("--")]
-            self.assertEqual(head[head.index("-t") + 1], "%12", argv)
-            self.assertEqual(head[head.index("--expected-pid") + 1], "4101", argv)
-            self.assertNotIn("=sutando-core:0", argv)
+        self.assertEqual(len(probes), 1)
+        head = argv[:argv.index("--")]
+        self.assertEqual(head[head.index("-t") + 1], "%12", argv)
+        self.assertEqual(head[head.index("--expected-pid") + 1], "4101", argv)
+        ok, sent, _ = self._send()
+        self.assertTrue(ok)
+        self.assertEqual([a[a.index("--expected-pid") + 1] for a in sent], ["4101", "4101"])
 
     def test_a_pane_tmux_refuses_ends_the_send(self):
         def run_refusing(n, hold):
@@ -337,12 +338,13 @@ class HostSeams(unittest.TestCase):
         self.assertEqual(core_input_hold.main(["x", "toggle", hold]), 2)
 
     def test_without_a_hold_file_the_send_is_as_before(self):
-        ok, sent, probes = self._send(hold_file=False)
-        self.assertTrue(ok)
-        self.assertEqual(probes, [], "no pane lookup on a host with no hold file")
-        for argv in sent:
-            self.assertIn("=sutando-core:0", argv)
-            self.assertNotIn("--expected-pid", argv)
+        for key in ("Enter", self.TWO_LINES):
+            ok, sent, probes = self._send(key, hold_file=False)
+            self.assertTrue(ok)
+            self.assertEqual(probes, [], "no pane lookup on a host with no hold file")
+            for argv in sent:
+                self.assertIn("=sutando-core:0" if key == "Enter" else "sutando-core", argv)
+                self.assertNotIn("--expected-pid", argv)
 
 
 if __name__ == "__main__":
