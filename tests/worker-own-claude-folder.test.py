@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -166,6 +167,19 @@ def private_account_file() -> None:
     F.launch(core, WORKER)
     check(not (own / ".claude.json").is_symlink() and "oauthAccount" not in read(own / ".claude.json"),
           "h) a .claude.json linked to the core's is replaced by the worker's own, without the core's account")
+    beside, away = own.with_name("w3"), core.with_name("bigger-disk")
+    away.mkdir()
+    for target in (core, own):
+        kept = (target / ".claude.json").read_bytes()
+        beside.symlink_to(target)
+        F.launch(core, "w3")
+        check(not beside.is_symlink() and "oauthAccount" not in read(beside / ".claude.json")
+              and (target / ".claude.json").read_bytes() == kept,
+              f"h) a worker folder linked to {target.name} is replaced by its own, and that one is left as it was")
+        shutil.rmtree(beside)
+    beside.symlink_to(away)
+    F.launch(core, "w3")
+    check(beside.is_symlink() and (away / ".claude.json").is_file(), "h) a folder kept elsewhere by a link stays there")
     other = core.with_name(".claude-core-workers") / "w2"
     other.parent.mkdir(exist_ok=True)
     other.write_text("not a folder")

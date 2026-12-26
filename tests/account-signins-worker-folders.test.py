@@ -24,6 +24,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import time
 import unittest
 from pathlib import Path
@@ -101,8 +103,8 @@ class FirstAccount(Folders):
         self.save(A, "a")
         real, service = cs._write, cs.keychain_service(str(self.w1))
 
-        def written_then_unconfirmed(where, *args):
-            real(where, *args)
+        def written_then_unconfirmed(where, *args, **kw):
+            real(where, *args, **kw)
             if where == service:
                 raise cs.KeychainError("it did not read back")
 
@@ -144,8 +146,8 @@ class FirstAccount(Folders):
         self.save(A, "a")
         real, service = cs._write, cs.keychain_service(str(self.w1))
 
-        def then_a_login(where, *args):
-            real(where, *args)
+        def then_a_login(where, *args, **kw):
+            real(where, *args, **kw)
             if where == service:
                 self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != service]))
                 self.live(self.w1, B, "b-login")
@@ -432,6 +434,102 @@ class FreshReader(Folders):
             cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), oauth)
             self.assertEqual(cs._index(self.ws)[KA].get("dead"), dead)
 
+    def test_a_refused_sign_in_stays_marked_when_only_its_other_fields_changed_and_not_when_it_was_renewed(self):
+        same = signin("a")
+        cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), same)
+        cs._mark_dead(self.ws, KA)
+        later = dict(same, expiresAt=same["expiresAt"] + 1, accessToken="tok-SECRET-later")
+        cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), later)
+        self.assertIs(cs._index(self.ws)[KA].get("dead"), True)
+        cs._keep(self.ws, cs._index(self.ws), KA, cs._identity(A), later, renewed=True)
+        self.assertIsNone(cs._index(self.ws)[KA].get("dead"))
+
+    def test_a_worker_folder_that_is_a_link_to_another_never_changes_that_folder(self):
+        self.save(A, "a")
+        self.save(B, "b")
+        self.live(self.core, B, "b")
+        self.live(self.w2, B, "b")
+        for target in (self.core, self.w2):
+            with self.subTest(target.name):
+                shutil.rmtree(self.w1) if not self.w1.is_symlink() else self.w1.unlink()
+                self.w1.symlink_to(target)
+                for call in (lambda: cs.switch(self.ws, self.w1, KA), lambda: cs.sign_out(self.ws, self.w1)):
+                    self.assertIn("is a link to another one", self.refused(call))
+                there = (target / ".claude.json").read_bytes()
+                with self.assertRaises(ValueError):
+                    cs._put_identity(self.w1, A)
+                self.assertEqual((target / ".claude.json").read_bytes(), there)
+
+    def test_a_worker_folder_kept_somewhere_else_by_a_link_is_still_its_own(self):
+        self.save(A, "a")
+        moved = self.app / "bigger-disk"
+        self.w1.rename(moved)
+        self.w1.symlink_to(moved)
+        self.assertIs(cs.switch(self.ws, self.w1, KA)[0], True)
+        self.assertEqual(json.loads((moved / ".claude.json").read_text())["oauthAccount"], A)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads and writes past the modes")
+    def test_a_worker_whose_folder_cannot_be_searched_or_written_stays_signed_in(self):
+        self.save(A, "a")
+        self.live(self.w1, A, "a")
+        for mode, said in ((0o000, "can't be read"), (0o500, "can't be changed")):
+            with self.subTest(oct(mode)):
+                os.chmod(self.w1, mode)
+                try:
+                    ok, words = cs.sign_out(self.ws, self.w1)
+                finally:
+                    os.chmod(self.w1, 0o700)
+                self.assertEqual((ok, said in words), (False, True), words)
+                self.assertEqual(self.token(self.w1), signin("a")["accessToken"])
+                self.assertEqual(json.loads((self.w1 / ".claude.json").read_text())["oauthAccount"], A)
+        self.assertIs(cs.sign_out(self.ws, self.w1)[0], True)
+
+    def test_a_sign_out_whose_delete_fails_puts_the_name_back(self):
+        self.save(A, "a")
+        self.live(self.w1, dict(A, extra={"kept": [1]}), "a")
+        before = json.loads((self.w1 / ".claude.json").read_text())
+        with mock.patch.object(cs, "_delete", side_effect=cs.KeychainError("security exited 1")):
+            self.assertIs(cs.sign_out(self.ws, self.w1)[0], False)
+        self.assertEqual(self.token(self.w1), signin("a")["accessToken"])
+        self.assertEqual(json.loads((self.w1 / ".claude.json").read_text()), before)
+
+    def test_sign_in_again_leaves_an_account_another_folder_took_while_it_saved_the_one_there(self):
+        self.save(A, "new")
+        self.live(self.core, B, "b")
+        start, real = cs.live_mark(self.core), cs._settle
+
+        def slow(*args, **kw):
+            self.live(self.w1, A, "a-other")
+            return real(*args, **kw)
+
+        with mock.patch.object(cs, "_settle", side_effect=slow):
+            ok, words = cs.put_in_use(self.ws, self.core, KA, cs._fp(signin("new")), start)
+        self.assertEqual((ok, "worker 11111111 is using that account" in words), (False, True), words)
+        self.assertEqual(self.token(self.core), signin("b")["accessToken"])
+
+    def test_a_login_made_in_an_empty_folder_just_before_the_write_is_not_replaced(self):
+        """Also one that can't be renewed, which can't be told from what was written by its refresh token."""
+        self.save(A, "new")
+        fp, real = cs._fp(signin("new")), cs._write
+        short = {k: v for k, v in signin("b").items() if k != "refreshToken"}
+        for there in (signin("b"), short):
+            for folder, call in ((self.core, lambda: cs.put_in_use(self.ws, self.core, KA, fp, cs.live_mark(self.core))),
+                                 (self.w1, lambda: cs.switch(self.ws, self.w1, KA))):
+                with self.subTest(folder=folder.name, renewable=there is not short):
+                    service = cs.keychain_service(str(folder))
+                    self.keychain.write_text(json.dumps([i for i in self.items() if i["s"] != service]))
+                    (folder / ".claude.json").write_text("{}")
+
+                    def login_first(where, account, *args, **kw):
+                        if where == service:
+                            self.put_item(service, json.dumps({"claudeAiOauth": there}), account)
+                        return real(where, account, *args, **kw)
+
+                    with mock.patch.object(cs, "_write", side_effect=login_first):
+                        ok, words = call()
+                    self.assertEqual((ok, "left that one in place" in words), (False, True), words)
+                    self.assertEqual(self.token(folder), there["accessToken"])
+
     def test_a_new_sign_in_is_put_in_use_on_a_signed_out_core_but_not_on_one_that_names_an_account(self):
         self.save(A, "new")
         fp = cs._fp(signin("new"))
@@ -440,7 +538,7 @@ class FreshReader(Folders):
         self.assertIn("so sign out in the app first", words)
         (self.core / ".claude.json").write_text("{}")
 
-        def a_login_wins(where, *args):
+        def a_login_wins(where, *args, **kw):
             self.live(self.core, B, "b-meanwhile")
             raise cs.KeychainError("it did not read back")
 
@@ -527,12 +625,12 @@ class SignOut(Folders):
         self.assertNotIn("Nothing changed", words)
         self.assertEqual(self.token(self.w1), signin("b-renewed")["accessToken"])
 
-    def test_a_sign_out_whose_settings_write_failed_has_freed_the_account_and_a_retry_finishes_it(self):
+    def test_a_sign_out_whose_settings_write_failed_leaves_it_signed_in_and_a_retry_finishes_it(self):
         with mock.patch.object(cs, "_put_identity", side_effect=OSError("no")):
             ok, words = cs.sign_out(self.ws, self.w1, unsaved="save")
         self.assertIs(ok, False)
-        self.assertNotIn("Nothing changed", words)
-        self.assertEqual(cs.users(self.ws, self.core), {}, "a name without a sign-in holds nothing")
+        self.assertIn("left it signed in", words)
+        self.assertEqual(self.token(self.w1), signin("b")["accessToken"])
         self.assertIs(cs.sign_out(self.ws, self.w1)[0], True)
         self.assertEqual(json.loads((self.w1 / ".claude.json").read_text()), {"theme": "dark"})
 

@@ -141,6 +141,8 @@ def ensure(core: "str | os.PathLike", worker_id: str) -> Path:
     core, own = Path(core), folder(core, worker_id)
     if not core.is_dir():
         raise FileNotFoundError("the core's Claude folder is not there")
+    if own.is_symlink() and (_into(own, core) or os.path.dirname(os.path.realpath(own)) == os.path.realpath(own.parent)):
+        own.unlink()                     # a link to the core's or another worker's folder; that folder is left as it is
     own.mkdir(parents=True, exist_ok=True)
     os.chmod(own, 0o700)
     for link in own.iterdir():           # a link a worker must not follow: the core's sign-in, ...

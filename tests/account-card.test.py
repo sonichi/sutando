@@ -1909,8 +1909,8 @@ class SelfRunClaude(SelfRunBase):
         alice = next(k for k, v in sg._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
         read, real = sg.pairs_drawn(self.ws, self.cdir, alice), sg._write
 
-        def renamed_meanwhile(*a):
-            real(*a)
+        def renamed_meanwhile(*a, **kw):
+            real(*a, **kw)
             self.put_identity_name("Beta")
         with mock.patch.object(sg, "_write", renamed_meanwhile):
             self.assertTrue(sg.switch(self.ws, self.cdir, alice, approve=read)[0])
@@ -3759,10 +3759,10 @@ class SelfRunClaudeHealth(SelfRunBase):
     def test_a_renewed_sign_in_that_cannot_be_saved_back_is_still_switched_to(self):
         real = self.sg._keep
 
-        def keep(ws, accounts, key, acct, oauth):
+        def keep(ws, accounts, key, acct, oauth, **kw):
             if oauth["accessToken"] == SECRET_A + "-fresh":
                 raise self.sg.KeychainError("x")
-            return real(ws, accounts, key, acct, oauth)
+            return real(ws, accounts, key, acct, oauth, **kw)
         with self.answer(200, {"access_token": SECRET_A + "-fresh", "expires_in": 28800}), \
                 mock.patch.object(self.sg, "_keep", side_effect=keep):
             ok, words = self.sg.switch(self.ws, self.cdir, self.ka)

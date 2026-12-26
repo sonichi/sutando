@@ -82,8 +82,10 @@ ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
 _PLAIN_FILE = ("This {whose} folder keeps its sign-in in a plain file, which stops its sessions from picking "
                "up a switch, so I can't switch it here. Switch the account in Settings instead.")
-WORKER_LINK = ("This worker's settings file is a link to another one, so I left it alone. Restart the worker to give it a "
-               "file of its own, then try again. Nothing changed.")
+WORKER_LINK = ("This worker's settings file or folder is a link to another one, so I left it alone. Restart the worker to "
+               "give it its own, then try again. Nothing changed.")
+WORKER_UNREADABLE = "This worker's settings file can't be read, so I left it signed in."
+WORKER_UNWRITABLE = "This worker's settings file can't be changed, so I left it signed in."
 CREDENTIALS_BLOCK, WORKER_CREDENTIALS_BLOCK = (_PLAIN_FILE.format(whose=w) for w in ("core's", "worker's"))
 # Claude Code's own token endpoint and client id (as skills/quota-tracker/scripts/credential-proxy.ts).
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -152,11 +154,12 @@ def _account_attr(service: str) -> str:
     return m.group(1) if m else getpass.getuser()
 
 
-def _write(service: str, account: str, secret: str) -> None:
-    """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`."""
+def _write(service: str, account: str, secret: str, new: bool = False) -> None:
+    """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`. `new`: there
+    was none, so one that is there by now is a sign-in made meanwhile and is not replaced."""
     if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
         raise Unwritable("an item name it cannot quote")
-    line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
+    line = f'add-generic-password {"" if new else "-U "}-a "{account}" -s "{service}" {_secret_arg(secret)}\n'
     over = len(line.encode("utf-8")) - LINE_MAX
     if over > 0:
         # Sizes only, never content, so whoever meets this can say by how much it missed. What fits
@@ -260,8 +263,13 @@ def blocked(cdir: Path) -> bool:
 
 
 def _linked(cdir: Path) -> bool:
-    """A worker's folder whose `.claude.json` is a link: the core's, in a folder not refreshed yet. Never written through."""
-    return core_of(cdir) is not None and os.path.islink(cdir / ".claude.json")
+    """A worker's folder whose `.claude.json` is a link (the core's, in a folder not refreshed yet), or that is itself a
+    link to the core's or another worker's folder. Never written through."""
+    if core_of(cdir) is None:
+        return False
+    real = os.path.realpath(cdir)
+    return os.path.islink(cdir / ".claude.json") or (
+        os.path.islink(cdir) and any(os.path.realpath(d) == real for d in _folders(cdir).values() if d != cdir))
 
 
 # ── the other folders a sign-in can be in ─────────────────────────────────────────────────────────
@@ -368,15 +376,17 @@ def _owner(accounts: dict, fp: str) -> Optional[str]:
     return next((k for k, v in accounts.items() if fp in (v.get("fps") or [])), None)
 
 
-def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict) -> None:
-    """Save `oauth` as `key`'s sign-in (the caller has proven it is), its fingerprint recorded."""
+def _keep(ws: Path, accounts: dict, key: str, acct: dict, oauth: dict, renewed: bool = False) -> None:
+    """Save `oauth` as `key`'s sign-in (the caller has proven it is), its fingerprint recorded. `renewed`: the token
+    endpoint just accepted it, so a mark that it was refused goes."""
     secret = json.dumps(oauth, separators=(",", ":"), sort_keys=True)
-    same = _read(SAVED_SERVICE, key) == secret
-    if not same:
+    if _read(SAVED_SERVICE, key) != secret:
         _write(SAVED_SERVICE, key, secret)
-    fp = _fp(oauth)
-    fps = [f for f in (accounts.get(key) or {}).get("fps") or [] if f != fp][-(FP_KEPT - 1):] + [fp]
-    dead = {"dead": True} if same and (accounts.get(key) or {}).get("dead") is True else {}   # still the refused one
+    fp, was = _fp(oauth), accounts.get(key) or {}
+    known = was.get("fps") or []
+    fps = [f for f in known if f != fp][-(FP_KEPT - 1):] + [fp]
+    # The endpoint refused the refresh token: whatever else of the sign-in changed, that one is still refused.
+    dead = {"dead": True} if was.get("dead") is True and known[-1:] == [fp] and not renewed else {}
     accounts[key] = {"label": label_of(acct), "account": acct, "fps": fps, "at": int(time.time()), **dead}
     _write_index(ws, accounts)
     forgotten_signins.clear(forgotten_signins.path_of(ws, "claude"), key)
@@ -616,7 +626,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
         return False, _kept(EXPIRED.format(label=label), in_use)
     if fresh is not want:
         try:
-            _keep(ws, _index(ws), key, entry["account"], fresh)
+            _keep(ws, _index(ws), key, entry["account"], fresh, renewed=True)
         except (KeychainError, OSError):
             pass  # the switch still carries it; the next card offers to save it
         want = fresh
@@ -635,7 +645,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     if other and _key_in(_index(ws), cdir) != key:
         return False, HELD.format(label=label, who=_named(other))
     try:
-        _write(service, account, after)
+        _write(service, account, after, new=before is None)
     except Unwritable as e:
         return False, f"Couldn't switch to {label}: the sign-in is {e}. Nothing changed."
     except KeychainError as e:
@@ -685,8 +695,12 @@ def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
         return False, "That is not a worker's own folder. Nothing changed."
     if blocked(cdir):
         return False, "This worker keeps its sign-in in a plain file, so I can't sign it out here. Nothing changed."
-    if _linked(cdir):
-        return False, WORKER_LINK
+    try:
+        if _linked(cdir):
+            return False, WORKER_LINK
+        named = _has_settings(cdir)
+    except (OSError, ValueError):
+        return False, WORKER_UNREADABLE
     service = keychain_service(str(cdir))
     try:
         with _locked(ws):
@@ -697,20 +711,38 @@ def sign_out(ws: Path, cdir: Path, unsaved: str = "") -> tuple:
             was = _settle(ws, cdir, before, add=unsaved == "save")
             if _live_blob(cdir) != before:
                 return False, "The sign-in changed while I was saving it, so this worker is still signed in. Try again."
-            named = (cdir / ".claude.json").exists()
-            if named and not isinstance(_parsed((cdir / ".claude.json").read_text(encoding="utf-8")), dict):
-                return False, "This worker's settings file can't be read, so I left it signed in."
-            if before is not None:
-                _delete(service, _account_attr(service))
-                if _read(service) is not None:
-                    raise KeychainError("it is still there")
+            # The name goes first: a file that can't be written then stops this with the sign-in still there.
+            was_acct = oauth_account(str(cdir))
             if named:
-                _put_identity(cdir, None)
+                try:
+                    _put_identity(cdir, None)
+                except (OSError, ValueError):
+                    return False, WORKER_UNWRITABLE
+            try:
+                if before is not None:
+                    _delete(service, _account_attr(service))
+                    if _read(service) is not None:
+                        raise KeychainError("it is still there")
+            except KeychainError:
+                if was_acct is not None:
+                    _put_identity(cdir, was_acct)
+                raise
     except (KeychainError, OSError, ValueError) as e:
         return False, f"I couldn't confirm that this worker is signed out ({type(e).__name__}). Try again."
     lost = _signed_in(before) and not was["kept"]
     return True, "Signed this worker out." + (" Its latest sign-in wasn't saved, so using that account again may need "
                                               "a new sign-in." if lost else "")
+
+
+def _has_settings(cdir: Path) -> bool:
+    """Whether the folder has a `.claude.json`; OSError or ValueError when it can't be looked up or read."""
+    try:
+        os.lstat(cdir / ".claude.json")     # exists() reads a permission error as "absent"
+    except FileNotFoundError:
+        return False
+    if not isinstance(json.loads((cdir / ".claude.json").read_text(encoding="utf-8")), dict):
+        raise ValueError("not an object")
+    return True
 
 
 def left_unchanged(ok, words: str) -> bool:
@@ -735,7 +767,7 @@ def said_moved(words: str) -> bool:
 
 
 def _mark_dead(ws: Path, key: str) -> None:
-    """Note (no secret) that the endpoint refused `key`'s saved refresh token; the next save of it clears that."""
+    """Note (no secret) that the endpoint refused `key`'s saved refresh token; a save of another one clears that."""
     try:
         accounts = _index(ws)
         if key in accounts:
@@ -871,14 +903,16 @@ def _is_back(service: str, before: Optional[str]) -> bool:
 
 
 def _undo(service: str, account: str, before: Optional[str], words: str, wrote: object = None) -> str:
-    """The folder's item put back to `before`. Where there was none, only the sign-in just written (`wrote`)
-    is taken out: another one there is a login made meanwhile."""
+    """The folder's item put back to `before`. Where there was none, only what is known to be the sign-in just
+    written (`wrote`) is taken out: anything else there is a login made meanwhile."""
     try:
         if before is None:
-            there = _oauth_of(_read(service))
-            mine = wrote if isinstance(wrote, dict) else _oauth_of(wrote)
-            if there and mine and _fp(there) != _fp(mine):
-                return words + " A new sign-in was made there meanwhile, so I left that one in place."
+            there = _read(service)
+            if there is None:
+                return words + " Nothing changed."
+            live, mine = _oauth_of(there), wrote if isinstance(wrote, dict) else _oauth_of(wrote)
+            if there != wrote and not (live and mine and _fp(live) == _fp(mine)):
+                return words + " Another sign-in is there now, so I left that one in place."
             _delete(service, account)
         else:
             _write(service, account, before)
@@ -1037,8 +1071,12 @@ def _put_in_use(ws: Path, cdir: Path, key: str, fp: str, start: str) -> tuple:
     if not still:
         return False, NOT_IN_USE.format(label=label, why="the sign-in in use changed while I was saving it")
     after = json.dumps({**base, "claudeAiOauth": want}, separators=(",", ":"))
+    # As in a switch: saving the one being left may have waited on the network.
+    other = held_by(ws, cdir, key)
+    if other and _key_in(_index(ws), cdir) != key:
+        return False, NOT_IN_USE.format(label=label, why=f"{_named(other)} is using that account")
     try:
-        _write(service, account, after)
+        _write(service, account, after, new=before is None)
     except Unwritable as e:
         return False, NOT_IN_USE.format(label=label, why=f"the sign-in is {e}")
     except KeychainError as e:
