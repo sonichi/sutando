@@ -10,6 +10,7 @@ Run: python3 tests/lost-announcement-is-queued.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+from _helpers.process_group import popen_bound
 
 isolate_os_environ()
 
@@ -135,8 +136,8 @@ watcher_pid=$!
             (ws / "bin" / "fswatch").chmod(0o755)
             env = isolated_child_env(PATH=f"{ws}/bin:/usr/bin:/bin", TMPDIR=td, SUTANDO_WORKSPACE_DIR=td, SUTANDO_ANNOUNCED_LOG=f"{ws}/announced",
                                      SUTANDO_PY=sys.executable)
-            watcher = subprocess.Popen(["/bin/bash", str(REPO / "src/watch-tasks-stream.sh"), f"{ws}/tasks", "--role", "standby", "--inbox", f"{ws}/tasks"],
-                                       env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            watcher = popen_bound(["/bin/bash", str(REPO / "src/watch-tasks-stream.sh"), f"{ws}/tasks", "--role", "standby", "--inbox", f"{ws}/tasks"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 end = time.monotonic() + 60
                 while not (ws / "env").exists() and watcher.poll() is None and time.monotonic() < end:
