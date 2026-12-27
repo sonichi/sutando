@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -411,6 +412,8 @@ class Launcher(unittest.TestCase):
         td = Path(self.td.name)
         self.ws = td / "workspace"
         (self.ws / "state").mkdir(parents=True)
+        # A live pid: the launcher then starts no relay loop, which would outlive the test and write in its folder.
+        (self.ws / "state" / "core-supervisor-relay-loop.pid").write_text(str(os.getpid()))
         self.bin = td / "bin"
         self.bin.mkdir()
         self.sess = td / "sess"

@@ -224,7 +224,7 @@ def main() -> int:
     check("the delivery log shows the parsed body, not the raw markers",
           len(sent) == 1 and "[channel:" not in sent[0], repr(sent))
 
-    from policy.egress.result import TEAM_LEAK_RESULT as NOTICE
+    from policy.egress.result import HELD_BACK_MESSAGE as NOTICE
 
     leak = "copy failed: [Errno 2] No such file: /Users/someone/private/plan.md"
     posts, case_log = deliver("proactive-leak-other.txt", f"[channel: D0STRANGER]\n{leak}\n")
@@ -260,11 +260,11 @@ def main() -> int:
                            f"[channel: D0STRANGER]\nweekly summary\n[attach: {private}]\n[attach: {missing}]\n")
         texts = [p.get("text", "") for p in posts]
         check("a redirected body's denied / missing notices name no local path",
-              "(file access denied: report.png)" in texts and "(file not found: missing.png)" in texts
+              texts.count("I couldn't attach a file to this message.") == 2 and not any("report" in t or "missing" in t for t in texts)
               and not any(str(private.parent) in t or "/Users/" in t for t in texts), repr(texts))
         posts, _ = deliver("proactive-notice-owner.txt", f"weekly summary\n[attach: {missing}]\n")
-        check("the owner DM still gets the full path in its notice",
-              f"(file not found: {missing})" in [p.get("text") for p in posts], repr(posts))
+        check("the owner's DM gets the name of the file, and no path",
+              "I couldn't attach missing.png: I can't find it." in [p.get("text") for p in posts], repr(posts))
         public = str(private.parent / "public.png")
         deliver("proactive-notice-public.txt", f"[channel: D0STRANGER]\nchart\n[attach: {public}]\n")
         check("an allowlisted attachment to a non-owner destination is still uploaded",

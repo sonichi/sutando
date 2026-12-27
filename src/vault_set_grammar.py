@@ -5,13 +5,15 @@ Canonical source for `vault_intercept.py` and the vendored ag2-sparrow copy; sta
 A command is accepted in two forms, each filling its line to the end: `vault set KEY word`, and
 `vault set KEY "text"` with any kind of quotes, where the text may run over lines. In any other form it
 cannot be told where the value ends, so the command has no value and everything after it goes, to the end
-of the message. Only a sentence that mentions the command is left alone (`_is_mention`).
+of the message. Only a sentence that mentions the command is left alone (`_is_mention`). An address or a
+file name that holds the command encoded (`%20`, `+`) is left out whole, and never stored from.
 """
 from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Callable, NamedTuple, Optional
+from bisect import bisect_left, bisect_right
+from typing import Callable, Iterator, NamedTuple, Optional, Sequence
 
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
 NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
@@ -38,6 +40,8 @@ NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGEN
             f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
+LEFT_OUT = "[left out: it names the vault command, and nothing was stored]"
+LEFT_OUT_TO_THE_END = "[left out, with everything after it: it names the vault command, and nothing was stored]"
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
@@ -71,7 +75,7 @@ _HANDS_OVER = re.compile(rf"[^\w \n{_DOUBLE}{_SINGLE}{_MARK}.,;:!?)。、]")
 # A line that is a name and a value, without the command.
 _NAME_AND_VALUE = re.compile(rf"\W*(?:[A-Z][A-Z0-9]*_[A-Z0-9_]* +(?:[^ ]+|[{_DOUBLE}{_SINGLE}`].*) *|\w+\W* *=.*)")
 # A file a bridge names on the message's line; it is no part of a value, and stays.
-_ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]*\]")
+_ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]{0,4096}\]")
 # Who a message is for or from, a tag or a list number: with marks, what may stand before a command that opens a line.
 _ADDRESS = re.compile(r"\[[^\]\n]*\]|<[@#!][^>\n]*>|@\S+|\b\w{1,20}:(?= )|\b\d{1,3}[.)](?= )")
 _WORD = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*[.,!?;:)…\"”]*")
@@ -193,12 +197,117 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     return Command(key, text[first:last], quoted), start, last, end
 
 
+# An address or a file name, as far as an encoder leaves it in one piece.
+_PIECE = re.compile(r"[^\s\"<>]+")
+_SCHEME = re.compile(r"(?<![A-Za-z0-9.-])[A-Za-z][A-Za-z0-9.-]*://")
+_CODES = re.compile(r"(?:%[0-9A-Fa-f]{2})+|(?<=\S)\+|\+(?=\S)")
+
+
+def _without_codes(text: str) -> "tuple[str, Sequence[int]]":
+    """`text` with its `%` codes and joining `+` read, those of an address inside another address too; and for each
+    character the place in `text` it came from, that of the first code for a row of them."""
+    at: "Sequence[int]" = range(len(text))
+    for _ in range(5):
+        out, came, done = [], [], 0
+        for m in _CODES.finditer(text):
+            plain = " " if m[0] == "+" else bytes.fromhex(m[0].replace("%", "")).decode("utf-8", "replace")
+            out += (text[done:m.start()], plain)
+            came += [*at[done:m.start()], *[at[m.start()]] * len(plain)]
+            done = m.end()
+        if not done:
+            break
+        text, at = "".join(out) + text[done:], [*came, *at[done:]]
+    return text, at
+
+
+def _encoded_commands(text: str, view: str, at: "Sequence[int]") -> "Iterator[re.Match]":
+    """Every command in `view`, which is `text` without its codes, that is not there as typed."""
+    if view != text:
+        for m in _COMMAND.finditer(_seen(view)):
+            if view[m.start():m.end("set")] != text[at[m.start()]:at[m.end("set") - 1] + 1]:
+                yield m
+
+
+def _value_in(tail: str) -> Optional[bool]:
+    """Whether a name and a value stand in `tail`, the rest of a piece behind the command; None when the value opens a
+    quote that does not close there."""
+    m = re.match(r"[^\s=&#]+[\s=]+(\S)", tail)
+    if not m:
+        return False
+    alike = _ALIKE.get(m[1])
+    return True if alike is None or any(c in alike for c in tail[m.end():]) else None
+
+
+def _goes_on(tail: str, after: str) -> bool:
+    """Whether a value may stand in `after`, the text behind an address whose command has only `tail` behind it."""
+    if tail[:1] in tuple("/#&?"):
+        return False
+    lines = [line.split() for line in after.split("\n")]
+    same = lines[0]
+    following = same or next((line for line in lines[1:] if line), [])
+    name = tail.strip(" :=")
+    if not following:
+        return False
+    odd = not _WORD.fullmatch(following[0])
+    if not name:
+        return bool(same) and odd or len(following) > 1 and len(following[0]) > 2 and bool(_PLAIN_NAME.fullmatch(following[0])) or bool(_NAME_AND_VALUE.fullmatch(" ".join(following)))
+    return bool(_PLAIN_NAME.fullmatch(name)) or (bool(same) or len(following) == 1) and odd
+
+
+def _leave_out_encoded(text: str) -> str:
+    """`text` with each address or file name that names the command in encoded form left out whole, and with all that
+    follows it where the value may stand there. An attached file stays when at most one plain word follows the command in it."""
+    if "%" not in text and "+" not in text:
+        return text
+    view, at = _without_codes(text)
+    found = list(_encoded_commands(text, view, at))
+    if not found:
+        return text
+    pieces = [p.span() for p in _PIECE.finditer(text)]
+    attached = [a.span() for a in _ATTACHED.finditer(text)]
+
+    def piece(place: int) -> "tuple[int, int]":
+        return pieces[bisect_right(pieces, (place, len(text))) - 1]
+
+    out, done, begins = [], 0, -1
+    for m, later in zip(found, [*found[1:], None]):
+        if at[m.start()] < done:
+            continue
+        begins = at[m.start()] if begins < 0 else begins
+        first, last = piece(begins), piece(at[m.end("set") - 1])
+        if later and piece(at[later.start()]) == last:  # the last command of a piece says what follows it
+            continue
+        scheme = _SCHEME.search(text, first[0], begins)
+        start, end = max(done, scheme.start() if scheme else first[0]), last[1]
+        begins = -1
+        file = next((b for a, b in attached if a <= start < b), None)
+        end = file - 1 if file else end
+        stop = bisect_left(at, end)
+        value = _value_in(_seen(view[m.end():stop])) if file or first == last else None
+        if file:
+            word = re.sub(r"\.\w{1,5}$", "", _seen(view[m.end():stop]).strip())
+            if value is False and (not word or _WORD.fullmatch(word)):
+                continue
+            rest = False
+        elif first != last or value is False and "/" not in text[start:end]:  # broken, or typed by hand: judged as if typed
+            near = max(0, m.start() - 2000)
+            said = _seen(view[near:m.end() + 4000])
+            rest = _read(said, said, _COMMAND.search(said, m.start() - near))[0] is not None
+        else:
+            rest = value is None or not value and _goes_on(_seen(view[m.end("set"):stop]), view[stop:stop + 4000])
+        if rest:
+            return "".join([*out, text[done:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
+        out += (text[done:start], LEFT_OUT)
+        done = end
+    return "".join(out) + text[done:]
+
+
 def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
     """`text` with each command replaced by what `handle` answers for it, None to leave it. A command with no
     value, and one answered ToTheEnd, takes everything after it. An attached file it covers stays."""
     view, out, done = _seen(text), [], 0
     if "vault" not in view.lower():
-        return text
+        return _leave_out_encoded(text)
     m = _COMMAND.search(view)
     while m:
         command, start, value_end, end = _read(text, view, m)
@@ -210,12 +319,12 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
                     covered[len(covered.rstrip()):])
             done = end
         m = _COMMAND.search(view, end)
-    return "".join(out) + text[done:]
+    return _leave_out_encoded("".join(out) + text[done:])
 
 
 def names_the_command(line: str) -> bool:
     """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
-    return bool(_COMMAND.search(_seen(line)))
+    return bool(_COMMAND.search(_seen(line)) or any(_encoded_commands(line, *_without_codes(line))))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:

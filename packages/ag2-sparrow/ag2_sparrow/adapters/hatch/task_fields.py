@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import ipaddress
 import json
 import os
 import re
@@ -17,33 +16,17 @@ import sys
 from pathlib import Path
 
 from ... import agent_triggers, gateway_instance, local_task_protocol, task_hold
+from ...agent_identity import MXID_RE, valid_mxid  # noqa: F401 - read from here by this adapter
 from ...task_io import attested_headers, is_collaborator
 
 SNIPPET_MAX = 500
 REPLY_CONTEXT_MAX = 2000
-# Matrix user id: @localpart:server_name (DNS name, IPv4 or [IPv6], optional :port).
-# fullmatch only: `$` would also match before a trailing newline.
-_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
-                     rf"{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?")
 EXIT_BAD_AGENT = 3
 HELD_AWARE_ENV = "HATCH_HOOK_HELD_AWARE"
 CHANNEL_KINDS = ("dm", "room")
 # The gateway folds a message onto one line, so a reply fallback ("> <@sender> quoted"
 # lines, a blank line, the reply) arrives as "> <@sender> quoted  reply".
 _REPLY_FALLBACK = re.compile(r"\A>\s?<[^>\s]+>.*?(?<!\s)\s{2,}(?=\S)")
-
-
-def valid_mxid(value: str) -> bool:
-    m = MXID_RE.fullmatch(value or "")
-    if m is None:
-        return False
-    if m["ipv6"] is not None:
-        try:
-            ipaddress.IPv6Address(m["ipv6"])
-        except ValueError:
-            return False
-    return m["port"] is None or 0 < int(m["port"]) <= 65535
 
 
 def _split(text: str) -> "tuple[str, str]":

@@ -1065,7 +1065,7 @@ class Hooks(unittest.TestCase):
         self.assertEqual([p["execution_generation"] for p in fake.posted("/v1/results")], [1])
 
     def test_a_newer_generation_gets_its_own_run_whatever_the_earlier_run_was_doing(self):
-        for state in ("queued", "claimed", "running", "answered"):
+        for state in ("queued", "claimed", "running", "rows-gone", "answered"):
             with self.subTest(state=state):
                 tid = f"task-g1-g2-{state}"
                 fake = self.served_acked(tid)
@@ -1076,6 +1076,10 @@ class Hooks(unittest.TestCase):
                 elif state == "running":
                     with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
                         fh.write(json.dumps({"ts": time.time() + 5, "kind": "working", "task": {"id": tid}}) + "\n")
+                elif state == "rows-gone":              # its rows have left the live log for the day's own file
+                    old = gw._STATE / time.strftime("agent-activity.archive.%Y-%m-%d.jsonl", time.gmtime())
+                    old.write_text(json.dumps({"ts": time.time() + 1, "kind": "working", "task": {"id": tid}}) + "\n")
+                    self.addCleanup(old.unlink)
                 elif state == "answered":
                     self.core_writes(tid, "generation 1's answer")
                 self.reserved(tid, inflight)
@@ -1088,7 +1092,7 @@ class Hooks(unittest.TestCase):
                 if state == "queued":
                     self.assertFalse((gw.TASKS_DIR / f"{tid}.txt").exists(), "the untaken run is withdrawn")
                     self.assertEqual(stops, [])
-                elif state in ("claimed", "running"):
+                elif state in ("claimed", "running", "rows-gone"):
                     self.assertEqual(len(stops), 1, "the core is asked to stop the earlier run")
                 else:
                     self.assertEqual(stops, [], "an answered run has nothing to stop")
@@ -3205,6 +3209,46 @@ class Hooks(unittest.TestCase):
         self.assertEqual(sum("wake for task-h8: not run here" in m for m in self.logs), 1,
                          "logged once per episode, not per re-serve")
 
+    def test_a_wakes_file_says_what_became_of_its_question(self):
+        """The server's outcomes: answered; answered_in_chat for a card closed over an answer in words; expired."""
+        chat = {"question_id": "q1", "outcome": "answered_in_chat", "answered_by": None, "answer": None}
+        tap = {"question_id": "q2", "outcome": "answered", "answered_by": "@o:x",
+               "answer": {"kind": "choice", "option_id": "b"}}
+        never = {"question_id": "q3", "outcome": "expired", "answered_by": None, "answer": None}
+        replaced = {"question_id": "q4", "outcome": "replaced_question_answered", "answered_by": None, "answer": None}
+        not_a_yes = "No answer is not a yes: do not do what you asked about."
+        for i, (blockers, has, lacks) in enumerate((
+                ([chat], ("was answered in words in the chat, not on its card", "Another task got those words",
+                          "Do not do it here too, do not ask again and do not take a default answer"),
+                 ("expired", "Continue from the answer")),
+                ([tap], ("was answered, as quoted above", "Continue from the answer"),
+                 ("in the chat", "expired", not_a_yes)),
+                ([chat, tap], ("one of several", "If it was answered: Continue from the answer",
+                               "If it was answered in words in the chat, not on its card: Another task got those words"),
+                 ("expired", not_a_yes)),
+                ([never], ("closed without an answer, as quoted above", "the question expired unanswered", not_a_yes,
+                           "say in the result what still waits"), ("Continue from the answer", "was answered", "Go on")),
+                ([never, tap], (f"If it closed without an answer: {not_a_yes}", "If it was answered: Continue"), ()),
+                ([replaced], ("There is an answer, on that other question: read it there and go by it",),
+                 ("expired", not_a_yes, "Continue from the answer")))):
+            with self.subTest([b["outcome"] for b in blockers]):
+                task = {"id": f"task-h8w{i}", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
+                self.assertIsNotNone(gw._write_task(dict(task)))
+                (gw.TASKS_DIR / "archive").mkdir(exist_ok=True)
+                (gw.TASKS_DIR / f"{task['id']}.txt").rename(gw.TASKS_DIR / "archive" / f"{task['id']}.txt")
+                (gw.RESULTS_DIR / "archive").mkdir(exist_ok=True)
+                (gw.RESULTS_DIR / "archive" / f"{task['id']}.txt").write_text("I asked.")
+                run = f"{task['id']}~~2"
+                self.assertEqual(gw._write_task({**task, "wake": {"blocker_episode_id": "e1",
+                                                                  "resolved_blockers": blockers}}), (run, True))
+                text = (gw.TASKS_DIR / f"{run}.txt").read_text()
+                for part in has:
+                    self.assertIn(part, text)
+                turn = "\n".join(line for line in text.splitlines()
+                                 if line.startswith("task: ") or "This is a NEW turn" in line)
+                for part in lacks:
+                    self.assertNotIn(part, turn)
+
     def test_a_wake_for_a_task_stopped_meanwhile_is_withdrawn_unrun(self):
         task = {"id": "task-h8c", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
         self.assertIsNotNone(gw._write_task(dict(task)))
@@ -5095,7 +5139,7 @@ class Hooks(unittest.TestCase):
         def urlopen(req, timeout=None):
             seen.update(req.header_items())
             return Resp()
-        with mock.patch.object(gw.urllib.request, "urlopen", side_effect=urlopen):
+        with mock.patch.object(gw.gateway_instance, "urlopen", side_effect=urlopen):
             try:
                 gw._req("POST", "/v1/tasks/task-key/ack", {"id": "task-key"}, operation_id="ack-0123")
             except Exception:  # noqa: BLE001 — only the request it built is under test

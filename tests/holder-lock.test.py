@@ -33,6 +33,13 @@ except ImportError:
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tests" / "_helpers"))
+from passwd_home import own_passwd_home  # noqa: E402
+
+# The user database's home, for this process and the children below: a folder of this test's own.
+_PASSWD_HOME = tempfile.TemporaryDirectory(prefix="passwd-home-")
+os.environ[own_passwd_home.ENV] = os.path.realpath(_PASSWD_HOME.name)
+os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (os.environ.get("PYTHONPATH"), str(Path(own_passwd_home.__file__).parent))))
+own_passwd_home.install()
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 import holder_lock as SRC  # noqa: E402
@@ -43,7 +50,7 @@ from holder_lock_contract import FirstActContract, snapshot  # noqa: E402
 
 POSIX = os.name == "posix"
 WAIT = 10.0
-BOOT = """
+BOOT = own_passwd_home.child_code("") + """
 import sys
 kind, home = sys.argv[1], sys.argv[2]
 if kind == "src":
@@ -103,7 +110,7 @@ class HolderLockTest(unittest.TestCase):
         self.addCleanup(self.drop_owner)
 
     def real_home(self):
-        """From here on the module resolves this uid's real home, as a child process would."""
+        """From here on the module asks the user database for this uid's home, as a child process would."""
         if self.home_patched:
             self.home_patch.stop()
             self.home_patched = False
@@ -192,7 +199,7 @@ class HolderLockTest(unittest.TestCase):
         return Path(self.hl.lock_dir(str(root)))
 
     def forget_lock_dir(self, root):
-        """At cleanup, remove the real-home lock dir of `root` if the root still exists."""
+        """At cleanup, remove the lock dir of `root` under the user database's home if the root still exists."""
         def drop():
             if os.path.isdir(root):
                 shutil.rmtree(self.hl.lock_dir(root), True)
@@ -409,16 +416,18 @@ class HolderLockTest(unittest.TestCase):
         self.assertEqual([n for n in os.listdir(self.ldir()) if n.startswith("waiting.")], [])
 
     def test_wait_calls_on_tick_and_honours_an_absolute_deadline(self):
-        ticks = []
-        with self.flock_elsewhere():
-            began = time.monotonic()
-            r = self.hl.wait(str(self.root), install_id="x", deadline=began + 0.5, poll=0.1,
+        ticks, now, naps = [], [100.0], []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            now[0] += seconds
+        with self.flock_elsewhere(), mock.patch.object(self.hl, "time", mock.Mock(
+                wraps=time, monotonic=lambda: now[0], sleep=sleep)):
+            r = self.hl.wait(str(self.root), install_id="x", deadline=100.5, poll=0.125,
                              on_tick=lambda e, h: ticks.append((e, h)))
-            took = time.monotonic() - began
         self.assertIsInstance(r, self.hl.TimedOut)
-        self.assertGreaterEqual(len(ticks), 3)
-        self.assertEqual([e for e, _ in ticks], sorted(e for e, _ in ticks))
-        self.assertTrue(0.5 <= took < 2.0, took)
+        self.assertEqual([e for e, _ in ticks], [0.0, 0.125, 0.25, 0.375])
+        self.assertEqual((naps, now[0]), ([0.125] * 4, 100.5), "it polls until the deadline, and not past it")
         self.assertEqual(ticks[0][1], self.hl.Missing())
 
     # ── §1.3 publish ──
