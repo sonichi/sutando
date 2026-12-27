@@ -392,6 +392,26 @@ def _newer_gate(newer: str, adapter: RuntimeAdapter) -> Optional[str]:
 _DIALOG_SHAPE = re.compile(r"^\s*(?:[❯›»>]\s*)?\d{1,2}[.)]\s+\S|^\s*[╭╰┌└│┃]|[(\[]y/n[)\]]", re.I | re.M)
 
 
+def marks_another_command(capture: str, line: str, adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """Whether the command list at the input box, on either side of it, marks another command than the one `line` begins
+    with: an Enter runs the marked one. A row may show another name in brackets, or be cut at its start."""
+    rows = [_SGR.sub("", raw).rstrip() for raw in (capture or "").splitlines()]
+    at = pane_composer.prompt_index(rows, adapter)
+    if at is None or not line.startswith("/"):
+        return False
+    end = next((i for i in range(at + 1, len(rows)) if BORDER_LINE.match(rows[i])), len(rows))
+    for side in (rows[end + 1:], rows[:max(at - 1, 0)][::-1]):
+        for row in side:
+            if not (row[:1] == " " and pane_composer.COMMAND_ROW.match(row) or row.startswith(" " * 8)):
+                break
+            marked = re.match(rf"\s+{adapter.glyph}\s*(\S+(?: \S+)*)", row)
+            if marked:
+                ours, shown = line.split()[0].lower(), marked[1].lower()
+                name, _, other = shown.partition(" (")
+                return not (ours == name or ours[1:] == other.rstrip(")") or shown[0] == "…" and ours.endswith(shown[1:]))
+    return False
+
+
 def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
     """`capture` with the command list below its input box left blank, when a command is typed there: the list is that
     line's own. A description that reads like a dialog stays (slash_menu_gate_rows)."""
@@ -880,12 +900,12 @@ MAY = "may"
 
 
 def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
-            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None) -> tuple:
+            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None, enter: bool = False) -> tuple:
     """(state, why, row, text): the one answer to whether a sender's key may go to the composer now, off one screen.
     MAY: it holds exactly `holds`, the pane still waits on the limit (asked with `limit`), below it stands only what
     Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
     "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
-    more), "away" (the cursor is elsewhere) or "below"."""
+    more), "away" (the cursor is elsewhere) or "below". `enter`: the key is an Enter, which runs the marked command."""
     line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
     if line is None or row is None:
         return "unread", "no input box is seen", None, ""
@@ -902,6 +922,8 @@ def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", wid
         return "below", why, row, text
     if cursor is not None and cursor[1] != row:
         return "away", "the cursor is not in the input box", row, text
+    if enter and marks_another_command(capture, holds, adapter):
+        return "below", "another command is marked in the list", row, text
     return MAY, "", row, text
 
 
@@ -1172,6 +1194,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     mk.add_argument("--limit", action="store_true", help="the pane must still wait on a usage limit")
     mk.add_argument("--or-sign-in-stop", action="store_true")
     mk.add_argument("--below", choices=("known", "dialog"), default="known")
+    mk.add_argument("--enter", action="store_true", help="the key is an Enter: the command marked in the list must be the line's")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1293,7 +1316,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         at = at.split()
         cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
         state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
-                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor))
+                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor, a.enter))
         print(state, len(held), why)
         return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":

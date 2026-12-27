@@ -5,7 +5,9 @@ in the other, its first row marked like the prompt. The box stays the box, and o
 The screens are the real 2.1.353's (tests/fixtures/claude-command-list: the cursor, then the styled screen).
 Run: python3 tests/pane-command-list.test.py
 """
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -115,6 +117,30 @@ class Reading(unittest.TestCase):
     def test_our_line_is_taken_out_of_the_box_not_of_the_list(self):
         self.assertEqual(pane_gate._unstaged(box("/model", LIST), pane_gate.CLAUDE, "/model"), box("", LIST).rstrip("\n"))
 
+    def test_an_enter_goes_only_when_the_marked_command_is_ours_wherever_it_stands(self):
+        def may(text, line="/model", enter=True):
+            return pane_gate.may_key(text, holds=line, below="dialog", enter=enter)[:2]
+        rows = LIST.replace("❯", " ").splitlines(keepends=True)
+        for ours in ([0, 1, 3], [3, 0, 1], [1, 3, 0]):     # rows 0, 1 (with its wrapped one) and 3 in another order
+            for marked in (0, 1, 3):
+                lines = [("  ❯ " + rows[n][4:] if n == marked else rows[n]) + (rows[2] if n == 1 else "") for n in ours]
+                want = (pane_gate.MAY, "") if marked == 0 else ("below", "another command is marked in the list")
+                for text in (box("/model", "".join(lines)), "⏺ ok\n\n" + "".join(lines) + box("/model", MODE, above="")):
+                    self.assertEqual(may(text), want, text)
+                    self.assertEqual(may(text, enter=False), (pane_gate.MAY, ""), "our line may still be taken out")
+        for name, line, ok in (("/plain (other)   x", "/plain", True), ("/plain (other)   x", "/other", True), ("/Plain   x", "/plain", True), ("…ng-name   x", "/a-long-name", True), ("…ng-name   x", "/a-name", False),
+                               ("/plain-more   x", "/plain", False), ("/plain words of it   x", "/plain", False), ("/plain", "/plain", True), ("/other", "/plain", False)):
+            self.assertEqual(may(box(line, f"  ❯ {name}\n    /last   y\n"), line)[0] == pane_gate.MAY, ok, (name, line))
+        for text in (box("/model", LIST.replace("❯", " ")), box("/model", MODE), "❯ /exit\n  ⎿  Bye\n\n" + box("/model", MODE, above=""), "❯ /exit\n" + box("/model", MODE, above=""),
+                     "  ❯ /exit   Exit\n❯ /model\n" + box("/model", MODE, above="")):
+            self.assertEqual(may(text), (pane_gate.MAY, ""), "no list, or none of it marked")
+        self.assertFalse(pane_gate.marks_another_command(box("hello", "  ❯ /exit   Exit\n"), "hello"), "only a command has a list")
+
+    def test_the_real_screens_mark_the_command_that_was_typed_whole(self):
+        for name, line, ok in (("below-model", "/model", True), ("below-exit-name-of-words", "/exit", True), ("above-exit-status-line", "/exit", True), ("above-model-status-line-80x24", "/model", True),
+                               ("below-schedule-crons", "/schedule-crons", True), ("below-no-match", "/schedule-crons", True), ("none-model-name", "/model claude-opus-5-5", True), ("below-cut-name-80x24", "/zz", False)):
+            self.assertEqual(pane_gate.marks_another_command(screen(name)[0], line), not ok, name)
+
     def test_the_older_line_in_the_transcript_is_not_the_box(self):
         capture = box("", MODE, above=f"❯ /model\n  ⎿  Kept model as Opus 5.5\n{RULE}")
         self.assertEqual(pane_composer.pending_text(capture, pane_gate.CLAUDE), "")
@@ -139,6 +165,49 @@ class Sending(OnTmux):
     def test_with_a_question_under_the_list_no_key_goes_not_even_to_take_our_line_out(self):
         self.pane(then_rows=RULE + LIST + "  Trust it? Press Enter to accept, Esc to cancel\n", then="typed")
         self.assertEqual((self.type("/model"), self.box(), self.got("enters")), (9, "/model", ""), self.said)
+
+    def moving(self, marked):
+        """The list with its mark on row `marked`, drawn anew all the time, so that the file moves it."""
+        rows = LIST.replace("❯", " ").splitlines(keepends=True)
+        return RULE + "".join("  ❯ " + r[4:] if n == marked else r for n, r in enumerate(rows))
+
+    def mark(self, marked):
+        (self.dir / "new").write_text(self.moving(marked))
+        (self.dir / "new").rename(self.dir / "late")
+
+    def test_the_marked_command_decides_what_becomes_of_our_line(self):
+        def sends(pane, case):
+            marked, later, want = case
+            pane.pane(then_rows=pane.moving(marked), then="typed", helpers=True)
+            sender = subprocess.Popen(["bash", SENDER, pane.SEAT, "/model", "--socket", pane.sock, "--refuse-if-pending"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if later is not None:
+                pane.until(lambda: "Switch model" in pane.screen())
+                time.sleep(4)
+                pane.assertEqual(pane.got("enters"), "")
+                pane.mark(later)
+            said = sender.communicate(timeout=90)[1]
+            pane.assertEqual((sender.returncode, pane.got(), "❯ /model\n" in pane.screen()), want, said)
+        self.each(sends, ((0, None, (0, "/model\n", False)), (3, None, (10, "", False)), (3, 0, (0, "/model\n", False))))
+
+    def test_a_mark_that_moves_as_the_enter_goes_lets_none_go(self):
+        """The sender is stopped after its look, with the Enter on its way to the server."""
+        self.pane(then_rows=self.moving(0), then="typed", helpers=True)
+        bin_ = self.dir / "bin"
+        bin_.mkdir()
+        (bin_ / "tmux").write_text(f"""#!/bin/bash
+case " $* " in *" if-shell "*) echo x >> {self.dir}/keys
+  if [ "$(wc -l < {self.dir}/keys)" -eq 2 ]; then touch {self.dir}/held; until [ -e {self.dir}/go ]; do sleep 0.05; done; fi ;; esac
+exec {shutil.which("tmux")} "$@"
+""")
+        (bin_ / "tmux").chmod(0o755)
+        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "/model", "--socket", self.sock, "--refuse-if-pending"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                  env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+        self.until((self.dir / "held").exists)
+        self.mark(3)
+        self.until(lambda: "❯ /exit" in self.screen())
+        (self.dir / "go").touch()
+        said = sender.communicate(timeout=90)[1]
+        self.assertEqual((sender.returncode, self.got("enters"), self.box()), (10, "", ""), said)
 
     def test_clear_own_takes_a_command_out_that_was_left_there(self):
         self.pane(rows=RULE + LIST, draft="/model")
