@@ -28,11 +28,21 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from _helpers import fake_security
+from _helpers.vault_shapes import MARK
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
 
-BOX = Path(tempfile.mkdtemp(prefix="chat-bridges-"))
+
+def without_mark(folder: str) -> Path:
+    """`folder`, or a new one while its random name holds MARK: logs and tasks name it, and the tests look for MARK there."""
+    while MARK in Path(folder).name:
+        os.rmdir(folder)
+        folder = tempfile.mkdtemp(prefix="chat-bridges-")
+    return Path(folder)
+
+
+BOX = without_mark(tempfile.mkdtemp(prefix="chat-bridges-"))
 WS, STORE = BOX / "ws", BOX / "keychain"
 INDEX = WS / "state" / "secret-vault" / "keys.json"
 SENT: list = []

@@ -2152,6 +2152,7 @@ class Rule(unittest.TestCase):
         `which` stand still or have ended: each waits for a word before it goes on, so that is certain."""
         racer = ("import os, sys, time\nsys.path[:0] = sys.argv[4:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
+                 "pr._LOCK_WAIT_S = None\n"  # the race is for the mark: however slow the disk, nobody gives up on the lock
                  "def word():\n    if sys.stdin.readline() == 'stand still\\n': time.sleep(600)\n"
                  "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\n"
                  "print('started', flush=True)\nword()\nprint('ready', flush=True)\nword()\n"
