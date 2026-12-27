@@ -398,4 +398,5 @@ case "$*" in *@sutando_typist*) echo x >> "{asked}";; esac
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
