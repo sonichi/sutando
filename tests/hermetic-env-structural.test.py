@@ -121,6 +121,8 @@ def _over_environ(it, imp: Imports) -> bool:
 
 HELPERS_DIR = (REPO / "tests" / "_helpers").resolve()
 STDLIB_DIRS = {Path(sysconfig.get_paths()[k]).resolve() for k in ("stdlib", "platstdlib")}
+if sys.platform == "win32":
+    STDLIB_DIRS.add((Path(sys.base_prefix) / "DLLs").resolve())    # select and other compiled modules
 OS_PATH_FUNCS = {"dirname", "abspath", "join", "realpath", "normpath"}
 # The one binding of each isolator name that certifies isolation.
 CANONICAL = {"_helpers.hermetic_env": "isolate_os_environ", "_helpers.hermetic_gateway": "isolate_then_import"}
@@ -537,6 +539,11 @@ def _spawn_env_rule(n: ast.Call, fn, imp: Imports) -> "str | None":
     return None
 
 
+def _repo_name(path: Path) -> str:
+    """Use the same separators as the historical fixture key on every host."""
+    return path.relative_to(REPO).as_posix()
+
+
 def scanned_files() -> "list[Path]":
     roots = [REPO / "tests"] + sorted((REPO / "packages").glob("*/tests"))
     files = {p for r in roots for p in r.rglob("*.py")}
@@ -579,6 +586,8 @@ ISOLATED = "from _helpers.hermetic_env import isolate_os_environ\nisolate_os_env
 GATEWAY_IMPORT = "from ag2_sparrow import remote_gateway_bridge\n"
 HEAD = 'BRIDGE = "remote_gateway_bridge"\nimport os, sys\nfrom unittest import mock\nfrom subprocess import run\n'
 CLEAR = "mock.patch.dict(os.environ, {}, clear=True)"
+# The bridge's import asks for a home, which Windows finds only in the environment.
+CLEAR_BUT_HOME = CLEAR.replace("{}", repr({"USERPROFILE": str(REPO)}), 1) if sys.platform == "win32" else CLEAR
 PRINT = "run([sys.executable, '-c', 'import os; print(os.environ.get(\"GATEWAY_TOKEN\", \"\"))'])\n"
 TESTCLASS = f"@{CLEAR}\nclass T:\n    def test_x(self):\n        pass\n"
 # Each runs a child that prints the parent's GATEWAY_TOKEN although a clearing patch appears in the file.
@@ -588,7 +597,7 @@ LEAKS = {
     "started-then-stopall": HEAD + f"{CLEAR}.start()\nmock.patch.stopall()\n" + PRINT,
     "class-decorator": HEAD + TESTCLASS + PRINT,
     "class-decorator-helper": HEAD + "def helper():\n    " + PRINT + TESTCLASS + "helper()\n",
-    "import-used-after-with": HEAD + f"with {CLEAR}:\n    from ag2_sparrow import remote_gateway_bridge as b\n"
+    "import-used-after-with": HEAD + f"with {CLEAR_BUT_HOME}:\n    from ag2_sparrow import remote_gateway_bridge as b\n"
                               'print(b._env_compat("REMOTE_TASK_TOKEN", "GATEWAY_TOKEN"))\n',
     "decorated-generator": HEAD + f"@{CLEAR}\ndef gen():\n    " + PRINT + "    yield\nnext(gen())\n",
 }
@@ -686,7 +695,7 @@ class SelfTest(unittest.TestCase):
         self.assertIn("unisolated", " ".join(violations(ok, "tests/sample.test.py")))
 
     def test_scope_is_derived_from_the_modules_that_read_credential_names(self):
-        found = {str(p.relative_to(REPO)) for p in credential_modules()}
+        found = {_repo_name(p) for p in credential_modules()}
         for m in ("skills/bee-actions/scripts/bee_actions.py", "src/health-check.py",
                   "skills/agent-room-ops/_gateway.py"):
             self.assertIn(m, found)
@@ -920,9 +929,10 @@ class Tree(unittest.TestCase):
     def test_the_historical_fixture_is_scanned_and_only_its_exact_nodes_are_permitted(self):
         fixture = REPO / HISTORICAL_FIXTURE
         self.assertIn(fixture, scanned_files())
+        self.assertEqual(_repo_name(fixture), HISTORICAL_FIXTURE)
         self.assertTrue(HISTORICAL_REASON)
         text = fixture.read_text()
-        self.assertEqual(violations(text, HISTORICAL_FIXTURE), [])
+        self.assertEqual(violations(text, _repo_name(fixture)), [])
         # The same tokens anywhere else are findings, as is any one of them left unpermitted.
         elsewhere = "tests/fixtures/old_main/planted.py"
         self.assertEqual(violations(text, elsewhere), [f"{elsewhere}:103: unisolated", f"{elsewhere}:119: copy"])
@@ -945,13 +955,13 @@ class Tree(unittest.TestCase):
     def test_no_test_reaching_gateway_credentials_inherits_the_outer_environment(self):
         files = scanned_files()
         self.assertGreater(len(files), 100, "the scan found almost no files: the roots moved")
-        bad = [v for p in files for v in violations(p.read_text(errors="replace"), str(p.relative_to(REPO)))]
+        bad = [v for p in files for v in violations(p.read_text(errors="replace"), _repo_name(p))]
         self.assertEqual(bad, [], "build these environments with tests/_helpers/hermetic_env.py:\n" + "\n".join(bad))
 
     def test_the_python_3_9_fallback_covers_the_tree_and_fails_closed_on_anything_else(self):
         with mock.patch.dict(globals(), {"STDLIB": STDLIB_FALLBACK}):
             files = scanned_files()
-            bad = [v for p in files for v in violations(p.read_text(errors="replace"), str(p.relative_to(REPO)))]
+            bad = [v for p in files for v in violations(p.read_text(errors="replace"), _repo_name(p))]
             self.assertEqual(bad, [], "\n".join(bad))
             unknown = "import tkinter\n" + CANON + "isolate_os_environ()\n" + GATEWAY_IMPORT
             self.assertIn("misplaced-isolation", " ".join(violations(unknown)))

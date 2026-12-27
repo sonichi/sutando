@@ -304,6 +304,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'core-input-watch-chat-escalation.test.py failed' }
           python tests/current-track-rotate.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'current-track-rotate.test.py failed' }
+          python tests/hermetic-env-structural.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hermetic-env-structural.test.py failed' }
+          python tests/telemetry-test-optout-guard.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'telemetry-test-optout-guard.test.py failed' }
           python tests/workspace-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'workspace-lock.test.py failed' }
           python tests/runtime-api-dispatcher.test.py
