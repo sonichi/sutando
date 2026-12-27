@@ -773,6 +773,21 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("rejected", []))
         self.assertEqual(self._finding("It is safe.", code=code), 0)
 
+    def test_a_card_that_is_gone_takes_no_words_and_no_note(self):
+        from hitl.schema import ActionReply, MalformedActionError
+        gone = ActionReply(hitl_id="hitl_000000000000", expected_revision=1, action_id="allow", guard="g")
+        with self.assertRaises(MalformedActionError):
+            self.mgr.hold_action(gone, lambda req: self.fail("nothing to change"))
+        self.assertIsNone(self.mgr.note_held(gone.hitl_id, late=True))
+        self.assertIsNone(self.mgr.note_words_after(gone.hitl_id))
+
+    def test_a_card_being_answered_elsewhere_no_longer_says_its_words_are_checked(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        card.transition("in_progress")
+        self.assertEqual(held.line(card), "")
+
     def test_opening_the_terminal_says_the_check_was_dropped_and_nothing_was_sent(self):
         self._tap(answer="if safe")
         self.assertEqual((self._tap("open_terminal", eid="$t2"), self._pressed()), ("applied", []))

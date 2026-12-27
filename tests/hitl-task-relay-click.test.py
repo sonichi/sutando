@@ -726,6 +726,78 @@ class TaskRelayClickTests(unittest.TestCase):
         code = self.mgr.get(req.id).subject["held"]["code"]
         self.assertIn(f"Code for the finding: {code}\n".encode(), data + b"\n")
 
+    def _yes_card(self):
+        req = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="Do you want to proceed?", title="Agent needs your confirmation",
+            guard=f"tui:{os.urandom(4).hex()}", device={"id": f"{self.SEAT_SESSION}-{os.urandom(3).hex()}"},
+            actions=[Action(id="deny", kind="reject_once", label="No"), Action(id="allow", kind="allow_once", label="Yes"),
+                     Action(id="open_terminal", kind="open_terminal", label="Open terminal")],
+            subject={"session": self.SEAT_SESSION, "source": "tui", "option_for_action": {"deny": 1, "allow": 0}}))
+        self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
+        return req
+
+    def _press(self, req, action="allow", revision=None, **kw):
+        tap = self._task(task="Yes", source_message_id=f"$tap-{os.urandom(4).hex()}", hitl_action={
+            "hitl_id": req.id, "expected_revision": revision or self.mgr.get(req.id).revision,
+            "action_id": action, "guard": req.guard, **kw})
+        return rgb._handle_hitl_action(tap)
+
+    def _packaged(self):
+        """The packaged copy's own manager on the same store, and what a card says through it."""
+        from ag2_sparrow.hitl.manager import HitlManager as Manager, HitlStore as Store
+        from ag2_sparrow.hitl.projector import fallback_body
+        mgr = Manager(Store(default_store(TMP)))
+
+        def stands(req):
+            shown, sent = mgr.get(req.id).to_wire()["message"], fallback_body(mgr.get(req.id))
+            self.assertIn(shown, sent, "the card and its text fallback say the same")
+            return sent
+        return mgr, stands
+
+    def test_a_card_whose_yes_came_with_words_says_where_it_stands_at_each_stage(self):
+        req, mgr, stands = self._yes_card(), *self._packaged()
+        self.assertIs(self._press(req, answer="if safe"), False, "a message for an agent, not a click")
+        self.assertIn("Your words are being checked first, and the answer will appear here. “No” is open.", stands(req))
+        mgr.note_held(req.id, late=True)
+        self.assertIn("Nobody checked your words. Nothing was run.", stands(req))
+        self.assertEqual([a.label for a in mgr.get(req.id).actions], ["No", "Run it without the check", "Open terminal"])
+        code = mgr.get(req.id).subject["held"]["code"]
+        self.assertIsNotNone(mgr.note_held(req.id, "It is safe.", code))
+        self.assertIn("What I found: It is safe.\n\nTo run it, press “Yes” without typing anything.", stands(req))
+        self.assertEqual(self._press(req), "applied")
+        self.assertNotIn("Not run yet", stands(req))
+
+    def test_a_card_whose_yes_came_with_words_says_how_it_closed(self):
+        mgr, stands = self._packaged()
+        closed, opened, taken = self._yes_card(), self._yes_card(), self._yes_card()
+        self._press(closed, answer="if safe")
+        mgr.expire(closed.id)
+        self.assertIn("Closed without a second “Yes”.", stands(closed))
+        self._press(opened, answer="if safe")
+        self.assertEqual(self._press(opened, "open_terminal"), "applied")
+        self.assertIn("the check of your words was dropped on this card. No “Yes” was sent from here.", stands(opened))
+        before = mgr.get(taken.id).revision
+        self.assertEqual(self._press(taken), "applied")
+        self._press(taken, revision=before, answer="if safe")
+        self.assertIn("Your words came too late: “Yes” had already been taken.", stands(taken))
+
+    def test_the_packaged_copy_refuses_words_and_notes_for_a_card_that_is_gone_or_a_finding_with_an_old_code(self):
+        from ag2_sparrow.hitl.schema import ActionReply, MalformedActionError
+        mgr, stands = self._packaged()
+        gone = ActionReply(hitl_id="hitl_000000000000", expected_revision=1, action_id="allow", guard="g")
+        with self.assertRaises(MalformedActionError):
+            mgr.hold_action(gone, lambda req: self.fail("nothing to change"))
+        self.assertIsNone(mgr.note_held(gone.hitl_id, late=True))
+        self.assertIsNone(mgr.note_words_after(gone.hitl_id))
+        req = self._yes_card()
+        self._press(req, answer="if safe")
+        before = stands(req)
+        self.assertIsNone(mgr.note_held(req.id, "It is safe.", "old"))
+        self.assertEqual(stands(req), before)
+        card = mgr.get(req.id)
+        card.transition("in_progress")
+        self.assertNotIn("being checked", card.to_wire()["message"])
+
     def test_words_survive_a_stop_between_the_tap_and_its_task(self):
         """A typed `<label>: <words>` reply names no revision, so a second serve would press the button again."""
         req = self._session_card()
