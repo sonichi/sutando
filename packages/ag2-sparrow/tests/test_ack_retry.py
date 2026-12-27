@@ -669,7 +669,8 @@ def test_a_batch_and_the_ledger_retry_ack_each_serve_once():
 def test_a_failed_ack_and_one_without_a_lease_are_posted_again():
     with tempfile.TemporaryDirectory() as d:
         m = _load(pathlib.Path(d))
-        answers, posts = [_http404_not_leased(), {"ok": True}, {"ok": True}, {"ok": True}], []
+        away = urllib.error.HTTPError("https://gw/relay", 503, "unavailable", {}, io.BytesIO(b""))
+        answers, posts = [_http404_not_leased(), away, {"ok": True}, {"ok": True}, {"ok": True}], []
 
         def req(method, path, body=None, **k):
             posts.append(body.get("lease_id"))
@@ -679,10 +680,46 @@ def test_a_failed_ack_and_one_without_a_lease_are_posted_again():
             return got
 
         m._req = req
-        assert m._post_task_ack("task-a", True, "L1") is False and m._post_task_ack("task-a", True, "L1") is True
+        assert m._record_pending_acks([("task-a", True, "L1")])
+        assert m._post_task_ack("task-a", True, "L1") is False
+        assert m._record_pending_acks([("task-a", True, "L1")])
+        assert m._post_task_ack("task-a", True, "L1") is False and m._load_pending_acks() == {"task-a": True}
+        m._retry_pending_acks({"task-a"})       # the 503 left it to the ledger retry, under the same lease
+        assert m._load_pending_acks() == {}
         assert m._post_task_ack("task-a", True) is True and m._post_task_ack("task-a", True) is True
-        assert posts == ["L1", "L1", None, None], posts
+        assert posts == ["L1", "L1", "L1", None, None], posts
         print("PASS test_a_failed_ack_and_one_without_a_lease_are_posted_again")
+
+
+def test_a_round_that_meets_the_ledger_retry_on_a_task_says_so():
+    """The other thread posts that task's ack at the moment: it is not lost, and not served again."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        logs, posts, holding, go = [], [], threading.Event(), threading.Event()
+        batch = [{**_served(f"task-{n}"), "lease_id": f"L-{n}"} for n in "ab"]
+
+        def req(method, path, body=None, **k):
+            posts.append(body["id"])
+            if threading.current_thread() is worker:
+                holding.set()
+                assert go.wait(5)
+            return {"ok": True}
+
+        m._req, m._log = req, logs.append
+        worker = threading.Thread(target=m._post_task_ack, args=("task-a", True, "L-a"))
+        worker.start()
+        assert holding.wait(5)
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        m._settle_round(fates)
+        go.set()
+        worker.join(5)
+        assert posts == ["task-a", "task-b"] and fates == {"task-a": "posting", "task-b": "acked"}, (posts, fates)
+        assert "served task-a: its ack is being posted by the pending-ack retry" in logs, logs
+        assert not [line for line in logs if "was not acked" in line], logs
+        assert m._load_pending_acks() == {}
+        print("PASS test_a_round_that_meets_the_ledger_retry_on_a_task_says_so")
 
 
 def test_the_ledger_retry_never_posts_a_leased_ack_without_its_lease():
@@ -737,4 +774,5 @@ if __name__ == "__main__":
     test_a_batch_and_the_ledger_retry_ack_each_serve_once()
     test_a_failed_ack_and_one_without_a_lease_are_posted_again()
     test_the_ledger_retry_never_posts_a_leased_ack_without_its_lease()
+    test_a_round_that_meets_the_ledger_retry_on_a_task_says_so()
     print("ALL PASS test_ack_retry")

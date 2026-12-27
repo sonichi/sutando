@@ -5102,8 +5102,8 @@ def _connection_dropped(e: BaseException) -> bool:
 # pending-ack retry both post acks, and one never posts a task the other holds.
 _ACKS_POSTING: "set[str]" = set()
 _ACKS_POSTING_LOCK = threading.Lock()
-# The lease each task's last accepted ack named: a poster that works from an older list skips it. With lifecycle v2 each
-# repeat has its claim, which decides.
+# The lease each task's last accepted ack named: a poster with an older list skips it (with lifecycle v2 its claim decides).
+# It rests on a lease that is fresh on every serve: the same one served twice would get no second ack.
 _ACKS_LANDED: "dict[str, str]" = {}
 _ACKS_LANDED_MAX = 512
 
@@ -5113,6 +5113,8 @@ def _post_task_ack(tid: str, durable: bool = False, lease_id: "str | None" = Non
     serve's ack was accepted already (True). A serve without a lease can't be told from the next one."""
     with _ACKS_POSTING_LOCK:
         if tid in _ACKS_POSTING:
+            if kwargs.get("fates") is not None:
+                kwargs["fates"][_broker_tid(tid)] = "posting"
             return False
         landed = _ATTEMPTS is None and bool(lease_id) and _ACKS_LANDED.get(tid) == lease_id
         if not landed:
@@ -10167,8 +10169,10 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 def _settle_round(fates: dict) -> None:
     """Every served task ends the round acked, obsolete, deferred to the ledger retry, staged, consumed or
-    dropped with a reason."""
+    dropped with a reason, or with its ack in another thread's hands."""
     for key, fate in fates.items():
+        if fate == "posting":
+            _log(f"served {key}: its ack is being posted by the pending-ack retry")
         if fate is None:
             _log(f"served {key} was not acked, staged, consumed or dropped this round "
                  "— the broker re-serves it when its lease expires")
