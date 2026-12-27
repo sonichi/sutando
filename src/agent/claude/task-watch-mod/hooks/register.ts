@@ -14,6 +14,10 @@ const BACKOFF_MAX_MS = 300_000
 const HEALTHY_RUN_MS = 600_000
 const MAX_EARLY_EXITS = 8
 const RETRY_SUBMIT_MS = 5_000
+/** A message whose turn an error cut off in the middle of the work goes out again after these waits; then the owner is told. */
+export const CUT_OFF_AGAIN_MS = [60_000, 480_000, 1_800_000, 3 * 3_600_000]
+/** At a usage limit it waits for the end of that, looked at each minute; a limit's line can outlast the limit, so once in so long it goes out anyway. */
+export const CUT_OFF_AT_LIMIT_MS = 3 * 3_600_000
 /** How long one submit may stay unsettled before its announcement is taken back and sent again. */
 export const SUBMIT_TIMEOUT_MS = 30_000
 /** How long after a submit resolves a main turn may take to start before the submit counts as not delivered. */
@@ -178,6 +182,17 @@ export function midTurnNotice(names: readonly string[]): string {
     ...names.map((n) => `TASK_FILE: ${n}`),
     'Read each one. If it is quick, handle it fully now; otherwise say what you will do and when, then resume your current work.',
   ].join('\n')
+}
+
+/** What goes with a message whose last turn was cut off: part of its work may be done, and must not be done twice. */
+export function cutOffLine(names: readonly string[]): string {
+  return `Your last turn on ${names.join(', ')} was cut off by an error: look at what is already done before you go on, and send or post nothing a second time.`
+}
+
+/** The owner's one message about a message whose turns are always cut off. */
+export function cutOffNotice(times: number, since: number, worker: string): string {
+  return `I couldn't finish a message I was working on at ${clockTime(since)}: ${sessionName(worker)} was cut off by an error in the middle of it ${times} times. `
+    + 'Part of it may be done. I\'m not trying it again by myself; if you still need it, please look at what is there and ask me again.'
 }
 
 /** One owner notice: its result name, fixed at the first try. */
@@ -417,6 +432,8 @@ export class TaskWatch {
   private turnBy: string | undefined
   private givenUp = false
   private worker: string | null = null
+  // Messages whose last turn an error cut off after its first tool call: since when, how often sent again, by which turn.
+  private cut = new Map<string, { since: number; tries: number; turn: number }>()
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -453,6 +470,8 @@ export class TaskWatch {
     // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
+    const cut = ours.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
+    for (const n of ours) if (!cut.includes(n)) this.cut.delete(n)
     // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
     if (ours.length && !this.turnTools) {
@@ -468,6 +487,10 @@ export class TaskWatch {
       }
       if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
+    for (const n of cut) {
+      this.takenInVain.delete(n)        // it has a clock of its own
+      detach(this.cutOff(n))
+    }
     this.turnBy = undefined
     if (how.reason === 'aborted') {
       this.stopSeen = true
@@ -478,6 +501,51 @@ export class TaskWatch {
     this.turnText = ''
     this.requeueNoticed()
     for (const wake of this.idleWaiters.splice(0)) wake()
+  }
+
+  /**
+   * An error, a usage limit most of all, ended the turn on `n` in the middle of its work. The engine runs no Stop hook then,
+   * so in an idle session nothing else brings the message back. It is sent again after a wait; whether its task is
+   * still open is asked right before the submit, as for any other (drain). Tries at a usage limit are not counted.
+   */
+  private async cutOff(n: string): Promise<void> {
+    const c = this.cut.get(n) ?? { since: 0, tries: 0, turn: 0 }
+    const turn = c.turn = this.mainTurns
+    this.cut.set(n, c)
+    const over = () => this.stopped || this.cut.get(n) !== c || c.turn !== turn
+    const atLimit = async () => LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')
+    c.since ||= await this.host.now()
+    await this.host.sleep(CUT_OFF_AGAIN_MS[0])
+    if (await atLimit()) {
+      for (let waited = 0; !over() && waited < CUT_OFF_AT_LIMIT_MS && await atLimit(); waited += STUCK_TICK_MS) await this.host.sleep(STUCK_TICK_MS)
+    } else if (c.tries === CUT_OFF_AGAIN_MS.length) {
+      return over() ? undefined : this.tellCutOff(n, c)
+    } else await this.host.sleep(CUT_OFF_AGAIN_MS[c.tries++] - CUT_OFF_AGAIN_MS[0])
+    if (over() || this.turnRunning && this.turnText.includes(`TASK_FILE: ${n}`)) return
+    this.note(`sending again what an error cut off (try ${c.tries}): ${n}`)
+    this.noticed.push(n)
+    if (this.turnRunning) return        // checked and sent when that turn ends
+    this.requeueNoticed()
+    await this.deliver()
+  }
+
+  /** It is given up: the owner hears of it once, if its task still waits. */
+  private async tellCutOff(n: string, c: { since: number; tries: number }): Promise<void> {
+    const worker = await this.workerId()
+    const notice: Notice = { name: null }
+    while (!this.stopped && this.cut.get(n) === c) {
+      if ((await this.stillPending(`TASK_FILE: ${n}`, true)) === null) return
+      const { end } = await this.publish(notice, () => (this.stopped || this.cut.get(n) !== c ? null : cutOffNotice(c.tries + 1, c.since, worker)))
+      this.note(`${n} was cut off ${c.tries + 1} times and is not sent again; the owner notice: ${end}`)
+      if (end === 'sent' || end === 'unknown') return
+      await this.host.sleep(HOLD_RECHECK_MS)
+    }
+  }
+
+  /** `text` with the warning for those of its messages whose last turn was cut off. */
+  private warned(text: string): string {
+    const cut = taskNames(text).filter((n) => this.cut.has(n))
+    return cut.length ? `${text}\n${cutOffLine(cut)}` : text
   }
 
   /**
@@ -998,7 +1066,7 @@ export class TaskWatch {
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
-    return midTurnNotice(named)
+    return this.warned(midTurnNotice(named))
   }
 
   /** A mid-turn trail line, once per change: each tool call of a long turn would otherwise repeat it. */
@@ -1142,8 +1210,9 @@ export class TaskWatch {
         let timedOut = false
         this.starts = []
         const turns0 = this.mainTurns
-        this.note(`submit #${id} start: ${text.replace(/\n/g, ' | ')}`)
-        const settled = (async () => this.host.submit(text))().then(
+        const said = this.warned(text)
+        this.note(`submit #${id} start: ${said.replace(/\n/g, ' | ')}`)
+        const settled = (async () => this.host.submit(said))().then(
           (drop) => {
             const dropped = typeof drop === 'string' ? drop : null
             if (timedOut && dropped === null) {

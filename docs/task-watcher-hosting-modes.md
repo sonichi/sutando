@@ -171,6 +171,12 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   (above) and a usage limit are not counted: they have notices of their own. The input monitor's
   `state/core-supervisor*.json` tells the account question, a limit and a running turn, and counts only
   while that monitor runs. A plugin reload or restart starts over.
+- **A turn cut off in the middle of its work.** When a turn on our message ends as an error after its first tool
+  call (a usage limit, a server fault), Claude Code runs no Stop hook, so in an idle session nothing would bring
+  the message back. The Mod sends it again after 1 minute, then 8, 30 and 180 minutes, each time after the check
+  that its task is still open, with one line saying that the last turn was cut off and that what is done must not
+  be done twice. At a usage limit it waits until that is gone from the screen, at most 3 hours, and uses up no try. After the
+  fourth try the owner is told once, and it is not sent again.
 - The engine keeps every open submit and lets it in later, even for a task that is finished by then. After
   one is given up with no turn since, the next copy goes only once a turn has run, or after two hours.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and
