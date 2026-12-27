@@ -16,7 +16,7 @@
 8 tests/account-card-codex-api-key.test.py
 1 tests/account-card-seal-python.test.py
 15 tests/account-card-sign-in-again.test.py
-151 tests/account-card.test.py
+12 tests/account-card.test.py
 16 tests/account-identity-egress.test.py
 1 tests/account-screen-record.test.py
 17 tests/account-signin-labels.test.py
@@ -994,6 +994,7 @@
 0 tests/pending-questions-divider-anchor.test.py
 2 tests/pending-questions-failure-paths.test.py
 1 tests/pending-questions-honest-notify.test.py
+7 tests/pending-questions-lock.test.py
 0 tests/pending-questions-masked-divider-warns.test.py
 0 tests/pending-questions-notify-key.test.py
 1 tests/pending-questions-poll-reuse.test.py

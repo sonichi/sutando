@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_lifecycle import fsync_dir  # noqa: E402
 from workspace_default import status_path  # noqa: E402
 
 #: How long an owner's command stays actionable after it was issued.
@@ -47,14 +48,6 @@ def claims_dir(workspace: Path) -> Path:
 
 def _path(workspace: Path, key: str) -> Path:
     return claims_dir(workspace) / (hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".json")
-
-
-def _fsync_dir(path: Path) -> None:
-    fd = os.open(str(path), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def fresh(issued_at, now: float, ttl: float = TTL_S) -> bool:
@@ -91,7 +84,7 @@ def admit(workspace: Path, key: str, issued_at, now: Optional[float] = None, ttl
         os.fsync(fd)
     finally:
         os.close(fd)
-    _fsync_dir(d)
+    fsync_dir(d)
     _prune(d, at)
     return Admission(True, None)
 
@@ -108,7 +101,7 @@ def finish(workspace: Path, key: str, outcome: str, now: Optional[float] = None)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
-    _fsync_dir(path.parent)
+    fsync_dir(path.parent)
 
 
 def _prune(d: Path, now: float) -> None:
