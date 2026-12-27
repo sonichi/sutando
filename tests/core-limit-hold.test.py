@@ -1507,6 +1507,22 @@ class ModelSwitchWayOut(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual([p for p in left if self._alive(p)], [], "no helper process is left behind")
 
+    def test_a_hanging_helper_is_unknown_on_windows_too_which_has_no_process_groups(self):
+        import signal
+        import subprocess
+        from unittest import mock
+        import session_config_hooks as hooks
+        import sutando_config
+        repo, kill, ended = self.fake_repo("exec sleep 30\n"), os.kill, []
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.object(clh, "_RESOLVE_TIMEOUT_S", 0.5), mock.patch.object(hooks, "WINDOWS", True), \
+                mock.patch.object(subprocess.Popen, "kill", lambda p: ended.append(p.pid) or kill(p.pid, 9)), \
+                mock.patch.dict(vars(os)), mock.patch.dict(vars(signal)):
+            del os.killpg, signal.SIGKILL
+            self.assertIsNone(clh._launch_config_dir())
+        self.assertEqual(len(ended), 1)
+        self.assertFalse(self._alive(ended[0]))
+
     def test_the_seat_is_resolved_again_only_when_its_inputs_change(self):
         from unittest import mock
         import sutando_config
