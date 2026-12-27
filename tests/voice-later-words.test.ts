@@ -30,7 +30,7 @@ describe('what was removed once', () => {
 	});
 
 	it('is found when read out in words, and the other way round', () => {
-		for (const [given, said] of [['zq81-Tw4x', 'z q eight one dash T w four x'], ['482137', 'four eight two one three seven'], ['482137', '四八二一三七'],
+		for (const [given, said] of [['zq81-Tw4x', 'z q eight one dash T w four x'], ['zq81-Tw4x', 'zq81 minus capital T w 4 x'], ['482137', 'four eight two one three seven'], ['482137', '四八二一三七'],
 			['48213765', '4821、3765'], ['48213765', '「4821」・3765'], ['4821', '4 8 2 1'], ['4821', '48-21']]) {
 			forgetRemoved();
 			assert.match(texts(user(`vault set TEST_KEY ${given}`), agent(`It is ${said}`))[1], /^It is 「?\[vault: removed/, said);
@@ -47,6 +47,15 @@ describe('what was removed once', () => {
 	it('digits read out one by one are found with any sign between them', () => {
 		for (const said of ['4, 8, 2, 1', '四、八、二、一', 'four eight, two one', 'four eight dash two one'])
 			assert.match(texts(user('vault set TEST_KEY 4821'), agent(`It is ${said}`))[1], /^It is \[vault: removed[^\]]*\]$/, said);
+	});
+
+	it('an ordinary answer after a question about the command stays in every later request', () => {
+		for (const [answer, asks] of [['555-012-3456', 'Call 555-012-3456'], ['20271224', 'Book a table for 20271224'], ['1299.50', 'Send an invoice over 1299.50'], ['A7b-10115', 'Send it to A7b-10115']]) {
+			forgetRemoved();
+			texts(user('can you do a vault set?'), agent('Yes. What else can I do?'), user(answer));
+			assert.deepEqual(texts(user(asks), agent('Done.')), [asks, 'Done.']);
+			assert.equal(cleanVaultSet(asks), asks);
+		}
 	});
 
 	it('a short answer with numbers leaves later sentences whole', () => {

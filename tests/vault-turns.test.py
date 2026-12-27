@@ -324,6 +324,15 @@ class WorthLookingFor(unittest.TestCase):
         self.assertEqual(self.found("vault set KEY", "四八二一三七"), {"四八二一三七": True})
         self.assertEqual(self.found("vault set KEY", "four eight two one"), {"four eight two one": False})
 
+    def test_an_answer_when_no_value_was_waited_for_never_leaves_the_users_own_words(self):
+        for start in (["can you do a vault set?", "> Yes. What else?"], ["vault set", "> Which name?"], ["vault set KEY zqhunter2", "> Stored. Anything else?"]):
+            for text in ("555-012-3456", "0221 4567890", "20271224", "1299.50", "10115 A7b", "AB12-34x"):
+                self.assertNotIn(True, [mine for words, mine in self.found(*start, text).items() if words != "zqhunter2"], (start, text))
+        self.assertEqual(self.found("vault set KEY", "555-012-3456"), {"555-012-3456": True}, "here it is the value")
+
+    def test_a_sign_said_as_a_word_counts_as_none(self):
+        self.assertEqual(self.found("vault set KEY", "z q 8 1 minus capital T 4 x"), {"z q 8 1 minus capital T 4 x": True})
+
     def test_a_short_answer_with_numbers_is_not_looked_for(self):
         for text in ("one and two", "two of the six", "at five to six"):
             self.assertEqual(self.found("vault set KEY", text), {}, text)

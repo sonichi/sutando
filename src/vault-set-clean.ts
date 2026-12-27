@@ -69,10 +69,10 @@ const removed = new Map<number, Map<string, boolean>>();
 const MOST_REMOVED = 200;
 const KEY = randomBytes(32);
 const mark = (said: string) => createHmac('sha256', KEY).update(said).digest('base64');
-/** A digit said as a word counts as the digit, a sign said as a word as nothing: _DIGIT_OF and _SIGNS of vault_turns.py. */
+/** A digit said as a word counts as the digit, a sign said as a word as nothing: _DIGIT_OF and _SAID_AS_NOTHING of vault_turns.py. */
 const READ_OUT = new Map<string, string>([...'zero one two three four five six seven eight nine'.split(' ').entries(), ...[...'零一二三四五六七八九'].entries()]
 	.map(([n, word]) => [word, String(n)] as [string, string])
-	.concat([['〇', '0'], ['幺', '1'], ['两', '2'], ['兩', '2']], ['underscore', 'dash', 'hyphen', 'dot', 'slash'].map((sign) => [sign, ''])));
+	.concat([['〇', '0'], ['幺', '1'], ['两', '2'], ['兩', '2']], ['underscore', 'dash', 'hyphen', 'dot', 'slash', 'minus', 'capital'].map((sign) => [sign, ''])));
 /** A run of letters and digits, or one Chinese, Japanese or Korean character, which have no spaces. */
 const PIECES = /(?=[\p{L}\p{N}])[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]|(?:(?![\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3])[\p{L}\p{N}])+/gu;
 const pieces = (text: string) => [...text.matchAll(PIECES)].map((m) => {
