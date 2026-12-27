@@ -15,7 +15,6 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
@@ -107,24 +106,21 @@ class TestDecision(unittest.TestCase):
             self.assertTrue(any("oauthAccount" in x for x in r["reasons"]))
 
     def test_oauth_without_any_credentials_requires_login(self):
-        """The registered token is looked up in a stand-in of the test's own: missing, then there."""
-        from _helpers import fake_security
-        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as box:
+        """The registered token is looked up in a Keychain of the test's own: missing, then there."""
+        from _helpers.fake_security import keychain
+        with tempfile.TemporaryDirectory() as td:
             _mkconfig(td, oauth=True)
-            store = os.path.join(box, "store")
-            fake_security.install(os.path.join(box, "bin"), store)
-            with mock.patch.dict(os.environ, {"PATH": os.path.join(box, "bin") + os.pathsep + os.environ["PATH"]}):
+            with keychain() as asked:
                 r = check_auth_state(td, keychain_check=lambda _cd: False, env={})
-                self.assertEqual(r["verdict"], "login_required")
-                self.assertTrue(any("no credentials" in x for x in r["reasons"]))
-                (asked,) = fake_security.asked(store)
-                name = asked[asked.index("-s") + 1]
-                self.assertEqual((asked[0], name.startswith("CLAUDE_CODE_OAUTH_TOKEN_")), ("find-generic-password", True), asked)
-                fake_security.item(store, "sutando", name).write_text("made up")
+                (name,) = asked()
+            self.assertTrue(name.startswith("CLAUDE_CODE_OAUTH_TOKEN_"), name)
+            self.assertEqual(r["verdict"], "login_required")
+            self.assertTrue(any("no credentials" in x for x in r["reasons"]))
+            with keychain(**{name: "made up"}) as asked:
                 there = check_auth_state(td, keychain_check=lambda _cd: False, env={}, direct_check=lambda: True)
-                self.assertEqual(len(there["reasons"]), 1)
-                self.assertIn("a setup token is stored", there["reasons"][0])
-            self.assertEqual(fake_security.asked(store), [asked, asked])
+                self.assertEqual(asked(), [name])
+            self.assertEqual(len(there["reasons"]), 1)
+            self.assertIn("a setup token is stored", there["reasons"][0])
 
     def test_empty_oauth_account_counts_as_absent(self):
         with tempfile.TemporaryDirectory() as td:

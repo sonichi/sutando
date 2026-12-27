@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
+from _helpers.fake_security import keychain  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -3045,7 +3046,9 @@ def main() -> int:
         _nspec = importlib.util.spec_from_file_location(
             "rtc_nofile", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
         _nrtc = importlib.util.module_from_spec(_nspec)
-        _nspec.loader.exec_module(_nrtc)
+        with keychain() as _asked:
+            _nspec.loader.exec_module(_nrtc)
+            check("REMOTE_TASK_TOKEN" in _asked(), "env-fallback: the vault is asked too, and has none")
         check(_nrtc.TOKEN == "",
               "env-fallback: no env token and no file yields empty token (no crash)")
 

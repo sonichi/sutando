@@ -18,6 +18,7 @@ Run: python3 tests/channel-token-vault-fallback.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.fake_security import keychain  # noqa: E402
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -228,7 +229,9 @@ def main() -> int:
 
         env.write_text("GATEVAR=\n")
         # No vault entry for this name -> the empty file value must not satisfy it.
-        rc = ct.main(["--has", "GATEVAR", "--env-file", str(env)])
+        with keychain() as asked:
+            rc = ct.main(["--has", "GATEVAR", "--env-file", str(env)])
+            check("--has asks the vault for it", asked() == ["GATEVAR"], repr(asked()))
         check("--has exits 3 for `VAR=` with no value "
               "(the exact state the grep gate passes)", rc == 3, f"rc={rc}")
         check("--has with no VAR is a usage error (2 = cannot answer), not a false 0",
