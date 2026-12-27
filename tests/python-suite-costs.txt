@@ -68,7 +68,9 @@
 25 tests/ag2-sparrow-claude-routine.test.py
 0 tests/ag2-sparrow-cli-wedge-patterns.test.py
 7 tests/ag2-sparrow-cloud-session-contract.test.py
-149 tests/ag2-sparrow-codex-connector.test.py
+46 tests/ag2-sparrow-codex-connector-part2.test.py
+36 tests/ag2-sparrow-codex-connector-part3.test.py
+66 tests/ag2-sparrow-codex-connector.test.py
 108 tests/ag2-sparrow-codex-device-login.test.py
 68 tests/ag2-sparrow-codex-local-connect-part2.test.py
 71 tests/ag2-sparrow-codex-local-connect.test.py
