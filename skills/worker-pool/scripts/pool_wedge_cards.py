@@ -49,6 +49,8 @@ PROXY_LABEL = "com.sutando.credential-proxy"
 # What src/restart.sh runs for a launchd-supervised proxy; named, never run from here.
 PROXY_REMEDY = f"launchctl kickstart -k gui/$(id -u)/{PROXY_LABEL}"
 _PROXY_CAUSES = ("api-error", "network-error")
+# A restart's word that it changed nothing and may be tried again, and how many failed tries the owner isn't told of.
+NOT_NOW, RESTART_TRIES = "not-now", 3
 REFUSED_NOTE = "The turn is no longer frozen on the frame this card was raised for; nothing was typed."
 
 
@@ -72,9 +74,9 @@ def worker_runtime(workspace, worker_id) -> str | None:
     return runtime if runtime in sup.pane_gate.ADAPTERS else None
 
 
-def capture(socket, session, runner=subprocess.run) -> str | None:
+def capture(socket, session, runner=subprocess.run, colours=False) -> str | None:
     try:
-        done = runner(["tmux", "-S", str(socket), "capture-pane", "-p", "-J", "-t", f"={session}:0"],
+        done = runner(["tmux", "-S", str(socket), "capture-pane", *(["-e"] if colours else []), "-p", "-J", "-t", f"={session}:0"],
                       capture_output=True, text=True, timeout=8)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -222,7 +224,7 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
         req = choice_request(
             (f"{seat} (tmux session {session}) has hit its usage limit and owes work, and I can't wake it when the limit "
              "lifts: its session was started before it got its own folders, so it doesn't see its new inbox. "
-             "A restart fixes that. The work it owes is kept and delivered again. It restarts within five minutes of your press."),
+             "A restart fixes that. The work it owes is kept and delivered again. After your press it restarts within five minutes, or, while it is working, once that turn has ended."),
             [Action(id=RESTART_ACTION, kind="confirmation", label="Restart this worker"), _jump(session)],
             f"{SOURCE}:{session}:restart", subject, runtime=runtime, title=f"{seat} · needs a restart",
             device=device, kind="confirmation", turn_on_action=False)
@@ -344,9 +346,74 @@ def drive_escapes(workspace, *, runner=subprocess.run, manager=None) -> dict:
     return out
 
 
+def not_at_rest(workspace, worker_id, runner=None) -> "str | None":
+    """Why this session must not be ended now, None when it stands at its usage limit, or idle, with no background work."""
+    if older_than_its_folders(workspace, worker_id, runner) is not True:
+        return "its session has the right inbox by now, or it can't be told"
+    socket, session = sup._open_tmux(workspace, worker_id)
+    run = runner or subprocess.run
+    text = capture(socket, session, run, colours=True) or ""
+    pam = _sibling("pool_account_move")
+    if worker_runtime(workspace, worker_id) == "claude":
+        return pam.unsafe(text, workspace=workspace, socket=socket, session=session,
+                          watcher=lambda: pam.watcher_is_monitor(workspace, worker_id, socket, session, run))[0] or None
+    kind = sup.classify_pane_text(text, worker_runtime(workspace, worker_id), workspace=workspace, socket=socket, session=session)
+    return None if kind in (ps.PANE_IDLE, ps.PANE_LIMIT) and not pam.background_work(sup.plain_text(text)) else pam.BUSY
+
+
+def _not_restarted(workspace, manager, req, note, runner) -> str:
+    """The pressed card ends as failed and says why; a new one follows where a restart is still what the worker needs."""
+    with manager.store.locked():
+        _note(manager, req.id, driver_note=note)
+        manager.expire(req.id)
+    w = req.subject.get("worker_id")
+    if not sup.is_paused(workspace, w) and older_than_its_folders(workspace, w, runner):
+        raise_card(workspace, w, ps.CARD_RESTART, runner=runner or subprocess.run, manager=manager)
+    return "failed"
+
+
+def _drive_restart(workspace, repo, manager, req, dispatch, runner) -> str:
+    import detached_action as da
+    w, ws = req.subject.get("worker_id"), Path(workspace)
+    key = f"pool-restart:{req.id}"
+    was = da.status(ws, key)
+    if was.state == da.RUNNING:
+        return "started"
+    # NOT_NOW is the restart's own word that it touched nothing. Any other end is final: one press, one start.
+    ended = was.state is not None and was.reason != NOT_NOW
+    old = older_than_its_folders(workspace, w, runner)
+    if old is False or was.state == da.DONE:
+        with manager.store.locked():
+            _note(manager, req.id, driven_settled=True)
+            manager.resolve(req.id)
+        return "restarted" if ended else "not-needed"
+    if ended:
+        return _not_restarted(workspace, manager, req, was.reason or "Not restarted, as far as I can tell: the restart was started, but nothing came back from it.", runner)
+    if sup.pr.load_roster(workspace) is None:
+        raise LookupError("the list of workers can't be read.")
+    if w not in sup.supervised_workers(workspace) or sup.is_paused(workspace, w):
+        return _not_restarted(workspace, manager, req, "Not restarted: the worker was stopped or retired before the restart began. "
+                              "Once you enable it, it starts with its own folders.", runner)
+    if old is None:
+        return "waiting"                        # tmux does not answer now: the next sweep decides
+    if not_at_rest(workspace, w, runner):
+        return "waiting"
+    da.begin(ws, key)                           # before the start: a sweep that stops here can't start a second one
+    try:
+        out = dispatch(workspace, repo, w, key=key, at_rest=True)
+    except Exception:
+        da.report(ws, key, da.FAILED, reason=NOT_NOW)
+        raise
+    if out.get("result") != "dispatched":
+        why = f"Not restarted: {out.get('why') or 'it could not be started'}."
+        da.report(ws, key, da.FAILED, reason=why)
+        return _not_restarted(workspace, manager, req, why, runner)
+    return "started"
+
+
 def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None) -> dict:
-    """Restart each worker whose card was pressed, by the owner's own `retry` (owed work kept; it tells him a failure).
-    One that has its own inbox by now is left alone."""
+    """Restart each worker whose card was pressed, once and only at rest, by the owner's own `retry` (owed work kept).
+    The card stays in progress until the restart has reported, so its end is always told on it."""
     from hitl.schema import STATUS_IN_PROGRESS
     manager = manager or manager_for(workspace)
     out = {}
@@ -355,16 +422,18 @@ def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None)
         if (subj.get("source") != SOURCE or subj.get("wedge") != ps.CARD_RESTART
                 or r.status != STATUS_IN_PROGRESS or r.chosen_action != RESTART_ACTION):
             continue
-        w = subj.get("worker_id")
-        old = older_than_its_folders(workspace, w, runner)
-        if old is None:
-            continue                            # tmux does not answer now: the next sweep decides
-        if old:
+        try:
             dispatch = dispatch or _sibling("pool_manage").dispatch_retry
-            out[r.id] = dispatch(workspace, repo, w).get("result")
-        else:
-            out[r.id] = "not-needed"
-        (manager.expire if out[r.id] == "failed" else manager.resolve)(r.id)
+            out[r.id] = _drive_restart(workspace, repo, manager, r, dispatch, runner)
+        except Exception as e:  # noqa: BLE001 - one card of the sweep: the rest still runs, and it is tried again
+            out[r.id] = f"error: {type(e).__name__}"
+            try:
+                tries = int(subj.get("restart_errors") or 0) + 1
+                _note(manager, r.id, restart_errors=tries)
+                if tries >= RESTART_TRIES:
+                    out[r.id] = _not_restarted(workspace, manager, r, f"Not restarted: {e or type(e).__name__}", runner)
+            except Exception:  # noqa: BLE001 - the store itself fails: the next sweep comes back to it
+                pass
     return out
 
 

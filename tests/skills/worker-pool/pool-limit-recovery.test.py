@@ -1,6 +1,17 @@
 """Usage-limit reset parsing and bounded recovery decisions, without a live pane."""
-import json
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+isolate_os_environ()
+
+import argparse
+import contextlib
+import io
+import json
+import os
 import subprocess
 import shutil
 import time
@@ -8,16 +19,11 @@ import shlex
 import tempfile
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 REPO = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO / "tests"))
 from _helpers.claude_pane import OnTmux  # noqa: E402
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
-
-isolate_os_environ()
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
 import pool_supervise as sup  # noqa: E402
 
@@ -397,41 +403,180 @@ class RecoveryLine(OnTmux):
         pool_ask.ask(ws, wid, "Outstanding fixture work", allow_handoff=False)
         return ws, wid
 
-    def test_the_owner_gets_a_card_at_the_first_try_and_its_press_restarts_the_worker_once(self):
+    def pressed(self):
+        """A worker whose restart card was pressed: sets ws, wid, card, and the stand-in restart with its answers."""
+        import detached_action as da
         import pool_remedy as remedy
-        import spawn_worker as spawn
         from hitl.schema import ActionReply
-        wc = remedy.wc
-        ws, wid = self.worker()
-        self.own_folders(ws, wid)
-        asked = []
+        self.wc, self.da, self.remedy = remedy.wc, da, remedy
+        self.ws, self.wid = self.worker()
+        self.own_folders(self.ws, self.wid)
+        for p in (patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)),
+                  patch.object(remedy.sup, "work_outstanding", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        for _ in range(2):
+            out = remedy.apply(self.ws, REPO, {self.wid: ps.RETRY_LIMIT})["rearms"][self.wid]
+            self.assertEqual((out["outcome"], out["card"]), ("restart-needed", "carded"))
+        self.cards, self.asked, self.answer = self.wc.manager_for(self.ws), [], {"result": "dispatched"}
+        self.card, = self.cards.active()
+        self.assertEqual((self.drive(), self.asked), ({}, []), "not without a press")
+        self.press = lambda: self.cards.apply_action(ActionReply(
+            hitl_id=self.card.id, expected_revision=self.card.revision, action_id=self.wc.RESTART_ACTION, guard=self.card.guard))
+        self.press()
 
-        def dispatch(_ws, _repo, worker):
-            asked.append(worker)
-            return {"result": "dispatched"}
-        with patch.object(remedy.sup, "_open_tmux", return_value=(self.sock, self.SEAT)), \
-                patch.object(remedy.sup, "work_outstanding", return_value=True):
-            for _ in range(2):
-                out = remedy.apply(ws, REPO, {wid: ps.RETRY_LIMIT})["rearms"][wid]
-                self.assertEqual((out["outcome"], out["card"]), ("restart-needed", "carded"))
-            card, = wc.manager_for(ws).active()
-            self.assertIn("started before it got its own folders", card.message)
-            self.assertEqual([a.label for a in card.actions][0], "Restart this worker")
-            self.assertEqual(wc.resolve_cleared(ws, {wid}), [], "its pane says nothing about it")
-            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({}, []), "not without a press")
-            press = lambda: wc.manager_for(ws).apply_action(ActionReply(
-                hitl_id=card.id, expected_revision=card.revision, action_id=wc.RESTART_ACTION, guard=card.guard))
-            press()
-            with patch.object(wc, "session_inbox", return_value=None):
-                self.assertEqual(wc.drive_restarts(ws, REPO, dispatch=dispatch), {}, "tmux does not answer: the next sweep decides")
-            self.assertEqual(wc.drive_restarts(ws, REPO, dispatch=dispatch), {card.id: "dispatched"})
-            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({}, [wid]), "once")
-            # A new card, and the worker is restarted some other way before the press is seen.
-            remedy.apply(ws, REPO, {wid: ps.RETRY_LIMIT})
-            card, = wc.manager_for(ws).active()
-            press()
-            self.started(spawn.inbox_env(ws, wid))
-            self.assertEqual((wc.drive_restarts(ws, REPO, dispatch=dispatch), asked), ({card.id: "not-needed"}, [wid]))
+    def drive(self):
+        def dispatch(_ws, _repo, worker, key, at_rest):
+            self.assertTrue(at_rest)
+            self.assertEqual(self.da.status(self.ws, key).state, self.da.RUNNING, "on record before it is started")
+            self.asked.append(key)
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+        return self.wc.drive_restarts(self.ws, REPO, dispatch=dispatch)
+
+    def said(self):
+        """What the pressed card says at its end."""
+        return self.cards.get(self.card.id).wire_outcome()
+
+    def test_a_press_restarts_the_worker_once_and_the_card_ends_when_the_restart_has_reported(self):
+        import spawn_worker as spawn
+        self.pressed()
+        self.assertIn("started before it got its own folders", self.card.message)
+        self.assertEqual([a.label for a in self.card.actions][0], "Restart this worker")
+        self.assertEqual(self.wc.resolve_cleared(self.ws, {self.wid}), [], "its pane says nothing about it")
+        with patch.object(self.wc, "session_inbox", return_value=None):
+            self.assertEqual((self.drive(), self.asked), ({self.card.id: "waiting"}, []), "tmux does not answer")
+        for _ in range(3):
+            self.assertEqual((self.drive(), len(self.asked)), ({self.card.id: "started"}, 1))
+        self.da.report(self.ws, self.asked[0], self.da.DONE)
+        with patch.object(self.wc.manager_for(self.ws).store.__class__, "save", side_effect=OSError("disk full")):
+            self.assertEqual(self.drive(), {self.card.id: "error: OSError"})
+        self.assertEqual((self.drive(), len(self.asked)), ({self.card.id: "restarted"}, 1), "closing it failed once: still one start")
+        self.assertEqual((self.said(), self.drive()), ({"state": "done"}, {}))
+        # A new card, and the worker is restarted some other way before the press is seen.
+        self.remedy.apply(self.ws, REPO, {self.wid: ps.RETRY_LIMIT})
+        self.card, = self.cards.active()
+        self.press()
+        self.started(spawn.inbox_env(self.ws, self.wid))
+        self.assertEqual((self.drive(), len(self.asked)), ({self.card.id: "not-needed"}, 1))
+
+    def test_a_press_waits_while_the_worker_is_in_a_turn_or_has_background_work(self):
+        self.pressed()
+        foot = "\n❯ \n⏵⏵ bypass permissions on (shift+tab to cycle)"
+        limit = "  ⎿  You've hit your session limit · resets 12:10pm"
+        for name, screen, goes in (("turn", "✻ Thinking… (12s · esc to interrupt)" + foot, False),
+                                   ("turn under the old banner", f"{limit}\n✻ Thinking… (12s · esc to interrupt)" + foot, False),
+                                   ("background", "Done." + foot + " · 2 shells", False), ("question", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel", False),
+                                   ("unread", "", False), ("idle", "Done." + foot, True), ("limit", limit + foot, True)):
+            with self.subTest(name), patch.object(self.wc, "capture", return_value=screen):
+                self.assertIs(self.wc.not_at_rest(self.ws, self.wid) is None, goes)
+                if not goes:
+                    self.assertEqual((self.drive(), self.asked), ({self.card.id: "waiting"}, []))
+        self.assertEqual(self.drive(), {self.card.id: "started"}, "the real pane stands at its limit")
+        with patch.object(self.wc, "session_inbox", return_value=None):
+            self.assertIn("can't be told", self.wc.not_at_rest(self.ws, self.wid))
+        for screen, goes in (("◦ Working (2m • esc to interrupt)\n› \n", False), ("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n⏵⏵ bypass permissions on\n", True)):
+            with self.subTest(codex=screen), patch.object(self.wc, "worker_runtime", return_value="codex"), \
+                    patch.object(self.wc, "capture", return_value=screen):
+                self.assertIs(self.wc.not_at_rest(self.ws, self.wid) is None, goes)
+
+    def test_the_restart_itself_looks_again_before_it_ends_the_session(self):
+        import pool_manage as manage
+        self.pressed()
+        key = "pool-restart:x"
+        for screen, reached in (("✻ Thinking… (12s · esc to interrupt)\n❯ \n⏵⏵ bypass permissions on", False), (None, True)):
+            self.da.begin(self.ws, key)
+            shown = patch.object(self.wc, "capture", return_value=screen) if screen else contextlib.nullcontext()
+            with shown, patch.dict(os.environ, {"SUTANDO_DETACHED_KEY": key}), \
+                    patch.object(manage.sup, "run_socket", return_value=self.sock), \
+                    patch.object(manage.sw, "session_state", return_value="exists"), \
+                    patch.object(manage, "take_down_held", return_value={"down": True, "sessions": {}}) as down, \
+                    patch.object(manage.rem, "restart", return_value={"result": "restarted", "detail": ""}):
+                out = manage.retry(self.ws, REPO, self.wid, at_rest=True)
+            self.assertEqual((down.called, out["result"]), (reached, "restarted" if reached else "skipped"))
+            end = self.da.status(self.ws, key)
+            self.assertEqual((end.state, end.reason), (self.da.DONE, None) if reached else (self.da.FAILED, self.wc.NOT_NOW))
+        # A turn that began in between: the sweep asks again, and the owner is told nothing yet.
+        self.drive()
+        self.da.report(self.ws, self.asked[0], self.da.FAILED, reason=self.wc.NOT_NOW)
+        self.assertEqual((self.drive(), len(self.asked)), ({self.card.id: "started"}, 2))
+        # Stopped in between: nothing is touched, the pause stays, and the next sweep says so.
+        self.remedy.sup.set_paused(self.ws, self.wid, True)
+        with patch.dict(os.environ, {"SUTANDO_DETACHED_KEY": self.asked[0]}), patch.object(manage, "take_down_held") as down:
+            manage.retry(self.ws, REPO, self.wid, at_rest=True)
+        self.assertEqual((down.called, self.remedy.sup.is_paused(self.ws, self.wid)), (False, True))
+        self.assertEqual(self.drive(), {self.card.id: "failed"})
+        self.assertIn("stopped or retired", self.said()["text"])
+
+    def test_a_worker_paused_between_the_press_and_the_sweep_is_left_alone_and_the_owner_reads_why(self):
+        self.pressed()
+        self.remedy.sup.set_paused(self.ws, self.wid, True)
+        self.assertEqual((self.drive(), self.asked), ({self.card.id: "failed"}, []))
+        self.assertEqual(self.said()["state"], "failed")
+        self.assertIn("stopped or retired before the restart began. Once you enable it", self.said()["text"])
+        self.assertEqual(self.cards.active(), [], "no new card: enabling it starts it afresh")
+
+    def test_a_restart_that_fails_or_never_answers_is_told_and_a_new_card_asks_again(self):
+        ends = {"refused at once": "the worker is stopped", "failed later": "I could not restart it: the seat did not start",
+                "never answered": "nothing came back"}
+        for name, why in ends.items():
+            with self.subTest(name):
+                self.pressed()
+                if name == "refused at once":
+                    self.answer = {"result": "failed", "why": why}
+                else:
+                    self.assertEqual(self.drive(), {self.card.id: "started"})
+                    key, = self.asked
+                    if name == "failed later":
+                        self.da.report(self.ws, key, self.da.FAILED, reason=why)
+                    else:                       # as after a crash between the note and the start
+                        self.da.begin(self.ws, key, now=time.time() - self.da.DEADLINE_S - 1)
+                self.assertEqual((self.drive(), len(self.asked)), ({self.card.id: "failed"}, 1))
+                self.assertIn(why, self.said()["text"])
+                again, = self.cards.active()
+                self.assertNotEqual((again.id, again.status), (self.card.id, "in_progress"))
+                self.assertEqual((self.drive(), len(self.asked)), ({}, 1), "nothing without a new press")
+
+    def test_an_unreadable_list_of_workers_stops_only_this_card_and_is_told_in_the_end(self):
+        import pool_manage as manage
+        for where in ("at the look", "at the start"):
+            with self.subTest(where):
+                self.pressed()
+                self.answer = manage.Refused("no readable roster; no workers to manage")
+                unread = patch.object(self.remedy.sup.pr, "load_roster", return_value=None) if where == "at the look" else contextlib.nullcontext()
+                with unread:
+                    for _ in range(self.wc.RESTART_TRIES - 1):
+                        self.assertTrue(self.drive()[self.card.id].startswith("error: "))
+                        self.assertEqual(self.cards.get(self.card.id).status, "in_progress")
+                    self.assertEqual(self.drive(), {self.card.id: "failed"})
+                self.assertRegex(self.said()["text"], "list of workers can't be read|no readable roster")
+
+    def test_the_rest_of_every_sweep_runs_while_the_list_of_workers_cannot_be_read_at_the_start(self):
+        import pool_manage as manage
+        self.pressed()
+        for _ in range(2):
+            out = io.StringIO()
+            with patch.object(manage, "_worker", side_effect=manage.Refused("no readable roster")), \
+                    patch.object(self.remedy, "ensure_supervisors", return_value={}), \
+                    patch.object(self.remedy, "ensure_input_watches", return_value={}), \
+                    patch.object(self.remedy, "account_move_step", return_value={"result": "ran"}), \
+                    contextlib.redirect_stdout(out):
+                self.remedy._sweep(argparse.Namespace(workspace=self.ws, repo=REPO, resume=False, recipient=None, dry_run=False))
+            told = json.loads(out.getvalue())
+            self.assertEqual((told["restarts"], told["account_move"]), ({self.card.id: "error: Refused"}, {"result": "ran"}))
+
+    def test_the_start_hands_over_its_key_and_that_it_must_be_at_rest(self):
+        import pool_manage as manage
+        ws, wid = self.worker()
+        started = []
+        out = manage.dispatch_retry(ws, REPO, wid, key="k1", at_rest=True, popen=lambda argv, **kw: started.append((argv, kw)))
+        (argv, kw), = started
+        self.assertEqual((out["result"], kw["env"]["SUTANDO_DETACHED_KEY"], kw["env"]["PATH"]), ("dispatched", "k1", os.environ["PATH"]))
+        with patch.object(manage, "retry", return_value={"result": "restarted"}) as retry, patch("time.sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(manage.main(argv[2:]), 0)
+        self.assertIs(retry.call_args.kwargs["at_rest"], True)
 
     def test_the_card_goes_once_the_session_has_the_right_inbox_again(self):
         import connections as C
@@ -552,7 +697,7 @@ class RecoveryLine(OnTmux):
                     self.assertEqual(result["outcome"], "rearm-sent", self.screen())
                     line = self.got().strip()
                     # As the worker's own shell reads it, with the environment its launcher gives the session.
-                    env = {**os.environ, **spawn.inbox_env(ws, wid)}
+                    env = isolated_child_env(**spawn.inbox_env(ws, wid))
                     opened = subprocess.run(["bash", "-c", f'cat "{line.removeprefix("TASK_FILE: ")}"'], env=env,
                                             capture_output=True, text=True)
                     self.assertIn(f"id: {result['task_id']}\n", opened.stdout, line + opened.stderr)

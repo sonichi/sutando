@@ -967,7 +967,8 @@ and retain the queued task. The worker is never restarted for this action.
 
 Still-limited observations back off for 15, 30, 60 and 120 minutes, with at most
 four delivery requests before escalation. A worker whose session is older than its own folders can't be woken
-by any of them: the owner gets a card with **Restart this worker** at the first one. The attempt count survives supervisor
+by any of them: the owner gets a card with **Restart this worker** at the first one. A press restarts it once, and only while it stands at its
+limit or is idle with no background work; when it doesn't work, the card says why. The attempt count survives supervisor
 restarts and every non-limit observation except an idle pane: a recovery
 submission can show a spinner before the same refusal returns, so only a turn
 that finished without a limit starts a new episode. Paused workers and workers without outstanding work receive no request.
