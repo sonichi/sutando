@@ -23,6 +23,9 @@ from test_local_multi_agent import (  # noqa: E402
     ALPHA, BETA, CL, CLIS, CX, MultiBase, PAIRS, cb, claude_cli, cm, codex_cli, dash_key, expand, fx, job, per_manager, sm, without_root_var,
 )
 
+# All an install waits for its session to come, by the product's own limits; the tests shorten some of them.
+LOOKS_S = cm.START_SEEN_S + cm.CONFIRM_TIMEOUT_S + 2 * cm.AGENT_LOCK_WAIT_S + cm.LATE_S
+
 
 PKG_SRC = Path(__file__).resolve().parents[1] / "ag2_sparrow"
 # A string that names one of the adapters' commands followed by a verb is a command someone can copy; every such
@@ -244,8 +247,8 @@ class Round7(MultiBase):
 
     def _one_more_look(self, adapter):
         """A session that comes only after the look under the agent lock still gets its bridge, when the install stopped
-        nothing (its process never showed, or didn't retire) or when the launcher itself had the lock. By order: which
-        look finds it is fixed, whatever the time."""
+        nothing (its process never showed, didn't retire, or was started again by its manager) or when the launcher itself
+        had the lock. By order: which look finds it is fixed, whatever the time."""
         a = job(adapter, ALPHA)
         unit, bridge = cm.supervisor_path(cb.bridge_shape(a)), self.host.bridges[a.job]
         real_look, real_lock, looks, busy = cm._fresh_holder, cm.agent_lock, [], []
@@ -260,11 +263,15 @@ class Round7(MultiBase):
             return real_lock(root, wait_s)
         unseen = mock.patch.object(cm, "_own_run", return_value=(None, "showed no process (test)"))
         stays = mock.patch.object(cm, "_retire_run", return_value="it did not retire (test)")
+        again = mock.patch.object(cm, "_same_run", return_value=False)
         launcher = mock.patch.object(cm, "lock_holder_role", return_value={"role": "launcher", "pid": 1})
+        let_go = mock.patch.object(cm, "lock_holder_role", return_value={})
         other = mock.patch.object(cm, "lock_holder_role", return_value={"role": "operation", "pid": 1})
         for what, how, has_lock, wants in (("its process never showed", unseen, False, [None, 0, cm.LATE_S]),
                                            ("it did not retire", stays, False, [None, 0, cm.LATE_S]),
-                                           ("it had the lock", launcher, True, [None, cm.LATE_S])):
+                                           ("its manager started it again", again, False, [None, 0, cm.LATE_S]),
+                                           ("it had the lock", launcher, True, [None, cm.LATE_S]),
+                                           ("it had just let the lock go", let_go, True, [None, cm.LATE_S])):
             with self.subTest(what), how, mock.patch.object(cm, "_fresh_holder", side_effect=look), \
                     mock.patch.object(cm, "agent_lock", side_effect=lock):
                 looks.clear()
@@ -282,6 +289,42 @@ class Round7(MultiBase):
             self.assertIn("so nothing was stopped", err)
             self.assertTrue(unit.exists(), "nothing is cleaned up without the lock")
     test_a_session_that_nothing_stopped_is_looked_for_once_more = per_manager(_one_more_look)
+
+    def _anothers_unit(self, adapter):
+        """A job whose unit was replaced or removed meanwhile is another's: no further look, and nothing of it is touched."""
+        a = job(adapter, ALPHA)
+        path = cm.supervisor_path(a)
+        for what, change in (("replaced", lambda: path.write_bytes(b"another's")), ("gone", path.unlink)):
+            looks = []
+
+            def look(shape, root, before, wait_s=None):
+                looks.append(wait_s)
+                if wait_s == 0:
+                    change()
+            with self.subTest(what), mock.patch.object(cm, "_fresh_holder", side_effect=look), \
+                    mock.patch.object(cm, "_retire_run") as retire:
+                rc, out, err = self.install(adapter, ALPHA)
+                self.assertEqual((rc, looks), (1, [None, 0]), out + err)
+                self.assertIn("is no longer the job this connect started", err)
+                retire.assert_not_called()
+                self.assertEqual(path.read_bytes() if path.exists() else None, b"another's" if what == "replaced" else None)
+            path.unlink(missing_ok=True)
+    test_a_job_whose_unit_is_anothers_gets_no_further_look = per_manager(_anothers_unit)
+
+    def test_a_queued_operation_waits_out_all_the_looks_of_the_one_before_it(self):
+        self.assertGreater(cm.FENCE_WAIT_S, LOOKS_S)
+        clock, tries, real = [0.0], [], cm.fcntl.flock
+
+        def flock(fd, kind):
+            if clock[0] < LOOKS_S:        # the one before is still at it
+                tries.append(clock[0])
+                raise BlockingIOError
+            return real(fd, kind)
+        with mock.patch.object(cm.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(cm.fcntl, "flock", flock), \
+                mock.patch.object(cm.time, "sleep", side_effect=lambda _s: clock.__setitem__(0, clock[0] + 1.0)):
+            with cm.agent_fence("probe"):
+                self.assertGreaterEqual(clock[0], LOOKS_S)
+        self.assertTrue(tries)
 
     def _never_comes(self, adapter):
         """And when it never comes, the bridge is withdrawn only after that look, under the lock, and the install fails."""
