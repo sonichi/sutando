@@ -87,7 +87,6 @@ where the review's finding was specifically the reminder/boundary/ledger.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -98,6 +97,10 @@ from pathlib import Path
 _SRC = str(Path(__file__).resolve().parent)
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
+try:
+    import fcntl
+except ImportError:
+    from file_lock import FLOCK as fcntl
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from workspace_default import resolve_workspace, status_read_path, write_status  # noqa: E402

@@ -13,7 +13,6 @@ Contract: tests/ack-claim.test.py.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -24,6 +23,10 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import fcntl
+except ImportError:
+    from file_lock import FLOCK as fcntl
 import local_record  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
@@ -213,7 +216,16 @@ def prune_orphan_locks(workspace: Path, now: float, retention_s: float) -> list:
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
                     continue
-                if os.fstat(fh.fileno()).st_ino == os.stat(lock).st_ino:
+                if os.fstat(fh.fileno()).st_ino != os.stat(lock).st_ino:
+                    continue
+                if os.name == "nt":
+                    # The exclusive directory lock still excludes publishers after close.
+                    fh.close()
+                try:
                     lock.unlink()
-                    removed.append(f"lock:{lock.stem}")
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    continue
+                removed.append(f"lock:{lock.stem}")
     return removed
