@@ -22,27 +22,28 @@ LOG_FILE="$WORKSPACE/logs/context-drop.log"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-# A vault command is removed before a word is written anywhere; what cannot be cleaned is withheld.
+# A vault command is removed before a word is written anywhere; what cannot be cleaned is not passed on.
 . "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
 PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
-WITHHELD="[vault: this text could not be checked for a vault command, so it was withheld]"
-# Five seconds at most (macOS has no `timeout`). Only the cleaned text goes into the temp file.
+# Fails when the text could not be checked, after five seconds at most (macOS has no `timeout`).
+# Only the cleaned text goes into the temp file.
 clean_vault() {
-  local out pid tries=0
-  out=$(mktemp) || { printf '%s' "$WITHHELD"; return; }
+  local out pid checked tries=0
+  out=$(mktemp) || return 1
   printf '%s' "$1" | "${PY:-false}" "$WORKSPACE/src/task_body_guard.py" clean-vault > "$out" 2>/dev/null &
   pid=$!
   while kill -0 "$pid" 2>/dev/null && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
   kill -9 "$pid" 2>/dev/null
-  if wait "$pid" 2>/dev/null; then cat "$out"; else printf '%s' "$WITHHELD"; fi
+  wait "$pid" 2>/dev/null
+  checked=$?
+  [ $checked -eq 0 ] && cat "$out"
   rm -f "$out"
+  return $checked
 }
-# drop_notice <cleaned text> <notification>: says so when the text was withheld.
-drop_notice() {
-  if [ "$1" = "$WITHHELD" ]; then
-    set -- "$1" "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
-  fi
-  bash "$(dirname "$0")/macos-notify.sh" "$2"
+not_passed_on() {
+  echo "[$TIMESTAMP] not passed on: could not be checked for a vault command" >> "$LOG_FILE"
+  bash "$(dirname "$0")/macos-notify.sh" "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
+  exit 0
 }
 
 # --- Check for Finder file selection FIRST (before clipboard) ---
@@ -74,7 +75,8 @@ done <<< "$FINDER_FILES"
 # The paths as they may be written, cleaned as one text: the name of the next file may be the value.
 SHOWN=()
 if [ ${#VALID_FILES[@]} -gt 0 ]; then
-  while IFS= read -r f; do SHOWN+=("$f"); done <<< "$(clean_vault "$(printf '%s\n' "${VALID_FILES[@]}")")"
+  CLEANED=$(clean_vault "$(printf '%s\n' "${VALID_FILES[@]}")") || not_passed_on
+  while IFS= read -r f; do SHOWN+=("$f"); done <<< "$CLEANED"
 fi
 
 if [ ${#VALID_FILES[@]} -eq 1 ]; then
@@ -89,7 +91,7 @@ EOF
   echo "[$TIMESTAMP] Dropped: file ($FINDER_FILE)" >> "$LOG_FILE"
   # The last part of a path that held a command may be the value.
   if [ "$FINDER_FILE" = "${VALID_FILES[0]}" ]; then NOTICE="File dropped: $(basename "$FINDER_FILE")"; else NOTICE="File dropped"; fi
-  drop_notice "$FINDER_FILE" "$NOTICE"
+  bash "$(dirname "$0")/macos-notify.sh" "$NOTICE"
   exit 0
 elif [ ${#VALID_FILES[@]} -gt 1 ]; then
   # Emit JSON-array on the `paths:` line so a path with spaces or colons
@@ -109,7 +111,7 @@ paths: $PATHS_JSON
 $HUMAN_LIST
 EOF
   echo "[$TIMESTAMP] Dropped: ${#VALID_FILES[@]} files" >> "$LOG_FILE"
-  drop_notice "${SHOWN[0]}" "${#VALID_FILES[@]} files dropped"
+  bash "$(dirname "$0")/macos-notify.sh" "${#VALID_FILES[@]} files dropped"
   exit 0
 fi
 
@@ -182,7 +184,7 @@ if [ -z "$SELECTED" ]; then
   exit 0
 fi
 
-SELECTED=$(clean_vault "$SELECTED")
+SELECTED=$(clean_vault "$SELECTED") || not_passed_on
 
 # Write to drop file with timestamp
 cat > "$DROP_FILE" << EOF
@@ -195,4 +197,4 @@ EOF
 echo "[$TIMESTAMP] Dropped: ${#SELECTED} chars" >> "$LOG_FILE"
 
 # Notify user
-drop_notice "$SELECTED" "${#SELECTED} chars dropped — processing next pass"
+bash "$(dirname "$0")/macos-notify.sh" "${#SELECTED} chars dropped — processing next pass"

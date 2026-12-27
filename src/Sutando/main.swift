@@ -16,6 +16,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var lastDropTime: Date = .distantPast
     let dropQueue = DispatchQueue(label: "sutando.drops", qos: .userInitiated)
     let dropsWaiting = DispatchGroup()
+    let dropsLock = NSLock()  // for the two below
+    var dropsLeft = 0
+    var lastRefusal: Date = .distantPast
     var quitAsked = false
     var lastTaskStamp = 0
     var isRecordingVideo: Bool = false  // ⌃R start/stop toggle state
@@ -1907,7 +1910,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// `words` makes the log line and the notification from the cleaned content; what can't be cleaned is not passed on.
     func finishDrop(_ logFile: String, _ tasksDir: String, _ timestamp: String, _ content: String,
                     _ words: @escaping (_ cleaned: String) -> (log: String, notice: String)) {
+        dropsLock.withLock { dropsLeft += 1 }
         dropQueue.async(group: dropsWaiting) { [self] in
+            defer { dropsLock.withLock { dropsLeft -= 1 } }
             do {
                 let cleaned = try withoutVaultCommand(content)
                 let (log, notice) = words(cleaned)
@@ -1917,25 +1922,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             } catch {
                 appendLog(logFile, "[\(timestamp)] not passed on: could not be checked for a vault command")
                 notify("Sutando", SutandoConfig.dropNotChecked)
+                dropsLock.withLock { lastRefusal = Date() }
             }
         }
     }
 
-    /// True when no drop is waiting. Else `quit` is called on the main thread, once: when all are written, or after `limit`.
-    func dropsAreDone(within limit: TimeInterval, orLater quit: @escaping () -> Void) -> Bool {
+    /// True when no drop is waiting. Else `quit` is called once, when all have ended or after `limit`.
+    /// Never ask from inside a main-queue block (so no `quit()` or `restartSelf()` there): that queue then stands still, for good.
+    func dropsAreDone(within limit: TimeInterval, log: String, orLater quit: @escaping () -> Void) -> Bool {
         if dropsWaiting.wait(timeout: .now()) == .success { return true }
         if quitAsked { return false }
         quitAsked = true
-        var called = false
-        let once = { if !called { called = true; quit() } }
-        dropsWaiting.notify(queue: .main, execute: once)
-        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: once)
+        var ending = false
+        let end = { [self] in
+            if ending { return }
+            ending = true
+            // Two seconds to read that the last one was not passed on.
+            let standing = max(0, dropsLock.withLock { lastRefusal }.timeIntervalSinceNow + 2)
+            DispatchQueue.main.asyncAfter(deadline: .now() + standing) { [self] in
+                let lost = dropsLock.withLock { dropsLeft }
+                if lost > 0 { appendLog(log, "[\(ISO8601DateFormatter().string(from: Date()))] quit: \(lost) not passed on, still being checked") }
+                quit()
+            }
+        }
+        dropsWaiting.notify(queue: .main, execute: end)
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: end)
         return false
     }
 
-    /// Six seconds: a cleaner that hangs is stopped after five. A shutdown of the Mac waits no longer either.
+    /// Six seconds: a cleaner that hangs is stopped after five. With the notice standing, a shutdown waits eight at most.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        dropsAreDone(within: 6) { sender.reply(toApplicationShouldTerminate: true) } ? .terminateNow : .terminateLater
+        dropsAreDone(within: 6, log: workspace + "/logs/context-drop.log") { sender.reply(toApplicationShouldTerminate: true) }
+            ? .terminateNow : .terminateLater
     }
 
     /// `content` is cleaned already. On `dropQueue` only: drops that waited for one another may end in the same

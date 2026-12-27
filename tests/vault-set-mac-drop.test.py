@@ -42,7 +42,7 @@ class Wiring(unittest.TestCase):
     def test_quit_asks_whether_drops_are_waiting(self):
         source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
         self.assertIn("func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {\n"
-                      "        dropsAreDone(within: 6) { sender.reply(toApplicationShouldTerminate: true) } ? .terminateNow : .terminateLater\n", source)
+                      "        dropsAreDone(within: 6, log: workspace + \"/logs/context-drop.log\") { sender.reply(toApplicationShouldTerminate: true) }\n", source)
 
     def test_a_text_is_cleaned_the_same_behind_its_header(self):
         head = "timestamp: now\ntype: text\nwindow: Notes\n---\n"
@@ -158,13 +158,14 @@ case "told":
     drops.text("see\\nvault set KEY zqone", ""); drops.text("zqplain", "top_window_title: vault set KEY\\n"); drops.text("plain", "top_window_title: Notes\\n")
     drops.dropQueue.sync {}
 default:
-    print("nothing waiting", drops.dropsAreDone(within: 9) { print("never") })
+    print("nothing waiting", drops.dropsAreDone(within: 9, log: "") { print("never") })
     for _ in 0..<Int(CommandLine.arguments[4])! { drop("vault set KEY zqone") }
-    let quit = { print("quit", seen(), String(format: "%.0f", Date().timeIntervalSince(began))); RunLoop.main.perform { Thread.sleep(forTimeInterval: 0.2) } }
+    let quit = { print("quit", seen(), String(format: "%.1f", Date().timeIntervalSince(began))); RunLoop.main.perform { Thread.sleep(forTimeInterval: 0.2) } }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-        print("now", drops.dropsAreDone(within: 4, orLater: quit), drops.dropsAreDone(within: 4, orLater: quit))
+        let log = box + "/drop.log"
+        print("now", drops.dropsAreDone(within: 6, log: log, orLater: quit), drops.dropsAreDone(within: 6, log: log, orLater: quit))
     }
-    RunLoop.main.run(until: Date().addingTimeInterval(8))
+    RunLoop.main.run(until: Date().addingTimeInterval(9))
 }
 print(drops.notices.joined(separator: "|"))
 """
@@ -176,7 +177,7 @@ print(drops.notices.joined(separator: "|"))
         for start in ("    func appendLog(", "    func withoutVaultCommand(", "    func finishDrop(", "    func writeTask(", "    func dropsAreDone("):
             i = source.index(start)
             taken.append(source[i:source.index("\n    }\n", i) + 7])
-        for line in ("    let dropQueue = ", "    let dropsWaiting = ", "    var quitAsked = ", "    var lastTaskStamp = "):
+        for line in ("    let dropQueue = ", "    let dropsWaiting = ", "    let dropsLock = ", "    var dropsLeft = ", "    var lastRefusal: ", "    var quitAsked = ", "    var lastTaskStamp = "):
             i = source.index(line)
             taken.append(source[i:source.index("\n", i) + 1])
         # The three kinds of drop as dropContext makes them, each as a function of its own.
@@ -237,15 +238,31 @@ print(drops.notices.joined(separator: "|"))
         self.assertIn("path: /tmp/my notes.txt\n---\n[File selected in Finder: /tmp/my notes.txt]", tasks[2])
         self.assertIn("type: text\ntop_window_title: Notes\n---\nplain", tasks[6])
 
-    def test_quit_waits_for_the_drops_but_not_for_long(self):
-        slow = f'sleep 3\nexec "{sys.executable}" "$@"'
-        out, tasks, _log = self.drops(slow, "quit", "1")
+    def quit(self, python, drops):
+        """(what was there when it quit, after how many seconds, the log) when quit is asked, twice, after half a second."""
+        out, _tasks, log = self.drops(python, "quit", str(drops))
         self.assertEqual(out[:2], ["nothing waiting true", "now false false"])
-        self.assertRegex(out[2], r"^quit 1 true 1 [34]$")
-        self.assertEqual((len(tasks), sum(x.startswith("quit") for x in out)), (1, 1), "asked twice, answered once")
-        out, _tasks, _log = self.drops("exec sleep 30", "quit", "3")
-        self.assertRegex(out[2], r"^quit 0 false 0 [45]$")
-        self.assertEqual(sum(x.startswith("quit") for x in out), 1)
+        self.assertEqual(sum(x.startswith("quit") for x in out), 1, "asked twice, answered once")
+        seen, after = out[2].removeprefix("quit ").rsplit(" ", 1)
+        return seen, float(after), log
+
+    def test_quit_waits_for_a_drop_that_is_being_cleaned(self):
+        seen, after, log = self.quit(f'sleep 3\nexec "{sys.executable}" "$@"', 1)
+        self.assertEqual(seen, "1 true 1")
+        self.assertLess(after, 4.9, "and no longer")
+        self.assertNotIn("quit:", log)
+
+    def test_quit_leaves_the_notice_standing_for_two_seconds(self):
+        seen, after, log = self.quit("exec sleep 30", 1)
+        self.assertEqual(seen, "0 true 1")
+        self.assertTrue(6.9 <= after < 8.5, after)
+        self.assertNotIn("quit:", log)
+
+    def test_quit_has_a_limit_and_says_how_many_drops_were_lost(self):
+        seen, after, log = self.quit("exec sleep 30", 3)
+        self.assertEqual(seen, "0 true 1")
+        self.assertTrue(6.4 <= after < 8.5, after)
+        self.assertRegex(log, r"\] not passed on: could not be checked for a vault command\n\[.*\] quit: 2 not passed on, still being checked\n$")
 
 
 if __name__ == "__main__":

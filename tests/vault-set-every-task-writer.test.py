@@ -197,17 +197,24 @@ class DropScript(unittest.TestCase):
             done = subprocess.run(["bash", str(box / "src" / "context-drop.sh")], env=env, capture_output=True, text=True, timeout=60)
             kept = "".join(p.read_text(encoding="utf-8") for p in box.rglob("*")
                            if p.is_file() and p.parent == box and p.name not in ("selected", "selection") or p.suffix == ".log")
-            return (box / "context-drop.txt").read_text(encoding="utf-8"), kept + done.stdout + done.stderr
+            dropped = box / "context-drop.txt"
+            return dropped.read_text(encoding="utf-8") if dropped.exists() else None, kept + done.stdout + done.stderr
+
+    def assert_not_passed_on(self, drop, kept):
+        self.assertIsNone(drop, "no file for the agent")
+        self.assertIn("] not passed on: could not be checked for a vault command\n", kept)
+        self.assertIn(NOT_CHECKED, kept)
+        self.assertNotRegex(kept, f"ropped|{MARK}")
 
     def test_the_command_is_gone_before_the_file_is_written(self):
         drop, kept = self.drop('see this\nvault set KEY "zqone zqtwo"\nzqlast')
         self.assertIn("see this\nvault set KEY [vault: not stored here", drop)
         self.assertNotIn(MARK, drop + kept)
 
-    def test_a_text_that_cannot_be_checked_is_withheld(self):
-        drop, kept = self.drop("vault set KEY zqone", python="/usr/bin/false")
-        self.assertIn("withheld", drop)
-        self.assertNotIn(MARK, drop + kept)
+    def test_what_cannot_be_checked_is_not_passed_on(self):
+        for files in ((), ["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"]):
+            with self.subTest(files=files):
+                self.assert_not_passed_on(*self.drop("" if files else "vault set KEY zqone", "/usr/bin/false", files))
 
     def test_any_other_text_is_dropped_as_it_is(self):
         self.assertIn("---\nplain words\n", self.drop("plain words")[0])
@@ -215,16 +222,14 @@ class DropScript(unittest.TestCase):
     def test_a_file_whose_name_holds_the_command(self):
         for files in (["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"],
                       ["a vault set KEY", "zqone.txt"]):
-            for python in (sys.executable, "/usr/bin/false"):
-                with self.subTest(files=files, python=python):
-                    drop, kept = self.drop("", python, files)
-                    self.assertIn("type: file", drop)
-                    self.assertIn("[vault: ", drop)
-                    self.assertNotIn(MARK, drop + kept)
-                    told = "2 files dropped" if len(files) == 2 else "File dropped\n"
-                    self.assertEqual((told in kept, NOT_CHECKED in kept), (True, False) if python == sys.executable else (False, True), kept)
+            with self.subTest(files=files):
+                drop, kept = self.drop("", files=files)
+                self.assertIn("type: file", drop)
+                self.assertIn("[vault: ", drop)
+                self.assertNotIn(MARK, drop + kept)
+                self.assertIn("2 files dropped" if len(files) == 2 else "File dropped\n", kept)
 
-    def test_a_cleaner_that_hangs_ends_with_the_note(self):
+    def test_a_cleaner_that_hangs_is_stopped(self):
         with tempfile.TemporaryDirectory(prefix="vault-hangs-") as tmp:
             hangs = Path(tmp) / "python"
             hangs.write_text(f'#!/bin/bash\necho $$ >> "{tmp}/pids"\nexec "{sys.executable}" -c "import signal, time; '
@@ -234,9 +239,7 @@ class DropScript(unittest.TestCase):
                 began = time.monotonic()
                 drop, kept = self.drop(text, str(hangs), files)
                 self.assertLess(time.monotonic() - began, 20)
-                self.assertIn("[vault: this text could not be checked", drop)
-                self.assertIn(NOT_CHECKED, kept)
-                self.assertNotIn(MARK, drop + kept)
+                self.assert_not_passed_on(drop, kept)
             for pid in (Path(tmp) / "pids").read_text().split():
                 self.assertRaises(ProcessLookupError, os.kill, int(pid), 0)
 
