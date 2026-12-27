@@ -11,6 +11,7 @@
  */
 
 import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
 
 /** How long the core will take: a quick task is one lookup, command or message; a long one builds, writes, researches or generates a picture. */
 export type WorkLane = 'quick' | 'long';
@@ -207,7 +208,7 @@ async function geminiJson(opts: { apiKey: string; model: string; timeoutMs: numb
 		}
 		return { text, blocked: false };
 	} catch (err) {
-		opts.log?.(`[RelayAgent] ${opts.what} failed (${err instanceof Error ? err.message : String(err)})`);
+		opts.log?.(`[RelayAgent] ${opts.what} failed (${errorForLog(err)})`);
 		return { text: null, blocked: false };
 	} finally {
 		clearTimeout(timer);

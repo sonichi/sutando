@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { CartesiaSTTProvider } from '../src/cartesia-stt-provider.js';
 import { openUrlTool } from '../src/browser-tools.js';
+import { RelayAgent, createVoiceTaskStore } from '../src/relay-agent.js';
+import { createGeminiWorkCheck } from '../src/work-request-check.js';
 
 const src = (name: string) => fileURLToPath(new URL(`../src/${name}`, import.meta.url));
 
@@ -34,7 +36,7 @@ const KNOWN_SAFE: Record<string, readonly string[]> = {
 		// the finished line of another module, which writes its own
 		'm',
 	],
-	'cartesia-stt-provider.ts': ['this.model', 'this.sampleRate', 'chunkBytes', 'MAX_BUFFER_BYTES', 'turnId', 'err.message'],
+	'cartesia-stt-provider.ts': ['this.model', 'this.sampleRate', 'chunkBytes', 'MAX_BUFFER_BYTES', 'turnId'],
 	'recording-tools.ts': [
 		'envBin', 'bin', 'err', 'demoStateRef.value', 'outPath', 'ffmpegBin', 'new Date().toLocaleTimeString()', 'reason', 'rawDuration',
 		'MAX_DURATION', 'pageHeight', 'subtitled', 'recommended', 'sinceLast', 'sinceBlock', 'capped', 'duration_seconds', 'action',
@@ -43,11 +45,11 @@ const KNOWN_SAFE: Record<string, readonly string[]> = {
 	],
 	'meeting-dictation.ts': ['(err as Error).message', 'notePath', 'path'],
 	'relay-agent.ts': [
-		'err.message', 'err', 'String(err)', 'String(submitted.status)', 'taskId', 'id', 'name', 'replaces',
+		'err.message', 'err', 'String(submitted.status)', 'taskId', 'id', 'name',
 		// a hand-off is labelled with its task id
 		'current?.h.label', 'h.label', 'current.h.label',
 	],
-	'work-request-check.ts': ['opts.what', 'why', 'err.message', 'String(err)', 'verdict.action', 'verdict.of'],
+	'work-request-check.ts': ['opts.what', 'why', 'verdict.action', 'verdict.of'],
 	'work-request-rules.ts': ['v.action', 'v.of', 'v.lane'],
 };
 
@@ -68,7 +70,7 @@ export function openValues(text: string): string[] {
 			value(e.left); value(e.right); return;
 		}
 		if (ts.isPropertyAccessExpression(e) && e.name.text === 'length') return;
-		if (ts.isCallExpression(e) && /^(ts|textSize|Math\.round|Date\.now)$|\.toFixed$/.test(e.expression.getText())) return;
+		if (ts.isCallExpression(e) && /^(ts|textSize|errorForLog|Math\.round|Date\.now)$|\.toFixed$/.test(e.expression.getText())) return;
 		open.push(e.getText().replace(/\s+/g, ' '));
 	};
 	const walk = (n: ts.Node): void => {
@@ -116,6 +118,36 @@ describe('the voice log holds no message text', () => {
 			assert.match(log, /Transcript \(turn 7\): 11 characters/);
 			assert.doesNotMatch(log, /zebra|lemon/);
 		} finally { globalThis.fetch = realFetch; }
+	});
+
+	it('a correction that names no request: its size is logged, not the words', () => {
+		const lines: string[] = [];
+		const relay = new RelayAgent({ store: createVoiceTaskStore(), submit: async () => ({ status: 'pending', taskId: 'task-1' }), log: (m: string) => lines.push(m) } as never);
+		const supersede = (replaces: string) => (relay as unknown as { supersede(id: string, r: string): void }).supersede('task-2', replaces);
+		supersede('the zebra email'); supersede('the "zebra" one and 5551234567'); supersede('task-999');
+		assert.equal(lines.length, 3);
+		assert.match(lines[0], /names no task or number \(15 characters\)/);
+		assert.match(lines[1], /carries the 2 mark\(s\) named \(30 characters\)/);
+		assert.match(lines[2], /carries task-999;/);
+		assert.doesNotMatch(lines.join('\n'), /zebra|555/);
+	});
+
+	it('an answer that is not JSON: the error is named, not what it quotes', async () => {
+		const realFetch = globalThis.fetch;
+		globalThis.fetch = (async () => new Response('zebra lemon said the user')) as typeof fetch;
+		const lines: string[] = [];
+		try {
+			await createGeminiWorkCheck({ apiKey: () => 'k', log: (m) => lines.push(m) })({ task: 'x', recentConversation: '', openTasks: [], answeredTasks: [] } as never);
+			lines.push(await logged(() => {
+				const p = new CartesiaSTTProvider({ apiKey: 'k' });
+				p.onTranscript = () => {};
+				p.feedAudio(Buffer.alloc(4000).toString('base64'));
+				p.commit(7);
+			}));
+		} finally { globalThis.fetch = realFetch; }
+		assert.match(lines[0], /work check failed \(SyntaxError\)/);
+		assert.match(lines[1], /Transcription error: SyntaxError/);
+		assert.doesNotMatch(lines.join('\n'), /zebra/);
 	});
 
 	it('a web address: cut at ? and #, without user and password', async () => {

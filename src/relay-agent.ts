@@ -10,6 +10,7 @@ import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-
 import { frameTaskResult, framedSystem } from './inject-framing.js';
 import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
 import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
 
 /** How a voice task's result reached the user. `injected`: handed to the model, turn never confirmed. */
 export type Delivery = 'spoken' | 'injected' | 'dm';
@@ -634,7 +635,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
 			}
 		} catch (err) {
-			this.deps.log?.(`[RelayAgent] turn check failed: ${err instanceof Error ? err.message : String(err)}`);
+			this.deps.log?.(`[RelayAgent] turn check failed: ${errorForLog(err)}`);
 		} finally {
 			this.turnsRunning = false;
 		}
@@ -785,9 +786,11 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		const now = Date.now();
 		const plan = planSupersede({ taskId, replaces, rows: this.deps.store.list(), now });
 		if (plan.action === 'none') {
+			// The model's own words for the earlier request: a task id is named, anything else only counted.
+			const id = TASK_ID.test(replaces) ? replaces : null;
 			this.deps.log?.(plan.why === 'names_nothing'
-				? `[RelayAgent] ${taskId}: "replaces" names no task or number (${replaces}); nothing corrected`
-				: `[RelayAgent] ${taskId}: no unheard request carries "${replaces}"; nothing corrected`);
+				? `[RelayAgent] ${taskId}: "replaces" names no task or number (${textSize(replaces)}); nothing corrected`
+				: `[RelayAgent] ${taskId}: no unheard request carries ${id ?? `the ${requestMarks(replaces).length} mark(s) named (${textSize(replaces)})`}; nothing corrected`);
 			return;
 		}
 		const { id } = plan;
