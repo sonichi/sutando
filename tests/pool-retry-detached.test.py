@@ -14,6 +14,7 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,8 @@ WRAPPER = textwrap.dedent('''
     if "--in-place" not in sys.argv:  # the session that asked: the watcher shares its group
         watcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         (ws / "watcher.pid").write_text(str(watcher.pid))
+    else:
+        (ws / "retry.pid").write_text(str(os.getpid()))
     sys.exit(pm.main(sys.argv[1:], runner=runner))
 ''')
 
@@ -83,22 +86,30 @@ class RetryOutlivesItsSession(unittest.TestCase):
             asked = subprocess.Popen([sys.executable, str(wrapper), "--workspace", str(ws), "--repo", str(REPO),
                                       "retry", WID], env=env, start_new_session=True,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            asked.wait(timeout=30)
-            deadline = time.time() + 20
-            while time.time() < deadline and not (ws / "restarted").exists():
-                time.sleep(0.2)
-            log = (ws / "logs" / f"pool-retry-{WID}.log")
-            detail = log.read_text() if log.exists() else asked.stderr.read().decode()
-            self.assertTrue((ws / "restarted").exists(), "the seat was never restarted: " + detail)
-            deadline = time.time() + 5
-            while time.time() < deadline and (ws / "paused").read_text() != "0":
-                time.sleep(0.1)
+            retry = ws / "retry.pid"
+            try:
+                asked.wait(timeout=30)
+                deadline = time.time() + 20
+                while time.time() < deadline and not (ws / "restarted").exists():
+                    time.sleep(0.2)
+                log = (ws / "logs" / f"pool-retry-{WID}.log")
+                detail = log.read_text() if log.exists() else asked.stderr.read().decode()
+                self.assertTrue((ws / "restarted").exists(), "the seat was never restarted: " + detail)
+                # It lifts the pause again as its last step: only its end shows what it leaves, and frees the folder.
+                deadline = time.time() + 30
+                while time.time() < deadline and _alive(int(retry.read_text())):
+                    time.sleep(0.05)
+                self.assertFalse(_alive(int(retry.read_text())), "the detached retry never ended")
+            finally:
+                if retry.exists() and _alive(int(retry.read_text())):
+                    os.kill(int(retry.read_text()), signal.SIGKILL)
             self.assertEqual((ws / "paused").read_text(), "0", "the seat was left paused")
             pid = int((ws / "watcher.pid").read_text())
             deadline = time.time() + 5
             while time.time() < deadline and _alive(pid):
                 time.sleep(0.1)
             self.assertFalse(_alive(pid), "the asking session was closed, as live")
+
 
 if __name__ == "__main__":
     unittest.main()
