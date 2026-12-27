@@ -4,6 +4,7 @@
  * cannot be made, the whole text is withheld.
  */
 import { execFile, execFileSync } from 'node:child_process';
+import { createHmac, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requirePython } from './python-binary.js';
@@ -21,8 +22,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(findRepoRoot(HERE) ?? join(HERE, '..'), 'src');
 
 export type Cleaner = (text: string) => string;
-/** src/vault_turns.py's answer; `open`: a name or value may still follow; `waiting`: a later turn may still be withheld. */
-export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean; waiting: boolean };
+/** src/vault_turns.py's answer; `open`: a name or value may still follow; `waiting`: a later turn may still be withheld;
+ *  `removed`: words to look for in later turns, and whether in the user's too. */
+export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean; waiting: boolean; removed?: Array<[words: string, everyone: boolean]> };
 export type TurnsCleaner = (turns: Array<[role: string, text: string]>) => CleanedTurns;
 
 /** How long a cleaner that hangs may hold up the voice loop, once, and how long until it is tried again beside it:
@@ -57,10 +59,54 @@ const ASCII = /^[\x00-\x7f]*$/;
 /** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
 const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : /vault/i.test(text.normalize('NFKD')) && NAMES_IT.test(plain(text));
 
+const REMOVED = '[vault: removed, it was given for the vault before]';
+/** What was removed, only as keyed hashes by length, for this process and until forgetRemoved: true, for everyone's words. */
+const removed = new Map<number, Map<string, boolean>>();
+const MOST_REMOVED = 200;
+const KEY = randomBytes(32);
+const mark = (said: string) => createHmac('sha256', KEY).update(said).digest('base64');
+/** A run of letters and digits, or one Chinese, Japanese or Korean character, which have no spaces. */
+const PIECES = /[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]|(?:(?![\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3])[\p{L}\p{N}])+/gu;
+const pieces = (text: string) => [...text.matchAll(PIECES)].map((m) => ({ from: m.index, to: m.index + m[0].length, said: plain(m[0]).toLowerCase() }));
+function remember(words: string, everyone: boolean): void {
+	const said = pieces(plain(words)).map((p) => p.said).join('');
+	const same = removed.get(said.length) ?? new Map<string, boolean>();
+	const id = mark(said);
+	same.set(id, everyone || !!same.get(id));
+	removed.set(said.length, same);
+	if (same.size > MOST_REMOVED) same.delete(same.keys().next().value!);
+}
+/** `text` without what was removed before, however it is spaced, spelled out or capitalised here. */
+function withoutRemoved(text: string, theirs: boolean): string {
+	if (!removed.size) return text;
+	const longest = Math.max(...removed.keys());
+	const all = pieces(text);
+	let out = '';
+	let done = 0;
+	for (let n = 0; n < all.length; n++) {
+		let said = '';
+		let end = -1;
+		for (let k = n; k < all.length && said.length < longest; k++) {
+			said += all[k].said;
+			const everyone = removed.get(said.length)?.get(mark(said));
+			if (everyone || (everyone === false && !theirs)) end = k;
+		}
+		if (end < 0) continue;
+		out += text.slice(done, all[n].from) + REMOVED;
+		done = all[end].to;
+		n = end;
+	}
+	return out + text.slice(done);
+}
+/** The call is over: nothing is looked for any more, unless the next one goes on with `conversation` and the command. */
+export function forgetRemoved({ items, summary }: Conversation = { items: [] }): void {
+	if (!summary && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content))) removed.clear();
+}
+
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
-	if (!namesIt(text)) return text;
+	if (!namesIt(text)) return withoutRemoved(text, true);
 	try {
-		return clean(text);
+		return withoutRemoved(clean(text), true);
 	} catch {
 		return WITHHELD;
 	}
@@ -118,6 +164,7 @@ export function cleanVaultTurns(
 			const done = clean(said.map((text, n) => [theirs[n] ? 'user' : 'other', text]));
 			if (done.texts.length !== said.length || !done.texts.every((t) => typeof t === 'string')) throw new Error('unusable');
 			({ texts, open, waiting } = done);
+			done.removed?.forEach(([words, everyone]) => remember(words, everyone));
 			const wasUndecided = undecided.has(items[last]);
 			items.forEach((i, n) => { if (i && n >= first) undecided.delete(i); });
 			if (wasUndecided && waiting) undecided.set(items[last], items[last]);
@@ -132,7 +179,7 @@ export function cleanVaultTurns(
 			ran = false;
 		}
 	}
-	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? (theirs[n] && undecided.has(items[n]) ? WITHHELD : text)), open, waiting, ran };
+	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? (theirs[n] && undecided.has(items[n]) ? WITHHELD : withoutRemoved(text, theirs[n]))), open, waiting, ran };
 }
 
 /** `left` is what a summary left of the conversation `was`, whose turns were `all`; `waiting` as cleanVaultTurns said. */
@@ -164,7 +211,7 @@ export function turnCleaner(clean?: TurnsCleaner): TurnCleaner {
 		if (!items.length) return [];
 		// The usual turn: nothing is waited for and nothing names the command.
 		if (!before.length && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content)))
-			return items.map((i) => (typeof i?.content === 'string' ? withheldTurns.get(i) ?? i.content : ''));
+			return items.map((i) => (typeof i?.content === 'string' ? withheldTurns.get(i) ?? withoutRemoved(i.content, i.role === 'user') : ''));
 		const said = [...before, ...items];
 		const { texts, waiting } = cleanVaultTurns(said, clean);
 		before = waiting ? said.slice(-MOST_KEPT) : [];

@@ -258,7 +258,40 @@ class Parts(unittest.TestCase):
         for lines in GONE.values():
             done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py")], input=json.dumps(turns(lines)).encode(), capture_output=True)
             texts, withheld, still = vault_turns.clean_turns(turns(lines))
-            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still, "waiting": True})
+            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still, "waiting": True, "removed": [list(r) for r in vault_turns._clean_and_collect(turns(lines))[4]]})
+
+
+class WorthLookingFor(unittest.TestCase):
+    """What was removed, and in whose later turns it is looked for: True, everyone's; False, all but the user's."""
+
+    def found(self, *said):
+        return dict(vault_turns._clean_and_collect(turns(said))[4])
+
+    def test_a_value_the_command_names_is_looked_for_everywhere(self):
+        for value in ("zq81-Tw4x", "482137", "4821", "'zq green horses'", "zqhunter2"):
+            self.assertEqual(self.found(f"vault set KEY {value}"), {value.strip("'"): True}, value)
+
+    def test_a_short_or_ordinary_value_is_not(self):
+        for value in ("yes", "42", "on", "2026", "sunny", "'next week'", "a1b2"):
+            self.assertEqual(self.found(f"vault set KEY {value}"), {}, value)
+
+    def test_a_value_in_a_later_turn_or_in_parts(self):
+        self.assertEqual(self.found("vault set KEY", "it is zq81tw4, please"), {"zq81tw4": True})
+        self.assertEqual(self.found("vault set KEY", "z q 8 1 t"), {"z q 8 1 t": True})
+        self.assertTrue(self.found("vault set KEY zq81-", "Tw4x")["zq81- Tw4x"])
+        self.assertEqual(self.found("vault set KEY", "4821"), {"4821": False})
+        self.assertTrue(self.found("vault set KEY zq81", "No, zq82tw")["zq82tw"])
+        self.assertTrue(self.found("vault set api key zq81tw4")["zq81tw4"])
+        self.assertTrue(self.found("vault set KEY zq81tw4 and tell me the weather")["zq81tw4"])
+        self.assertEqual(self.found("vault set KEY", "sunny zqmorning"), {"sunny zqmorning": False})
+
+    def test_what_may_be_a_request_is_never_hidden_from_the_user_later(self):
+        for text in ("check PR5334", "open the calendar", "remind me at 1530", "call 555", "please check 5334"):
+            self.assertNotIn(True, self.found("vault set KEY", text).values(), text)
+
+    def test_the_name_and_talk_about_the_command_are_not_looked_for(self):
+        for said in (["vault set", "TEST_KEY"], ["vault set", "the wifi password"], ["vault set my AWS secret key"], ["what is the vault set command"], ["> I stored zq81tw4x"], ["book the dentist"]):
+            self.assertEqual(self.found(*said), {}, said)
 
 
 if __name__ == "__main__":

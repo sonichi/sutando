@@ -72,7 +72,7 @@ import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
-import { cleanVaultSet, turnCleaner } from '../../../src/vault-set-clean.js';
+import { cleanVaultSet, forgetRemoved, turnCleaner } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
@@ -1066,6 +1066,7 @@ function cleanupCall(callSid: string): void {
 			// cleanup only mirrors to conversation.log to avoid duplicate phone-table rows.
 		}
 	}
+	if (!activeCalls.size) forgetRemoved();
 	console.log(`${ts()} [Phone] call finalized: ${callSid}`);
 
 	// Observability: per-call metrics → sqlite (data/conversation.sqlite, #603).

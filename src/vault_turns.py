@@ -159,6 +159,76 @@ def _read(text: str) -> "tuple[str, Optional[str]]":
     return cleaned, waiting
 
 
+def _worth(tokens: "list[str]", formed: bool) -> "Optional[bool]":
+    """Whether these words, once removed, are looked for in later turns: None, no: too short or too ordinary to tell
+    from talk; True, in everyone's; False, in all but the user's, who may only be asking again. `formed`: the
+    command itself said that this is its value."""
+    said = "".join(c for t in tokens for c in t if c.isalnum())
+    turn = " ".join(tokens)
+    if said.isdigit():
+        return None if len(said) < 4 or re.fullmatch(r"(?:19|20)\d\d", said) else formed or len(said) > 5
+    if not any(_ordinary(t, turn) for t in tokens) and (formed or any(_odd(t, turn) or t.isdigit() for t in tokens)):
+        return True if len(said) > 4 else None
+    return formed if len(said) >= (6 if grammar._EAST_ASIAN.search(said) else 12) else None
+
+
+# Fillers that a request begins with: they are no talk around a value. And what is, before one ("no, ...", "api key ...").
+_ASKS = frozenset("check find look looking get tell give".split())
+_BEFORE_IT = (_FILLERS - _ASKS) | grammar._SECRET_WORDS | {"api", "no", "not", "actually", "sorry"}
+
+
+def _core(tokens: "list[str]") -> "list[str]":
+    """The words without the talk around them ("it is ...", "... please")."""
+    while tokens and (tokens[0].lower() in _BEFORE_IT or len(tokens) > 1 and _a_name(tokens[0])):
+        tokens = tokens[1:]
+    while tokens and tokens[-1].lower() in _FILLERS - _ASKS:
+        tokens = tokens[:-1]
+    return tokens
+
+
+class _Removed:
+    """What was taken out of a call's turns and is worth looking for: (its words, as for _worth)."""
+
+    def __init__(self) -> None:
+        self.found: "list[tuple[str, bool]]" = []
+        self._parts: "list[list[str]]" = []
+
+    def _add(self, tokens: "list[str]", formed: bool = False, unsure: bool = False) -> None:
+        worth = _worth(tokens, formed)
+        if worth is not None:
+            self.found.append((" ".join(tokens), worth and not unsure))
+
+    def command(self, text: str) -> None:
+        self._parts = []
+        formed: "list[str]" = []
+        grammar.replace_commands(text, lambda c: formed.append(c.value) if c.value else None)
+        for value in formed:
+            tokens = _tokens(grammar._seen(value))
+            self._add(tokens, formed=True)
+            self._parts = [] if any(map(_ordinary, tokens)) else [tokens]
+        if not formed:
+            view = grammar._seen(text)
+            tokens = _tokens(view[list(grammar._COMMAND.finditer(view))[-1].end():])
+            self.turn(tokens, begins=True)
+
+    def turn(self, tokens: "list[str]", begins: bool = False) -> None:
+        """The words of a withheld turn, or those behind a command: `begins`, so the first may be the value."""
+        core = _core(tokens)
+        if not core or _only_a_name(core) and not _spelled(core):
+            return
+        turn = " ".join(core)
+        talk = any(_ordinary(t, turn) for t in core) and not _spelled(core)
+        if not (talk and _names_a_secret(core)):  # "my wifi password": a name, no value
+            self._add(core)
+        if len(core) > 1:
+            for n, token in enumerate(core):
+                if _odd(token, turn):
+                    self._add([token], unsure=talk and not (begins and n == 0))
+        self._parts = [] if talk else [*self._parts[-3:], core]
+        for n in range(2, len(self._parts) + 1):
+            self._add([t for part in self._parts[-n:] for t in part])
+
+
 def clean_turns(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool]":
     """(each turn cleaned, which of them were withheld whole, whether the command must still be known: a name or
     a value may follow, or one just given may be corrected). `turns` are (role, text); only a `user` turn can
@@ -168,6 +238,12 @@ def clean_turns(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool],
 
 def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool, bool]":
     """clean_turns, and whether any later turn may still be withheld, after the end of a wait too."""
+    return _clean_and_collect(turns)[:4]
+
+
+def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool, bool, list[tuple[str, bool]]]":
+    """_clean, and what was removed and is worth looking for in later turns, as _worth says."""
+    removed = _Removed()
     cleaned, withheld, waiting, waited, passed, left, ran_out, spelled = [], [], None, 0, 0, 0, False, False
     for role, text in turns:
         clean, then = _read(text) if grammar.names_the_command(text) else (text, None)
@@ -193,13 +269,17 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
         if then and role == "user":
             waiting, waited, passed, left, ran_out = then, 0, 0, LATER_TURNS, False
             spelled = then == REST and _spelled(_tokens(grammar._seen(text))[-1:])
+        if role == "user" and clean != text:
+            removed.command(text)
+        elif hide:
+            removed.turn(tokens)
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
-    return cleaned, withheld, waiting is not None and not ran_out, waiting is not None
+    return cleaned, withheld, waiting is not None and not ran_out, waiting is not None, removed.found
 
 
-if __name__ == "__main__":  # a JSON list of [role, text] in; what _clean answers out
+if __name__ == "__main__":  # a JSON list of [role, text] in; what _clean_and_collect answers out
     import json
     import sys
-    done, hidden, more, watch = _clean([(role, text) for role, text in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))])
-    print(json.dumps({"texts": done, "withheld": hidden, "open": more, "waiting": watch}))
+    done, hidden, more, watch, taken = _clean_and_collect([(role, text) for role, text in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))])
+    print(json.dumps({"texts": done, "withheld": hidden, "open": more, "waiting": watch, "removed": taken}))

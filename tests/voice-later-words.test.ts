@@ -1,0 +1,79 @@
+// Later words are cleaned too, whoever says them. Every value is made up and carries the mark `zq`.
+// Run: npx tsx --test --test-force-exit tests/voice-later-words.test.ts
+import { describe, it, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const TMP = mkdtempSync(join(tmpdir(), 'voice-later-words-'));
+process.env.SUTANDO_WORKSPACE = TMP;
+process.env.SUTANDO_TEST_MODE = '1';
+process.env.SUTANDO_TELEMETRY = '0';
+for (const d of ['tasks', 'results', 'logs', 'data', 'state']) mkdirSync(join(TMP, d), { recursive: true });
+after(() => rmSync(TMP, { recursive: true, force: true }));
+
+const { cleanVaultSet, cleanVaultTurns, forgetRemoved, turnCleaner } = await import('../src/vault-set-clean.js');
+const { renderItems } = await import('../src/voice-conversation-summary.js');
+const { ConversationLogStore } = await import('../src/conversation-log-store.js');
+
+const user = (content: string) => ({ role: 'user', content });
+const agent = (content: string) => ({ role: 'assistant', content });
+const texts = (...items: Array<{ role: string; content: string }>) => cleanVaultTurns(items).texts;
+beforeEach(() => forgetRemoved());
+
+describe('what was removed once', () => {
+	it('is removed from what the assistant says, however it says it, and the rest of the line stays', () => {
+		for (const said of ['I stored zq81-Tw4x.', 'I stored ZQ81 TW4X.', 'I stored z q 8 1 t w 4 x.', 'I stored zq81Tw4x.', 'I stored ｚｑ81-Tw4x.'])
+			assert.match(texts(user('vault set TEST_KEY zq81-Tw4x'), agent(said))[1], /^I stored \[vault: removed[^\]]*\]\.$/, said);
+		assert.equal(texts(user('vault set TEST_KEY'), agent('Which value?'), user('zq81tw4x'), agent('好的，zq81tw4x已保存'))[3], '好的，[vault: removed, it was given for the vault before]已保存');
+	});
+
+	it('is removed from later turns and texts, also when the command has left the conversation', () => {
+		const clean = turnCleaner();
+		clean([user('vault set TEST_KEY zq81-Tw4x')]);
+		for (let n = 0; n < 9; n++) assert.deepEqual(clean([user(`Point ${n} is done`)]), [`Point ${n} is done`]);
+		for (const text of [clean([agent('zq81-Tw4x is safe')])[0], clean([user('is zq81-Tw4x safe?')])[0], cleanVaultSet('Store zq81-Tw4x'), renderItems([agent('zq81-Tw4x!')])])
+			assert.doesNotMatch(text, /zq81/);
+	});
+
+	it('never takes ordinary words with it', () => {
+		for (const value of ['yes', '42', '2026', 'sunny', "'next week'"]) {
+			const said = `Yes, 42 people come next week, a sunny one in 2026: ${value}`;
+			assert.equal(texts(user(`vault set TEST_KEY ${value}`), agent(said))[1], said);
+		}
+		const other = 'PR 5334 has zq81, and zq81-Tw4xy too';
+		assert.equal(texts(user('vault set TEST_KEY zq81-Tw4x'), agent(other))[1], other, 'only the whole of it counts');
+	});
+
+	it('a request made while a value was waited for passes when the user makes it again', () => {
+		const [, first, , again] = texts(user('vault set TEST_KEY'), user('check PR5334'), agent('Which value?'), user('please have a look at PR5334'));
+		assert.match(first, /removed/);
+		assert.equal(again, 'please have a look at PR5334');
+	});
+
+	it('is forgotten when the call is over, and kept when the next one goes on with the command', () => {
+		const items = [user('vault set TEST_KEY zq81-Tw4x')];
+		cleanVaultTurns(items);
+		forgetRemoved({ items });
+		assert.doesNotMatch(cleanVaultSet('zq81-Tw4x'), /zq81/);
+		forgetRemoved({ items: [], summary: 'They set a key.' });
+		assert.doesNotMatch(cleanVaultSet('zq81-Tw4x'), /zq81/);
+		forgetRemoved({ items: [] });
+		assert.equal(cleanVaultSet('zq81-Tw4x'), 'zq81-Tw4x');
+	});
+
+	it('is not in the log', async () => {
+		const lines: string[] = [];
+		const log = new ConversationLogStore({ log: async (_r, text) => { lines.push(text); }, boundary: async () => {}, suppress: () => false });
+		await log.addItems('s', [user('vault set TEST_KEY zq81-Tw4x'), agent('I stored zq81-Tw4x')].map((i) => ({ ...i, timestamp: 1 })) as never);
+		assert.equal(lines.length, 2);
+		assert.doesNotMatch(lines.join('\n'), /zq81/);
+	});
+
+	it('is forgotten by the voice agent after a call and by the phone after its last one', () => {
+		const at = join(import.meta.dirname ?? '.', '..');
+		assert.ok(/conversationLogStore\.drain\(\)\.then\(\(\) => forgetRemoved\(goesOn\)\)/.test(readFileSync(join(at, 'src/voice-agent.ts'), 'utf-8')));
+		assert.ok(/if \(!activeCalls\.size\) forgetRemoved\(\);/.test(readFileSync(join(at, 'skills/phone-conversation/scripts/conversation-server.ts'), 'utf-8')));
+	});
+});
