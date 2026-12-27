@@ -242,6 +242,66 @@ class Round7(MultiBase):
                 self.assertTrue(self.host.bridges[a.job].active and self.host.launchers[a.job].alive())
     test_a_session_that_holds_its_root_just_after_the_limit_gets_its_bridge = per_manager(_a_late_session)
 
+    def _one_more_look(self, adapter):
+        """A session that comes only after the look under the agent lock still gets its bridge, when the install stopped
+        nothing (its process never showed, or didn't retire) or when the launcher itself had the lock. By order: which
+        look finds it is fixed, whatever the time."""
+        a = job(adapter, ALPHA)
+        unit, bridge = cm.supervisor_path(cb.bridge_shape(a)), self.host.bridges[a.job]
+        real_look, real_lock, looks, busy = cm._fresh_holder, cm.agent_lock, [], []
+
+        def look(shape, root, before, wait_s=None):
+            looks.append(wait_s)
+            return real_look(shape, root, before, 30.0) if len(looks) > 1 and wait_s else None
+
+        def lock(root, wait_s=None):
+            if looks == [None] and busy:
+                raise cm.Busy(busy.pop())
+            return real_lock(root, wait_s)
+        unseen = mock.patch.object(cm, "_own_run", return_value=(None, "showed no process (test)"))
+        stays = mock.patch.object(cm, "_retire_run", return_value="it did not retire (test)")
+        launcher = mock.patch.object(cm, "lock_holder_role", return_value={"role": "launcher", "pid": 1})
+        other = mock.patch.object(cm, "lock_holder_role", return_value={"role": "operation", "pid": 1})
+        for what, how, has_lock, wants in (("its process never showed", unseen, False, [None, 0, cm.LATE_S]),
+                                           ("it did not retire", stays, False, [None, 0, cm.LATE_S]),
+                                           ("it had the lock", launcher, True, [None, cm.LATE_S])):
+            with self.subTest(what), how, mock.patch.object(cm, "_fresh_holder", side_effect=look), \
+                    mock.patch.object(cm, "agent_lock", side_effect=lock):
+                looks.clear()
+                busy[:] = ["the lock is busy (test)"] if has_lock else []
+                rc, out, err = self.install(adapter, ALPHA)
+                self.assertEqual((rc, err, looks), (0, "", wants), out)
+                self.assertIn("acquired the expected root", out)
+                self.assertTrue(unit.exists() and bridge.active)
+        with self.subTest("another operation had the lock"), other, mock.patch.object(cm, "_fresh_holder", side_effect=look), \
+                mock.patch.object(cm, "agent_lock", side_effect=lock):
+            looks.clear()
+            busy[:] = ["the lock is busy (test)"]
+            rc, out, err = self.install(adapter, ALPHA)
+            self.assertEqual((rc, looks), (1, [None]), "that one decides; no further look")
+            self.assertIn("so nothing was stopped", err)
+            self.assertTrue(unit.exists(), "nothing is cleaned up without the lock")
+    test_a_session_that_nothing_stopped_is_looked_for_once_more = per_manager(_one_more_look)
+
+    def _never_comes(self, adapter):
+        """And when it never comes, the bridge is withdrawn only after that look, under the lock, and the install fails."""
+        a = job(adapter, ALPHA)
+        real_look, looks = cm._fresh_holder, []
+
+        def look(shape, root, before, wait_s=None):
+            unit = cm.supervisor_path(cb.bridge_shape(a)).exists()
+            looks.append((wait_s, cm.agent_lock_held(root), unit))
+            return real_look(shape, root, before, wait_s)
+        self.stalled(a)
+        with mock.patch.object(cm, "_fresh_holder", side_effect=look):
+            rc, out, err = self.install(adapter, ALPHA)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(looks, [(None, False, True), (0, True, True), (cm.LATE_S, False, True), (0, True, True)])
+        self.assertFalse(cm.supervisor_path(cb.bridge_shape(a)).exists(), err)
+        self.assertFalse(self.host.bridges[a.job].started())
+        self.assertIn("showed no process", err)
+    test_a_session_that_never_comes_is_withdrawn_after_the_last_look = per_manager(_never_comes)
+
     def _no_declaration_without_a_session(self, adapter):
         """Under sparrowd, likewise: a fresh install declares no bridge; a reinstall withdraws the declaration, so
         the supervisor stops that bridge on its next scan; the repair, run verbatim, declares it again."""
