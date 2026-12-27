@@ -317,6 +317,16 @@ class EndToEnd(unittest.TestCase):
         rc, _, err = run([*argv, "the claim still names"], gh)
         self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
 
+    def test_a_row_of_a_case_table_is_filed_and_cited_by_its_title(self):
+        gh = FakeGh(ranges=[(1, 2, "alice-gh"), (3, 4, "bob"), (5, 9, "alice-gh")])
+        gh.text = ("CASES = [\n    ('keeps it', 1),\n    ('4) drops it: no tunnel',\n     2),\n]\n"
+                   "for name, n in CASES:\n    status = 'PASS' if run(n) else 'FAIL'\n    print(f'  {status} {name} ({n})')\n")
+        rc, out, err = run(["--repo", "o/r", "--test-file", "tests/t.test.py", "--run", RUN,
+                            "--scenario", "4) drops it: no tunnel"], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+        self.assertIn("scenario: tests/t.test.py:3-4 on main", out, err)
+        self.assertIn("author: bob (2 of 2 lines", out)
+        self.assertIn("cite: flaky: o/r#77 tests/t.test.py::4) drops it: no tunnel\n", out)
+
     def test_dry_run_writes_nothing(self):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
         rc, out, _ = run(BASE + ["--dry-run"], gh)

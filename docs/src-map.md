@@ -30,6 +30,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`agent_endpoint.py`** — Agent Endpoint resolver — resolve(endpoint, mode) → a transport route.
 - **`agent_triggers.py`** — AgentTrigger vocabulary and playbook dispatch: which platform events a task may name and which skill runs it.
 - **`agent_turn.py`** — Per-invocation turn context and the 3-outcome turn gate for relay tasks.
+- **`agents_room_notice.py`** — One plain line in the owner's agents room while sessions of this computer stand at Claude Code's account question unanswered.
 - **`archive-stale-results.py`** — Archive stale `results/*.txt` files to `results/archive-YYYY-MM-DD/`.
 - **`archive-transcript.sh`** — Archive the conversation transcript on PreCompact.
 - **`artifact-cache-tools.ts`** — Active artifact cache — load a file once, answer repeated queries from in-process memory.
@@ -367,8 +368,10 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`util_paths.py`** — Resolve personal-asset paths with private-dir-first lookup.
 - **`util_paths.ts`** — TypeScript twin of src/util_paths.py — personal-asset path resolution.
 - **`vault-secret.ts`** — Read a secret the owner stored with `vault set KEY …` from the Keychain item that src/vault_intercept.py writes (`security add-generic-password -a sutando -s KEY`).
+- **`vault-set-clean.ts`** — Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/task_body_guard.py's `clean-vault`, called rather than copied.
 - **`vault_intercept.py`** — Bridge-level vault secret interception.
-- **`vault_set_grammar.py`** — Pure, dependency-free `vault set KEY VALUE` grammar — regex + redact-only.
+- **`vault_set_grammar.py`** — Pure `vault set KEY VALUE` grammar: finds each command, reads its value, or redacts it.
+- **`vault_turns.py`** — Cleans the turns of a call, in which a `vault set` may come in parts: the command, its name and its value.
 - **`verify-gemini-31.sh`** — Sutando Gemini 3.1 rollout verification
 - **`verify-setup.sh`** — Sutando setup verification — checks everything a new user needs
 - **`vision-tools.ts`** — Vision pipeline — pipe JPEG frames from a source (screen, webcam) into the Gemini Live voice session.

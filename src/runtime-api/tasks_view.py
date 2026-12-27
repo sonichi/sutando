@@ -36,6 +36,7 @@ from file_lock import locked_file
 from local_task_protocol import (KNOWN_HEADER_KEYS, find_archived_task,  # noqa: E402
                                  find_result,
                                  parse_task_headers_lenient)
+from task_body_guard import clean_vault  # noqa: E402
 sys.path.insert(0, str(_HERE.parent.parent / "packages" / "ag2-sparrow"))
 from ag2_sparrow.task_archive import (find_task_file,  # noqa: E402
                                       task_id_from_filename)
@@ -157,7 +158,8 @@ class TasksView:
                     "state": self.status(task_id)["state"]}
 
     def _validated_submission(self, task_text: str, priority: str) -> str:
-        text = _one_line(task_text)
+        # Before the lines are joined, so the task, its receipt and a later comparison hold the same text.
+        text = _one_line(clean_vault(str(task_text)))
         if not text:
             raise ValueError("task text is required")
         if priority not in ("urgent", "normal", "low"):

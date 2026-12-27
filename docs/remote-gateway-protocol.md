@@ -69,6 +69,12 @@ Gateway task results retain the existing recovery, suppression, and retry behavi
 - All requests carry `Authorization: Bearer <REMOTE_TASK_TOKEN>`.
 - Request/response bodies are JSON.
 - The protocol is versioned under the `/v1` path prefix.
+- **The bridge's requests stay on the relay's host.** A redirect is followed only for a read, and only to the same host
+  (name and port; the scheme's own port may be left out) over https. Any other one is the answer itself, and its target
+  is never asked. A relay that moves to another host needs a new `REMOTE_TASK_URL`.
+- **A redirect of something sent is unclear, never a refusal.** Whoever is in front of the relay may have answered, so
+  it does not say whether the relay has it. A result is sent again under its task id, like after a 5xx; a file of it
+  is sent once, and the result says that it may have been sent; a message goes on as after any unclear answer.
 
 ## Endpoints
 
@@ -627,7 +633,12 @@ part is dropped, and beats without it for the next hour. Examples:
   also stops the core. A stop names the local run it is for, so it never stops a later run. The other
   two, from a beat or an ack, withdraw the task file if the core has not
   taken it up (no turn row newer than the file), and otherwise stop the core; the log names the
-  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. `task_cancelled` is a **cooperative Stop**: the core gets one
+  broker's `reason` when it sends one. A stop for a `task_already_terminal` close with no reason, or one naming an answer, is cooperative only: the stop interrupt sends no Escape for it; any other reason (an expiry) still gets one. An untaken task that is closed for any reason but the few that lose nothing
+  (`closed_unread.NOT_LOST`) is a lost message: before its file goes it is recorded in this bridge's own
+  `state/closed-unread<suffix>.json` (task id, room, sender, time received, reason, level; never the text), and a
+  local note, `task-closed-<ms>-<hex>.txt` (`source: relay-control`, no room, its result retired like a control
+  task's), names it to the agent, or to the worker that held it, and says what its level allows. A written note is
+  never changed: later losses go into the next one. With no record written the file stays for ten minutes at most. `task_cancelled` is a **cooperative Stop**: the core gets one
   `CANCEL_INSTRUCTION` task (`source: relay-control`, whose result is retired locally and never
   posted), and nothing is fenced. Once the core has handled that control task, a result it wrote
   for the task is posted normally and no cancel-ack is sent; with no result, or one with nothing to
@@ -974,16 +985,16 @@ the room the task came from, before the result is posted. A result that redirect
 its text with `[channel:]` to any other room uploads nothing on this route: where
 that text lands is the broker's decision, made after the result is accepted, so a
 file uploaded ahead of it would be posted in a room its reply was sent away from.
-Each file is reported in the text instead, by file name only:
-`[attachment not sent: <file name> (a redirected reply carries no files; ask for it
-in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
-the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
+Each file is reported in the text instead: "I couldn't attach a file to this message." Only in the
+owner's own DM does the line name the file and give the reason in plain words, and nowhere does it say
+where the file lies on the machine; the log has the reason as it is. An upload has no id the server recognises, so a file is sent to its room at most once:
 each file of a result is an item of an outbox of its own, `results/.outbox-result-files[.<instance>]`, with that
 outbox's marks, time spent trying and pauses. The result's text waits while one of its files is still open. Only when
 no connection was made at all, or the gateway refused the sign-in in its own words, is a file tried again, for a day of
 trying. After a 5xx, a `403`, a timeout, a broken or empty answer or a stop during the upload the text says
-`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`; a `413`,
-a `429` and the gateway's own refusals are named with their status, and a content filter's page as a block. A record
+"I couldn't confirm that the file for this message arrived. If you don't see it, ask me for it again." (an agent that
+asked gets it without the request); a `413`, a `429`, the gateway's own refusals and a content filter's page are told as
+not attached. A record
 that cannot be written or read holds no text. When the result is archived or set aside, a file of it that never left is
 closed with it and never sent later; a newer answer under the same id keeps its own. A file is told apart by its
 result's words, its path and its content; until the result is finished the first try of a path is the one that counts,
@@ -1148,17 +1159,58 @@ The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_or
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
 off it. It does not decide delivery; the outbox item's claim and dispatch mark do, so a file
 recovered back to `.txt` maps to the same item and is never sent twice. The outbox owns the claim, the retry and the outcome; the drain only
-moves the file as the outcome says. The room send is neither idempotent nor reconcilable,
-so:
+moves the file as the outcome says. The room send is neither idempotent
+nor reconcilable: the homeserver keeps a message's key in memory only, so after a restart the same key posts
+again, and no read the bridge may use returns a mark it could put into the event. So:
 
 - **Only a Matrix event id confirms.** It is recorded on the item (`provider_ref`) before
   the item is marked delivered; the file is then archived. A bare `{"ok": true}` never
   confirms, and there is no setting that trusts it.
-- **An uncertain send is parked, never resent.** A timeout, a 5xx, an accept with no event
+- **An uncertain send is parked, never resent.** A timeout, any error status (a 429 too) other
+  than the one refusal below, a redirect, an accept with no event
   id, or a process that died after the send began leaves the item `PARKED`
   (`outcome-unknown`) and moves the file to `results/undelivered/`. The log names the
   `outbox_cli.py requeue` command; check the room first, since a requeue may post twice.
   A process that died after the event id was recorded settles the item as delivered.
+- **A send that surely never left** (a refused connection, an unknown host) is tried again for up to 24 hours.
+  Hours without a connection count only while it is being tried.
+- **Few refusals are read, each only in the gateway's exact words** (`delivery_core/provider_ag2space.py`, and
+  `room_upgraded` in the bridge). Any other wording is uncertain:
+  - the 401 `{"error": "unauthorized"}`, given before the message is read: tried again like a send that never left,
+    so a renewed sign-in delivers it;
+  - the 403 `{"error": "send failed: sender is not in this room (HTTP 403)"}`: tried again until it was refused
+    `ROOM_REFUSAL_ATTEMPTS` times, enough for a join still landing (tries without a connection do not count).
+    It proves nothing: the message may have been posted and answered with a redirect that the gateway's client
+    followed to a refusal, or that client repeated the request after a dropped connection and the repeat was refused.
+    So the item is marked (`maybe_posted`, with the time of the first such answer). From then on it can only end as
+    uncertain, whatever comes after, and it is not sent once `REPEAT_WITHIN_S` (5 minutes) have passed since that
+    time, by the clock or by the time the computer has run; a clock that went back ends it too. Within those minutes
+    the homeserver recognises the key. Its restart in between is the one way left to a second post;
+  - the same 403 with `"posted": false, "reason": "not_in_room"`: the same number of refusals, then given up as not
+    delivered;
+  - the 403 `{"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": false,
+    "reason": "send_not_allowed"}`: given up as not delivered at once, since a join changes nothing;
+  - the 400 with `reason: room_upgraded`, given before the send.
+- **The five minutes hold for every repeat of a message without an outcome.** A still-open line, whose loss would leave
+  somebody waiting, is repeated after any uncertain answer, but only so long. They are checked when the item is claimed
+  and again right before the request, so a sleep in between counts. An item that an older version already tried
+  (it has no `refusals`) counts from its first try, since what those tries met is not known.
+  Cards don't keep to them: a decision card is repeated under its key until it is posted, a question from the
+  human-action bridge until it is posted or no longer open, an agent card for up to ten minutes. If the homeserver has forgotten the key
+  by then (after about 30 minutes, or its restart) and the first one had landed, a second card appears.
+- **A redirect answers the post, and its target is never asked.** That holds for messages, private reviews, decision
+  cards, questions from the human-action bridge and agent cards, and for changes of them (`_post_room_op`). What a target answers says nothing about the post.
+  A redirected card is sent again under its own key like one whose connection was cut: a new decision card or a change
+  of one with the bridge's own backoff, a question with the next pass, an agent card with growing pauses until it ends as `unsure`.
+- **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
+  reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
+  would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)
+  still lists them.
+- **The owner is told.** A message that was parked as uncertain or given up on, and a file that did
+  not go out below its message, are told in the notice about lost replies, with its rules: once, only to
+  the owner the message was queued for, never quoting a text or a file's name, and with a link to the room
+  only when that owner is shown to be in it.
+  Nothing is said about such a notice itself.
 - **Unreadable item records.** An item record that exists but cannot be parsed is never
   read as a new item. It reads `PARKED` (`unreadable-item`) with its send in doubt, so no
   drain sends it. `outbox_cli.py --root <root> list` shows it by its file name
@@ -1189,13 +1241,22 @@ so:
   and kept live where health-check sees it). Its failure notice, refused by the same room, is
   sent once to the owner DM instead; if the DM refuses it too, it is recorded as sent and not
   repeated. Any other 403 still raises to the caller's backoff.
-- **A private review DM whose room refuses the sender** (a non-owner result the guard
-  withheld) gets the same `ROOM_REFUSAL_ATTEMPTS` sends, 2 s doubling apart. Then the cached
-  review room is no longer trusted and the same review is sent once to a new private room,
-  which later reviews use; the result stays withheld (no room post) and is settled. If the new
-  room refuses too, the review is logged as `DROPPED` (not delivered to the owner) with the
-  path of its record, kept in `state/withheld-team-results/`. Any other 403 keeps the result
-  for the next pass, as before.
+- **A private review goes to one room.** A review of a result the guard withheld gets the same
+  `ROOM_REFUSAL_ATTEMPTS` sends when its room refuses the sender, 2 s doubling apart. Then the next reviews go to a
+  new private room. This one follows them only when it surely is not in the old room: every try so far never
+  connected, was the 401 `unauthorized`, a 403 with `"posted": false`, or the 400 "room upgraded", and no part of it
+  was accepted. (With `reason: send_not_allowed` there is no second try in the old room.)
+  - The room and the time are written on the record (`maybe_in_room`) before the first byte and taken back only by such
+    an answer, so a stop in the middle of a send counts too. A record that names a room is never sent to another one,
+    and to that one only for `REPEAT_WITHIN_S` after that time, whatever the tries met: checked before each request.
+  - Else the review ends as not confirmed: it is kept, the owner gets one line in the notice about lost replies that
+    names its id, and `Yes wr_...` / `No wr_...` is accepted in the old room and in the owner's DM. Asked for it, the
+    agent shows the record from `state/withheld-team-results/`, in that DM only.
+  - A review that an older version may have sent ends the same way at the update.
+  - The result itself stays withheld and is settled. If the new room surely refuses too, the review is logged as
+    `DROPPED` and the owner is told that it did not arrive. Any other failure keeps the result for the next pass.
+  - A release (`No`) waits up to a day for a connection, like a reply. One that is not confirmed, or fails, shows in the
+    review's card; without a known card the owner gets one line for each time it was sent (`release_told` on the record).
 - **A message about a task** is named `proactive-about-<task id>--<ts>.txt`
   (`proactive_routing.about_task_filename`). In the task's own room it posts in the task's
   thread: an ask already in a thread keeps that thread's root, a top-level ask is rooted at

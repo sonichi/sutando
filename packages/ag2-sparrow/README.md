@@ -152,8 +152,7 @@ left as served.
 A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are uploaded
 to the room the task came from. A result whose leading `[channel: <room>]` line sends its
 text to another room uploads none of them, so no file is left in a room its reply did not
-go to; the text says `[attachment not sent: <file name> (a redirected reply carries no
-files; ask for it in this room)]` for each. Every engine's result body is treated the same.
+go to; the text says "I couldn't attach a file to this message." for each. Every engine's result body is treated the same.
 
 **Behind an HTTP proxy?** Sparrow's task pull is a long-poll (`GET /v1/tasks?wait=25`,
 held open for up to 25 s), and the standard-library HTTP client honours
@@ -476,7 +475,8 @@ else counts as a person: they get a line, and exactly that line again from them 
 so two agents nobody can tell from people stop too. Such an item stays open. An item that needs the owner's go is parked with
 `ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
-for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
+for what). While the owner has as many unanswered cards from this agent as the server allows, the asker is told
+only that the owner can't be asked right now, and the card goes out once there is room, the oldest first. It asks the owner first: one `room.question.ask` card in the agent's DM with its
 owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
 relay token Sparrow already holds. When the server has refused that sign-in for an hour, and still does (time in which it was only away does not count), the asker gets one
 "it isn't done yet" line and the owner one line that a new sign-in is needed; the item stays open, and an answer

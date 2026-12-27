@@ -18,10 +18,10 @@ import time
 import unittest
 from pathlib import Path
 
+from _helpers.launcher_stubs import PGREP_STUB
+
 REPO = Path(__file__).resolve().parent.parent
 TMUX = shutil.which("tmux") or shutil.which("tmux", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-PGREP_STUB = ('[ "$*" = "-ax claude" ] || exit 0\n'
-              '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n')
 CLAUDE_STUB = '[ "$1" = --version ] && exit 0\necho $$ > "$HOME/claude.pid"\nsleep 120\n'
 
 

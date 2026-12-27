@@ -6,7 +6,7 @@ from .contract import (BackendCapabilities, ClaimBackend, ClaimToken, Defer,
                        CleanupReport, DeliveryOutcome, DeliveryProvider,
                        DeliveryReceipt, DrainReport, DrainResult, DrainStatus,
                        ProviderCapabilities, ProviderIndeterminate,
-                       ProviderBoundedRefused, ProviderRefused, ProviderPermanentRefused,
+                       ProviderBoundedRefused, ProviderRefused, ProviderPermanentRefused, ProviderRepeatSoon,
                        RecoverReport)
 from .core import WITHDRAWN, DeliveryCore, RetryPolicy, idempotency_key
 from .backend_a import (REFUSED_FOR_GOOD, DesignAClaimBackend, is_really_delivered, is_refused_for_good,
@@ -19,7 +19,7 @@ __all__ = [
     "DeliveryOutcome", "DeliveryProvider", "DeliveryReceipt", "DrainReport",
     "DrainResult", "DrainStatus", "ProviderCapabilities",
     "ProviderIndeterminate", "ProviderBoundedRefused", "ProviderRefused",
-    "ProviderPermanentRefused", "RecoverReport",
+    "ProviderPermanentRefused", "ProviderRepeatSoon", "RecoverReport",
     "DeliveryCore", "RetryPolicy", "WITHDRAWN", "idempotency_key", "DesignAClaimBackend",
     "DesignCClaimBackend", "REFUSED_FOR_GOOD", "is_really_delivered", "is_refused_for_good", "refused_for_good",
 ]
