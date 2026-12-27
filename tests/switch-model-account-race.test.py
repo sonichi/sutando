@@ -20,6 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 from file_lock import lock_fd  # noqa: E402
 
 TMUX = shutil.which("tmux")
@@ -75,7 +76,7 @@ class AccountRace(unittest.TestCase):
         self.sign_in("a")
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("SUTANDO_", "CLAUDE", "MODEL_SWITCH_"))},
                     "PATH": f"{self.d}/bin:{os.environ['PATH']}", "RACE": str(self.d), "REAL_TMUX": TMUX,
-                    "SUTANDO_CORE_RUNTIME": "claude", "SUTANDO_TEST_MODE": "1", "CLAUDE_CONFIG_DIR": str(self.d / "claude")}
+                    "SUTANDO_CORE_RUNTIME": "claude", **seat_env(self.d / "claude", self.d / "ws")}
 
     def account(self, who):
         return json.dumps({"oauthAccount": {"accountUuid": f"u-{who}", "emailAddress": f"{who}@example.test", "organizationUuid": f"o-{who}"}})

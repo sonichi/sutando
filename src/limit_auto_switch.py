@@ -25,6 +25,7 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
   --shared-folder` (a worker in the core's Claude folder too: the core starts on its own pick). The
   owner is told in one line what happened and how to switch back; the refused turn gets `continue`.
 
+A limit that names no model is the account's, on every model: nothing is switched, typed or told here (`named_model`).
 Which switch a limit gets is decided here (`model_only`): a limit that names a model while the runtime
 offers another is that model's, so the shared sign-in's account is not switched for it, setting on or
 off; the account switch is for a limit naming no model, or one no other model can go on from.
@@ -196,6 +197,18 @@ def _menu_refusal(prompt: Optional[str], pane: Optional[str]) -> Optional[str]:
         turn.append(ln)
     found = [m.group(1) or m.group(2) for ln in turn for m in _CAP.finditer(ln)]
     return found[0] if found else None
+
+
+def named_model(workspace: Path, runtime: Optional[str], prompt: Optional[str], pane: Optional[str] = None) -> tuple:
+    """(the model a limit names or None, whether it is one model's limit). Any other words, unknown ones too, are
+    taken for a limit on every model."""
+    import core_limit_hold
+    import runtime_models
+    said = capped(prompt) or _menu_refusal(prompt, pane)
+    if said and (_FAMILY.search(said) or runtime_models.lists(Path(workspace), runtime, said)):
+        return said, True
+    limit = core_limit_hold.classify_text(prompt or "", time.time())
+    return None, bool(limit and limit.all_models is False)
 
 
 def model_only(workspace: Path, runtime: Optional[str], prompt: Optional[str], current: Optional[str],
@@ -566,8 +579,9 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         return SPENT
     memo["had"] = had
     if "limited" not in memo:
-        memo["limited"] = capped(prompt)
-        if not (memo["limited"] or current):    # a limited model nothing names is never guessed
+        memo["limited"], named = named_model(workspace, runtime, prompt, pane)
+        # Another model helps only where the limit is one model's; one nothing names is never guessed.
+        if not named or not (memo["limited"] or current):
             memo["settled"] = True
             return NONE
     limited = memo["limited"]

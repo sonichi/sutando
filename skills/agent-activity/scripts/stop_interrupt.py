@@ -8,12 +8,20 @@ record says which tasks its prompt named and which dialog it is parked on. The E
 the turn is on the stopped task alone and the pane is mid-turn or showing a dialog. Anything
 unreadable or unrecorded sends nothing. The key is fenced on the same turn id, so a turn that
 ended meanwhile gets no key.
-One Escape per task, ever; each decision is logged to stderr and as an owner row.
+One Escape per task, ever (a try whose key was withheld is none); each decision is logged to stderr and as an owner row.
 A stop for a task the server closed as terminal because it was answered sends no Escape: the
 turn is finishing that answer, and Claude Code would take the Escape as the person's Stop and refuse
 every plugin prompt until someone types. A close with no reason counts as answered (the reply
 landing is what closes a task mid-turn); any other reason, an expiry among them, is escaped as
 before, since fencing its result does not stop the local work. The control task is still read.
+A stop that only ends a run because the server issued a newer run of the same task sends no Escape either:
+the turn is doing that very task. That holds only when the newer run comes to the same holder within
+REPLACED_WAIT_S; in another agent's hands, or on another computer, two would do the work, so this turn is stopped.
+The turn's record goes on naming the run it began with: a later stop for the newer run is for that turn too.
+
+After its own Escape this types the next announcement, the control task's, through the shared sender:
+Claude Code refuses every plugin prompt after an Escape until something is typed. An own-stop mark tells
+the task-watch Mod that this one was no person's; it is confirmed only once the key went out.
 
 The stop is then ruled, from a durable record this skill's hook re-checks at every turn end: once
 the core has answered the control task, a stopped task with no result is CANCELLED, one with a
@@ -41,11 +49,11 @@ import turns
 from activity_bus import ActivityStore, LifecycleTransition, trusted_cancel_target
 from activity_rows import append as append_row
 from activity_rows import task_from_file
-from delivery.pane_gate import AWAIT_HINT, live_tail, turn_status
+from delivery.pane_gate import AWAIT_HINT, deliver, live_tail, turn_status
 from delivery.session_account_gate import shown as account_screen_shown
 from delivery.task_dispatch import has_ready_result, is_wake_turn, worker_holds
 from file_lock import locked_file
-from local_task_protocol import iter_result_candidates, valid_local_task_id
+from local_task_protocol import RUN_SEPARATOR, iter_result_candidates, split_run_id, valid_local_task_id
 from safe_number import finite
 from skill_config import enabled as config_enabled
 from tmux_pane_keys import fence_keys_argv
@@ -58,6 +66,16 @@ SERVER_CLOSED = re.compile(r"^task: CANCEL_INSTRUCTION: stop processing \S+ if s
                            r"\(closed on the server \(task_already_terminal(?:, ([^()\n]*))?\)\)", re.M)
 # The broker's terminal reasons that mean the task was answered; any other one is escaped.
 ANSWERED_REASONS = frozenset({"completed", "complete", "answered", "replied", "succeeded", "done"})
+# The bridge's words for a run a newer one replaces (remote_gateway_bridge._stop_run), and for one the server calls stale
+# (_fence_owes), which comes first. The newer run is still on its way then, to this session or to another holder.
+REPLACED = re.compile(r"^task: CANCEL_INSTRUCTION: stop processing \S+ if still in flight \((?:(a newer generation of this task "
+                      r"runs as its own run)|stale_execution_generation)\)", re.M)
+REPLACED_WAIT_S = 30.0
+# With a worker pool the router hands a new task on within this long; until then nobody holds it.
+ROUTED_S = 3.0
+# How long our line is tried again after our own Escape, while something stands in its way.
+RESUME_EVERY_S, RESUME_MAX_S = 10.0, 300.0
+OWN_STOP = "own-stop."
 CONFIRM_POLL_S = 2.0
 CONFIRM_MAX_S = 3600.0
 MARKER_DIR = ("state", "stop-interrupts")
@@ -122,6 +140,66 @@ def closed_as_answered(control_text: str | None) -> bool:
     return bool(m) and (m.group(1) is None or m.group(1).strip().lower() in ANSWERED_REASONS)
 
 
+def replaced(control_text: str | None) -> str:
+    """"known" when the bridge has the newer run this stop makes room for, "maybe" for a run the server calls stale,
+    "" for every other stop."""
+    m = REPLACED.search(control_text or "")
+    return "" if not m else "known" if m.group(1) else "maybe"
+
+
+def newer_run(tasks_dir: Path, target: str) -> str | None:
+    """The latest run of the target's task in this inbox, waiting or taken; None without one after the target."""
+    try:
+        base, mine = split_run_id(target)
+        names = [p.name.split(".", 1)[0] for p in tasks_dir.iterdir() if p.name.startswith(base + RUN_SEPARATOR)]
+    except (OSError, ValueError):
+        return None
+    latest = None
+    for name in names:
+        try:
+            of, seq = split_run_id(name)
+        except ValueError:
+            continue
+        if of == base and seq > mine:
+            latest, mine = name, seq
+    return latest
+
+
+def _holder(tasks_dir: Path, task_id: str) -> str:
+    """Who holds a task of this inbox: the name its file carries, "a pool worker", or "" for the inbox's own session."""
+    for p in tasks_dir.iterdir():
+        stem, _, state = p.name.partition(".")
+        if stem == task_id and state.startswith(("assigned-", "claimed-")):
+            return state.split("-", 1)[1]
+    pool = tasks_dir.parent / "deliveries"
+    return "a pool worker" if tasks_dir.parent.name != "deliveries" and worker_holds(pool, f"{task_id}.txt") else ""
+
+
+def wait_for_newer_run(tasks_dir: Path, target: str, *, sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> str | None:
+    """The newer run of the target's task once it is here and its holder is the target's own; None when none came in
+    time, when another agent holds it, or when that cannot be told."""
+    deadline = clock() + REPLACED_WAIT_S
+    while not (found := newer_run(tasks_dir, target)):
+        if clock() >= deadline:
+            return None
+        sleep(1.0)
+    try:
+        if (tasks_dir.parent / "deliveries").is_dir() and not _holder(tasks_dir, found):
+            sleep(ROUTED_S)
+        return found if _holder(tasks_dir, found) == _holder(tasks_dir, target) else None
+    except Exception:
+        return None
+
+
+def same_work(run: str, target: str) -> bool:
+    """A turn on `run` is on the target's work: the same run, or an earlier run of the same task, which it replaced."""
+    try:
+        (base, mine), (of, last) = split_run_id(run), split_run_id(target)
+    except ValueError:
+        return run == target
+    return base == of and mine <= last
+
+
 def decide(target: str, *, turn, pane_text: str | None, held_elsewhere: bool = False,
            finished: str | None = None) -> tuple[bool, str]:
     """(send Escape?, why), before the at-most-once claim. `turn` is the pane's open turn record:
@@ -141,9 +219,9 @@ def decide(target: str, *, turn, pane_text: str | None, held_elsewhere: bool = F
     if account_screen_shown(pane_text):
         return False, "the pane asks which account the session belongs to, where Escape would close Claude Code"
     tasks = turn["tasks"]
-    others = [t for t in tasks if t != target]
+    others = [t for t in tasks if not same_work(t, target)]
     if others:
-        return False, f"the turn is on {others[0]}" + (" too" if target in tasks else "")
+        return False, f"the turn is on {others[0]}" + (" too" if len(others) < len(tasks) else "")
     if not tasks:
         return False, "the turn is on no task"  # a dialog naming the file may be any turn's
     if live_dialog(pane_text):
@@ -216,10 +294,68 @@ def _socket(run: Callable) -> str | None:
     return (out.strip() or None) if out else None
 
 
+def _where(sock: str, pane: str, run: Callable) -> "tuple[str, str, str] | None":
+    """(the tmux server's pid, the pane's id, its session's name), as a process in that pane knows them."""
+    out = run(["tmux", "-S", sock, "display-message", "-p", "-t", pane, "#{pid}\t#{pane_id}\t#{session_name}"])
+    parts = (out or "").strip().split("\t")
+    return (parts[0], parts[1], parts[2]) if len(parts) == 3 and re.fullmatch(r"%\d+", parts[1]) else None
+
+
+def mark_path(workspace: Path, where) -> Path:
+    return workspace.joinpath(*MARKER_DIR) / f"{OWN_STOP}{where[0]}-{where[1][1:]}.json"
+
+
+def _mark(workspace: Path, where, target: str, sent: bool) -> None:
+    """Our own Escape for this pane: written before the key, confirmed after it. The Mod uses one up per stopped turn."""
+    f = mark_path(workspace, where)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"server": where[0], "pane": where[1], "task": target, "sent": sent, "at": time.time()}), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def _careful(argv: list, **kw):
+    """The shared sender in its strict way: Enter only while the box holds exactly our line. A person may begin to type
+    right after our Escape."""
+    return subprocess.run([*argv, "--only-while", "true"], **kw)
+
+
+def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks_dir: Path, sock: str, where, send: Callable = deliver, run: Callable = _run,
+           log: Callable[[str], None] = lambda m: print(m, file=sys.stderr),
+           sleep: Callable = time.sleep, clock: Callable = time.monotonic) -> bool:
+    """After our own Escape: type the control task's announcement, which ends the engine's Stop and starts the next turn.
+    Tried again while something stands in its way; given up once that task is answered or a new turn has begun. A turn
+    stopped before its first output leaves its prompt in the input box: exactly the watcher's own line for the stopped
+    task is taken out of it, once; any other text stays untouched. `stopped`: the turn the Escape ended, whose id the
+    pane keeps; only another id is a new turn, never a read that failed."""
+    deadline, cleared = clock() + RESUME_MAX_S, False
+    while True:
+        if _result_state(workspace, control_id) is not None or _pane_turn(sock, where[1], run) not in (stopped, "", None):
+            return True                     # somebody, or something else, went on already
+        try:
+            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True, runner=_careful)
+            code, why = out.code, out.message
+            if code == 5 and not cleared:
+                cleared = True
+                if send(f"TASK_FILE: {target}.txt", where[2], "claude", socket_path=sock, clear_own=True).code == 0:
+                    continue
+        except (OSError, subprocess.SubprocessError) as e:
+            code, why = None, type(e).__name__
+        if code == 0:
+            log(f"stop-interrupt: {control_id}: typed as the next message")
+            return True
+        # After 9 and 125 it may stand there, or be sent: never a second one. After 10 it was taken out again, unsent.
+        if code in (9, 125) or clock() >= deadline:
+            log(f"stop-interrupt: {control_id}: could not be typed after the stop ({why})")
+            return False
+        sleep(RESUME_EVERY_S)
+
+
 def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = _run,
               log: Callable[[str], None] = lambda m: print(m, file=sys.stderr),
-              now: float | None = None, closed_as_answered: bool = False) -> bool:
-    """Decide, send at most one fenced Escape, and log the decision. True when Escape was sent."""
+              now: float | None = None, closed_as_answered: bool = False, replaced_by: str = "",
+              then: "Callable[[str, tuple, str, str], None] | None" = None) -> bool:
+    """Decide, send at most one fenced Escape, and log the decision. True when Escape was sent; `then` is called
+    with the socket, the pane, the run the turn began with and the turn's id once it was. `replaced_by`: the newer run of the same task that ends this one."""
     now = time.time() if now is None else now
     sock = _socket(run)
     if not sock:
@@ -228,21 +364,36 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
     finished = ("it already has its result, or one being written"
                 if _result_state(workspace, target) is not None
                 else "the server closed it as answered (task_already_terminal); the turn is finishing its answer"
-                if closed_as_answered else None)
+                if closed_as_answered
+                else f"a newer run of the same task takes its place ({replaced_by}); the turn goes on with it"
+                if replaced_by else None)
     held = _held_elsewhere(workspace, tasks_dir, target)
     pane = _pane_target(sock, run) if not (finished or held) else None
     pid = _pane_turn(sock, pane, run) if pane else None
     turn = _turn(workspace, pid) if pane else None
-    text = run(["tmux", "-S", sock, "capture-pane", "-p", "-J", "-t", pane]) if pane else None
+    look = lambda: run(["tmux", "-S", sock, "capture-pane", "-p", "-J", "-t", pane])
+    text = look() if pane else None
     send, why = decide(target, turn=turn, pane_text=text, held_elsewhere=held, finished=finished)
     if send and (_turn(workspace, pid) != turn or _result_state(workspace, target) is not None):
         send, why = False, "its turn changed while the pane was read"
     if send and not _claim(workspace, target):
         send, why = False, "already interrupted once for this task"
+    on = turn["tasks"][0] if send else target
     if send:
         manager, reqs = _tui_requirements(workspace, _session())
+        where = _where(sock, pane, run)
+        if where:
+            _mark(workspace, where, on, False)
         fence = "#{==:#{%s},%s}" % (turns.PANE_OPTION, pid)
-        sent = run(fence_keys_argv(sock, pane, fence, "Escape")) is not None
+        # A person's Escape leaves the pane's turn id: only the screen shows that the turn is over. One missed look is no sign of it.
+        still = decide(target, turn=turn, pane_text=look() or look())[0]
+        sent = still and run(fence_keys_argv(sock, pane, fence, "Escape")) is not None
+        if where and sent:
+            _mark(workspace, where, on, True)
+        elif where:
+            mark_path(workspace, where).unlink(missing_ok=True)
+        if not sent:                        # no key went: the same stop, sent again, is decided anew
+            workspace.joinpath(*MARKER_DIR, target).unlink(missing_ok=True)
         why = why if sent else f"{why}, but the key was not sent (the turn moved on, or tmux failed)"
         send = sent
         if send and reqs:
@@ -250,6 +401,8 @@ def interrupt(target: str, *, workspace: Path, tasks_dir: Path, run: Callable = 
     line = f"Stop: {'interrupted the running turn' if send else 'left the turn to finish'} ({why})"
     log(f"stop-interrupt: {target}: {line}")
     _log_row(workspace, tasks_dir, target, line, now)
+    if send and where and then:
+        then(sock, where, on, pid)
     return send
 
 
@@ -386,11 +539,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--work", action="store_true", help="the detached half: interrupt, then rule")
     ap.add_argument("--closed-as-answered", action="store_true",
                     help="set by the first half: the stop is for a task the server closed as answered")
+    ap.add_argument("--replaced", choices=("known", "maybe"), default="",
+                    help="set by the first half: the stop is for a run a newer run of the same task replaces, or may")
     a = ap.parse_args(argv)
     workspace = Path(a.workspace) if a.workspace else resolve_workspace()
     if a.work:
+        control, tasks_dir = Path(a.control_file).stem, Path(a.tasks_dir)
         try:
-            interrupt(a.target, workspace=workspace, tasks_dir=Path(a.tasks_dir), closed_as_answered=a.closed_as_answered)
+            by = wait_for_newer_run(tasks_dir, a.target) or "" if a.replaced else ""
+            interrupt(a.target, workspace=workspace, tasks_dir=tasks_dir, closed_as_answered=a.closed_as_answered, replaced_by=by,
+                      then=lambda sock, where, on, pid: resume(control, on, stopped=pid, workspace=workspace, tasks_dir=tasks_dir, sock=sock, where=where))
         except Exception as e:              # advisory: a Stop still completes cooperatively
             print(f"stop-interrupt: {a.target}: skipped ({e})", file=sys.stderr)
         confirm(a.target, workspace=workspace)
@@ -409,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     open_ruling(workspace, a.target, control.stem)
     # Read here, from the file just trusted: the core may archive it before the detached half runs.
-    closed = ["--closed-as-answered"] if closed_as_answered(text) else []
+    closed = ["--closed-as-answered"] if closed_as_answered(text) else ["--replaced", replaced(text)] if replaced(text) else []
     subprocess.Popen([sys.executable, str(Path(__file__).resolve()), *(argv or sys.argv[1:]), "--work", *closed,
                       "--workspace", str(workspace)], start_new_session=True, stdin=subprocess.DEVNULL)
     return 0

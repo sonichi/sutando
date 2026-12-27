@@ -14,6 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.claude_pane import HAS_TMUX, REPO, OnTmux  # noqa: E402
 
+sys.path.insert(0, str(REPO / "src"))
+import core_limit_hold  # noqa: E402
+
 
 @unittest.skipUnless(HAS_TMUX, "tmux not installed")
 class AfterAccountSwitch(OnTmux):
@@ -59,8 +62,8 @@ class AfterAccountSwitch(OnTmux):
     def monitor(self, record):
         """The core's own monitor on this pane, until stopped, with the owner's automatic switch on."""
         ws = self.dir / "ws"
-        (ws / "state").mkdir(parents=True)
-        (ws / ".claude-sutando").mkdir()
+        (ws / "state").mkdir(parents=True, exist_ok=True)
+        (ws / ".claude-sutando").mkdir(exist_ok=True)
         kept = {"core-account-continue.json": record, "gateway-status.json": {"connected": True, "ts": time.time(), "last_ok_ts": time.time()}}
         for name, value in kept.items():
             (ws / "state" / name).write_text(json.dumps(value))
@@ -87,10 +90,39 @@ class AfterAccountSwitch(OnTmux):
                              "the menu is read and closed, the free model set, and the refused turn goes on")
             pane.assertEqual(pane.got("answered"), "", "nothing is chosen in a menu")
             pane.assertTrue(json.loads(pane.kept.read_text())["removed"])
-        self.each(goes_on, ({"limit": "usage"}, {"limit": "usage", "menu": True}, {"limit": "own"}, {"limit": "Fable"}))
+        self.each(goes_on, ({"limit": "own"}, {"limit": "Fable"}, {"limit": "Fable", "menu": True}))
+
+    def switched(self):
+        """The core's folder, launched on one account and signed in to another eight minutes ago, as recorded; the switch's key."""
+        folder = self.dir / "ws" / ".claude-sutando"
+        folder.mkdir(parents=True, exist_ok=True)
+
+        def sign_in(who):
+            (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+                "accountUuid": f"uuid-{who}", "emailAddress": f"{who}@example.test", "organizationUuid": f"org-{who}"}}))
+            return core_limit_hold.account_fingerprint(str(folder))
+        launched = sign_in("a")
+        core_limit_hold.observe_switch(self.dir / "ws", str(folder), launched, time.time() - 500)
+        sign_in("b")
+        return core_limit_hold.observe_switch(self.dir / "ws", str(folder), launched, time.time() - 480)["key"]
+
+    def test_at_a_limit_for_all_models_our_continue_goes_out_again_for_a_recorded_switch_and_no_model_is_switched(self):
+        def goes_on(pane, recorded):
+            pane.pane(draft="continue", limit="usage")
+            key = pane.switched() if recorded else "k:1"
+            pane.monitor({"key": key, "at": time.time() - 480, "state": "unknown"})
+            pane.until(lambda: json.loads(pane.kept.read_text()).get("removed" if not recorded else "again"))
+            if recorded:
+                pane.until(lambda: pane.got())
+            time.sleep(4)
+            pane.assertEqual(pane.got(), "continue\n" if recorded else "", "no /model either way")
+            if not recorded:            # nobody's account changed: the limit stands, read as on any other session
+                pane.assertEqual((pane.box(), json.loads((pane.dir / "ws/state/core-supervisor.json").read_text())["state"]),
+                                 ("", "blocked-human"))
+        self.each(goes_on, (True, False))
 
     def test_a_session_at_its_limit_with_another_draft_is_left_alone(self):
-        self.pane(draft="continue the report", limit="usage")
+        self.pane(draft="continue the report", limit="Fable")
         self.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown"})
         self.until((self.dir / "ws/state/core-supervisor.json").exists)
         time.sleep(3)

@@ -14,6 +14,7 @@ Contract: contracts/core_recovery.v1/action.json and receipt.json, compared lite
 """
 import importlib.util as u
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -290,6 +291,31 @@ class CardButtons(Base):
     def test_without_the_runtimes_list_no_model_is_offered(self):
         (self.ws / "state" / "runtime-models.claude.json").unlink()
         self.assertFalse([a for a in self.card().actions if a.id.startswith("switch_model:")])
+
+    def test_a_card_speaks_of_models_below_exactly_when_it_has_their_buttons(self):
+        asks = re.compile(r"tap a model below|Tap one below", re.I)
+        listed = [None, [], runtime_models.parse_picker(PICKER, "claude")]
+        for rows in listed:
+            for kind, prompt in (("usage-limit", LIMIT), ("turn-rejected", FABLE_REFUSED), ("selection", LIMIT_MENU)):
+                for seat in (None, SEAT):
+                    for runtime in ("claude", "codex"):
+                        record_list(self.ws)
+                        if rows is None:
+                            (self.ws / "state" / "runtime-models.claude.json").unlink()
+                        elif not rows:
+                            record_list(self.ws, [])
+                        req = self.card(kind=kind, prompt=prompt, seat=seat, runtime=runtime)
+                        for step in ("posted", "tapped", "list read"):
+                            if step == "tapped":
+                                RA.ask_again(self.mgr, req.id, "Nothing changed.")
+                                (self.ws / "state" / "runtime-models.claude.json").unlink(missing_ok=True)
+                                self.card(kind=kind, prompt=prompt, seat=seat, runtime=runtime, fresh=False)
+                            elif step == "list read":
+                                record_list(self.ws)
+                                RA.refresh_limit_card(self.mgr, self.ws, req.subject["session"], runtime)
+                            now = self.mgr.get(req.id)
+                            self.assertEqual(bool(asks.search(now.message)), any(a.id.startswith("switch_model:") for a in now.actions),
+                                             (rows and len(rows), kind, seat, runtime, step, now.message))
 
     def test_live_seat_fable_refusal_card(self):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)

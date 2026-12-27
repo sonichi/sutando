@@ -21,7 +21,7 @@ RULE, MODE = "─" * 60 + "\n", "  ⏵⏵ bypass permissions on (shift+tab to cy
 # text is drawn, Enters it does not take, whether typing starts a turn; `hint`: the grey suggestion of an empty box, which an
 # Enter alone takes; `deaf`: typed text is swallowed. Each line it takes is appended to `taken`.
 PANE = r'''
-import json, os, select, sys, termios, time, tty
+import json, os, select, sys, termios, textwrap, time, tty
 d = sys.argv[1]; say = json.load(open(d + "/say.json"))
 FABLE = "  ⎿  \x1b[38;5;211mYou've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\x1b[39m"
 REFUSED = ["❯ check the inbox", "  ⎿  You've hit your usage limit · resets 3am", "✻ Cooked for 0s · done 1:53 PM"]
@@ -50,9 +50,17 @@ def draw():
     top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
     top += ["✳ Thinking… (2s · esc to interrupt)"] if go_on else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
+    if say.get("continued"):        # a full screen, on which "continue" was sent once before: what is taken now moves it up
+        sent = open(d + "/taken").read().splitlines() if os.path.exists(d + "/taken") else []
+        above = ["  an old line"] * 30 + ["❯ continue"] + ["  what came of it"] * 9 + top[:2] + ["❯ " + t for t in sent]
+        top = (above + top[2:])[-26:]
     if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if go_on else [])
     rows = top + model + ["  a line of work"] * (int((time.time() - began) / 2 + 1).bit_length() % 3 if say.get("moves") else 0) + [RULE, "❯\xa0" + (text or "\x1b[38;5;246m" + say["hint"] + "\x1b[39m") if say.get("hint") else "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
     prompt = len(rows) - 2
+    # Claude Code 2.1.353 breaks a longer line between words, and goes on under the first letter.
+    broken = textwrap.wrap(text, os.get_terminal_size(0).columns - 3) if say.get("wraps") else []
+    if len(broken) > 1:
+        rows[prompt - 1:prompt] = ["❯ " + broken[0]] + ["  " + b for b in broken[1:]]
     if say.get("helpers"):          # as with running helpers: clocks, token counts and the length of the list change all the time
         n = int(time.time() * 5)
         rows += ["", "  ⏺ main"] + ["  ◯ general-purpose  waiting on %d shells · Rebase a branch      %dm %ds · ↓ %d.%dk tokens" % (n % 7, i, n % 60, n % 900, n % 10) for i in range(2 + n % 4)] + ["  ↓ %d more" % (n % 5)]

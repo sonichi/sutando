@@ -97,23 +97,32 @@ PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev
 DRAW_S=10  # how long Claude Code may take to draw a key it was given
 STEP=0.25
 send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
+# on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
+# Nothing for a text with other characters than these. look keeps its answer in ROW.
+on_row() {
+  case "$1" in ''|' '*|*' '|*[!A-Za-z0-9\ /_.:~\[\]\$-]*) return ;; esac
+  local s="${1//\[/[[]}"; s="${s//\$/[\$]}"
+  printf "$2" "#{C/r:^[^A-Za-z0-9/]*${s//./[.]}\$}"
+}
 # look <text the composer must hold> <known|dialog> [limit]: whether a key may go now, off ONE fresh screen and its cursor
 # (pane_gate.py may_key). SEEN is its word, "may" for yes; WHY, COUNT (characters held) and AT (pane, pid, cursor, mode) go with it.
 look() {
-  local out said args=()
+  local out first said args=()
   [ -z "${3:-}" ] || args=(--limit ${ORSTOP[@]+"${ORSTOP[@]}"})
-  SEEN=unread; WHY="the pane did not answer"; COUNT=0; AT=""
+  SEEN=unread; WHY="the pane did not answer"; COUNT=0; AT=""; ROW=""
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
-  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}' \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
-  said="$(printf '%s\n' "$out" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
-  [ -n "$said" ] || return 1
-  AT="${out%%$'\n'*}"; read -r SEEN COUNT WHY <<< "$said"
+  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
+  first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
+  said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
+  [ -n "$said" ] || { AT=""; return 1; }
+  read -r SEEN COUNT WHY <<< "$said"
   [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
   [ "$SEEN" = may ]
 }
 # key_when <text> <known|dialog> <limit|""> <key...>: EVERY key of this script goes through here, but for the plain sends at
-# its end. The caller's condition, then the look, then at once the key; the server compares pane, process and cursor with the
-# look as the key goes. 0: sent. 1: nothing went (SEEN and WHY say why; "moved" when the screen did). Else as tmux-pane-keys.sh.
+# its end. The caller's condition, then the look, then at once the key; the server compares pane, process, cursor and the row of
+# the text with the look as the key goes: what a person typed in between can end
+# where our line ended. 0: sent. 1: nothing went (SEEN and WHY say why; "moved" when the screen did). Else as tmux-pane-keys.sh.
 key_when() {
   local holds="$1" below="$2" limit="$3" id pid x y mode pred rc; shift 3
   still || no_longer
@@ -121,6 +130,8 @@ key_when() {
   read -r id pid x y mode <<< "$AT"
   [ -z "${EXPECT[1]:-}" ] || [ "$pid" = "${EXPECT[1]}" ] || { SEEN=away; WHY="another process runs in the pane"; return 1; }
   pred="#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}"
+  # The server names only the first such row. An earlier copy of the line scrolls up when the session takes ours.
+  [ "${ROW:-0}" = 0 ] || pred="#{&&:$pred,#{==:$(on_row "$holds" %s),$ROW}}"
   # Typing leaves a pane's mode, as it always did; Enter and Backspace are never sent into one.
   if [ "$1" != -l ]; then
     [ "$mode" = 0 ] || { SEEN=away; WHY="the pane is being scrolled"; return 1; }
@@ -141,7 +152,7 @@ unstage() {
   key_when "$held" dialog "" "${bs[@]}" || return 1
   echo "tmux-send-line: removed '${held:0:60}' from the composer" >&2
 }
-# Takes the line out of a composer that holds exactly it: 0 once it stands there no more, 1 with why (WHY) when it does or
+# Takes the line out of a composer that holds exactly it: 0 once our keys took it out, 1 with why (WHY) when it does or
 # may. Looked at again only while the whole line is there: what else stands in the box, a beginning of it too, is a person's.
 clear_own() {
   local t0=$SECONDS went="" last="it could not be read"
@@ -149,7 +160,8 @@ clear_own() {
   while [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
     look "$LINE" dialog
     case "$SEEN" in
-      empty) return 0 ;;
+      # Emptied by our keys, or --clear-own asks no more than that. Else our line may have been sent: never "removed".
+      empty) [ -n "$went$CLEAROWN" ] && return 0; WHY="it is empty, but not by our keys"; return 1 ;;
       unread) ;;
       more) WHY="it holds other text"; return 1 ;;
       # Past our keys a beginning of the line may be the box still being drawn; anything else is new text, ours is gone.
@@ -201,7 +213,8 @@ if [ -n "$STRICT" ]; then
   TYPED=1
   person() { echo "tmux-send-line: somebody types behind '$LINE': no Enter, and nothing is removed" >&2; exit 9; }
   withheld() {
-    case "$SEEN" in may|moved|ended|below) W="$WHY"; S="$SEEN"
+    # After a look that got no answer too: clear_own looks for itself, and removes only a box that holds exactly the line.
+    case "$SEEN" in may|moved|ended|below|unread) W="$WHY"; S="$SEEN"
       clear_own && { echo "tmux-send-line: Enter withheld ($S: $W); '$LINE' was removed again" >&2; exit 10; }; SEEN="$S"; WHY="$W" ;; esac
     echo "tmux-send-line: pane changed after the write ($SEEN: $WHY) — '$LINE' typed, Enter withheld" >&2; exit 9
   }

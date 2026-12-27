@@ -89,7 +89,7 @@ class Claude(one.ClaudeBase):
             self.assertEqual(self.saved(), {KA2, KB})
         self.assertFalse([i for i in self.items() if i["s"] == cs.SAVED_SERVICE and i["a"] == KA])
         self.assertTrue([i for i in self.items() if i["s"] == cs.DESKTOP_PREFIX + "a" * 16], "the desktop's copy is kept")
-        self.assertEqual(len(self.asked), 4, "a copy skipped as removed is asked about once, then remembered")
+        self.assertEqual(len(self.asked), 3, "a sign-in saved here before is known: nobody is asked about it again")
         self.no_secret_in_files("tok-SECRET-")
 
     def test_the_answers_name_each_organisation_of_one_email_apart(self):
