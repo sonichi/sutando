@@ -10,7 +10,7 @@ loaded into every session (see CLAUDE.md's note on context budget).
 If an entry reads wrong, the file's header comment is wrong: fix the header
 and re-run `python3 scripts/gen-src-map.py`.
 
-One entry per agent-facing module. 6 without a usable header comment.
+One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/`
 
@@ -246,7 +246,7 @@ One entry per agent-facing module. 6 without a usable header comment.
 - **`quota_status.py`** — The core's (or a pool worker's) Claude quota as a room-visible status (`quota_status.v1`): one projection, one debounce.
 - **`reachability-endpoints.ts`** — Direct-reachability endpoint detection (US-10, Tier 2b) — "call your agent from another device and still reach YOUR core, directly, without routing through the cloud."
 - **`read_discord_channel.py`** — Gated Discord channel reader — compatibility wrapper over the shared reader and the shared contextNotFrom policy.
-- **`rebinding-safe-host.ts`** — _(no header comment)_
+- **`rebinding-safe-host.ts`** — Which Host names a private route of the web client answers to: the rule of local_api_gate.rebinding_safe_host (loopback names, *.localhost, IP literals and declared names).
 - **`recording-state.ts`** — Shared recording state — used by both browser-tools.ts (describeScreenTool) and recording-tools.ts (scrollAndDescribeTool, screenRecordTool, etc.)
 - **`recording-tools.ts`** — Recording, video playback, and scroll-and-describe tools.
 - **`recovery_actions.py`** — recovery_actions.py — the host executor for recovery buttons on blocked cards (C2 -> C3).
