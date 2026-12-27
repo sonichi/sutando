@@ -248,11 +248,32 @@ class Marker(unittest.TestCase):
         bare = importlib.util.module_from_spec(spec)
         with mock.patch.dict(sys.modules, {"fcntl": None}):
             spec.loader.exec_module(bare)
-        self.assertIsNone(bare.fcntl)
+        self.assertIs(bare.lock_fd, m.lock_fd)
         self.task_file("task-x")
         token = bare.acquire(self.ws, "task-x", 60)
         self.assertIsNone(bare.acquire(self.ws, "task-x", 60))
         self.assertTrue(bare.release(self.ws, "task-x", token))
+
+    def test_windows_release_waits_briefly_for_a_reader(self):
+        lease = m.acquire(self.ws, TID, 60)
+        marker = m.marker_path(self.ws, TID)
+        with mock.patch.object(m, "_UNLINK_RETRIES", 3), mock.patch.object(m.time, "sleep") as sleep:
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    m.release(self.ws, TID, lease)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertTrue(marker.exists())
+            unlink = Path.unlink
+            busy = [True, False]
+
+            def release_reader(path):
+                if busy.pop(0):
+                    raise PermissionError
+                unlink(path)
+
+            with mock.patch.object(Path, "unlink", release_reader):
+                self.assertTrue(m.release(self.ws, TID, lease))
+            self.assertFalse(marker.exists())
 
     def test_two_acquirers_racing_on_one_task_get_one_token(self):
         # A pauses right after its "is anyone holding it" check; B must not get past its own check meanwhile.

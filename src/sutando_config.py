@@ -790,7 +790,13 @@ def persist_desktop_runtime_selection(runtime: str, repo_root: Optional[Path] = 
 @contextlib.contextmanager
 def _json_file_lock(path: Path):
     """Exclusive flock on ``<path>.lock``, held across one read-merge-replace."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            from .file_lock import FLOCK as fcntl
+        except ImportError:
+            from file_lock import FLOCK as fcntl
     with open(path.with_name(path.name + ".lock"), "a") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         yield

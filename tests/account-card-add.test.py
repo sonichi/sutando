@@ -523,6 +523,16 @@ class BoxKind(AddBase):
 class AddEdges(AddBase):
     """Each other end of an add says what happened, and leaves nothing behind."""
 
+    def test_where_no_sign_in_can_wait_nothing_is_touched(self):
+        with mock.patch.object(handoff, "available", return_value=False), \
+                mock.patch.object(claude_add, "_forget_card", side_effect=AssertionError), \
+                mock.patch.object(handoff, "end", side_effect=AssertionError):
+            for _ in range(2):  # the second try says the same
+                with self.assertRaisesRegex(claude_add.Refused, "not available on Windows"):
+                    claude_add.begin(self.ws, self.cdir)
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.signin_dir.exists())
+
     def reply(self, verb, cdir=None, **headers):
         import contextlib
         import io
