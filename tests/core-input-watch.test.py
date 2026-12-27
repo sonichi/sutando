@@ -2243,6 +2243,26 @@ class TestStaleLimitBanner(unittest.TestCase):
         # Turns too short to prove anything do not extend it.
         self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE] + [self._JUST_STARTED] * 4, every=20.0)[-1], blocked)
 
+    def test_an_unknown_stretch_blocks_once_until_work_is_seen_again(self):
+        """Every change to blocked is one message to the owner: short turns and blank looks add none."""
+        blocked = ("blocked-human", "usage-limit")
+        unknown = ["⏺ An earlier reply.\n" + self._TAIL, self._JUST_STARTED] * 25
+        flying = "❯ task-b\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n" + self._TAIL
+
+        def warnings(panes):
+            out = self._polls(panes)
+            return sum(b == blocked != a for a, b in zip(out, out[1:]))
+        self.assertEqual(warnings([_LIVE_BEFORE, _LIVE_PANE] + unknown), 1)
+        self.assertEqual(warnings([_LIVE_BEFORE, _LIVE_PANE] + unknown + [flying] + unknown), 2)
+
+    def test_the_bound_counts_time_since_work_was_seen_not_looks(self):
+        gone = "⏺ An earlier reply.\n" + self._TAIL
+        for gap, stale in ((59.0, True), (61.0, False), (3600.0, False)):
+            baseline = None
+            for pane, now in ((_LIVE_BEFORE, 0.0), (_LIVE_PANE, 3.0), (gone, 3.0 + gap)):
+                got, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws", now=now)
+            self.assertEqual(got, stale, gap)
+
     def test_a_banner_stays_outrun_while_the_turn_that_ran_is_on_screen(self):
         self.assertEqual(self._polls([_LIVE_BEFORE] + [_LIVE_PANE] * 3 + [self._JUST_STARTED], every=3600.0)[1:4],
                          [("idle-ready", None)] * 3)
