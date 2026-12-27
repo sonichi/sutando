@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 # Import after sys.path setup
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 from util_paths import (  # noqa: E402
     _memory_dir_env,
     _private_machine_dir,

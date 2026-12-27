@@ -24,6 +24,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import test_antigravity_adapter as ta  # noqa: E402  (its hermetic env and Work)
 
 from ag2_sparrow import account_request, account_switch, connector_cards, desktop_accounts, model_switch  # noqa: E402

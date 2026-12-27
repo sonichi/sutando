@@ -1,0 +1,7 @@
+#!/bin/sh
+# The `security` every test finds on PATH: a Keychain that holds nothing and takes nothing (passwd_home/no_keychain.py).
+case "$1" in
+  find-*) echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44 ;;
+esac
+echo "a test would change the real Keychain with \`security\`; refused by tests/_helpers/no_keychain_bin" >&2
+exit 1

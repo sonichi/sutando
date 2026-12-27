@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, call, mock_open, patch
 # Ensure src/ is on path for vault_intercept
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import vault_intercept
 
 # skills/secret-vault/secret-vault.py (renamed from skills/vault/vault.py) has a

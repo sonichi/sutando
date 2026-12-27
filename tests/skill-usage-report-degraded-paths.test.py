@@ -40,6 +40,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parents[1]
 SKILL = REPO / "skills" / "skill-usage-report"

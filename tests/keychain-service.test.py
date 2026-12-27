@@ -22,6 +22,7 @@ from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import keychain_service as ks  # noqa: E402
 
 

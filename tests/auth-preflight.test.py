@@ -18,6 +18,7 @@ import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import auth_preflight  # noqa: E402
 
 check_auth_state = auth_preflight.check_auth_state

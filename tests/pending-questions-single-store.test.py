@@ -9,6 +9,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parent.parent
 ROOTS = ("src", "scripts", "skills", "packages")

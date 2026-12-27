@@ -13,6 +13,7 @@ Run: python3 tests/secret-scanner-degraded-mode.test.py
 import subprocess
 import sys
 from pathlib import Path
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parent.parent
 FAILS = []

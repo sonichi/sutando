@@ -11,6 +11,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import cloud_auth  # noqa: E402
 
 

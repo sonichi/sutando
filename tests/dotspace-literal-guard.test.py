@@ -17,6 +17,7 @@ import sys
 import tokenize
 import unittest
 from pathlib import Path
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 
 REPO = Path(__file__).resolve().parent.parent
 ROOTS = ("src", "skills", "packages/ag2-sparrow/ag2_sparrow", "scripts")

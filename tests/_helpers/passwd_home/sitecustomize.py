@@ -3,8 +3,11 @@ folder on its PYTHONPATH): the child gets the test's own home too. Then the inte
 import os
 import sys
 
+import no_keychain
 import own_passwd_home
 
+no_keychain.install()
+sys.modules.setdefault("_helpers.passwd_home.no_keychain", no_keychain)  # one RealKeychain, not two
 own_passwd_home.install()
 
 _here, _this = os.path.dirname(os.path.abspath(__file__)), sys.modules.pop(__name__, None)
