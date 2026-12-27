@@ -243,7 +243,8 @@
 97 tests/claude-task-notifier-gate.test.py
 116 tests/claude-task-notifier-inflight.test.py
 150 tests/claude-task-notifier-longprompt.test.py
-134 tests/claude-task-notifier-submit.test.py
+56 tests/claude-task-notifier-submit-part2.test.py
+76 tests/claude-task-notifier-submit.test.py
 75 tests/claude-task-notifier.test.py
 1 tests/cli-auth-failure-needs-login.test.py
 7 tests/cli-wedge-health-probe.test.py
