@@ -4,6 +4,8 @@
 # itself. tmux is a PATH shim; python is the real resolver.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"; export TMUX_FAKE_UNWRAP="$HERE/tests/lib/tmux-fake-unwrap.sh"; T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+# The unflagged `run` resolves the runtime descriptor, which writes health state to the workspace.
+export SUTANDO_TEST_MODE=1 SUTANDO_WORKSPACE="$T/ws"
 mkdir -p "$T/bin" "$T/cfg" "$T/state"
 cat > "$T/bin/tmux" <<'SH'
 #!/usr/bin/env bash
@@ -330,7 +332,7 @@ rc=$(TMUX_PANE_TEXT='────\n Do you want to proceed?\n ❯ 1. Yes\n   2. 
 
 # --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
 O=""; for v in off on 0; do O="$O$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done; want="off on off "
-[ -e "$HERE/.env" ] || { O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT=off "$HERE/scripts/switch-model.sh" --auto-on-limit-owner)"; want="${want}unset"; }
+[ -e "$HERE/.env" ] || { O="$O$(env -u SUTANDO_TEST_MODE MODEL_SWITCH_AUTO_ON_LIMIT=off "$HERE/scripts/switch-model.sh" --auto-on-limit-owner)"; want="${want}unset"; }
 [ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
 
 # --- --expect-account: a switch for one account's limit is not made on another; asked again right before each key
@@ -352,6 +354,6 @@ rc=$(run opus); [ "$rc" = 0 ] && ok "84 a switch by hand asks for no account" ||
 rm -f "$T/state/model-switch.json"; signed a
 rc=$(TMUX_DIALOG=1 TMUX_HOLD_AFTER_MODEL="$T/claude/.claude.json" run opus --confirm --expect-account "$A"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
 [ "$rc" = 18 ] && [ "$E" = 1 ] && grep -q "Escape" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] && ok "85 it changes while Claude Code asks to confirm: its question is closed, not confirmed" || fail "85" "rc=$rc E=$E $(cat "$T/err")"
-unset CLAUDE_CONFIG_DIR SUTANDO_TEST_MODE SUTANDO_WORKSPACE
+unset CLAUDE_CONFIG_DIR; export SUTANDO_WORKSPACE="$T/ws"
 
 echo; [ $fails -eq 0 ] && echo "switch-model: all 86 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
