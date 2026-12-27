@@ -1485,7 +1485,7 @@ class PassIsBounded(_Room):
     def test_a_close_given_up_on_does_not_leave_the_stores_write_lock_behind(self):
         click(self.m, self.card, "option-1")
         real, held = pq_store.ScriptDbClient._call, []
-        asked, waited_for, gave_up = threading.Event(), threading.Event(), []
+        asked, waited_for, gave_up, stuck = threading.Event(), threading.Event(), [], []
         self.addCleanup(waited_for.set)
 
         def slow(client, req):
@@ -1497,11 +1497,15 @@ class PassIsBounded(_Room):
 
         class Call(threading.Thread):
             """The pass's time is up once its close was asked for, not after some seconds; that call goes on, lock in
-            hand, only when somebody waits for it afterwards."""
+            hand, only when somebody waits for it afterwards. A call that never asks for the close ends the wait after
+            BOUNDED_SEC of real time; the pass would swallow an error raised here, so the test looks at `stuck`."""
 
             def join(self, timeout=None):
-                while self.is_alive() and not asked.is_set():
+                watchdog = time.monotonic() + BOUNDED_SEC
+                while self.is_alive() and not asked.is_set() and not stuck:
                     super().join(0.02)
+                    if time.monotonic() >= watchdog:
+                        stuck.append(True)
                 if self.is_alive() and not gave_up:
                     gave_up.append(True)
                     return
@@ -1509,7 +1513,9 @@ class PassIsBounded(_Room):
                     waited_for.set()
                 super().join(timeout)
         with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards.threading, "Thread", Call):
-            [c] = self.run_clicks()
+            out = self.run_clicks()
+        self.assertFalse(stuck, f"the pass never asked for its close within {BOUNDED_SEC} s")
+        [c] = out
         self.assertEqual((held, c["deferred"]), ([True], True))
         self.assertFalse(self.store.lock.exists(), "a later write would wait on it until it was removed by hand")
 
