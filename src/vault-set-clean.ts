@@ -3,7 +3,7 @@
  * `clean-vault`, called rather than copied. Only a text that names the command pays for the call; when it
  * cannot be made, the whole text is withheld.
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requirePython } from './python-binary.js';
@@ -25,9 +25,32 @@ export type Cleaner = (text: string) => string;
 export type CleanedTurns = { texts: string[]; withheld: boolean[]; open: boolean; waiting: boolean };
 export type TurnsCleaner = (turns: Array<[role: string, text: string]>) => CleanedTurns;
 
-const run = (args: string[], input: string) => execFileSync(requirePython(), [join(SRC, args[0]), ...args.slice(1)], {
-	input, encoding: 'utf8', timeout: 5_000, maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
-});
+/** How long a cleaner that hangs may hold up the voice loop, once, and how long until it is tried again beside it:
+ *  twice as long after each hang in the same call, `mostMs` at most. */
+export const PATIENCE = { lookMs: 5_000, againMs: 30_000, mostMs: 240_000 };
+/** `now`: nothing is asked. `times`: hangs in this call. */
+export const hanging = { now: false, times: 0 };
+const tryAgain = () => {
+	const pause = Math.min(PATIENCE.againMs * 2 ** hanging.times++, PATIENCE.mostMs);
+	setTimeout(() => {
+		try {
+			const probe = execFile(requirePython(), [join(SRC, 'vault_turns.py')], { timeout: PATIENCE.lookMs, killSignal: 'SIGKILL' },
+				(failed) => { if (failed) tryAgain(); else hanging.now = false; });
+			probe.stdin?.on('error', () => {}).end('[]');
+		} catch { tryAgain(); }
+	}, pause).unref();
+};
+const run = (args: string[], input: string) => {
+	if (hanging.now) throw new Error('the cleaner hangs');
+	try {
+		return execFileSync(requirePython(), [join(SRC, args[0]), ...args.slice(1)], {
+			input, encoding: 'utf8', timeout: PATIENCE.lookMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'],
+		});
+	} catch (e) {
+		if ((e as { code?: string }).code === 'ETIMEDOUT') { hanging.now = true; tryAgain(); }
+		throw e;
+	}
+};
 const runCleaner: Cleaner = (text) => run(['task_body_guard.py', 'clean-vault'], text);
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
 const ASCII = /^[\x00-\x7f]*$/;
@@ -53,6 +76,9 @@ const withheldTurns = new WeakMap<object, string>();
 /** Turns that came while the cleaner could not run, with the command before them: hidden until it runs again,
  *  the command's own note says its wait may go on. A conversation gets one when a summary has dropped the command. */
 const undecided = new WeakMap<object, Turn>();
+/** For a conversation whose summary dropped a command while a later turn may still be withheld: the turns since it,
+ *  and the user's turn with which the wait was over: only once the user says another is that one heard to its end. */
+const droppedTurns = new WeakMap<object, { turns: ReadonlyArray<Turn>; overAt?: Turn }>();
 
 /** A call's turns, each cleaned on its own, in one run and only when one names the command. A turn may hold the value
  *  of an earlier one: give every turn there is, cut afterwards, and name the live `conversation` they are from. */
@@ -61,6 +87,17 @@ export function cleanVaultTurns(
 ): { texts: string[]; open: boolean; waiting: boolean; ran: boolean } {
 	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
 	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
+	const since = droppedTurns.get(conversation);
+	if (since) {
+		const done = cleanVaultTurns([...since.turns, ...items], clean);
+		const last = items[theirs.lastIndexOf(true)];
+		if (done.waiting) since.overAt = undefined;
+		else if (last && items.every((i) => conversation.includes(i))) {
+			since.overAt ??= last;
+			if (conversation.indexOf(last) > conversation.indexOf(since.overAt)) droppedTurns.delete(conversation);
+		}
+		return { ...done, texts: done.texts.slice(since.turns.length) };
+	}
 	const first = said.findIndex(namesIt);
 	const cut = undecided.has(conversation) ? 0 : items.findIndex((i) => i && undecided.has(i));
 	const command = undecided.get(conversation) ?? undecided.get(items[cut] ?? items);
@@ -98,10 +135,14 @@ export function cleanVaultTurns(
 	return { texts: texts.map((text, n) => withheldTurns.get(items[n]) ?? (theirs[n] && undecided.has(items[n]) ? WITHHELD : text)), open, waiting, ran };
 }
 
-/** `left` is what a summary left of a conversation whose turns were `all`. */
-export function summaryLeft(left: ReadonlyArray<Turn>, all: ReadonlyArray<Turn>): void {
+/** `left` is what a summary left of the conversation `was`, whose turns were `all`; `waiting` as cleanVaultTurns said. */
+export function summaryLeft(left: ReadonlyArray<Turn>, was: ReadonlyArray<Turn>, all: ReadonlyArray<Turn>, waiting: boolean): void {
 	const last = all.findLast((i) => i && undecided.has(i));
 	if (last && !left.includes(undecided.get(last)!)) undecided.set(left, undecided.get(last)!);
+	if (last || !waiting) return;
+	const turns = [...(droppedTurns.get(was)?.turns ?? []), ...all].filter((i) => !left.includes(i));
+	const command = turns.findLastIndex((i) => typeof i?.content === 'string' && namesIt(i.content));
+	if (command >= 0) droppedTurns.set(left, { turns: turns.slice(command) });
 }
 
 /** Turns kept at most while a value is waited for, and the command among them, should the wait not end. */
@@ -132,6 +173,7 @@ export function turnCleaner(clean?: TurnsCleaner): TurnCleaner {
 		return texts.slice(said.length - items.length);
 	};
 	return Object.assign(next, { callOver: ({ items, summary }: Conversation) => {
+		hanging.times = 0;
 		if (!summary && !items.some((i) => before.includes(i) || (typeof i?.content === 'string' && namesIt(i.content)))) before = [];
 	} });
 }

@@ -61,18 +61,20 @@ export function createConversationSummarizer(opts: SummarizerOptions) {
 			const gen = generation;
 			try {
 				// The turn a value is still waited for must stay in the conversation until the value has come.
-				if (cleanVaultTurns(snapshot).open) return;
+				if (cleanVaultTurns(snapshot, undefined, ctx.items).open) return;
 				const text = (await opts.summarize(ctx.summary, snapshot.slice(0, k))).trim();
 				// A clear while the model was summarizing: the summary belongs to a conversation that is gone.
 				if (!text || gen !== generation || ctx.items[0] !== snapshot[0]) return;
 				// setSummary drops every item bodhi has already persisted, which can be more than were summarized.
-				const before = ctx.items.slice();
-				if (cleanVaultTurns(before).open) return;
+				const was = ctx.items;
+				const before = was.slice();
+				const { open, waiting } = cleanVaultTurns(before, undefined, was);
+				if (open) return;
 				ctx.setSummary(text);
 				const evicted = before.length - ctx.items.length;
 				const missed = renderItems(before.slice(k, evicted));
 				if (missed) ctx.setSummary(`${text}\n\nThen, verbatim:\n${missed}`);
-				summaryLeft(ctx.items, before);
+				summaryLeft(ctx.items, was, before, waiting);
 				if (evicted > 0) opts.onEvicted?.(evicted);
 				opts.log?.(`[VoiceSummary] summarized ${k} items; ${evicted} dropped from the live context`);
 			} catch (e) {
