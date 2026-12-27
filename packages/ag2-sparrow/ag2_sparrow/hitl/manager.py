@@ -409,19 +409,31 @@ class HitlManager:
             self.store.save(req)
 
     def note_held(self, req_id: str, finding: str = "", late: bool = False) -> Optional[HumanRequirement]:
-        """Put on a card with a held-back tap what the agent found, or that nobody answered yet, as a
+        """Put on a card with a held-back tap what the agent found, or that nobody checked, as a
         new revision, so a tap made before the note is stale. None when the card no longer waits on it."""
         with self.store.locked():
             req = self.store.load(req_id)
             if req is None or req.status != STATUS_PENDING or not held.state(req):
                 return None
-            note = {"finding": finding, "late": False} if finding else {"late": late}
             if not finding and held.state(req).get("finding"):
                 return None
             req.reopen()
-            req.subject = {**req.subject, held.KEY: {**held.state(req), **note}}
+            held.note(req, finding, late)
             self.store.save(req)
             return req
+
+    def note_words_after(self, req_id: str) -> None:
+        """Have a card say that the words typed on it came after its Yes was taken."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or held.state(req).get("after"):
+                return
+            if not any(a.id == req.chosen_action and held.approves(req, a) for a in req.actions):
+                return
+            req.subject = {**req.subject, held.KEY: {**held.state(req), "after": True}}
+            req.revision += 1
+            req.updated_at = time.time()
+            self.store.save(req)
 
     def reopen(self, req_id: str, patch=None) -> Optional[HumanRequirement]:
         """Put an open card back to pending as a new revision, in one locked write, so its one

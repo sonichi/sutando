@@ -101,11 +101,14 @@ def words_message(req: HumanRequirement, action_id: str, words: str, applied: bo
     seat = subject.get("seat") or (subject.get("worker_id") and (req.device or {}).get("name"))
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
+    taken = next((a.label for a in req.actions if a.id == req.chosen_action), "")
     ran = ("Because of these words that button was not pressed: nothing went ahead, and the owner decides, not you. "
            "Check what the words ask. Then put what you found on the card, in one or two plain sentences, with "
            f"`python3 scripts/card-finding.py {req.id}` and the sentences on stdin, and answer here in one line. "
            "If that command fails, say here what you found." if held else
            "That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
+           f'The owner had already chosen "{taken}" on it, so these words came too late and that '
+           "button did nothing." if taken and subject.get("session") else
            "The card had changed by then, so that button did nothing." if subject.get("session") else
            "The card had already been answered, closed or changed, so this tap did nothing more.")
     about = f" about {seat or 'the core'}, tmux session {subject['session']}" if subject.get("session") else ""
@@ -230,8 +233,13 @@ class HitlReplyHandler:
         # A driver's action file carries the button only, so its card holds back whether or not it names a session.
         waits = words or (typed_words(card, reply) if pressed is not None and pressed.kind == TUI_ACTION_KIND else "")
         if waits and pressed is not None and held_taps.approves(card, pressed):
-            if self._hold(card, reply, waits, pressed.label):
+            if self._hold(card, reply, waits):
                 return claimed
+        elif pressed is not None and held_taps.approves(card, pressed) and held_taps.checking(card):
+            self.last_outcome = "rejected"
+            self.last_reason = held_taps.still_checking(card)
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} refused, its words are still being checked")
+            return claimed
         elif words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
             self.last_outcome = "applied"
             self.last_words = words_message(card, reply.action_id, words, applied=True)
@@ -275,6 +283,7 @@ class HitlReplyHandler:
                 self.last_reason = str(e)
                 if words:
                     self.last_words = words_message(card, reply.action_id, words, applied=False)
+                    self._manager.note_words_after(reply.hitl_id)
                 elif (card is not None and card.turn_on_action and typed
                       and card.room in ("", reply.room)):
                     # No turn follows a refused tap, so its words go on alone, to the card's sender.
@@ -308,11 +317,11 @@ class HitlReplyHandler:
         self._log(f"hitl: {reply.hitl_id} -> {action.id} by {actor} (in_progress{note})")
         return claimed
 
-    def _hold(self, card: HumanRequirement, reply: ActionReply, words: str, label: str) -> bool:
+    def _hold(self, card: HumanRequirement, reply: ActionReply, words: str) -> bool:
         """Hold back an approving tap that came with words, since the driver would act before anyone read
         them. False when the tap is stale, which the caller's own gate then says."""
         def keep(req: HumanRequirement) -> None:
-            held_taps.take(req, reply.event_id, words, label, time.time())
+            held_taps.take(req, reply.event_id, words, reply.action_id, time.time())
         again = bool(reply.event_id) and reply.event_id in (held_taps.state(card).get("taps") or {})
         if not again:
             try:

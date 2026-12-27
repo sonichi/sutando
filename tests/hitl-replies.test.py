@@ -680,10 +680,24 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertGreater(self.mgr.get(self.req.id).revision, before, "the card is sent again")
         self.assertEqual(self._shown().count("Not run yet. Your words are being checked first,"), 2)
         self.assertNotIn("To run it", self._shown(), "no second Yes is asked for before the finding")
+        self.assertEqual(self._shown().count("the answer will appear here. “No” is open."), 2)
         self._tap(answer="and only once", eid="$t2")
         self.assertEqual(self._shown().count("Not run yet"), 2, "said once on each surface")
+        self._finding("It is safe.")
         self.assertEqual(self._tap(eid="$t3"), "applied")
         self.assertNotIn("Not run yet", self._shown())
+
+    def test_a_plain_yes_is_refused_until_the_words_are_answered_and_a_no_is_not(self):
+        self._tap(answer="if safe")
+        before = self.mgr.get(self.req.id).revision
+        self.assertEqual(self._tap(eid="$t2"), "rejected")
+        self.assertEqual(self.h.last_reason, "Still checking your words. “No” is open.")
+        card = self.mgr.get(self.req.id)
+        self.assertEqual((card.status, card.revision, self._pressed()), ("pending", before, []))
+        self._finding("It is safe.")
+        self._tap(answer="and only once", eid="$t3")
+        self.assertEqual(self._tap(eid="$t4"), "rejected", "new words are checked again")
+        self.assertEqual((self._tap("deny", eid="$t5"), self._pressed()), ("applied", ["Down", "Enter"]))
 
     def test_the_agent_puts_its_finding_on_the_card_and_only_a_plain_yes_runs_it(self):
         self._tap(answer="if safe")
@@ -726,11 +740,46 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         count = len(sent)
         drive(at + held.UNREAD_AFTER_S)
         self.assertEqual(len(sent), count + 1)
-        self.assertIn("nobody has answered your words so far", sent[-1]["body"])
+        self.assertIn("Nobody checked your words. Nothing was run.", sent[-1]["body"])
         drive(at + held.UNREAD_AFTER_S + 60)
         self.assertEqual(len(sent), count + 1, "said once")
         self.assertEqual(self._finding("It is safe."), 0)
-        self.assertNotIn("nobody has answered", self._shown())
+        self.assertNotIn("Nobody checked", self._shown())
+        self.assertEqual(self._labels(), ["No", "Yes"], "a finding brings the plain Yes back")
+
+    def _labels(self):
+        wire = HitlManager(self.mgr.store).get(self.req.id).to_wire()
+        return [a["label"] for a in wire["actions"] if a["id"] in ("deny", "allow")]
+
+    def _reply(self, text, eid):
+        return self.h.offer_task({"id": f"task-{eid}", "source_message_id": eid, "user_id": OWNER,
+                                  "channel_id": "!dm:x", "reply_to_event": "$card", "task": text})
+
+    def test_when_nobody_checked_only_the_labelled_button_runs_it(self):
+        self._tap(answer="if safe")
+        seen = self.mgr.get(self.req.id).revision
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual(self._labels(), ["No", "Run it without the check"])
+        self.assertEqual(self._tap(eid="$old", revision=seen), "rejected", "the plain Yes from before")
+        self.assertNotIn(self._reply("Yes", "$typed"), ("applied", "held"), "a typed plain Yes is no answer")
+        self.assertEqual((self.mgr.get(self.req.id).status, self._pressed()), ("pending", []))
+        self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_words_with_the_labelled_button_are_checked_as_well(self):
+        self._tap(answer="if safe")
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual((self._tap(answer="but only once", eid="$t2"), self._pressed()), ("held", []))
+        self.assertEqual(self._labels(), ["No", "Yes"])
+        self.assertIn("being checked first", self._shown())
+
+    def test_a_no_goes_through_at_every_stage(self):
+        for stage, note in (("checking", None), ("found", {"finding": "It is safe."}), ("late", {"late": True})):
+            with self.subTest(stage):
+                self.setUp()
+                self._tap(answer="if safe")
+                if note:
+                    self.mgr.note_held(self.req.id, **note)
+                self.assertEqual((self._tap("deny", eid="$t2"), self._pressed()), ("applied", ["Down", "Enter"]))
 
     def test_the_card_says_when_the_prompt_is_gone_before_a_second_yes(self):
         self._tap(answer="if safe")
@@ -746,10 +795,11 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertIn("Resolved", self._shown())
 
     def test_a_yes_alone_presses_it_also_after_a_held_one(self):
-        for answer in (None, "", "Yes"):
+        for answer in (None, "", "   ", "\n", "Yes"):
             with self.subTest(answer=answer):
                 self.setUp()
                 self._tap(answer="if safe")
+                self._finding("It is safe.")
                 self.assertEqual(self._pressed(), [])
                 self.assertEqual(self._tap(answer=answer, eid="$t2"), "applied")
                 self.assertEqual((self.h.last_words, self._pressed()), ("", ["Enter"]))
@@ -781,11 +831,13 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap(answer="if safe")
         self.mgr = HitlManager(HitlStore(self.mgr.store.root))
         self.h = HitlReplyHandler(self.mgr, OWNER, workspace=self.mgr.store.root.parents[2], log=lambda *_: None)
-        self.assertEqual(self._pressed(), [])
-        self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("applied", ["Enter"]))
+        self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("rejected", []))
+        self._finding("It is safe.")
+        self.assertEqual((self._tap(eid="$t3"), self._pressed()), ("applied", ["Enter"]))
 
     def test_a_plain_yes_is_not_pressed_on_another_prompt(self):
         self._tap(answer="if safe")
+        self._finding("It is safe.")
         self.assertEqual(self._tap(eid="$t2"), "applied")
         self.PROMPT = self.PROMPT.replace("a dangerous removal", "a push to main")
         self.assertEqual(self._pressed(), [])
@@ -793,9 +845,23 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
 
     def test_words_with_a_yes_after_the_yes_was_taken_do_not_undo_it(self):
         self._tap()
+        self.assertNotIn("too late", self._shown())
+        before = self.mgr.get(self.req.id).revision
         self.assertEqual(self._tap(answer="if safe", eid="$t2"), "rejected")
-        self.assertIn("that button did nothing", self.h.last_words)
+        self.assertIn('already chosen "Yes" on it, so these words came too late', self.h.last_words)
+        self.assertGreater(self.mgr.get(self.req.id).revision, before, "the card is sent again")
+        self.assertEqual(self._shown().count("Your words came too late: “Yes” had already been taken."), 2)
         self.assertEqual(self._pressed(), ["Enter"])
+        self.assertEqual(self.monitor.resolve_escalations(self.mgr, "s"), [self.req.id])
+        self.assertIn("too late", self._shown())
+        self.assertIn("Resolved", self._shown())
+
+    def test_words_after_a_no_leave_the_card_as_it_is(self):
+        self._tap("deny")
+        before = self.mgr.get(self.req.id).revision
+        self.assertEqual(self._tap(answer="if safe", eid="$t2"), "rejected")
+        self.assertEqual(self.mgr.get(self.req.id).revision, before)
+        self.assertTrue(self.h.last_words.startswith("if safe ["), "the agent still gets them")
 
     def test_a_typed_reply_of_the_label_and_a_condition_is_held_too(self):
         task = {"id": "task-1", "source_message_id": "$typed", "user_id": OWNER, "channel_id": "!dm:x",
@@ -810,6 +876,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
             "blocked-human", "press-enter", self.PROMPT, "s", "awaiting user: press-enter", "blocked"))
         self.assertEqual(self._tap("continue", answer="if safe"), "held")
         self.assertEqual(self._pressed(), [])
+        self._finding("It replaces a copy.")
         self._tap("continue", eid="$t2")
         self.assertEqual(self._pressed(), ["Enter"])
 
@@ -860,7 +927,9 @@ class WordsWithAYesOnADesktopCard(unittest.TestCase):
                 self.assertEqual(self._tap(card, action, "if safe"), ("held", False))
                 self.assertTrue(self.h.last_words.startswith("if safe ["), "a held tap's words go to an agent")
                 self.assertIn("Not run yet.", self.mgr.get(card.id).to_wire()["message"])
-                self.assertEqual(self._tap(card, action, eid="$t2"), ("applied", True), "a Yes alone goes ahead")
+                self.assertEqual(self._tap(card, action, eid="$t2"), ("rejected", False), "not answered yet")
+                self.mgr.note_held(card.id, "It is safe.")
+                self.assertEqual(self._tap(card, action, eid="$t3"), ("applied", True), "a Yes alone goes ahead")
 
     def test_a_no_with_words_still_goes_through(self):
         card = self._card(options=(("1", "Yes"), ("4", "No, and tell Claude what to do differently")))

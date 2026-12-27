@@ -103,7 +103,7 @@ def fallback_body(req: HumanRequirement) -> str:
             closer = _RECEIPT_STILL_BLOCKED
     else:
         closer = _KIND_STATUS_LINES.get((req.kind, req.status)) or _STATUS_LINES.get(req.status)
-    if req.terminal and held_taps.line(req):
+    if req.terminal and not req.chosen_action and held_taps.line(req):
         closer = None            # the message says how it closed; Sutando did not carry it on
     if closer:
         return f"{head}\n\n{closer}"

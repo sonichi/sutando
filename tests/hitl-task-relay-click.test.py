@@ -697,6 +697,12 @@ class TaskRelayClickTests(unittest.TestCase):
         self.assertIn("THE LAST WORD [", text, "the whole condition, however long")
         self.assertIn("was not pressed", text)
         self.assertIn("requested_worker: core", text)
+        held = self.mgr.get(req.id)
+        self.assertEqual(held.status, "pending")
+        again = self._task(task="Yes", source_message_id="$again", hitl_action={
+            "hitl_id": req.id, "expected_revision": held.revision, "action_id": "allow", "guard": req.guard})
+        self.assertEqual(rgb._hitl_control_body(rgb._handle_hitl_action(again)),
+                         "Still checking your words. “No” is open.", "the owner reads why, not that the card had moved")
         self.assertEqual(self.mgr.get(req.id).status, "pending")
 
     def test_words_survive_a_stop_between_the_tap_and_its_task(self):

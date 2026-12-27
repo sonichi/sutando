@@ -2,7 +2,7 @@
 
 A card's driver presses its button and never reads what was typed with it, so a Yes with a condition
 would run before anyone saw the condition. Such a tap presses nothing (`hitl.replies`); the words go
-to an agent, whose finding is put on the card (`scripts/card-finding.py`), and only a Yes without
+to an agent, whose finding is put on the card (`scripts/card-finding.py`), and only then a Yes without
 words goes ahead. Everything here is in the card's stored record, so a restart changes nothing.
 """
 
@@ -11,10 +11,11 @@ from __future__ import annotations
 import re
 from typing import Any, Dict
 
-KEY = "held"                 # on a requirement's subject: {taps: {event id: words}, label, at, finding, late}
+KEY = "held"                 # on a requirement's subject: {taps: {event id: words}, label, at, finding, late, labels, after}
 TAPS_KEPT = 8
 FINDING_MAX = 600
-UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has answered
+UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
+UNCHECKED = "Run it without the check"
 
 
 # A runtime event names a terminal option by its words only; an option that is not plainly a no is held.
@@ -33,8 +34,45 @@ def state(req: Any) -> Dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def take(req: Any, event_id: str, words: str, label: str, now: float) -> None:
+def refusing_label(req: Any) -> str:
+    return next((a.label for a in req.actions if a.kind.startswith("reject")
+                 or (a.kind == "tui_select" and _REFUSES.match(a.label))), "")
+
+
+def _no_is_open(req: Any) -> str:
+    no = refusing_label(req)
+    return f" “{no}” is open." if no else ""
+
+
+def still_checking(req: Any) -> str:
+    """The answer to a Yes pressed while its words are being checked."""
+    return f"Still checking your words.{_no_is_open(req)}"
+
+
+def _own_labels(req: Any) -> None:
+    labels = state(req).get("labels") or {}
+    for action in req.actions:
+        action.label = labels.get(action.id, action.label)
+
+
+def note(req: Any, finding: str = "", late: bool = False) -> None:
+    """Put the finding on the card, or that nobody checked: then no button is a plain Yes any more."""
+    _own_labels(req)
+    held = {k: v for k, v in state(req).items() if k not in ("finding", "late", "labels")}
+    if finding:
+        held["finding"] = finding
+    elif late:
+        yes = [a for a in req.actions if approves(req, a)]
+        held.update(late=True, labels={a.id: a.label for a in yes})
+        for action in yes:
+            action.label = UNCHECKED if len(yes) == 1 else f"{UNCHECKED}: {action.label}"
+    req.subject = {**req.subject, KEY: held}
+
+
+def take(req: Any, event_id: str, words: str, action_id: str, now: float) -> None:
     """Record a held-back tap; its words are new, so an earlier finding no longer answers them."""
+    _own_labels(req)
+    label = next(a.label for a in req.actions if a.id == action_id)
     taps = {**(state(req).get("taps") or {}), event_id: words}
     req.subject = {**(req.subject or {}), KEY: {"taps": dict(list(taps.items())[-TAPS_KEPT:]), "label": label, "at": now}}
 
@@ -42,13 +80,21 @@ def take(req: Any, event_id: str, words: str, label: str, now: float) -> None:
 def unread(req: Any, now: float) -> bool:
     """A card still waiting on its words for too long, and not yet saying so."""
     held = state(req)
-    return bool(held) and req.status == "pending" and not held.get("finding") and not held.get("late") \
-        and now - float(held.get("at") or 0) >= UNREAD_AFTER_S
+    return checking(req) and now - float(held.get("at") or 0) >= UNREAD_AFTER_S
+
+
+def checking(req: Any) -> bool:
+    """The typed words have no answer yet, and the card has not said that none came: a Yes waits."""
+    held = state(req)
+    return bool(held) and req.status == "pending" and not held.get("finding") and not held.get("late")
 
 
 def line(req: Any) -> str:
     """What the card says below its message, else ""."""
     held = state(req)
+    if held.get("after") and req.chosen_action:
+        chosen = next((a.label for a in req.actions if a.id == req.chosen_action), req.chosen_action)
+        return f"Your words came too late: “{chosen}” had already been taken."
     if not held or req.chosen_action:
         return ""
     label = held.get("label") or "Yes"
@@ -61,5 +107,6 @@ def line(req: Any) -> str:
     if held.get("finding"):
         return f"Not run yet. What I found: {held['finding']}\n\nTo run it, {again}."
     if held.get("late"):
-        return f"Not run yet: nobody has answered your words so far. Ask in chat, or to run it, {again}."
-    return "Not run yet. Your words are being checked first, and the answer will appear here."
+        return "Nobody checked your words. Nothing was run."
+    return ("Not run yet. Your words are being checked first, and the answer will appear here. "
+            f"{_no_is_open(req).lstrip()}").rstrip()
