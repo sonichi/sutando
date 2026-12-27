@@ -55,12 +55,14 @@ Dependency-light: the caller supplies its results directory and a log callback.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import hashlib
 import os
 import re
 import stat as _stat
+import struct
 import threading
 import time
 import uuid
@@ -84,9 +86,9 @@ try:
 except ImportError:  # pragma: no cover
     import undelivered_quarantine
 try:
-    from .file_lock import lock_fd, unlock_fd
+    from .file_lock import lock_fd, open_movable, unlock_fd
 except ImportError:  # pragma: no cover
-    from file_lock import lock_fd, unlock_fd
+    from file_lock import lock_fd, open_movable, unlock_fd
 
 __all__ = ["CLAIM_MAX_S", "LOCK_WAIT_S", "LOCK_NAME", "ACTIVE_CLAIMS",
            "Claim", "GenerationReplaced", "KeptQuarantined", "DisposalBusy",
@@ -112,6 +114,9 @@ _BUSY_ERRNOS = {errno.EAGAIN, errno.EACCES, getattr(errno, "EWOULDBLOCK", errno.
 
 _NAME = ".{stem}.disposing-{pid}-{start}-{acquired}-{ino}-{mtime}-{digest}-{nonce}"
 _RESTORE = ".restore"
+# Windows limits each component to 255 characters even under an extended path.
+_PACKED = struct.Struct(">IQI16s10s32s4s")
+_SHORT = re.compile(r"\.(task-.+)\.disposing-w([A-Za-z0-9_-]{104})(\.r)?")
 _RE = re.compile(r"^\.(?P<stem>task-.+)\.disposing-(?P<pid>\d+)-(?P<start>\d+)-"
                  r"(?P<acquired>\d+)-(?P<ino>\d+)-(?P<mtime>\d+)-(?P<digest>[0-9a-f]{64})-"
                  r"(?P<nonce>[0-9a-f]+)(?P<intent>\.restore)?$")
@@ -195,6 +200,8 @@ def _cannot_put_back() -> bool:
 
 def _open_lock(path: Path) -> int:
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if os.name == "nt" and os.path.islink(path):
+        raise OSError(errno.ELOOP, f"{path.name} is a symlink", str(path))
     fd = os.open(path, flags, 0o644)
     try:
         st = os.fstat(fd)
@@ -274,8 +281,40 @@ def self_token() -> "tuple[int, int]":
     return os.getpid(), int(ident.start_usec or 0)
 
 
+def _claim_at_any_length(path: Path) -> Path:
+    """Use an extended Windows path for claims, whose names alone can exceed 200 characters."""
+    if os.name != "nt":
+        return Path(path)
+    full = os.path.abspath(path)
+    if full.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(full)
+    return Path("\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full)
+
+
+def _claim_name(stem: str, generation: ResultIdentity) -> "tuple[str, str]":
+    pid, start = self_token()
+    acquired = int(time.time())
+    nonce = uuid.uuid4().hex[:8]
+    name = _NAME.format(stem=stem, pid=pid, start=start, acquired=acquired, ino=generation.ino,
+                        mtime=generation.mtime_ns, digest=generation.digest, nonce=nonce)
+    if os.name != "nt" or len(name + _RESTORE) <= 255:
+        return name, _RESTORE
+    # Keep the full file id, time and digest. The longest run id leaves 109 bytes after the prefix.
+    fields = _PACKED.pack(pid, start, acquired, generation.ino.to_bytes(16, "big"),
+                          generation.mtime_ns.to_bytes(10, "big", signed=True),
+                          bytes.fromhex(generation.digest), bytes.fromhex(nonce))
+    return f".{stem}.disposing-w{base64.urlsafe_b64encode(fields).decode('ascii')}", ".r"
+
+
 def parse_claim(path: Path) -> Optional[Claim]:
     m = _RE.match(Path(path).name)
+    if not m and os.name == "nt":
+        short = _SHORT.fullmatch(Path(path).name)
+        if short:
+            stem, data, intent = short.groups()
+            pid, start, acquired, ino, mtime, digest, _ = _PACKED.unpack(base64.urlsafe_b64decode(data))
+            return Claim(Path(path), stem, pid, start, acquired, int.from_bytes(ino, "big"),
+                         int.from_bytes(mtime, "big", signed=True), digest.hex(), bool(intent))
     if not m:
         return None
     return Claim(Path(path), m.group("stem"), int(m.group("pid")), int(m.group("start")),
@@ -286,7 +325,7 @@ def parse_claim(path: Path) -> Optional[Claim]:
 def find_claims(results_dir: Path, stem: Optional[str] = None) -> "list[Path]":
     pattern = f".{stem}.disposing-*" if stem else ".task-*.disposing-*"
     try:
-        return sorted(p for p in Path(results_dir).glob(pattern) if parse_claim(p))
+        return sorted(_claim_at_any_length(p) for p in Path(results_dir).glob(pattern) if parse_claim(p))
     except OSError:
         return []
 
@@ -309,7 +348,7 @@ def owner_holds(claim: Path, now: Optional[float] = None) -> bool:
     if c is None:
         return True                                     # unknown shape: never touch
     if c.pid == os.getpid():
-        return str(claim) in ACTIVE_CLAIMS
+        return str(_claim_at_any_length(claim)) in ACTIVE_CLAIMS
     owner = process_identity(c.pid)
     if owner.state is OwnerState.DEAD:
         return False
@@ -424,20 +463,19 @@ def _undo_move(moved: Path, rfile: Path, claim: Path, log: Log, stem: str) -> Op
 def _quarantine_generation(results_dir: Path, rfile: Path, generation: ResultIdentity,
                            log: Log, placer: Optional[Callable[[Path], Path]] = None) -> Path:
     placer = placer or (lambda src: _place(src, results_dir, rfile.stem, log))
-    pid, start = self_token()
-    claim = rfile.with_name(_NAME.format(stem=rfile.stem, pid=pid, start=start,
-                                         acquired=int(time.time()), ino=generation.ino,
-                                         mtime=generation.mtime_ns, digest=generation.digest,
-                                         nonce=uuid.uuid4().hex[:8]))
+    name, restore = _claim_name(rfile.stem, generation)
+    claim = _claim_at_any_length(rfile.with_name(name))
     ACTIVE_CLAIMS.add(str(claim))
     undone = False
     try:
         try:
             os.rename(rfile, claim)
         except FileNotFoundError as e:
+            if os.name == "nt" and _is_generation(rfile, generation):
+                raise OSError(errno.EIO, f"the reply is still present but could not be claimed: {e}") from e
             raise _SourceGone(str(rfile)) from e
         try:
-            fd = os.open(claim, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            fd = open_movable(claim)                     # held across the move it verifies
             try:
                 matches, _ = _verify_fd(fd, generation)
                 if matches:
@@ -454,7 +492,7 @@ def _quarantine_generation(results_dir: Path, rfile: Path, generation: ResultIde
             return _recover_claim(results_dir, claim, log, quiet=True) or rfile
         if undone:
             raise GenerationReplaced(str(rfile))
-        restoring = claim.with_name(claim.name + _RESTORE)
+        restoring = claim.with_name(claim.name + restore)
         ACTIVE_CLAIMS.add(str(restoring))             # registered before it can be seen
         try:
             os.rename(claim, restoring)               # the intent survives a crash
@@ -573,8 +611,9 @@ def _recover_claim(results_dir: Path, claim: Path, log: Log, quiet: bool = False
     c = parse_claim(claim)
     if c is None:
         return None
+    claim = _claim_at_any_length(claim)
     try:
-        fd = os.open(claim, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = open_movable(claim)
     except OSError:
         return None                                     # gone or unreadable: not ours to move
     try:

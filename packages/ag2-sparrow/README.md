@@ -239,6 +239,11 @@ reports. The Hatch adapter's
 
 ## Result latency and compatibility
 
+On Windows the result library can archive a sent reply and recover interrupted
+moves even when the claim path exceeds 260 characters. A name too long for
+one component uses a compact Windows format. Older versions cannot recover
+these compact claims. Running the full gateway on Windows needs separate work.
+
 The bridge listens for result files using kqueue on macOS and inotify on Linux.
 A notification wakes the existing outbound worker. Periodic scans still recover
 missed events. Set `REMOTE_OUTBOUND_WATCHER=off` to rely on scans alone.

@@ -34,10 +34,6 @@ from __future__ import annotations
 
 import errno
 import hashlib
-try:
-    import fcntl
-except ImportError:                                     # no flock: one writer per ledger, as before
-    fcntl = None
 import importlib
 import json
 import os
@@ -50,9 +46,11 @@ import uuid
 from pathlib import Path
 
 try:
-    from . import local_task_protocol, result_disposal, result_ready, undelivered_quarantine
+    from . import at_fd, file_lock, local_task_protocol, result_disposal, result_ready, undelivered_quarantine
 except ImportError:  # a flat load (importlib in tests, tools, bridges) has no parent package
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    at_fd = importlib.import_module("at_fd")
+    file_lock = importlib.import_module("file_lock")
     local_task_protocol = importlib.import_module("local_task_protocol")
     undelivered_quarantine = importlib.import_module("undelivered_quarantine")
     result_disposal = importlib.import_module("delivery.disposal")
@@ -612,7 +610,8 @@ class RateJournal:
 # ── settled ids ──────────────────────────────────────────────────────────────
 
 def _fsync_file(path):
-    fd = os.open(path, os.O_RDONLY)
+    # Windows needs a writable handle to flush the ledger.
+    fd = os.open(path, os.O_RDONLY if at_fd.NATIVE else os.O_RDWR | at_fd.BINARY)
     try:
         os.fsync(fd)
     finally:
@@ -622,21 +621,35 @@ def _fsync_file(path):
 class SettledIds:
     """Append-only, one validated id per newline-terminated record; never rewritten. A torn tail (an
     unterminated suffix: what a short append leaves) is dropped under the ledger's flock, on open and
-    before every append; any malformed newline-terminated record fails closed (LedgerError). `ids` is
+    before every append when writable. Any malformed complete record fails closed (LedgerError). `ids` is
     what the file shows (enough never to call an id again); `durable` only what a successful fsync of
     the file and its directory, by this instance, covered: what a settlement may count."""
 
     def __init__(self, path, required=False):
         self.path = str(path)
         synced = False
+        read_only = False
         try:
-            with open(self.path, "rb") as f:
+            try:
+                f = open(self.path, "rb" if at_fd.NATIVE else "r+b")
+            except OSError as e:
+                if at_fd.NATIVE or (not isinstance(e, PermissionError) and e.errno != errno.EROFS):
+                    raise
+                # A read-only Windows ledger still prevents duplicate calls. Defer repair until writable.
+                f = open(self.path, "rb")
+                read_only = True
+            with f:
+                if not at_fd.NATIVE:
+                    # A long read can cross another writer's mandatory lock byte.
+                    file_lock.lock_fd(f.fileno())
+                    f.seek(0)
                 data = f.read()
-                try:
-                    os.fsync(f.fileno())                # what this instance read is durable only once this succeeds
-                    synced = True
-                except OSError:
-                    pass
+                if not read_only:
+                    try:
+                        os.fsync(f.fileno())
+                        synced = True
+                    except OSError:
+                        pass
         except FileNotFoundError:
             if required:
                 raise LedgerError("%s is missing" % self.path)
@@ -645,9 +658,9 @@ class SettledIds:
             raise LedgerIOError("%s cannot be read (%s)" % (self.path, e))
         self.ids, keep = self._parse(data)
         read = set(self.ids)                            # only lines wholly within the bytes the fsync above covered
-        if keep < len(data):
+        if keep < len(data) and not read_only:
             try:
-                fd = os.open(self.path, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
+                fd = os.open(self.path, os.O_RDWR | at_fd.BINARY | getattr(os, "O_CLOEXEC", 0))
                 try:
                     self.ids = self._repair(fd)
                 finally:
@@ -682,9 +695,8 @@ class SettledIds:
 
     def _repair(self, fd):
         """Under the ledger's flock: the torn tail truncated away and the cut made durable; the ids held."""
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        data = os.pread(fd, os.fstat(fd).st_size, 0)
+        file_lock.lock_fd(fd)
+        data = at_fd.pread(fd, os.fstat(fd).st_size, 0)
         ids, keep = self._parse(data)
         if keep < len(data):
             os.ftruncate(fd, keep)
@@ -723,7 +735,8 @@ class SettledIds:
             raise LedgerError("%r is not a task id; not appended to %s" % (task_id, self.path))
         data = (task_id + "\n").encode("utf-8")
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o644)
+            flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | at_fd.BINARY | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(self.path, flags, 0o644)
             try:
                 if task_id not in self._repair(fd):
                     # One write of the whole record; a short one is torn, cut by the next repair and re-appended.
