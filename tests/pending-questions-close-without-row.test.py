@@ -104,6 +104,33 @@ class CloseWithoutRow(rdb._Ws):
         self.assertEqual([line.split()[1] for line in self.run_once()[1].splitlines()], ["ask-bad.json"])
         self.assertTrue(held.exists() and closed.exists(), "never deleted")
 
+    def test_a_count_that_is_no_number_starts_again(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        path = self.ob.close("ask-gone", "Resolved")
+        path.write_text(path.read_text().replace('"note"', '"no_row": "x", "note"'))
+        self.run_once()
+        self.assertEqual(self.ob.closes()["ask-gone"]["no_row"], 1)
+        self.assertFalse(self.ob.close_has_no_row("ask-never-closed"), "nothing to count")
+
+    def test_a_file_that_vanishes_while_it_is_read_is_named_once(self):
+        """It was listed, and another process put it away before it was read."""
+        self.ob.closed_dir.mkdir(parents=True)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(2):
+                self.assertIsNone(self.ob._held.read_file(self.ob.dir / "ask-gone.json"))
+                self.ob.said_skipped()
+        self.assertEqual([line.split()[1] for line in err.getvalue().splitlines()], ["ask-gone.json"])
+
+    def test_a_note_that_cannot_be_kept_is_an_error_and_the_file_is_named_again(self):
+        self.ob.closed_dir.mkdir(parents=True)
+        (self.ob.dir / "ask-bad.json").write_text("not json")
+        with mock.patch.object(pqo, "write_text_whole", side_effect=OSError("disk full")):
+            did, said = self.run_once()
+        self.assertEqual(did["errors"], ["unreadable files: OSError: disk full"])
+        for text in (said, self.run_once()[1]):
+            self.assertIn("ask-bad.json", text)
+        self.assertEqual(self.run_once()[1], "")
+
 
 if __name__ == "__main__":
     unittest.main()
