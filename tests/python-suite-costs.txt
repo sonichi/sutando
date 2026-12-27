@@ -599,7 +599,7 @@
 68 tests/gateway-relay-result-no-ceiling-part3.test.py
 60 tests/gateway-relay-result-no-ceiling.test.py
 10 tests/gateway-repeated-tasks.test.py
-12 tests/gateway-reply-outlasts-outage.test.py
+100 tests/gateway-reply-outlasts-outage.test.py
 46 tests/gateway-result-files-sent-once.test.py
 6 tests/gateway-result-worker-attribution.test.py
 1 tests/gateway-results-archive-month-folders.test.py

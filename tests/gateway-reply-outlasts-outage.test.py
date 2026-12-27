@@ -17,10 +17,10 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from _helpers.cheap_passes import cheap_passes  # noqa: E402
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+from _helpers.cheap_passes import cheap_passes  # noqa: E402
 os.environ["TZ"] = "UTC"
 time.tzset()
 
