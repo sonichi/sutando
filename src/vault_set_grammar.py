@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 from urllib.parse import unquote_plus
 
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
@@ -211,8 +211,8 @@ def _decoded(piece: str) -> str:
     return piece
 
 
-def _encoded_command(text: str) -> "tuple[int, int, str] | None":
-    """(start, end, the piece decoded) of the first piece of `text` that holds the command only once it is decoded."""
+def _encoded_commands(text: str) -> "Iterator[tuple[int, int, str]]":
+    """(start, end, the piece decoded) of every piece of `text` that holds the command only once it is decoded."""
     for m in _PIECE.finditer(text):
         piece = m.group()
         if ("%" in piece or "+" in piece) and not _COMMAND.search(_seen(piece)):
@@ -220,26 +220,21 @@ def _encoded_command(text: str) -> "tuple[int, int, str] | None":
             if _COMMAND.search(_seen(plain)):
                 scheme = re.search(r"[A-Za-z][A-Za-z0-9.-]*://", piece)
                 before = scheme.start() if scheme else 0  # text joined to the address, unless the command is in it
-                return m.start() + (0 if _COMMAND.search(_seen(_decoded(piece[:before]))) else before), m.end(), plain
-    return None
+                yield m.start() + (0 if _COMMAND.search(_seen(_decoded(piece[:before]))) else before), m.end(), plain
 
 
 def _leave_out_encoded(text: str) -> str:
     """`text` with each such piece left out whole, and with all that follows it where the value may stand there."""
-    out = []
-    found = _encoded_command(text)
-    while found:
-        start, end, plain = found
-        joined = plain + text[end:]
-        view = _seen(joined)
+    out, done = [], 0
+    for start, end, plain in _encoded_commands(text):
         last = list(_COMMAND.finditer(_seen(plain)))[-1]
-        whole = re.match(r"[^\s=&#]+[\s=]+\S", view[last.end():len(plain)])  # a name and something after it
-        if not whole and _read(joined, view, _COMMAND.search(view, last.start()))[0]:
-            return "".join([*out, text[:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
-        out += (text[:start], LEFT_OUT)
-        text = text[end:]
-        found = _encoded_command(text)
-    return "".join(out) + text
+        whole = re.match(r"[^\s=&#]+[\s=]+\S", _seen(plain)[last.end():])  # a name and something after it
+        joined = plain + text[end:end + 4000]  # enough to tell a sentence about the command
+        if not whole and _read(joined, _seen(joined), _COMMAND.search(_seen(joined), last.start()))[0]:
+            return "".join([*out, text[done:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
+        out += (text[done:start], LEFT_OUT)
+        done = end
+    return "".join(out) + text[done:]
 
 
 def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
@@ -264,7 +259,7 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
 
 def names_the_command(line: str) -> bool:
     """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
-    return bool(_COMMAND.search(_seen(line)) or _encoded_command(line))
+    return bool(_COMMAND.search(_seen(line)) or next(_encoded_commands(line), None))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:

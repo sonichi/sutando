@@ -99,7 +99,7 @@ class Encoded(unittest.TestCase):
         self.assertEqual(json.loads(node.stdout)[-1], "https://a.example/vault%20settings")
 
     def test_a_long_text_is_read_fast(self):
-        for text in ("vault%20" * 20_000, "%25" * 50_000 + "vault", "vault+" * 20_000 + "set", "https://a.example/?q=vault+set+up+it " * 2_000):
+        for text in ("vault%20" * 20_000, "%25" * 50_000 + "vault", "vault+" * 20_000 + "set", "https://a.example/?q=vault+set+up+it " * 2_000, "see a/vault+set for it " * 2_000):
             began = time.time()
             clean_vault(text)
             self.assertLess(time.time() - began, 5, text[:30])
