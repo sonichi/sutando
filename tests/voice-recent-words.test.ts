@@ -68,6 +68,24 @@ describe('a request on its way through the relay', () => {
 		assert.doesNotMatch(logs.join('\n'), /zq81/);
 	});
 
+	it('is cleaned after the recent conversation was read, in the check and in the work tool', async () => {
+		const order: string[] = [];
+		const stop = new AbortController();
+		const agent = new RelayAgent({
+			submit: async () => ({ status: 'pending', taskId: 'task-1' }), store: createVoiceTaskStore(),
+			recentConversation: () => { order.push('recent'); return ''; },
+			check: async () => ({ action: 'submit' }),
+		});
+		const call = agent.invoke('', { get task() { order.push('request'); return 'Call Ann'; } }, stop.signal);
+		await new Promise((r) => setTimeout(r, 50));
+		stop.abort();
+		await call;
+		assert.equal(order[0], 'recent');
+		assert.equal(order[1], 'request');
+		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'task-bridge.ts'), 'utf-8');
+		assert.ok(src.indexOf('?? captureWorkOrigin();') < src.indexOf('const task = cleanVaultSet(said);'));
+	});
+
 	it('is cleaned when it was said in two parts', () => {
 		assert.doesNotMatch(joinCutOffRequest('vault set TEST_KEY', VALUE), /zq81/);
 		assert.match(joinCutOffRequest('Check the', 'the PR 5302'), /^the PR 5302 .*"Check the"/);
@@ -95,6 +113,12 @@ describe('what goes to the console', () => {
 		try { writeChatTask(`Please ${COMMAND}`); } finally { console.log = real; }
 		assert.match(lines.join('\n'), /Chat task: .*Please/);
 		assert.doesNotMatch(lines.join('\n'), /zq81/);
+	});
+
+	it('the start of a result is logged cleaned', () => {
+		const src = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'task-bridge.ts'), 'utf-8');
+		assert.ok(/Voice-only result: \$\{file\} \(\$\{cleanVaultSet\(result\)\.slice\(0, 80\)\}\)/.test(src));
+		assert.ok(/Result \$\{file\}: \$\{cleanVaultSet\(result\)\.slice\(0, 100\)\}/.test(src));
 	});
 
 	it('the voice agent logs how long the last line is, not the line, and cleans the others', () => {

@@ -710,7 +710,9 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		let possibleRepeatOf: string | undefined;
 		if (this.deps.check) {
 			// A request with a blank in it (which PR? which file?) is not submitted: the user is asked.
-			const verdict = await this.deps.check({ task: cleanVaultSet(String(args.task ?? '')), recentConversation: this.deps.recentConversation?.() ?? '', openTasks: this.openTasks(), answeredTasks: this.recentlyAnswered() }, signal)
+			// The conversation first: what is cleaned out of it is then known for the request.
+			const recentConversation = this.deps.recentConversation?.() ?? '';
+			const verdict = await this.deps.check({ task: cleanVaultSet(String(args.task ?? '')), recentConversation, openTasks: this.openTasks(), answeredTasks: this.recentlyAnswered() }, signal)
 				.catch((): WorkCheck => ({ action: 'submit' }));
 			if (signal?.aborted) return framedSystem(ENDED.not_sent);
 			if (verdict.action === 'submit') lane = verdict.lane;
