@@ -627,7 +627,7 @@ def _seat_inputs(repo) -> Optional[tuple]:
 
 
 def _resolve_seat(repo) -> tuple:
-    """(seat, whether the resolver answered): a resolver that could not run or timed out did not."""
+    """(seat, whether the resolver answered): one that could not run, timed out, failed or was killed did not."""
     import signal
     import subprocess
     try:
@@ -650,8 +650,10 @@ def _resolve_seat(repo) -> tuple:
         return None, False
     # Command substitution drops trailing newlines only; a seat name may end in spaces.
     seat = (out or "").rstrip("\n")
-    # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success.
-    return (seat if proc.returncode in (0, 2) and seat else None), True
+    # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success; any
+    # other exit, or a signal, is no answer, so it is never kept.
+    answered = proc.returncode in (0, 2)
+    return (seat if answered and seat else None), answered
 
 
 def launch_config_dir() -> Optional[str]:

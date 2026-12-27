@@ -1563,6 +1563,36 @@ class ModelSwitchWayOut(unittest.TestCase):
             self.assertEqual(clh._resolve_seat(repo), (None, False))
         self.assertEqual(len(killed), 1)
 
+    def _flaky_repo(self, fail: str) -> Path:
+        """A helper that runs `fail` on its first call only, then names seat-b."""
+        once = self.ws / "failed-once"
+        return self.fake_repo(f'if [ ! -e "{once}" ]; then : > "{once}"; {fail}; fi\n'
+                              f'printf %s "{self.ws / "seat-b"}"\n')
+
+    def test_a_helper_that_fails_once_is_asked_again(self):
+        from unittest import mock
+        import sutando_config
+        for fail in ("exit 1", "kill -9 0"):  # a failing exit, then death of the whole group by signal
+            with self.subTest(fail=fail):
+                import shutil
+                shutil.rmtree(self.ws / "repo", ignore_errors=True)
+                (self.ws / "failed-once").unlink(missing_ok=True)
+                repo = self._flaky_repo(fail)
+                with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                        mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+                    self.assertIsNone(clh._launch_config_dir())
+                    self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-b"), "not kept as no seat")
+
+    def test_a_changed_workspace_config_names_the_new_seat(self):
+        """The workspace's sutando.config.local.json can name the seat, so a change to it is seen."""
+        from unittest import mock
+        self.seat_config("${WORKSPACE_DIR}/seat-b")
+        env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws), "CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(Path(clh._launch_config_dir() or "").resolve(), (self.ws / "seat-b").resolve())
+            self.seat_config("${WORKSPACE_DIR}/seat-other")
+            self.assertEqual(Path(clh._launch_config_dir() or "").resolve(), (self.ws / "seat-other").resolve())
+
     def test_health_check_revives_a_core_switched_away_from_the_hold(self):
         from unittest import mock
         spec = importlib.util.spec_from_file_location("hc_6291", str(REPO / "src" / "health-check.py"))
