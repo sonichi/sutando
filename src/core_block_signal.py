@@ -10,9 +10,10 @@ supervisor reads.
 Writer contract (one writer: `record_event`; `write` is its replace step):
   path    <state_dir>/core-block-signal/<socket-key>.<pane-id>.json
   record  {"schema": 1, "state": "blocked"|"clear", "reason": "permission"|"question"|null,
-           "interaction": {"tool_use_id", "tool", "input_sha"} | null,
+           "interaction": {"tool_use_id", "tool", "input_sha", "command"?} | null,
            "event": <hook event>, "runtime": "claude"|"codex", "session": <tmux session>,
-           "pane_id": "%N", "pane_pid": <int>, "ts": <unix seconds>, "source": "hook"}
+           "pane_id": "%N", "pane_pid": <int>, "ts": <unix seconds>, "source": "hook",
+           "transcript": <the CLI's transcript path from the last event> | null}
   writes  read-decide-replace under an flock on <path>.lock; the replace is a temp file +
           os.replace. A blocked record clears only on a turn boundary (UserPromptSubmit, Stop)
           or a tool event of the interaction that blocked; other tool events leave it. A
@@ -90,7 +91,44 @@ def interaction(payload: dict) -> Optional[dict]:
     sha = None
     if "tool_input" in payload:
         sha = hashlib.sha1(json.dumps(payload["tool_input"], sort_keys=True, default=str).encode()).hexdigest()
-    return {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    out = {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    command = _permission_command(payload)
+    if command:
+        out["command"] = command
+    return out
+
+
+COMMAND_MAX = 20000
+
+
+def _permission_command(payload: dict) -> Optional[str]:
+    """The shell command a PermissionRequest asks about, secrets redacted, or None; a command that
+    cannot be redacted is not kept."""
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) and payload.get("hook_event_name") == "PermissionRequest" else None
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        from chat_redaction import redact_chat_body
+        return redact_chat_body(command[:COMMAND_MAX])
+    except Exception:  # noqa: BLE001 — a hook never fails the CLI
+        return None
+
+
+def transcript_of(rec: Optional[dict], pane_pid: Optional[int]) -> Optional[str]:
+    """The transcript path the pane's last hook event named, while that pane process lives."""
+    if not rec or pane_pid is None or rec.get("pane_pid") != pane_pid:
+        return None
+    path = rec.get("transcript")
+    return path if isinstance(path, str) and path else None
+
+
+def pending_command(rec: Optional[dict], pane_pid: Optional[int]) -> Optional[str]:
+    """The command of the permission request a still-blocked record waits on, or None."""
+    if not rec or rec.get("state") != BLOCKED or pane_pid is None or rec.get("pane_pid") != pane_pid:
+        return None
+    command = (rec.get("interaction") or {}).get("command")
+    return command if isinstance(command, str) and command else None
 
 
 def same_interaction(blocked: Optional[dict], event: Optional[dict]) -> bool:
@@ -131,7 +169,8 @@ def record_path(state_dir, socket: str, pane_id: str) -> Path:
 
 def write(state_dir, socket: str, pane_id: str, pane_pid: int, state: str,
           reason: Optional[str], event: str, runtime: str, session: str,
-          now: Optional[float] = None, interaction: Optional[dict] = None) -> Path:
+          now: Optional[float] = None, interaction: Optional[dict] = None,
+          transcript: Optional[str] = None) -> Path:
     """Replace the pane's record atomically. Raises on an invalid state or an I/O failure."""
     if state not in (BLOCKED, CLEAR):
         raise ValueError(f"state must be blocked or clear, not {state!r}")
@@ -141,7 +180,8 @@ def write(state_dir, socket: str, pane_id: str, pane_pid: int, state: str,
            "interaction": interaction if state == BLOCKED else None,
            "event": str(event)[:64], "runtime": str(runtime)[:32], "session": str(session)[:128],
            "pane_id": pane_id, "pane_pid": int(pane_pid),
-           "ts": time.time() if now is None else float(now), "source": "hook"}
+           "ts": time.time() if now is None else float(now), "source": "hook",
+           "transcript": str(transcript)[:1024] if transcript else None}
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
@@ -161,12 +201,15 @@ def record_event(state_dir, socket: str, pane_id: str, pane_pid: int, payload: d
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{path}.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        step = decide(read(state_dir, socket, pane_id), payload, pane_pid)
+        current = read(state_dir, socket, pane_id)
+        step = decide(current, payload, pane_pid)
         if step is None:
             return None
         state, reason, inter = step
+        seen = payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else None
+        kept = (current or {}).get("transcript") if (current or {}).get("pane_pid") == pane_pid else None
         return write(state_dir, socket, pane_id, pane_pid, state, reason,
-                     payload.get("hook_event_name", ""), runtime, session, now, inter)
+                     payload.get("hook_event_name", ""), runtime, session, now, inter, seen or kept)
 
 
 def has_records(state_dir, socket: str) -> bool:

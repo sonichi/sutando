@@ -232,7 +232,7 @@ reap_stale_task_watcher "\$PF"
 echo REACHED
 EOF
   _out="$(bash "$TMP/errexit.sh" 2>&1)"
-  check "$(printf '%s' "$_out" | grep -q REACHED && echo 0 || echo 1)" \
+  check "$(grep -q REACHED <<<"$_out" && echo 0 || echo 1)" \
         "f4/$_rc) helper rc=$_rc does not abort the reaper under set -e"
 done
 
@@ -253,7 +253,7 @@ reap_stale_task_watcher "\$PF" >"$TMP/f5.out" 2>&1
 echo "OWN=\$OWN REL=\$REL"
 EOF
 _id="$(bash "$TMP/idfail.sh" 2>/dev/null)"
-check "$(printf '%s' "$_id" | grep -q 'REL=0' && echo 0 || echo 1)" \
+check "$(grep -q 'REL=0' <<<"$_id" && echo 0 || echo 1)" \
       "f5) an unanswerable identity probe does NOT release the sentinel (got: $_id)"
 check "$(grep -q 'cannot determine whether pid' "$TMP/f5.out" && echo 0 || echo 1)" \
       "f5) ...and says it could not tell, rather than failing silently"

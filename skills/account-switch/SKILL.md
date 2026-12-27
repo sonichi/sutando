@@ -27,6 +27,46 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
+Each switch this skill makes on a self-run Claude core (a tap or the automatic one) is kept in
+`state/claude-signin-moves.json` (`scripts/signin_moves.py`: folder, account key, time, tap or auto;
+identifiers only). A session's monitor reads it through `account_card.py session-account [--seat <tmux
+session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
+another account". It copies the session only when the account is the one this skill last moved the folder
+to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
+destination address, destination organisation as the screen draws it). The owner approves a pair
+before a switch: when the pair a "Use" pick will draw (the account the folder is on, then the new one) is not
+approved yet, the pick posts one question that says the open sessions, workers included, continue on the new
+account, that this copies their history and files there, that it can't be undone, and that it covers later
+switches between the two, automatic ones too. Only its "Switch" button (within 5 minutes, once, while the folder
+is still on that account) switches and approves; "Keep the account in use" does neither. It approves exactly the pairs its words were
+built from; when they are no longer what the switch would draw (an account's organisation name was learned since),
+nothing is switched or approved and the question is asked again with the new words. When the question can't
+be shown, or a switch is made without it (Settings, `claude_signins.py switch`), the switch approves nothing and
+each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Pressing "Switch" on that question is itself the consent for the sessions that were on the account the switch
+left: the switch's record keeps the account left (its address and organisation) and that the owner confirmed it,
+and a session's screen is covered when its "Started as" is that account (its address and organisation) and its
+login is the account switched to (its address and organisation). An organisation drawn must be the saved one of
+that account (one address can sit in several organisations, each another account); none drawn counts for a
+personal account only, since the recorded screens draw a team's name, so a team's account, or one whose
+organisation is not saved, with none drawn asks.
+Both screens are one flow, and the yes is used up by the answer: one function (`session_account_gate.answer_and_close`)
+presses Continue for the monitor and for the owner's tap alike and closes the seat's flow with the answer, whichever
+way it went (an unknown outcome closes it too, and the owner is asked). Only a seat parked on a second screen with
+nothing pressed on it keeps it, within 15 minutes and the same pane process. Any first screen drawn that the switch does
+not cover closes the flow before any "already tried" check. The drawn screen is kept once per distinct drawing in `<workspace>/state/account-screens/` (at most six), local only: addresses and
+organisation names (and every other word that is not fixed screen text) are replaced by letters of the same width so the wrapping is kept, accents and vowel signs are dropped, and the row marker is ignored when deciding whether a drawing is new, with the pane width (of the pane the screen is read from), the Claude Code
+version and what was decided; it never goes into a card, a room, the relay or a PR. A try
+that could not confirm its selection is read again every 8 seconds, up to six times; its one card follows a
+minute after the screen was first seen. Each answer's line in `logs/account-move.log` carries the seat, the
+switch, the outcome and, when it stopped short, `detail`: why (no row to select, the selection not drawn, a move
+not sent, the screen differing after the moves, the screen not moving on, ...). A switch made by a plain "Use"
+pick, in Settings, by `claude_signins.py switch` or automatically is not covered: each session's screen asks.
+Otherwise the owner gets one card:
+"Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
+name is chosen only when the account has no organisation, because the screen after it may not name one),
+"Continue this once" or "Leave it".
+Never run it yourself.
+
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
 token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
 encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API
@@ -286,7 +326,9 @@ Claude core's switch is made, the card also starts the worker pool's pass
 (`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
 and its outcome adds one sentence saying so. The pool keeps one card, "Moving sessions to the new
 account". With no stored sign-in file nothing restarts: each session "will use the new account from its
-next request", and a worker stopped at its usage limit is sent "continue" once. With one, the card says
+next request", and a worker stopped at its usage limit is sent "continue" once (once more if
+nobody saw it taken and the worker still stands there); the card closes when each was seen going on,
+or after a day, saying that it stopped tracking them. With one, the card says
 why and the pool falls back to restarting each worker that shares the core's folder into its own
 conversation once its turn and background work have ended ("Move now" for background work). Nothing
 claims a session is on the new account before a launch record shows it. Codex workers and workers with
@@ -306,9 +348,9 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   sent its one "continue" by the monitor, as after a tap.
 - **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
   then the account whose usage window resets soonest, so quota about to expire is spent first: its
-  weekly reset as the quota record last kept it for that login, else its 5-hour one, and only a
+  weekly reset as the quota record last kept it for that login (the week of a fresh usage report when it was read after the stored figure), else its 5-hour one, and only a
   reset still ahead. An account with no known reset comes after those with one; ties go to the most
-  recently used. Never the account in use, one marked "(sign in again)", one whose own limit is
+  recently used. After a limit that names no reset the account is not tried again before its 5-hour window's reset (or five hours from the limit), whatever a report says; a report can only end the week-long part of a hold (`quota_status.hold_end`). Never the account in use, one marked "(sign in again)", one whose own limit is
   remembered as still standing, or one the quota record shows refused or used up until a reset still
   ahead. Nothing is checked beforehand: a saved sign-in the token
   service refuses is found by the switch, skipped, and named in that one line.

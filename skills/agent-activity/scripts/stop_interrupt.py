@@ -42,6 +42,7 @@ from activity_bus import ActivityStore, LifecycleTransition, trusted_cancel_targ
 from activity_rows import append as append_row
 from activity_rows import task_from_file
 from delivery.pane_gate import AWAIT_HINT, live_tail, turn_status
+from delivery.session_account_gate import shown as account_screen_shown
 from delivery.task_dispatch import has_ready_result, is_wake_turn, worker_holds
 from file_lock import locked_file
 from local_task_protocol import iter_result_candidates, valid_local_task_id
@@ -81,8 +82,11 @@ def mid_turn(pane_text: str | None) -> bool:
 
 
 def live_dialog(pane_text: str | None) -> bool:
-    """A dialog below the pane's last turn row is waiting for a key."""
-    return bool(pane_text) and any(AWAIT_HINT.search(ln) for ln in live_tail(pane_text.splitlines()))
+    """A dialog below the pane's last turn row is waiting for a key; never the session-account screen,
+    where Escape exits the CLI."""
+    if not pane_text or account_screen_shown(pane_text):
+        return False
+    return any(AWAIT_HINT.search(ln) for ln in live_tail(pane_text.splitlines()))
 
 
 def _session() -> str:
@@ -134,6 +138,8 @@ def decide(target: str, *, turn, pane_text: str | None, held_elsewhere: bool = F
         return False, "the pane's turn has ended"
     if pane_text is None:
         return False, "the pane could not be read"
+    if account_screen_shown(pane_text):
+        return False, "the pane asks which account the session belongs to, where Escape would close Claude Code"
     tasks = turn["tasks"]
     others = [t for t in tasks if t != target]
     if others:

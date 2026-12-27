@@ -68,7 +68,7 @@ def measured_files(report_path: "str | Path") -> "set[str]":
 
 def changed_py(base: str) -> "list[str]":
     proc = subprocess.run(
-        ["git", "diff", "--name-only", "--diff-filter=d", f"{base}...HEAD", "--", "*.py"],
+        ["git", "-c", "core.quotePath=false", "diff", "--name-only", "--diff-filter=d", f"{base}...HEAD", "--", "*.py"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:

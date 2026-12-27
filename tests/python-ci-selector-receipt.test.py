@@ -55,9 +55,10 @@ def main() -> int:
     listed = [ln.split()[0] for ln in real.splitlines() if ln.strip() and not ln.startswith("#")]
     with tempfile.TemporaryDirectory() as td:
         fx = legs_mod.build_fixture(Path(td), disc)
-        L, S = legs_mod.LOAD_LEG, legs_mod.SERIAL_LEG
-        legs = legs_mod.run_legs(fx, real, 8, (1, L, S))
-        for shard, receipt in ((1, "selector.without.receipt"), (L, "selector.only.receipt"),
+        L, S = legs_mod.SERIAL_LEG - 1, legs_mod.SERIAL_LEG
+        legs = legs_mod.run_legs(fx, real, 8, (1, *legs_mod.LOAD_RANGE, S))
+        for shard, receipt in ((1, "selector.without.receipt"),
+                               *((x, "selector.only.receipt") for x in legs_mod.LOAD_RANGE),
                                (S, "selector.serial.receipt")):
             rc, files, _w, err, receipts = legs[shard]
             if rc != 0 or files is None:
@@ -100,9 +101,9 @@ def main() -> int:
         print("  FAIL", f)
     if fails:
         return 1
-    print(f"PASS: legs 1, {legs_mod.LOAD_LEG} and {legs_mod.SERIAL_LEG} run only selector-receipted lists; a missing "
+    print(f"PASS: legs 1, {legs_mod.LOAD_LEG}-{L} and {S} run only selector-receipted lists; a missing "
           "receipt or an output altered after selection stops each leg with exit 4 before the lane; legs "
-          f"{legs_mod.LOAD_LEG}-{legs_mod.SERIAL_LEG} also stop when their run list gains or loses a file after sharding")
+          f"{legs_mod.LOAD_LEG}-{S} also stop when their run list gains or loses a file after sharding")
     return 0
 
 

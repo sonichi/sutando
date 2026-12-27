@@ -205,9 +205,12 @@ with mod.pending_replies_lock:
     }
 _rw_thread = threading.Thread(target=mod.result_watcher, daemon=True)
 _rw_thread.start()
-time.sleep(0.3)  # first iteration completes before the 1s sleep
+_ws_line = "\t" + _ws_task + "\tno_send\tslack"
+_ws_deadline = time.monotonic() + 30  # the thread may not get a CPU for a while on a loaded host
+while _ws_line not in _audit.read_text() and time.monotonic() < _ws_deadline:
+    time.sleep(0.02)
 check("slack wiring: result_watcher [no-send] writes no_send via skip path",
-      "\t" + _ws_task + "\tno_send\tslack" in _audit.read_text(),
+      _ws_line in _audit.read_text(),
       _audit.read_text() if _audit.exists() else "(no audit file)")
 
 if failures:

@@ -5,11 +5,13 @@
 says nothing about who the room is BOUND to. `state/bindings.json` does
 (`{"bindings": {"<channel_id>": "<worker_id>"}}`). A room bound to a worker is
 that worker's voice — the core speaks there only when the worker is dead and
-recovery is what is speaking. Every core-side "post to the owner" path resolves
-its target through here.
+recovery is what is speaking. This gate is for speech in a room the caller
+names: an unbound room says nothing about who reads it. A notice for the owner
+alone names no room and goes through `owner_notice.py`.
 
-CLI: `owner_channel.py --workspace <ws> [--channel <id>]` prints
-`allow|refuse <channel> <reason>`; exit 0 on allow, 3 on refuse.
+CLI: `owner_channel.py --workspace <ws> --channel <id>` prints
+`allow|refuse <channel> <reason>`; exit 0 on allow, 3 on refuse. With no
+channel it refuses: a room is never chosen from recent activity.
 """
 from __future__ import annotations
 
@@ -100,20 +102,13 @@ def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--workspace", required=True)
-    ap.add_argument("--channel", default="",
-                    help="channel id to check; default: the owner's last-active channel")
+    ap.add_argument("--channel", default="", help="the room the caller means to speak in")
     a = ap.parse_args(argv)
     ws = Path(a.workspace)
-    channel = a.channel
+    channel = a.channel.strip()
     if not channel:
-        try:
-            act = json.loads((ws / "state" / "last-owner-activity.json").read_text(encoding="utf-8"))
-            channel = str(act.get("channel_id", "")).strip()
-        except (OSError, ValueError):
-            channel = ""
-        if not channel:
-            print("refuse - no owner channel recorded")
-            return 3
+        print("refuse - no channel named; a notice for the owner alone goes through owner_notice.py")
+        return 3
     ok, why = may_core_speak(ws, channel)
     print(f"{'allow' if ok else 'refuse'} {channel} {why}")
     return 0 if ok else 3

@@ -370,7 +370,8 @@ class Bracketed(suite.WorkerBase):
                          [self.n_us + " (current)", "alice@example.com · Acme", self.n_eu, "bob@work.io"])
         rc, out = self.tap("Use " + self.n_eu, eid)
         self.assertEqual((rc, out["status"]), (0, "asked"), out)
-        self.assertEqual(out["say"], acc.WORKER_ASK.format(label=self.n_eu))
+        self.assertTrue(out["say"].startswith(acc.WORKER_ASK.format(label=self.n_eu)), out["say"])
+        self.assertIn(f"workers included, will continue on {self.n_eu}. ", out["say"], "whole in what it approves too")
         self.assertIn(self.n_eu, self.fake.cards()[-1]["text"])
 
 

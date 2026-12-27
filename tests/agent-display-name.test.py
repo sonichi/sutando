@@ -148,6 +148,20 @@ class EntryTest(Fixture):
                 adn._main(["--agent-mxid", MXID, "--offline", "--json"])
             self.assertEqual(json.loads(out.getvalue())["source"], "none")
 
+    def test_the_mxid_comes_from_the_connection_record_when_no_env_names_it(self):
+        with mock.patch("connections.primary_row", return_value={"agent_mxid": MXID}), \
+                mock.patch("connections.worker_home_identity", return_value=None) as own:
+            self.assertEqual(adn.agent_mxid(), MXID)
+            with mock.patch.dict(os.environ, {"AGENT_MXID": "@named.agent:example.invalid"}):
+                self.assertEqual(adn.agent_mxid(), "@named.agent:example.invalid")
+            with mock.patch.dict(os.environ, {"SUTANDO_WORKER_ID": "a" * 32}):
+                self.assertEqual(adn.agent_mxid(), "")
+                own.return_value = {"agent_mxid": "@worker.agent:example.invalid"}
+                self.assertEqual(adn.agent_mxid(), "@worker.agent:example.invalid")
+
+    def test_no_record_and_no_env_is_no_mxid(self):
+        self.assertEqual(adn.agent_mxid(), "")
+
     def test_resolve_reads_the_agent_mxid_and_survives_none(self):
         with self.rows(), mock.patch.dict(os.environ, {"AGENT_MXID": MXID}):
             self.assertEqual(adn.resolve(fetch=profile(DISPLAY)), (DISPLAY, "profile"))

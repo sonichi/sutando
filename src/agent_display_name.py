@@ -22,7 +22,8 @@ takes its name from `resolve()`, in this order:
 A name is never made from the mxid (`@sky-lark-vm-stand.agent` is not "Sky Lark Vm Stand"),
 and a Stand persona name (stand-identity.json) or a codename is never used: the people greeted know
 the agent by its s.space display name only. The agent's mxid is $AGENT_MXID, else
-the channel env file's, else the launcher-named device file or channels/ag2space/.env.
+the channel env file's, else the launcher-named device file or channels/ag2space/.env, else the one
+<workspace>/state/connections.json records for this session.
 
 CLI (what an agent runs before introducing itself):
     python3 src/agent_display_name.py [--room ROOM] [--agent-mxid MXID] [--offline] [--json]
@@ -270,7 +271,7 @@ def configured_name(environ: Optional[Mapping[str, str]] = None) -> str:
 def agent_mxid(environ: Optional[Mapping[str, str]] = None) -> str:
     """This agent's mxid: $AGENT_MXID, else the AG2 Space channel env file the room tooling
     resolves, else the launcher-named device file or channels/ag2space/.env read directly (a file
-    that holds the identity but no usable token); '' when none names one."""
+    that holds the identity but no usable token), else the connection record; '' when none names one."""
     from channel_credentials import channel_value
     from channel_token import token_from_env_file
     from util_paths import claude_home_path
@@ -281,7 +282,17 @@ def agent_mxid(environ: Optional[Mapping[str, str]] = None) -> str:
     files = [Path(p) for p in ((env.get("AG2_DEVICE_ENV") or "").strip(),) if p]
     with contextlib.suppress(Exception):
         files.append(claude_home_path("channels") / "ag2space" / ".env")
-    return next((v for v in (token_from_env_file("AGENT_MXID", f) for f in files if f.is_file()) if v), "")
+    return next((v for v in (token_from_env_file("AGENT_MXID", f) for f in files if f.is_file()) if v), "") \
+        or recorded_mxid(env)
+
+
+def recorded_mxid(environ: Mapping[str, str]) -> str:
+    """The mxid <workspace>/state/connections.json records for this session: the primary connection's, or in a
+    pool worker's session that worker's own; '' for a worker with none, which is never named as the core."""
+    import connections
+    worker = connections.session_worker(environ)
+    row = connections.worker_home_identity(worker) if worker else connections.primary_row()
+    return str((row or {}).get("agent_mxid") or "").strip()
 
 
 def resolve(mxid: Optional[str] = None, *, fetch: Optional[Fetch] = None, whoami: Optional[Whoami] = None,

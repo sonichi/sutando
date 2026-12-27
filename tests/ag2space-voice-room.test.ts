@@ -30,7 +30,7 @@ const bridge = await import('../src/task-bridge.js');
 const { LEADING_REDIRECT_RE, _isDeliveredResult, _shouldFallthrough, _shouldRegisterTaskRow, keepVoiceResultToDm, DM_ONLY_RE, startResultWatcher, workTool, forwardOfflineVoiceResult } = bridge;
 const plugin = (f: string) => import(pathToFileURL(join(PLUGIN_DIR, f)).href);
 const {
-	SESSION_CONTEXT_TYPE, SESSION_CONTEXT_ACK_TYPE, buildSessionContextAckFrame, parseSessionContextFrame, MATRIX_ROOM_ID_RE, ROOM_NAME_MAX_CHARS,
+	SESSION_CONTEXT_TYPE, SESSION_CONTEXT_ACK_TYPE, buildSessionContextAckFrame, parseSessionContextFrame, unusableRoomId, MATRIX_ROOM_ID_RE, ROOM_NAME_MAX_CHARS,
 } = await plugin('session-context.ts');
 const {
 	createRoomBinding, roomOrigin, roomOriginFromTaskHeader, sessionRoomNotice, roomContextLines, voiceRoomTaskGuidance, DM_ONLY_DELIVERY_NOTE, ORIGIN_CHANNEL,
@@ -287,6 +287,17 @@ describe('parseSessionContextFrame — the client frame that binds the room', ()
 		assert.match('!x:localhost:8008', MATRIX_ROOM_ID_RE, 'a server with a port is still one token');
 	});
 
+	it('accepts a room v12 id, `!` and 43 characters with no server, and nothing near it', () => {
+		const v12 = `!${'Ab3_-'.repeat(8)}xyz`;
+		assert.deepEqual(parseSessionContextFrame({ type: 'session.context', room_id: v12, room_name: 'New' }), { id: v12, name: 'New' });
+		for (const bad of [`${v12}x`, v12.slice(0, -1), v12.slice(1), `#${v12.slice(1)}`, `${v12.slice(0, -1)}.`]) {
+			assert.equal(parseSessionContextFrame({ type: 'session.context', room_id: bad }), null, bad);
+			assert.equal(unusableRoomId({ type: 'session.context', room_id: bad }), bad);
+		}
+		assert.equal(unusableRoomId({ type: 'session.context', room_id: v12 }), null);
+		for (const dm of [null, '', '  ', undefined, 42]) assert.equal(unusableRoomId({ type: 'session.context', room_id: dm }), null, 'a DM frame');
+	});
+
 	it('caps and flattens the room name, and drops an empty one', () => {
 		const long = 'n'.repeat(ROOM_NAME_MAX_CHARS + 50);
 		const r = parseSessionContextFrame({ type: 'session.context', room_id: '!a:s', room_name: long });
@@ -412,6 +423,23 @@ describe('room notices ask for an open turn', () => {
 		assert.deepEqual(sent, [{ turns: [{ role: 'user', text: '[System: hi]' }], turnComplete: false }]);
 		assert.equal(injectSilentContext({ transport: { session: { sendRealtimeInput: () => {} } } }, 'x'), false,
 			'without sendContent the notice is dropped, not sent as realtime input');
+	});
+
+	it('a room is docked, refused with the bridge\'s reason, or refused as no room id; only a DM frame is acked as the DM', async () => {
+		const v12 = `!${'A'.repeat(43)}`, other = `!${'B'.repeat(43)}`;
+		setVoiceRoomVerifier(async room => ({ room_id: room, verified: room === v12, reason: room === v12 ? 'agent and owner joined' : 'members unreadable', checked_at: 0 }));
+		const local = createRoomBinding({ set: () => {} });
+		const sent: Record<string, unknown>[] = [];
+		const ctx = { sendClientFrame: (f: Record<string, unknown>) => { sent.push(f); return true; }, injectContext: () => {} };
+		for (const room_id of [v12, other, '!nocolon', null]) {
+			await handleSessionContextFrame(ctx, local, { type: 'session.context', version: 1, room_id, surface: room_id ? 'room' : 'dm' });
+			assert.equal(local.current()?.id ?? null, room_id === v12 ? v12 : null);
+		}
+		assert.deepEqual(sent.map(f => [f.room_id, f.surface, f.bound, f.reason]), [
+			[v12, 'room', true, undefined], [other, 'refused', false, 'members unreadable'],
+			['!nocolon', 'refused', false, 'not a matrix room id'], [null, 'dm', false, undefined],
+		]);
+		setVoiceRoomVerifier(null);
 	});
 
 	it('the frame handler acks the client and injects one context notice per change', async () => {
@@ -704,6 +732,36 @@ describe('requestVoiceRoomVerdict — the file protocol with the gateway bridge'
 		const v = await requestVoiceRoomVerdict(ROOM, { timeoutMs: 50 });
 		assert.deepEqual([v.verified, v.reason], [false, 'owner not joined']);
 		assert.ok(!existsSync(requestPath), 'no request was written');
+	});
+
+	it('the primary connection changes mid-session: a room id with no server is asked again, of the one serving it now', async () => {
+		const room = `!${'A'.repeat(43)}`;
+		const bare = voiceRoomCheckKey(room), request = join(VOICE_ROOM_CHECK_DIR, `${bare}.request.json`);
+		let primary = 'alpha';
+		const answered: string[] = [];
+		// The two bridges: only the primary's answers, and only alpha can read the room.
+		const bridges = setInterval(() => {
+			if (!existsSync(request)) return;
+			answered.push(primary);
+			const verified = primary === 'alpha';
+			writeFileSync(join(VOICE_ROOM_CHECK_DIR, `${bare}.verdict.json`), JSON.stringify({ room_id: room, verified, reason: verified ? 'agent and owner joined' : 'members unreadable', checked_at: Date.now() / 1000 }));
+			rmSync(request, { force: true });
+		}, 10);
+		try {
+			setVoiceRoomVerifier(null);
+			const session = createRoomBinding({ set: () => {} });
+			const frame = { type: 'session.context', version: 1, room_id: room, surface: 'room' };
+			assert.equal((await session.bind(frame))?.change, 'entered');
+			assert.equal(await roomOrigin({ id: room }).verify!(), true);
+			primary = 'beta';
+			assert.equal(readVoiceRoomVerdict(room)?.verified, true, 'alpha\'s yes is still fresh on disk');
+			assert.equal(await roomOrigin({ id: room }).verify!(), false, 'a result is not sent to the room on alpha\'s word');
+			assert.deepEqual((await session.bind(frame))?.refused, { id: room, reason: 'members unreadable' });
+			assert.equal(session.current(), null);
+			assert.deepEqual(answered, ['alpha', 'alpha', 'beta', 'beta']);
+		} finally {
+			clearInterval(bridges);
+		}
 	});
 });
 

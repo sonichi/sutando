@@ -61,6 +61,13 @@ PANE_LOGGED_OUT = "logged-out"
 # An ended turn at an empty composer whose background agents or shells still run: not idle, not frozen.
 PANE_BACKGROUND = "background"
 _HUMAN_PANES = (PANE_GATE, PANE_LIMIT)
+# An idle seat owing work and the same seat beside unmoved background work are one episode: one clock, one card.
+_ONE_EPISODE = {"background": "undelivered", CARD_BACKGROUND: CARD_UNDELIVERED}
+
+
+def same_episode(a: str | None, b: str | None) -> bool:
+    """Two wedge kinds, or two of their cards, that one episode spans."""
+    return _ONE_EPISODE.get(a, a) == _ONE_EPISODE.get(b, b)
 
 
 @dataclass(frozen=True)
@@ -112,6 +119,8 @@ class WorkerEvidence:
     # The kind this tick's wedge reads as; `wedge_escalated` is about this kind only.
     wedge_kind: str | None = None
     last_pane_id: str | None = None
+    # The last background frame since the seat last left idle-or-background, across any idle ticks between.
+    last_background_id: str | None = None
     limit_next_at: float | None = None
     limit_attempts: int = 0
     limit_exhausted: bool = False
@@ -214,24 +223,30 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     timing question a sustain could answer. No wedge kind restarts a session.
     The one decision is per (episode, kind): a pane that moves from one wedge
     straight into another is owed the new kind's decision, since the card already
-    up names a condition the pane no longer shows."""
+    up names a condition the pane no longer shows. Idle and background, both owing, are one kind here."""
     if ev.wedge_kind == "human" and (
             obs.session_alive is not True or obs.pane in (None, PANE_UNKNOWN)
             or (obs.pane in _HUMAN_PANES and obs.work_outstanding is None)):
         return ev, NOTHING
     kind = _wedge_kind(obs, ev)
-    moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
-    ev = replace(ev, last_pane_id=obs.pane_id)
-    if kind is None or (kind == "background" and moved):
-        # Background rows that moved (clocks aside) are progress: the episode and any card it raised end.
+    if kind == "background" and ev.last_background_id:
+        progressed = bool(obs.pane_id and obs.pane_id != ev.last_background_id)
+    else:
+        moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
+        progressed = kind == "background" and moved and ev.wedge_kind != "undelivered"
+    ev = replace(ev, last_pane_id=obs.pane_id, last_background_id=(
+        obs.pane_id if kind == "background" else ev.last_background_id if kind == "undelivered" else None))
+    if kind is None or progressed:
+        # Background rows that moved since the last background read (clocks aside), idle ticks between or not,
+        # are progress: the episode and any card it raised end. Background work appearing beside an idle prompt is not.
         return _cleared_wedge(ev), NOTHING
     # A legacy acknowledgment cannot prove a login card exists; other kinds
     # retain their existing compatibility behavior.
-    if ev.wedge_escalated and (ev.wedge_kind not in (None, kind)
+    if ev.wedge_escalated and ((ev.wedge_kind is not None and not same_episode(ev.wedge_kind, kind))
                               or (ev.wedge_kind is None and kind == "login")):
         ev = replace(ev, wedge_escalated=False)
-    if kind in ("undelivered", "background") and ev.wedge_kind != kind:
-        # Its threshold is time spent idle (or listing background work) and owing, not time since an earlier wedge began.
+    if kind in ("undelivered", "background") and not same_episode(ev.wedge_kind, kind):
+        # Its clock starts when the seat first read idle or background and owing, not when an earlier wedge began.
         ev = replace(ev, wedge_first_detected_at=None, wedge_consecutive=0)
     ev = replace(
         ev,
@@ -346,7 +361,7 @@ def evaluate(state: SupervisionState, observations: dict[str, Observation], now:
             # undelivered episode ends: a pause is not time a delivery was refused.
             ev = workers.get(worker_id)
             if ev is not None and ev.wedge_kind in ("undelivered", "background"):
-                workers[worker_id] = _cleared_wedge(ev)
+                workers[worker_id] = replace(_cleared_wedge(ev), last_background_id=None)
             decisions[worker_id] = NOTHING
             continue
 

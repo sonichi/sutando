@@ -60,7 +60,7 @@ class SubscribeTests(_EnvCase):
         with mock.patch.object(ev, "http_json", side_effect=_http_error(403, GRANT_403)):
             res = ev.subscribe(ROOM, ["message.created"], agent_mxid=AGENT, gate=None)
         self.assertFalse(res["ok"])
-        self.assertIn("not a joined member", res["reason"])
+        self.assertIn("refused (403)", res["reason"])
         self.assertIn("platform grant events.subscribe missing", res["reason"])
 
     def test_401_keeps_the_token_diagnosis_in_front(self):
@@ -73,7 +73,7 @@ class SubscribeTests(_EnvCase):
     def test_bodiless_403_is_the_plain_status_text(self):
         with mock.patch.object(ev, "http_json", side_effect=_http_error(403, b"")):
             res = ev.subscribe(ROOM, ["message.created"], agent_mxid=AGENT, gate=None)
-        self.assertEqual(res["reason"], "denied — agent not a joined member (403)")
+        self.assertEqual(res["reason"], "refused (403); the server gave no reason")
 
 
 class PullTests(_EnvCase):
@@ -82,7 +82,7 @@ class PullTests(_EnvCase):
             res = ev.pull(cursor=5)
         self.assertFalse(res["ok"])
         self.assertEqual(res["cursor"], 5)
-        self.assertIn("not a joined member", res["reason"])
+        self.assertIn("refused (403)", res["reason"])
         self.assertIn("platform grant events.subscribe missing", res["reason"])
 
     def test_non_auth_status_uses_the_servers_text(self):
@@ -97,7 +97,7 @@ class StreamTests(_EnvCase):
         with mock.patch.object(ev, "_open_stream", side_effect=_http_error(403, GRANT_403)):
             with self.assertRaises(RuntimeError) as cm:
                 ev.stream(on_event=lambda c, e: None)
-        self.assertIn("not a joined member", str(cm.exception))
+        self.assertIn("refused (403)", str(cm.exception))
         self.assertIn("platform grant events.subscribe missing", str(cm.exception))
 
     def test_transient_status_is_still_a_disconnect(self):

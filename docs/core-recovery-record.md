@@ -47,6 +47,26 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 
 `offline` is never written: the server derives it from missing heartbeats.
 
+### `reason`
+
+`reason` says which prompt blocks the core. It is optional and has one value:
+
+| `reason` | When |
+|---|---|
+| `session-account` | the monitor reads Claude Code's "This session belongs to another account" screen |
+
+A record with a `reason` needs the owner: a reader that knows the field must not show it as
+working, whatever it does with `state`. `state` is unchanged (`blocked_prompt`, or
+`paused_limit` / `out_of_credits` while a limit is also in force), because a server drops a whole
+record whose `state` it does not know. A reader that does not know `reason` ignores it, so on an
+older server this screen reads as any other blocked prompt. `reason` is taken from the current
+screen on every tick and never carried over, so the first record after the screen goes has none;
+`since` and `incident` still follow `state`, not `reason`. A Codex core never carries it. A
+worker seat or an extra agent lane sends no recovery record, so this does not cover them.
+
+The writer and the reader both drop a `reason` on any other `state`, or on a Codex record, and
+keep the rest of the record.
+
 - `since` stands while the state does and the last record is fresh (at most 5 minutes old);
   `incident` is always derived from the state and `since` (a limit pause: from its hold), never
   copied from a stored record, so a pause stays one incident across monitor restarts.
@@ -79,6 +99,12 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 
 An unknown runtime gets `restart_core` and `escape_prompt` only.
 
+A blocked prompt that is Claude Code's "This session belongs to another account" screen (gate
+`session-account`) is never offered `escape_prompt`: Escape on that screen exits the CLI. The
+executor also refuses `escape_prompt`, and a worker's Retry now sends no Escape, while that screen
+shows. Its card's buttons, `continue_account`, `continue_account_always` and `leave_account`, are card-only
+verbs (`CARD_ONLY_ACTIONS`), never published in the record.
+
 ## On the heartbeat
 
 The gateway bridge sends the record as `health.recovery` with the `core_recovery.v1`
@@ -109,6 +135,7 @@ the recovery actions for its state, picked by `recovery_actions.card_controls`:
 | Limit menu (`/rate-limit-options`) | every choice the menu shows, in its own words, but a purchase or a model switch (keystrokes), Refresh options; the core also gets Restart core |
 | Paused by the relaunch hold | Retry now, Switch to <model>, Switch runtime, Refresh options |
 | Other blocked prompt (core) | Refresh options, Restart core |
+| "This session belongs to another account" (core or worker seat) | Continue, and don't ask again (the same verified answer the monitor gives, for exactly the account and organisation the card names, `delivery.session_account_gate`, choosing the screen's "don't ask again" row where it is drawn and the account has no organisation, else the copy row, whose screen names the organisation; the owner's consent for that pair is kept for every session on this computer), Continue this once (the copy row), Leave it (nothing pressed); never Escape, which exits the CLI on that screen |
 | Crash loop (`core_crash_loop`) | the core: Restart core; a stopped service: none (only an app restart clears it) |
 
 No card offers a purchase or an account change: a step-up id (`buy_credits`, `add_account`,
@@ -133,9 +160,15 @@ menu: if the screen changed since the tap, nothing is typed. The record publishe
 `switch_models` (keys), `model_labels` and `menu` (the runtime's words, at most 8, never a
 purchase).
 
-A worker seat's limit card is never offered or run a model switch: its model is switched from its
-own model card (Change on its Model row in its profile). The card, the notice and the
-reply point there in one sentence (`hitl.recovery.SEAT_MODEL_SWITCH`). Codex rows are shown but not switchable yet.
+A Claude pool worker's limit card offers the same rows, less the model that worker runs. A tap
+switches it in place with `scripts/switch-model.sh <model> --confirm --target worker --shared-folder`,
+as its own model card does: the core starts on its own pick, so its model does not change. The CLI
+takes no `/model` under its limit menu, so a worker's menu is dismissed first with one Escape (never
+on the session-account screen), and the switch runs only once the menu is gone. A wait-for-the-reset
+banner still up after the switch gets one Escape too, and `continue` follows once the worker is idle, unless it was already
+working again when the tap ran. With no list read yet, the card points to Change on the Model row in its
+profile (`hitl.recovery.SEAT_MODEL_SWITCH`), as the text notice and its reply do. Codex rows are shown
+but not switchable yet.
 
 A tap goes through the HITL reply handler (owner only, the card's own room, revision and guard)
 to `state/recovery/actions/<hitl_id>.json`. The monitor watching that card's session runs it
@@ -180,15 +213,20 @@ folder's sign-in has switched, and no continue was sent for that switch yet
 (`core_limit_hold.claim_account_continue`, `state/core-account-continue.json`, claimed before the
 send and given back when the send fails). Each change of a folder's sign-in is one switch (`core_limit_hold.observe_switch`: `state/core-signin-switches.json`, a number per folder, bumped by every monitor tick and pool pass that reads the folder's account differing from the last one seen; a folder first seen on another account than the session launched on counts as switched). The core is judged by the switch, never by its launch record, which an in-place switch does not change, so a switch back to the launch account (A→B→A) and a repeat (A→B→A→B) each count. A stopped session is owed one `continue` per switch: on the CLI's stopped-continue line always, on the wait banner alone only within `SWITCH_FRESH_S` (30 minutes) of the switch. After typing the line the sender reads the pane once more and presses
 Enter only onto exactly that line on a pane that still waits on the limit or shows the stopped line
-(else exit 9, "typed, not sent"); any failure after the line was typed is exit 125. When typing the
-line itself fails (exit 1 or 125), the sender re-reads the composer (bounded) and backspaces what is
+(else exit 9, "typed, not sent"). Before it types and before each Enter it asks one question of one fresh screen
+(`pane_gate.may_key`): the composer holds exactly what it must, the pane still waits, the cursor is in the box, and only
+rows Claude Code is known to draw stand below it (`pane_gate.unknown_below`: status and mode line, helper list, a limit it waits out; exit 11
+before typing, naming the first other row), so a dialog nobody has seen yet is never answered. Any failure after the line was typed is exit 125. When typing the
+line itself may have gone or not (exit 125; exit 1 of the fenced write is that nothing went), the sender re-reads the composer (bounded) and backspaces what is
 there only if the composer was empty before, now holds nothing but a prefix of the line, and is still
-in focus (the same pane, out of copy mode, nothing new below the prompt, the cursor on the prompt
-row, re-checked by tmux as the keys go); otherwise the draft is left, and a mode is never left for it. The exit is unchanged. The claim and its settling
+in focus (the same pane, out of copy mode, no dialog or picker below the prompt, whatever its clocks and counters
+say, the cursor where it was read, re-checked by tmux as the keys go); otherwise the draft is left, and a mode is never left for it. The exit is unchanged. A line
+that stands there later is taken out only while it is there whole: a beginning of it is a person's. The claim and its settling
 run under one lock, so overlapping monitors claim a switch once and tell the owner once, and a claim
 is made only for the folder's latest recorded switch, checked under the switch record's lock. Only an exit the
-sender gives before typing anything (2 to 8) gives the claim back (`pane_gate.send_verdict`); every
-other outcome, an undocumented exit included, keeps its claim as `unknown`, is never typed again, and
+sender gives before typing anything (2 to 8, and 11) gives the claim back (`pane_gate.send_verdict`); every
+other outcome, an undocumented exit included, keeps its claim as `unknown`, is typed once more at most (20 seconds
+later, while the core still stands there at an empty composer), and
 tells the owner once in the DM that it couldn't confirm the core received `continue` and to send
 the core a message if it still shows its limit. Only a confirmed send is reported as answered.
 The limit menu takes no typed line, so a core on it is left to its usage-limit card. The core is never restarted for it. With a
@@ -210,6 +248,16 @@ the card. The reply handler records the revision the accepted tap answered
 hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
 (one made before the card last asked again, or one that is not the tap the card is running) is
 never run and never changes the card or its receipt; it adds one `stale` audit line.
+
+**Words typed with a tap.** The monitor reads the button only, so words the owner types with a tap
+on a card about a session (`<label>: <words>`, or the client's `answer`) go on to the core as his
+message, after the same owner, tier and room checks, naming the card, the button and the session
+(`hitl.replies.owed_words`, `last_words`). The button runs as usual. On the core's own card the
+message waits in the task queue the core reads when it is back, like any message sent meanwhile. The
+card keeps the ids of the taps whose words it took (`words_from`), so a tap served again neither
+presses the button nor asks a second time; only a hand-off the bridge stopped before writing is
+written again, and the monitor runs one tap once. If the card had changed, the words still arrive and say
+that the button did nothing.
 
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
 card revision the tap answered, written in the receipt's one atomic file (left out when the
@@ -264,13 +312,13 @@ of the record the broker accepted, so a live run can see the record leave the Ma
 
 ## Contract fixtures
 
-`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,action,receipt}.json` are literal bodies, copied
+`contracts/core_recovery.v1/{heartbeat,heartbeat.codex,heartbeat.session_account,action,receipt}.json` are literal bodies, copied
 byte-identical into the backend and the clients. `receipt.json` is the receipt as first
 contracted and stays byte-identical; a reader must still accept it. `receipt.tap.json` is the
 shape written today (the same body plus `tap_revision`), and `receipt.pending.json` is a started
 detached action (plus `pending`). Both fields are optional, and a reader that does not know them
 must ignore them. The engine copy is the source of truth; the tests
-assert the writer produces both heartbeat fixtures' `health.recovery` block, the HITL wire parses
+assert the writer produces each heartbeat fixture's `health.recovery` block, the HITL wire parses
 `action.json`, and `receipt.json` uses the shared vocabulary.
 
 Show the record as it would be written now: `python3 src/core_recovery_state.py show`.

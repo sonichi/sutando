@@ -95,11 +95,15 @@ def credits_offered(pane: str = "", workspace=None) -> bool:
     return "overage" in [p.strip().lower() for p in paths.split(",")]
 
 
-def words(name: str, reset: str, why: str = "quota", credits: bool = False, note: str = "") -> str:
+def words(name: str, reset: str, why: str = "quota", credits: bool = False, note: str = "", switched: bool = False) -> str:
     if why == SIGNED_OUT:
         return "%s is signed out, so I can't answer until it's signed in again. Sign in or pick an account below." % name
     said = "%s has reached its usage limit%s, so I can't answer until then. Switch to another account to go on now." % (
         name, " (resets %s)" % reset if reset else " (it does not say when that resets)")
+    if switched:    # nobody knows yet whose limit this is
+        said = ("%s still stands at a usage limit after the account switch%s, and answers nothing until it goes on. It may be "
+                "the previous account's limit: Retry on this card makes it try again. If it is this account's, switch to "
+                "another account." % (name, " (it says: resets %s)" % reset if reset else ""))
     return said + (" " + note if note else "") + (" " + CREDITS_LINE if credits else "")
 
 
@@ -191,6 +195,7 @@ def in_force(rec: dict, now: float) -> bool:
 def _room_task(path, workspace) -> bool:
     """Whether the task at `path` was sent in a shared room by someone the core answers there: the owner
     or a collaborator. Read from its attested headers, never from its words."""
+    import agent_triggers
     import task_envelope
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -199,7 +204,7 @@ def _room_task(path, workspace) -> bool:
     h = task_envelope.attested_task_headers(text, Path(workspace)).headers
     kind = (h.get("channel_kind") or "").strip()
     answered = (h.get("access_tier") or "").strip() == "owner" or (h.get("collaborator") or "").strip().lower() == "true"
-    return bool(kind) and kind != "dm" and answered
+    return bool(kind) and kind != "dm" and answered and not agent_triggers.read_only_message(h)
 
 
 def room_tasks(workspace) -> dict:
@@ -314,11 +319,12 @@ class QuotaNotice:
 
     def _send(self, rec: dict) -> bool:
         why = rec.get("why") or "quota"
-        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")), str(rec.get("note") or ""))
+        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")), str(rec.get("note") or ""),
+                     bool(rec.get("switched")))
         return bool(self.send(text, signed_out=True) if why == SIGNED_OUT else self.send(text))
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
-            credits: bool = False, note: str = "") -> str:
+            credits: bool = False, note: str = "", switched: bool = False) -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
@@ -341,6 +347,7 @@ class QuotaNotice:
             rec["reset"] = reset[:60]
         if credits:
             rec["credits"] = True        # the account can go on with usage credits: the card says how
+        rec["switched"] = bool(switched)    # the account was just switched: the limit may still be the previous one's
         if note and why != SIGNED_OUT:
             rec["note"] = note[:NOTE_MAX]
         self.health(SIGNED_OUT if why == SIGNED_OUT else "quota", rec.get("reset_at"))

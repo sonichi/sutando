@@ -187,6 +187,7 @@ class WorkerCard(Base):
         self.assertIn("there was unsent text in this worker's input box", words)
         self.assertIn("I'm still using Fable", words)
         self.assertIn("this worker's session could not be checked", mc.outcome(self.ws, "opus", 15)[1])
+        self.assertIn("a question or a menu is open on this worker's screen", mc.outcome(self.ws, "opus", 19)[1])
 
     def test_settle_for_a_worker_tells_it_in_the_workers_dm(self):
         rc, out = self.tap("sonnet")

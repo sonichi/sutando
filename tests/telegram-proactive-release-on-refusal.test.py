@@ -130,7 +130,7 @@ def main() -> int:
     name = "proactive-tg-refusal.txt"
     body = "a proactive message telegram refuses"
     (results / name).write_text(body)
-    seen = _run_one_drain(mod, results, {"ok": False, "text_chunks": 1, "files_sent": 0})
+    seen = _run_one_drain(mod, results, {"ok": False, "text_chunks": 0, "files_sent": 0, "fate": mod.Fate.REFUSED})
 
     check("the refused send was attempted", seen["n"] > 0, "drain never called send_reply")
     txt = results / name

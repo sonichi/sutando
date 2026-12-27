@@ -26,10 +26,10 @@ case " $* " in *" capture-pane "*)
   [ -z "${TMUX_HOLD_AT_CAPTURE:-}" ] || : > "$TMUX_HOLD_AT_CAPTURE"
   [ -z "${TMUX_HOLD_AFTER_MODEL:-}" ] || ! grep -q -- " Enter$" "$TMUX_LOG" || : > "$TMUX_HOLD_AFTER_MODEL"
   # State-driven pane: one acceptance line per /model sent; in TMUX_DIALOG mode the
-  # newest send shows the confirm dialog until a SECOND Enter lands.
+  # newest send shows the confirm dialog from its Enter until a SECOND one lands.
   M=$(grep -c -- "-l /model" "$TMUX_LOG"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
   k=$M; dlg=""
-  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -le "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to X\n     2. No, go back\n"; fi
+  if [ -n "${TMUX_DIALOG:-}" ] && [ "$M" -gt 0 ] && [ "$E" -eq "$M" ]; then k=$((M-1)); dlg="   ❯ 1. Yes, switch to $(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')\n     2. No, go back\n"; fi
   [ -n "${TMUX_NO_ACCEPT:-}" ] && { k=0; dlg=""; }
   # Render what the real CLI prints for each ACCEPTED send (display name, not id);
   # TMUX_ACCEPT_AS forces a different model's line; TMUX_PERSIST_SETTINGS mimics the CLI saving the pick.
@@ -41,7 +41,17 @@ case " $* " in *" capture-pane "*)
     acc="$acc  ⎿  Set model to $name and saved as your default\n"
     [ -n "${TMUX_PERSIST_SETTINGS:-}" ] && printf '{"model":"%s"}\n' "${TMUX_ACCEPT_AS:-$sent}" > "$TMUX_PERSIST_SETTINGS"
   done
-  printf '%b' "$acc$dlg${TMUX_PANE_TEXT:-────\n❯ \n────\n}";; esac
+  # The question takes the place of the input box, as Claude Code draws it.
+  text="$acc${dlg:-${TMUX_PANE_TEXT:-────\n❯ \n────\n}}"
+  # A look of the sender's: the line stands in the box until its Enter, and the pane, its process and its cursor lead the screen.
+  case " $* " in *" display-message "*)
+    typed="$(awk '/ Enter *$/{t=""} / -l /{t=$0; sub(/.* -l /, "", t)} END{print t}' "$TMUX_LOG")"
+    [ -z "$typed" ] || [ -z "${TMUX_BLIND_ONCE_TYPED:-}" ] || exit 1
+    [ -z "$typed" ] || { text="${text/❯ \\n/❯ $typed\\n}"; text="${text/❯\\xc2\\xa0\\n/❯ $typed\\n}"; }
+    off=0; [ "$n" -lt "${TMUX_MOVED_FROM_N:-99999}" ] || off=9      # from the Nth look on its cursor stands elsewhere
+    printf '%%1 4242 5 %s 0\n' "$(( off + $(printf '%b' "$text" | grep -n '^❯' | tail -1 | cut -d: -f1) - 1 ))";; esac
+  printf '%b' "$text";; esac
+case " $* " in *" capture-pane "*) ;; *" display-message "*"#{pane_id}"*) echo %1; exit 0;; esac
 case " $* " in *" send-keys "*" Escape "*) [ -n "${TMUX_HANG_ESCAPE:-}" ] && exec sleep 60;; esac
 case " $* " in *" send-keys "*" Enter ") [ -n "${TMUX_HANG_ENTER:-}" ] && exec sleep 60;; esac
 exit 0
@@ -131,8 +141,8 @@ rc=$(run claude-opus-5-1); R=$(python3 -c "import json;print(json.load(open('$T/
 [ "$rc" = 0 ] && [ "$R" = "claude-opus-5-1" ] && ok "31 ...and the exact version is accepted (Opus 5.1)" || fail "31" "rc=$rc R=$R $(cat "$T/err")"
 rc=$(TMUX_ACCEPT_AS=claude-opus-5-1 run opus); [ "$rc" = 0 ] && ok "32 an alias (opus) accepts whichever version the CLI chose" || fail "32 alias" "rc=$rc $(cat "$T/err")"
 rm -f "$T/state/model-switch.json" "$T/tmux.log.caps"
-# capture order in a run: sender dry-run x2, BASELINE (3rd), sender send — fail the 3rd
-rc=$(TMUX_FAIL_CAPTURE_N=3 run sonnet); [ "$rc" = 7 ] && ! grep -q -- "-l /model" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] && grep -q "could not read the core pane" "$T/err" \
+# capture order in a run: the dry run (three, its look the last), BASELINE (4th), the send -- fail the 4th
+rc=$(TMUX_FAIL_CAPTURE_N=4 run sonnet); [ "$rc" = 7 ] && ! grep -q -- "-l /model" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] && grep -q "could not read the core pane" "$T/err" \
   && ok "33 the baseline capture fails: refuse BEFORE sending, nothing recorded (a blind pane is not a zero)" || fail "33 blind baseline" "rc=$rc $(cat "$T/err")"
 rm -f "$T/tmux.log.caps"
 # The capture counter must reset per run: run() truncates the log, so reset the counter with it.
@@ -159,7 +169,7 @@ rc=$(SUTANDO_TMUX_SOCKET="$T/escape.sock" TMUX_DIALOG=1 TMUX_HANG_ESCAPE=1 run o
 [ "$rc" = 8 ] && [ -e "$GREC" ] && closed 5 && [ ! -e "$T/state/model-switch.json" ] && grep -q 'cancel failed (rc=125)' "$T/err" && ! grep -q 'Dialog cancelled' "$T/err" \
   && ok "41 Escape timeout: failed cancellation keeps attribution with a closed claim window" || fail "41" "rc=$rc $(cat "$T/err")"
 : > "$TMUX_LOG"
-TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --cancel > "$T/out" 2> "$T/err"; rc=$?
+TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --model opus --cancel > "$T/out" 2> "$T/err"; rc=$?
 [ "$rc" = 125 ] && ! grep -q CANCELLED "$T/out" && ! grep -q "send-keys" "$TMUX_LOG" && ok "42 pane observer refuses cancellation on the retained uncertainty lock" || fail "42" "rc=$rc $(cat "$T/out")"
 rm -f "$GREC"; rc=$(SUTANDO_TMUX_SOCKET="$T/enter.sock" TMUX_HANG_ENTER=1 run haiku)
 [ "$rc" = 7 ] && [ -e "$GREC" ] && closed 5 && grep -q 'may have applied (rc=125)' "$T/err" && [ ! -e "$T/state/model-switch.json" ] \
@@ -181,12 +191,12 @@ rm -f "$GREC"; rc=$(SUTANDO_TMUX_SOCKET="$T/confirm124.sock" TMUX_DIALOG=1 TMUX_
 [ "$rc" = 8 ] && [ -e "$GREC" ] && closed 5 && grep -q 'confirming Enter was not sent (rc=124)' "$T/err" && ! grep -q 'confirmed the dialog' "$T/err" && [ ! -e "$T/state/model-switch.json" ] \
   && ok "48 a revoked confirming Enter is not reported as a confirmation" || fail "48" "rc=$rc $(cat "$T/err")"
 OBSV="$HERE/skills/model-switch/scripts/pane-observe.sh"
-: > "$TMUX_LOG"; bash "$OBSV" sutando-core --socket "$T/confirm125.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
+: > "$TMUX_LOG"; TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' bash "$OBSV" sutando-core --socket "$T/confirm125.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
 [ "$rc" = 125 ] && [ ! -s "$T/out" ] && ! grep -q send-keys "$TMUX_LOG" && ok "49 the observer's Enter on a fenced socket returns 125, not TIMEOUT" || fail "49" "rc=$rc $(cat "$T/out")"
 python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import tmux_pane_keys; tmux_pane_keys.prepare_guard(sys.argv[2])" "$HERE/src" "$T/busy.sock"
 python3 -c "import sys,time; sys.path.insert(0, sys.argv[1]); from file_lock import lock_fd; f=open(sys.argv[2],'ab'); lock_fd(f.fileno()); print('held', flush=True); time.sleep(30)" "$HERE/src" "$T/busy.sock.pane-keys-lock/mutex" > "$T/held" & HOLDER=$!
 for _ in $(seq 50); do grep -q held "$T/held" && break; sleep 0.1; done
-: > "$TMUX_LOG"; bash "$OBSV" sutando-core --socket "$T/busy.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
+: > "$TMUX_LOG"; TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' bash "$OBSV" sutando-core --socket "$T/busy.sock" --model opus --wait --timeout 1 --answer-enter > "$T/out" 2> "$T/err"; rc=$?
 kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
 [ "$rc" = 75 ] && [ ! -s "$T/out" ] && ! grep -q send-keys "$TMUX_LOG" && ok "50 the observer's Enter while another sender holds the lock returns 75, not TIMEOUT" || fail "50" "rc=$rc $(cat "$T/out")"
 
@@ -239,10 +249,10 @@ rc=$(LAUNCH_HOLD=1 TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/laun
 [ "$rc" = 10 ] && grep -q "usage limit on claude-sonnet-5" "$T/err" && ok "56 a launch the gate still holds is reported (rc=10, with its reason), not as started" || fail "56" "rc=$rc $(cat "$T/err")"
 printf '{"model":"opus"}\n' > "$T/cfg/settings.json"; rm -f "$LCALLS" "$T/state/core-limit-hold.json"
 rc=$(TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/launcher.sh"); R=$(python3 -c "import json;print(json.load(open('$T/cfg/settings.json'))['model'])")
-[ "$rc" = 5 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "57 no hold: a down core is not started and its settings are untouched (rc=5 as before)" || fail "57" "rc=$rc R=$R"
+[ "$rc" = 7 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "57 no hold: a down core is not started and its settings are untouched (rc=7: no input box is seen)" || fail "57" "rc=$rc R=$R"
 hold; rm -f "$LCALLS"
 rc=$(PGREP_CORE=1 TMUX_PANE_TEXT="$GW" run sonnet --confirm --launcher "$T/launcher.sh"); R=$(python3 -c "import json;print(json.load(open('$T/cfg/settings.json'))['model'])")
-[ "$rc" = 5 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "58 held but a core process runs: no settings write, no launch" || fail "58" "rc=$rc R=$R"
+[ "$rc" = 7 ] && [ "$R" = opus ] && [ ! -e "$LCALLS" ] && ok "58 held but a core process runs: no settings write, no launch" || fail "58" "rc=$rc R=$R"
 rm -f "$T/state/core-limit-hold.json"
 
 # --- a sibling session's core (`<session>-worker`) is not this session's, in either name form
@@ -290,5 +300,55 @@ rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" TMUX_HOLD_AFTER_MODEL="$T/hold" TMUX_DIAL
 rm -f "$T/hold" "$T/state/model-switch.json"
 rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" run opus); [ "$rc" = 0 ] && grep -q -- "-l /model opus" "$TMUX_LOG" \
   && ok "70 with the hold named but not set the switch runs as before" || fail "70" "rc=$rc $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+# --- Claude Code echoes an id it does not know as it was typed, with no display name
+UNKNOWN="claude-opus-5-6 and saved as your default for new sessions\n     Claude Code doesn't recognize the model \"claude-opus-5-6\", so it assumes a context window of 1m tokens"
+rc=$(TMUX_ACCEPT_NAME="$UNKNOWN" run claude-opus-5-6); R=$(python3 -c "import json;print(json.load(open('$T/state/model-switch.json'))['model'])" 2>/dev/null)
+[ "$rc" = 0 ] && [ "$R" = "claude-opus-5-6" ] && ok "71 an id the CLI does not know, echoed as typed, is accepted" || fail "71" "rc=$rc R=$R $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+rc=$(TMUX_ACCEPT_NAME="claude-opus-5-65" run claude-opus-5-6 --accept-timeout 1); [ "$rc" = 8 ] && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "72 a longer id's line is not this one's: exit 8, NO record" || fail "72" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 70 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- Claude Code says the model cannot be used: exit 16 with its words, NO record; an older answer for another model is not one
+GONE="❯ /model haiku\n  ⎿  Model 'haiku' is not available for your account.\n────\n❯ \n────\n"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run haiku --accept-timeout 1); [ "$rc" = 16 ] && [ ! -e "$T/state/model-switch.json" ] && grep -q "cannot use 'haiku' here: Model 'haiku' is not available for your account" "$T/err" \
+  && ok "73 a model this account cannot use: exit 16 with the CLI's words, NO record" || fail "73" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run opus --accept-timeout 1); [ "$rc" = 8 ] && ok "74 ...and another model's answer says nothing about this one: exit 8" || fail "74" "rc=$rc $(cat "$T/err")"
+C="$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
+[ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list, or the manifest's" || fail "75" "'$C' '$D'"
+
+rc=$(TMUX_BLIND_ONCE_TYPED=1 run haiku); [ "$rc" = 7 ] && grep -q -- "-l /model haiku" "$TMUX_LOG" && ! grep -q -- " Enter$" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "75b the line is typed, and the look before its Enter is not answered: no Enter, NO record" || fail "75b" "rc=$rc $(cat "$T/err")"
+# --- --tell-unsent: 17 only while nothing of the switch was typed
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus --tell-unsent); [ "$rc" = 17 ] && ! grep -q send-keys "$TMUX_LOG" && ok "76 --tell-unsent: a pane that could not be read before the send: exit 17, nothing typed" || fail "76" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus); [ "$rc" = 7 ] && ok "77 ...and without it the exit is 7 as before" || fail "77" "rc=$rc"
+rc=$(TMUX_MOVED_FROM_N=5 run opus --tell-unsent); [ "$rc" = 17 ] && grep -q "send failed" "$T/err" && ! grep -q send-keys "$TMUX_LOG" && ok "77b the pane changes after the first check, before the first key: exit 17, nothing typed" || fail "77b" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "78 a switch typed and not accepted keeps its exit" || fail "78" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
+rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_PANE_TEXT='────\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend\n' run opus --tell-unsent); [ "$rc" = 19 ] && ! grep -q send-keys "$TMUX_LOG" && grep -q "question or a menu" "$T/err" && ok "80b a question on the screen: exit 19, never told as unsent text, nothing typed into it" || fail "80b" "rc=$rc $(cat "$T/err")"
+
+# --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
+O=""; for v in off on 0; do O="$O$(SUTANDO_TEST_MODE=1 MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done; want="off on off "
+[ -e "$HERE/.env" ] || { O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT=off "$HERE/scripts/switch-model.sh" --auto-on-limit-owner)"; want="${want}unset"; }
+[ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
+
+# --- --expect-account: a switch for one account's limit is not made on another; asked again right before each key
+mkdir -p "$T/claude"; signed(){ printf '{"oauthAccount":{"accountUuid":"u-%s","emailAddress":"%s@example.test","organizationUuid":"o-%s"}}' "$1" "$1" "$1" > "$T/claude/.claude.json"; }
+export CLAUDE_CONFIG_DIR="$T/claude"; signed a
+A="$(python3 "$HERE/src/core_limit_hold.py" signed-in --workspace "$T")"
+rm -f "$T/state/model-switch.json"
+rc=$(run opus --tell-unsent --expect-account "$A"); [ "$rc" = 0 ] && [ -e "$T/state/model-switch.json" ] && ok "82 the account it was asked for: switched as ever" || fail "82" "rc=$rc A=$A $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+for now in b none; do
+  if [ "$now" = none ]; then rm -f "$T/claude/.claude.json"; else signed "$now"; fi
+  rc=$(run opus --tell-unsent --expect-account "$A"); [ "$rc" = 18 ] && ! grep -q "send-keys" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] \
+    && ok "83 signed in to another account, or unreadable ($now): exit 18, no key, NO record" || fail "83 $now" "rc=$rc $(cat "$T/err")"
+done
+rc=$(run opus); [ "$rc" = 0 ] && ok "84 a switch by hand asks for no account" || fail "84" "rc=$rc $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"; signed a
+rc=$(TMUX_DIALOG=1 TMUX_HOLD_AFTER_MODEL="$T/claude/.claude.json" run opus --confirm --expect-account "$A"); E=$(grep -c -- " Enter$" "$TMUX_LOG")
+[ "$rc" = 18 ] && [ "$E" = 1 ] && grep -q "Escape" "$TMUX_LOG" && [ ! -e "$T/state/model-switch.json" ] && ok "85 it changes while Claude Code asks to confirm: its question is closed, not confirmed" || fail "85" "rc=$rc E=$E $(cat "$T/err")"
+unset CLAUDE_CONFIG_DIR
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 86 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

@@ -51,16 +51,15 @@ for n in ("slow_delivery", "user_idle", "empty_result"):
 check(rr.is_fallback_trigger("some_unknown_reason") is False, "unknown reason → False (fail-safe)")
 check(rr.is_fallback_trigger("") is False, "empty reason → False")
 
-# ── §9.3 delivery_failure_notice ─────────────────────────────────────────────
-f = rr.DeliveryFailure(task_id="task-abc", tier="owner", surface="discord", error="403 Forbidden")
-note = rr.delivery_failure_notice(f)
-for token in ("task-abc", "owner", "discord", "403 Forbidden"):
-    check(token in note, f"failure notice names {token!r}")
-check("did not see this" in note, "failure notice is loud (names the miss)")
+# ── §9.3 delivery_failure_record ─────────────────────────────────────────────
+f = rr.DeliveryFailure(task_id="task-abc", tier="owner", surface="discord", error="403 Forbidden\nmore")
+check(rr.delivery_failure_record(f) == "delivery failed: task=task-abc tier=owner surface=discord error=403 Forbidden more",
+      "the log line names task, tier, surface and error, on one line")
+check(not hasattr(rr, "delivery_failure_notice"), "none of it is worded for a chat")
 
 # unknown tier renders as 'unknown', not empty
 f2 = rr.DeliveryFailure(task_id="task-x", tier="", surface="slack", error="timeout")
-check("unknown" in rr.delivery_failure_notice(f2), "empty tier → 'unknown'")
+check("tier=unknown" in rr.delivery_failure_record(f2), "empty tier → 'unknown'")
 
 # frozen dataclass (facts are immutable once captured)
 try:

@@ -366,16 +366,21 @@ TEND_LANES = r"""
 set -euo pipefail
 REPO="$1"; WORKSPACE="$2"; CALLS="$3"; NOW=1000
 date() { echo "$NOW"; }
-python3() { echo "$*" >> "$CALLS"; sleep 1; return 3; }
+# A pass runs until it is let go, however slow the computer; `until_it` waits for a state, and gives up after 20 s.
+python3() { echo "$*" >> "$CALLS"; while [ ! -e "$CALLS.go" ]; do sleep 0.05; done; return 3; }
+trap 'touch "$CALLS.go"' EXIT
+until_it() { local end=$((SECONDS + 20)); until "$@"; do [ "$SECONDS" -lt "$end" ] || { echo "never: $*"; exit 1; }; sleep 0.05; done; }
+passes() { [ "$(calls)" = "$1" ]; }
+over() { ! kill -0 "$LANES_PID" 2>/dev/null; }
 calls() { wc -l < "$CALLS" | tr -d ' '; }
 %s
-tend_lanes; first="$LANES_PID"
+tend_lanes; first="$LANES_PID"; until_it passes 1
 NOW=1005; tend_lanes
 [ "$LANES_PID" = "$first" ] && [ "$(calls)" = 1 ] || { echo "a second pass started beside a live one"; exit 1; }
-sleep 1.5
+touch "$CALLS.go"; until_it over
 NOW=1029; tend_lanes
 [ -z "$LANES_PID" ] && [ "$(calls)" = 1 ] || { echo "a pass started before it was due"; exit 1; }
-NOW=1030; tend_lanes
+NOW=1030; tend_lanes; until_it passes 2
 [ -n "$LANES_PID" ] && [ "$(calls)" = 2 ] || { echo "no pass after a failed one"; exit 1; }
 wait "$LANES_PID" || true
 echo tended

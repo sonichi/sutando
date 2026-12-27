@@ -78,6 +78,7 @@ setup_test() {
   TEST_TMP="$(mktemp -d -t sutando-shell-setup-test.XXXXXX)"
   export HOME="$TEST_TMP/home"
   export SUTANDO_WORKSPACE="$TEST_TMP/workspace"
+  export SUTANDO_TEST_MODE=1  # without it SUTANDO_WORKSPACE is ignored
   export SHELL="/bin/zsh"  # force zsh path so $HOME/.zshrc is the target rc
   mkdir -p "$HOME" "$SUTANDO_WORKSPACE/state"
   touch "$HOME/.zshrc"
@@ -86,7 +87,7 @@ setup_test() {
 
 teardown_test() {
   [ -n "${TEST_TMP:-}" ] && rm -rf "$TEST_TMP" || true
-  unset HOME SUTANDO_WORKSPACE SHELL TEST_TMP RC_FILE
+  unset HOME SUTANDO_WORKSPACE SUTANDO_TEST_MODE SHELL TEST_TMP RC_FILE
 }
 
 run_test() {
@@ -253,12 +254,12 @@ test_migrate_copies_state() {
   #   (c) sibling-prefix whose decoded path doesn't exist  → should NOT migrate
   #   (d) totally unrelated project                        → should NOT migrate
   #
-  # `workspace` is a real subdir of this repo (the M0 default), so the
-  # decoded path /<repo>/workspace exists → (b) is a true subdir. `plus` is
+  # `scripts` is a real subdir of this repo, so the
+  # decoded path /<repo>/scripts exists → (b) is a true subdir. `plus` is
   # NOT a subdir of this repo, so the decoded path doesn't exist → (c) is
   # correctly recognized as a sibling repo and excluded.
   this_slug="$(printf '%s' "$REPO" | tr '/' '-')"
-  subdir_slug="${this_slug}-workspace"
+  subdir_slug="${this_slug}-scripts"
   sibling_slug="${this_slug}-plus"
   unrelated_slug="-Users-someone-elses-project"
   mkdir -p "$HOME/.claude/projects/${this_slug}"
@@ -285,7 +286,7 @@ test_migrate_copies_state() {
   [ -f "$ccd/projects/${this_slug}/session.jsonl" ] \
     || { echo "  FAIL: missing migrated session at $ccd/projects/${this_slug}/"; return 1; }
 
-  # MUST migrate: subdir variant (decoded path /<repo>/workspace exists).
+  # MUST migrate: subdir variant (decoded path /<repo>/scripts exists).
   [ -f "$ccd/projects/${subdir_slug}/session.jsonl" ] \
     || { echo "  FAIL: true subdir variant ${subdir_slug} NOT migrated (fs check broken)"; return 1; }
 
