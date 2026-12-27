@@ -282,7 +282,8 @@ def author_ids(ws: Optional[Path], pr, said: dict, head, now, write: bool) -> "t
 
 def merge_rules(context, said: dict, prs: list, now, ws, io: Readers, write: bool) -> Decision:
     """A merge card says who tried the change: a link to their message, or why nothing was tried.
-    Every pull request the card names is checked; the first that fails refuses the card."""
+    Every pull request the card names is checked; the first that fails refuses the card. An author
+    is recorded only from a card that names one pull request: the record is kept for good."""
     link, reason = said.get("tried-by", ""), said.get("not-tried")
     if reason is not None and sum(1 for w in reason.split() if any(c.isalnum() for c in w)) < REASON_WORDS:
         return _held("R10", "M16", f"`Not tried:` needs a reason of at least {REASON_WORDS} words, so the owner can "
@@ -294,11 +295,11 @@ def merge_rules(context, said: dict, prs: list, now, ws, io: Readers, write: boo
     knowns, unchecked = [], not prs
     for pr in prs:
         head = (io.pr_info(*pr) or {}).get("head")
-        known, ids = author_ids(ws, pr, said, head, now, write)
+        known, ids = author_ids(ws, pr, said, head, now, write and len(prs) == 1)
         knowns.append(known)
         if reason is not None:
             continue
-        if tried is None or not head:
+        if tried is None or not head or (known != "yes" and len(prs) > 1):
             unchecked = True
         elif known == "yes" and tried.get("sender") in ids:
             return _held("R11", "M10", f"the linked try was sent by the author of {pr[0]}#{pr[1]} or the author's "

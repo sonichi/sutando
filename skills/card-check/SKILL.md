@@ -41,8 +41,8 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
   every other card goes to the owner. Only the owner changes the list.
 - **A merge card** (`--kind merge`) without a try link is refused once, with both ways out: add
   `tried-by:` with a link, or the line `Not tried: <reason>`. A name is not a link. The first
-  merge card that names a pull request and states `pr-author:` writes the author record; with
-  none, the card must carry "Author not known."
+  merge card that names one pull request (not several) and states `pr-author:` writes the author
+  record; with none, the card must carry "Author not known."
 
 ## Still the sender's
 

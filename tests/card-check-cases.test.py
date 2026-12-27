@@ -415,20 +415,44 @@ class Cases(unittest.TestCase):
             self.held("M15", self.decide(f"{context}\nlead-asked: yesterday"))
             self.held("M2", self.decide(f"{context}\nlead-asked: 2026-03-02T17:50:00Z"))
 
+    def _record(self, link, author):
+        self.io = Stub(tried=None)
+        self.decide(f"{link}\nNot tried: no test site\npr-author: {author}", "merge")
+
     def test_a_merge_card_that_names_two_pull_requests_checks_both(self):
-        context = f"{PR}\n{PR2}\ntried-by: {TRY}\npr-author: agent-a"
-        self.io = Stub(tried={"sender": "agent-a", "text": f"tried at {HEAD[:7]}"})
-        self.assertIn("example-org/example-repo#101", self.held("M10", self.decide(context, "merge")).text)
+        self._record(PR, "agent-a")
+        self._record(PR2, "agent-c")
+        context = f"{PR}\n{PR2}\ntried-by: {TRY}\npr-author: agent-z"
+        self.io = Stub(tried={"sender": "agent-c", "text": f"tried at {HEAD[:7]}"})
+        self.assertIn("example-org/example-repo#102", self.held("M10", self.decide(context, "merge")).text)
         self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]}"}, heads={102: "9f8e7d6c5b4a"})
         d = self.held("M11", self.decide(context, "merge"))
         self.assertIn("9f8e7d6 of example-org/example-repo#102", d.text)
         self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]} and 9f8e7d6"}, heads={102: "9f8e7d6c5b4a"})
         d = self.to_owner(self.decide(context, "merge"))
         self.assertEqual(d.author_known, "yes")
-        self.assertEqual([r["pr"] for r in gate.read_records(self.ws)[0]], [101, 102])
+
+    def test_a_card_with_two_pull_requests_writes_no_author_record(self):
+        records = self.ws / "state" / "card-check" / "author-records.jsonl"
+        context = f"{PR}\n{PR2}\ntried-by: {TRY}\npr-author: agent-a"
+        self.io = Stub(tried={"sender": "agent-c", "text": f"tried at {HEAD[:7]}"})
+        d = self.decide(context, "merge")
+        self.needs_line(d, f"Try not checked: {TRY}", "Author not known.")
+        self.assertEqual(d.author_known, "no")
+        self.decide(f"{PR}\n{PR2}\nNot tried: no test site\npr-author: agent-a", "merge")
+        self.assertFalse(records.exists(), "several pull requests: nothing is recorded")
+        self._record(PR2, "agent-c")
+        self.assertEqual([(r["pr"], r["author"]) for r in gate.read_records(self.ws)[0]], [(102, "agent-c")])
+        self.io = Stub(tried={"sender": "agent-c", "text": f"tried at {HEAD[:7]}"})
+        self.assertIn("example-org/example-repo#102", self.held("M10", self.decide(context, "merge")).text)
+        self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]}"})
+        d = self.decide(f"{context}\nTry not checked: {TRY}\nAuthor not known.", "merge")
+        self.assertEqual((self.to_owner(d, ["L5", "L4"]).author_known, len(gate.read_records(self.ws)[0])), ("no", 1))
 
     def test_a_merge_card_that_names_three_pull_requests_checks_each(self):
-        context = f"{PR}\n{PR2}\n{PR3}\ntried-by: {TRY}\npr-author: agent-a"
+        for link in (PR, PR2, PR3):
+            self._record(link, "agent-a")
+        context = f"{PR}\n{PR2}\n{PR3}\ntried-by: {TRY}"
         heads = {103: "abcdef012345"}
         self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]}"}, heads=heads)
         self.assertIn("abcdef0 of example-org/other-repo#103", self.held("M11", self.decide(context, "merge")).text)
