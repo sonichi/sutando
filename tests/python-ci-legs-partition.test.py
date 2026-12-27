@@ -39,6 +39,7 @@ PY_SHIM = """#!/usr/bin/env bash
 # Only `python3 -m coverage ...` runs in the step; leave the file it moves.
 [ "$1 $2" = "-m coverage" ] && { : > .coverage; exit 0; }
 [ "$1" = scripts/real_home_guard.py ] && exit 0
+[ "$1" = scripts/slow_test_files.py ] && exit 0
 exit 97
 """
 

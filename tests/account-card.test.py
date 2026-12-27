@@ -26,6 +26,7 @@ Run: python3 tests/account-card.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -37,6 +38,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -214,20 +216,43 @@ def run(args, items):
         items.remove(hit[0])
         return 0
     return 1
-with open(LOG, "a") as f:
-    f.write(json.dumps(sys.argv[1:]) + "\n")
-items, rc = load(), 0
-if sys.argv[1:] == ["-i"]:
-    for line in sys.stdin:
-        if len(line.encode()) > 4096:
-            rc = 1
-            continue
-        rc = run(shlex.split(line), items)
-else:
-    rc = run(sys.argv[1:], items)
-json.dump(items, open(STORE, "w"))
-sys.exit(rc)
+def main(argv, stdin):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(argv) + "\n")
+    items, rc = load(), 0
+    if argv == ["-i"]:
+        for line in stdin:
+            if len(line.encode()) > 4096:
+                rc = 1
+                continue
+            rc = run(shlex.split(line), items)
+    else:
+        rc = run(argv, items)
+    with open(STORE, "w") as f:
+        json.dump(items, f)
+    return rc
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin))
 '''
+
+REAL_RUN = subprocess.run
+
+
+def security_in_process(fake: Path, source: str):
+    """`subprocess.run` that answers `security` with the fake's own code, with no process of its own:
+    the suite asks it thousands of times. Anything else, or another `security` on PATH, runs as before."""
+    scope = {"__name__": "fake_security"}
+    exec(compile(source, str(fake), "exec"), scope)
+
+    def run(*args, **kw):
+        argv = args[0] if args else kw["args"]
+        if not (isinstance(argv, list) and argv[:1] == ["security"] and shutil.which("security") == str(fake)):
+            return REAL_RUN(*args, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = scope["main"](list(argv[1:]), io.StringIO(kw.get("input") or ""))
+        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+    return run
 
 
 class Base(unittest.TestCase):
@@ -245,8 +270,12 @@ class Base(unittest.TestCase):
         self.keychain, self.security_log = root / "keychain.json", root / "security-argv.log"
         (root / "bin").mkdir()
         fake = root / "bin" / "security"
-        fake.write_text(FAKE_SECURITY % (str(self.keychain), str(self.security_log)))
+        source = FAKE_SECURITY % (str(self.keychain), str(self.security_log))
+        fake.write_text(source)
         fake.chmod(0o700)
+        patch = mock.patch.object(subprocess, "run", security_in_process(fake, source))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.agent_homes = []      # local Codex agents' homes on this computer
         self.fake, self.launch, self.restarts, self.outputs = Fake(), Launch(), [], []
         self.restart_rc, self.restart_writes = 0, None
@@ -1688,7 +1717,7 @@ class SelfRunClaude(SelfRunBase):
 
     def session_account(self, *extra, rc=0):
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
+        with mock.patch.dict(os.environ, seat_env(self.cdir, self.ws)), contextlib.redirect_stdout(buf):
             self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
         return json.loads(buf.getvalue())
 

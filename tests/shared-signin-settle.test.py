@@ -14,6 +14,7 @@ Run: python3 tests/shared-signin-settle.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -100,7 +101,7 @@ class Sessions(unittest.TestCase):
         if self.STORED:
             (Path(self.folder) / clh.STORED_SIGNIN).touch()
         for patch in (mock.patch.object(ca, "core_config_dir", return_value=self.folder),
-                      mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.folder})):
+                      mock.patch.dict(os.environ, seat_env(self.folder))):
             patch.start()
             self.addCleanup(patch.stop)
         self.old, self.new = ca.account_digest(OLD), ca.account_digest(NEW)
@@ -998,7 +999,7 @@ class TwoAccountsWithTheSameWindows(Sessions):
 
     def elsewhere_files(self, at=T0 - 600):
         """The destination account's own entry, filed by a session of another folder on that account."""
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+        with mock.patch.dict(os.environ, seat_env(self.elsewhere)):
             self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=at, config_dir=self.elsewhere,
                                                  core_dir=self.folder))
 
@@ -1058,7 +1059,7 @@ class TwoAccountsWithTheSameWindows(Sessions):
     def test_a_week_on_record_for_the_destination_says_nothing_for_its_five_hour_window(self):
         """The destination has only its week on record, and it ends when the source's does. The session
         still shows the five-hour window it showed on the source."""
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+        with mock.patch.dict(os.environ, seat_env(self.elsewhere)):
             self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0, five=False), now=T0 - 600,
                                                  config_dir=self.elsewhere, core_dir=self.folder))
         self.assertNotIn("resets_at_5h", self.rec()["accounts"][self.new])
@@ -1123,7 +1124,7 @@ class AdoptedWithoutARelaunch(Sessions):
     def files_from(self, account, of, at=T0 - 600):
         """`account`'s own entry, filed by a session of another folder signed in to it."""
         other = self.label(account, self.root / f"other-{of}")
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": other}):
+        with mock.patch.dict(os.environ, seat_env(other)):
             self.assertTrue(qr.record_statusline(self.ws, _reading(of, 0), now=at, config_dir=other,
                                                  core_dir=self.folder))
 
@@ -1341,7 +1342,7 @@ class OneDecision(Sessions):
     it was made against has changed meanwhile, nothing is filed."""
 
     def confirmed(self):
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+        with mock.patch.dict(os.environ, seat_env(self.elsewhere)):
             self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0 - 600,
                                                  config_dir=self.elsewhere, core_dir=self.folder),
                             "the destination's own entry")
@@ -1788,7 +1789,7 @@ class Kept(Sessions):
     def test_another_login_never_changes_the_cores_numbers(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+        with mock.patch.dict(os.environ, seat_env(self.elsewhere)):
             self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0, config_dir=self.elsewhere,
                                                  core_dir=self.folder))
         rec = self.rec()

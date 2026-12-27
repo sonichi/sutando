@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 IN_CI = bool(os.environ.get("CI"))  # read before the environment is isolated
 isolate_os_environ()
@@ -348,7 +349,7 @@ class Gather(unittest.TestCase):
         self.cfg = Path(tmp.name) / "cfg"
         (self.ws / "state").mkdir(parents=True)
         self.cfg.mkdir()
-        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         p.start()
         self.addCleanup(p.stop)
         self.write("core-runtime.json", {"runtime": "claude", "session": "s", "started_at": 1})
@@ -562,7 +563,7 @@ class SelfRunCore(unittest.TestCase):
         self.cfg = Path(tmp.name) / "cfg"
         (self.ws / "state").mkdir(parents=True)
         self.cfg.mkdir()
-        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         p.start()
         self.addCleanup(p.stop)
         self.now = time.time()
@@ -693,7 +694,7 @@ class PoolWorker(unittest.TestCase):
         self.ws, self.cfg, self.own = root / "ws", root / "cfg", root / "cfg-workers" / "w1"
         for d in (self.ws / "state" / "workers" / "w1", self.cfg, self.own):
             d.mkdir(parents=True)
-        p = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        p = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         p.start()
         self.addCleanup(p.stop)
         self.now = time.time()

@@ -1,0 +1,18 @@
+5 9
+\x1b[38;5;220m∷\x1b[39m \x1b[3m\x1b[38;5;248mStreaming\x1b[0m \x1b[3m\x1b[38;5;248mresponse\x1b[0m \x1b[3m\x1b[38;5;248mended\x1b[0m \x1b[3m\x1b[38;5;248mbefore\x1b[0m \x1b[3m\x1b[38;5;248many\x1b[0m \x1b[3m\x1b[38;5;248mcomplete\x1b[0m \x1b[3m\x1b[38;5;248mdata\x1b[0m \x1b[3m\x1b[38;5;248mwas\x1b[0m \x1b[3m\x1b[38;5;248mreceived.\x1b[0m
+  \x1b[3m\x1b[38;5;248mRetrying\x1b[0m \x1b[3m\x1b[38;5;248mwithout\x1b[0m \x1b[3m\x1b[38;5;248mstreaming.\x1b[0m \x1b[3m\x1b[38;5;248mIf\x1b[0m \x1b[3m\x1b[38;5;248mthis\x1b[0m \x1b[3m\x1b[38;5;248mkeeps\x1b[0m \x1b[3m\x1b[38;5;248mhappening,\x1b[0m \x1b[3m\x1b[38;5;248mcheck\x1b[0m \x1b[3m\x1b[38;5;248many\x1b[0m \x1b[3m\x1b[38;5;248mproxy\x1b[0m
+  \x1b[3m\x1b[38;5;248mor\x1b[0m \x1b[3m\x1b[38;5;248mgateway\x1b[0m \x1b[3m\x1b[38;5;248mbetween\x1b[0m \x1b[3m\x1b[38;5;248mClaude\x1b[0m \x1b[3m\x1b[38;5;248mCode\x1b[0m \x1b[3m\x1b[38;5;248mand\x1b[0m \x1b[3m\x1b[38;5;248myour\x1b[0m \x1b[3m\x1b[38;5;248mmodel\x1b[0m \x1b[3m\x1b[38;5;248mprovider.\x1b[0m
+
+\x1b[38;5;231m⏺\x1b[39m ok
+
+\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mCogitated\x1b[39m \x1b[38;5;248mfor\x1b[39m \x1b[38;5;248m0s\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mdone\x1b[39m \x1b[38;5;248m7:13\x1b[39m \x1b[38;5;248mPM\x1b[39m
+
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ /zz\x1b[7m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;153m❯ /\x1b[1mzz\x1b[0m\x1b[38;5;153m-empty                       Do it. (user)\x1b[39m
+  \x1b[38;5;248m  /\x1b[1m\x1b[39mzz\x1b[0m\x1b[38;5;248m-no-words            \x1b[39m \x1b[38;5;248m  \x1b[39m \x1b[38;5;248m    Custom command (user)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/\x1b[1m\x1b[39mzz\x1b[0m\x1b[38;5;248m-with-words\x1b[39m                  \x1b[38;5;248mDoes\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248msmall\x1b[39m \x1b[38;5;248mthing\x1b[39m \x1b[38;5;248m(user)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m…into-its-column-at-all-really\x1b[39m  \x1b[38;5;248mA\x1b[39m \x1b[38;5;248mlong\x1b[39m \x1b[38;5;248mname\x1b[39m \x1b[38;5;248mwith\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mdescription\x1b[39m \x1b[38;5;248mof\x1b[39m \x1b[38;5;248mits\x1b[39m \x1b[38;5;248mown\x1b[39m
+                                    \x1b[38;5;248mthat\x1b[39m \x1b[38;5;248mgoes\x1b[39m \x1b[38;5;248mon\x1b[39m \x1b[38;5;248mfor\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mwhile\x1b[39m \x1b[38;5;248mso\x1b[39m \x1b[38;5;248mthat\x1b[39m \x1b[38;5;248mit\x1b[39m \x1b[38;5;248mwraps…\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/team:\x1b[1m\x1b[39mzz\x1b[0m\x1b[38;5;248m-nested\x1b[39m                 \x1b[38;5;248mIn\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mfolder\x1b[39m \x1b[38;5;248m(user)\x1b[39m
