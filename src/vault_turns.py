@@ -247,7 +247,9 @@ class _Removed:
         if typed:
             self._typed(text)
         held = False
-        for word in re.finditer(r"\S*[%+]\S*", text):
+        for word in re.finditer(r"\S+", text):
+            if "%" not in word[0] and "+" not in word[0]:
+                continue
             for part in re.split("[&#]", word[0]):  # before its codes are read: an encoded & belongs to a value
                 part = grammar._without_codes(part)[0]
                 if grammar._COMMAND.search(grammar._seen(part)):
@@ -296,7 +298,7 @@ class _Removed:
             self._add(core, unsure=unsure)
         if len(core) > 1:
             for n, token in enumerate(core):
-                if _odd(token, turn) and token not in (tokens[g] for g in given):
+                if _odd(token, turn) and not _a_name(token) and token not in (tokens[g] for g in given):
                     self._add([token], unsure=unsure or talk and not (begins and n == 0))
         self._parts = [] if talk else [*self._parts[-3:], core]
         for n in range(2, len(self._parts) + 1):

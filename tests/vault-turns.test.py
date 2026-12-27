@@ -11,6 +11,7 @@ isolate_os_environ()
 import json
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -359,6 +360,18 @@ class WorthLookingFor(unittest.TestCase):
         self.assertTrue(self.found("https://example.com/?q=vault%20set%20KEY%20zq81%26tw4x&b=1").get("zq81&tw4x"))
         for text in ("see https://example.com/a%20b+c", "1 + 1 = 2", "vault%20set%20KEY and open the page"):
             self.assertEqual(self.found(text), {}, text)
+
+    def test_a_name_is_never_looked_for(self):
+        for start in (["vault set KEY", "> The value?"], ["vault set", "> Which name?"], ["vault set KEY zqhunter2", "> Stored."]):
+            for text in ("the name is PROD_KEY", "please call it PROD_KEY then"):
+                self.assertNotIn("PROD_KEY", self.found(*start, text), (start, text))
+
+    def test_one_very_long_word_takes_no_time(self):
+        said = "vault set KEY zq81tw4x\n" + "a" * 60_000
+        began = time.monotonic()
+        found = vault_turns._Removed()
+        found.command(said)
+        self.assertLess(time.monotonic() - began, 5)
 
     def test_a_sign_said_as_a_word_counts_as_none(self):
         self.assertEqual(self.found("vault set KEY", "z q 8 1 minus capital T 4 x"), {"z q 8 1 minus capital T 4 x": True})
