@@ -13,6 +13,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ
+
+isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
@@ -75,9 +78,7 @@ class Base(unittest.TestCase):
 
 class Loads(Base):
     def load(self, code):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("GATEWAY_", "REMOTE_", "SUTANDO_", "AG2_"))}
-        env.update(HOME=str(self.dir), USERPROFILE=str(self.dir), SUTANDO_WORKSPACE=str(self.dir / "ws"),
-                   SUTANDO_TEST_MODE="1", SUTANDO_TELEMETRY="0")
+        env = hermetic_env(self.dir, SUTANDO_WORKSPACE=self.dir / "ws", SUTANDO_TEST_MODE="1")
         done = subprocess.run([sys.executable, "-c", LIKE_WINDOWS + code], env=env, cwd=str(self.dir),
                               capture_output=True, text=True, timeout=120)
         self.assertEqual((done.returncode, done.stdout.strip()[-6:]), (0, "loaded"), done.stderr[-2000:])
