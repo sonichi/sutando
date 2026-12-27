@@ -543,20 +543,12 @@ enum SutandoConfig {
         return toolsInstalled() ? systemPython : nil
     }
 
-    /// A file dropped from Finder: its path, and what the notification says. A path that held a vault command is
-    /// not named there: its last part alone may be the value.
-    static func droppedFile(_ path: String, clean: (String) -> String) -> (path: String, notice: String) {
-        let cleaned = clean(path)
-        return (cleaned, cleaned == path ? "File dropped: \(URL(fileURLWithPath: path).lastPathComponent)" : "File dropped")
-    }
-
-    static let vaultTextWithheld =
-        "[vault: this text named the vault command and could not be cleaned, so it was withheld]"
+    struct NotCleaned: Error {}
+    static let dropNotChecked = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
 
     /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
-    /// Only a text that names the command pays for the call; one that cannot be cleaned is withheld.
-    /// Not for the main thread: it waits up to `patience` seconds for the program.
-    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) -> String {
+    /// Throws when it cannot be cleaned. Not for the main thread: a text that names the command waits up to `patience` seconds.
+    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) throws -> String {
         // One character at a time, as the grammar does: over the whole text a mark would join a letter.
         let plain = text.unicodeScalars.map { scalar -> String in
             let one = String(scalar).precomposedStringWithCompatibilityMapping
@@ -566,7 +558,7 @@ enum SutandoConfig {
         let names = try? NSRegularExpression(pattern: "vault[^a-z0-9]*set(?![a-z0-9])", options: .caseInsensitive)
         if let names = names,
            names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return text }
-        guard let python = python else { return vaultTextWithheld }
+        guard let python = python else { throw NotCleaned() }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: python)
         proc.arguments = [repoRoot + "/src/task_body_guard.py", "clean-vault"]
@@ -577,11 +569,7 @@ enum SutandoConfig {
         proc.standardError = FileHandle.nullDevice
         // A child that ends early must fail the write, not end the app with SIGPIPE.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        do {
-            try proc.run()
-        } catch {
-            return vaultTextWithheld
-        }
+        try proc.run()
         var cleaned = Data()
         let ended = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -592,11 +580,12 @@ enum SutandoConfig {
             ended.signal()
         }
         guard ended.wait(timeout: .now() + patience) == .success else {
-            kill(proc.processIdentifier, SIGKILL)  // SIGTERM can be ignored
-            return vaultTextWithheld
+            // SIGTERM can be ignored. If it has ended and only a child holds the pipe, its number may be another's by now.
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            throw NotCleaned()
         }
         guard proc.terminationReason == .exit, proc.terminationStatus == 0,
-              let result = String(data: cleaned, encoding: .utf8) else { return vaultTextWithheld }
+              let result = String(data: cleaned, encoding: .utf8) else { throw NotCleaned() }
         return result
     }
 }

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import unittest
 import urllib.parse
@@ -168,6 +169,9 @@ class RuntimeApi(unittest.TestCase):
             self.assertNotIn(mark, left)
 
 
+NOT_CHECKED = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
+
+
 class DropScript(unittest.TestCase):
     """src/context-drop.sh, with stand-ins for the programs that read the screen."""
 
@@ -217,7 +221,24 @@ class DropScript(unittest.TestCase):
                     self.assertIn("type: file", drop)
                     self.assertIn("[vault: ", drop)
                     self.assertNotIn(MARK, drop + kept)
-                    self.assertIn("2 files dropped" if len(files) == 2 else "File dropped\n", kept)
+                    told = "2 files dropped" if len(files) == 2 else "File dropped\n"
+                    self.assertEqual((told in kept, NOT_CHECKED in kept), (True, False) if python == sys.executable else (False, True), kept)
+
+    def test_a_cleaner_that_hangs_ends_with_the_note(self):
+        with tempfile.TemporaryDirectory(prefix="vault-hangs-") as tmp:
+            hangs = Path(tmp) / "python"
+            hangs.write_text(f'#!/bin/bash\necho $$ >> "{tmp}/pids"\nexec "{sys.executable}" -c "import signal, time; '
+                             'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(50)"\n')
+            hangs.chmod(0o755)
+            for text, files in (("vault set KEY zqone" + "zq" * 100000, ()), ("", ["vault set KEY zqone", "b.txt"])):
+                began = time.monotonic()
+                drop, kept = self.drop(text, str(hangs), files)
+                self.assertLess(time.monotonic() - began, 20)
+                self.assertIn("[vault: this text could not be checked", drop)
+                self.assertIn(NOT_CHECKED, kept)
+                self.assertNotIn(MARK, drop + kept)
+            for pid in (Path(tmp) / "pids").read_text().split():
+                self.assertRaises(ProcessLookupError, os.kill, int(pid), 0)
 
     def test_any_other_file_is_named_as_it_is(self):
         drop, kept = self.drop("", files=["my notes.txt"])

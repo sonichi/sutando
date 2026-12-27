@@ -25,44 +25,34 @@ from _helpers.vault_shapes import CODE, MARK, SHAPES, lines_the_grammar_finds
 import task_body_guard
 
 CONFIG = REPO / "src" / "Sutando" / "SutandoConfig.swift"
-WITHHELD = "[vault: this text named the vault command and could not be cleaned, so it was withheld]"
+NOT_CLEANED = "NOT CLEANED"  # what the probes print for the error
+NOT_CHECKED = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
 
 
 class Wiring(unittest.TestCase):
-    def test_the_drop_is_cleaned_before_anything_uses_it(self):
+    def test_every_drop_is_cleaned_once_before_anything_uses_it(self):
         source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?<!func )(?:withoutVaultCommand|writeTask|cleanVaultSet)\(.*", source),
+                         ["cleanVaultSet(text, repoRoot: repoRoot, python: SutandoConfig.resolvePython(repoRoot: repoRoot))",
+                          "withoutVaultCommand(content)", "writeTask(tasksDir, timestamp: timestamp, content: cleaned)"])
         emit = source[source.index("let emitText: "):]
         emit = emit[:emit.index("\n        }\n")]
-        self.assertIn("(typed, app, windowTitle, urlVal, axPath, source) in\n"
-                      "            finishDrop(logFile, tasksDir, timestamp) { [self] in\n"
-                      "                let selected = withoutVaultCommand(typed)\n", emit)
-        self.assertEqual(emit.count("typed"), 2, "the raw text is used once, to be cleaned")
-        write = source[source.index("func writeTask("):]
-        write = write[:write.index("\n    }\n")]
-        self.assertIn("content dropped: String) {\n        let content = withoutVaultCommand(dropped)\n", write)
-        self.assertEqual(write.count("dropped:") + write.count("(dropped)"), 2)
+        self.assertEqual(re.findall(r".*typed.*", emit)[1:], ["            finishDrop(logFile, tasksDir, timestamp, head + typed) { cleaned in"])
 
-    def test_a_file_is_named_only_as_cleaned(self):
+    def test_quit_asks_whether_drops_are_waiting(self):
         source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
-        one = source[source.index("if finderFiles.count == 1 {"):source.index("} else if finderFiles.count > 1 {")]
-        self.assertIn("SutandoConfig.droppedFile(finderFiles[0], clean: withoutVaultCommand)", one)
-        self.assertEqual(one.count("finderFile"), 2, "the raw path is used once, to be cleaned")
+        self.assertIn("func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {\n"
+                      "        dropsAreDone(within: 6) { sender.reply(toApplicationShouldTerminate: true) } ? .terminateNow : .terminateLater\n", source)
 
-    def test_every_drop_ends_beside_the_main_thread(self):
-        source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
-        for call in ("writeTask(tasksDir", "withoutVaultCommand("):
-            for at in (m.start() for m in re.finditer(re.escape(call), source)):
-                before = source[:at]
-                if before.endswith("func "):
-                    continue
-                self.assertTrue(before.rfind("finishDrop(") > before.rfind("\n    @objc func ") or "func writeTask(" in before[-120:],
-                                source[at - 200:at + 60])
-        self.assertEqual(source.count("cleanVaultSet("), 1)
+    def test_a_text_is_cleaned_the_same_behind_its_header(self):
+        head = "timestamp: now\ntype: text\nwindow: Notes\n---\n"
+        for case, text in SHAPES.items():
+            self.assertEqual(task_body_guard.clean_vault(head + text), head + task_body_guard.clean_vault(text), case)
 
     def test_it_calls_the_one_cleaner(self):
         source = CONFIG.read_text(encoding="utf-8")
         self.assertIn('[repoRoot + "/src/task_body_guard.py", "clean-vault"]', source)
-        self.assertIn(WITHHELD, source)
+        self.assertIn("if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }", source)
 
 
 @unittest.skipUnless(swiftc_usable(), SWIFTC_SKIP_REASON)
@@ -75,19 +65,17 @@ class Cleaner(unittest.TestCase):
         main.write_text("import Foundation\n"
                         "let text = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8)!\n"
                         "let python = CommandLine.arguments[2]\n"
-                        "if CommandLine.arguments.count > 3 {\n"
-                        "    let file = SutandoConfig.droppedFile(text) { SutandoConfig.cleanVaultSet($0, repoRoot: CommandLine.arguments[1], python: python, patience: 1) }\n"
-                        '    print(file.path, file.notice, separator: "\\n", terminator: "")\n'
-                        "    exit(0)\n"
-                        "}\n"
-                        "print(SutandoConfig.cleanVaultSet(text, repoRoot: CommandLine.arguments[1],\n"
-                        '                                  python: python.isEmpty ? nil : python), terminator: "")\n')
+                        "let patience = CommandLine.arguments.count > 3 ? 1.0 : 5.0\n"
+                        "do {\n"
+                        "print(try SutandoConfig.cleanVaultSet(text, repoRoot: CommandLine.arguments[1],\n"
+                        '                                  python: python.isEmpty ? nil : python, patience: patience), terminator: "")\n'
+                        f'}} catch {{ print("{NOT_CLEANED}", terminator: "") }}\n')
         cls.probe = str(Path(cls.box.name) / "probe")
         subprocess.run(["swiftc", str(CONFIG), str(main), "-o", cls.probe], check=True, capture_output=True,
                        env={**os.environ, "CLANG_MODULE_CACHE_PATH": str(Path(cls.box.name) / "modules")})
 
-    def clean(self, text, python=sys.executable):
-        done = subprocess.run([self.probe, str(REPO), python], input=text.encode(), capture_output=True, timeout=60)
+    def clean(self, text, python=sys.executable, *soon):
+        done = subprocess.run([self.probe, str(REPO), python, *soon], input=text.encode(), stdout=subprocess.PIPE, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.decode()
 
@@ -101,25 +89,11 @@ class Cleaner(unittest.TestCase):
 
     def test_it_looks_at_every_line_the_grammar_finds(self):
         for line in lines_the_grammar_finds(150):
-            self.assertEqual(self.clean(line, "/usr/bin/false"), WITHHELD, repr(line))
+            self.assertEqual(self.clean(line, "/usr/bin/false"), NOT_CLEANED, repr(line))
 
-    def test_what_cannot_be_cleaned_is_withheld(self):
+    def test_what_cannot_be_cleaned_is_an_error(self):
         for python in ("", "/usr/bin/false", "/nowhere/python3"):
-            self.assertEqual(self.clean("vault set KEY zqone " + "zq" * 200000, python), WITHHELD, python)
-
-    def file(self, path, python=sys.executable):
-        done = subprocess.run([self.probe, str(REPO), python, "file"], input=path.encode(), capture_output=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout.decode().rsplit("\n", 1)
-
-    def test_a_file_whose_name_holds_the_command_is_not_named(self):
-        for path in ("/tmp/vault set KEY zqone.txt", "/tmp/vault set KEY/zqone", "/tmp/vault set KEY zqone/notes.txt"):
-            for python in (sys.executable, "/usr/bin/false"):
-                shown, notice = self.file(path, python)
-                self.assertIn("[vault: ", shown)
-                self.assertNotIn(MARK, shown + notice)
-                self.assertEqual(notice, "File dropped")
-        self.assertEqual(self.file("/tmp/my notes.txt", "/usr/bin/false"), ["/tmp/my notes.txt", "File dropped: my notes.txt"])
+            self.assertEqual(self.clean("vault set KEY zqone " + "zq" * 200000, python), NOT_CLEANED, python)
 
     def test_a_program_that_ignores_the_stop_signal_is_killed_in_time(self):
         with tempfile.TemporaryDirectory(prefix="vault-stubborn-") as tmp:
@@ -129,12 +103,21 @@ class Cleaner(unittest.TestCase):
             stubborn.chmod(0o755)
             began = time.monotonic()
             for text in ("/tmp/vault set KEY zqone", "/tmp/vault set KEY " + "zq" * 200000):  # it reads nothing: the pipe fills
-                self.assertEqual(self.file(text, str(stubborn)), [WITHHELD, "File dropped"])
+                self.assertEqual(self.clean(text, str(stubborn), "soon"), NOT_CLEANED)
                 with self.assertRaises(ProcessLookupError):
                     for _ in range(100):
                         os.kill(int((Path(tmp) / "pid").read_text()), 0)
                         time.sleep(0.05)
             self.assertLess(time.monotonic() - began, 10)
+
+    def test_a_program_that_ended_but_left_a_child_with_its_output_is_not_waited_for(self):
+        with tempfile.TemporaryDirectory(prefix="vault-child-") as tmp:
+            left = Path(tmp) / "python"
+            left.write_text("#!/bin/bash\nsleep 6 &\nexit 0\n")
+            left.chmod(0o755)
+            began = time.monotonic()
+            self.assertEqual(self.clean("vault set KEY zqone", str(left), "soon"), NOT_CLEANED)
+            self.assertLess(time.monotonic() - began, 5)
 
     def test_any_other_text_never_starts_a_program(self):
         self.assertEqual(self.clean("open the vault settings", "/usr/bin/false"), "open the vault settings")
@@ -144,56 +127,125 @@ class Cleaner(unittest.TestCase):
 class EndOfADrop(unittest.TestCase):
     """finishDrop, writeTask and appendLog as they stand in main.swift, in a class without the app around them."""
 
-    def test_the_main_thread_goes_on_and_nothing_is_seen_before_the_text_is_clean(self):
-        source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
-        taken = []
-        for start in ("    func appendLog(", "    func withoutVaultCommand(", "    func finishDrop(", "    func writeTask("):
-            i = source.index(start)
-            taken.append(source[i:source.index("\n    }\n", i) + 7])
-        for line in ("    let dropQueue = ", "    var lastTaskStamp = "):
-            i = source.index(line)
-            taken.append(source[i:source.index("\n", i) + 1])
-        with tempfile.TemporaryDirectory(prefix="vault-drop-end-") as tmp:
-            box = Path(tmp)
-            (box / "main.swift").write_text("import Foundation\nclass Drops {\n    let repoRoot = CommandLine.arguments[1]\n    var notices: [String] = []\n"
-                                            "    func logToFile(_ m: String) {}\n    func notify(_ t: String, _ m: String) { notices.append(m) }\n"
-                                            + "".join(taken) + """}
-let drops = Drops(), box = CommandLine.arguments[2]
+    HEAD = """import Foundation
+class Drops {
+    let repoRoot = CommandLine.arguments[1]
+    var notices: [String] = []
+    func logToFile(_ m: String) {}
+    func notify(_ t: String, _ m: String) { notices.append(m) }
+"""
+    MAIN = """}
+let drops = Drops(), box = CommandLine.arguments[2], began = Date()
 func seen() -> String {
     let tasks = (try? FileManager.default.contentsOfDirectory(atPath: box + "/tasks"))?.count ?? 0
     return "\\(tasks) \\(FileManager.default.fileExists(atPath: box + "/drop.log")) \\(drops.notices.count)"
 }
 func drop(_ text: String) {
-    drops.finishDrop(box + "/drop.log", box + "/tasks", "now") {
-        assert(!Thread.isMainThread)
-        let clean = drops.withoutVaultCommand(text)
-        return ("Dropped: \\(clean)", "type: text\\n---\\n\\(clean)", clean)
-    }
+    drops.finishDrop(box + "/drop.log", box + "/tasks", "now", text) { assert(!Thread.isMainThread); return ("Dropped: \\($0)", $0) }
 }
-let began = Date()
-drop("vault set KEY zqone")
-for n in 0..<20 { drop("plain \\(n)") }
-print("held up", Date().timeIntervalSince(began) < 0.5)
-Thread.sleep(forTimeInterval: 0.7)
-print("before", seen())
-drops.dropQueue.sync {}
-print("after", seen())
+switch CommandLine.arguments[3] {
+case "order":
+    drop("vault set KEY zqone")
+    for n in 0..<20 { drop("plain \\(n)") }
+    print("held up", Date().timeIntervalSince(began) < 0.5)
+    Thread.sleep(forTimeInterval: 0.7)
+    print("before", seen())
+    drops.dropQueue.sync {}
+    print("after", seen())
+case "told":
+    drops.file("/tmp/vault set KEY zqone.txt"); drops.file("/tmp/vault set KEY/zqone"); drops.file("/tmp/my notes.txt")
+    drops.files(["/tmp/a.txt", "/tmp/vault set KEY zqone"])
+    drops.text("see\\nvault set KEY zqone", ""); drops.text("zqplain", "top_window_title: vault set KEY\\n"); drops.text("plain", "top_window_title: Notes\\n")
+    drops.dropQueue.sync {}
+default:
+    print("nothing waiting", drops.dropsAreDone(within: 9) { print("never") })
+    for _ in 0..<Int(CommandLine.arguments[4])! { drop("vault set KEY zqone") }
+    let quit = { print("quit", seen(), String(format: "%.0f", Date().timeIntervalSince(began))); RunLoop.main.perform { Thread.sleep(forTimeInterval: 0.2) } }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        print("now", drops.dropsAreDone(within: 4, orLater: quit), drops.dropsAreDone(within: 4, orLater: quit))
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(8))
+}
 print(drops.notices.joined(separator: "|"))
-""", encoding="utf-8")
-            slow = box / "python"
-            slow.write_text(f'#!/bin/bash\nsleep 1.5\nexec "{sys.executable}" "$@"\n')
-            slow.chmod(0o755)
-            subprocess.run(["swiftc", "-Onone", str(CONFIG), str(box / "main.swift"), "-o", str(box / "probe")], check=True,
-                           env={**os.environ, "CLANG_MODULE_CACHE_PATH": str(box / "modules")})
-            done = subprocess.run([str(box / "probe"), str(REPO), tmp], env={**os.environ, "SUTANDO_PY": str(slow)},
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
+        taken = []
+        for start in ("    func appendLog(", "    func withoutVaultCommand(", "    func finishDrop(", "    func writeTask(", "    func dropsAreDone("):
+            i = source.index(start)
+            taken.append(source[i:source.index("\n    }\n", i) + 7])
+        for line in ("    let dropQueue = ", "    let dropsWaiting = ", "    var quitAsked = ", "    var lastTaskStamp = "):
+            i = source.index(line)
+            taken.append(source[i:source.index("\n", i) + 1])
+        # The three kinds of drop as dropContext makes them, each as a function of its own.
+        def between(start, end):
+            i = source.index(start) + len(start)
+            return source[i:source.index(end, i)]
+        same = "        let (logFile, tasksDir, timestamp) = (CommandLine.arguments[2] + \"/drop.log\", CommandLine.arguments[2] + \"/tasks\", \"now\")\n"
+        taken.append("    func file(_ path: String) {\n        let finderFiles = [path], ctxHeader = \"\"\n" + same
+                     + between("if finderFiles.count == 1 {\n", "                return\n") + "    }\n")
+        taken.append("    func files(_ finderFiles: [String]) {\n        let ctxHeader = \"\"\n" + same
+                     + between("else if finderFiles.count > 1 {\n", "                return\n") + "    }\n")
+        emit = source.index("        let emitText: ")
+        taken.append("    func text(_ typed: String, _ ctxHeader: String) {\n" + same + source[emit:source.index("\n        }\n", emit)]
+                     + '\n        }\n        emitText(typed, nil, nil, nil, nil, "test")\n    }\n')
+        cls.box = tempfile.TemporaryDirectory(prefix="vault-drop-end-")
+        cls.addClassCleanup(cls.box.cleanup)
+        box = Path(cls.box.name)
+        (box / "main.swift").write_text(cls.HEAD + "".join(taken) + cls.MAIN, encoding="utf-8")
+        cls.probe = str(box / "probe")
+        subprocess.run(["swiftc", "-Onone", str(CONFIG), str(box / "main.swift"), "-o", cls.probe], check=True,
+                       env={**os.environ, "CLANG_MODULE_CACHE_PATH": str(box / "modules")})
+
+    def drops(self, python, *args):
+        """(what it printed, the tasks it wrote, its log) with `python` as the cleaner's Python."""
+        with tempfile.TemporaryDirectory(prefix="vault-drops-") as tmp:
+            stand_in = Path(tmp) / "python"
+            stand_in.write_text(f"#!/bin/bash\n{python}\n")
+            stand_in.chmod(0o755)
+            done = subprocess.run([self.probe, str(REPO), tmp, *args], env={**os.environ, "SUTANDO_PY": str(stand_in)},
                                   capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
-            held, before, after, notices = done.stdout.splitlines()
-            self.assertEqual([held, before, after], ["held up true", "before 0 false 0", "after 21 true 21"])
-            self.assertEqual(notices.split("|")[1:], [f"plain {n}" for n in range(20)], "in the order they were dropped")
-            tasks = [p.read_text(encoding="utf-8") for p in (box / "tasks").iterdir()]
-            self.assertEqual(len({t.split("\n")[0] for t in tasks}), 21, "each with an id of its own")
-            self.assertNotIn(MARK, "".join(tasks) + notices + (box / "drop.log").read_text(encoding="utf-8"))
+            tasks = [p.read_text(encoding="utf-8") for p in sorted((Path(tmp) / "tasks").glob("*"))]
+            log = Path(tmp) / "drop.log"
+            log = log.read_text(encoding="utf-8") if log.exists() else ""
+            self.assertNotIn(MARK, done.stdout + log + "".join(tasks))
+            return done.stdout.splitlines(), tasks, log
+
+    def test_the_main_thread_goes_on_and_nothing_is_seen_before_the_text_is_clean(self):
+        (held, before, after, notices), tasks, _log = self.drops(f'sleep 1.5\nexec "{sys.executable}" "$@"', "order")
+        self.assertEqual([held, before, after], ["held up true", "before 0 false 0", "after 21 true 21"])
+        self.assertEqual(notices.split("|")[1:], [f"plain {n}" for n in range(20)], "in the order they were dropped")
+        self.assertEqual(len({t.split("\n")[0] for t in tasks}), 21, "each with an id of its own")
+
+    def test_the_person_is_told_when_a_drop_could_not_be_checked(self):
+        """A file, several files, a text and a window title that hold the command; the others go through."""
+        for python in ("exit 1", "exec sleep 30"):
+            (notices,), tasks, log = self.drops(python, "told")
+            self.assertEqual(notices.split("|"), [NOT_CHECKED] * 2 + ["File dropped: my notes.txt"] + [NOT_CHECKED] * 3 + ["Dropped: plain"], python)
+            self.assertEqual((len(tasks), log.count("not passed on")), (2, 5))
+
+    def test_what_is_said_of_a_drop_that_was_cleaned(self):
+        (notices,), tasks, log = self.drops(f'exec "{sys.executable}" "$@"', "told")
+        notices = notices.split("|")
+        self.assertEqual(notices[:4] + notices[5:], ["File dropped", "File dropped", "File dropped: my notes.txt", "2 files dropped",
+                                                     "Dropped: a text, without what followed a vault command", "Dropped: plain"])
+        self.assertTrue(notices[4].startswith("Dropped: see vault set KEY [vault: "), notices[4])
+        self.assertEqual((len(tasks), log.count("Dropped: ")), (7, 7))
+        self.assertIn("path: /tmp/my notes.txt\n---\n[File selected in Finder: /tmp/my notes.txt]", tasks[2])
+        self.assertIn("type: text\ntop_window_title: Notes\n---\nplain", tasks[6])
+
+    def test_quit_waits_for_the_drops_but_not_for_long(self):
+        slow = f'sleep 3\nexec "{sys.executable}" "$@"'
+        out, tasks, _log = self.drops(slow, "quit", "1")
+        self.assertEqual(out[:2], ["nothing waiting true", "now false false"])
+        self.assertRegex(out[2], r"^quit 1 true 1 [34]$")
+        self.assertEqual((len(tasks), sum(x.startswith("quit") for x in out)), (1, 1), "asked twice, answered once")
+        out, _tasks, _log = self.drops("exec sleep 30", "quit", "3")
+        self.assertRegex(out[2], r"^quit 0 false 0 [45]$")
+        self.assertEqual(sum(x.startswith("quit") for x in out), 1)
 
 
 if __name__ == "__main__":
