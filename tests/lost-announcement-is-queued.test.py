@@ -189,12 +189,17 @@ watcher_pid=$!
         return [line[5:] for line in done.stdout.split("\n") if line.startswith("ran: ")], \
             re.findall(r"never arrived(; .*)", done.stdout), done.stdout
 
-    def test_every_case_for_both_notifiers(self):
+    def test_every_case_for_claudes_notifier(self):
+        self.every_case("claude", list(CASES))
+
+    def test_every_case_for_codexs_notifier(self):
         # Codex draws no box, so there a question of its own is read as before.
-        cases = [(name, case) for name in NOTIFIERS for case in CASES if name == "claude" or WINDOW not in CASES[case][3]]
+        self.every_case("codex", [case for case in CASES if WINDOW not in CASES[case][3]])
+
+    def every_case(self, name: str, cases: "list[str]") -> None:
         with ThreadPoolExecutor(8) as pool:                     # each only waits for time-outs
-            done = list(pool.map(lambda c: self.ran(c[0], *CASES[c[1]][:2]), cases))
-        for (name, case), (ran, said, out) in zip(cases, done):
+            done = list(pool.map(lambda case: self.ran(name, *CASES[case][:2]), cases))
+        for case, (ran, said, out) in zip(cases, done):
             with self.subTest(notifier=name, case=case):
                 self.assertEqual(sorted(ran), CASES[case][2], out)
                 self.assertEqual(said, CASES[case][3], out)
@@ -335,4 +340,5 @@ esac
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
