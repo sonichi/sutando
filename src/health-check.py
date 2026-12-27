@@ -1442,7 +1442,7 @@ def check_session_cron_registration(
         e["name"] for e in crons
         if isinstance(e, dict) and entry_is_paused(e)
         and isinstance(stamped_digests, dict) and e.get("name") in stamped_digests
-        and session_owned({**e, "disabled": False, "name": ""})
+        and session_owned({k: v for k, v in e.items() if k not in ("disabled", "name")})
         and not _cron_can_never_fire(str(e.get("cron", "")))
     )
     if still_firing:
