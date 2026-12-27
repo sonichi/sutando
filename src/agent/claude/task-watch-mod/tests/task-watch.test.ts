@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; kept?: Map<string, boolean>; keeperFails?: boolean } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; kept?: Map<string, boolean>; keeperFails?: boolean | number } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -138,7 +138,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       }
       if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
         const [what, , ...of] = argv.slice(4)
-        if (opts.keeperFails) return null
+        if (opts.keeperFails === true || opts.keeperFails && argv[4] === 'started' && opts.keeperFails-- > 0) return null
         const kept = opts.kept ?? new Map<string, boolean>()
         if (what === 'started') for (const n of kept.keys()) kept.set(n, true)
         if (what === 'which') return `${of.filter((n) => kept.get(n)).join('\n')}\n`
@@ -1135,6 +1135,14 @@ test('when the record cannot be asked for, the message still goes out, with the 
   const h = setup({ silent: true, keeperFails: true })
   await holdOne(h)
   expect(h.submitted).toEqual([`TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n${CUT}`])
+})
+
+test('what the last process had under way is marked again until that has worked; a message that had nothing under way then goes out as ever', async () => {
+  for (const [fails, underWay, line] of [[1, true, true], [1, false, false], [2, false, true], [0, true, true], [0, false, false]] as const) {
+    const h = setup({ silent: true, keeperFails: fails, kept: new Map(underWay ? [['task-1.txt', false]] : []) })
+    await holdOne(h)
+    expect([fails, underWay, h.submitted.length, h.submitted[0].includes(CUT)]).toEqual([fails, underWay, 1, line])
+  }
 })
 
 test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {

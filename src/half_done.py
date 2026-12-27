@@ -85,7 +85,10 @@ def tidy(workspace: Path, now: "float | None" = None) -> None:
     state = task_dispositions(workspace, [r["task"] for _, r in records])
     for path, rec in records:
         now_is = state.get(rec["task"])
-        old = (now or time.time()) - path.stat().st_mtime > GONE_S
+        try:
+            old = (now or time.time()) - path.stat().st_mtime > GONE_S
+        except FileNotFoundError:               # another session was faster
+            continue
         if now_is == ANSWERED or now_is not in (PENDING, CLAIMED) and old:
             path.unlink(missing_ok=True)
 
@@ -130,8 +133,8 @@ def main(argv=None) -> int:
         elif a.do == "end":
             end(ws, a.tasks, by)
         elif a.do == "started":
-            tidy(ws)
             started(ws, by)
+            tidy(ws)
         else:
             found = which(ws, a.tasks, by)
             if found:

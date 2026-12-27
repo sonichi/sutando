@@ -93,6 +93,38 @@ class HalfDone(unittest.TestCase):
         self.do("end", "--", T, seat="w2")
         self.assertEqual(self.files(), [])
 
+    def test_all_sessions_starting_at_once_and_one_clearing_away_a_record_another_has_just_listed(self):
+        self.open("task-2.txt")
+        self.do("begin", "--", T, "task-2.txt", seat="w1")
+        real = hd.task_dispositions
+
+        def slow(*a):
+            (self.ws / "state" / hd.FOLDER / "task-2.json").unlink()
+            return real(*a)
+        with mock.patch.object(hd, "task_dispositions", slow):
+            self.do("started", seat="w1")
+        self.assertEqual((self.rc, self.which(T, "task-2.txt", seat="w1")), (0, [T]))
+        with mock.patch.object(hd, "tidy", side_effect=OSError("busy")):
+            self.do("begin", "--", "task-2.txt", seat="w1")
+            self.do("started", seat="w1")
+        self.assertEqual(self.which("task-2.txt", seat="w1"), ["task-2.txt"], "marked before anything else can fail")
+
+    def test_the_stop_hook_says_so_without_names_when_the_script_cannot_run(self):
+        repo = self.ws / "repo"
+        (repo / "src").mkdir(parents=True)
+        for f in (REPO / "src").iterdir():
+            (repo / "src" / f.name).symlink_to(f)
+        (repo / "scripts").symlink_to(REPO / "scripts")
+        (repo / "src" / "half_done.py").unlink()
+        said = self.hook(repo)
+        self.assertLess(said.index("may have been cut off in the middle"), said.index("send the letter"))
+
+    def hook(self, repo=REPO):
+        env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",
+                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0")
+        return json.loads(subprocess.run(["bash", str(repo / "src/check-pending-tasks.sh")], env=env, input="{}",
+                                         capture_output=True, text=True, timeout=60).stdout)["reason"]
+
     def test_a_task_closed_before_the_restart_is_forgotten(self):
         self.open("task-2.txt")
         self.do("cut", "--", T, "task-2.txt")
@@ -146,14 +178,10 @@ class HalfDone(unittest.TestCase):
         self.assertEqual(" ".join(self.do("line", "--", "/in/task-1.txt", "task-2.txt")), hd.line([T]))
 
     def test_the_stop_hook_says_it_before_the_task(self):
-        env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",
-                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0")
-        hook = lambda: json.loads(subprocess.run(["bash", str(REPO / "src/check-pending-tasks.sh")], env=env, input="{}",
-                                                 capture_output=True, text=True, timeout=60).stdout)["reason"]
         self.do("begin", "--", T)
-        self.assertNotIn("cut off", hook(), "the turn that is about to end works on it")
+        self.assertNotIn("cut off", self.hook(), "the turn that is about to end works on it")
         self.do("cut", "--", T)
-        said = hook()
+        said = self.hook()
         self.assertLess(said.index(hd.line([T])), said.index("send the letter"))
 
 
