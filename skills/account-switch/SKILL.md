@@ -173,11 +173,15 @@ Otherwise `import-desktop` compares a copy by the parts when its key is not a re
 - Ways back that remain, each for a sign-in never saved here. While the profile does not confirm the copy: one that
   names only an earlier email of the removed account; and, after a removal recorded without parts, a whole copy
   that names another organisation on that email. After a removal recorded without parts, also when the profile
-  confirms it: the same account under another spelling of its email or a changed one, since that record is a digest
-  of the email as written. Never say that a removed account cannot come back.
+  confirms it: the same account under another spelling of its email or a changed one, when the desktop's copy does
+  not name the email as it was removed either, since that record is a digest of the email as written. (When it does,
+  the profile's ids with that email are the removed key, and the copy counts as removed.) Never say that a removed
+  account cannot come back.
 - What the owner is not told: a refused copy beside a working saved account of the name it was kept under settles
-  without a word (usually an older copy of that account, but it can be another organisation's); and a copy waits for
-  as long as the profile gives no usable answer.
+  without a word (usually an older copy of that account, but it can be another organisation's); a copy waits for
+  as long as the profile gives no usable answer; and another organisation's sign-in that was once saved under the
+  removed account, because the profile gave no answer then, counts as that account's for good, also when the profile
+  could name its owner. "Add account" is the way back.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}

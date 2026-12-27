@@ -1346,6 +1346,17 @@ def _part_keys(acct: Optional[dict]) -> tuple:
     return tuple(k for k in keys if k)
 
 
+def _under_kept_email(meta: Optional[dict], proven: Optional[dict], removed: dict) -> str:
+    """What the account the profile named is to the removed ones if its address changed since the desktop kept
+    `meta`: SAME when its ids with the kept address are a removed key, HELD when a part of them is one."""
+    if not (removed and meta and proven):
+        return ""
+    before = dict(proven, emailAddress=meta.get("emailAddress"))
+    if account_digest(before) in removed:
+        return forgotten_signins.SAME
+    return forgotten_signins.HELD if any(k in removed for k in _part_keys(before)) else ""
+
+
 DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
 # {desktop key: {fp, key}}: the account a desktop copy was found to be, so it is not asked about again while unchanged.
@@ -1523,7 +1534,8 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             # Unconfirmed now, but an earlier run knew it: a removed account with no parts on record, or one held.
             known = proven is None and (owner in (removed or ()) or (cached.get("fp") == fp and cached.get("held")))
             what = "" if entry is not None or not removed else forgotten_signins.HELD if key in removed or known \
-                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct), proven is not None)
+                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct), proven is not None) \
+                or _under_kept_email(meta, proven, removed)
             # The removed account under another spelling of its email: so only when the profile says so.
             if what and proven is not None:
                 seen[dkey] = {"fp": fp, "key": key, "held": True}

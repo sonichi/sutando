@@ -36,6 +36,7 @@ suite, cs, acc = one.suite, one.cs, one.suite.acc
 import forgotten_signins as gone  # noqa: E402 - on the path through the suite's account_card import
 
 GONE, OTHER_ORG, UNRELATED, oauth = one.ACCT_A, one.ACCT_A2, one.ACCT_B, one.oauth
+RENAMED = dict(GONE, emailAddress="alice@married.example")
 EARLIER = dict(GONE, emailAddress="alice@before.example")
 
 
@@ -52,6 +53,13 @@ CASES = [  # removed by, the desktop's kept identity, the profile at each start,
     (NEW, GONE, [REFUSED, REFUSED], ["held", "held"]),
     (OLD, GONE, [NO, OTHER_ORG], ["waits", "saved"]),
     (OLD, GONE, [REFUSED], ["held"]),
+    # The address changed since the desktop kept the copy: the ids say it is the one removed.
+    (OLD, GONE, [NO, RENAMED, NO], ["waits", "removed", "waits"]),
+    (OLD, GONE, [REFUSED, RENAMED], ["held", "removed"]),
+    (OLD, GONE, [RENAMED], ["removed"]),
+    (OLD, email_of(GONE), [NO, RENAMED], ["waits", "removed"]),
+    (OLD, OTHER_ORG, [RENAMED], ["removed"]),
+    (NEW, GONE, [NO, RENAMED], ["waits", "removed"]),
     (NEW, email_of(GONE), [NO, NO, GONE], ["waits", "waits", "removed"]),
     (NEW, email_of(GONE), [NO, OTHER_ORG], ["waits", "saved"]),
     (NEW, email_of(GONE), [REFUSED, REFUSED], ["held", "held"]),
@@ -88,9 +96,9 @@ class Cases(one.ClaudeBase):
     def profile(self, access):
         return (401, b"{}") if self.refused else super().profile(access)
 
-    def remove(self, by, token="gone"):
-        key = cs.account_digest(GONE)
-        cs._keep(self.ws, cs._index(self.ws), key, cs._identity(GONE), oauth(token))
+    def remove(self, by, token="gone", names=GONE):
+        key = cs.account_digest(names)
+        cs._keep(self.ws, cs._index(self.ws), key, cs._identity(names), oauth(token))
         ok, words = cs.forget(self.ws, self.ws / "no-sign-in", key)
         self.assertTrue(ok, words)
         if by == OLD:
@@ -137,6 +145,15 @@ class Cases(one.ClaudeBase):
         self.assertEqual([self.start(REFUSED), self.start(REFUSED)], ["waits", "waits"])
         self.assertEqual(self.start(UNRELATED), "saved")
         self.assertNotIn("dead", cs._index(self.ws)[key])
+
+    def test_a_removal_that_names_an_email_alone_holds_the_copy_under_it_after_the_address_changed(self):
+        self.remove(NEW, names=email_of(GONE))
+        self.desktop(self.D, "kept", oauth("copy"), meta=email_of(GONE))
+        self.assertEqual([self.start(NO), self.start(RENAMED)], ["waits", "held"])
+        # The kept identity names another account id than the profile does: not the one kept, so not the one removed.
+        part = {"accountUuid": GONE["accountUuid"], "emailAddress": GONE["emailAddress"]}
+        self.assertEqual(cs._under_kept_email(part, UNRELATED, {cs.account_digest(part): 1}), "")
+        self.assertEqual(cs._under_kept_email(part, RENAMED, {cs.account_digest(part): 1}), gone.HELD)
 
     def test_every_part_both_name_must_agree(self):
         """One shared part is not enough: another person on the removed account's email is another account."""
