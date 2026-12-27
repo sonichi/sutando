@@ -109,8 +109,11 @@ def fallback_body(req: HumanRequirement) -> str:
 
 
 def _notices(manager: HitlManager, now: float) -> List[renotify.Notice]:
-    entries = [(r, manager.store.projection(r.id)) for r in manager.store.all()
-               if r.decided_by is None]
+    return _notices_of(manager.store.entries(), now)
+
+
+def _notices_of(entries: List[Tuple[HumanRequirement, Dict]], now: float) -> List[renotify.Notice]:
+    entries = [(r, pj) for r, pj in entries if r.decided_by is None]
     return renotify.plan(entries, now) + renotify.failures(entries)
 
 
@@ -241,9 +244,10 @@ def _room_refusal(describe: Optional[Callable[[BaseException], str]], exc: BaseE
     return detail if is_room_membership_refusal(403, detail) else None
 
 
-def _backing_off(manager: HitlManager, req: HumanRequirement, now: float, mono: float) -> bool:
+def _backing_off(manager: HitlManager, req: HumanRequirement, now: float, mono: float,
+                 ledger: Optional[Dict] = None) -> bool:
     key = (str(manager.store.root), req.id, req.revision)
-    ledger = manager.store.projection(req.id)
+    ledger = manager.store.projection(req.id) if ledger is None else ledger
     if ledger.get("refused_revision") != req.revision or ledger.get("failed_revision") == req.revision:
         _RETRY_DEADLINES.pop(key, None)
         return False
@@ -290,11 +294,12 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
     health-check reads (`archive_health`); cleanup never blocks delivery.
     """
     now, mono = (clock or time.time)(), (monotonic or time.monotonic)()
-    owed = {r.id for n in _notices(manager, now) for r, _ in n.members}
+    entries = manager.store.entries()  # one read of the store: this runs every pulse
+    owed = {r.id for n in _notices_of(entries, now) for r, _ in n.members}
     out: List[str] = []
     failed: Dict[str, BaseException] = {}
-    for r in manager.store.all():
-        if (manager.needs_projection(r.id) and not _backing_off(manager, r, now, mono)) or r.id in owed:
+    for r, ledger in entries:
+        if (manager.behind(r, ledger) and not _backing_off(manager, r, now, mono, ledger)) or r.id in owed:
             out.append(r.id)
         elif r.terminal:
             try:
