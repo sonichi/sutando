@@ -1901,7 +1901,7 @@ def quota_step(quota, limited, text, now=None, note="", switched=False):
         done = quota.hit(*limit_reset(text, now), tasks=core_quota_notice.owner_waiting(quota.workspace),
                          credits=core_quota_notice.credits_offered(text, quota.workspace), note=note,
                          **({"switched": True} if switched else {})) \
-            if limited else quota.cleared()
+            if limited else quota.cleared(by_screen=True)
     except Exception as exc:  # noqa: BLE001
         done = f"quota-failed ({type(exc).__name__})"
     if done:
@@ -2213,7 +2213,7 @@ def main():
         quota = core_quota_notice.QuotaNotice(
             workspace, "Claude Code",
             core_quota_notice.card_sender([_sys.executable, a.quota_card_script], workspace, _log), _log,
-            runtime="claude")
+            runtime="claude", signin=lambda: core_limit_hold.account_fingerprint(core_limit_hold.launch_folder(workspace)))
     auto_account = None
     if a.quota_card_script and os.path.isfile(a.quota_card_script):
         auto_account = core_quota_notice.AutoSwitch(core_quota_notice.auto_asker(

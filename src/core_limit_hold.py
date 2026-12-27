@@ -77,6 +77,7 @@ BACKOFF_BASE_S = 5 * 60
 BACKOFF_CAP_S = 60 * 60
 RESET_GRACE_S = 60
 MAX_RESET_WAIT_S = 8 * 24 * 3600
+JUST_PASSED_S = 3600
 STRIKE_MEMORY_S = 2 * BACKOFF_CAP_S
 HELD_TASKS_MAX = 256
 # A pause with no reset to read keeps its card this long, renewed by the try it would lapse in.
@@ -165,7 +166,8 @@ def _zone(name: Optional[str]):
 
 
 def parse_reset(text: str, at: float) -> Optional[float]:
-    """The lift time a refusal message states, as epoch seconds after `at`, else None."""
+    """The lift time a refusal message states, as epoch seconds, else None. It lies after `at`, or, for a
+    clock time with no date, less than JUST_PASSED_S before it: a screen outlives the reset it names."""
     m = _RESET_EPOCH.search(text)
     if m:
         return float(m.group(1))
@@ -183,7 +185,7 @@ def parse_reset(text: str, at: float) -> Optional[float]:
                 return None
             if when.timestamp() <= at:
                 when = when.replace(year=when.year + 1)
-        elif when.timestamp() <= at:
+        elif at - when.timestamp() >= JUST_PASSED_S:
             when += timedelta(days=1)  # an hour off across a DST change; the grace absorbs it
         return when.timestamp()
     m = _RESET_IN.search(text)

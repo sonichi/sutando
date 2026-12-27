@@ -608,6 +608,17 @@ class EdgePaths(unittest.TestCase):
         self.assertEqual(past, datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc).timestamp())
         self.assertIsNotNone(clh.parse_reset("resets 9am (Not/AZone)", at))
 
+    def test_a_clock_time_that_has_just_passed_is_todays(self):
+        def at(hour, minute, second=0, day=17):
+            return datetime(2026, 10, day, hour, minute, second, tzinfo=timezone.utc).timestamp()
+        text, today, tomorrow = "You've hit your session limit · resets 8:30am (UTC)", at(8, 30), at(8, 30, day=18)
+        for now, want in ((at(3, 40), today), (at(8, 29, 59), today), (at(8, 30), today), (at(8, 30, 2), today),
+                          (at(9, 29, 59), today), (at(9, 30), tomorrow), (at(16, 0), tomorrow)):
+            self.assertEqual(clh.parse_reset(text, now), want, datetime.fromtimestamp(now, timezone.utc))
+        # The hold does not wait for a reset that has passed: it tries again within minutes.
+        limit = clh.classify_text(text, at(8, 30, 2))
+        self.assertEqual(clh._hold_until(limit, 1, at(8, 30, 2)), at(8, 30, 2) + clh.BACKOFF_BASE_S)
+
     def test_record_shapes(self):
         now = 1_800_000_000.0
         self.assertIsNone(clh.record_evidence("not a dict", now))
