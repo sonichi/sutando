@@ -172,12 +172,22 @@ class TestRegisterKey(unittest.TestCase):
 
 
 class TestStoreRegistersKey(unittest.TestCase):
+    def setUp(self):
+        # Both writer locks sit beside these paths: a store here takes neither of the runner's own.
+        tmp = tempfile.TemporaryDirectory(prefix="vault-skill-test-")
+        self.addCleanup(tmp.cleanup)
+        for p in (patch.object(vault_intercept, "_manifest_path", return_value=os.path.join(tmp.name, "keys.json")),
+                  patch.object(vault_intercept, "_LEGACY_MANIFEST_PATH", os.path.join(tmp.name, "legacy", "keys.json"))):
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_successful_store_calls_register(self):
-        mock_result = MagicMock(returncode=0, stdout=b"", stderr=b"")
+        mock_result = MagicMock(returncode=0, stdout=b"bar\n", stderr=b"")
         with patch("subprocess.run", return_value=mock_result), \
              patch.object(vault_intercept, "_register_key") as mock_reg:
             vault_intercept._store_in_keychain("FOO", "bar")
-        mock_reg.assert_called_once_with("FOO")
+        mock_reg.assert_called_once()
+        self.assertEqual(mock_reg.call_args.args[0], "FOO")
 
     def test_failed_store_does_not_register(self):
         mock_result = MagicMock(returncode=1, stdout=b"", stderr=b"err")

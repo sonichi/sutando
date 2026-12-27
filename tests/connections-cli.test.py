@@ -31,6 +31,7 @@ TOKEN_B = "https://beta-fixture.net/relay|secret-beta"
 
 FAKE_SECURITY = r"""#!/usr/bin/env bash
 # Stub Keychain: items are files under $FAKE_KEYCHAIN named by service.
+[ "$1" = -i ] && { IFS= read -r line; eval "set -- $line"; }
 verb="$1"; shift
 key=""; value=""
 while [ $# -gt 0 ]; do

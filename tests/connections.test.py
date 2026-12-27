@@ -15,6 +15,8 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
+from _helpers import fake_security
+
 import contextlib
 import hashlib
 import json
@@ -4528,13 +4530,14 @@ class Keychain:
         self.items, self.fail_add_after, self.fail_find = dict(items), None, False
         self.adds = 0
 
-    def __call__(self, argv, capture_output=True, timeout=None, **kw):
-        verb, key = argv[1], argv[argv.index("-s") + 1]
+    def __call__(self, argv, capture_output=True, timeout=None, input=None, **kw):
+        words = fake_security.command(argv, input)
+        verb, key = words[0], fake_security.opt(words, "-s")
         if verb == "add-generic-password":
             self.adds += 1
             if self.fail_add_after is not None and self.adds > self.fail_add_after:
                 return subprocess.CompletedProcess(argv, 1, b"", b"locked")
-            self.items[key] = argv[argv.index("-w") + 1]
+            self.items[key] = fake_security.secret_of(words).decode()
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if verb == "find-generic-password":
             if self.fail_find:
@@ -4592,6 +4595,27 @@ class VaultPartialWrite(Base):
         self.assertIn("relaunched on the unchanged code", str(cm.exception))
         self.assertEqual({r["instance"]: r for r in self.rows()}["beta-fixture-net"]["gateway_url"],
                          "https://relay.beta-fixture.net:8443")
+
+    def test_a_current_code_too_long_to_put_back_is_refused_before_anything_is_touched(self):
+        """One an older version saved: longer than what is written to the Keychain now."""
+        old = f"{TOKEN_B}{'x' * 4500}"
+        self.keychain.items[self.REF] = old
+        with unittest.mock.patch.object(C, "_write", side_effect=OSError("disk full")):
+            with self.assertRaises(C.VaultUnavailable) as cm:
+                self.update()
+        self.assertEqual((self.keychain.items[self.REF], self.bridge.poll(), self.spawned), (old, None, []))
+        self.assertIn("too long to be put back", str(cm.exception))
+        self.assertNotIn("xxxx", str(cm.exception))
+
+    def test_a_current_code_that_became_too_long_meanwhile_is_never_overwritten(self):
+        old, stop = f"{TOKEN_B}{'x' * 4500}", C._stop_row
+
+        def stopped(*args):
+            self.keychain.items[self.REF] = old
+            return stop(*args)
+        with unittest.mock.patch.object(C, "_stop_row", stopped), self.assertRaises(C.VaultUnavailable):
+            self.update()
+        self.assertEqual(self.keychain.items[self.REF], old)
 
     def test_a_restore_that_fails_says_the_read_back_found_the_new_code(self):
         self.keychain.fail_add_after = 1
@@ -5055,6 +5079,7 @@ class ZombieProbeFailures(unittest.TestCase):
 
 
 FAKE_SECURITY = r"""#!/usr/bin/env bash
+[ "$1" = -i ] && { IFS= read -r line; eval "set -- $line"; }
 verb="$1"; shift; key=""; value=""
 while [ $# -gt 0 ]; do case "$1" in -s) key="$2"; shift 2;; -w) if [ "$verb" = add-generic-password ]; then value="$2"; shift 2; else shift; fi;; *) shift;; esac; done
 case "$verb" in
@@ -5328,6 +5353,8 @@ class VaultWriterBusy(Base):
             (bindir / flag).write_text("")
         stub = bindir / "security"
         stub.write_text(f"""#!/bin/sh
+[ "$1" = -i ] && {{ IFS= read -r line; eval "set -- $line"; }}
+case " $* " in *" fingerprint-key "*) exit 44;; esac  # one item file: the index's own key has none here
 D='{bindir}'; verb="$1"; shift; v=""
 while [ $# -gt 0 ]; do [ "$1" = "-w" ] && [ "$verb" = add-generic-password ] && v="$2"; shift; done
 case "$verb" in

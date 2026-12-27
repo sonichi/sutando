@@ -10,6 +10,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PY="$(command -v python3)"
+# The vault keeps a lock and an older index under HOME: neither is the runner's own here.
+export HOME="$TMP/home"; mkdir -p "$HOME"
 
 # A stand-in repo: the real CLI (its sys.path resolves through the symlink) beside a
 # stub bridge that dumps the env it was launched with. `--repo` names this directory.
@@ -25,6 +27,7 @@ STUB
 # Stub Keychain so import-env's vault copy never reaches the host's.
 cat > "$TMP/bin/security" <<'SEC'
 #!/usr/bin/env bash
+[ "$1" = -i ] && { IFS= read -r line; eval "set -- $line"; }
 verb="$1"; shift; key=""; value=""
 while [ $# -gt 0 ]; do case "$1" in -s) key="$2"; shift 2;; -w) [ "$verb" = add-generic-password ] && { value="$2"; shift 2; } || shift;; *) shift;; esac; done
 case "$verb" in
