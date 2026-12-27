@@ -44,7 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -590,6 +590,7 @@ def limit_banner(capture: str) -> Optional[FrameAbnormal]:
 class LimitBaseline:
     banner: Tuple[str, ...]   # the banner rows, reset time included
     seen: frozenset           # every completed turn on screen when that banner was first seen
+    outrun: bool = False      # the newest turn under that banner ran, on screen still or not
 
 
 def limit_baseline(capture: str) -> LimitBaseline:
@@ -694,9 +695,19 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
         return False
 
 
+def _refused_since_last_turn(capture: str) -> bool:
+    """A refusal stands below the last completed turn: the turn that hit it shows no finished row."""
+    refused = False
+    for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]:
+        plain = _SGR.sub("", ln)
+        refused = not TURN_DONE.match(plain) and (refused or refusal_line(plain.strip()))
+    return refused
+
+
 def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True):
     """(stale, baseline) for this poll's limit banner. The baseline is taken when a banner
-    first shows, and again when its text changes; the newest turn since then decides.
+    first shows, and again when its text changes; the newest turn since then decides, and
+    is remembered once its row has scrolled away, until a turn is refused.
     A banner holds nothing on a seat that owes no work (`owes_work` False). An unknown
     queue (None) holds like an owed one: a count that could not be read is not zero.
     The seat monitor and the pool sweep both judge staleness here."""
@@ -706,9 +717,14 @@ def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_w
     current = limit_baseline(pane)
     if baseline is None or baseline.banner != current.banner:
         baseline = current
+    new = [ran for key, ran in _turns(pane) if key not in baseline.seen]
+    outrun = (new[-1] if new else baseline.outrun or turn_in_flight(pane)) and not _refused_since_last_turn(pane)
+    baseline = replace(baseline, outrun=outrun)
     if owes_work is False:
         return True, baseline
-    return limit_is_stale(abn, workspace, socket, session, capture=pane, baseline=baseline), baseline
+    only_limits = all(n in PROVIDER_LIMIT_PATTERNS for n in abn.names)
+    return (outrun and only_limits) or limit_is_stale(
+        abn, workspace, socket, session, capture=pane, baseline=baseline), baseline
 
 
 def classify_pane(capture: Optional[str], adapter: RuntimeAdapter, workspace=None,
