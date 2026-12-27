@@ -398,7 +398,8 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
 
 def half_done_line(path: Path, workspace: Path) -> str:
     """The warning for a task that may be half done, or ''. A turn on record as under way counts too: whoever ran it is
-    gone when this pass runs. When it can't be told, the warning."""
+    gone when this pass runs. That is right only at a session's start: later, the running turn's own task would read
+    "(may be partly done)" about itself. When it can't be told, the warning."""
     try:
         cut = bool(half_done.which(workspace, [path.name], by=None))
     except Exception:  # noqa: BLE001 - rather a warning too many than work done twice
