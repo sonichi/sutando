@@ -25,6 +25,8 @@ SWEEP_BUDGET_S = 45.0
 RUNNING = ("approved", "doing", "held")
 ENDS = ("done", "not_done", "unconfirmed", "changed_since")
 CONFLICT = ("CONFLICT", "conflict", "http_409")
+# A message's send may meet another version of the server, or its own first call still running. So often it is let go.
+CONFLICTS_MAX = 3
 
 YES = "My owner said yes"
 GONE = f"{YES}, but it is no longer there, so I haven't done anything."
@@ -167,7 +169,7 @@ class _Pass:
 
     def _after_stop(self, who: dict) -> dict:
         first = self.record["first"]
-        if 0 <= time.time() - first["local"] < SETTLE_S:
+        if 0 <= time.time() - max(first["local"], self.record.get("conflict_at", 0.0)) < SETTLE_S:
             return self.record
         if (known := self._known()) is not None:
             return self._as_known(known)
@@ -263,8 +265,11 @@ class _Pass:
         except agent_actions.ActionError as e:
             if e.code == agent_actions.HELD:
                 return self._now_held(e.details)
-            # With a revision a conflict may be another version of the server, which would refuse each pass the same.
-            if e.transient and (e.code not in CONFLICT or self.stopped and not revision):
+            if e.code in CONFLICT and revision:
+                conflicts = self.record.get("conflicts", 0) + 1
+                self._write(conflicts=conflicts, conflict_at=time.time())
+                return self.record if conflicts < CONFLICTS_MAX else self._end("unconfirmed", UNSURE)
+            if e.transient and (self.stopped or e.code not in CONFLICT):
                 raise
             return self._end("unconfirmed", UNSURE) if self.stopped else self._end("not_done", REFUSED)
         if not self.stopped or sends:

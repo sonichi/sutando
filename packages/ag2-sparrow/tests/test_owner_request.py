@@ -132,6 +132,7 @@ class World(Base):
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
         self.no_pages, self.knows_plain = False, True
         self.promises, self.revision, self.revision_there = True, "sha256:one", ""       # `_there`: of the server that gets the call
+        self.revisions, self.running = [], False
         self.old, self.space.tool = self.space.tool, self.tool
         self.waiting, self.wrong_calls = [], wrong = [], []
         self.addCleanup(lambda: self.assertEqual(wrong, []))
@@ -207,7 +208,8 @@ class World(Base):
             return self.read(action, room, v, args)
         if action in act.ACTIONS.values():
             self.assertEqual("expected_action_revision" in a, action == "room.message.send")
-            if a.get("expected_action_revision", self.revision) != (self.revision_there or self.revision):
+            self.revisions.append(a.get("expected_action_revision", ""))
+            if self.running or a.get("expected_action_revision", self.revision) != (self.revision_there or self.revision):
                 self.sent_calls.append((action, room, args, a["operation_id"]))
                 return False, {"code": "CONFLICT", "message": "Action schema changed after discovery"}
             return self.write(action, room, args, a["operation_id"])
@@ -236,6 +238,7 @@ class World(Base):
             return False, {"code": self.refuse}
         if self.hold_it:
             self.held_ops[op] = {"action": action, "room_id": room, "status": "pending", "approval_id": "ap_1"}
+            self.pinned = (op, action, room, args, self.revision)
             return True, {"status": "approval_required", "result": None, "approval": {"approval_id": "ap_1"}}
         if self.lose == "before":
             return False, {"code": "UPSTREAM_UNAVAILABLE"}
@@ -249,6 +252,12 @@ class World(Base):
                 return False, {"code": "NOT_FOUND"}
             self.ops[op] = (words, self.server_now())
         return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.lose == "after" else (True, {"result": {"event_id": "$x"}})
+
+    def platform_approves(self):
+        """What the real server does then: it runs the held call only at the revision it was held at."""
+        op, action, room, args, revision = self.pinned
+        done = revision == self.revision and self.act(action, room, args)
+        self.held_ops[op]["status"] = "succeeded" if done else "failed"
 
     def act(self, action, room, args):
         if action == "room.message.send":
@@ -1445,24 +1454,104 @@ class TheCard(World):
             self.doCleanups()
             self.setUp()
 
-    def test_another_version_of_the_server_gets_the_call_and_refuses_it_once(self):
-        self.ask(block("send"))
-        self.yes()
-        self.revision_there = "sha256:two"
-        self.passes(4)
-        self.assertEqual((self.done, len(self.sent_calls)), ([], 1))
-        self.to_lin(act.REFUSED)
-        self.doCleanups()
-        self.setUp()
+    def sent_with(self):
+        """(operation id, revision) of each send, in the order they reached the server."""
+        self.assertLessEqual(len(self.sent_calls), act.CONFLICTS_MAX, "never a fourth call")
+        return list(zip([op for *_, op in self.sent_calls], self.revisions))
+
+    def test_a_conflict_is_looked_into_before_the_same_send_is_made_again(self):
+        """The server's version can change under a yes: twice a conflict leaves it for the next pass, which asks anew."""
+        op, one, two = f"hold-{TID}-act", "sha256:one", "sha256:two"
+        for name, lost, conflicts in (("the first call conflicts", "", 1), ("the first call is lost, the second conflicts", "before", 1),
+                                      ("two conflicts", "", 2)):
+            with self.subTest(name):
+                self.ask(block("send"))
+                self.yes()
+                if lost:
+                    self.lose = lost
+                    self.passes()
+                    self.lose = ""
+                    self.revision_there = two
+                    self.later(130)
+                else:
+                    self.revision_there = two
+                    self.passes()
+                if conflicts == 2:
+                    self.later(130)
+                self.assertEqual((self.done, self.own.lines, self.record()["state"]), ([], [], "doing"))
+                self.passes(3)
+                self.assertEqual(len(self.sent_calls), 2 if lost or conflicts == 2 else 1, "not again at once")
+                self.revision = self.revision_there
+                self.later(130)
+                self.passes(2)
+                self.one("send")
+                self.to_lin(SAID["send"])
+                self.assertEqual(self.sent_with(), [(op, one)] * (2 if lost or conflicts == 2 else 1) + [(op, two)])
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_first_call_that_was_still_running_is_found_in_the_room(self):
         self.ask(block("send"))
         self.yes()
         self.lose = "before"
         self.passes()
-        self.lose, self.revision_there = "", "sha256:two"
+        self.lose, self.running = "", True          # the server still has the first call, and says so by a conflict
         self.later(130)
-        self.passes(3)
-        self.assertEqual((self.done, len(self.sent_calls)), ([], 2))
-        self.to_lin(UNSURE_LINE)
+        self.assertEqual((len(self.sent_calls), self.own.lines), (2, []))
+        self.running = False
+        self.act("room.message.send", TEAM, {"body": TEXT})
+        self.later(130)
+        self.passes(2)
+        self.assertEqual(len(self.sent_calls), 2)
+        self.to_lin(SAID["send"])
+
+    def test_a_conflict_on_every_pass_ends_after_the_third(self):
+        for lost in ("", "before"):
+            with self.subTest(lost):
+                self.ask(block("send"))
+                self.yes()
+                if lost:
+                    self.lose = lost
+                    self.passes()
+                    self.lose = ""
+                    self.sent_calls.clear()
+                self.revision_there = "sha256:two"
+                for _ in range(8):
+                    self.later(130)
+                self.assertEqual((self.done, len(self.sent_calls)), ([], 3))
+                self.to_lin(UNSURE_LINE)
+            self.doCleanups()
+            self.setUp()
+
+    def test_an_ordinary_update_after_a_lost_call_sends_with_the_same_operation(self):
+        self.ask(block("send"))
+        self.yes()
+        self.lose = "before"
+        self.passes()
+        self.lose, self.revision = "", "sha256:two"
+        self.later(130)
+        self.one("send")
+        self.to_lin(SAID["send"])
+        self.assertEqual(self.sent_with(), [(f"hold-{TID}-act", "sha256:one"), (f"hold-{TID}-act", "sha256:two")])
+
+    def test_a_held_send_that_is_approved_after_an_update_does_not_go_out(self):
+        """The server pins the revision it held the call at, and compares it again when it runs it."""
+        for updated, line in ((True, act.REFUSED), (False, SAID["send"])):
+            with self.subTest(updated=updated):
+                self.ask(block("send"))
+                self.yes()
+                self.hold_it = True
+                self.passes()
+                self.hold_it = False
+                if updated:
+                    self.promises, self.revision = False, "sha256:two"
+                self.platform_approves()
+                self.later()
+                self.assertEqual(len(self.done), int(not updated))
+                self.assertEqual(self.own.lines, [f"{LIN} {act.HELD}\n", f"{LIN} {line}\n"])
+                self.assertEqual(len(self.sent_calls), 1)
+            self.doCleanups()
+            self.setUp()
 
     def test_the_promise_is_asked_for_again_when_the_server_does_not_answer(self):
         self.ask(block("send"))

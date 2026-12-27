@@ -463,7 +463,7 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
 
 
 # The moments a hold or a card record keeps, all of them past when they were written.
-_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at", "held_at",
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at", "held_at", "conflict_at",
             "refused_from", "refused_at")
 
 
