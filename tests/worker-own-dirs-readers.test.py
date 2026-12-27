@@ -16,6 +16,7 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -115,6 +116,16 @@ class HistoryAcrossTheSwitch(Base):
         self.archived(self.own / "tasks", self.own / "results")
         self.write()
         self.assert_found()
+
+    def test_a_resumed_task_is_answered_only_by_a_newer_answer_from_either_home(self):
+        self.archived(self.own / "tasks", self.own / "results")
+        self.write()
+        self.task(self.ws / "tasks", OWN_ID, "wake_episode: e1\ntask: hi\n")
+        answer = self.own / "results" / "archive" / f"{OWN_ID}.txt"
+        queued = (self.ws / "tasks" / f"{OWN_ID}.txt").stat().st_mtime
+        for age, word in ((60, td.PENDING), (-60, td.ANSWERED)):
+            os.utime(answer, (queued - age, queued - age))
+            self.assertEqual(td.file_dispositions(self.ws, [f"{OWN_ID}.txt"]), [(f"{OWN_ID}.txt", word)])
 
     def test_a_stale_live_file_in_the_other_home_is_never_current(self):
         self.task(self.ws / "tasks", OWN_ID)

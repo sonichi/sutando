@@ -6,10 +6,12 @@ claimed it, a bridge archived it after delivery, or it was answered. None of tho
 is missing state, so a reader resolves the id here before treating it as an error.
 
     python3 src/task_disposition.py <task-id> [--workspace DIR]
+    python3 src/task_disposition.py --stdin [--workspace DIR]
 
 Prints one word: pending | claimed | answered | archived | missing (exit 0), or
-exits 2 on an id that cannot be looked up. Only `missing` is unexplained, and even
-that is the owner's to read in a log or the owner's DM, never a task conversation.
+exits 2 on an id that cannot be looked up. `--stdin` reads one queued task file per line and
+prints `<word> <file name>` for each, looked up in one pass; one it cannot look up gets no line.
+Only `missing` is unexplained, and even that is the owner's to read in a log or the owner's DM, never a task conversation.
 """
 from __future__ import annotations
 
@@ -21,9 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import task_lookup  # noqa: E402
 from connections import task_home  # noqa: E402
-from delivery.task_dispatch import find_ready_result, ready_result_filenames
+from delivery.task_dispatch import find_ready_result, is_wake_turn, ready_result_filenames, turn_answered
 from local_task_protocol import find_archived_task, valid_archive_lookup_id  # noqa: E402
-from task_archive import find_task_file  # noqa: E402
+from task_archive import find_task_file, task_id_for  # noqa: E402
 
 PENDING, CLAIMED, ANSWERED, ARCHIVED, MISSING = "pending", "claimed", "answered", "archived", "missing"
 SETTLED = frozenset((ANSWERED, ARCHIVED))
@@ -57,6 +59,34 @@ def task_dispositions(workspace, task_ids) -> dict:
     return dict(sorted(out.items()))
 
 
+def _readable(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def file_dispositions(workspace, files) -> list:
+    """[(file name, word)] for queued task files (paths, or names in `tasks/`), in order: a claimed name
+    counts under its task's id, and a woken task is answered only by a result newer than its file.
+    A file whose id or contents cannot be read is left out."""
+    root = Path(workspace)
+    paths = [root / "tasks" / f for f in files]  # an absolute path stays as given
+    ids = {p: task_id_for(p, accept=valid_archive_lookup_id) for p in paths if _readable(p)}
+    words = task_dispositions(root, [t for t in ids.values() if t])
+    out = []
+    for p in paths:
+        word = words.get(ids.get(p))
+        if word == ANSWERED and is_wake_turn(p) and not turn_answered(
+                task_home(ids[p], root)["results"], ids[p], p, root):
+            word = PENDING
+        if word:
+            out.append((p.name, word))
+    return out
+
+
 def _decide(workspace, tasks: Path, task_id: str, answered: bool) -> str:
     if answered:
         return ANSWERED
@@ -75,7 +105,9 @@ def _task_id(arg: str) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("task", help="task id or task file name")
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("task", nargs="?", help="task id or task file name")
+    which.add_argument("--stdin", action="store_true", help="read task files (paths, or names in tasks/) from stdin, one per line")
     ap.add_argument("--workspace", help="workspace root (default: resolved workspace)")
     args = ap.parse_args(argv)
     if args.workspace:
@@ -83,6 +115,10 @@ def main(argv=None) -> int:
     else:
         from workspace_default import resolve_workspace
         workspace = resolve_workspace(migrate=False)
+    if args.stdin:
+        for name, word in file_dispositions(workspace, [ln.strip() for ln in sys.stdin if ln.strip()]):
+            print(word, name)
+        return 0
     try:
         print(task_disposition(workspace, _task_id(args.task)))
     except ValueError as e:

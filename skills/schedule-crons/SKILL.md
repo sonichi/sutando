@@ -229,7 +229,8 @@ not by discipline: step 3 registers such a `prompt` / `prompt_skill` entry behin
 runs `bash scripts/cron-gate.sh --check <name>` first and stops when it prints `deferred` (owner
 `task-*.txt` files are pending in `<workspace>/tasks/`; peer-tier, cron-runner and classifier
 emissions do not count, nor does a task a pool worker holds — a sentinel under
-`deliveries/<worker>/`, read through `src/pool_holder.py`). A deferred fire is covered by the next
+`deliveries/<worker>/`, read through `src/pool_holder.py`; nor does a task that
+`src/task_disposition.py` calls `answered`, although its file is still there). A deferred fire is covered by the next
 natural tick. The rule lives in `src/cron_prompt_gate.py`, so a host's `crons.json` needs no
 hand-written wrapper:
 
