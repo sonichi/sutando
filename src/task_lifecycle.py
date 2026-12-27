@@ -239,6 +239,12 @@ def _sha256(data):
 def _dead_or_unobserved(pid, start=None):
     """The default liveness, fail-closed: a pid that cannot be signalled is dead (False); any other
     is unobserved (None), never live. An adapter injects the real tri-state through `lineage`."""
+    if os.name == "nt":
+        if __package__:
+            from .outbox import pid_alive
+        else:
+            from outbox import pid_alive
+        return False if pid_alive(pid) is False else None
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
