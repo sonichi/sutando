@@ -39,7 +39,7 @@ import cloud_auth  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from git_binary import git_argv  # noqa: E402
 from chat_secret_filter import SLACK_TOKEN_PATTERN  # noqa: E402
-from vault_set_grammar import names_the_command  # noqa: E402
+from vault_set_grammar import NOT_HERE, names_the_command, replace_commands  # noqa: E402
 
 # Hosts /api/feedback may redirect between. Credentials are re-sent ONLY to
 # these; any other target aborts rather than forwarding the owner's token.
@@ -196,6 +196,12 @@ def recovery_report_content(rec: dict) -> tuple[str, dict]:
     return "\n".join(lines), recovery
 
 
+def _without_vault_values(text: str) -> str:
+    """One log without the value of any vault command in it, over lines too; everything after a command whose value
+    cannot be told goes. The line of the command stays, for _redact to drop."""
+    return replace_commands(text, lambda _command: f"vault set [name] {NOT_HERE}")
+
+
 def _redact(text: str) -> str:
     """Best-effort scrub of secrets/PII before a log excerpt leaves the machine.
 
@@ -207,7 +213,7 @@ def _redact(text: str) -> str:
     """
     if not text:
         return text
-    # A line that names the vault command goes whole.
+    # A line that names the vault command goes whole; logs_excerpt has taken out what goes on in the next lines.
     text = "\n".join("<line removed: vault command>" if names_the_command(line) else line for line in text.split("\n"))
     # Authorization: Bearer <tok>  /  "Bearer abc123"
     text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+", "Bearer <redacted>", text)
@@ -652,7 +658,9 @@ def logs_excerpt(ws: Path):
         )[:4]
         parts = []
         for f in files:
-            tail = "\n".join(f.read_text(errors="replace").splitlines()[-40:])
+            # 80 lines are cleaned and 40 shown: a vault command above those may go on in them.
+            recent = _without_vault_values("\n".join(f.read_text(errors="replace").splitlines()[-80:]))
+            tail = "\n".join(recent.splitlines()[-40:])
             parts.append(f"===== {f.name} (last 40 lines) =====\n{tail}")
         return _redact("\n\n".join(parts))[-8000:], [f.name for f in files]
     except Exception:

@@ -42,22 +42,31 @@ class TestReportFeedbackRedaction(unittest.TestCase):
         # Empty/falsy input returns unchanged without touching the regexes.
         self.assertEqual(report_feedback._redact(""), "")
 
-    def test_a_log_line_that_carries_the_vault_command_is_dropped_whole(self):
+    @staticmethod
+    def excerpt(*logs):
+        """logs_excerpt over made-up log files, the last one the newest."""
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            logs = Path(tmp) / "logs"
-            logs.mkdir()
-            (logs / "made-up-bridge.log").write_text(
-                "started\n  @someone: vault set KEY [vault: ignored] zqone zqtwo\nVAULT  SET MY KEY zqthree\n"
-                "  [msg] vault set KEY \u201czqfour zqfive\n请vault set KEY zqsix\n"
-                "ＶＡＵＬＴ　ＳＥＴ KEY zqseven\n/vault-set KEY zqeight\n  File vault_set_grammar.py, line 1\nstopped\n")
-            text, names = report_feedback.logs_excerpt(Path(tmp))
-        self.assertEqual(names, ["made-up-bridge.log"])
-        self.assertNotIn("zq", text)
-        self.assertEqual(text.count("<line removed: vault command>"), 6)
-        self.assertIn("File vault_set_grammar.py, line 1", text)
-        self.assertIn("started\n", text)
-        self.assertIn("stopped", text)
+            (Path(tmp) / "logs").mkdir()
+            for n, text in enumerate(logs):
+                path = Path(tmp) / "logs" / f"made-up-{n}.log"
+                path.write_text(text)
+                os.utime(path, (n, n))
+            return report_feedback.logs_excerpt(Path(tmp))
+
+    def test_a_log_line_that_carries_the_vault_command_is_dropped_whole(self):
+        for line in ("[msg] vault set KEY zqone", "请vault set KEY zqsix", "ＶＡＵＬＴ　ＳＥＴ KEY zqseven", "/vault-set KEY zqeight", "vault set KEY “zqmy pass”"):
+            text, names = self.excerpt(f"started\n{line}\n  File vault_set_grammar.py, line 1\nstopped\n")
+            self.assertEqual(names, ["made-up-0.log"])
+            self.assertTrue(text.endswith("\nstarted\n<line removed: vault command>\n  File vault_set_grammar.py, line 1\nstopped"), text)
+
+    def test_a_vault_command_that_goes_on_in_the_next_lines_takes_them_with_it(self):
+        for command in ("vault\nset KEY zqone", "vault set KEY\nzqone zqtwo", "vault set\nKEY zqone", 'vault set KEY "zqone\nzqtwo\nzqthree"', 'vault set KEY {\n"a": "zqone"\n}',
+                        "@someone: vault set MY KEY zqone\nzqtwo", "vault set KEY “zqone\nzqtwo"):
+            for below in (0, 37, 38, 39, 45):
+                text, _names = self.excerpt("a line\n" * 3 + command + "\nlast" + "\na line" * below, "another log\nstopped\n")
+                self.assertNotIn("zq", text, (command, below))
+                self.assertIn("another log\nstopped", text, "a log is cut by its own command only")
 
     def test_redacts_slack_app_token(self):
         token = "xapp-" + "1-" + "A" * 12 + "-" + "B" * 12 + "-" + "C" * 20
