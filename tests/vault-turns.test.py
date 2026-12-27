@@ -227,6 +227,20 @@ class Parts(unittest.TestCase):
         for text in ("200人，请你帮我买一些东西回来ok book it zq12", "是100元，请你帮我买一些东西 100元的 then zq-9_x please", "。。。、、、我想存着这100元。。。、、、"):
             self.assertTrue(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", text]))[1][-1], text)
 
+    def test_a_word_that_only_begins_like_a_unit_is_none(self):
+        """Each word stands behind a number of three digits in a sentence that would show with the unit alone."""
+        glued = {"本": "周週月年社店校部次场場地案来當日", "张": ("先生", "小姐", "女士", "老师", "医生", "さん", *"总贴口开力"), "張": ("先生", "小姐", "女士", "老師", *"總貼"), "人": "気气事民类類力員员们家", "名": "单單義义称稱片古刺札字",
+                 "명": "의단절령", "장": "부님기미소", "원": "본장래"}
+        for unit, words in glued.items():
+            for word in words:
+                korean = unit in "명장원"
+                text, plain = ((f"엄마한테 오늘 보낼 482{unit}{word} 내일까지 꼭 부탁해요", f"엄마한테 오늘 보낼 482{unit} 내일까지 꼭 부탁해요") if korean else
+                               (f"我们需要准备482{unit}{word}明天下午要用的那些东西", f"我们需要准备482{unit}，明天下午要用的那些东西"))
+                hidden = [vault_turns.clean_turns(turns(["vault set KEY zqhunter2", t]))[1][-1] for t in (text, plain)]
+                self.assertEqual(hidden, [True, False], text)
+        for text in ("请你帮我打印100张照片，明天下午要用", "我们想买100本书和一些笔，送给学校", "公司这次来了100人左右，请准备午饭", "请帮我准备100名学生的午饭和水果", "내일 저녁에 손님 100명이 오니까 준비해 주세요", "이번 주까지 포스터 300장 인쇄해 주세요 꼭"):
+            self.assertFalse(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", text]))[1][-1], text)
+
     def test_a_request_that_said_enough_before_its_number_shows(self):
         """The price of the test above: the second list, requests too, stays hidden while the watch runs."""
         for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
