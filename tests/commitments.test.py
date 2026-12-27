@@ -116,6 +116,12 @@ class _Ws(unittest.TestCase):
     def rec(self, cid):
         return next(r for r in store.read(self.ws) if r["id"] == cid)
 
+    def self_held(self, who="@agent:hs"):
+        """The caller is the agent the ADD rows name as holder."""
+        p = mock.patch.object(commitments, "_self_mxid", lambda: who)
+        p.start()
+        self.addCleanup(p.stop)
+
 
 class RoundTrip(_Ws):
     def test_add_list_done_drop(self):
@@ -179,7 +185,7 @@ class Concurrency(_Ws):
     def test_processes_through_the_cli(self):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws))
         ps = [subprocess.Popen([sys.executable, str(CLI), "add", *ADD[:-4], "--do", f"p{i}", "--from", "t",
-                                "--trigger", "time:2027-01-01T00:00:00Z"], env=env, stdout=subprocess.DEVNULL,
+                                "--summary", "a shareable line", "--trigger", "time:2027-01-01T00:00:00Z"], env=env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL) for i in range(10)]
         self.assertEqual([p.wait(timeout=120) for p in ps], [0] * 10)
         self.assertEqual(sorted(r["action"] for r in store.read(self.ws)), sorted(f"p{i}" for i in range(10)))
@@ -509,6 +515,74 @@ class EarlyReminder(_Clocked):
             commitments._notify_holder({**rec, "room_row": "r1"}, "!agents:hs")
         self.assertIn("cm-0000abcd reaches its deadline (Sat Dec 19, 6:00 PM CET): s.", self.runs[0][-2])
         self.assertIn("row r1 reaches its deadline (Sat Dec 19, 6:00 PM CET).", self.runs[1][-2])
+
+
+class NoSummary(_Clocked):
+    """A row nobody may read the words of is not put to the owner: add refuses it for another
+    holder, and an overdue one goes to the lead with its id and the request for a summary."""
+    LEAD = "@lead.agent:hs"
+
+    def setUp(self):
+        super().setUp()
+        self.h.lead_agent = lambda: self.LEAD
+
+    def mentions(self, who):
+        return [r[4] for r in self.runs if r[2:4] == ["mention", who]]
+
+    def private_late_row(self):
+        self.self_held()
+        a = self.add(FIRE, "--deadline", (T0 - timedelta(hours=3)).isoformat(), summary=None)
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "fire").write_text("x")
+        return a
+
+    def test_add_refuses_a_row_someone_else_holds_without_a_summary(self):
+        self.self_held("@someone.else:hs")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc, _ = self.cli("add", *ADD, "--trigger", FIRE)
+        self.assertEqual((rc, store.read(self.ws)), (2, []))
+        [line] = err.getvalue().splitlines()
+        self.assertIn('--summary "<one line', line)
+        self.assertNotIn("testers", line)
+
+    def test_add_with_a_summary_or_for_itself_still_works(self):
+        self.self_held("@someone.else:hs")
+        self.add(FIRE, summary="a shareable line")
+        self.self_held("@agent:hs")
+        self.add(FIRE, summary=None)
+        self.assertEqual(len(store.read(self.ws)), 2)
+
+    def test_an_overdue_row_without_a_summary_never_becomes_an_owner_card(self):
+        a = self.private_late_row()
+        self.due_at(0)
+        for minutes in (60, 120, 300):
+            self.due_at(minutes)
+        self.assertEqual(self.asked, [])
+        [told] = self.mentions(self.LEAD)
+        self.assertIn(a, told)
+        self.assertIn("summary", told)
+        self.assertNotIn("testers", told)
+        self.assertNotIn("share it", told)
+
+    def test_without_a_lead_it_is_reported_not_put_to_the_owner(self):
+        self.h.lead_agent = lambda: ""
+        a = self.private_late_row()
+        self.due_at(0)
+        out = self.due_at(60)
+        self.assertEqual((self.asked, out["surfaced"]), ([], []))
+        self.assertTrue(any(a in e and "summary" in e for e in out["errors"]), out["errors"])
+
+    def test_once_the_row_has_a_summary_it_goes_the_normal_way(self):
+        a = self.private_late_row()
+        self.due_at(0)
+        self.due_at(60)
+        rc, _ = self.cli("summary", a, "--summary", "a shareable line")
+        self.assertEqual((rc, self.rec(a)["summary"]), (0, "a shareable line"))
+        self.due_at(120)
+        self.due_at(240)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("a shareable line", self.asked[0])
 
 
 class LeadFirst(_Clocked):
@@ -955,6 +1029,7 @@ class Privacy(_Ws):
         self.assertEqual(self.rec(a)["quote"], ADD[3])
 
     def test_without_a_summary_the_row_stays_local(self):
+        self.self_held()
         room = FakeRoom()
         a = self.add(FIRE, "--link", "https://chat.example/m/1", h=hooks(room=room), summary=None)
         self.assertEqual(room.rows, {})
@@ -962,6 +1037,7 @@ class Privacy(_Ws):
         self.assertEqual(room.rows, {})
 
     def test_notices_name_the_summary_only(self):
+        self.self_held()
         a = self.add(FIRE, summary="a shareable line")
         self.assertEqual(commitments.describe(self.rec(a)), "a shareable line")
         b = self.add(FIRE, summary=None)

@@ -176,6 +176,19 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
     return mutate(workspace, _add)
 
 
+def set_summary(workspace: Path, cid: str, summary: str) -> dict:
+    """Give a recorded row the one shareable line it lacks. StoreError for an unknown id."""
+    text = _clean(summary, "summary")
+
+    def _set(records):
+        for r in records:
+            if r.get("id") == cid:
+                touch(r, summary=text)
+                return dict(r)
+        raise StoreError(f"no commitment {cid}")
+    return mutate(workspace, _set)
+
+
 def close(workspace: Path, cid: str, status: str, reason: Optional[str] = None) -> dict:
     """`done` or `dropped`; a closed record stays as it was. StoreError for an unknown id."""
     def _close(records):

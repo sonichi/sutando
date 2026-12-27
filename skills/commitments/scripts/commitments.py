@@ -292,8 +292,12 @@ def _notify_lead(rec: dict, room: Optional[str], lead: str) -> str:
         choices = (f"drop it ({CLI_PATH} drop {rec['id']} --reason '<why>'), keep waiting, escalate "
                    f"({CLI_PATH} escalate {rec['id']}), or take it over / reassign it (add a new row with "
                    "the new --holder, then drop this one)")
-    text = (f"{_overdue_text(rec, name)} You are its lead: {choices}. If it is still open "
-            f"{_span(_lead_window_sec())} from now, the owner is asked. ({ref}.)")
+    if rec.get("summary"):
+        after = f"If it is still open {_span(_lead_window_sec())} from now, the owner is asked."
+    else:
+        after = (f"It has no summary, so the owner is not asked about it until it has one: add one with "
+                 f"{CLI_PATH} summary {rec['id']} --summary '<one line, nothing private>'.")
+    text = f"{_overdue_text(rec, name)} You are its lead: {choices}. {after} ({ref}.)"
     return _mention(lead, room, text)
 
 
@@ -575,6 +579,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
         return (escalate(r) and calm(r)
                 and (not via_lead(r) or store.lead_window_over(r, now, hooks.lead_window())))
     for rec in [r for r in store.read(ws) if escalate(r) and not r.get("surfaced_at") and r["id"] not in reminded_now]:
+        private = not rec.get("summary")    # no words the owner may be shown: never an owner card
         if via_lead(rec) and not rec.get("lead_notified_at"):
             # Releasing a NOT_SENT lead claim stamps lead_unreached_at under the same lock, so a
             # row is either retried with the lead or handed to the owner, never both.
@@ -582,10 +587,14 @@ def due(ws: Path, hooks: Hooks) -> dict:
                        lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
                        hooks, out, "lead_notified", f"overdue report to the lead {lead}", lead_open,
                        self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()})
-            _send_once(ws, rec, "surfaced_at",
-                       lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
-                                        if can_notice(rec) else NOT_SENT),
-                       hooks, out, "surfaced", "overdue notice to the owner", owner_fallback)
+            if not private:
+                _send_once(ws, rec, "surfaced_at",
+                           lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
+                                            if can_notice(rec) else NOT_SENT),
+                           hooks, out, "surfaced", "overdue notice to the owner", owner_fallback)
+        elif private:
+            out["errors"].append(f"{rec['id']}: overdue, but it has no summary, so the owner is not asked: "
+                                 f"{CLI_PATH} summary {rec['id']} --summary '<one line, nothing private>'")
         elif owner_ready(rec):
             _send_once(ws, rec, "surfaced_at",
                        lambda rec=rec: hooks.surface_owner({**rec, "lead": lead}, room) if can_notice(rec) else NOT_SENT,
@@ -677,6 +686,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     p.add_argument("--link")
     p.add_argument("--deadline")
     p.add_argument("--summary", help="what the commitments room may read when the ask was made elsewhere")
+    p = sub.add_parser("summary", help="give a row the summary it was recorded without")
+    p.add_argument("id")
+    p.add_argument("--summary", required=True)
     p = sub.add_parser("list")
     p.add_argument("--holder")
     p.add_argument("--all", action="store_true")
@@ -700,10 +712,20 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     ws = Path(workspace)
     try:
         if a.cmd == "add":
+            if not (a.summary or "").strip() and not _is_self(a.holder, None):
+                # Held by someone else, its reminders and overdue notices have no words to show.
+                raise ValueError("a row someone else holds needs --summary, one line it may be shown by "
+                                 "(never the ask's own words if they are private), "
+                                 "e.g. --summary \"<one line, nothing private>\"")
             rec = store.add(ws, asked_by=a.asked_by, quote=a.quote, holder=a.holder, trigger=a.trigger,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
                             summary=a.summary)
             print(rec["id"])
+            _try_sync(ws, hooks)
+        elif a.cmd == "summary":
+            if not store.ID_RE.match(a.id):
+                raise ValueError(f"not a commitment id: {a.id!r}")
+            print(store.set_summary(ws, a.id, a.summary)["id"])
             _try_sync(ws, hooks)
         elif a.cmd == "list":
             for r in store.read(ws):

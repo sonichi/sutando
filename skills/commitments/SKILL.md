@@ -13,8 +13,13 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  [--summary "<one line the agents room may read>"]
+  --summary "<one line the agents room and the owner may read>"
 ```
+
+`--summary` is required when another agent holds the row: its reminders and overdue notices have no
+other words to show, and an overdue row without one is never put to the owner as a card; its holder's lead
+is asked to add one (`commitments.py summary <id> --summary "<one line>"`). Never put the ask's own
+words in it if they are private. A row you hold yourself may be recorded without one; it stays on this computer.
 
 It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to interpret:
 
