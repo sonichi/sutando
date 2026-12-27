@@ -1193,6 +1193,29 @@ while True:
 '''
 
 
+# The script itself, both halves, except that the pause between two tries of our line lasts a second instead of ten. Each
+# pause, and the end of the tries, is a line in a file, so that a case waits for a try and not for a time.
+QUICK = r'''
+import os, sys, time
+real, pause = time.sleep, 10.0
+def say(what):
+    with open(os.environ["STOP_TRIES"], "a") as f: f.write(what + "\n")
+def sleep(s):
+    if s == pause: say("tried")
+    real(1.0 if s == pause else s)
+time.sleep = sleep
+sys.path.insert(0, os.environ["STOP_SCRIPTS"])
+import stop_interrupt as si
+assert si.RESUME_EVERY_S == pause
+go, si.__file__ = si.resume, __file__       # its detached half is this file again
+def resume(*a, **k):
+    try: return go(*a, **k)
+    finally: say("ended")
+si.resume = resume
+sys.exit(si.main())
+'''
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class RealPane(BridgeStop):
     """Both halves as the watcher starts them, on a real tmux server, with the shared sender."""
@@ -1223,10 +1246,11 @@ class RealPane(BridgeStop):
     def got(self, name):
         return (self.d / name).read_text().splitlines() if (self.d / name).exists() else []
 
-    def start(self, why):
-        """The handler itself, as src/stop_hooks.py runs it; its detached half goes on by itself."""
-        env = {**os.environ, "SUTANDO_TMUX_SOCKET": self.sock, si.ENABLE_KEY: "1", "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}
-        rc = subprocess.run([sys.executable, str(SCRIPTS / "stop_interrupt.py"), TARGET, "--tasks-dir", str(self.tasks), "--workspace",
+    def start(self, why, *script):
+        """The handler itself, as src/stop_hooks.py runs it; its detached half goes on by itself. `script` runs in its place."""
+        env = {**os.environ, "SUTANDO_TMUX_SOCKET": self.sock, si.ENABLE_KEY: "1", "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws),
+               "STOP_TRIES": str(self.d / "tries"), "STOP_SCRIPTS": str(SCRIPTS)}
+        rc = subprocess.run([sys.executable, *(script or (str(SCRIPTS / "stop_interrupt.py"),)), TARGET, "--tasks-dir", str(self.tasks), "--workspace",
                              str(self.ws), "--control-file", str(self.ctl(why))], env=env, stderr=subprocess.DEVNULL, timeout=30).returncode
         self.assertEqual(rc, 0)
         self.addCleanup(lambda: (self.ws / "results" / f"{self.CTL}.txt").exists() or subprocess.run(["pkill", "-f", str(self.ws)]))
@@ -1332,9 +1356,9 @@ class RealPane(BridgeStop):
         for new_session in (False, True, "in the same pane"):
             with self.subTest(new_session=new_session):
                 self.pane(draft="half a sentence")          # so our line can't go yet
-                self.start("task_cancelled")
-                self.until(lambda: self.got("stopped"))
-                time.sleep(3)
+                (self.d / "quick.py").write_text(QUICK)
+                self.start("task_cancelled", str(self.d / "quick.py"))
+                self.until(lambda: self.got("tries"))
                 if new_session == "in the same pane":
                     other = self.another_window("respawn-pane", "-k", "-t", "=sutando-core:0")
                 elif new_session:
@@ -1343,7 +1367,9 @@ class RealPane(BridgeStop):
                     other = self.another_window("new-session", "-d", "-s", "sutando-core", "-x", "90", "-y", "20")
                 else:
                     other = self.another_window()
-                time.sleep(14)
+                before = len(self.got("tries"))
+                # The second of these tries began after the other stood there; or there are no more tries.
+                self.until(lambda: len(self.got("tries")) >= before + 2 or self.got("tries")[-1] == "ended")
                 self.assertEqual((self.got("taken"), (other / "taken").exists()), ([], False))
                 if not new_session:                         # the stopped window is in front again, and its box empty
                     subprocess.run(["tmux", "-S", self.sock, "kill-window", "-t", "=sutando-core:1"], check=True)
@@ -1353,10 +1379,10 @@ class RealPane(BridgeStop):
                 self.finish()
 
     def finish(self):
-        """The control task is answered, so the detached half gives up; its marks go for the next case."""
+        """The control task is answered, so the detached half gives up (`ended`); its marks go for the next case."""
         done = self.ws / "results" / f"{self.CTL}.txt"
         done.write_text("[no-send]")
-        time.sleep(11)
+        self.until(lambda: self.got("tries")[-1] == "ended")
         for f in (done, self.ws / "state" / "stop-interrupts" / TARGET):
             f.unlink(missing_ok=True)
 
