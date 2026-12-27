@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _helpers import temp_cleanup
+
 TESTS = Path(__file__).resolve().parent
 SHORT = "/tmp" if os.path.isdir("/tmp") else None
 
@@ -93,6 +95,21 @@ class TempCleanup(unittest.TestCase):
                   "    return real(path, *a, **k)\nos.mkdir = mkdir")
         self.assertEqual(self.left("assert os.path.dirname(tempfile.gettempdir()) == d\nassert os.listdir(d)", before=before),
                          ["x" * 40])
+
+    @unittest.skipUnless(SHORT, "needs /tmp")
+    def test_a_folder_asked_for_without_a_mark_never_holds_it_wherever_the_mark_would_come_from(self):
+        spells = "tempfile._RandomNameSequence.__next__ = lambda self: 'ab_zq_ab'"  # the worst names tempfile can draw
+        body = ("from _helpers.temp_cleanup import folder_without\nassert 'zq' in tempfile.mkdtemp()\n"
+                "d = folder_without('zq', 'box-')\nassert os.path.isdir(d) and 'zq' not in d, d\nprint(d)")
+        source = f"import os, sys, tempfile\n{spells}\nsys.path.insert(0, {str(TESTS)!r})\nimport _helpers\n{body}"
+        r = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertFalse(os.path.exists(r.stdout.strip()), "it goes too")
+        self.assertEqual(self.left("from _helpers.temp_cleanup import folder_without\nd = folder_without('zq', 'box-')\n"
+                                   "assert os.path.dirname(d) == tempfile.gettempdir()"), [])
+        for mark in ("12", "box", ""):
+            with self.assertRaises(ValueError):
+                temp_cleanup.folder_without(mark, "box-")
 
     def test_they_can_be_kept_for_a_look(self):
         self.assertEqual(len(self.left("tempfile.mkdtemp()", SUTANDO_TEST_KEEP_TEMP="1")), 1)
