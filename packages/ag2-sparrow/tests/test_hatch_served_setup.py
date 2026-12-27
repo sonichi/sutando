@@ -26,6 +26,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+from _helpers.temp_cleanup import folder_without  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -319,7 +320,7 @@ def anonymous_github_fetch_lines(source):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        self.home = Path(folder_without("zq9", "hatch-"))  # the shortest made-up secret here
         self.addCleanup(shutil.rmtree, self.home)
         self.state = self.home / "state"
         self.state.mkdir()
