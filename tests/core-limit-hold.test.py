@@ -1468,10 +1468,62 @@ class ModelSwitchWayOut(unittest.TestCase):
         """No checkout to find the resolver in, or no bash to run it: the gate reads no seat."""
         from unittest import mock
         import sutando_config
-        with mock.patch.object(sutando_config, "_find_repo_root", return_value=None):
+        import os
+        # The caller's folder is set, so a fallback to it would be seen.
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            with mock.patch.object(sutando_config, "_find_repo_root", return_value=None):
+                self.assertIsNone(clh._launch_config_dir())
+            with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("bash")):
+                self.assertIsNone(clh._launch_config_dir())
+
+    def _alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def test_a_hanging_helper_is_unknown_quickly_and_leaves_nothing_running(self):
+        """A stuck helper: the call ends within the limit, reads no seat (never the caller's
+        folder), and ends the helper's whole process group."""
+        from unittest import mock
+        import sutando_config
+        pids = self.ws / "pids"
+        repo = self.fake_repo(f'sleep 30 & echo "$$ $!" > "{pids}"; wait\n')
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            start = time.monotonic()
             self.assertIsNone(clh._launch_config_dir())
-        with mock.patch("subprocess.run", side_effect=FileNotFoundError("bash")):
-            self.assertIsNone(clh._launch_config_dir())
+            took = time.monotonic() - start
+        self.assertLess(took, clh._RESOLVE_TIMEOUT_S + 3, "the time limit holds")
+        self.assertLessEqual(clh._RESOLVE_TIMEOUT_S, 5)
+        left = [int(p) for p in pids.read_text().split()]
+        self.assertEqual(len(left), 2)
+        end = time.monotonic() + 3
+        while any(self._alive(p) for p in left) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual([p for p in left if self._alive(p)], [], "no helper process is left behind")
+
+    def test_one_reading_resolves_the_seat_once(self):
+        from unittest import mock
+        import sutando_config
+        repo = self.fake_repo(None)
+        calls = []
+        real = clh._resolve_seat
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.object(clh, "_resolve_seat", side_effect=lambda r: calls.append(r) or real(r)), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            with clh.seat_read():
+                with clh.seat_read():
+                    self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
+                self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
+                os.environ["CLAUDE_CONFIG_DIR"] = str(self.ws / "seat-b")
+                self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-b"), "other inputs, other answer")
+            self.assertEqual(len(calls), 2)
+            clh._launch_config_dir()
+            self.assertEqual(len(calls), 3, "outside a reading every call resolves")
 
     def test_health_check_revives_a_core_switched_away_from_the_hold(self):
         from unittest import mock

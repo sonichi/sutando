@@ -135,9 +135,6 @@ class Workspace(unittest.TestCase):
         patch = mock.patch.object(ca, "core_config_dir", return_value=self.core)
         patch.start()
         self.addCleanup(patch.stop)
-        seat = mock.patch.dict(os.environ, seat_env(self.core, self.ws))
-        seat.start()
-        self.addCleanup(seat.stop)
         self.a, self.b = ca.account_digest(ORG_A), ca.account_digest(ORG_B)
 
     @staticmethod
@@ -403,6 +400,10 @@ class _Launched(Workspace):
         patch = mock.patch.object(cfg, "workspace", return_value=self.ws)
         patch.start()
         self.addCleanup(patch.stop)
+        # The launcher resolves the core's folder as this workspace's configured seat.
+        seat = mock.patch.dict(os.environ, seat_env(self.core, self.ws))
+        seat.start()
+        self.addCleanup(seat.stop)
         self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
         self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
         if self.STORED:

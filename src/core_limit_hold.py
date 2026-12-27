@@ -579,24 +579,70 @@ def _binds(hold: dict, launch_model: Optional[str], launch_account: Optional[str
 _RESOLVE_CCD = 'source "$1/src/claude_config_dir.sh" && resolve_claude_config_dir "$1" core-limit-hold'
 
 
+# A stuck helper must not stall a reading: past this the seat is unknown.
+_RESOLVE_TIMEOUT_S = 3.0
+_seat_memo: Optional[dict] = None
+
+
+@contextlib.contextmanager
+def seat_read():
+    """Within one reading, resolve the launch seat once: the answer is kept until the block ends."""
+    global _seat_memo
+    outer = _seat_memo
+    if outer is None:
+        _seat_memo = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _seat_memo = None
+
+
 def _launch_config_dir() -> Optional[str]:
     """The config dir the launcher runs the core in, from the launcher's own resolver
     (src/claude_config_dir.sh): the configured seat over a caller's CLAUDE_CONFIG_DIR, so the
-    watchdog reads the seat it launches. None where the launcher would refuse to start."""
-    import subprocess
+    watchdog reads the seat it launches. None where the launcher would refuse to start, and
+    where the resolver cannot be run or does not answer in time (unknown, never the caller's)."""
     from sutando_config import _find_repo_root
     repo = _find_repo_root()
     if repo is None:
         return None
+    key = (str(repo), os.environ.get("CLAUDE_CONFIG_DIR"), os.environ.get("SUTANDO_WORKSPACE"),
+           os.environ.get("SUTANDO_TEST_MODE"))
+    memo = _seat_memo
+    if memo is not None and key in memo:
+        return memo[key]
+    seat = _resolve_seat(repo)
+    if memo is not None:
+        memo[key] = seat
+    return seat
+
+
+def _resolve_seat(repo) -> Optional[str]:
+    import signal
+    import subprocess
     try:
-        run = subprocess.run(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
     except (OSError, subprocess.SubprocessError):
         return None
+    try:
+        out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1)
+        return None
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return None
     # Command substitution drops trailing newlines only; a seat name may end in spaces.
-    seat = run.stdout.rstrip("\n")
+    seat = (out or "").rstrip("\n")
     # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success.
-    return seat if run.returncode in (0, 2) and seat else None
+    return seat if proc.returncode in (0, 2) and seat else None
 
 
 def launch_config_dir() -> Optional[str]:
