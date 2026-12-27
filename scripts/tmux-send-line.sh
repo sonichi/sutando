@@ -113,16 +113,15 @@ look() {
   [ "${4:-}" != Enter ] || args+=(--enter)
   SEEN=unread; WHY="the pane did not answer"; COUNT=0; AT=""; ROW=""; MARK=""
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
-  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')$(on_mark "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
-  first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW MARK <<< "$first"; AT="${first%"${ROW:+ $ROW}${MARK:+ $MARK}"}"
+  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
+  first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
   said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
   [ -n "$said" ] || { AT=""; return 1; }
   read -r SEEN COUNT WHY <<< "$said"
+  [ "$SEEN" != may ] || { MARK="$WHY"; WHY=""; }
   [ "${AT%% *}" = "$PANE0" ] || { SEEN=away; WHY="another pane stands in its place"; }
   [ "$SEEN" = may ]
 }
-# on_mark <text> <printf format>: as on_row, for the row of the command list that is marked, when it is the command <text> begins with.
-on_mark() { [ -z "$(on_row "$1" x)" ] || case "$1" in /*) set -- "${1%% *}" "$2"; printf "$2" "#{C/r:^ +[^ A-Za-z0-9/]+ ${1//./[.]}( |\$)}" ;; esac; }
 # key_when <text> <known|dialog> <limit|""> <key...>: EVERY key of this script goes through here, but for the plain sends at
 # its end. The caller's condition, then the look, then at once the key; the server compares pane, process, cursor and the row of
 # the text with the look as the key goes: what a person typed in between can end
@@ -136,8 +135,8 @@ key_when() {
   pred="#{&&:#{==:#{pane_id} #{pane_pid},$id $pid},#{==:#{cursor_x} #{cursor_y},$x $y}}"
   # The server names only the first such row. An earlier copy of the line scrolls up when the session takes ours.
   [ "${ROW:-0}" = 0 ] || pred="#{&&:$pred,#{==:$(on_row "$holds" %s),$ROW}}"
-  # The mark moves with the arrow keys, and an Enter runs what it stands on.
-  [ "$1" != Enter ] || [ -z "$MARK" ] || pred="#{&&:$pred,#{==:$(on_mark "$holds" %s),$MARK}}"
+  # The mark moves with the arrow keys, and an Enter runs what it stands on: for one, MARK is its line and what that line reads.
+  [ -z "$MARK" ] || pred="#{&&:$pred,#{==:#{C/r:${MARK#* }},${MARK%% *}}}"
   # Typing leaves a pane's mode, as it always did; Enter and Backspace are never sent into one.
   if [ "$1" != -l ]; then
     [ "$mode" = 0 ] || { SEEN=away; WHY="the pane is being scrolled"; return 1; }

@@ -392,24 +392,43 @@ def _newer_gate(newer: str, adapter: RuntimeAdapter) -> Optional[str]:
 _DIALOG_SHAPE = re.compile(r"^\s*(?:[❯›»>]\s*)?\d{1,2}[.)]\s+\S|^\s*[╭╰┌└│┃]|[(\[]y/n[)\]]", re.I | re.M)
 
 
-def marks_another_command(capture: str, line: str, adapter: RuntimeAdapter = CLAUDE) -> bool:
-    """Whether the command list at the input box, on either side of it, marks another command than the one `line` begins
-    with: an Enter runs the marked one. A row may show another name in brackets, or be cut at its start."""
+def marked_command(capture: str, adapter: RuntimeAdapter = CLAUDE) -> "Optional[tuple[int, str]]":
+    """(row, the name as shown) of the marked row of the command list at the input box, on either side of it; None
+    without one. An Enter runs that command."""
     rows = [_SGR.sub("", raw).rstrip() for raw in (capture or "").splitlines()]
     at = pane_composer.prompt_index(rows, adapter)
-    if at is None or not line.startswith("/"):
-        return False
+    if at is None:
+        return None
     end = next((i for i in range(at + 1, len(rows)) if BORDER_LINE.match(rows[i])), len(rows))
-    for side in (rows[end + 1:], rows[:max(at - 1, 0)][::-1]):
-        for row in side:
-            if not (row[:1] == " " and pane_composer.COMMAND_ROW.match(row) or row.startswith(" " * 8)):
+    for side in (range(end + 1, len(rows)), range(at - 2, -1, -1)):
+        for i in side:
+            if not (rows[i][:1] == " " and pane_composer.COMMAND_ROW.match(rows[i]) or rows[i].startswith(" " * 8)):
                 break
-            marked = re.match(rf"\s+{adapter.glyph}\s*(\S+(?: \S+)*)", row)
+            marked = re.match(rf"\s+{adapter.glyph}\s*(\S+(?: \S+)*)", rows[i])
             if marked:
-                ours, shown = line.split()[0].lower(), marked[1].lower()
-                name, _, other = shown.partition(" (")
-                return not (ours == name or ours[1:] == other.rstrip(")") or shown[0] == "…" and ours.endswith(shown[1:]))
-    return False
+                return i, marked[1]
+    return None
+
+
+def marks_another_command(capture: str, line: str, adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """Whether the marked command is another than the one `line` begins with. A row may show another name in brackets, or
+    be cut at its start."""
+    marked = marked_command(capture, adapter) if line.startswith("/") else None
+    if marked is None:
+        return False
+    ours, shown = line.split()[0].lower(), marked[1].lower()
+    name, _, other = shown.partition(" (")
+    return not (ours == name or ours[1:] == other.rstrip(")") or shown[0] == "…" and ours.endswith(shown[1:]))
+
+
+def mark_as_tmux_finds_it(capture: str, adapter: RuntimeAdapter = CLAUDE) -> str:
+    """"<line> <pattern>" for tmux's own search of the screen: the marked row's line, counted from 1, and what only a row
+    with the mark and that name reads. Signs that mean something to tmux stand as any. "" without a marked row."""
+    marked = marked_command(capture, adapter)
+    if marked is None:
+        return ""
+    name = re.sub(r"[^A-Za-z0-9/_ -]+", "[^ ]+", marked[1])
+    return f"{marked[0] + 1} ^ +{adapter.glyph} {name}( |$)"
 
 
 def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
@@ -1317,7 +1336,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
         state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
                                may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor, a.enter))
-        print(state, len(held), why)
+        print(state, len(held), why or (mark_as_tmux_finds_it(text, adapter) if a.enter and state == MAY else ""))
         return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":
         text = _read_stdin()

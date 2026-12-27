@@ -136,9 +136,15 @@ class Reading(unittest.TestCase):
             self.assertEqual(may(text), (pane_gate.MAY, ""), "no list, or none of it marked")
         self.assertFalse(pane_gate.marks_another_command(box("hello", "  ❯ /exit   Exit\n"), "hello"), "only a command has a list")
 
+    def test_the_marked_row_is_named_for_tmux_by_its_line_and_what_it_reads(self):
+        for name, shown in (("/model", "/model"), ("/clear (reset, new)", "/clear [^ ]+reset[^ ]+ new[^ ]+"), ("…ng-name", "[^ ]+ng-name"), ("/team:a.b", "/team[^ ]+a[^ ]+b")):
+            text = box("/model", f"    /first   x\n  ❯ {name}   y\n")
+            self.assertEqual(pane_gate.mark_as_tmux_finds_it(text), f"7 ^ +❯ {shown}( |$)")
+        self.assertEqual((pane_gate.mark_as_tmux_finds_it(box("/model", MODE)), pane_gate.mark_as_tmux_finds_it("")), ("", ""))
+
     def test_the_real_screens_mark_the_command_that_was_typed_whole(self):
         for name, line, ok in (("below-model", "/model", True), ("below-exit-name-of-words", "/exit", True), ("above-exit-status-line", "/exit", True), ("above-model-status-line-80x24", "/model", True),
-                               ("below-schedule-crons", "/schedule-crons", True), ("below-no-match", "/schedule-crons", True), ("none-model-name", "/model claude-opus-5-5", True), ("below-cut-name-80x24", "/zz", False)):
+                               ("below-schedule-crons", "/schedule-crons", True), ("below-no-match", "/schedule-crons", True), ("below-other-name-in-brackets", "/quit", True), ("below-only-in-a-folder", "/schedule-crons", False), ("none-model-name", "/model claude-opus-5-5", True), ("below-cut-name-80x24", "/zz", False)):
             self.assertEqual(pane_gate.marks_another_command(screen(name)[0], line), not ok, name)
 
     def test_the_older_line_in_the_transcript_is_not_the_box(self):
@@ -166,13 +172,13 @@ class Sending(OnTmux):
         self.pane(then_rows=RULE + LIST + "  Trust it? Press Enter to accept, Esc to cancel\n", then="typed")
         self.assertEqual((self.type("/model"), self.box(), self.got("enters")), (9, "/model", ""), self.said)
 
-    def moving(self, marked):
+    def moving(self, marked, rows=LIST):
         """The list with its mark on row `marked`, drawn anew all the time, so that the file moves it."""
-        rows = LIST.replace("❯", " ").splitlines(keepends=True)
+        rows = rows.replace("❯", " ").splitlines(keepends=True)
         return RULE + "".join("  ❯ " + r[4:] if n == marked else r for n, r in enumerate(rows))
 
-    def mark(self, marked):
-        (self.dir / "new").write_text(self.moving(marked))
+    def mark(self, marked, rows=LIST):
+        (self.dir / "new").write_text(self.moving(marked, rows))
         (self.dir / "new").rename(self.dir / "late")
 
     def test_the_marked_command_decides_what_becomes_of_our_line(self):
@@ -190,24 +196,34 @@ class Sending(OnTmux):
         self.each(sends, ((0, None, (0, "/model\n", False)), (3, None, (10, "", False)), (3, 0, (0, "/model\n", False))))
 
     def test_a_mark_that_moves_as_the_enter_goes_lets_none_go(self):
-        """The sender is stopped after its look, with the Enter on its way to the server."""
-        self.pane(then_rows=self.moving(0), then="typed", helpers=True)
-        bin_ = self.dir / "bin"
-        bin_.mkdir()
-        (bin_ / "tmux").write_text(f"""#!/bin/bash
-case " $* " in *" if-shell "*) echo x >> {self.dir}/keys
-  if [ "$(wc -l < {self.dir}/keys)" -eq 2 ]; then touch {self.dir}/held; until [ -e {self.dir}/go ]; do sleep 0.05; done; fi ;; esac
+        """The sender is stopped after its look, with the Enter on its way to the server. Also when our command is shown in
+        brackets or cut at its start, and when an earlier row of the screen reads like the marked one."""
+        def held(pane, case):
+            line, rows, above, moves, want = case
+            pane.pane(then_rows=pane.moving(0, rows), then="typed", helpers=True, above=above)
+            bin_ = pane.dir / "bin"
+            bin_.mkdir()
+            (bin_ / "tmux").write_text(f"""#!/bin/bash
+case " $* " in *" if-shell "*) echo x >> {pane.dir}/keys
+  if [ "$(wc -l < {pane.dir}/keys)" -eq 2 ]; then touch {pane.dir}/held; until [ -e {pane.dir}/go ]; do sleep 0.05; done; fi ;; esac
 exec {shutil.which("tmux")} "$@"
 """)
-        (bin_ / "tmux").chmod(0o755)
-        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "/model", "--socket", self.sock, "--refuse-if-pending"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                                  env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
-        self.until((self.dir / "held").exists)
-        self.mark(3)
-        self.until(lambda: "❯ /exit" in self.screen())
-        (self.dir / "go").touch()
-        said = sender.communicate(timeout=90)[1]
-        self.assertEqual((sender.returncode, self.got("enters"), self.box()), (10, "", ""), said)
+            (bin_ / "tmux").chmod(0o755)
+            sender = subprocess.Popen(["bash", SENDER, pane.SEAT, line, "--socket", pane.sock, "--refuse-if-pending"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                      env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+            pane.until((pane.dir / "held").exists)
+            if moves:
+                pane.mark(1, rows)
+                pane.until(lambda: "❯ /last" in pane.screen())
+            (pane.dir / "go").touch()
+            said = sender.communicate(timeout=90)[1]
+            pane.assertEqual((sender.returncode, pane.got(), "❯ " + line + "\n" in pane.screen()), want, said)
+        last = "    /last                       The last one\n"
+        shapes = [("/model", "    /model                      Switch model\n" + last, []), ("/reset", "    /clear (reset)              Start anew\n" + last, []), ("/a-long-name", "    …ng-name                    Do it\n" + last, []),
+                  ("/a.b", "    /a.b                        Do it\n" + last, []), ("/model", "    /model                      Switch model\n" + last, ["  - /model   is what I would send", "  > /model"])]
+        cases = [(*shape, moves, (10, "", False) if moves else (0, shape[0] + "\n", False)) for shape in shapes for moves in (True, False)]
+        cases.append((*shapes[0][:2], ["  ❯ /model   as shown before"], False, (10, "", False)))  # not to be told apart: none goes
+        self.each(held, cases)
 
     def test_clear_own_takes_a_command_out_that_was_left_there(self):
         self.pane(rows=RULE + LIST, draft="/model")
