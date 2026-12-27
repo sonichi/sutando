@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.cheap_passes import cheap_passes  # noqa: E402
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
 gw, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
@@ -64,6 +65,9 @@ class OneRoom(unittest.TestCase):
             p = mock.patch.object(gw, name, value)
             p.start()
             self.addCleanup(p.stop)
+        cheap = cheap_passes(gw)
+        cheap.__enter__()
+        self.addCleanup(cheap.__exit__, None, None, None)
         self.set = 0        # by how much the wall clock was set; the other one goes on
         for name, clock in (("time", lambda: self.now), ("monotonic", lambda: self.now - self.set)):
             p = mock.patch.object(gw.time, name, clock)
