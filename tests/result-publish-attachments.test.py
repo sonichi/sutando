@@ -34,6 +34,12 @@ sys.path.insert(0, str(REPO / "src"))
 import result_publish  # noqa: E402
 from policy.egress import attachment  # noqa: E402
 
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+from ag2_sparrow import result_publish as vendored_publish  # noqa: E402
+
+# The bridge imports the vendored copy, so what is decided in this process is checked on both.
+MODULES = (result_publish, vendored_publish)
+
 TASK = "id: {tid}\nsource: {source}\nchannel_id: !room:example.org\naccess_tier: team\nchannel_kind: room\ntask: send it\n"
 
 
@@ -112,35 +118,55 @@ class Attachments(unittest.TestCase):
     def test_a_file_kept_for_the_owners_dm_is_the_bridges_to_decide(self):
         kept = self.file(WS / "projects" / "p")
         (WS / "tasks" / "task-1.txt").write_text(TASK.format(tid="task-1", source="ag2space"))
-        body = f"Here.\n[file: {kept}]\n"
-        with mock.patch.object(attachment, "is_owner_dm_sendable", lambda path, workspace: False, create=True):
-            self.assertEqual(len(result_publish.refused_files(WS / "results" / "task-1.txt", body)), 1)
-        with mock.patch.object(attachment, "is_owner_dm_sendable", lambda path, workspace: path == str(kept), create=True):
-            self.assertEqual(result_publish.refused_files(WS / "results" / "task-1.txt", body), [])
+        target, body = WS / "results" / "task-1.txt", f"Here.\n[file: {kept}]\n"
+        for module in MODULES:
+            with mock.patch.object(attachment, "is_owner_dm_sendable", lambda path, workspace: False, create=True):
+                self.assertEqual(len(module.refused_files(target, body)), 1)
+            with mock.patch.object(attachment, "is_owner_dm_sendable", lambda path, workspace: path == str(kept), create=True):
+                self.assertEqual(module.refused_files(target, body), [])
 
     def test_a_pool_workers_own_results_folder_counts(self):
         own = self.file(WS / "workers" / "w" / "results")
-        body = f"Here.\n[file: {own}]\n"
-        self.assertEqual(result_publish.refused_files(own.parent / "task-1.txt", body), [])
-        self.assertEqual(len(result_publish.refused_files(WS / "results" / "task-1.txt", body)), 1)
+        for module in MODULES:
+            self.assertEqual(module.refused_files(own.parent / "task-1.txt", f"[file: {own}]\n"), [])
+            self.assertEqual(len(module.refused_files(WS / "results" / "task-1.txt", f"[file: {own}]\n")), 1)
 
     def test_an_unreadable_task_and_a_copy_without_the_policy(self):
-        body = f"Here.\n[file: {self.file(self.elsewhere.name)}]\n"
+        target, body = WS / "results" / "task-1.txt", f"[file: {self.file(self.elsewhere.name)}]\n"
         (WS / "tasks" / "task-1.txt").write_bytes(b"source: \xff\n")
-        self.assertEqual(len(result_publish.refused_files(WS / "results" / "task-1.txt", body)), 1, "every bridge leaves it out")
-        with mock.patch.dict(sys.modules, {"policy.egress": None}):
-            self.assertEqual(result_publish.refused_files(WS / "results" / "task-1.txt", body), [])
+        for module in MODULES:
+            self.assertEqual(len(module.refused_files(target, body)), 1, "every bridge leaves it out")
+            with mock.patch.dict(sys.modules, {"policy.egress": None}):
+                self.assertEqual(module.refused_files(target, body), [])
 
-    def test_a_script_and_the_override_skip_it_and_a_check_that_breaks_does_not_hold_a_reply(self):
+    def test_the_reasons_in_both_copies(self):
+        bad, proactive = self.file(self.elsewhere.name), WS / "results" / "proactive-1.txt"
+        for module in MODULES:
+            self.assertEqual(module.refused_files(proactive, "Just words.\n"), [])
+            self.assertEqual(module.refused_files(proactive, f"[file: ]\n[file: /nowhere/x.png]\n[file: {bad}]\n"), [
+                ("[file:]", "it names no file"), ("/nowhere/x.png", "there is no such file"),
+                (str(bad), "it is outside the folders files may be sent from")])
+
+    def in_process(self, module, body, name="proactive-2.txt"):
+        target, said = WS / "results" / name, io.StringIO()
+        target.unlink(missing_ok=True)
+        with mock.patch("sys.stderr", said), mock.patch.object(module, "read_stdin", lambda: body):
+            return module.main(["result_publish.py", str(target)]), said.getvalue(), target.exists()
+
+    def test_a_check_that_breaks_does_not_hold_a_reply(self):
+        body = f"Here.\n[file: {self.file(self.elsewhere.name)}]\n"
+        for module in MODULES:
+            code, said, written = self.in_process(module, body)
+            self.assertEqual((code, written), (2, False), said)
+            with mock.patch.object(module, "refused_files", side_effect=RuntimeError("x")):
+                code, said, written = self.in_process(module, body)
+            self.assertEqual((code, written), (0, True), said)
+            self.assertIn("attachment check not run (RuntimeError)", said)
+
+    def test_a_script_and_the_override_skip_it(self):
         body = f"Here.\n[file: {self.file(self.elsewhere.name)}]\n"
         self.assertEqual(self.publish(body, "--allow-undeliverable")[0::2], (0, True))
         self.assertEqual(self.publish(body, "--machine-notice", name="proactive-1.txt")[0::2], (0, True))
-        target, said = WS / "results" / "proactive-2.txt", io.StringIO()
-        with mock.patch.object(result_publish, "refused_files", side_effect=RuntimeError("x")), mock.patch("sys.stderr", said), \
-                mock.patch.object(result_publish, "read_stdin", lambda: body):
-            self.assertEqual(result_publish.main(["result_publish.py", str(target)]), 0)
-        self.assertIn("attachment check not run (RuntimeError)", said.getvalue())
-        self.assertTrue(target.exists())
 
     def test_slacks_folder_is_the_one_the_write_hook_knows(self):
         spec = importlib.util.spec_from_file_location("marker_guard", REPO / "hooks" / "result-file-marker-guard.py")
