@@ -227,5 +227,8 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                          sent=lead_round(marker), again=True)
                     marker = _record(ws, rec["id"])
                 out["unproposed"].append({**marker, **rec, "lead": lead})
+            marker = _record(ws, rec["id"])
+            if store.left_open({**marker, **row_now}, now):
+                out["left_open"].append({**marker, **row_now})
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

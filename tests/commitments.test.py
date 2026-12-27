@@ -642,7 +642,9 @@ class LeadFirst(_Clocked):
         [told] = self.mentions(self.LEAD)
         self.assertTrue(told.startswith("Pro Dev's commitment is past due: a shareable line. It was due "))
         for part in ("You are its lead. Look at its real state first.", f"done {a}", f"drop {a}", "take it over or reassign",
-                     f"propose {a} --option drop|wait|escalate --because", "The owner is not asked without that"):
+                     f"propose {a} --option drop|wait|escalate --because", "The owner is not asked without that",
+                     f'reply here with exactly: "{a}: drop, because <one plain sentence with what you found>" '
+                     f'(wait or escalate in place of drop), or "{a}: done".'):
             self.assertIn(part, told)
         when = [m for m in range(61, 60 * 24 * 8, 7) if self.due_at(m)["lead_notified"]]
         hours = [round((b - x) / 60) for x, b in zip([60] + when, when)]
@@ -664,6 +666,25 @@ class LeadFirst(_Clocked):
         self.assertEqual(argv[argv.index("--reason") + 1], "The testers answer on Friday.")
         self.assertEqual([o.split("=")[0] for o in self.options_of(-1)], ["Keep waiting", "Drop it", "Escalate"])
         self.assertEqual(self.propose(a), 2, "the owner has it already")
+
+    def test_a_row_the_owner_left_open_stays_listed_and_is_not_asked_about_again(self):
+        a = self.add(HOLD, "--deadline", T0.isoformat())
+        self.due_at(0)
+        self.propose(a, "wait")
+        self.assertEqual([r["id"] for r in self.due_at(60)["left_open"]], [a])
+        for minutes in (70, 60 * 24 * 30):
+            self.clock[0] = T0 + timedelta(minutes=minutes)
+            with mock.patch.object(triggers, "_run", self.fake_run):
+                _, out = self.cli("due", h=self.h)
+            self.assertIn(f"STILL OPEN: Commitment {a}, held by Pro Dev, was due Tue Dec 1, 1:00 AM CET: a shareable "
+                          "line. The owner has been asked, so don't ask again.", out)
+        self.assertEqual((len(self.asked), self.mentions(self.LEAD)), (1, []))
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "hold").write_text("x")
+        out = self.due_at(60 * 24 * 31)
+        self.assertEqual(([r["id"] for r in out["due"]], out["left_open"]), ([a], []), "then as a due row, once")
+        self.cli("done", a)
+        self.assertEqual(self.due_at(60 * 24 * 32)["due"], [])
 
     def test_the_card_the_owner_reads_opens_with_the_proposal(self):
         """Through the real card builder: no "None proposed", and Approve says which choice it is."""
@@ -794,7 +815,7 @@ class LeadFirst(_Clocked):
         self.assertEqual((len(tries), self.asked), (2, []))
 
     def test_after_an_escalation_too_the_owner_is_asked_only_with_a_proposal_made_since(self):
-        a = self.late_row()
+        a = self.add(HOLD, "--deadline", (T0 - timedelta(hours=3)).isoformat())
         self.due_at(0)
         self.propose(a, "escalate")
         self.due_at(60)
@@ -802,6 +823,7 @@ class LeadFirst(_Clocked):
         self.assertEqual(self.due_at(89)["unproposed"], [])
         out = self.due_at(90)
         self.assertEqual((len(self.asked), [r["id"] for r in out["unproposed"]]), (1, [a]), "the old one was answered")
+        self.assertEqual(out["left_open"], [], "one line for it, and not one that says to ask nobody")
         self.assertEqual(self.propose(a, "escalate"), 2, "it is escalated already")
         self.assertNotIn("escalate --because", commitments.unproposed_line(out["unproposed"][0]))
         self.assertEqual(self.propose(a, "drop"), 0)

@@ -175,7 +175,8 @@ class Shared(_Base):
         self.assertEqual([r["room_row"] for r in self.due()["unproposed"]], ["overdue"])
         self.assertEqual((self.overdue, self.propose("overdue")), ([], 0))
         self.due()
-        self.due()
+        [left] = self.due()["left_open"]
+        self.assertIn("STILL OPEN: Commitments table row overdue, held by Pro Dev", cli.left_open_line(left))
         self.assertEqual(self.overdue, ["overdue"])
         self.assertEqual(len(self.notices), 1)
 
@@ -409,6 +410,7 @@ class Shared(_Base):
         self.assertIn("propose --room-row r1 --option drop|wait|escalate", calls[0][4])
         self.assertIn("change the row's Holder", calls[0][4])
         self.assertIn("set the row's Status to Done or Dropped", calls[0][4])
+        self.assertIn('reply here with exactly: "row r1: drop, because ', calls[0][4])
 
     def test_escalate_refuses_a_closed_or_unknown_room_row(self):
         self.table.add("closed", status="done")

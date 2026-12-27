@@ -85,6 +85,14 @@ deadline and the reminder in the owner's local time. Its choices are **Drop it**
 **Escalate** (below). No path asks without a proposal. A row that isn't past its deadline, has no summary,
 or was put to the owner already is refused.
 
+A lead on another computer can't run the command for this host's row. The mention gives it the exact words to
+reply with in the room, for example `<id>: drop, because <what was found>` or `<id>: done`. When you see such a
+reply, record it here with `propose` or `done`.
+
+A row the owner was asked about and left open (**Keep waiting**, or no answer yet) is never asked about again
+on its own. `due` keeps printing it, as `STILL OPEN` while its trigger has not fired and as a due row after
+that, so somebody looks whether it is done.
+
 ### What `due` prints
 
 Each send is claimed first under the cache lock, so overlapping passes send once, and a pass that died

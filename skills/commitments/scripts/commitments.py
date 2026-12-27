@@ -307,6 +307,14 @@ def _look_first(rec: dict) -> str:
     return text
 
 
+def _reply_words(rec: dict) -> str:
+    """The words for a lead who cannot run the command here; this host's core records them."""
+    ref = f"row {rec['room_row']}" if rec.get("room_row") else rec["id"]
+    first, *others = _can_propose(rec)
+    return (f"If you cannot run these commands, reply here with exactly: \"{ref}: {first}, because <one plain sentence "
+            f"with what you found>\" ({' or '.join(others)} in place of {first}), or \"{ref}: done\".")
+
+
 def _notify_lead(rec: dict, room: Optional[str], lead: str) -> str:
     """Ask the holder's lead to look into an overdue row; without a proposal the owner is not asked."""
     if _is_self(lead, room):
@@ -315,8 +323,7 @@ def _notify_lead(rec: dict, room: Optional[str], lead: str) -> str:
         return NOT_SENT
     ref = f"Commitments table row {rec['room_row']}" if rec.get("room_row") else f"Commitment {rec['id']}"
     text = (f"{_overdue_text(rec, holder_name(rec.get('holder')))} You are its lead. {_look_first(rec)} The owner is "
-            f"not asked without that, and you are reminded while it stays open. If you cannot run the command, reply "
-            f"here with the choice and what you found. ({ref}.)")
+            f"not asked without that, and you are reminded while it stays open. {_reply_words(rec)} ({ref}.)")
     return _mention(lead, room, text)
 
 
@@ -327,6 +334,14 @@ def unproposed_line(rec: dict) -> str:
         if rec.get("lead") and rec.get("lead_notified_at") and not rec.get("lead_notified_at_local") else ""
     return (f"NEEDS A PROPOSAL: {ref}, held by {holder_name(rec.get('holder'))}, was due "
             f"{local_when(rec.get('deadline'))}: {_plain(rec)}.{told} {_look_first(rec)}")
+
+
+def left_open_line(rec: dict) -> str:
+    """`due`'s line, on every pass, for an overdue row the owner was asked about and nobody has closed."""
+    ref = f"Commitments table row {rec['room_row']}" if rec.get("room_row") else f"Commitment {rec['id']}"
+    close = "set the row's Status to Done" if rec.get("room_row") else f"{CLI_PATH} done {rec['id']}"
+    return (f"STILL OPEN: {ref}, held by {holder_name(rec.get('holder'))}, was due {local_when(rec.get('deadline'))}: "
+            f"{_plain(rec)}. The owner has been asked, so don't ask again. See whether it is done, and close it then ({close}).")
 
 
 def owner_question(rec: dict) -> tuple:
@@ -528,7 +543,8 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
 def due(ws: Path, hooks: Hooks) -> dict:
     """{"due": [records], "fired", "notified", "surfaced", "filed": [ids], "errors": [str]}."""
     out = {"fired": [], "notified": [], "surfaced": [], "filed": [], "errors": [], "shared_due": [],
-           "self_due": [], "lead_notified": [], "lead_self": [], "unproposed": []}
+           "self_due": [], "lead_notified": [], "lead_self": [], "unproposed": [],
+           "left_open": []}
     pilot = hooks.shared()
     client, room, pilot_client, rows = None, None, None, None
     local_shared = False
@@ -612,6 +628,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
                        self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()},
                        sent=shared.lead_round(rec), again=True)
     out["unproposed"] = [{**r, "lead": lead} for r in store.read(ws) if unproposed(r) and r["id"] not in reminded_now]
+    out["left_open"] = [r for r in store.read(ws) if store.left_open(r, now)]
     if pilot and rows is not None and scan_here:
         def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due", unsent=None,
                  sent=None, again=False):
@@ -784,6 +801,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(f"Commitment {rid} is due and held by this agent itself; no room mention was sent.")
             for r in out.get("unproposed", ()):
                 print(unproposed_line(r))
+            for r in out.get("left_open", ()):
+                print(left_open_line(r))
             if out["due"]:
                 print(REMINDER)
             for e in out["errors"]:

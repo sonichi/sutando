@@ -303,6 +303,12 @@ def proposed(rec: dict) -> Optional[dict]:
     return got if at and (escalated is None or at >= escalated) else None
 
 
+def left_open(rec: dict, now: datetime) -> bool:
+    """Overdue, its last question put to the owner, and in no other list: its trigger has not fired."""
+    asked = "escalation_surfaced_at" if rec.get("escalated_at") else "surfaced_at"
+    return bool(rec.get("status") == "open" and rec.get(asked) and overdue(rec, now))
+
+
 def owner_stage(rec: dict, now: datetime, grace_sec: float, wait_sec: float) -> Optional[str]:
     """Which question to the owner the row has come to (the key its send is stamped under), or None. It is
     asked only with a proposal (`proposed`); until then the row is its lead's, and the core's, to look into."""
