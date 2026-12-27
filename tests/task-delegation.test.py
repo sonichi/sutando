@@ -498,6 +498,15 @@ class BeforeATaskGoesOutAgain(unittest.TestCase):
         with mock.patch.object(Path, "stat", side_effect=PermissionError("no")), self.assertRaises(PermissionError):
             self.asked()
 
+    def test_held_goes_by_when_the_sessions_process_began(self):
+        import task_disposition as td
+        path = m.mark(self.ws, TID, 600)
+        self.assertTrue(td.held(self.ws, TID, os.getpid()))
+        os.utime(path, (1_000_000_000,) * 2)
+        self.assertFalse(td.held(self.ws, TID, os.getpid()), "from before the process began: a dead agent's")
+        with mock.patch.object(td.holder_lock, "start_time", return_value=None):
+            self.assertTrue(td.held(self.ws, TID, os.getpid()), "a process that can't be looked up: rather wait")
+
     def test_the_word_for_the_session_that_asks(self):
         self.assertEqual(self.says("--held"), "pending")
         path = m.mark(self.ws, TID, 600)
