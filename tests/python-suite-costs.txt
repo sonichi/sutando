@@ -15,7 +15,7 @@
 8 tests/account-card-codex-api-key.test.py
 1 tests/account-card-seal-python.test.py
 15 tests/account-card-sign-in-again.test.py
-151 tests/account-card.test.py
+12 tests/account-card.test.py
 16 tests/account-identity-egress.test.py
 1 tests/account-screen-record.test.py
 17 tests/account-signin-labels.test.py
