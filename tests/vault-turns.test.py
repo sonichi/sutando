@@ -339,20 +339,25 @@ class WorthLookingFor(unittest.TestCase):
 
     def test_a_sentence_that_gives_a_key_a_value(self):
         for start in (["vault set KEY", "> The value?"], ["vault set KEY zqhunter2", "> Stored."]):
-            for text in ("the new password for the door is zq81tw4x", "please change the api key to zq81tw4x", "TEST_KEY should now be set to zq81tw4x, okay"):
+            awaited = start[1] != "> Stored."
+            for text, sure in (("please change the api key to zq81tw4x", True), ("The password is zq81tw4x for the front door", True), ("I changed the password, it's zq81tw4x", True),
+                               ("the new password for the door is zq81tw4x", awaited), ("the password for the door should be zq81tw4x", awaited), ("TEST_KEY should now be set to zq81tw4x, okay", awaited)):
                 self.assertTrue(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
-                self.assertTrue(self.found(*start, text).get("zq81tw4x"), (start, text))
-        for text in ("what is the password policy", "the code in PR5334 is broken", "check the token usage of gpt-4o", "the key meeting is at 3pm", "our flight tomorrow morning is LH1224",
+                self.assertIs(self.found(*start, text).get("zq81tw4x"), sure, (start, text))
+        self.assertIs(self.found("vault set KEY zqhunter2", "> Stored.", "the token model is gpt-4o").get("gpt-4o"), False, "for the assistant's lines only")
+        for text in ("what is the password policy", "the code in PR5334 is broken", "check the token usage of gpt-4o", "the key meeting is at 3pm", "our flight tomorrow morning is LH1224", "rename it to PROD_KEY", "the name is TEST_KEY",
                      "I forgot my password for GitHub, can you reset it", "the token limit is 4096"):
             self.assertFalse(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", "> Stored.", text]))[1][-1], text)
 
     def test_a_value_that_came_encoded_is_looked_for(self):
         for text in ("https://example.com/?q=vault%20set%20KEY%20zq81tw4x", "open https://example.com/?q=vault+set+KEY+zq81tw4x&page=2#top and tell me",
-                     "vault%20set%20KEY%20zq81tw4x", "在 https://example.com/vault%2520set%2520KEY%2520zq81tw4x"):
+                     "vault%20set%20KEY%20zq81tw4x", "在 https://example.com/vault%2520set%2520KEY%2520zq81tw4x",
+                     "https://example.com/?page=2&q=vault%20set%20KEY%20zq81tw4x", "vault%20set KEY zq81tw4x", "vault%20set%20KEY zq81tw4x, please"):
             self.assertTrue(self.found(text, "> ok").get("zq81tw4x"), text)
             self.assertTrue(dict(vault_turns.clean_text(text)["removed"]).get("zq81tw4x"), text)
         self.assertTrue(self.found("vault set KEY zq82tw5x\nand https://example.com/?q=vault%20set%20B%20zq81tw4x").get("zq82tw5x"))
-        for text in ("see https://example.com/a%20b+c", "1 + 1 = 2"):
+        self.assertTrue(self.found("https://example.com/?q=vault%20set%20KEY%20zq81%26tw4x&b=1").get("zq81&tw4x"))
+        for text in ("see https://example.com/a%20b+c", "1 + 1 = 2", "vault%20set%20KEY and open the page"):
             self.assertEqual(self.found(text), {}, text)
 
     def test_a_sign_said_as_a_word_counts_as_none(self):

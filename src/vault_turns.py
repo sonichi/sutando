@@ -97,9 +97,9 @@ def _ordinary(word: str, said: str = "") -> bool:
 
 
 def _on_its_own(tokens: "list[str]", turn: str) -> bool:
-    """A turn that is little but one odd word; Chinese or Japanese words beside it don't count."""
+    """A turn that is little but one odd word, no name behind another word; Chinese or Japanese words don't count."""
     said = [t for t in tokens if t.lower() not in _FILLERS]
-    return sum(not grammar._EAST_ASIAN.search(t) for t in said) <= 2 and any(_odd(t, turn) for t in said)
+    return sum(not grammar._EAST_ASIAN.search(t) for t in said) <= 2 and any(_odd(t, turn) and not (n and _a_name(t)) for n, t in enumerate(said))
 
 
 def _spelled(tokens: "list[str]") -> bool:
@@ -170,10 +170,22 @@ def _names_a_key(tokens: "list[str]") -> bool:
     return _names_a_secret(tokens) or any("_" in t and _a_name(t) for t in tokens)
 
 
-def _gives(tokens: "list[str]", n: int, names: bool) -> bool:
-    """Whether the odd word `tokens[n]` is what a sentence that `names` a key gives it: "the password is ..."."""
-    before = tokens[n - 1] if n else ""
-    return names and bool(before.lower() in ("is", "to", "as") or grammar._SECRET_EAST_ASIAN.search(before)) and _odd(tokens[n], " ".join(tokens))
+_GIVING = ("is", "to", "as", "be", "it's", "it’s")
+
+
+def _given(tokens: "list[str]") -> "dict[int, bool]":
+    """Which odd words a sentence that names a key gives it ("the password is ..."), and whether the key stands right
+    before that "is": else the word may belong to something else. A name is no value."""
+    if not _names_a_key(tokens):
+        return {}
+    turn, out = " ".join(tokens), {}
+    for n in range(1, len(tokens)):
+        if _odd(tokens[n], turn) and not _a_name(tokens[n]):
+            if grammar._SECRET_EAST_ASIAN.search(tokens[n - 1]):
+                out[n] = True
+            elif tokens[n - 1].lower() in _GIVING:
+                out[n] = n > 1 and _names_a_key(tokens[n - 2:n - 1])
+    return out
 
 
 def _read_out(token: str) -> bool:
@@ -231,12 +243,30 @@ class _Removed:
 
     def command(self, text: str) -> None:
         """The commands in `text`: as typed, else as an address holds them, each part of one on its own."""
-        if grammar._COMMAND.search(grammar._seen(text)):
+        typed = grammar._COMMAND.search(grammar._seen(text))
+        if typed:
             self._typed(text)
-        plain = [grammar._without_codes(part)[0] for part in text.split() if "%" in part or "+" in part]
-        held = [part for part in plain if grammar._COMMAND.search(grammar._seen(part))]
-        for part in held or ([] if grammar._COMMAND.search(grammar._seen(text)) else [grammar._without_codes(text)[0]]):
-            self._typed(re.split("[&#]", part)[0])
+        held = False
+        for word in re.finditer(r"\S*[%+]\S*", text):
+            for part in re.split("[&#]", word[0]):  # before its codes are read: an encoded & belongs to a value
+                part = grammar._without_codes(part)[0]
+                if grammar._COMMAND.search(grammar._seen(part)):
+                    held = True
+                    self._typed(part)
+                    self._behind(part, text[word.end():])
+        if not typed and not held:
+            self._typed(grammar._without_codes(text)[0])
+
+    def _behind(self, part: str, after: str) -> None:
+        """The value of a command that ends with `part`, or with its name, in the words `after` it."""
+        view = grammar._seen(part)
+        said = _tokens(view[[*grammar._COMMAND.finditer(view)][-1].end():])
+        if len(said) > 1 or said and not _a_name(said[0]):
+            return
+        words = _tokens(grammar._seen(after))
+        words = words[1:] if not said else words
+        if words and (_odd(words[0]) or words[0].isdigit()):
+            self._add(words[:1], formed=True)
 
     def _typed(self, text: str) -> None:
         self._parts = []
@@ -251,10 +281,13 @@ class _Removed:
             typed = [*grammar._COMMAND.finditer(view)]  # none, when something else was taken out of the text
             self.turn(_tokens(view[typed[-1].end():]) if typed else [], begins=True)
 
-    def turn(self, tokens: "list[str]", begins: bool = False, unsure: bool = False) -> None:
-        """The words of a withheld turn, or those behind a command: `begins`, so the first may be the value. `unsure`: no
-        value was waited for, so it may as well be an ordinary answer."""
-        core, names = _core(tokens), _names_a_key(tokens)
+    def turn(self, tokens: "list[str]", begins: bool = False, awaited: bool = True) -> None:
+        """The words of a withheld turn, or those behind a command: `begins`, so the first may be the value. When none was
+        `awaited` and no key is named, it may as well be an ordinary answer."""
+        core, given = _core(tokens), _given(tokens)
+        unsure = not awaited and not _names_a_key(tokens)
+        for n, sure in given.items():
+            self._add([tokens[n]], unsure=not (sure or awaited))
         if not core or _only_a_name(core) and not _spelled(core):
             return
         turn = " ".join(core)
@@ -263,8 +296,8 @@ class _Removed:
             self._add(core, unsure=unsure)
         if len(core) > 1:
             for n, token in enumerate(core):
-                if _odd(token, turn):
-                    self._add([token], unsure=not _gives(core, n, names) and (unsure or talk and not (begins and n == 0)))
+                if _odd(token, turn) and token not in (tokens[g] for g in given):
+                    self._add([token], unsure=unsure or talk and not (begins and n == 0))
         self._parts = [] if talk else [*self._parts[-3:], core]
         for n in range(2, len(self._parts) + 1):
             self._add([t for part in self._parts[-n:] for t in part], unsure=unsure)
@@ -296,7 +329,7 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
             tokens = _tokens(seen)
             broken_off = tokens and not any(_ordinary(t, seen) for t in tokens)
             in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
-            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces or any(_gives(tokens, n, _names_a_key(tokens)) for n in range(len(tokens))))
+            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces or _given(tokens))
             left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
             waiting, spelled = (REST if hide else LATER) if left else None, hide and _spelled(tokens)
         elif waiting:
@@ -316,7 +349,7 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
             by.command(text)
             removed.found += by.found if by is not removed else []
         elif hide:
-            removed.turn(tokens, unsure=waited_for not in (VALUE, REST) and not _names_a_key(tokens))
+            removed.turn(tokens, awaited=waited_for in (VALUE, REST))
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
     return cleaned, withheld, waiting is not None and not ran_out, waiting is not None, removed.found

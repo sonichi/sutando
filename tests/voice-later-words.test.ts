@@ -88,6 +88,19 @@ describe('what was removed once', () => {
 		}
 	});
 
+	it('a sentence about a key keeps its ordinary words, and gives up only the value', () => {
+		const after = (said: string, ...later: Array<ReturnType<typeof user>>) => {
+			forgetRemoved();
+			texts(user('vault set TEST_KEY zq99-Yy8x'), agent('Stored.'), user(said));
+			return cleanVaultTurns(later).texts;
+		};
+		const compare = 'compare gpt-4o with the other one';
+		assert.deepEqual(after('the token model is gpt-4o', user(compare)), [compare]);
+		assert.deepEqual(after('rename it to PROD_KEY', agent('PROD_KEY is stored')), ['PROD_KEY is stored']);
+		for (const said of ['The password is zq81tw4x for the front door', 'https://example.com/?page=2&q=vault%20set%20KEY%20zq81tw4x', 'vault%20set KEY zq81tw4x'])
+			for (const text of after(said, user('try zq81tw4x on the back door as well'), agent('zq81tw4x is stored'))) assert.doesNotMatch(text, /zq81/, said);
+	});
+
 	it('is remembered whoever wrote the command', () => {
 		assert.doesNotMatch(texts(user('volt set'), agent('I run vault set TEST_KEY zq81-Tw4x'), agent('zq81-Tw4x is stored'))[2], /zq81/);
 		forgetRemoved();
