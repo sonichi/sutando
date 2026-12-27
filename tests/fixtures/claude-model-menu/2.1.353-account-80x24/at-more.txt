@@ -1,0 +1,11 @@
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+    ↑ 4 more
+    5.  Haiku 5.5              Fastest for quick answers
+    6.  Sonnet 5.6 ✔           Efficient for routine tasks (claude-sonnet-5-6)
+  ❯ ▸   More models
+
+
+
+
+  Enter to expand · Esc to cancel

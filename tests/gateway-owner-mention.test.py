@@ -49,7 +49,7 @@ ROOM = "!shared:ag2.space"
 
 def _task(tid, **kw):
     t = {"id": tid, "task": "@chi can you look at the deck?", "source": "ag2space",
-         "channel_id": ROOM, "source_room_id": ROOM, "source_message_id": "$m1",
+         "channel_id": ROOM, "source_room_id": ROOM, "source_message_id": f"$m-{tid}",
          "user_id": "@alice:ag2.space", "access_tier": "team"}
     t.update(kw)
     return t
@@ -121,9 +121,9 @@ class SharedPolicyInSrc(unittest.TestCase):
 
     def test_refusal_rule(self):
         task = "id: t\nowner_mentioned: true\ntask: hi\n"
-        self.assertTrue(egress.owner_mention_result_refused_by_room(task, "tell Chi"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room(task, "[no-send]"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
+        self.assertTrue(egress.result_refused_by_room(task, "tell Chi"))
+        self.assertFalse(egress.result_refused_by_room(task, "[no-send]"))
+        self.assertFalse(egress.result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
 
     def test_instruction_lines(self):
         from policy.guardrail import owner_mention_lines
@@ -312,6 +312,18 @@ class OrphanSweepRefusesTheRoom(_DeliveryHarness):
             self.sweep("task-om-orphan3", "tell Chi", owner_mentioned="true")
         self.assertEqual(self.posts, [])
         self.assertTrue((rgb.RESULTS_DIR / "task-om-orphan3.txt").exists())
+
+    def test_aged_observed_result_is_not_recovered_into_the_room(self):
+        me = "@chi:ag2.space"
+        for n, (whose, now, told) in enumerate(((me, me, True), (me, "@kim:ag2.space", False), (me, "", False), (None, me, False))):
+            tid = f"task-om-orphan4{n}"
+            with self.subTest(whose=whose, now=now), patch.dict(rgb._ROUTING, checked_owner=now, owner_dm=OWNER_DM), \
+                    patch.object(rgb, "refresh_routing", lambda *a, **k: None), \
+                    patch.object(rgb, "_reenroll_identity", lambda: "@agent.agent:ag2.space"), \
+                    patch.object(rgb, "_req", side_effect=OSError("no gateway here")):
+                self.sweep(tid, "They picked Tuesday", mentions_you="false", watch_mode="observe", watched_for=whose)
+                self.assertEqual([p for p in self.posts if p[0] == tid], [(tid, "[no-send]", True)])
+                self.assertEqual(len(list(rgb.RESULTS_DIR.glob(f"*{rgb.watched_tasks.token(tid)}*"))), int(told))
 
     def test_aged_ordinary_result_is_still_recovered(self):
         self.sweep("task-om-orphan2", "late answer")

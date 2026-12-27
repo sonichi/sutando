@@ -7,6 +7,7 @@ and that with the flag off nothing changes. Run:
 """
 import contextlib
 import importlib
+import io
 import json
 import os
 import shutil
@@ -31,7 +32,7 @@ PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hatch_adapter as ha  # noqa: E402
-from ag2_sparrow import workspace_lock
+from ag2_sparrow import send_allowlist, workspace_lock
 from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, keepalive, liveness, task_fields
 
 TID = "task-1784700000001"
@@ -45,7 +46,7 @@ TASK_FIELDS_STEP_S = 12
 
 def served(tid=TID):
     return {"id": tid, "task": "hi", "access_tier": "owner", "source": "ag2space",
-            "channel_id": "!r:x", "source_room_id": "!r:x", "source_message_id": "$e",
+            "channel_id": "!r:x", "source_room_id": "!r:x", "source_message_id": f"$e-{tid}",
             "user_id": "@bob:x"}
 
 
@@ -125,6 +126,111 @@ class Pass(unittest.TestCase):
         holder = workspace_lock.read_holder(self.m._LOCK_ROLE, self.m._LOCK_WS)
         self.assertIs(holder.get(self.m.HOOK_PASS_DECLARE), True)
         self.assertTrue(self.m._hook_pass_holds())
+
+
+AGENT, OWNER, DM = "@agent:x", "@bob:x", "!dm:x"
+BLOCK_PAGE = b"<!DOCTYPE html><title>Attention Required! | Cloudflare</title>"
+
+
+def answer(code, body):
+    return urllib.error.HTTPError("https://gw.example/relay", code, "x", {"CF-RAY": "8f2c1a9b7d3e4f50-LAX"}, io.BytesIO(body))
+
+
+class AnswersOverPasses(unittest.TestCase):
+    """Each pass is a process of its own: only what is on disk is there in the next."""
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        env = mock.patch.dict(os.environ, {"AGENT_MXID": AGENT})
+        env.start()
+        self.addCleanup(env.stop)
+        self.calls, self.now, self.trouble, self.members = [], time.time(), None, [AGENT, OWNER]
+        self.sent = {"/v1/results": [], "/media": [], "message": []}
+        (self.base / "results").mkdir()
+
+    def relay(self, method, path, body=None, **_k):
+        self.calls.append(path)
+        kind = next((k for k in self.sent if path.endswith(k)), (body or {}).get("op"))
+        if self.trouble and kind in self.sent and self.trouble(kind, body):
+            raise self.trouble(kind, body)
+        if kind in self.sent:
+            self.sent[kind].append(body)
+        if path.startswith("/v1/tasks?"):
+            first = not any(self.base.glob("tasks/**/*.txt"))
+            return {"tasks": [served()] if first else []}
+        if path == "/v1/agents":
+            return {"agents": [{"id": AGENT, "owner": OWNER, "owner_dm_room": DM}]}
+        if kind == "members":
+            return {"members": [{"user_id": m} for m in self.members]}
+        return {"ok": True, "event_id": f"$e{len(self.calls)}"}
+
+    def passes(self, n, apart=20.0):
+        for _ in range(n):
+            m = load_bridge(self.base)
+            m._req, self.m = self.relay, m
+            m._project_hitl = lambda **_k: None         # it reads the registry on each pass, for the cards
+            for lane in ("result", "file", "proactive"):
+                m._delivery_core(lane).backend.clock = lambda: self.now
+            self.assertTrue(m._acquire_singleton())
+            m._serve_once(5)
+            m._release_singleton()
+            self.now += apart
+            time.sleep(1.05)                    # the poll's stamp is in whole seconds
+
+    def write(self, body):
+        (self.base / "results" / f"{TID}.txt").write_text(body)
+
+    def test_an_answer_a_filter_blocks_is_replaced_by_the_line(self):
+        self.trouble = lambda kind, body: (answer(403, BLOCK_PAGE) if kind == "/v1/results"
+                                           and "curl" in body["body"] else None)
+        self.passes(1)
+        self.write("Run: curl example.org")
+        self.passes(6)
+        self.assertEqual([b["body"] for b in self.sent["/v1/results"]], [self.m.BLOCKED_LINE])
+        self.assertLessEqual(self.calls.count("/v1/results"), 5)
+
+    def test_a_file_waits_for_a_connection_and_goes_out_once_with_its_text(self):
+        plan = self.base / "plan.txt"
+        plan.write_text("the plan")
+        self.trouble = lambda kind, _b: urllib.error.URLError(ConnectionRefusedError()) if kind == "/media" else None
+        self.passes(1)
+        self.write(f"Here it is\n[file: {plan}]")
+        with mock.patch.object(send_allowlist, "_EXTRA_ROOTS", [str(self.base.resolve())]):
+            self.passes(3)
+            self.assertEqual(self.sent["/v1/results"], [])
+            self.trouble = None
+            self.passes(4, apart=60.0)
+        self.assertEqual((len(self.sent["/media"]), [b["body"] for b in self.sent["/v1/results"]]), (1, ["Here it is"]))
+
+    def test_a_lost_answer_is_told_although_no_record_named_the_owner_before(self):
+        self.trouble = lambda kind, _b: answer(400, b'{"error": "refused"}') if kind == "/v1/results" else None
+        self.passes(1)
+        self.write("The plan is A.")
+        self.passes(4)
+        (notice,) = self.sent["message"]
+        self.assertEqual(notice["room_id"], DM)
+        self.assertIn("I couldn't get one of my answers", notice["body"])
+
+    def test_with_no_private_owner_dm_nothing_is_told_and_the_owner_is_asked_for_seldom(self):
+        self.members.append("@third:x")
+        self.trouble = lambda kind, _b: answer(400, b'{"error": "refused"}') if kind == "/v1/results" else None
+        self.passes(1)
+        self.write("The plan is A.")
+        self.passes(8)
+        self.assertEqual(self.sent["message"], [])
+        self.assertLessEqual(self.calls.count("/v1/agents"), 2)
+        with mock.patch.object(self.m, "refresh_routing", side_effect=OSError("x")), \
+                mock.patch.object(self.m, "_PASS_ROUTING_STAMP", self.base / "none"):
+            self.write("Another answer.")
+            self.m._pass_routing({TID}, time.monotonic() + 5)   # isolated, like every step of a pass
+
+    def test_a_block_page_on_the_poll_is_no_refused_sign_in(self):
+        for page, refused in ((BLOCK_PAGE, False), (b'{"error": "unauthorized"}', True)):
+            m = load_bridge(self.base)
+            m._req = mock.Mock(side_effect=answer(403, page))
+            m._serve_once(5)
+            self.assertIs(json.loads(m.GATEWAY_STATUS_FILE.read_text())["auth_rejected"], refused)
 
 
 class Bounds(unittest.TestCase):
@@ -996,8 +1102,8 @@ class Budget(unittest.TestCase):
         def slow(*a, **k):
             raise TimeoutError("read timed out")
         with mock.patch.object(m, "_download_bytes", slow):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
-                             "a long-running bridge's failed fetch adds nothing")
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", "couldn't be downloaded"),
+                             "a long-running bridge has no deadline of its own to name")
             m._PASS.update(media_deadline=time.monotonic() + 5)
             self.addCleanup(m._PASS.update, media_deadline=None)
             out = m._maybe_fetch_media(f"look {marker}")
@@ -1005,8 +1111,8 @@ class Budget(unittest.TestCase):
         self.assertTrue(out.endswith(m._cut_media_note("")))
         with mock.patch.object(m, "_download_bytes",
                                side_effect=urllib.error.URLError(ConnectionRefusedError(61, "refused"))):
-            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}",
-                             "only a cut-off download gets the note")
+            self.assertEqual(m._maybe_fetch_media(f"look {marker}"), f"look {marker}\n\n" + m._cut_media_note("", "couldn't be downloaded"),
+                             "only a cut-off download is said to have run out of time")
 
     def test_a_timed_out_poll_keeps_the_last_good_poll_and_an_answer_advances_it(self):
         m = load_bridge(self.base)
@@ -1448,7 +1554,7 @@ class QuotedAttachment(unittest.TestCase):
         self.addCleanup(m._PASS.update, media_deadline=None)
         with mock.patch.object(m, "_download_bytes", slow):
             out = m._maybe_fetch_media(body)
-        self.assertTrue(out.endswith("what is in this?\n\n" + m.QUOTED_CUT_MEDIA_NOTE), out)
+        self.assertTrue(out.endswith("what is in this?\n\n" + m._cut_media_note(None)), out)
         tail = out[out.rindex("what is in this?"):]
         self.assertNotIn("secret.png", tail, "the quoted file's name stays inside the quoted record")
         self.assertNotIn("ask the sender", tail)
@@ -1608,7 +1714,7 @@ class OutboundOwnership(unittest.TestCase):
         def blocked(method, path, body=None, **k):
             if path == "/v1/results":
                 succ["proc"] = subprocess.Popen([sys.executable, "-c", BLOCKED_OUTBOUND_SUCCESSOR], env=env,
-                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertTrue(read_until(succ["proc"].stdout, "waiting"))
                 time.sleep(1.5)                    # the send is stuck; the successor is trying the locks
                 succ["early"] = succ["proc"].poll()
@@ -1616,12 +1722,41 @@ class OutboundOwnership(unittest.TestCase):
         m._req = blocked
         m._serve_once(5)
         m._release_singleton()
-        out, _ = succ["proc"].communicate(timeout=30)
-        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        out, err = succ["proc"].communicate(timeout=30)
+        reports = [ln for ln in out.splitlines() if ln.startswith("{")]
+        self.assertTrue(reports, f"the successor printed no report (exit {succ['proc'].returncode})"
+                                 f"\nstderr: {err[-2000:]}")
+        report = json.loads(reports[-1])
         self.assertIsNone(succ["early"], "the successor did not get the locks during the send")
         self.assertGreaterEqual(report["waited"], 1.4)
         self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
         self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
+
+    def test_a_pass_that_lets_go_between_a_refused_take_and_the_holder_read_is_followed(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "a bridge that is not a pass still stands it down")
+
+    def test_the_identity_lock_alone_freed_between_a_refused_take_and_the_holder_read_is_taken(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the identity lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "an identity another bridge holds still stands it down")
 
 
 class Liveness(unittest.TestCase):

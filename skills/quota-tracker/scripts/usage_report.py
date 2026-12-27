@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Claude Code's `/usage` plan rows into the quota record, per account, at a bounded cadence.
 
-`/usage` sent as a prompt to `claude -p --output-format stream-json` is answered locally, with no model
-turn, by an assistant message carrying `usage_report` (SDKUsageReport, experimental). Its rows include
-model-scoped weekly limits the status line does not report. src/quota_record.py files them.
+`claude -p` answers both requests below locally, with no model turn (the shapes are experimental). The
+rows include model-scoped weekly limits the status line does not report. src/quota_record.py files them.
+- `get_usage` with `skip_behaviors`, a control request on stdin: the plan rows only.
+- `/usage` as a prompt, only when the CLI does not know that request: it also reads every transcript of
+  the last seven days, which can outlast the time limit on a busy machine.
+A failed fetch keeps why in the account's state file as `last_failure`, one entry per request tried, in fixed
+words only; an answer without a model's line keeps that as `note`, and the model's last value stays recorded.
 
 The status line recorder calls `maybe_spawn`: a cheap due check, then a detached fetch, so a render or
 a turn never waits. The fetch runs from an empty temporary folder with a minimal environment and the
@@ -23,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +48,24 @@ FETCH_TIMEOUT_S = 60
 STALE_FACTOR = 3
 STATE_DIR = "quota-usage-report"
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
+# What a failure may be recorded as: the word is stored, never the text it was recognised in.
+RATE_LIMITED = "rate limited"
+ERRORS = (  # the first match counts, so a rate limit wins over the rest
+    (RATE_LIMITED, r"\brate.?limit|\btoo many requests\b|\bstatus(?: code)? 429\b"),
+    ("request not supported", r"unsupported control request|unknown option"),
+    ("not signed in", r"\bnot logged in\b|\blogin expired\b|/login\b|\boauth token (?:revoked|expired|has expired)"
+                      r"|\bauthentication_error\b|\bstatus(?: code)? 401\b"),
+    ("server error", r"\boverloaded|\binternal server error\b|\bstatus(?: code)? 5\d\d\b"),
+    ("network error", r"\b(?:ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b"
+                      r"|\bfetch failed\b|\bconnection error\b"),
+    ("no disk space", r"\bENOSPC\b|\bno space left on device\b"),
+    ("out of memory", r"\bENOMEM\b|\bout of memory\b"),
+    ("permission denied", r"\bEACCES\b|\bEPERM\b|\bpermission denied\b"),
+)
+GET_USAGE, SLASH_USAGE = "get_usage", "/usage"
+REQUEST_ID = "usage"
+CLI_FLAGS = ("--output-format", "stream-json", "--verbose", "--max-turns", "1", "--tools", "",
+             "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "project")
 
 
 def enabled(environ=None) -> bool:
@@ -112,34 +135,122 @@ def claude_binary(environ=None) -> Optional[str]:
     return shutil.which("claude", path=env.get("PATH"))
 
 
-def parse_stream(text: str) -> Optional[dict]:
-    """The `usage_report` of the first assistant message carrying one in stream-json output, else None."""
+class FetchFailed(Exception):
+    """No usable report. `attempts` says why, one entry per request tried."""
+
+    def __init__(self, attempts: list):
+        super().__init__("; ".join(f"{a['request']}: {a['reason']}" for a in attempts))
+        self.attempts = attempts
+
+
+def known_error(text: Any) -> str:
+    """The fixed word for an error text (ERRORS), else only its length: the text itself is never kept."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    return next((word for word, pattern in ERRORS if re.search(pattern, text, re.I)),
+                f"unknown error ({len(text)} characters)")
+
+
+def _messages(text: str):
     for line in text.splitlines():
         try:
             msg = json.loads(line)
         except ValueError:
             continue
-        if isinstance(msg, dict) and msg.get("type") == "assistant" and isinstance(msg.get("usage_report"), dict):
+        if isinstance(msg, dict):
+            yield msg
+
+
+def parse_stream(text: str) -> Optional[dict]:
+    """The `usage_report` of the first assistant message carrying one in stream-json output, else None."""
+    for msg in _messages(text):
+        if msg.get("type") == "assistant" and isinstance(msg.get("usage_report"), dict):
             return msg["usage_report"]
     return None
 
 
-def fetch(binary: str, config_dir: str, timeout: float = FETCH_TIMEOUT_S) -> Optional[dict]:
-    """One `/usage` request: no tools, no turns, no saved session, no setting source but the empty
-    folder's own, so no user hook or MCP server runs. None on any failure."""
+def parse_control(text: str) -> tuple:
+    """(report, error) of the `get_usage` answer in stream-json output; (None, None) with no answer.
+    The answer has the report's own `rate_limits.limits` rows."""
+    for msg in _messages(text):
+        answer = msg.get("response") if msg.get("type") == "control_response" else None
+        if not isinstance(answer, dict) or answer.get("request_id") != REQUEST_ID:
+            continue
+        if answer.get("subtype") == "success" and isinstance(answer.get("response"), dict):
+            return answer["response"], None
+        return None, known_error(answer.get("error")) or "no error text"
+    return None, None
+
+
+def _not_read(report: dict) -> bool:
+    """Whether the CLI says the account has plan limits yet gives no row list: its own read of them failed,
+    which is all it reports when that read was rate limited."""
+    limits = report.get("rate_limits")
+    return report.get("rate_limits_available") is True and not (
+        isinstance(limits, dict) and isinstance(limits.get("limits"), list))
+
+
+def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tuple:
+    """(report, why it failed) of one request: no tools, no turns, no saved session, no setting source but
+    the empty folder's own, so no user hook or MCP server runs. An answer with usable rows counts however the CLI ended."""
     env = {k: os.environ[k] for k in ENV_KEEP if os.environ.get(k)}
     env["CLAUDE_CONFIG_DIR"] = config_dir
+    if request == GET_USAGE:
+        cmd = [binary, "-p", "--input-format", "stream-json", *CLI_FLAGS]
+        asked = json.dumps({"type": "control_request", "request_id": REQUEST_ID,
+                            "request": {"subtype": GET_USAGE, "skip_behaviors": True}}).encode() + b"\n"
+    else:
+        cmd, asked = [binary, "-p", SLASH_USAGE, *CLI_FLAGS], b""
+    from quota_record import lanes_from_usage_report
+    why: dict = {"request": request}
     with tempfile.TemporaryDirectory(prefix="sutando-usage-") as cwd:
         try:
-            out = subprocess.run(
-                [binary, "-p", "/usage", "--output-format", "stream-json", "--verbose",
-                 "--max-turns", "1", "--tools", "", "--no-session-persistence",
-                 "--strict-mcp-config", "--setting-sources", "project"],
-                cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return None
-    return parse_stream(out.stdout.decode("utf-8", "replace")) if out.returncode == 0 else None
+            out = subprocess.run(cmd, cwd=cwd, env=env, input=asked, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=timeout, check=False)
+            code, stdout, stderr = out.returncode, out.stdout, out.stderr
+        except subprocess.TimeoutExpired as exc:
+            code, stdout, stderr = None, exc.stdout, exc.stderr
+        except OSError as exc:
+            return None, {**why, "reason": "not_started", "error": type(exc).__name__}
+    text = (stdout or b"").decode("utf-8", "replace")
+    report, error = parse_control(text) if request == GET_USAGE else (parse_stream(text), None)
+    if lanes_from_usage_report(report) is not None:
+        return report, None
+    if code is None:
+        why.update(reason="timeout", timeout_s=timeout)
+    elif report is not None and _not_read(report):
+        why.update(reason="usage_not_read", **({"exit_code": code} if code else {}))
+    elif code != 0:
+        why.update(reason="exit", exit_code=code)
+    elif error is not None:
+        why.update(reason="refused")
+    elif report is not None:
+        why.update(reason="no_usable_row")
+    else:
+        why.update(reason="no_answer")
+    if error is not None:
+        why["error"] = error
+    said = known_error((stderr or b"").decode("utf-8", "replace"))
+    if said:
+        why["stderr"] = said
+    return None, why
+
+
+def fetch(binary: str, config_dir: str, timeout: float = FETCH_TIMEOUT_S) -> dict:
+    """The usage report, by the light request, else by `/usage`; FetchFailed says why there is none.
+    After a timeout or a failed start `/usage` is not tried: it does the same work and more. Nor when the
+    first was rate limited or could not read the limits: it would ask the same endpoint again."""
+    report, why = _attempt(GET_USAGE, binary, config_dir, timeout)
+    if report is not None:
+        return report
+    if why["reason"] in ("timeout", "not_started", "usage_not_read") or RATE_LIMITED in (
+            why.get("error"), why.get("stderr")):
+        raise FetchFailed([why])
+    report, second = _attempt(SLASH_USAGE, binary, config_dir, timeout)
+    if report is not None:
+        return report
+    raise FetchFailed([why, second])
 
 
 def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optional[float] = None,
@@ -170,15 +281,24 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
                 _write_state(path, {**state, "next_at": at + every})
                 return "off_folder"
             mark = _mark(state, moved)  # one fetch per move, however it ends
-            _write_state(path, {**state, **mark, "next_at": at + FETCH_TIMEOUT_S})  # in flight: renders spawn no more
-            report = fetcher(binary, config_dir) if binary else None
+            _write_state(path, {**state, **mark, "next_at": at + 2 * FETCH_TIMEOUT_S})  # in flight: renders spawn no more
+            report, attempts = None, [{"reason": "no_binary"}]
+            if binary:
+                try:
+                    report, attempts = fetcher(binary, config_dir), [{"reason": "no_usable_row"}]
+                except FetchFailed as exc:
+                    attempts = exc.attempts
             if quota_record.lanes_from_usage_report(report) is None:
                 failures += 1
-                _write_state(path, {**mark, "next_at": at + backoff(every, failures), "failures": failures})
+                _write_state(path, {**mark, "next_at": at + backoff(every, failures), "failures": failures,
+                                    "last_failure": {"at": quota_record.iso(at), "attempts": attempts}})
                 return "failed"
             wrote = quota_record.record_usage_report(workspace, report, every * STALE_FACTOR, now=at,
                                                      config_dir=config_dir, probed=probed)
-            _write_state(path, {**mark, "next_at": at + every, "failures": 0})
+            state = {**mark, "next_at": at + every, "failures": 0}
+            if quota_record.model_row_missing(workspace, probed, report):
+                state["note"] = {"at": quota_record.iso(at), "reason": "no_model_row"}
+            _write_state(path, state)
             return "recorded" if wrote else "unchanged"
         finally:
             unlock_fd(fd)

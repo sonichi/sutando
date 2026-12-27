@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 
-from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason,
+from _gateway import (gate_allows, load_gate, gateway, http_json, degrade_reason_from,
                     quote, HTTPError, URLError)
 
 ACK = {"received": "🫡", "working": "⏳", "done": "✅", "fail": "⚠️"}
@@ -43,7 +43,7 @@ def _op(verb, room_id, event_id, key, agent_mxid, gate):
     try:
         http_json("POST", url, headers, {"event_id": event_id, "key": key})
     except HTTPError as e:
-        return _result(False, room_id=room_id, event_id=event_id, key=key, reason=degrade_reason(e.code))
+        return _result(False, room_id=room_id, event_id=event_id, key=key, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, event_id=event_id, key=key, reason=f"network error: {e}")
     return _result(True, room_id=room_id, event_id=event_id, key=key)

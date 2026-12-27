@@ -64,6 +64,14 @@ class Grammar(unittest.TestCase):
         self.assertEqual(pr.stamp_worker("proactive-5.txt", ""), "proactive-5.txt")
         self.assertEqual(pr.stamp_worker("/x/results/proactive-5.txt", W), f"proactive-5.by-{W}.txt")
 
+    def test_a_name_whose_time_is_over_is_claimed_by_no_lane_its_own_included(self):
+        import worker_lane
+        gate, until = worker_lane.claim_gate(W), 1_700_000_000
+        name = Path(pr.expiring_filename("x", until, "ag2space", W))
+        for now, claims in ((until - 1, True), (until, False)):
+            with mock.patch.object(pr.time, "time", return_value=now):
+                self.assertEqual(gate(name), claims)
+
     def test_a_malformed_worker_id_is_refused_not_spelled(self):
         for bad in ("Upper", "has space", "a" * 33, "-lead"):
             with self.assertRaises(ValueError):

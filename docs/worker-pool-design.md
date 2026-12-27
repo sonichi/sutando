@@ -420,8 +420,13 @@ exit 0 counts as sent, and only an exit the sender gives before typing anything 
 refusal; after typing, the sender re-reads the pane and withholds Enter unless the composer holds
 exactly the line on a pane still stopped (exit 9), and any later failure is 125. An outcome nobody
 confirmed (exit 1, 9, 75, 124, 125, an undocumented exit, or a sender that did not finish) keeps
-its claim, is never typed again, and the card says continue may not have gone
-through while the seat still shows its limit. Claude Code's usage-limit menu takes no typed
+its claim, and the card says continue may not have gone through while the seat still shows its limit. It is
+typed once more, and never a third time, when the seat still stands there at an empty composer 20 seconds later; a
+word left in the composer is taken out by the seat's monitor first. The same holds for a confirmed one while the CLI
+still shows its stopped-continue line below the last turn: none ran since. The card remembers each seat that
+stood at its limit, and the core, and closes only once each was seen at work or at its prompt afterwards: one that is
+closed, signed out, back at a shell, or stopped with a person's words in its box keeps it open, and its row says which.
+After a day it closes with "I stopped tracking this". Claude Code's usage-limit menu takes no typed
 line: within `SWITCH_FRESH_S` of a switch it gets at most one Escape per switch (no option chosen;
 the switch is the owner's answer to that limit). The pane is read just before the send, and the
 Escape goes through the fenced key sender: the tmux server sends it only while each row of that menu,
@@ -550,8 +555,9 @@ to now; nothing here stores or copies a sign-in. With a stored sign-in file, unt
 has moved the worker's status line names the account it launched on and "restart to use
 <new>" (or "previous account · restart to switch"), never the folder's new account. With
 none, it reads "next request uses <new>" until two requests have finished since the change,
-then names the new account; its usage is filed under the new account only once a reading
-shows that account's own usage windows. The adoption relies on Claude Code's
+then names the new account; its usage is filed under the new account only once the folder's
+sign-in has read the same for 15 minutes and the session's transcript records a served
+reply to a request started after that. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.

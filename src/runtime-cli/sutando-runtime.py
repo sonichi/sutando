@@ -35,7 +35,6 @@ resolved by rundir.py — the same actor chain the daemon uses).
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -53,6 +52,7 @@ sys.path.insert(0, str(_RUNTIME_API_DIR))
 from rundir import socket_path as _socket_path  # noqa: E402
 
 sys.path.append(str(_RUNTIME_API_DIR.parent))
+from quiet_args import QuietParser, unsaid, unsaid_fields  # noqa: E402
 from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 
@@ -684,7 +684,7 @@ def _print_resolve(result: dict) -> int:
               "(repair state/auth/entrance-links.json)", file=sys.stderr)
         return 4
     if not result.get("resolved"):
-        msg = f"not linked: {result.get('provider')} {result.get('subject')}"
+        msg = "not linked: that provider and subject"
         if result.get("verified_unlinked"):
             msg += " (provider-verified, awaiting owner authorization)"
         print(msg, file=sys.stderr)
@@ -780,7 +780,7 @@ def main(argv=None) -> int:
     # delegate must receive argv byte-for-byte or the two surfaces diverge.
     if raw and raw[0] == "outbox":
         return _delegate_outbox(raw[1:])
-    ap = argparse.ArgumentParser(prog="sutando-runtime")
+    ap = QuietParser(prog="sutando-runtime")
     sub = ap.add_subparsers(dest="group", required=True)
 
     apr = sub.add_parser("approval").add_subparsers(dest="cmd", required=True) \
@@ -920,6 +920,11 @@ def main(argv=None) -> int:
     tsk.add_parser("get-result").add_argument("task_id", nargs="?")
 
     args = ap.parse_args(argv)
+    given = [w for k, v in vars(args).items() if k not in ("group", "cmd", "sub", "priority", "type")
+             for w in (v if isinstance(v, list) else [v]) if isinstance(w, str)]
+
+    def refused(out) -> dict:
+        return unsaid_fields(out, ("error", "hint", "command", "provider", "subject"), *given)
     if args.group == "instance":
         # Registry discovery/start are FILE-based by design — they must work
         # with no daemon running, so they never require the socket.
@@ -928,13 +933,13 @@ def main(argv=None) -> int:
             out = instance_registry.start_instance(args.agent_id,
                                                    wait_s=args.wait,
                                                    instance=args.instance)
-            print(json.dumps(out, ensure_ascii=False, indent=1))
+            print(json.dumps(out if out.get("ok") else refused(out), ensure_ascii=False, indent=1))
             return 0 if out.get("ok") else 1
         if args.cmd == "attach":
             out = instance_registry.attach(args.agent_id,
                                            instance=args.instance)
             if not out.get("ok"):
-                print(json.dumps(out, ensure_ascii=False), file=sys.stderr)
+                print(json.dumps(refused(out), ensure_ascii=False), file=sys.stderr)
                 return 1
             if args.print:
                 print(shell_line(out["argv"]))
@@ -946,7 +951,9 @@ def main(argv=None) -> int:
             import terminal_open
             out = terminal_open.open_instance(args.agent_id, window=args.window,
                                               instance=args.instance)
-            print(json.dumps(out, ensure_ascii=False, indent=1))
+            # For an agent that is there, the command to run by hand is what was asked for.
+            known = out.get("ok") or instance_registry.attach(args.agent_id, instance=args.instance).get("ok")
+            print(json.dumps(out if known else refused(out), ensure_ascii=False, indent=1))
             return 0 if out.get("ok") else 1
         print(json.dumps({"instances": instance_registry.list_instances()},
                          ensure_ascii=False, indent=1))
@@ -1005,7 +1012,7 @@ def main(argv=None) -> int:
                     return _print_resolve(result)
                 return _print_stand_card(result, args.sub)
             if args.cmd == "stand" and args.sub == "resolve"                     and not result.get("resolved"):
-                print(json.dumps(result, ensure_ascii=False, indent=1))
+                print(json.dumps(refused(result), ensure_ascii=False, indent=1))
                 # same exit contract as human mode: conflict 3, corrupt 4
                 if result.get("store_corrupt"):
                     return 4
@@ -1059,7 +1066,7 @@ def main(argv=None) -> int:
                 timeout = args.timeout + 10
             result = _rpc(method, params, timeout=timeout)
     except (OSError, RuntimeError, ValueError) as e:
-        print(json.dumps({"error": str(e)}), file=sys.stderr)
+        print(json.dumps({"error": unsaid(e, *given)}), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=1))
     return 0

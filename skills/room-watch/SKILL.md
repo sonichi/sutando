@@ -40,7 +40,7 @@ room with the `s-space` tools in `<channel_id>` and record what it says, then go
   `... watch_state.py record --room '<channel_id>' --agent '<your mxid>' --source watch`.
   You are watching when its `watchers` names your mxid with `kind: agent`.
 - Otherwise read your own card with `room.agent_policy.read` (no `agent` argument) and record it
-  with `--source policy`: watching is `card.visibility: all` and `card.trigger: always`.
+  with `--source policy`: watching is `card.watchMode: observe`, or `card.visibility: all` and `card.trigger: always`.
 - When you or your owner change the watch (`room.watch.set`, or the room settings), or a read
   you made disagrees with the record, run `... watch_state.py forget --room '<channel_id>'` so
   the next message reads the room again. It drops only the watch verdict; the room's reply

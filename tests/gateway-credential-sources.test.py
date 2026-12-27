@@ -846,9 +846,11 @@ class DiscoveryCases:
             return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                     for n in ast.walk(f) if isinstance(n, ast.Call) and ast.unparse(n.func) in names}
         self.assertEqual(where({"open"}), {"_declaration_owned"}, "the one read: the declaration's own check")
-        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace", "os.makedirs", "os.chmod"}),
+        self.assertEqual(where({"private_file.replace_text", "os.makedirs", "os.chmod"}),
                          {"write_bridge_declaration", "_replace_file", "write_seat_credentials"})
-        self.assertEqual(where({"os.unlink"}), {"write_bridge_declaration", "remove_bridge_declaration", "_replace_file"})
+        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace"}), set(),
+                         "a file is written through private_file, the one temp-and-replace writer")
+        self.assertEqual(where({"os.unlink"}), {"remove_bridge_declaration"})
 
 
 
@@ -1080,6 +1082,9 @@ class RealSinks(unittest.TestCase):
                 else:
                     self.assertEqual((out["token"], out["source"]), ("", "none"))
                     self.assertIn("set REMOTE_TASK_TOKEN", out["exited"] or "", "it refuses to start, and says what to set")
+                    for source in ("listener token from s.space", "setup steps", "relay.token.issue",
+                                   "settings in s.space", "never in a chat"):
+                        self.assertIn(source, out["exited"] or "", "and where that token comes from")
 
     def test_a_missing_device_file_is_skipped_and_the_media_marker_is_carried(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1252,7 +1257,7 @@ class RealSinks(unittest.TestCase):
                 f"REMOTE_TASK_\\x54OKEN={secret}", f"REMOTE_TASK_\\124OKEN={secret}"))
                 + "ExecStart=/x\n")
             self.assertNotIn(secret, shown)
-            self.assertNotIn("x54", shown)
+            self.assertNotIn("x54", self.body(shown), "in the diff's own lines: a temp folder's random name can hold it")
             self.assertEqual(shown.count("-Environment=<withheld>\n"), 8)
 
     @staticmethod

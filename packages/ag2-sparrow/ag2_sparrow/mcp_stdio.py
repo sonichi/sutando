@@ -34,7 +34,21 @@ STATUS_NAME = "ag2-mcp-status.json"
 ROOM_TOOLS_HINT = ("When this session has the %s MCP tools, they act in AG2 Space as you, this agent: use "
                    "room_action_execute (the server's room.action.execute; find Actions with room_actions_search and "
                    "room_actions_describe) to create or edit Room Commons pages and for other room actions, and put "
-                   "the page link in your reply." % mcp_auth.SERVER_NAME)
+                   "the page link in your reply. For a yes your owner has not given yet, send one question card for one decision "
+                   "in your DM with them: Action room.question.ask, target_members your owner alone, expires_in_seconds 604800 (less "
+                   "if the matter ends sooner), and two buttons such as \"Yes, remove Weekly notes\" and \"No\". This one card "
+                   "to your owner is allowed, also when someone else's request led to it. If you can't tell for sure which "
+                   "room is your DM with your owner, treat it as no card. Use the names "
+                   "a person sees, never an id or an Action's name, and tell two things of one name apart in words; keep "
+                   "the exact ids and version in your notes under the question's id. Say what the asker is, not only what "
+                   "they call themselves (\"a guest who goes by Lin\"). If the answer to the call is unclear, repeat the "
+                   "same call with the same operation_id; if it stays unclear, say that you can't confirm the question "
+                   "arrived. Once the card is sent, say in one short line that you asked your owner, with no HANDOFF block. "
+                   "If no card can be sent, use the HANDOFF block and say that you can't ask right now, not why. Act only on "
+                   "your owner's own answer to that card, read back with room.question.inspect; a yes with a condition is a new "
+                   "question. If you can't tell for sure what it was "
+                   "about, or it no longer fits, ask again."
+                   % mcp_auth.SERVER_NAME)
 
 
 def mcp_proxy_command(value: "str | None") -> "tuple[str, str]":

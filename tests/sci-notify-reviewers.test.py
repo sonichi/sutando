@@ -93,6 +93,8 @@ def run_send(stub_payload, roster=None, stub_stderr=""):
     (root / "skills" / "agent-room-ops").mkdir(parents=True)
     copy = root / "skills/collaboration-intelligence/scripts/notify_reviewers.py"
     copy.write_text(SCRIPT.read_text())
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "quiet_args.py").write_text((REPO / "src" / "quiet_args.py").read_text())
     # the script imports its sibling: the skill ships as a directory, not a file
     (copy.parent / "roster_union.py").write_text(
         (SCRIPT.parent / "roster_union.py").read_text())
@@ -184,6 +186,8 @@ def run_room(members_payload, *extra, roster=None, env_overrides=None):
     (root / "skills" / "agent-room-ops").mkdir(parents=True)
     copy = root / "skills/collaboration-intelligence/scripts/notify_reviewers.py"
     copy.write_text(SCRIPT.read_text())
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "quiet_args.py").write_text((REPO / "src" / "quiet_args.py").read_text())
     # the script imports its sibling: the skill ships as a directory, not a file
     (copy.parent / "roster_union.py").write_text(
         (SCRIPT.parent / "roster_union.py").read_text())
@@ -219,6 +223,8 @@ def run_room_per_room(per_room: dict, default, *extra, roster=None):
     (root / "skills" / "agent-room-ops").mkdir(parents=True)
     copy = root / "skills/collaboration-intelligence/scripts/notify_reviewers.py"
     copy.write_text(SCRIPT.read_text())
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "quiet_args.py").write_text((REPO / "src" / "quiet_args.py").read_text())
     # the script imports its sibling: the skill ships as a directory, not a file
     (copy.parent / "roster_union.py").write_text(
         (SCRIPT.parent / "roster_union.py").read_text())
@@ -266,7 +272,7 @@ class RoomScopedPresence(unittest.TestCase):
         # recorded room must actually have been queried before it is recommended.
         p = run_room_per_room({"!elsewhere:x": _ABSENT, "!triage:x": _PRESENT}, _ABSENT,
                               "--room", "!elsewhere:x")
-        self.assertIn("NOT REACHABLE in !elsewhere:x", p.stderr)
+        self.assertIn("NOT REACHABLE in the --room given", p.stderr)
         self.assertIn("IS a member of !triage:x", p.stderr)
         self.assertIn("!triage:x", p.queried)         # verified, not asserted
         self.assertEqual(p.returncode, 5)             # distinct from other refusals
@@ -308,7 +314,7 @@ class RoomScopedPresence(unittest.TestCase):
         # room sends the operator to a second room that also reaches nobody.
         p = run_room_per_room({"!elsewhere:x": _ABSENT, "!triage:x": _ABSENT}, _ABSENT,
                               "--room", "!elsewhere:x")
-        self.assertIn("NOT REACHABLE in !elsewhere:x", p.stderr)
+        self.assertIn("NOT REACHABLE in the --room given", p.stderr)
         self.assertIn("absent from its recorded room !triage:x too", p.stderr)
         self.assertNotIn("post there deliberately", p.stderr)
         self.assertEqual(p.returncode, 5)

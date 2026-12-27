@@ -77,7 +77,6 @@ import ipaddress
 import socket
 import stat
 import ssl
-import tempfile
 import threading
 import time
 import unicodedata
@@ -90,6 +89,7 @@ from typing import Callable, Iterator, Mapping, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import private_file  # noqa: E402
 import workspace_lock  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 
@@ -440,6 +440,10 @@ class NoToken(ConnectionsError):
 
 class NoIdentity(ConnectionsError):
     """A named row with no recorded agent: its bridge would run as whichever agent it inherited."""
+
+
+class StaleLaunchRecord(ConnectionsError):
+    """A start could not record itself and an earlier launch record is still at the record's path."""
 
 
 class LaunchFailed(ConnectionsError):
@@ -1154,19 +1158,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
 def _atomic_text(path: Path, body: str) -> None:
     """Publish `body` at `path` by a 0600 temp file + fsync + `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    private_file.replace_text(path, body, 0o600, fsync=True, suffix=".tmp")
 
 
 def _write(path: Path, record: dict) -> None:
@@ -1615,6 +1607,11 @@ def _lane_owner_dms(row: Mapping[str, object], workspace: Optional[Path]) -> set
     """Every checked owner DM of the row's bridge, under its instance or a launch-key alias it runs as."""
     names = [str(row.get("instance") or "")] + alias_instances(row)
     return {dm for dm in (_owner_dm_as(row, inst, workspace) for inst in names) if dm}
+
+
+def is_owner_dm(room: str, workspace: Optional[Path] = None) -> bool:
+    """Whether `room` is the owner's checked DM with any agent of this install; no record is no."""
+    return bool(room) and any(room in _lane_owner_dms(row, workspace) for row in [{}, *read_rows(workspace)])
 
 
 def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict], Optional[dict]]":
@@ -3780,6 +3777,18 @@ def _writer_gone(sidecar: Mapping[str, object]) -> bool:
     return now is not None and not workspace_lock.same_start(started, now)
 
 
+def _failure_is_past(launch: Mapping[str, object], sidecar: Mapping[str, object], holders: list) -> bool:
+    """Whether a failed launch record is contradicted by a bridge it does not account for: one that
+    holds the lane under a pid the record does not give, or, with no holder, one whose last good poll
+    is later than the record. A record that is not contradicted is used; that is not proof it is current."""
+    if launch.get("ok") is not False:
+        return False
+    if any(holders):
+        return launch.get("pid") not in [pid for pid in holders if pid]
+    polled, written = sidecar.get("last_ok_ts"), launch.get("ts")
+    return all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in (polled, written)) and polled > written
+
+
 def status_for(row: Mapping[str, object], workspace: Optional[Path] = None) -> dict:
     """The row plus `status` (connected, last_ok_ts from gateway-status), the derived `state`,
     `running` (a bridge proven to hold the lease; None when the lease proves nothing), `legacy` (the
@@ -3791,6 +3800,9 @@ def status_for(row: Mapping[str, object], workspace: Optional[Path] = None) -> d
     if sidecar.get("connected") and gone:
         sidecar = {**sidecar, "connected": False}  # a bridge that died says nothing about now
     launch = _read_json(launch_record_path(inst, workspace))
+    if _failure_is_past(launch, sidecar, [_proven_holder(n, workspace) for n in [inst] + alias_instances(row)]
+                        if launch.get("ok") is False else []):
+        launch = {}
     out = dict(row)
     out["disabled"] = bool(row.get("disabled"))
     out["parked"] = bool(row.get("parked"))
@@ -4109,8 +4121,36 @@ def _record_launch(instance: str, workspace: Optional[Path], **fields) -> dict:
 
 def record_supervised_start(instance: str, *, pid: int, repo: Path, workspace: Optional[Path] = None) -> dict:
     """The launch record of a lane another supervisor starts in place (sparrowd's core), so its status
-    reads the start and not an earlier failed one; its lease is proven later, by the lease itself."""
-    return _record_launch(instance, workspace, ok=True, pid=pid, lease="supervised", repo=str(Path(repo).resolve()))
+    reads the start and not an earlier failed one; its lease is proven later, by the lease itself. Under
+    the records lock. When it cannot be written, the OSError is raised only once no file is left at the
+    record's path; while one is (it could not be removed, or the lock could not be taken to look),
+    StaleLaunchRecord is raised and the start must not go on. A file that stays keeps its bytes."""
+    path = launch_record_path(instance, workspace)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_records_lock(workspace))
+        except OSError as e:
+            raise StaleLaunchRecord(f"the records lock could not be taken ({type(e).__name__}), so whether an "
+                                    f"earlier launch record is at {path} could not be checked") from None
+        try:
+            return _record_launch(instance, workspace, ok=True, pid=pid, lease="supervised",
+                                  repo=str(Path(repo).resolve()))
+        except OSError as unwritten:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as kept:
+                raise StaleLaunchRecord(f"the launch record {path} was not written ({type(unwritten).__name__}) and the "
+                                        f"earlier one could not be removed ({type(kept).__name__}); it is left as it "
+                                        "was and is not this start's") from None
+            raise
+
+
+def _may_name(launch: Mapping[str, object], pid: int) -> bool:
+    """Whether the launch record gives `pid` as the process it started itself. A pid can be reused, so
+    this only rules a record out; it never shows which checkout a bridge runs from."""
+    return bool(pid) and launch.get("pid") == pid and launch.get("lease") != "alias_running"
 
 
 def _launch_record(instance: str, workspace: Optional[Path]) -> dict:
@@ -4682,13 +4722,15 @@ def reconnect(instance: str, *, repo: Path, logs_dir: Path, environ: Optional[Ma
     """Relaunch exactly this one bridge: refuse first, touching nothing, when the new one cannot
     start here (`_launch_preflight`); then stop the running one, learn the identity its token
     answers to now (a provisional row is re-keyed), and `launch`. A launch that still fails brings
-    the previous bridge back from the checkout its last good launch recorded, and says so."""
+    the previous bridge back from the checkout its last good launch recorded, and says so. That checkout
+    is not tried when the record does not give the stopped bridge as the process it started; a record
+    that does is taken at its word, which a reused pid can make wrong."""
     environ = os.environ if environ is None else environ
     _launch_preflight(instance, repo, environ, workspace, vault, python)
-    previous = _launch_record(instance, workspace)
-    previous_repo = previous.get("repo") or previous.get("last_repo") or ""
     # One hold from the stop through the relaunch: the primary wrapper's lane keeper waits on it.
     with _records_lock(workspace):
+        previous = _launch_record(instance, workspace)
+        previous_repo = previous.get("repo") or previous.get("last_repo") or ""
         known = _row_named(instance, workspace)
         stopped = _stop_row(known, workspace, kill) if known else stop_bridge(instance, workspace=workspace, kill=kill)
         rows = {r["instance"]: r for r in list_connections(workspace, vault=vault)}
@@ -4709,6 +4751,10 @@ def reconnect(instance: str, *, repo: Path, logs_dir: Path, environ: Optional[Ma
         except LaunchFailed as e:
             if not stopped or not previous_repo:
                 raise LaunchFailed(f"{e}; no previous bridge to bring back") from None
+            if not _may_name(previous, stopped):
+                raise LaunchFailed(f"{e}; the launch record does not give the stopped bridge (pid {stopped}) as the "
+                                   "process it started, so the checkout it names was not tried: the lane is down "
+                                   "until it is relaunched") from None
             if Path(previous_repo).resolve() == Path(repo).resolve():
                 raise LaunchFailed(f"{e}; the previous bridge ran from this same checkout, so it was not "
                                    "retried: the lane is down until it is relaunched") from None

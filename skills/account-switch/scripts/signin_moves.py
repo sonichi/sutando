@@ -9,7 +9,9 @@ the owner confirmed on a card that said so (`account_card.consent`; never an aut
 session's monitor (through `account_card.py session-account`).
 
     <workspace>/state/claude-signin-moves.json
-    {"v": 1, "folders": {<folder key>: {"to": <account key, 16 hex>, "at": <epoch s>, "by": "tap"|"auto"}},
+    {"v": 1, "folders": {<folder key>: {"to": <account key, 16 hex>, "at": <epoch s>, "by": "tap"|"auto",
+                         "from": <the account left, 16 hex>,
+                         "confirmed": true when the owner pressed Switch on the card that said sessions continue}},
      "pairs": [{"start": <"Started as" text>, "dest": <address>, "org": <organisation as drawn, "" for
                 none>, "at": <epoch s>}]}
 
@@ -21,7 +23,13 @@ exactly as Claude Code's screen names them: the switch that moved the folder kno
 start account nor the organisation text that screen shows, so the first time a pair is seen it is asked.
 At most MAX_PAIRS pairs, the newest kept.
 
-The folder key is 16 hex of the folder's resolved path. Identifiers only: no address, label or token.
+A switch the owner confirmed (`confirmed`: they pressed Switch on the card that said the sessions continue) is itself the consent for the sessions that were on the account it
+left: `covers` says whether a screen (its "Started as" and "Logged in as" addresses, and the organisation it
+draws after the login if any) belongs to that switch, however the organisation is worded or left out. It
+needs the account left (`from`, its key), which the switch knows and the screen only names; its address and
+organisation are read from the saved sign-ins when asked, so an account that was not saved asks.
+
+The folder key is 16 hex of the folder's resolved path. Identifiers only: no label or token.
 At most MAX_FOLDERS entries, the newest kept; the file is replaced whole under its lock. A write that
 fails leaves the switch made and no record, so a session that then asks is shown to the owner.
 
@@ -60,6 +68,7 @@ PAIR_TEXT_MAX = 254
 _TEXT = re.compile(r"[^\x00-\x1f\x7f]{0,%d}" % PAIR_TEXT_MAX)
 TAP, AUTO = "tap", "auto"
 _KEY = re.compile(r"[0-9a-f]{16}")
+_ORG_TEXT = re.compile(r"[^\x00-\x1f\x7f]{0,120}")
 
 
 def folder_key(folder) -> str:
@@ -72,7 +81,13 @@ def _entry(v) -> Optional[dict]:
     at = v.get("at")
     if isinstance(at, bool) or not isinstance(at, (int, float)) or at <= 0:
         return None
-    return {"to": v["to"], "at": int(at), "by": v["by"]}
+    out = {"to": v["to"], "at": int(at), "by": v["by"]}
+    left = v.get("from")
+    if isinstance(left, str) and _KEY.fullmatch(left):
+        out["from"] = left
+    if v.get("confirmed") is True and v["by"] == TAP:
+        out["confirmed"] = True
+    return out
 
 
 def _parse(raw: Optional[bytes]) -> Optional[dict]:
@@ -177,13 +192,16 @@ def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> boo
 def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     """The (start, dest, org) a screen draws for a session started on `before` and continued on `after`
     (their `oauthAccount` identities): the start as the address, or the address with its organisation in
-    parentheses; the destination address and its organisation name ("" for none). [] when either has no
-    address or they are the same account."""
+    parentheses; the destination address and its organisation name ("" for none, and for the personal
+    "<address>'s Organization", which the screen leaves out). [] when either has no address or they are the
+    same account."""
     def parts(acct):
         email = str((acct or {}).get("emailAddress") or "").strip()
         org = str((acct or {}).get("organizationName") or "").strip()
         return email, org
     (was, was_org), (to, org) = parts(before), parts(after)
+    org = "" if org.lower() == f"{to}'s organization".lower() else org
+    was_org = "" if was_org.lower() == f"{was}'s organization".lower() else was_org
     if "@" not in was or "@" not in to or (was.lower(), was_org) == (to.lower(), org):
         return []
     starts = [was] + ([f"{was} ({was_org})"] if was_org else [])
@@ -197,10 +215,15 @@ def approve_move(ws: Path, read, before: Optional[dict], after: Optional[dict], 
     return sum(approve_pair(ws, *pair, now=now) for pair in pairs) if pairs == move_pairs(before, after) else 0
 
 
-def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> bool:
-    """Keep that this skill moved `folder` to account `to`. True when written; never raises."""
+def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None, left: Optional[dict] = None,
+           confirmed: bool = False) -> bool:
+    """Keep that this skill moved `folder` to account `to`. `left`: the account it left, {"key", "email",
+    "org"}; only its key is kept. `confirmed`: the owner pressed Switch on the card that said the sessions continue on the new account
+    (only a tap can be); `covers` honours nothing else. True when written; never raises."""
     from file_lock import locked_file
-    entry = _entry({"to": to, "by": by, "at": time.time() if now is None else now})
+    extra = {"from": left.get("key")} if isinstance(left, dict) else {}
+    entry = _entry({"to": to, "by": by, "at": time.time() if now is None else now, **extra,
+                    **({"confirmed": True} if confirmed else {})})
     if entry is None or not folder:
         return False
     try:
@@ -255,5 +278,58 @@ def expected(ws: Path, folder, now: Optional[float] = None) -> dict:
     email = str((entry.get("account") or {}).get("emailAddress") or "").strip()
     if "@" not in email:
         return {"status": "none", "why": "unsaved"}
-    return {"status": "expected", "email": email, "label": entry.get("label") or email, "by": rec["by"],
-            "at": rec["at"], "ref": f"{fk}:{rec['to']}:{rec['at']}"}
+    out = {"status": "expected", "email": email, "label": entry.get("label") or email, "by": rec["by"],
+           "at": rec["at"], "ref": f"{fk}:{rec['to']}:{rec['at']}",
+           "org": str((entry.get("account") or {}).get("organizationName") or "").strip()}
+    left = signins._index(Path(ws)).get(rec.get("from") or "") or {}
+    left_email = str((left.get("account") or {}).get("emailAddress") or "").strip().lower()
+    if "@" in left_email:
+        out.update({"from_email": left_email, "from_org": str((left.get("account") or {}).get("organizationName") or "").strip()})
+    out["confirmed"] = rec.get("confirmed") is True
+    return out
+
+
+def _address(text) -> str:
+    """The address a screen's account text starts with ("a@b.c" or "a@b.c (Org)"), without case."""
+    return str(text or "").strip().split(" (", 1)[0].strip().lower()
+
+
+def _same_org(drawn: str, own) -> bool:
+    """Whether an organisation a screen draws is `own` (the account's saved one), in any case, the personal
+    "<address>'s Organization" included; one address can sit in several organisations, so a different name
+    is another account and an unknown own organisation matches none."""
+    own = str(own or "").strip()
+    return bool(own) and drawn.strip().lower() == own.lower()
+
+
+def _org_ok(drawn: str, email, own) -> bool:
+    """Whether the organisation a screen draws beside `email` (none: "") is that account's own (`own`, the saved
+    one). Recorded screens draw a team's name and none for a personal account, so none drawn is the personal
+    account only; a team, or an organisation not saved, with none drawn is not covered, nor is any drawn
+    name that is not the saved one."""
+    own = str(own or "").strip()
+    if drawn:
+        return _same_org(drawn, own)
+    return own.lower() == f"{str(email or '').strip().lower()}'s organization"
+
+
+def covers(got: dict, start, dest, org) -> bool:
+    """Whether the switch `got` (from `expected`) is one the owner confirmed and a screen belongs to it:
+    the login is the account moved to (its address and organisation, `_org_ok`), and, on a first screen,
+    `start` ("Started as" text, None for a second screen) is the account left (its address and organisation,
+    the same way: one address can sit in several organisations, and each is another account). The
+    organisation text is a check, never a key. Other accounts, and any switch the owner did not confirm, are
+    not covered."""
+    if got.get("status") != "expected" or got.get("by") != TAP or got.get("confirmed") is not True or not got.get("email"):
+        return False
+    if _address(dest) != str(got["email"]).strip().lower():
+        return False
+    if not _org_ok(str(org or "").strip(), got["email"], got.get("org")):
+        return False
+    if start is None:
+        return True
+    from delivery.session_account_gate import account_text
+    left, line = got.get("from_email"), account_text(start)
+    if not left or line is None or line[0].lower() != left:
+        return False  # a start line cut, wrapped or followed by text is unreadable, not "no organisation"
+    return _org_ok(line[1], left, got.get("from_org"))

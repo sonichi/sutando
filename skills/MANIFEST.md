@@ -203,7 +203,7 @@ refuses their fields on a developer-only skill. Which directories depends on the
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
 - `pending_questions_store`, `owner_question_gate`, `result_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
-  `on_session_route` and `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
+  `on_session_route`, `platform_card_taps` and `known_accounts` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -270,15 +270,26 @@ skill. The contract:
 ## Owner-question gate (`owner_question_gate`)
 
 `"owner_question_gate": "scripts/<gate>.py"` declares a script whose `refusal(question, context)`
-returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`, an edge, resolves it
-with `skill_roots.declared("owner_question_gate", workspace)` (both installed roots; containment and
-the one-declarer rule are as for `pending_questions_store`; `--question-gate <path>` overrides the
-scan), runs it after its own input checks, and on a refusal prints the reason, sends and records
-nothing, and exits 3. With none declared it asks as it always has. Every declaration counts: if
-any declared gate cannot run (its script missing or outside the skill, a load failure, or it
-raises), or more than one is usable, ask-owner holds the question even when another declaration
-works: it names the problem, sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
-its author, not to the owner.
+returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`, an edge, resolves
+every declaration with `skill_roots.declared_scripts("owner_question_gate", roots)` (both installed
+roots; containment is as for `pending_questions_store`; `--question-gate <path>` adds one more gate after them and replaces none),
+runs them all in skill-name order after its own input checks, and when any refuses prints each
+reason, sends and records nothing, and exits 3. With none declared it asks as it always has. A gate
+whose `refusal` takes a third argument, `refusal(question, context, card)`, also gets the card as a
+dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `users_get_it`,
+`work_together` and `acts_on_answer`, each as the sender gave it or `None`. Every declaration
+counts: if any declared gate cannot run (its script missing or outside the skill, a load failure, or
+it raises), ask-owner holds the question even when another declaration works: it names the problem,
+sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
+its author, not to the owner. `skills/owner-ask-gate` declares one, off until a
+computer turns it on: a lint on the shape of a pull-request card.
+
+## Known accounts (`known_accounts`)
+
+`"known_accounts": "scripts/<reader>.py"` declares a script whose `labels(workspace)` returns the names of
+the sign-ins the skill keeps ("email" or "email · organisation"). `src/policy/egress/account_identity.py`
+reads every declaration when it checks a message for anyone but the owner. It must be quick, read no
+credential and print nothing; one that fails is reported in one line and blocks no message.
 
 ## Result gate (`result_gate`)
 

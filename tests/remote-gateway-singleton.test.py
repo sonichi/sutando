@@ -487,7 +487,10 @@ class BoundedExitTest(unittest.TestCase):
 
     def test_the_package_entry_is_run(self):
         import ag2_sparrow.__main__ as entry
-        self.assertIs(entry.run, rgb.run)
+        from unittest import mock
+        with mock.patch.object(rgb, "run") as run, mock.patch.object(sys, "argv", ["ag2-sparrow"]):
+            entry.main()
+        run.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -65,6 +65,14 @@ def fetch_setup(kind: str = "acp", vendor: str = "muse", state_dir: "Path | None
     return served
 
 
+def broken_reply(received, announced, chunked) -> str:
+    """A 2xx reply that ended normally but is not whole JSON, as three numbers that hold nothing from it: a short
+    read or a timeout raises its own error, so this one was cut or changed on the way, not by this client."""
+    size = received if _is_int(received) else "unknown"
+    told = announced if isinstance(announced, str) and announced.isdecimal() and len(announced) < 12 else "none"
+    return f"broken reply: {size} bytes received, Content-Length {told}, chunked {'yes' if chunked else 'no'}"
+
+
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -98,13 +106,14 @@ def result_problem(result, announced: str, agent: str = "", gateway_url: str = "
 class Refresher:
     """Sparrow's side: keeps served-setup current with the announced revision.
     `get(path, timeout_s)` is the bridge's authenticated GET; `write(path, text)` its durable
-    writer, returning False when the bytes did not commit."""
+    writer, returning False when the bytes did not commit; `broken()` says how the last reply that
+    was no JSON arrived (broken_reply)."""
 
     def __init__(self, get, write, state_dir: Path, instance: str = "", log=print,
-                 gateway_url: str = "", clock=time.monotonic):
+                 gateway_url: str = "", clock=time.monotonic, broken=lambda: None):
         self._get, self._write, self._log, self._clock = get, write, log, clock
         self.path = served_path(state_dir, instance)
-        self._gateway_url = gateway_url
+        self._gateway_url, self._broken = gateway_url, broken
         held = load_served(state_dir, instance) or {}
         self.held = diagnostics.revision_field(held.get("revision"), gateway_url)
         self._retry_at, self._backoff, self._failed_for = 0.0, 0.0, None
@@ -128,7 +137,8 @@ class Refresher:
             result = self._get(SETUP_PATH, FETCH_TIMEOUT_S)
         except Exception as e:  # noqa: BLE001 - any failure keeps the last good copy
             code = getattr(e, "code", None)
-            self._fail(announced, f"HTTP {code}" if _is_int(code) else diagnostics.describe(e))
+            broken = self._broken() if isinstance(e, ValueError) else None
+            self._fail(announced, broken or (f"HTTP {code}" if _is_int(code) else diagnostics.describe(e)))
             return "failed"
         why = result_problem(result, announced, agent, self._gateway_url)
         if not why:

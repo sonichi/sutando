@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import shlex
@@ -61,7 +62,11 @@ Gateway = Tuple[str, str, str]  # (relay URL, bearer, the .env file that supplie
 
 
 class McpAuthError(Exception):
-    pass
+    """`status`: the HTTP status the server refused with, else 0."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 def resolve_gateway() -> Gateway:
@@ -101,8 +106,11 @@ def _call(method: str, url: str, bearer: str, gateway_url: str = "",
             with urllib.request.build_opener(_NoRedirect).open(req, timeout=wait) as resp:
                 status, raw = resp.status, resp.read()
         except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError) as exc:
+            try:
+                status, raw = exc.code, exc.read()
+            except (http.client.HTTPException, OSError) as cut:
+                reason = str(cut)
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
             reason = str(getattr(exc, "reason", exc))
     # Raised outside gateway_call so the request stays named, with the URL and reason redacted.
     if reason is not None:
@@ -138,7 +146,7 @@ def discover(relay_url: str, bearer: str, timeout: Optional[float] = None) -> Tu
     status, body = _call("GET", relay_url.rstrip("/") + DISCOVERY_PATH, bearer, relay_url, timeout)
     if status != 200:
         detail = body.get("error") or "no detail"
-        raise McpAuthError(f"MCP discovery answered {status} ({detail})")
+        raise McpAuthError(f"MCP discovery answered {status} ({detail})", status)
     mint_url = _safe_url("mint_url", body.get("mint_url"))
     # The relay secret goes only to the relay's own origin, as the bridge's own mint does.
     if not _same_origin(mint_url, relay_url):
@@ -154,7 +162,7 @@ def mint(mint_url: str, bearer: str, timeout: Optional[float] = None) -> str:
     if 200 <= status < 300 and isinstance(token, str) and token:
         return token
     code = body.get("code") or "no code"
-    raise McpAuthError(f"the MCP access-token exchange answered {status} ({code})")
+    raise McpAuthError(f"the MCP access-token exchange answered {status} ({code})", status)
 
 
 def _require(gateway: Gateway) -> Gateway:

@@ -105,7 +105,7 @@ def current_model(workspace: Path, launch_model=_READ) -> Optional[str]:
 
 def model_names(workspace: Path, runtime: Optional[str]) -> Dict[str, str]:
     """key -> the runtime's own label for that model, the text a switch button carries."""
-    return {e["key"]: e["label"] for e in runtime_models.entries(workspace, runtime)}
+    return {e["key"]: runtime_models.shown_as(e) for e in runtime_models.entries(workspace, runtime)}
 
 
 #: A pool worker's tmux session is this prefix and its worker id.
@@ -427,7 +427,7 @@ MENU_CLOSE_S = 3.0
 MENU_POLL_S = 0.3
 #: switch-model.sh's refusals made before /model is typed. Any other failure may follow a switch the
 #: CLI took (1: not recorded, 7: the send may have applied, 8: not confirmed, 15: the pane changed).
-SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14})
+SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14, 19})
 
 
 #: The banner of the CLI's own wait for the reset, the one Escape cancels.
@@ -512,6 +512,14 @@ REMEMBERED = " From now on a session started on {start} continues on {dest} with
 NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
 
 
+def _pane_identity(target: Target) -> str:
+    try:
+        import cli_wedge
+        return cli_wedge.pane_identity(target.socket, cli_wedge.core_target(target.socket, target.session) or target.session) or ""
+    except Exception:  # noqa: BLE001 - an unknown pane ties the flow to nothing
+        return ""
+
+
 def _continue_account(req, target: Target, now: float, always: bool = False):
     """The card's continue buttons: the same verified answer the monitor gives, for exactly the pair and
     organisation the card names. With `always` the screen's "don't ask again" row is chosen where the gate
@@ -527,9 +535,11 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     if always:
         saved = target.approve_pair is not None and target.approve_pair(account)
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
-    got = target.answer_account(account, always)
-    sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
-             got, email, by="owner", now=now)
+    ref = str(subject.get("account_ref") or "")
+    seat = target.seat or sag.CORE
+    got = sag.answer_and_close(target.workspace, ref, seat, lambda: target.answer_account(account, always),
+                               second=not account.start, owner=True, pane=_pane_identity(target), now=now)
+    sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}
     why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept

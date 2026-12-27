@@ -46,7 +46,7 @@ ROOM = "!shared:ag2.space"
 
 def _task(tid, **kw):
     t = {"id": tid, "task": "open my settings", "source": "ag2space",
-         "channel_id": OWNER_DM, "source_room_id": OWNER_DM, "source_message_id": "$m1",
+         "channel_id": OWNER_DM, "source_room_id": OWNER_DM, "source_message_id": f"$m-{tid}",
          "user_id": "@owner:ag2.space", "access_tier": "owner"}
     t.update(kw)
     return t
