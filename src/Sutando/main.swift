@@ -14,6 +14,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var hotKeyRefs: [EventHotKeyRef?] = []  // one entry per registered hotkey
     var hotKeyActions: [UInt32: String] = [:]  // hotkey id → action name
     var lastDropTime: Date = .distantPast
+    let dropQueue = DispatchQueue(label: "sutando.drops", qos: .userInitiated)
+    let dropsWaiting = DispatchGroup()
+    let dropsLock = NSLock()  // for the two below
+    var dropsLeft = 0
+    var lastRefusal: Date = .distantPast
+    var quitAsked = false
+    var lastTaskStamp = 0
     var isRecordingVideo: Bool = false  // ⌃R start/stop toggle state
     var videoClipMenuItem: NSMenuItem?  // menu row that shows 🔴 while recording
     var screencaptureInFlight: Bool = false  // guards against stacked crosshair launches
@@ -1269,7 +1276,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var lines: [String] = []
         if let a = ctx.app { lines.append("top_app: \(a)") }
         if let w = ctx.windowTitle { lines.append("top_window_title: \(w)") }
-        if let u = ctx.chromeURL { lines.append("top_url: \(u)") }
+        if let u = ctx.chromeURL { lines.append("top_url: \(SutandoConfig.shownURL(u))") }
         return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 
@@ -1307,30 +1314,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 \(ctxHeader)---
                 [File selected in Finder: \(finderFile)]
                 """
-                appendLog(logFile, "[\(timestamp)] Dropped: file (\(finderFile))")
-                writeTask(tasksDir, timestamp: timestamp, content: content)
-                notify("Sutando", "File dropped: \(URL(fileURLWithPath: finderFile).lastPathComponent)")
+                // Its last part alone may be the value, so it is named only when nothing was removed.
+                finishDrop(logFile, tasksDir, timestamp, content) { cleaned in
+                    cleaned == content
+                        ? ("[\(timestamp)] Dropped: file (\(finderFile))", "File dropped: \(URL(fileURLWithPath: finderFile).lastPathComponent)")
+                        : ("[\(timestamp)] Dropped: file (not named: a vault command was removed)", "File dropped")
+                }
                 return
             } else if finderFiles.count > 1 {
-                // Emit JSON-array on the `paths:` line for unambiguous parsing
-                // (handles paths with spaces, colons, etc. without YAML lib).
-                // Body trailer keeps a human-readable multi-line list.
-                let pathsJSON: String = {
-                    let data = try? JSONSerialization.data(withJSONObject: finderFiles, options: [])
-                    return data.flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-                }()
-                let humanList = finderFiles.map { "  - \($0)" }.joined(separator: "\n")
-                let content = """
-                timestamp: \(timestamp)
-                type: files
-                paths: \(pathsJSON)
-                \(ctxHeader)---
-                [Files selected in Finder: \(finderFiles.count) files]
-                \(humanList)
-                """
-                appendLog(logFile, "[\(timestamp)] Dropped: \(finderFiles.count) files")
-                writeTask(tasksDir, timestamp: timestamp, content: content)
-                notify("Sutando", "\(finderFiles.count) files dropped")
+                // JSON-array on the `paths:` line for unambiguous parsing (spaces, colons), and a readable list. The list is
+                // what is cleaned, and the JSON is made from it: encoding first could hide a command from the cleaner.
+                let head = "\(ctxHeader)---\n[Files selected in Finder: \(finderFiles.count) files]\n"
+                let list = finderFiles.map { "  - \($0)" }.joined(separator: "\n")
+                finishDrop(logFile, tasksDir, timestamp, head + list, asTask: { cleaned in
+                    let shown = cleaned.hasPrefix(head) ? cleaned.dropFirst(head.count).unicodeScalars.split(separator: "\n").map { String($0.dropFirst(4)) } : []
+                    let data = try? JSONSerialization.data(withJSONObject: shown, options: [.withoutEscapingSlashes])
+                    let pathsJSON = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                    return "timestamp: \(timestamp)\ntype: files\npaths: \(pathsJSON)\n\(cleaned)"
+                }) { _ in ("[\(timestamp)] Dropped: \(finderFiles.count) files", "\(finderFiles.count) files dropped") }
                 return
             }
         }
@@ -1342,23 +1343,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // present, writes the task, notifies. Returns true on success.
         let emitText: (String, String?, String?, String?, String?, String) -> Void = {
             [self] (typed, app, windowTitle, urlVal, axPath, source) in
-            let selected = withoutVaultCommand(typed)
             var meta: [String] = []
             if let a = app, !a.isEmpty { meta.append("app: \(a)") }
             if let w = windowTitle, !w.isEmpty { meta.append("window: \(w)") }
-            if let u = urlVal, !u.isEmpty { meta.append("url: \(u)") }
+            if let u = urlVal, !u.isEmpty { meta.append("url: \(SutandoConfig.shownURL(u))") }
             if let p = axPath, !p.isEmpty { meta.append("ax_path: \(p)") }
             let metaBlock = meta.isEmpty ? "" : meta.joined(separator: "\n") + "\n"
-            let content = """
-            timestamp: \(timestamp)
-            type: text
-            \(metaBlock)\(ctxHeader)---
-            \(selected)
-            """
-            appendLog(logFile, "[\(timestamp)] Dropped: \(selected.count) chars (\(source))")
-            writeTask(tasksDir, timestamp: timestamp, content: content)
-            let snippet = String(selected.prefix(80)).replacingOccurrences(of: "\n", with: " ")
-            notify("Sutando", "Dropped: \(snippet)\(selected.count > 80 ? "…" : "")")
+            let head = "timestamp: \(timestamp)\ntype: text\n\(metaBlock)\(ctxHeader)---\n"
+            finishDrop(logFile, tasksDir, timestamp, head + typed) { cleaned in
+                // A command in the window's title takes the text with it.
+                let selected = cleaned.hasPrefix(head) ? String(cleaned.dropFirst(head.count)) : "a text, without what followed a vault command"
+                let snippet = String(selected.prefix(80)).replacingOccurrences(of: "\n", with: " ")
+                return ("[\(timestamp)] Dropped: \(selected.count) chars (\(source))",
+                        "Dropped: \(snippet)\(selected.count > 80 ? "…" : "")")
+            }
         }
 
         // 2. ax-read (preferred text path; subprocess, has changeCount-safe
@@ -1407,9 +1405,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     \(ctxHeader)---
                     [Image dropped from clipboard]
                     """
-                    appendLog(logFile, "[\(timestamp)] Dropped: image (\(imageData.count) bytes, clipboard-png)")
-                    writeTask(tasksDir, timestamp: timestamp, content: content)
-                    notify("Sutando", "Image dropped (\(imageData.count / 1024)KB)")
+                    finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] Dropped: image (\(imageData.count) bytes, clipboard-png)", "Image dropped (\(imageData.count / 1024)KB)") }
                     return
                 } catch {}
             }
@@ -1427,9 +1423,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     \(ctxHeader)---
                     [Image dropped from clipboard]
                     """
-                    appendLog(logFile, "[\(timestamp)] Dropped: image (\(pngData.count) bytes, clipboard-tiff→png)")
-                    writeTask(tasksDir, timestamp: timestamp, content: content)
-                    notify("Sutando", "Image dropped (\(pngData.count / 1024)KB)")
+                    finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] Dropped: image (\(pngData.count) bytes, clipboard-tiff→png)", "Image dropped (\(pngData.count / 1024)KB)") }
                     return
                 } catch {}
             }
@@ -1474,9 +1468,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 \(ctxHeader)---
                                 [Image dropped via screen-region capture]
                                 """
-                                appendLog(logFile, "[\(timestamp)] Dropped: image (\(png.count) bytes, screencapture-region)")
-                                writeTask(tasksDir, timestamp: timestamp, content: content)
-                                notify("Sutando", "Region captured (\(png.count / 1024)KB)")
+                                finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] Dropped: image (\(png.count) bytes, screencapture-region)", "Region captured (\(png.count / 1024)KB)") }
                                 return
                             } catch {}
                         }
@@ -1492,9 +1484,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 \(ctxHeader)---
                                 [Image dropped via screen-region capture]
                                 """
-                                appendLog(logFile, "[\(timestamp)] Dropped: image (\(png.count) bytes, screencapture-region tiff→png)")
-                                writeTask(tasksDir, timestamp: timestamp, content: content)
-                                notify("Sutando", "Region captured (\(png.count / 1024)KB)")
+                                finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] Dropped: image (\(png.count) bytes, screencapture-region tiff→png)", "Region captured (\(png.count / 1024)KB)") }
                                 return
                             } catch {}
                         }
@@ -1620,9 +1610,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ---
             [Screenshot dropped via ⌥C]
             """
-            appendLog(logFile, "[\(timestamp)] dropScreenshot: \(path)")
-            writeTask(tasksDir, timestamp: timestamp, content: content)
-            notify("Sutando", "Screenshot dropped (\(URL(fileURLWithPath: path).lastPathComponent))")
+            finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] dropScreenshot: \(path)", "Screenshot dropped (\(URL(fileURLWithPath: path).lastPathComponent))") }
         }.resume()
     }
 
@@ -1700,9 +1688,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ---
             [Video clip dropped]
             """
-            appendLog(logFile, "[\(timestamp)] dropVideoClip: \(path)")
-            writeTask(tasksDir, timestamp: timestamp, content: content)
-            notify("Sutando", "Video clip dropped (\(URL(fileURLWithPath: path).lastPathComponent))")
+            finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] dropVideoClip: \(path)", "Video clip dropped (\(URL(fileURLWithPath: path).lastPathComponent))") }
         }.resume()
     }
 
@@ -1909,13 +1895,66 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func withoutVaultCommand(_ text: String) -> String {
-        SutandoConfig.cleanVaultSet(text, repoRoot: repoRoot, python: SutandoConfig.resolvePython(repoRoot: repoRoot))
+    func withoutVaultCommand(_ text: String) throws -> String {
+        try SutandoConfig.cleanVaultSet(text, repoRoot: repoRoot, python: SutandoConfig.resolvePython(repoRoot: repoRoot))
     }
 
-    func writeTask(_ tasksDir: String, timestamp: String, content dropped: String) {
-        let content = withoutVaultCommand(dropped)
-        let ts = Int(Date().timeIntervalSince1970 * 1000)
+    /// The end of every drop, beside the main thread, since cleaning may take seconds, and one after the other.
+    /// `asTask` and `words` see only the cleaned content, so encode there, never before. What can't be cleaned is not passed on.
+    func finishDrop(_ logFile: String, _ tasksDir: String, _ timestamp: String, _ content: String,
+                    asTask: @escaping (_ cleaned: String) -> String = { $0 },
+                    _ words: @escaping (_ cleaned: String) -> (log: String, notice: String)) {
+        dropsLock.withLock { dropsLeft += 1 }
+        dropQueue.async(group: dropsWaiting) { [self] in
+            defer { dropsLock.withLock { dropsLeft -= 1 } }
+            do {
+                let cleaned = try withoutVaultCommand(content)
+                let (log, notice) = words(cleaned)
+                writeTask(tasksDir, timestamp: timestamp, content: asTask(cleaned))
+                appendLog(logFile, log)
+                notify("Sutando", notice)
+            } catch {
+                appendLog(logFile, "[\(timestamp)] not passed on: could not be checked for a vault command")
+                notify("Sutando", SutandoConfig.dropNotChecked)
+                dropsLock.withLock { lastRefusal = Date() }
+            }
+        }
+    }
+
+    /// True when no drop is waiting. Else `quit` is called once, when all have ended or after `limit`.
+    /// Never ask from inside a main-queue block (so no `quit()` or `restartSelf()` there): that queue then stands still, for good.
+    func dropsAreDone(within limit: TimeInterval, log: String, orLater quit: @escaping () -> Void) -> Bool {
+        if dropsWaiting.wait(timeout: .now()) == .success { return true }
+        if quitAsked { return false }
+        quitAsked = true
+        var ending = false
+        let end = { [self] in
+            if ending { return }
+            ending = true
+            // Two seconds to read that the last one was not passed on.
+            let standing = max(0, dropsLock.withLock { lastRefusal }.timeIntervalSinceNow + 2)
+            DispatchQueue.main.asyncAfter(deadline: .now() + standing) { [self] in
+                let lost = dropsLock.withLock { dropsLeft }
+                if lost > 0 { appendLog(log, "[\(ISO8601DateFormatter().string(from: Date()))] quit: \(lost) not passed on, still being checked") }
+                quit()
+            }
+        }
+        dropsWaiting.notify(queue: .main, execute: end)
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: end)
+        return false
+    }
+
+    /// Six seconds: a cleaner that hangs is stopped after five. With the notice standing, a shutdown waits eight at most.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        dropsAreDone(within: 6, log: workspace + "/logs/context-drop.log") { sender.reply(toApplicationShouldTerminate: true) }
+            ? .terminateNow : .terminateLater
+    }
+
+    /// `content` is cleaned already. On `dropQueue` only: drops that waited for one another may end in the same
+    /// millisecond, so each id is made a new one.
+    func writeTask(_ tasksDir: String, timestamp: String, content: String) {
+        let ts = max(Int(Date().timeIntervalSince1970 * 1000), lastTaskStamp + 1)
+        lastTaskStamp = ts
         let taskContent = """
         id: task-\(ts)
         timestamp: \(ISO8601DateFormatter().string(from: Date()))

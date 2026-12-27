@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import unittest
 import urllib.parse
@@ -168,10 +169,13 @@ class RuntimeApi(unittest.TestCase):
             self.assertNotIn(mark, left)
 
 
+NOT_CHECKED = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
+
+
 class DropScript(unittest.TestCase):
     """src/context-drop.sh, with stand-ins for the programs that read the screen."""
 
-    def drop(self, text, python=sys.executable):
+    def drop(self, text, python=sys.executable, files=()):
         with tempfile.TemporaryDirectory(prefix="vault-drop-") as tmp:
             box = Path(tmp)
             modules = [f"src/{path.name}" for path in (REPO / "src").glob("*.py")]
@@ -181,28 +185,77 @@ class DropScript(unittest.TestCase):
             for folder in ("bin", "logs", "tasks"):
                 (box / folder).mkdir()
             (box / "selected").write_text(text, encoding="utf-8")
+            for name in files:
+                (box / "finder" / name).parent.mkdir(parents=True, exist_ok=True)
+                (box / "finder" / name).touch()
+            (box / "selection").write_text("".join(f"{box}/finder/{name}\n" for name in files), encoding="utf-8")
             (box / "src" / "macos-notify.sh").write_text(f'echo "$1" >> "{box}/notices"\n')
-            for name, does in (("osascript", f'case "$*" in *AXSelectedText*) cat "{box}/selected";; esac'), ("pbpaste", ":")):
+            for name, does in (("osascript", f'case "$*" in *AXSelectedText*) cat "{box}/selected";; *Finder*) cat "{box}/selection";; esac'), ("pbpaste", ":")):
                 (box / "bin" / name).write_text(f"#!/bin/bash\n{does}\n")
                 (box / "bin" / name).chmod(0o755)
             env = {"PATH": f"{box}/bin:/usr/bin:/bin", "HOME": str(box), "SUTANDO_PY": python}
             done = subprocess.run(["bash", str(box / "src" / "context-drop.sh")], env=env, capture_output=True, text=True, timeout=60)
             kept = "".join(p.read_text(encoding="utf-8") for p in box.rglob("*")
-                           if p.is_file() and p.parent == box and p.name != "selected" or p.suffix == ".log")
-            return (box / "context-drop.txt").read_text(encoding="utf-8"), kept + done.stdout + done.stderr
+                           if p.is_file() and p.parent == box and p.name not in ("selected", "selection") or p.suffix == ".log")
+            dropped = box / "context-drop.txt"
+            return dropped.read_text(encoding="utf-8") if dropped.exists() else None, kept + done.stdout + done.stderr
+
+    def assert_not_passed_on(self, drop, kept):
+        self.assertIsNone(drop, "no file for the agent")
+        self.assertIn("] not passed on: could not be checked for a vault command\n", kept)
+        self.assertIn(NOT_CHECKED, kept)
+        self.assertNotRegex(kept, f"ropped|{MARK}")
 
     def test_the_command_is_gone_before_the_file_is_written(self):
         drop, kept = self.drop('see this\nvault set KEY "zqone zqtwo"\nzqlast')
         self.assertIn("see this\nvault set KEY [vault: not stored here", drop)
         self.assertNotIn(MARK, drop + kept)
 
-    def test_a_text_that_cannot_be_checked_is_withheld(self):
-        drop, kept = self.drop("vault set KEY zqone", python="/usr/bin/false")
-        self.assertIn("withheld", drop)
-        self.assertNotIn(MARK, drop + kept)
+    def test_paths_are_cleaned_before_they_are_encoded(self):
+        for blank in (" ", "\t", "\r", "\x0b", "\x1b", "\u00a0", "\u200b", "\u2028", "\ufeff"):
+            drop, kept = self.drop("", files=["a.txt", f"b vault{blank}set{blank}KEY{blank}zqone.txt"])
+            self.assertIn("vault set KEY [vault: ", drop, repr(blank))
+            self.assertNotIn(MARK, drop + kept, repr(blank))
+
+    def test_what_cannot_be_checked_is_not_passed_on(self):
+        for files in ((), ["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"]):
+            with self.subTest(files=files):
+                self.assert_not_passed_on(*self.drop("" if files else "vault set KEY zqone", "/usr/bin/false", files))
 
     def test_any_other_text_is_dropped_as_it_is(self):
         self.assertIn("---\nplain words\n", self.drop("plain words")[0])
+
+    def test_a_file_whose_name_holds_the_command(self):
+        for files in (["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"],
+                      ["a vault set KEY", "zqone.txt"]):
+            with self.subTest(files=files):
+                drop, kept = self.drop("", files=files)
+                self.assertIn("type: file", drop)
+                self.assertIn("[vault: ", drop)
+                self.assertNotIn(MARK, drop + kept)
+                self.assertIn("2 files dropped" if len(files) == 2 else "File dropped\n", kept)
+
+    def test_a_cleaner_that_hangs_is_stopped(self):
+        with tempfile.TemporaryDirectory(prefix="vault-hangs-") as tmp:
+            hangs = Path(tmp) / "python"
+            hangs.write_text(f'#!/bin/bash\necho $$ >> "{tmp}/pids"\nexec "{sys.executable}" -c "import signal, time; '
+                             'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(50)"\n')
+            hangs.chmod(0o755)
+            for text, files in (("vault set KEY zqone" + "zq" * 100000, ()), ("", ["vault set KEY zqone", "b.txt"])):
+                began = time.monotonic()
+                drop, kept = self.drop(text, str(hangs), files)
+                self.assertLess(time.monotonic() - began, 20)
+                self.assert_not_passed_on(drop, kept)
+            for pid in (Path(tmp) / "pids").read_text().split():
+                self.assertRaises(ProcessLookupError, os.kill, int(pid), 0)
+
+    def test_any_other_file_is_named_as_it_is(self):
+        drop, kept = self.drop("", files=["my notes.txt"])
+        self.assertRegex(drop, r"(?m)^path: /.*/finder/my notes\.txt$")
+        self.assertIn("File dropped: my notes.txt\n", kept)
+        drop, kept = self.drop("", files=["a.txt", "b c.txt"])
+        self.assertRegex(drop, r'(?m)^paths: \["/.*/a\.txt", "/.*/b c\.txt"\]$')
+        self.assertRegex(drop, r"  - /.*/a\.txt\n  - /.*/b c\.txt\n")
 
 
 class TheOnePlace(unittest.TestCase):

@@ -543,12 +543,11 @@ enum SutandoConfig {
         return toolsInstalled() ? systemPython : nil
     }
 
-    static let vaultTextWithheld =
-        "[vault: this text named the vault command and could not be cleaned, so it was withheld]"
+    struct NotCleaned: Error {}
+    static let dropNotChecked = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
 
-    /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
-    /// Only a text that names the command pays for the call; one that cannot be cleaned is withheld.
-    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?) -> String {
+    /// Never narrower than the grammar.
+    static func mayNameVaultSet(_ text: String) -> Bool {
         // One character at a time, as the grammar does: over the whole text a mark would join a letter.
         let plain = text.unicodeScalars.map { scalar -> String in
             let one = String(scalar).precomposedStringWithCompatibilityMapping
@@ -557,8 +556,37 @@ enum SutandoConfig {
         // Not String.range(of:): it finds nothing where the match ends inside a character, before a joiner.
         let names = try? NSRegularExpression(pattern: "vault[^a-z0-9]*set(?![a-z0-9])", options: .caseInsensitive)
         if let names = names,
-           names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return text }
-        guard let python = python else { return vaultTextWithheld }
+           names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return false }
+        return true
+    }
+
+    /// A page's address as it may be written. Its encoding hides words from the cleaner, so one that names the command
+    /// once decoded is left out.
+    static func shownURL(_ url: String) -> String {
+        var plain = Array(url.utf8)
+        for _ in 0..<5 {  // encoded twice, inside another address
+            var next: [UInt8] = [], at = 0
+            while at < plain.count {
+                if plain[at] == UInt8(ascii: "%"), at + 2 < plain.count,
+                   let byte = UInt8(String(decoding: plain[at + 1...at + 2], as: UTF8.self), radix: 16) {
+                    next.append(byte)
+                    at += 3
+                } else {
+                    next.append(plain[at] == UInt8(ascii: "+") ? UInt8(ascii: " ") : plain[at])
+                    at += 1
+                }
+            }
+            if next == plain { break }
+            plain = next
+        }
+        return plain != Array(url.utf8) && mayNameVaultSet(String(decoding: plain, as: UTF8.self)) ? "[left out: it names the vault command]" : url
+    }
+
+    /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
+    /// Throws when it cannot be cleaned. Not for the main thread: a text that names the command waits up to `patience` seconds.
+    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) throws -> String {
+        guard mayNameVaultSet(text) else { return text }
+        guard let python = python else { throw NotCleaned() }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: python)
         proc.arguments = [repoRoot + "/src/task_body_guard.py", "clean-vault"]
@@ -569,20 +597,23 @@ enum SutandoConfig {
         proc.standardError = FileHandle.nullDevice
         // A child that ends early must fail the write, not end the app with SIGPIPE.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        do {
-            try proc.run()
-        } catch {
-            return vaultTextWithheld
+        try proc.run()
+        var cleaned = Data()
+        let ended = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+            try? input.fileHandleForWriting.close()
+            cleaned = output.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            ended.signal()
         }
-        let tooLong = DispatchWorkItem { proc.terminate() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5, execute: tooLong)
-        try? input.fileHandleForWriting.write(contentsOf: Data(text.utf8))
-        try? input.fileHandleForWriting.close()
-        let cleaned = output.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        tooLong.cancel()
+        guard ended.wait(timeout: .now() + patience) == .success else {
+            // SIGTERM can be ignored. If it has ended and only a child holds the pipe, its number may be another's by now.
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            throw NotCleaned()
+        }
         guard proc.terminationReason == .exit, proc.terminationStatus == 0,
-              let result = String(data: cleaned, encoding: .utf8) else { return vaultTextWithheld }
+              let result = String(data: cleaned, encoding: .utf8) else { throw NotCleaned() }
         return result
     }
 }

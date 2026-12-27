@@ -22,6 +22,30 @@ LOG_FILE="$WORKSPACE/logs/context-drop.log"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
+# A vault command is removed before a word is written anywhere; what cannot be cleaned is not passed on.
+. "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
+PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
+# Fails when the text could not be checked, after five seconds at most (macOS has no `timeout`).
+# Only the cleaned text goes into the temp file.
+clean_vault() {
+  local out pid checked tries=0
+  out=$(mktemp) || return 1
+  printf '%s' "$1" | "${PY:-false}" "$WORKSPACE/src/task_body_guard.py" clean-vault > "$out" 2>/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done
+  kill -9 "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  checked=$?
+  [ $checked -eq 0 ] && cat "$out"
+  rm -f "$out"
+  return $checked
+}
+not_passed_on() {
+  echo "[$TIMESTAMP] not passed on: could not be checked for a vault command" >> "$LOG_FILE"
+  bash "$(dirname "$0")/macos-notify.sh" "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
+  exit 0
+}
+
 # --- Check for Finder file selection FIRST (before clipboard) ---
 # Always check Finder selection regardless of frontmost app
 # (Automator may steal focus before script runs).
@@ -48,9 +72,15 @@ while IFS= read -r f; do
     VALID_FILES+=("$f")
   fi
 done <<< "$FINDER_FILES"
+# The paths as they may be written, cleaned as one text: the name of the next file may be the value.
+SHOWN=()
+if [ ${#VALID_FILES[@]} -gt 0 ]; then
+  CLEANED=$(clean_vault "$(printf '%s\n' "${VALID_FILES[@]}")") || not_passed_on
+  while IFS= read -r f; do SHOWN+=("$f"); done <<< "$CLEANED"
+fi
 
 if [ ${#VALID_FILES[@]} -eq 1 ]; then
-  FINDER_FILE="${VALID_FILES[0]}"
+  FINDER_FILE="${SHOWN[0]}"
   cat > "$DROP_FILE" << EOF
 timestamp: $TIMESTAMP
 type: file
@@ -59,15 +89,16 @@ path: $FINDER_FILE
 [File selected in Finder: $FINDER_FILE]
 EOF
   echo "[$TIMESTAMP] Dropped: file ($FINDER_FILE)" >> "$LOG_FILE"
-  BASENAME=$(basename "$FINDER_FILE")
-  bash "$(dirname "$0")/macos-notify.sh" "File dropped: $BASENAME"
+  # The last part of a path that held a command may be the value.
+  if [ "$FINDER_FILE" = "${VALID_FILES[0]}" ]; then NOTICE="File dropped: $(basename "$FINDER_FILE")"; else NOTICE="File dropped"; fi
+  bash "$(dirname "$0")/macos-notify.sh" "$NOTICE"
   exit 0
 elif [ ${#VALID_FILES[@]} -gt 1 ]; then
   # Emit JSON-array on the `paths:` line so a path with spaces or colons
   # parses unambiguously (no YAML lib needed downstream).
-  PATHS_JSON=$(printf '%s\n' "${VALID_FILES[@]}" | python3 -c 'import sys,json; print(json.dumps([l.rstrip("\n") for l in sys.stdin]))')
+  PATHS_JSON=$(printf '%s\n' "${SHOWN[@]}" | python3 -c 'import sys,json; print(json.dumps([l.rstrip("\n") for l in sys.stdin]))')
   HUMAN_LIST=""
-  for f in "${VALID_FILES[@]}"; do
+  for f in "${SHOWN[@]}"; do
     HUMAN_LIST+="  - $f"$'\n'
   done
   HUMAN_LIST="${HUMAN_LIST%$'\n'}"
@@ -153,11 +184,7 @@ if [ -z "$SELECTED" ]; then
   exit 0
 fi
 
-# A vault command is removed before the text is written anywhere; what cannot be cleaned is withheld.
-. "$WORKSPACE/scripts/python-binary.sh" 2>/dev/null
-PY="$(resolve_python "$WORKSPACE" 2>/dev/null)"
-SELECTED=$(printf '%s' "$SELECTED" | ${PY:-false} "$WORKSPACE/src/task_body_guard.py" clean-vault 2>/dev/null) \
-  || SELECTED="[vault: this text could not be checked for a vault command, so it was withheld]"
+SELECTED=$(clean_vault "$SELECTED") || not_passed_on
 
 # Write to drop file with timestamp
 cat > "$DROP_FILE" << EOF
