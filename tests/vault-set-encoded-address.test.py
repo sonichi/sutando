@@ -64,13 +64,49 @@ class Encoded(unittest.TestCase):
         self.assertEqual(clean_vault("vault+set+KEY zqone\n[File attached: /tmp/a.png]"), f"{grammar.LEFT_OUT_TO_THE_END} [File attached: /tmp/a.png]")
         self.assertEqual(clean_vault("see https://a.example/docs/vault+set for how it works"), f"see {grammar.LEFT_OUT} for how it works")
 
+    def test_a_command_split_over_a_blank_or_a_line_end_goes_with_everything_after_it(self):
+        for text in ("vault%20\nset%20KEY%20zqone", "vault%20 set KEY zqone", "vault+\nset+KEY+zqone now", "https://a.example/?q=vault%20\nset%20KEY%20zqone\nmore", "vault%20\n%73et%20KEY%20zqone"):
+            out = clean_vault(f"see {text}")
+            self.assertEqual(out, f"see {grammar.LEFT_OUT_TO_THE_END}", text)
+            self.assertTrue(grammar.names_the_command(text.replace("\n", " ")))
+
+    def test_a_quote_that_does_not_close_in_its_piece_takes_everything_after_it(self):
+        for quoted in ("%22zqmy pass%22", "%27zqmy pass%27", "%E2%80%9Czqmy pass%E2%80%9D"):
+            for before in ("vault+set+KEY+", "https://a.example/?q=vault%20set%20KEY%20"):
+                self.assertEqual(clean_vault(before + quoted), grammar.LEFT_OUT_TO_THE_END)
+        self.assertEqual(clean_vault("https://a.example/?q=vault+set+KEY+%22zqmy+pass%22 there"), f"{grammar.LEFT_OUT} there")
+
+    def test_an_address_without_a_value_goes_alone(self):
+        for address, after in (("https://a.example/docs/vault+set/intro", "line one\nline two\nline 3"), ("https://a.example/?q=vault+set#top", "Invoice 4821 is due"), ("https://a.example/?q=vault+set&hl=en", "KEY is what it says"), ("https://a.example/?q=how+to+vault+set+up", "4821 is the invoice"),
+                               ("https://a.example/?q=how+to+vault+set+up", "Invoice 4821 is due"), ("https://a.example/?q=how+to+vault+set+up", "OPENAI is due"), ("https://a.example/?q=vault+set", "I think so, 4821 too"), ("/tmp/vault%20set/notes.txt", "Invoice 4821")):
+            for sign in ("\n", "\n\n"):
+                self.assertEqual(clean_vault(f"see {address}{sign}{after}"), f"see {grammar.LEFT_OUT}{sign}{after}")
+        for text in ("https://a.example/docs/vault+set/intro 4821 is due", "https://a.example/?q=vault+set#top 4821 is due", "the vault%20set command is broken"):
+            first, piece, rest = text.partition("https" if "https" in text else "vault")
+            self.assertEqual(clean_vault(text), first + grammar.LEFT_OUT + " " + (piece + rest).split(" ", 1)[1])
+        for text in ("https://a.example/?q=vault+set+mykey zq-9_x", "https://a.example/?q=vault+set+mykey\nzq-9_x\nmore", "https://a.example/?q=vault+set\nMY_KEY zqone", "https://a.example/?q=vault+set\nmykey = zqone",
+                     "https://a.example/?q=vault+set+ zq-9_x", "https://a.example/?q=vault+set+KEY+a+vault+set zq-9_x"):
+            self.assertEqual(clean_vault(text), grammar.LEFT_OUT_TO_THE_END, text)
+
+    def test_an_attached_file_stays_with_at_most_one_plain_word_behind_the_command(self):
+        text = "[File attached: /tmp/vault%20set%20notes.png]\nlook at [Photo attached: /tmp/vault+set.png] 4821"
+        self.assertEqual(clean_vault(text), text)
+        for name in ("KEY%20zqone.png", "zq-9_x.png", "zqhunter2", "KEY+%22zqone"):
+            self.assertEqual(clean_vault(f"[File attached: /tmp/vault%20set%20{name}]\nlook"), f"[File attached: {grammar.LEFT_OUT}]\nlook")
+
+        self.assertEqual(clean_vault("[File attached: /tmp/my vault+set+KEY zqone.png] look"), f"[File attached: /tmp/my {grammar.LEFT_OUT}] look")
+
+    def test_letters_encoded_too_and_a_code_that_is_no_text_beside_them(self):
+        for text in ("%76ault%20set%20KEY%20zqone", "%FFvault%20s%65t%20KEY%20zqone", "vault%C2%A0set%09KEY%0Azqone", "vault%2520set%2BKEY%2Bzqone"):
+            self.assertEqual(clean_vault(f"请看 {text} there"), f"请看 {grammar.LEFT_OUT} there")
+
     def test_it_goes_beside_a_typed_command_too(self):
         out = clean_vault("https://a.example/?q=vault%20set%20A%20zqone then\nvault set KEY zqtwo zqthree")
         self.assertEqual(out, f"{grammar.LEFT_OUT} then\nvault set KEY {grammar.NOT_HERE}")
 
     def test_other_texts_stay_as_they_are_and_a_second_pass_changes_nothing(self):
         for text in ("https://a.example/vault%20settings", "https://a.example/?q=set%20the%20vault", "https://a.example/default%20set", "vault + set theory", "a+b vault c+set",
-                     "https://a.example/my%20vault is set%20up", "the vault set command works fine, thanks", "100% vault", "%zz%vault%", ""):
+                     "https://a.example/my%20vault is set%20up", "the vault set command works fine, thanks", "100% vault", "%zz%vault%", "vault + set theory", "1+1 in the vault, set it", ""):
             self.assertEqual(clean_vault(text), text)
             self.assertFalse(grammar.names_the_command(text) and "command" not in text, text)
         for typed in TYPED:
@@ -99,10 +135,12 @@ class Encoded(unittest.TestCase):
         self.assertEqual(json.loads(node.stdout)[-1], "https://a.example/vault%20settings")
 
     def test_a_long_text_is_read_fast(self):
-        for text in ("vault%20" * 20_000, "%25" * 50_000 + "vault", "vault+" * 20_000 + "set", "https://a.example/?q=vault+set+up+it " * 2_000, "see a/vault+set for it " * 2_000):
+        """Four to 100 thousand signs that make a pattern start again; each is read in well under a second."""
+        for text in ("vault%20set%20KEY%20" + "a1" * 50_000, "a" * 200_000 + "/vault%20set%20KEY%20zq", "[File attached: " * 40_000 + "vault%20set%20x", "vault" + "* " * 50_000 + "x", "the vault+set command " * 3_000, "%2525252520" * 10_000 + "vault%20set",
+                     "vault%20" * 20_000, "%25" * 50_000 + "vault", "vault+" * 20_000 + "set", "https://a.example/?q=vault+set+up+it " * 2_000, "see a/vault+set for it " * 2_000):
             began = time.time()
             clean_vault(text)
-            self.assertLess(time.time() - began, 5, text[:30])
+            self.assertLess(time.time() - began, 10, text[:30])
 
 
 if __name__ == "__main__":

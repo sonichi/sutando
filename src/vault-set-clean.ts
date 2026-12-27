@@ -17,8 +17,9 @@ const NAMES_IT = { test(text: string): boolean {
 	let seen = text;
 	for (let round = 0; round < 6; round++) {
 		if (COMMAND.test(seen)) return true;
+		if (!seen.includes('%')) return false;
 		const next = plain(decoded(seen));
-		if (next === seen || !seen.includes('%')) return false;
+		if (next === seen) return false;
 		seen = next;
 	}
 	return false;

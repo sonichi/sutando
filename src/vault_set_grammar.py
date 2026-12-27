@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Callable, Iterator, NamedTuple, Optional
-from urllib.parse import unquote_plus
+from bisect import bisect_left, bisect_right
+from typing import Callable, Iterator, NamedTuple, Optional, Sequence
 
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
 NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
@@ -75,7 +75,7 @@ _HANDS_OVER = re.compile(rf"[^\w \n{_DOUBLE}{_SINGLE}{_MARK}.,;:!?)。、]")
 # A line that is a name and a value, without the command.
 _NAME_AND_VALUE = re.compile(rf"\W*(?:[A-Z][A-Z0-9]*_[A-Z0-9_]* +(?:[^ ]+|[{_DOUBLE}{_SINGLE}`].*) *|\w+\W* *=.*)")
 # A file a bridge names on the message's line; it is no part of a value, and stays.
-_ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]*\]")
+_ATTACHED = re.compile(r"\[(?:[\w-]+: https?://|(?:File|Photo) attached(?: \([^)\n]*\))?: )[^\]\n]{0,4096}\]")
 # Who a message is for or from, a tag or a list number: with marks, what may stand before a command that opens a line.
 _ADDRESS = re.compile(r"\[[^\]\n]*\]|<[@#!][^>\n]*>|@\S+|\b\w{1,20}:(?= )|\b\d{1,3}[.)](?= )")
 _WORD = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*[.,!?;:)…\"”]*")
@@ -199,38 +199,103 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
 
 # An address or a file name, as far as an encoder leaves it in one piece.
 _PIECE = re.compile(r"[^\s\"<>]+")
+_SCHEME = re.compile(r"(?<![A-Za-z0-9.-])[A-Za-z][A-Za-z0-9.-]*://")
+_CODES = re.compile(r"(?:%[0-9A-Fa-f]{2})+|(?<=\S)\+|\+(?=\S)")
 
 
-def _decoded(piece: str) -> str:
-    """`piece` without its encoding, that of an address inside another address too."""
+def _without_codes(text: str) -> "tuple[str, Sequence[int]]":
+    """`text` with its `%` codes and joining `+` read, those of an address inside another address too; and for each
+    character the place in `text` it came from, that of the first code for a row of them."""
+    at: "Sequence[int]" = range(len(text))
     for _ in range(5):
-        plain = unquote_plus(piece)
-        if plain == piece:
+        out, came, done = [], [], 0
+        for m in _CODES.finditer(text):
+            plain = " " if m[0] == "+" else bytes.fromhex(m[0].replace("%", "")).decode("utf-8", "replace")
+            out += (text[done:m.start()], plain)
+            came += [*at[done:m.start()], *[at[m.start()]] * len(plain)]
+            done = m.end()
+        if not done:
             break
-        piece = plain
-    return piece
+        text, at = "".join(out) + text[done:], [*came, *at[done:]]
+    return text, at
 
 
-def _encoded_commands(text: str) -> "Iterator[tuple[int, int, str]]":
-    """(start, end, the piece decoded) of every piece of `text` that holds the command only once it is decoded."""
-    for m in _PIECE.finditer(text):
-        piece = m.group()
-        if ("%" in piece or "+" in piece) and not _COMMAND.search(_seen(piece)):
-            plain = _decoded(piece)
-            if _COMMAND.search(_seen(plain)):
-                scheme = re.search(r"[A-Za-z][A-Za-z0-9.-]*://", piece)
-                before = scheme.start() if scheme else 0  # text joined to the address, unless the command is in it
-                yield m.start() + (0 if _COMMAND.search(_seen(_decoded(piece[:before]))) else before), m.end(), plain
+def _encoded_commands(text: str, view: str, at: "Sequence[int]") -> "Iterator[re.Match]":
+    """Every command in `view`, which is `text` without its codes, that is not there as typed."""
+    if view != text:
+        for m in _COMMAND.finditer(_seen(view)):
+            if view[m.start():m.end("set")] != text[at[m.start()]:at[m.end("set") - 1] + 1]:
+                yield m
+
+
+def _value_in(tail: str) -> Optional[bool]:
+    """Whether a name and a value stand in `tail`, the rest of a piece behind the command; None when the value opens a
+    quote that does not close there."""
+    m = re.match(r"[^\s=&#]+[\s=]+(\S)", tail)
+    if not m:
+        return False
+    alike = _ALIKE.get(m[1])
+    return True if alike is None or any(c in alike for c in tail[m.end():]) else None
+
+
+def _goes_on(tail: str, after: str) -> bool:
+    """Whether a value may stand in `after`, the text behind an address whose command has only `tail` behind it."""
+    if tail[:1] in tuple("/#&?"):
+        return False
+    lines = [line.split() for line in after.split("\n")]
+    same = lines[0]
+    following = same or next((line for line in lines[1:] if line), [])
+    name = tail.strip(" :=")
+    if not following:
+        return False
+    odd = not _WORD.fullmatch(following[0])
+    if not name:
+        return bool(same) and odd or len(following) > 1 and len(following[0]) > 2 and bool(_PLAIN_NAME.fullmatch(following[0])) or bool(_NAME_AND_VALUE.fullmatch(" ".join(following)))
+    return bool(_PLAIN_NAME.fullmatch(name)) or (bool(same) or len(following) == 1) and odd
 
 
 def _leave_out_encoded(text: str) -> str:
-    """`text` with each such piece left out whole, and with all that follows it where the value may stand there."""
-    out, done = [], 0
-    for start, end, plain in _encoded_commands(text):
-        last = list(_COMMAND.finditer(_seen(plain)))[-1]
-        whole = re.match(r"[^\s=&#]+[\s=]+\S", _seen(plain)[last.end():])  # a name and something after it
-        joined = plain + text[end:end + 4000]  # enough to tell a sentence about the command
-        if not whole and _read(joined, _seen(joined), _COMMAND.search(_seen(joined), last.start()))[0]:
+    """`text` with each address or file name that names the command in encoded form left out whole, and with all that
+    follows it where the value may stand there. An attached file stays when at most one plain word follows the command in it."""
+    if "%" not in text and "+" not in text:
+        return text
+    view, at = _without_codes(text)
+    found = list(_encoded_commands(text, view, at))
+    if not found:
+        return text
+    pieces = [p.span() for p in _PIECE.finditer(text)]
+    attached = [a.span() for a in _ATTACHED.finditer(text)]
+
+    def piece(place: int) -> "tuple[int, int]":
+        return pieces[bisect_right(pieces, (place, len(text))) - 1]
+
+    out, done, begins = [], 0, -1
+    for m, later in zip(found, [*found[1:], None]):
+        if at[m.start()] < done:
+            continue
+        begins = at[m.start()] if begins < 0 else begins
+        first, last = piece(begins), piece(at[m.end("set") - 1])
+        if later and piece(at[later.start()]) == last:  # the last command of a piece says what follows it
+            continue
+        scheme = _SCHEME.search(text, first[0], begins)
+        start, end = max(done, scheme.start() if scheme else first[0]), last[1]
+        begins = -1
+        file = next((b for a, b in attached if a <= start < b), None)
+        end = file - 1 if file else end
+        stop = bisect_left(at, end)
+        value = _value_in(_seen(view[m.end():stop])) if file or first == last else None
+        if file:
+            word = re.sub(r"\.\w{1,5}$", "", _seen(view[m.end():stop]).strip())
+            if value is False and (not word or _WORD.fullmatch(word)):
+                continue
+            rest = False
+        elif first != last or value is False and "/" not in text[start:end]:  # broken, or typed by hand: judged as if typed
+            near = max(0, m.start() - 2000)
+            said = _seen(view[near:m.end() + 4000])
+            rest = _read(said, said, _COMMAND.search(said, m.start() - near))[0] is not None
+        else:
+            rest = value is None or not value and _goes_on(_seen(view[m.end("set"):stop]), view[stop:stop + 4000])
+        if rest:
             return "".join([*out, text[done:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
         out += (text[done:start], LEFT_OUT)
         done = end
@@ -259,7 +324,7 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
 
 def names_the_command(line: str) -> bool:
     """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
-    return bool(_COMMAND.search(_seen(line)) or next(_encoded_commands(line), None))
+    return bool(_COMMAND.search(_seen(line)) or any(_encoded_commands(line, *_without_codes(line))))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
