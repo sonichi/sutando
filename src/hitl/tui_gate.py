@@ -208,6 +208,11 @@ def _option_label(option: str, short: str) -> str:
     return text if 0 < len(text) <= OPTION_LABEL_MAX else short
 
 
+def words_do_not_wait(label: str) -> str:
+    """Said on a card with one approving button: the monitor presses it before anyone reads the words."""
+    return f"\n\nWords you type with “{label}” don't hold it back: it goes ahead at once."
+
+
 def _open_terminal() -> Action:
     return Action(id="open_terminal", kind="open_terminal", label="Open terminal")
 
@@ -279,6 +284,7 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
         kind, title = "confirmation", "Agent needs your confirmation"
         message = command_message(prompt, history, command) or question(prompt, detail)
         actions = [Action(id="continue", kind="continue", label="Continue")]
+        message += words_do_not_wait("Continue")
     elif options and caret is not None:
         # Kind follows the OPTIONS: classify() names a Yes/No dialog `selection`.
         # No caret means keys_for can never answer it, so a button would only go stale.
@@ -292,6 +298,7 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
             # 2026-11-24: "No" never matched "No, and tell Claude what to do differently (esc)").
             actions = [Action(id="deny", kind="reject_once", label=_option_label(options[no], "No")),
                        Action(id="allow", kind="allow_once", label=_option_label(options[yes], "Yes"))]
+            message += words_do_not_wait(actions[1].label)
         else:
             kind, title = "choice", "Agent needs a decision"
             option_for_action = {f"opt{i + 1}": i for i in range(len(options))}

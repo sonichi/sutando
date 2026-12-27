@@ -269,7 +269,8 @@ class Card(unittest.TestCase):
 
     def test_a_dialog_with_no_command_keeps_its_plain_question(self):
         screen = "Pick one:\n Do you want to go on?\n ❯ 1. Yes\n   2. No\n"
-        self.assertEqual(self.requirement(screen).message, tui_gate.question(screen, "awaiting user"))
+        self.assertEqual(self.requirement(screen).message,
+                         tui_gate.question(screen, "awaiting user") + tui_gate.words_do_not_wait("Yes"))
 
     def test_without_the_redaction_chain_no_command_is_shown(self):
         with mock.patch.dict(sys.modules, {"chat_redaction": None}):
