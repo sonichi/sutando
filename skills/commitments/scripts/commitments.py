@@ -741,7 +741,7 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     p.add_argument("--link")
     p.add_argument("--deadline")
     p.add_argument("--summary", help="what the commitments room may read when the ask was made elsewhere")
-    p = sub.add_parser("summary", help="give a row the summary it was recorded without")
+    p = sub.add_parser("summary", help="give an open row its summary, or change it")
     p.add_argument("id")
     p.add_argument("--summary", required=True)
     p = sub.add_parser("list")

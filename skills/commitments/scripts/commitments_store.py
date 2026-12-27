@@ -177,12 +177,14 @@ def add(workspace: Path, *, asked_by, quote, holder, trigger, action, from_task,
 
 
 def set_summary(workspace: Path, cid: str, summary: str) -> dict:
-    """Give a recorded row the one shareable line it lacks. StoreError for an unknown id."""
+    """Give an open row its one shareable line, or change it. StoreError for an unknown id."""
     text = _clean(summary, "summary")
 
     def _set(records):
         for r in records:
             if r.get("id") == cid:
+                if r.get("status") not in OPEN:
+                    raise ValueError(f"{cid} is {r.get('status')}; its summary stays as it is")
                 touch(r, summary=text)
                 return dict(r)
         raise StoreError(f"no commitment {cid}")

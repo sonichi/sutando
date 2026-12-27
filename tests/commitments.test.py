@@ -588,6 +588,29 @@ class NoSummary(_Clocked):
             self.due_at(minutes)
         self.assertEqual(self.asked, [])
 
+    def test_an_escalated_row_without_a_summary_is_listed_and_never_an_owner_card(self):
+        a = self.private_late_row()
+        self.due_at(0)
+        self.clock[0] = T0 + timedelta(minutes=60)
+        with mock.patch.object(triggers, "_run", self.fake_run):
+            self.assertEqual(self.cli("escalate", a, h=self.h)[0], 0)
+        # Even a proposal that got onto the row some other way.
+        store.mutate(self.ws, lambda rs: store.set_proposal(rs, a, "drop", FOUND, ""))
+        for minutes in (89, 90, 5000):
+            out = self.due_at(minutes)
+        self.assertEqual((self.asked, [r["id"] for r in out["unproposed"]]), ([], [a]))
+        self.assertIn(f"summary {a} --summary", commitments.unproposed_line(out["unproposed"][0]))
+
+    def test_an_unreachable_lead_never_silences_a_row_without_a_summary(self):
+        self.h.notify_lead = lambda rec, room, lead: "not_sent"
+        a = self.private_late_row()
+        self.due_at(0)
+        for minutes in (60, 61, 500, 5000):
+            out = self.due_at(minutes)
+            self.assertEqual([r["id"] for r in out["unproposed"]], [a], minutes)
+            self.assertTrue(any(a in e and "lead" in e for e in out["errors"]), "and the lead is tried again")
+        self.assertEqual(self.asked, [])
+
     def test_without_a_lead_it_is_reported_not_put_to_the_owner(self):
         self.h.lead_agent = lambda: ""
         a = self.private_late_row()
@@ -605,6 +628,14 @@ class NoSummary(_Clocked):
                 rc, _ = self.cli("summary", given, "--summary", "a shareable line")
             self.assertEqual(rc, 2, given)
             self.assertIn("commitments:", err.getvalue())
+
+    def test_summary_changes_an_open_row_and_refuses_a_closed_one(self):
+        a = self.add()
+        self.assertEqual(self.cli("summary", a, "--summary", "a better line")[0], 0)
+        self.cli("done", a)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cli("summary", a, "--summary", "too late")[0], 2)
+        self.assertEqual(self.rec(a)["summary"], "a better line")
 
     def test_once_the_row_has_a_summary_it_goes_the_normal_way(self):
         a = self.private_late_row()
