@@ -12,7 +12,7 @@ Exit: 0 shown on the card at its next update; 1 the card does not wait for this 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))  # lint-workspace-resolution: allow-repo-root
 
 from chat_redaction import redact_chat_body  # noqa: E402
 
