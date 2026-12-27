@@ -52,6 +52,7 @@ class ClosedUnread(unittest.TestCase):
         mock.patch.object(gw, "_log", self.logs.append).start()
         mock.patch.object(gw, "_req", self.server).start()
         cu._unrecorded.clear()
+        gw._taken_looks.clear()
 
     def clean(self):
         for tid in list(gw._ATTEMPTS.records() or {}):
@@ -146,7 +147,8 @@ class ClosedUnread(unittest.TestCase):
         for reason, said in ((None, "no reason given"), ("lane_reset", 'reason "lane_reset"'), ("agent_stopped", 'reason "agent_stopped"'),
                              ("worker_deleted", 'reason "worker_deleted"'), ("cancelled_max_age", 'reason "cancelled_max_age"'),
                              ("agent_offline", 'reason "agent_offline"'), ("unresolved", 'reason "unresolved"'), ("worker_lost", 'reason "worker_lost"'),
-                             ("max_queued_age_exceeded", "it waited too long"), ("no_result_seen", "it waited too long")):
+                             ("max_queued_age_exceeded", "it waited too long"), ("no_result_seen", "it waited too long"),
+                             ("max_untaken_age_exceeded", "no session read it in time")):
             with self.subTest(reason):
                 tid = self.served()
                 self.close(tid, reason=reason, **({"execution_phase": "suppressed"} if reason == "no_result_seen" else {}))
@@ -244,6 +246,103 @@ class ClosedUnread(unittest.TestCase):
             f.write_text(json.dumps({"ts": at, "kind": "working", "task": {"id": "task-old"}}) + "\n")
             self.assertEqual(gw.task_attempts.last_touched(gw._STATE, "task-old", 0.0, now), at if found else None)
             f.unlink()
+
+    # ── what a beat says about it: `taken` ──
+    def said(self, *tids):
+        """The `taken` of each task's beat item, "unsaid" when it carries none."""
+        gw._send_task_beats(set(tids))
+        path, body = self.calls[-1]
+        self.assertEqual(path, "/v1/tasks/heartbeat")
+        out = [{i["task_id"]: i for i in body["tasks"]}[t].get("taken", "unsaid") for t in tids]
+        return out if len(out) > 1 else out[0]
+
+    def a_session_writes_rows_here(self, ago=0.0):
+        with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
+            fh.write(json.dumps({"ts": time.time() - ago, "kind": "working", "task": {"id": "task-other"}}) + "\n")
+
+    def test_a_beat_says_untaken_until_a_session_touches_the_task_and_taken_ever_after(self):
+        self.a_session_writes_rows_here()
+        one, two = self.served(), self.served()
+        self.assertEqual(self.said(one, two), [False, False])
+        self.touched(one)
+        self.assertEqual(self.said(one, two), [True, False], "each by itself")
+        (gw._STATE / "agent-activity.jsonl").unlink()
+        (gw.TASKS_DIR / f"{one}.txt").unlink()
+        self.assertEqual(self.said(one), True, "its rows and its file are gone: still taken")
+
+    def test_a_beat_says_nothing_where_no_session_writes_rows(self):
+        tid = self.served()
+        self.assertEqual(self.said(tid), "unsaid", "no rows at all")
+        self.a_session_writes_rows_here(ago=8 * 86400)
+        self.assertEqual(self.said(tid), "unsaid", "none for over a week")
+        self.a_session_writes_rows_here(ago=6 * 86400)
+        self.assertIs(self.said(tid), False)
+
+    def test_a_beat_finds_the_rows_that_left_the_log(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        at = (gw.TASKS_DIR / f"{tid}.txt").stat().st_mtime
+        day = gw._STATE / f"agent-activity.archive.{activity_rows.day_of(at)}.jsonl"
+        day.write_text(json.dumps({"ts": at + 1, "kind": "working", "task": {"id": tid}}) + "\n")
+        self.assertIs(self.said(tid), True)
+
+    def test_a_beat_says_nothing_when_the_rows_or_the_file_cannot_be_told(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        day = gw._STATE / f"agent-activity.archive.{activity_rows.day_of(time.time())}.jsonl"
+        day.mkdir()
+        self.addCleanup(lambda: day.is_dir() and day.rmdir())
+        self.assertEqual(self.said(tid), "unsaid", "older rows can't be read")
+        day.rmdir()
+        self.assertIs(self.said(tid), False, "read again: told")
+        (gw.TASKS_DIR / f"{tid}.txt").unlink()
+        self.assertEqual(self.said(tid), "unsaid", "its file is gone, and nothing says who took it")
+        (gw.RESULTS_DIR / f"{tid}.txt").write_text("done")
+        self.assertIs(self.said(tid), True, "answered")
+
+    def test_a_beat_says_nothing_once_the_older_rows_are_out_of_reach(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        old = time.time() - (gw.task_attempts.TOUCHED_DAYS + 1) * 86400
+        os.utime(gw.TASKS_DIR / f"{tid}.txt", (old, old))
+        self.assertEqual(self.said(tid), "unsaid")
+
+    def test_a_newer_run_of_a_taken_task_starts_untaken(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        rec = {"run": None, "execution_generation": 1}
+        self.touched(tid)
+        self.assertIs(gw._beat_taken(tid, rec), True)
+        later = time.time() + 60
+        os.utime(gw.TASKS_DIR / f"{tid}.txt", (later, later))
+        self.assertIs(gw._beat_taken(tid, rec), True, "the same run stays taken")
+        self.assertIs(gw._beat_taken(tid, {**rec, "execution_generation": 2}), False)
+
+    def test_the_older_rows_are_read_once_a_minute_not_at_every_beat(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        with mock.patch.object(gw.task_attempts, "touched_since", wraps=gw.task_attempts.touched_since) as full:
+            self.assertEqual([self.said(tid) for _ in range(4)], [False] * 4)
+            self.assertEqual(full.call_count, 1)
+            with mock.patch.object(gw.time, "time", lambda later=time.time() + gw.TAKEN_FULL_LOOK_S + 1: later):
+                self.assertIs(self.said(tid), False)
+            self.assertEqual(full.call_count, 2)
+            self.touched(tid)
+            self.assertIs(self.said(tid), True, "a new row is in the live log: seen at the next beat")
+
+    def test_a_running_seats_copy_is_taken(self):
+        self.a_session_writes_rows_here()
+        tid = self.served()
+        self.assertIs(self.said(tid), False)
+        with mock.patch.object(gw, "_seat_took", lambda t, since: t == tid):
+            self.assertIs(self.said(tid), True)
+
+    def test_a_task_no_longer_held_is_forgotten(self):
+        self.a_session_writes_rows_here()
+        one, two = self.served(), self.served()
+        self.said(one, two)
+        self.said(two)
+        self.assertEqual(set(gw._taken_looks), {two})
 
     def test_a_note_whose_rows_have_left_the_log_is_still_done_with_after_half_an_hour(self):
         self.close(self.served())

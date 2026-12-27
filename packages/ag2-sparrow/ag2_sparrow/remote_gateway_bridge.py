@@ -7276,10 +7276,58 @@ def _post_task_beats(inflight: "set[str]", force: bool = False) -> None:
         _fence_attempt(err["task_id"], err)
 
 
+# A look at the older rows holds this long; until then only the live log can hold a new one.
+TAKEN_FULL_LOOK_S = 60
+_taken_looks: "dict[str, dict]" = {}
+
+
+def _beat_taken(wire_tid: str, rec: dict) -> "bool | None":
+    """What a beat says about whether a session took the task: True once one has, False only while its queued file is
+    surely untouched, None when that can't be told. The server stops the task's clock on a False."""
+    tid, attempt = _run_tid(wire_tid, rec), (rec.get("run"), rec.get("execution_generation"))
+    look = _taken_looks.get(wire_tid)
+    if look is None or look["attempt"] != attempt:
+        look = _taken_looks[wire_tid] = {"attempt": attempt, "taken": False, "at": None}
+    if look["taken"]:
+        return True
+    answered = _on_disk(RESULTS_DIR / f"{tid}.txt")
+    if answered is None:
+        return None
+    seen = [True] if answered else [_file_taken(tid, path, look) for path in
+                                    (TASKS_DIR / f"{tid}.txt", *TASKS_DIR.glob(f"{glob.escape(tid)}.assigned-*"))]
+    look["taken"] = True in seen
+    if look["taken"]:
+        return True
+    return False if False in seen and "unknown" not in seen else None
+
+
+def _file_taken(tid: str, path: Path, look: dict) -> "bool | str | None":
+    """Whether a session has touched this queued copy; None when it isn't there, "unknown" when it can't be told."""
+    try:
+        since = path.stat().st_mtime
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "unknown"
+    if _seat_took(tid, since):
+        return True
+    now = time.time()
+    if look["at"] is not None and look.get("since") == since and 0 <= now - look["at"] < TAKEN_FULL_LOOK_S:
+        activity = task_attempts.last_activity(_STATE, tid)
+        return activity is not None and activity >= since
+    touched = task_attempts.touched_since(_STATE, tid, since, now)
+    if touched is None:
+        return "unknown"
+    look.update(at=now, since=since)
+    return touched
+
+
 def _send_task_beats(wire_tids) -> list:
     """One beat for every live attempt, sent with no transition held; each fencing answer carries
     the token of the attempt its beat was sent for."""
-    tasks, tokens = _ATTEMPTS.beat_snapshot(wire_tids)
+    for gone in set(_taken_looks) - set(wire_tids):
+        del _taken_looks[gone]
+    tasks, tokens = _ATTEMPTS.beat_snapshot(wire_tids, taken=_beat_taken)
     if not tasks:
         return []
     try:
