@@ -6,6 +6,7 @@ Run: python3 tests/slow-test-files.test.py
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import os
 import re
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -62,7 +64,8 @@ class Slow(unittest.TestCase):
             code = stf.main(list(args))
         return code, out.getvalue().splitlines()
 
-    def again(self, plan: dict, workers=6, seconds=300):
+    def again(self, plan: dict, workers=6, seconds=300, lane=None):
+        Path("lane.sh").write_text(lane or LANE)
         Path("ran").unlink(missing_ok=True)
         Path("plan").write_text("".join(f"{p} {took} {rc}\n" for p, (took, rc) in plan.items()))
         code, said = self.call("--again", ".", "costs.txt", str(workers), str(seconds))
@@ -115,28 +118,102 @@ class Slow(unittest.TestCase):
         self.leg({"tests/a.test.py": 200})
         self.assertEqual(self.again({}), (0, [], []), "a push")
 
-    def test_a_file_that_only_runs_a_changed_one_counts_as_changed(self):
-        Path("tests/wrap.test.py").write_text('run(PACKAGE / "tests" / "test_owner.py")\n')
-        Path("tests/long.test.py").write_text("# like test_owner.py\n" + "x\n" * stf.WRAPPER_LINES)
-        self.leg({"tests/wrap.test.py": 200, "tests/long.test.py": 200}, "packages/p/tests/test_owner.py")
-        self.assertEqual(self.again({"tests/wrap.test.py": (91, 124)})[::2], (1, ["tests/wrap.test.py"]))
+    def test_only_a_file_that_runs_a_changed_one_counts_as_changed(self):
+        owner = "packages/p/tests/test_owner.py"
+        head = "import os, runpy, sys\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
+        target = head + 'TARGET = ROOT / "packages" / "p" / "tests" / "test_owner.py"\n'
+        loads = "import importlib.util\n" + target + 'spec = importlib.util.spec_from_file_location("x", TARGET)\n'
+        for text, brought in (
+                (target + 'runpy.run_path(str(TARGET), run_name="__main__")\n', True),
+                (loads, True),
+                (head + 'sys.path.insert(0, str(ROOT / "packages/p" / "tests"))\nfrom test_owner import Case\n', True),
+                ("# as in packages/p/tests/test_owner.py\nprint(1)\n", False),
+                ('"""Like test_owner.py."""\nNAME = "packages/p/tests/test_owner.py"\nprint(NAME)\n', False),
+                (target + "print(TARGET.name)\n", False),
+                (target + 'runpy.run_path(str(TARGET), run_name="helpers")\n', False),
+                (head + 'runpy.run_path(str(ROOT / "packages/q/tests/test_owner.py"), run_name="__main__")\n', False),
+                (head + "from test_owner import Case\n", False),
+                (loads + "def test_mine():\n    pass\n", False),
+                (loads + "x = 1\n" * stf.WRAPPER_LINES, False),
+                ("this is no Python (test_owner.py)\n", False)):
+            with self.subTest(text[-70:]):
+                Path("tests/wrap.test.py").write_text(text)
+                self.leg({"tests/wrap.test.py": 200}, owner)
+                code, said, ran = self.again({"tests/wrap.test.py": (91, 124)})
+                self.assertEqual((code, ran), (1, ["tests/wrap.test.py"]) if brought else (0, []))
+                self.assertEqual("adds or changes it" in self.call(".", "costs.txt")[1][0], brought)
 
-    def test_the_second_runs_end_before_the_job_does(self):
+    def test_the_part_of_a_changed_suite_counts_as_changed(self):
+        for name, brought in (("tests/big-part2.test.py", True), ("tests/big-part10.test.py", True), ("tests/big-partial.test.py", False),
+                              ("tests/big-too.test.py", False), ("tests/skills/big-part2.test.py", False)):
+            with self.subTest(name):
+                self.assertEqual(stf.is_changed(name, ["tests/big.test.py"]), brought)
+
+    def test_a_round_begins_only_with_time_for_it(self):
         self.leg({f"tests/{n}.test.py": 200 for n in range(5)}, " ".join(f"tests/{n}.test.py" for n in range(5)))
         for seconds, count in ((300, 5), (900 - 2 * stf.ROUND_S, 4), (900 - stf.ROUND_S, 2), (900 - stf.ROUND_S + 1, 0), (1100, 0)):
             with self.subTest(seconds):
                 code, said, ran = self.again({f"tests/{n}.test.py": (50, 0) for n in range(5)}, workers=2, seconds=seconds)
-                self.assertEqual((code, len(ran), sum("no time left" in line for line in said)), (0, count, 5 - count))
+                self.assertEqual((code, len(ran), sum("not enough time" in line for line in said)), (0, count, 5 - count))
         minutes = int(re.search(r"timeout-minutes: (\d+)", CI[CI.index("\n  python-standalone-tests:\n"):]).group(1))
         self.assertLessEqual(stf.STEP_S + 300, minutes * 60, "setup and upload need the rest")
-        self.assertGreater(stf.ROUND_S, stf.WARN_S + 1 + 5, "a stopped file and the 5 s until it is killed")
+        self.assertGreater(stf.ROUND_S, stf.WARN_S + 1 + 5 + stf.CLEAN_S, "a stopped file, the 5 s until it is killed, the clean-up")
+
+    def test_the_round_gets_what_is_left_of_the_step_and_no_more_than_it_needs(self):
+        self.leg({f"tests/{n}.test.py": 200 for n in range(3)}, " ".join(f"tests/{n}.test.py" for n in range(3)))
+        for elapsed, want in ((0, 2 * stf.ROUND_S), (900 - 2 * stf.ROUND_S - 1, 2 * stf.ROUND_S), (900 - stf.ROUND_S, stf.ROUND_S)):
+            with self.subTest(elapsed), mock.patch.object(stf, "run_again", return_value={}) as ran:
+                self.again({}, workers=2, seconds=elapsed)
+                self.assertEqual(ran.call_args.args[2], want)
+
+    def test_a_round_that_hangs_or_does_not_get_done_cleaning_up_is_over_in_time_and_only_warns(self):
+        done = LANE.replace("exit 1", "")       # the file was slow again: without the clean-up that would fail the leg
+        hang = "trap '' TERM\nset -m\n(trap '' TERM; echo $BASHPID > child; exec sleep 300) &\necho $$ > lane\n"
+        for name, lane in (("hangs in its set-up", hang + "sleep 300"), ("a file hangs", hang + "wait"),
+                           ("hangs in its clean-up", hang + done + "sleep 300"),
+                           ("takes long to clean up", done + "trap 'sleep 300' EXIT TERM\necho $$ > lane; cp lane child\nexit 1")):
+            with self.subTest(name), mock.patch.object(stf, "ROUND_S", 5), mock.patch.object(stf, "CLEAN_S", 3):
+                self.leg({"tests/a.test.py": 200}, "tests/a.test.py")
+                before = self.leave_the_legs_data()
+                began = time.monotonic()
+                code, said, _ran = self.again({"tests/a.test.py": (91, 124)}, lane=lane)
+                self.assertLess(time.monotonic() - began, 60, "not the 300 s it would take")
+                self.assertEqual((code, len(said)), (0, 1))
+                self.assertTrue(said[0].startswith("::warning file=tests/a.test.py,") and "not enough time" in said[0], said)
+                self.assertEqual(self.data(), before)
+                for one in ("lane", "child"):
+                    self.assertFalse(self.alive(int(Path(one).read_text())), f"{one} is left over")
+
+    def test_a_second_round_that_breaks_is_a_warning(self):
+        self.leg({"tests/a.test.py": 200}, "tests/a.test.py")
+        before = self.leave_the_legs_data()
+        for broken in (mock.patch.object(stf.subprocess, "Popen", side_effect=OSError("no process")),
+                       mock.patch.object(stf, "within", side_effect=RuntimeError("no"))):
+            with broken:
+                code, said, _ran = self.again({})
+            self.assertEqual((code, len(said), said[0].startswith("::warning ")), (0, 1, True))
+            self.assertEqual(self.data(), before)
+
+    def leave_the_legs_data(self) -> dict:
+        Path(".coverage.shard3").write_text("the leg's coverage")
+        Path("suites-run.shard3.txt").write_text("tests/a.test.py\n")
+        return self.data()
+
+    def data(self) -> dict:
+        return {str(p): p.read_text() for p in (*Path().glob(".coverage*"), *Path().glob("suites-run*"), *Path().glob("*.time"))}
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(state) and not state.startswith("Z")
 
     def test_it_is_run_as_the_first_time_but_stopped_at_the_bound_and_its_coverage_data_goes(self):
         self.leg({"tests/a.test.py": 200, "tests/b.test.py": 200}, "tests/a.test.py tests/b.test.py")
-        Path(".coverage.shard3").write_text("the leg's")
-        self.again({"tests/a.test.py": (50, 0)})
+        before = self.leave_the_legs_data()
+        self.assertEqual(self.again({"tests/a.test.py": (50, 0), "tests/b.test.py": (91, 124)})[0], 1)
+        self.assertEqual(self.data(), before, "whatever comes of the second round")
         workers, *command = Path("asked").read_text().splitlines()
-        self.assertEqual((workers, sorted(p.name for p in Path().glob(".coverage*"))), ("2", [".coverage.shard3"]))
+        self.assertEqual(workers, "2")
         self.assertEqual(command, stf.COMMAND)
         lane = re.search(r'parallel-suite-lane.sh "\$WORKERS" .*\\\n +(.*) \\\n +.* (python3 -m coverage run .*)\n', CI)
         self.assertEqual((" ".join(command[:3]), " ".join(command[-5:])), lane.groups(), "as ci.yml runs it")
@@ -151,13 +228,21 @@ class Slow(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def test_the_parts_of_a_split_suite_name_it(self):
-        parts = list((REPO / "tests").glob("*-part[0-9]*.test.py"))
-        self.assertTrue(parts)
-        for part in parts:
-            base = re.sub(r"-part\d+\.test\.py$", ".test.py", part.name)
-            with self.subTest(part.name):
-                self.assertTrue(stf.is_changed(str(part), [f"tests/{base}"]))
+    def test_the_wrappers_and_parts_there_are_count_with_what_they_run_and_other_suites_do_not(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(REPO)
+        for path, runs in (("tests/ag2-sparrow-owner-request.test.py", "packages/ag2-sparrow/tests/test_owner_request.py"),
+                           ("tests/gateway-poll-stall-exit.test.py", "packages/ag2-sparrow/tests/test_poll_stall_exit.py"),
+                           ("tests/room-ops-media.test.py", "skills/agent-room-ops/test_room_ops.py"),
+                           ("tests/unsent-message-part2.test.py", "tests/unsent-message.test.py"),
+                           ("tests/ag2-sparrow-claude-code-connect-part2.test.py", "packages/ag2-sparrow/tests/test_claude_code_connect.py")):
+            with self.subTest(path):
+                self.assertTrue(stf.is_changed(path, [runs]) and (REPO / runs).is_file())
+        for path, borrows in (("tests/claude-task-notifier-submit.test.py", "tests/claude-task-notifier.test.py"),
+                              ("tests/hermetic-env-sentinels-hatch-adapter.test.py", "tests/hermetic-env-sentinels.test.py"),
+                              ("tests/slow-test-files.test.py", "packages/ag2-sparrow/tests/test_owner_request.py")):
+            with self.subTest(path):
+                self.assertFalse(stf.is_changed(path, [borrows]))
 
     def test_the_step_lists_the_test_files_a_pull_request_adds_or_changes(self):
         start = CI.index("      - name: Which Python test files does the diff touch?\n")
@@ -194,6 +279,42 @@ class Workflow(unittest.TestCase):
         at = [job.index(step) for step in order]
         self.assertEqual(at, sorted(at))
         self.assertEqual(job[at[-1] + len(order[-1]):].lstrip()[:1], "#", "nothing of the step comes after it")
+
+
+class Leg(unittest.TestCase):
+    """The step's own body, with the lane and python3 stood in for, as tests/python-ci-legs-partition.test.py runs it."""
+
+    def step(self, lane_rc: int, again_rc: int):
+        spec = importlib.util.spec_from_file_location("legs", REPO / "tests" / "python-ci-legs-partition.test.py")
+        legs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(legs)
+        td = Path(tempfile.mkdtemp())
+        fx = legs.build_fixture(td, ["tests/a.test.py"])
+        (fx / legs.LIST).write_text("")
+        lane = fx / "scripts" / "parallel-suite-lane.sh"
+        lane.write_text(lane.read_text().replace("echo 0 > \"$3/$i.rc\"", f"echo {lane_rc} > \"$3/$i.rc\""))
+        (td / "bin" / "python3").write_text(
+            "#!/usr/bin/env bash\necho \"$*\" >> \"$LEG_OUT/calls\"\n"
+            "[ \"$1 $2 $3\" = '-m coverage combine' ] && echo \"the leg's\" > .coverage\n"
+            f"[ \"$2\" = --again ] && exit {again_rc}\nexit 0\n")
+        done = subprocess.run(["bash", "-e", "-c", legs.step_body()], cwd=fx, capture_output=True, text=True,
+                              env={**os.environ, "SHARD": "1", "LEG_OUT": str(td), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"})
+        data = {p.name: p.read_text().strip() for p in (*fx.glob(".coverage*"), *fx.glob("suites-run*"))}
+        return done, (td / "calls").read_text(), data
+
+    def test_a_leg_whose_first_run_failed_fails_and_has_no_second_round(self):
+        done, calls, data = self.step(lane_rc=1, again_rc=0)
+        self.assertEqual((done.returncode, "--again" in calls, data), (1, False, {}))
+        self.assertIn("::error::FAILED: tests/a.test.py", done.stdout)
+        self.assertIn("slow_test_files.py /", calls, "it still names the slow files")
+
+    def test_the_legs_data_is_complete_before_the_second_round_and_only_its_verdict_can_fail_the_leg(self):
+        for again_rc in (0, 1):
+            with self.subTest(again_rc):
+                done, calls, data = self.step(lane_rc=0, again_rc=again_rc)
+                self.assertEqual(done.returncode, again_rc, done.stderr)
+                self.assertEqual(data, {".coverage.shard1": "the leg's", "suites-run.shard1.txt": "tests/a.test.py"})
+                self.assertIn("--again", calls.splitlines()[-1])
 
 
 if __name__ == "__main__":
