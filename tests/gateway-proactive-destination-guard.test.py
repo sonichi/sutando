@@ -83,7 +83,7 @@ def drain(body: str):
 
 
 def main() -> int:
-    notice = gb.team_result_guard.TEAM_LEAK_RESULT
+    notice = gb.team_result_guard.HELD_BACK_MESSAGE
     for label, leak in (("errno", "copy failed: [Errno 2] No such file"),
                         ("home path", "wrote /Users/someone/notes/plan.md"),
                         ("windows path", "wrote C:\\Users\\someone\\plan.md"),

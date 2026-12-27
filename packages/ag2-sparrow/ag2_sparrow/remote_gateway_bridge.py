@@ -337,10 +337,11 @@ from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers
                setup_fetch)
 from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_regular_text
 from .result_markers import parse_markers, render_skill_prelude
-from .result_markers import has_skip_action
+from .result_markers import for_asker, has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
+from . import closed_unread
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
@@ -357,25 +358,26 @@ from . import bridge_args, health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
+from .tried_time import counted_gap
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
+from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt, repeat_mark, too_late_to_repeat
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, may_not_write, never_connected, room_refused_sender, surely_not_posted,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
-                                              RESULT_THREAD_FIELD)
+                                              RESULT_THREAD_FIELD, redirected)
 from .result_ready import (identity_of, read_ready_result, read_ready_result_with_identity,
                            ready_body_of, ResultIdentity)
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
                              stage_text as _stage_text)
-from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
+from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id, shown_holder
 from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
@@ -544,6 +546,8 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
 # Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
+# Messages the server closed before the agent took them up; this bridge's own alone.
+CLOSED_UNREAD_FILE = _STATE / f"closed-unread{_INST_SUFFIX}.json"
 # Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
 BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
@@ -1028,8 +1032,8 @@ def _cache_review_room(owner: str, room: str, cached: dict) -> None:
     _atomic_private_json(_WITHHELD_DM_CACHE, data)
 
 
-def _owner_review_dm(owner: str) -> str:
-    """The owner's private review room, never one that refused a review send."""
+def _known_review_dm(owner: str) -> str:
+    """The private room reviews go to now, "" while there is none; it opens none."""
     cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
     refused = set(_refused_review_rooms(cached))
     if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
@@ -1039,17 +1043,27 @@ def _owner_review_dm(owner: str) -> str:
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
     if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
+    return ""
+
+
+def _owner_review_dm(owner: str) -> str:
+    """The owner's private review room, never one that refused a review send."""
+    room = _known_review_dm(owner)
+    if room:
+        return room
+    cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    refused = set(_refused_review_rooms(cached))
     delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
     if time.monotonic() < due:
         raise RuntimeError("a new private review room is not due yet")
     # Recorded before the request, so a create that raises waits too; a usable room clears it.
     delay = min(max(delay * 2, 30.0), _REVIEW_ROOM_CREATE_MAX_S)
     _REVIEW_ROOM_CREATE_BACKOFF[owner] = (delay, time.monotonic() + delay)
-    answer = _req("POST", "/v1/room", {
+    answer = _post_room_op({
         "op": "create", "invite": [owner], "is_direct": True,
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    })
     room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
         raise RuntimeError("gateway did not return a new private review room")
@@ -1078,9 +1092,9 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
-    same review once to a new private room. -> the verdict to settle on, or None to leave the result
-    for the next pass."""
+    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, the next review
+    goes to a new private room, and so does this one when it surely is not in the old one.
+    -> the verdict to settle on, or None to leave the result for the next pass."""
     why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
            else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
@@ -1089,6 +1103,8 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
+    except ReviewUnconfirmed:
+        return _review_unconfirmed(artifact, verdict, f"the review room {why}")
     except ReviewOwnerChanged:
         return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
@@ -1098,11 +1114,36 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the re-route to a new private review room failed: "
                  f"{diagnostics.describe(exc)}; retried on the next pass")
             return None
-    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
-         f"and the next one refused the send too; the record stays at {artifact}")
+    if "maybe_in_room" in (_read_review_json(artifact) or {}):
+        return _review_unconfirmed(artifact, verdict, "its new private room refused the agent too")
+    return _review_unconfirmed(artifact, verdict, f"the review room {why} and the next one surely refused the agent", True)
+
+
+class ReviewUnconfirmed(Exception):
+    """A review that may stand in the room it was sent to, and is sent nowhere again."""
+
+
+def _review_unconfirmed(artifact: Path, verdict, why: str, surely_not: bool = False):
+    """Settle such a review, or one that is `surely_not` in any room: the owner is told once, and can still see it
+    and decide. None when that could not be recorded, so that the next pass does it."""
+    record = _read_review_json(artifact) or {}
+    review_id, owner = str(record.get("review_id") or artifact.stem), str(record.get("review_owner") or "")
+    version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
+    if not _kept_lost(review_id, review_id):
+        _keep_lost(review_id, {
+            "own": True, "review": review_id, "sure": surely_not, "room_id": "", "event_id": "", "gave_up_at": time.time(),
+            "run": review_id, "agent": _reenroll_identity(), "owner": owner, "written": None},
+            f"withheld review {review_id}: may not have arrived")
+    record.update({"status": "awaiting_owner", "owner": owner, "dm_event_id": "", "dm_unconfirmed": True,
+                   "dm_room_id": str(tried.get("room") or "") if isinstance(tried, dict) else ""})
+    if not team_result_guard.update_record(artifact, record, expect=version):
+        return None
+    says, ended = (("DROPPED, not delivered to the owner", "dropped") if surely_not
+                   else ("whether it reached the owner is not known", "not confirmed"))
+    _log(f"withheld review {review_id}: {says}: {why}; it is sent to no other room, the owner is told once, and the "
+         f"record stays at {artifact}")
     return verdict._replace(reason=(
-        f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
-        f"the agent; the record stays at {artifact}"))
+        f"{verdict.reason}; owner review {review_id} {ended}; the record stays at {artifact}"))
 
 
 def _hold_review(artifact: Path, verdict, why: str):
@@ -1184,7 +1225,23 @@ def _route_withheld_review(path: Path) -> bool:
         raise RuntimeError("gateway returned no registered owner")
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
-    room = _owner_review_dm(owner)
+    tried = record.get("maybe_in_room")
+    if not record.get("names_its_room"):    # an older version may have tried it, in any room
+        record["maybe_in_room"] = {"room": _known_review_dm(owner)}
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        raise ReviewUnconfirmed("an older version may have sent it")
+    if tried is not None:       # a second room would hold the same review again
+        room = _known_review_dm(owner)
+        if not isinstance(tried, dict) or room != tried.get("room"):
+            raise ReviewUnconfirmed("the room for private reviews is another one now")
+    else:
+        room = _owner_review_dm(owner)
+        # Before the first byte: a stop in the middle of a send leaves it, and every later try counts from here.
+        record["maybe_in_room"] = {"room": room, **repeat_mark(time.time())}
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        version = team_result_guard.record_version(record)
     answer = None
     messages = _review_messages(record)
     for index, message in enumerate(messages, 1):
@@ -1198,7 +1255,15 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
-        answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
+            raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
+        try:
+            answer = _post_room_op(payload)
+        except Exception as exc:
+            if index == 1 and tried is None and (surely_not_posted(exc) or _review_room_upgraded(exc)):
+                del record["maybe_in_room"]
+                team_result_guard.update_record(path, record, expect=version)
+            raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
     record.update({"status": "awaiting_owner", "owner": owner, "dm_room_id": room,
@@ -1295,6 +1360,14 @@ def _check_reviews_readable(directory: Path) -> None:
         raise _ReviewsUnreadable(f"{name}: {reason}", name, reason)
 
 
+def _review_answered_in(record: dict, room: str, explicit_id) -> bool:
+    """Whether a reply in `room` may decide this review: the room it was sent to, and for one that may never have
+    arrived also the owner's DM, where the agent shows it, by its id."""
+    return room == str(record.get("dm_room_id") or "") or bool(
+        record.get("dm_unconfirmed") and explicit_id and explicit_id == record.get("review_id")
+        and room == resolve_destination(OWNER_PRIVATE))
+
+
 def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     # Re-resolve the owner tier, require the private room, and bind bare Yes/No
     # to its review message. An explicit review id is still room-bound.
@@ -1310,7 +1383,7 @@ def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     candidates = []
     _check_reviews_readable(_STATE / team_result_guard.WITHHELD_RESULT_DIR)
     for path, record in _pending_review_records():
-        if room != str(record.get("dm_room_id") or ""):
+        if not _review_answered_in(record, room, explicit_id):
             continue
         if str(task.get("user_id") or "") != str(record.get("owner") or ""):
             continue
@@ -1331,7 +1404,7 @@ def _archived_review_candidates(room: str, task: dict, explicit_id, reply_to: st
     found = []
     for archived in _review_paths(archive, strict=True):
         record = _read_review_json(archived) or {}  # the preflight already refused any it cannot read
-        if (room != str(record.get("dm_room_id") or "")
+        if (not _review_answered_in(record, room, explicit_id)
                 or str(task.get("user_id") or "") != str(record.get("owner") or "")):
             continue
         if (explicit_id == record.get("review_id")
@@ -1364,14 +1437,19 @@ def _stale_review_write(path: Path, step: str) -> None:
 _DEFINITE_PUBLISH_FAILURES = ("permanent-refusal", "max-attempts", "retry-window-exhausted")
 
 
+def _post_room_op(payload: dict, deadline: "float | None" = None) -> dict:
+    """The one way a message, a card or a change of one goes to a room. Always with a deadline, so that a
+    server that stops in the middle holds nothing up."""
+    return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
+                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
+
+
 def _post_room_message(room: str, body: str, dedupe_key: str, thread_root: "str | None" = None,
                        deadline: "float | None" = None) -> dict:
     """The room-message send for an outbox provider: one /v1/room message POST, done by
-    `deadline` (time.monotonic()) when one is given."""
-    return _req("POST", "/v1/room", {"op": "message", "room_id": room, "body": body,
-                                     "dedupe_key": dedupe_key,
-                                     **({"thread_root": thread_root} if thread_root else {})},
-                timeout=_ROOM_POST_TIMEOUT_S, **({"deadline": deadline} if deadline is not None else {}))
+    `deadline` (time.monotonic())."""
+    return _post_room_op({"op": "message", "room_id": room, "body": body, "dedupe_key": dedupe_key,
+                          **({"thread_root": thread_root} if thread_root else {})}, deadline)
 
 
 def _record_release_receipt(item_id: str, event_id: str) -> None:
@@ -1403,6 +1481,7 @@ def _publish_review(path: Path, record: dict) -> bool:
     # Only a string is a body: str() of a list or an int would publish its repr.
     body = _released_review_body(raw) if isinstance(raw, str) else ""
     if not room.startswith("!") or not body:
+        _tell_release_not_there(record, claim, True)
         return _record_publish_failure(path, record, version, "invalid origin/body")
     core, item_id = _withheld_outbox(), f"{record['review_id']}.{claim}"
     landed = _reread_record(path)
@@ -1423,15 +1502,19 @@ def _publish_review(path: Path, record: dict) -> bool:
         event_id = current.get("release_event_id")
         if isinstance(event_id, str) and event_id:
             return _commit_landed(path, record, current)
+        if _tell_release_not_there(record, claim, False, int(item.get("resend_epoch") or 0)):
+            team_result_guard.update_record(path, record, expect=version)
         if f"no-receipt:{item_id}" not in _REFUSED_REVIEW_PUBLICATIONS:
             _REFUSED_REVIEW_PUBLICATIONS.add(f"no-receipt:{item_id}")
             _log(f"withheld review {path.stem}: the outbox marks the release delivered but no "
                  "event id was recorded; it is left pending for the owner, not marked published")
         return False
     if item.get("status") == "PARKED":
+        told = _tell_release_not_there(record, claim, item.get("reason") in _DEFINITE_PUBLISH_FAILURES,
+                                       int(item.get("resend_epoch") or 0))
         if item.get("reason") in _DEFINITE_PUBLISH_FAILURES:
             return _record_publish_failure(path, record, version, item.get("reason"))
-        if not record.get("publish_parked"):
+        if told or not record.get("publish_parked"):
             record.update({"publish_parked": str(item.get("reason")), "card_resolution_pending": True})
             if not team_result_guard.update_record(path, record, expect=version):
                 _stale_review_write(path, "parked publication")
@@ -1442,6 +1525,21 @@ def _publish_review(path: Path, record: dict) -> bool:
                  f"Check the room first; to send it again (a new dedupe key, so it may post "
                  f"twice): {_requeue_command(core.backend.root, item_id)}")
     return False
+
+
+def _tell_release_not_there(record: dict, claim, surely: bool, epoch: int = 0) -> bool:
+    """A review with a card shows there what became of its release; without one the owner gets one line, once for
+    each time it was sent (`epoch`). Whether `record` was changed: it remembers that, the list forgets old entries."""
+    key, run = f"{record.get('review_id')}.release", f"{claim}.{epoch}"
+    if not record.get("dm_unconfirmed") or record.get("release_told") == run:
+        return False
+    if not _kept_lost(key, run):
+        _keep_lost(key, {
+            "own": True, "release": str(record.get("review_id") or ""), "sure": surely, "room_id": "", "event_id": "",
+            "gave_up_at": time.time(), "run": run, "agent": _reenroll_identity(),
+            "owner": str(record.get("owner") or ""), "written": None}, f"withheld review {key}: may not have arrived")
+    record["release_told"] = run
+    return True
 
 
 def _commit_landed(path: Path, record: dict, current: dict) -> bool:
@@ -1538,7 +1636,8 @@ def _outbox_cli_command(root, *args: str, program: str = "python3 src/outbox_cli
 
 
 def _requeue_command(root, item_id: str) -> str:
-    return _outbox_cli_command(root, "requeue", item_id)
+    refused = (read_item(root, item_id) or {}).get("refusals")
+    return _outbox_cli_command(root, "requeue", item_id, *(["--reset-attempts"] if refused else []))
 
 
 def _reread_record(path: Path) -> dict:
@@ -1591,10 +1690,7 @@ def _edit_review_card(record: dict) -> "dict | None":
     event_id = str(record.get("dm_event_id") or "")
     if not room.startswith("!") or not event_id.startswith("$"):
         return None
-    answer = _req("POST", "/v1/room", {
-        "op": "edit", "room_id": room, "event_id": event_id,
-        "body": _resolved_review_body(record),
-    }, timeout=_ROOM_POST_TIMEOUT_S)
+    answer = _post_room_op({"op": "edit", "room_id": room, "event_id": event_id, "body": _resolved_review_body(record)})
     if (not isinstance(answer, dict) or room_response_refused(answer)
             or not (answer.get("ok") or answer.get("event_id"))):
         return None
@@ -1640,7 +1736,8 @@ def _resolve_review_card(path: Path, record: dict) -> bool:
     if not team_result_guard.decision_is_durable(record) or _defers_to_archive(path):
         return False
     version = team_result_guard.record_version(record)
-    answer = _edit_review_card(record)
+    # A review that may never have arrived has no card that is known.
+    answer = {} if record.get("dm_unconfirmed") else _edit_review_card(record)
     if answer is None:
         return False
     record.update({"card_resolution_pending": False,
@@ -1725,6 +1822,11 @@ def _claim_review_decision(task: dict, path: Path, updates: dict) -> "dict | Non
             f"Your decision on review `{path.stem}` could not be processed right now. Nothing "
             "changed; please reply again."))
         claimed = None
+    if claimed is not None and claimed.get("dm_unconfirmed"):
+        body = _resolved_review_body(claimed)       # no card is known to show it, nor how a release ends
+        if claimed.get("status") == "publish_pending":
+            body += " I'll write again only if it doesn't arrive."
+        _queue_review_control_result(task, body=body)
     _queue_review_control_result(task)
     return claimed
 
@@ -1883,27 +1985,129 @@ def _queue_review_control_result(task: dict, body: str = "[no-send]", extra: "di
         _log(f"review control result {task_id} not saved: {diagnostics.describe(exc)}")
 
 
-def _retry_review_control_results() -> None:
+CONTROL_SCAN_MAX = 4096         # names read in one round
+CONTROL_ROUND_MAX = 512         # live records tried in one round
+CONTROL_MARK_KEEP_S = 28 * 86400.0
+
+
+def _held_expired(path: Path, record: dict) -> bool:
+    """Whether a held record has waited a day for its task to be served again, counted as tried time (one
+    planned pause for a night asleep); the count is kept in the record."""
+    now = time.time()
+    last = record.get("held_seen")
+    waited = float(record.get("held_tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        waited += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["held_seen"], record["held_tried_s"] = now, waited
     try:
-        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:512]
+        _atomic_private_json(path, record)
+    except OSError as exc:
+        _log(f"review control result {record.get('id')} wait not noted: {diagnostics.describe(exc)}")
+    return waited > REPLY_RETRY.window_s
+
+
+def _retry_review_control_results() -> None:
+    """The periodic round: live records only. Held records wait for their task's second serve (and are given
+    up after a day), marks of settled ones are removed after some weeks; neither counts toward the round's cut."""
+    try:
+        paths = sorted(_WITHHELD_CONTROL_DIR.glob("*.json"))[:CONTROL_SCAN_MAX]
     except OSError:
         return
+    live = []
     for path in paths:
-        if not _post_control_result(path):
+        record = _read_private_json(path)
+        if not record or not record.get("id"):
+            continue
+        if record.get("settled"):
+            _post_control_result(path, own=False)       # removes the mark once it is old
+            continue
+        if isinstance(record.get("held_at"), (int, float)):
+            if _held_expired(path, record):
+                _settle_control_result(path, record, "given up: its task was not served again within a day")
+            continue
+        live.append(path)
+        if len(live) >= CONTROL_ROUND_MAX:
+            break
+    for path in live:
+        if not _post_control_result(path, own=False):
             return
 
 
-def _post_control_result(path: Path) -> bool:
+def _post_own_control_result(task: dict) -> None:
+    """The task's own saved result, posted first when it is served: held text and settled marks included."""
+    _post_control_result(_control_result_path(str(task.get("id") or "")), own=True)
+
+
+def _settle_control_result(path: Path, record: dict, why: str) -> None:
+    """End a saved control result without losing its words: a real text is kept in the undelivered
+    folder, and the record stays as a small mark that its task was handled (a task served again finds
+    it, as for any saved result). A write that fails keeps the record as it is."""
+    try:
+        body = str(record.get("body") or "")
+        if body.strip() and body.strip() != "[no-send]":
+            keep = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+            UNDELIVERABLE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_private_json(keep, record)
+            _log(f"review control result {record.get('id')} {why}; its text is kept in "
+                 f"{UNDELIVERABLE_RESULTS_DIR.name}/{keep.name}")
+        else:
+            _log(f"review control result {record.get('id')} {why}")
+        _atomic_private_json(path, {"id": record["id"], "body": "[no-send]", "settled": why[:80],
+                                    "settled_at": time.time(),
+                                    **({_OWNER_DM_COMMAND_KEY: record[_OWNER_DM_COMMAND_KEY]}
+                                       if record.get(_OWNER_DM_COMMAND_KEY) else {})})
+    except Exception as exc:  # noqa: BLE001 — the record stays as it was
+        _log(f"review control result {record.get('id')} could not be set aside, kept as it is: "
+             f"{diagnostics.describe(exc)}")
+
+
+def _note_control_failure(path: Path, record: dict) -> bool:
+    """Count this 5xx into the record's tried time (a night asleep counts as one planned pause,
+    outbox.REPLY_RETRY's own rule); True once it has been tried for a day."""
+    now = time.time()
+    failing = record.get("failing") if isinstance(record.get("failing"), dict) else {}
+    last = failing.get("last")
+    tried = float(failing.get("tried_s") or 0.0)
+    if isinstance(last, (int, float)):
+        tried += counted_gap(float(last), now, REPLY_RETRY.max_delay_s)
+    record["failing"] = {"first": failing.get("first") or now, "last": now, "tried_s": tried}
+    if tried <= REPLY_RETRY.window_s:
+        try:
+            _atomic_private_json(path, record)
+        except OSError as exc:
+            _log(f"review control result {record.get('id')} failure not noted: {diagnostics.describe(exc)}")
+        return False
+    return True
+
+
+def _post_control_result(path: Path, own: bool = True) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
     task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
-    False when the gateway took nothing at all, so the others can wait for the next poll."""
+    A 409 result_room_unknown holds the record, text and all, for the task to be served again (the gateway
+    leaves no done mark): that serve (`own`) posts it, whatever its age, and the periodic round does not.
+    A settled mark is posted as its `[no-send]` by that serve, and goes once the gateway takes it. A 5xx tried
+    for a day ends a record through `_settle_control_result`. False when the gateway took nothing at all (a
+    5xx stops the round), so the others wait for the next poll."""
     record = _read_private_json(path)
-    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+    if not record or not record.get("id") \
+            or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
+    if not own and record.get("settled"):
+        if time.time() - float(record.get("settled_at") or time.time()) > CONTROL_MARK_KEEP_S:
+            path.unlink(missing_ok=True)
+        return True
+    if not own and isinstance(record.get("held_at"), (int, float)):
+        return True
+    kept = UNDELIVERABLE_RESULTS_DIR / f"control-{path.name}"
+    said, from_kept = record.get("body") or "[no-send]", False
+    if record.get("settled"):
+        # The text set aside when it ended goes out with the second serve; the mark's [no-send] only without it.
+        aside = _read_private_json(kept)
+        if aside and str(aside.get("body") or "").strip() not in ("", "[no-send]"):
+            said, from_kept = aside["body"], True
     try:
         answer = _req("POST", "/v1/results", {
-            "id": record["id"], "body": record.get("body") or "[no-send]",
-            **_result_contract(False)})
+            "id": record["id"], "body": said, **_result_contract(False)})
         if not answer and _empty_is_lost():
             _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
             return True
@@ -1912,11 +2116,32 @@ def _post_control_result(path: Path) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
+        if record.get("settled"):
+            return True                         # a mark is only a mark: the next serve tries again
+        if code == 409 and task_attempts.http_error_code(exc)[0] == "result_room_unknown":
+            if not isinstance(record.get("held_at"), (int, float)):
+                record["held_at"] = time.time()
+                try:
+                    _atomic_private_json(path, record)
+                except OSError as err:
+                    _log(f"review control result {record.get('id')} hold not saved: {diagnostics.describe(err)}")
+                _log(f"review control result {record.get('id')} held: the gateway knows no room for its task; "
+                     "it is posted if the task is served again, and kept as text for a day")
+            return True
+        if isinstance(code, int) and 500 <= code <= 599:
+            if _note_control_failure(path, record):
+                _settle_control_result(path, record, "given up: the gateway answered HTTP "
+                                       f"{code} for a day")
+            else:
+                _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return False
         if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
             return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
         _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
     path.unlink(missing_ok=True)
+    if from_kept:
+        kept.unlink(missing_ok=True)        # only a text that was read and posted; an unreadable one stays
     return True
 
 
@@ -2227,7 +2452,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
         # gap the guard used to answer with a refusal.
         verdict = journal_suppression(
             verdict, body, _STATE, tid, context=context, agent_id=agent_id,
-            now=time.time())
+            now=time.time(), task_text=team_result_guard.task_text_of(TASKS_DIR, tid))
     if is_leak:
         artifact = review_artifact(_STATE, tid, body)
         if not artifact.is_file():
@@ -2246,6 +2471,10 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not _route_withheld_review(artifact):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
+        except ReviewUnconfirmed:
+            verdict = _review_unconfirmed(artifact, verdict, "it can't be sent there again safely")
+            if verdict is None:
+                return None, "private owner review could not be settled; retried on the next pass"
         except ReviewOwnerChanged:
             verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
         except urllib.error.HTTPError as exc:
@@ -2253,7 +2482,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not (upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if not upgraded and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and not may_not_write(exc) and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
@@ -2519,7 +2748,7 @@ def _hitl_sender():
             _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
         _clear_private_hold(what)
-        return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        return _post_room_op(payload)
     return send
 
 
@@ -2937,7 +3166,7 @@ def _vault_intercept_fns():
     return _VAULT_INTERCEPT_FNS
 
 
-_VAULT_UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+_VAULT_UNAVAILABLE = vault_set_grammar.UNAVAILABLE
 
 
 def _local_redact_vault_set(text: str) -> str:
@@ -3571,7 +3800,7 @@ def _reenroll_claim() -> None:
                 # The prod edge 403s urllib's default UA — same contract as _req().
                 headers={"Content-Type": "application/json",
                          "User-Agent": "sutando-gateway-client/1.0"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with gateway_instance.urlopen(req, timeout=20) as r:
                 body = json.loads(r.read() or b"{}")
         code = diagnostics.code_field(body.get("approval_code"), URL) or ""
         if body.get("pending") and code:
@@ -3584,6 +3813,9 @@ def _reenroll_claim() -> None:
         else:
             _log("reenroll: claim not parked (the answer carries no usable approval code)")
     except urllib.error.HTTPError as e:
+        if redirected(e.code):      # not the server's word on the claim; an earlier refusal stands
+            _log(f"reenroll: the claim was redirected (HTTP {e.code}), so it may not have arrived — retrying")
+            return
         raw = _http_error_body(e)
         try:
             err = json.loads(raw).get("error")
@@ -4213,7 +4445,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             try:
-                opened = urllib.request.urlopen(req, timeout=timeout)
+                opened = gateway_instance.urlopen(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 _log_filter_page(method, path, e)
                 raise
@@ -4235,7 +4467,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, gateway_instance.SameHostRedirects).open(
+                    req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -4432,13 +4665,13 @@ def _reload_rotated_token() -> bool:
     """Re-read TOKEN_FILE and swap in a rotated SECRET. True only when a
     usable, DIFFERENT secret was found for the SAME gateway: the TOKEN global
     and the shared _AUTH_HEADERS dict are updated in place, so the poll loop,
-    event channel, and card poster resume with the new bearer without a
+    every room post and the event channel resume with the new bearer without a
     process restart.
 
-    A rotation NEVER moves URL. The long-lived consumers (EventChannel,
-    CardPoster) captured the base URL at construction, so honoring a new URL
+    A rotation NEVER moves URL. The long-lived EventChannel captured the
+    base URL at construction, so honoring a new URL
     here would split the process across gateways — the poller on the new
-    base, SSE + card posts still on the old one, now carrying the freshly
+    base, SSE still on the old one, now carrying the freshly
     rotated bearer to the old endpoint (review P1). Changing gateways is a
     reconfiguration, not a key rotation: refuse it loudly and keep waiting —
     a restart picks the new URL up through the normal import-time parse."""
@@ -6045,7 +6278,7 @@ def _mcp_tool(name: str, arguments: dict, timeout: int = 10) -> dict:
                                    ("Accept", "application/json"), ("MCP-Protocol-Version", MCP_PROTOCOL_VERSION),
                                    ("User-Agent", "sutando-gateway-client/1.0")):
                     req.add_header(key, value)
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with gateway_instance.urlopen(req, timeout=timeout) as resp:
                     rpc = json.loads(resp.read(MCP_REPLY_MAX))
         except urllib.error.HTTPError as exc:
             # The safe diagnostic (an error code, never the body) is read here, the one place the
@@ -6493,6 +6726,13 @@ def _seat_lock_held(path: Path) -> bool:
         os.close(fd)
 
 
+def _core_took(tid: str, activity: "float | None", since: float) -> bool:
+    """Whether a turn has worked on this task since `since`, its file's mtime. `activity` is the live log's answer; a
+    turn's rows are gone from there within hours on a busy machine, so without one the older rows are asked too."""
+    return (activity is not None and activity >= since or _seat_took(tid, since)
+            or task_attempts.last_touched(_STATE, tid, since) is not None)
+
+
 def _stop_run(t, run: "str | None", why: str) -> bool:
     """Stop a run a newer generation replaces: its untaken task file is withdrawn; once the core has
     taken it, a cancel naming that run asks the core to stop it. Its result, whenever it comes, has no
@@ -6506,7 +6746,7 @@ def _stop_run(t, run: "str | None", why: str) -> bool:
     for path in [TASKS_DIR / f"{run}.txt", *TASKS_DIR.glob(f"{glob.escape(run)}.assigned-*")]:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(run, mtime):
+            if _core_took(run, activity, mtime):
                 break                           # the core's turn has touched it: taken
             path.unlink()
         except FileNotFoundError:
@@ -6585,7 +6825,7 @@ def _fence_owes(wire_tid: str, code: str, error: dict) -> dict:
     """What a new fence owes the core, saved in the fence's own write: a closed task's withdrawal,
     else a cancel under an id fixed now (kept in `fence_ctl`: the control that stops this run)."""
     if code in CLOSED_CODES or code == "task_cancelled":
-        return {"owed_close": {"why": _closed_why(error)}}
+        return {"owed_close": {"why": _closed_why(error), "lost": closed_unread.lost_reason({**error, "error_code": code})}}
     ctl = _new_ctl_id()
     return {"owed_ctl": {"id": ctl, "reason": code}, "fence_ctl": ctl}
 
@@ -6633,6 +6873,7 @@ def _settle_ledger(inflight: "set[str]") -> None:
     """The retry owner of owed work is the ledger, not the in-flight set: every record that owes is
     held in flight (its failure result is posted from there) and settled each pass. One newly held
     is settled only once the in-flight set naming it is on disk."""
+    _tell_closed_unread()                       # a note a crash or a full disk kept back
     owing = _ATTEMPTS.owing()
     if not owing:
         return
@@ -6821,6 +7062,53 @@ def _closed_why(error: dict) -> str:
     return f"closed on the server ({error.get('error_code')}{f', {reason}' if reason else ''})"
 
 
+def _holder_of(tid: str, text: str) -> str:
+    """The worker a closed task was for, "" for the inbox's own agent: whom the router gave it to, else whom it would have
+    given it to, by the worker the task names or the one its room is bound to. The router decides about the note anew."""
+    if TASK_ADDRESSEE is not None:
+        return TASK_ADDRESSEE() or ""
+    held, _blind = _delivery_recipient(tid)
+    if held:
+        return held
+    headers = local_task_protocol.parse_task_headers_by_layout(text).headers
+    if headers.get("requested_worker"):
+        return _one_line(headers["requested_worker"]).strip()
+    try:
+        bound = json.loads((_STATE / "bindings.json").read_text(encoding="utf-8"))["bindings"].get(headers.get("channel_id"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    first = bound[0] if isinstance(bound, list) and bound else bound
+    return first if isinstance(first, str) and first != _CORE_RECIPIENT else ""
+
+
+# A note the agent took up and gave no result to is done with this long after its last activity.
+NOTE_QUIET_S = 1800
+
+
+def _note_open(tid: str) -> bool:
+    """Whether the agent still has this note before it: in the inbox, without a result, and not left lying."""
+    if not _task_pending(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") or _delivered_copy_exists(tid):
+        return False
+    activity = task_attempts.last_activity(_STATE, tid) or task_attempts.last_touched(_STATE, tid, _queued_at(tid) or 0.0)
+    return activity is None or time.time() - activity < NOTE_QUIET_S
+
+
+def _note_known(tid: str) -> bool:
+    """Whether this note was ever written: it is in the inbox or an archive, or there is a result for it."""
+    return (_task_pending(tid) or _task_archived(tid) or _on_disk(RESULTS_DIR / f"{tid}.txt") is not False
+            or _delivered_copy_exists(tid))
+
+
+def _tell_closed_unread() -> None:
+    for note in closed_unread.tell(CLOSED_UNREAD_FILE, TASKS_DIR, _new_note_id, _task_pending, _note_open, _note_known,
+                                   _durable_write):
+        _log(f"note {note}: names the messages the server closed before they were taken up")
+
+
+def _new_note_id() -> str:
+    return _new_ctl_id().replace("task-ctl-", "task-closed-", 1)
+
+
 def _withdraw_closed(t, why: str) -> None:
     """A task the broker closed leaves the inbox if the core has not taken it up; once taken, the
     core is asked to stop. Its result is settled by the fence either way, never posted. Its
@@ -6830,15 +7118,25 @@ def _withdraw_closed(t, why: str) -> None:
     if answered is None:
         return                                  # cannot be told: its marker stays for the next pass
     if answered or _own_copy_exists(tid):
+        closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
         t.put(owed_close=None)
         return
+    lost = (t.rec.get("owed_close") or {}).get("lost")
     queued = [TASKS_DIR / f"{tid}.txt", *TASKS_DIR.glob(f"{glob.escape(tid)}.assigned-*")]
     activity = task_attempts.last_activity(_STATE, tid)
     for path in queued:
         try:
             mtime = path.stat().st_mtime
-            if (activity is not None and activity >= mtime) or _seat_took(tid, mtime):
+            if _core_took(tid, activity, mtime):
                 break                           # the core's turn has touched it: taken
+            # The record first: once the file is gone, nothing else here names the room and the sender.
+            text = path.read_text(encoding="utf-8", errors="replace") if isinstance(lost, str) else ""
+            if isinstance(lost, str) and not closed_unread.note(CLOSED_UNREAD_FILE, tid, text, lost, _holder_of(tid, text), _durable_write):
+                if not closed_unread.may_go_unrecorded(tid):
+                    _log_backoff((tid, "closed-unrecorded"), f"task {tid}: {why}, and could not be recorded as lost — "
+                                 "its task file stays for now")
+                    return
+                _log(f"task {tid}: {why}; it was never taken up and could not be recorded as lost")
             path.unlink()
         except FileNotFoundError:
             continue
@@ -6847,7 +7145,9 @@ def _withdraw_closed(t, why: str) -> None:
             break
         _log(f"task {tid}: {why} — its untaken task file was withdrawn")
         t.put(owed_close=None)
+        _tell_closed_unread()
         return
+    closed_unread.forget(CLOSED_UNREAD_FILE, tid, _durable_write)
     if t.rec.get("answer_offered"):
         answered = t.answered_here()
         if answered is None:
@@ -6868,7 +7168,24 @@ _QUESTION_IDENTITY = ("question_id", "expected_revision")
 
 def _vault_handled(text: str, sender_tier: str) -> str:
     """`text` with each `vault set KEY VALUE` handled once: intercepted and stored for the owner,
-    redacted for anyone else or when interception fails; never neither."""
+    redacted for anyone else or when interception fails; never neither. Quoted text is redacted."""
+    quoted, own = _quoted_block_cleaned(text)
+    return quoted + _own_words_vault_handled(own, sender_tier)
+
+
+def _quoted_block_cleaned(text: str) -> "tuple[str, str]":
+    """(the broker's quoted blocks, vault commands removed from the message they quote; the rest)."""
+    start, reply = local_task_protocol.quoted_block_spans(text)
+    redact = _vault_intercept_fns()[1] or _local_redact_vault_set
+    if not start or reply is None:
+        return redact(text[:start or 0]), text[start or 0:]
+    begin, end, record, _label = reply
+    cleaned = {k: redact(v) if isinstance(v, str) else v for k, v in record.items()}
+    block = text[begin:end] if cleaned == record else json.dumps(cleaned, ensure_ascii=False)
+    return redact(text[:begin]) + block + text[end:start], text[start:]
+
+
+def _own_words_vault_handled(text: str, sender_tier: str) -> str:
     intercept_fn, redact_fn = _vault_intercept_fns()
     fallback = redact_fn or _local_redact_vault_set
     if sender_tier != "owner" or intercept_fn is None:
@@ -6917,7 +7234,7 @@ def _redact_quoted(value, found: set):
     if isinstance(value, str):
         unvaulted = (_vault_intercept_fns()[1] or _local_redact_vault_set)(value)
         if unvaulted != value:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(unvaulted)
         found.update(r.secret_types)
         return r.text
@@ -8431,7 +8748,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         lines.append(task_attempts.rerun_rule(rerun))
     if TURN_CONTEXT:
         if woken:
-            lines.append(task_attempts.wake_turn_rule(woken))
+            lines.append(task_attempts.wake_turn_rule(woken, task.get("wake")))
         lines.append(task_attempts.ask_in_room_rule(broker_tid))
         # An answer is an irreversible room write, which every non-owner rulebook forbids.
         if sender_tier != "owner":
@@ -8684,12 +9001,6 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
-# What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
-# cleaning a cleaned text again changes nothing.
-_VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
-    _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
-
-
 # The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
 _CREDENTIAL_MIN = 20
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}").fullmatch
@@ -8726,8 +9037,7 @@ def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text
-    parts = _VAULT_PLACEHOLDER_RE.split(text)
-    return "".join(part if n % 2 or not part else _redact_quoted(part, found) for n, part in enumerate(parts))
+    return _redact_quoted(text, found)
 
 
 def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
@@ -8778,7 +9088,7 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
 
 
 # A re-sent copy never stores: a late store could put an old value over a newer one.
-_RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
+_RESENT_VAULT = vault_set_grammar.RESENT
 
 
 def _sealed_click_only(task: dict) -> dict:
@@ -8820,10 +9130,11 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
     if isinstance(out.get("task"), str):
         from .vault_set_grammar import redact_vault_commands
-        handled = (redact_vault_commands(out["task"], placeholder=_RESENT_VAULT)
-                   if _sender_tier(out) == "owner" else _vault_handled(out["task"], "other"))
+        quoted, own = _quoted_block_cleaned(out["task"])
+        handled = quoted + (redact_vault_commands(own, placeholder=_RESENT_VAULT)
+                            if _sender_tier(out) == "owner" else _own_words_vault_handled(own, "other"))
         if handled != out["task"]:
-            found.add("vault-set command")
+            found.add("vault command")
         r = filter_chat_secrets(handled)
         found.update(r.secret_types)
         out["task"] = r.text
@@ -9917,7 +10228,7 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
         return False
     if watched:
         _queue_review_control_result(task)
-        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
+        _post_own_control_result(task)     # its own; the poll beat has the rest
     _set_fate(fates, task, "consumed" if watched else "dropped")
     return True
 
@@ -9933,7 +10244,7 @@ def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
         return False
     _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
     _queue_review_control_result(task)
-    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _post_own_control_result(task)
     _set_fate(fates, task, "consumed")
     return True
 
@@ -9946,12 +10257,14 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     if hitl_out:
         body = _hitl_control_body(hitl_out)
         _queue_review_control_result(task, body=body)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"hitl: consumed card click {task.get('id')} from the task relay ({hitl_out})")
         _set_fate(fates, task, "consumed")
         return False
     if _handle_review_decision(task):
         _queue_review_control_result(task)
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed private review decision {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -9959,6 +10272,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
     taken = _handle_owner_dm_command(task)
     if taken:
         _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
+        _post_own_control_result(task)
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
@@ -10278,6 +10592,8 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
             return "note", "content conflicts with the recorded upload"
         if e.code == 423:
             return "note", "room is encrypted"
+        if redirected(e.code):
+            return "note", _MAYBE_SENT          # the answer never waits for a redirect that may stay
         if e.code >= 500:
             return "defer", f"HTTP {e.code}"
         return "note", f"HTTP {e.code}"
@@ -10559,9 +10875,11 @@ def _proactive_attachments(body: str) -> "list[str]":
     return [a.value for a in parsed.actions if a.kind == "attach"]
 
 
-def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> None:
+def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> "list[str]":
     """Upload a delivered proactive message's files to its room. The text is already sent,
-    so a refusal cannot go in-band: each outcome is logged, a refused file loudly."""
+    so a refusal cannot go in-band: each outcome is logged, a refused file loudly. Returns
+    (name, whether it surely did not arrive) for each that is not known to have gone out."""
+    missing = []
     for fp in attaches:
         ok, reason = _upload_attachment(room, fp)
         shown = team_result_guard.attachment_notice_name(fp, tier)
@@ -10569,6 +10887,8 @@ def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", t
             _log(f"attached {shown} to proactive {name} in {room}")
         else:
             _log(f"proactive {name}: attachment NOT sent to {room}: {shown} ({reason})")
+            missing.append((shown, reason != _MAYBE_SENT))
+    return missing
 
 
 def _proactive_thread_root(body: str, name: str = "") -> "str | None":
@@ -10872,10 +11192,6 @@ def _owner_private_send_hold(room, bound=None) -> "str | None":
     return _owner_dm_send_hold(room, bound)
 
 
-# How long after its first try a line may be sent again: the homeserver forgets a key after 30 to 60 minutes.
-REPEAT_DROPPED_S = 20 * 60
-
-
 def _about_ts(item_id: str) -> "int | None":
     return about_task_ts(item_id.rsplit("~", 1)[0] + ".txt")
 
@@ -10912,10 +11228,6 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     held = task_hold.line_veto(RESULTS_DIR, tid, _about_ts(item_id))
     if held is not None:
         return held
-    retry = (read_item(_proactive_outbox_root(), item_id) or {}).get("retry") or {}
-    if (_repeats_dropped(item_id) and retry.get("failures")
-            and time.time() - retry["started_at"] > REPEAT_DROPPED_S):
-        return "its first try may have gone out, too long ago for the server to know a repeat"
     try:
         veto = PROACTIVE_DISPATCH_GATE(tid) if PROACTIVE_DISPATCH_GATE is not None else None
         if veto is None and PROACTIVE_ACK_GATE is not None:
@@ -11290,13 +11602,14 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
     if withheld is None:
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
-    return team_result_guard.TEAM_LEAK_RESULT, True
+    return team_result_guard.HELD_BACK_MESSAGE, True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,
                     tier: str = "owner") -> None:
     """Hand one claimed proactive file to the outbox, which owns the claim, the send and its
-    outcome, then move the file as that outcome says. An uncertain send is parked, not resent."""
+    outcome, then move the file as that outcome says. An uncertain send is parked, not resent:
+    the server keeps a message's key in memory only, so a repeat may post twice. The owner is told once."""
     core = _delivery_core("proactive")
     item_id = _proactive_item_id(f.stem, envelope["body"], envelope.get("attachments") or ())
     first_bound = _payload_binding((read_item(core.backend.root, item_id) or {}).get("payload"))
@@ -11306,7 +11619,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     payload = json.dumps(envelope, sort_keys=True).encode("utf-8")
     seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
     seen.clear()
-    core.backend.publish(item_id, payload)
+    try:
+        # A notice's words are made anew at each send, so they are never old.
+        _PROACTIVE_SEND.written = None if is_owner_notice(f.name) else claim.stat().st_mtime
+    except OSError:
+        _PROACTIVE_SEND.written = None
+    # An owner notice names whom it is for itself, and nothing is ever said about it.
+    first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None
+    core.backend.publish(item_id, payload, **(
+        {"made_for": dict(zip(("agent", "owner"), _verified_connection()))} if first else {}))
     if (read_item(core.backend.root, item_id) or {}).get("reason") == _ROOM_UPGRADED:
         # Refused for an upgraded room, so it never posted: resent to the room resolved now.
         requeue_item_with_epoch(core.backend.root, item_id, reset_attempts=True, operator=core.worker,
@@ -11364,10 +11685,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _ENGINE_COUNTS["core_confirmed"] += 1
             _log(f"delivered proactive {f.name} to {room} ({item.get('provider_ref')})")
             # Only after this pass's own send: a resend never repeats an upload.
-            _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            missing = _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            _note_unsure_message(f.name, item_id, item, files=missing)
         else:
             _log(f"proactive {f.name} was already delivered to {room} "
                  f"({item.get('provider_ref') or 'receipt recorded'}) — archived, not sent again")
+            if result.status is DrainStatus.ATTEMPTED:  # stopped after the text: its files may not have gone out
+                _note_unsure_message(f.name, item_id, item, files=[
+                    (team_result_guard.attachment_notice_name(fp, tier), False)
+                    for fp in envelope.get("attachments") or []])
         return
     replacement = seen.get("room_upgraded")
     if replacement is not None and status != "PARKED":
@@ -11392,10 +11718,13 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             body_sha256 = hashlib.sha256(claim.read_bytes()).hexdigest()
         except OSError:
             body_sha256 = ""
+        lost = reason in ("retry-window-exhausted", "permanent-refusal")
+        if lost or reason == "outcome-unknown":
+            _note_unsure_message(f.name, item_id, item, lost=lost)
         retired = _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR)
         # No digest, no command: an unfiltered restore can install another generation's body.
         # A refusal spent its whole budget: a requeue that keeps the count gets one try.
-        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal')}"
+        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal' or bool(item.get('refusals')))}"
                if body_sha256
                else f"NO recovery command: its body could not be read to pin which parked copy "
                     f"is its own; requeue {item_id} by hand with --body-sha256 of that copy")
@@ -11442,8 +11771,9 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     handles itself. Both are definite non-deliveries, so neither is ever parked as uncertain."""
     try:
         body = _lost_notice_at_send(dedupe_key.rsplit("#", 1)[0].rsplit("~", 1)[0], body)
+        note = late_reply_note(_PROACTIVE_SEND.__dict__.get("written"), time.time())
         # Sent under the send lock producers wait on, so the whole request is bounded.
-        return _post_room_message(room, body, dedupe_key, thread_root,
+        return _post_room_message(room, f"{note}\n\n{body}" if note else body, dedupe_key, thread_root,
                                   time.monotonic() + _delivery_destination.SEND_DEADLINE_S)
     except urllib.error.HTTPError as e:
         seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
@@ -11577,17 +11907,34 @@ def _answer_digest(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _attachment_note(path: str, reason: str) -> str:
-    """The line a reply carries about a file that is not known to have arrived. A room reads it, so
-    it names the file and never where it lies on this machine."""
-    name = team_result_guard.attachment_notice_name(path, "guest")
+# What the owner reads for a reason that is worded for the log.
+_FILE_REASONS = {
+    "path not allowlisted": team_result_guard.NOT_ALLOWED,
+    "outside the task's media directory": team_result_guard.NOT_ALLOWED,
+    "HTTP 413": "it is too big",
+    "HTTP 429": "the server had too much to do",
+    "content conflicts with the recorded upload": "another file was already sent in its place",
+    "room is encrypted": "this chat is encrypted",
+    "origin room unknown": "I don't know which chat it belongs to",
+    "its upload could not be recorded first": "something went wrong on my computer",
+    "task provenance unavailable": "something went wrong on my computer",
+}
+
+
+def _attachment_note(path: str, reason: str, owner_alone: bool = False, task_text: str = "") -> str:
+    """The line a reply carries about a file that is not known to have arrived. The words, and who may read the file's
+    name, are `team_result_guard`'s; the reason as it is goes to the log."""
     if reason == _MAYBE_SENT:
-        return f"[attachment {name}: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
-    for shown in filter(None, (resolve_attachment_path(path), path.strip())):
-        reason = reason.replace(shown, name)
-    if "/" in reason or "\\" in reason:
-        reason = "it could not be read"
-    return f"[attachment not sent: {name} ({reason})]"
+        return for_asker(team_result_guard.file_unsure_line(path, owner_alone), task_text)
+    if reason.startswith("file exceeds"):
+        why = "it is too big"
+    elif reason.startswith("read failed") or "/" in reason or "\\" in reason:
+        why = "it couldn't be read"
+    elif reason.startswith("HTTP "):
+        why = "the server refused it"
+    else:
+        why = reason
+    return team_result_guard.file_left_out_line(path, _FILE_REASONS.get(reason, why), owner_alone)
 
 
 def _holder_delivery_state(holder_id: str) -> str:
@@ -11865,11 +12212,6 @@ def _dated_when_late(item_id: str, envelope: dict) -> dict:
     return {**envelope, "body": f"{body[:at]}{note}\n\n{body[at:]}"}
 
 
-def _proactive_schedule(item_id: str) -> RetrySchedule:
-    """The notice about lost replies has as long as a reply; every other message of the agent's own its short window."""
-    return REPLY_RETRY if item_id.startswith(_LOST_NOTICE_PREFIX) else RetrySchedule()
-
-
 # The outbox of the files that go with results.
 _FILE_CORE: "DeliveryCore | None" = None
 
@@ -11902,16 +12244,14 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                  blocked=lambda *a: _answer_blocked(*a),
                                                  **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
-            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
-                                else RetrySchedule() if withheld else _proactive_schedule if proactive
-                                else REPLY_RETRY,
+            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=(_relay_in_place_of if relay else None if withheld or proactive or file
-                                                 else _blocked_in_place_of), marks_refused=relay),
+                                                 else _blocked_in_place_of), marks_refused=relay, dates_unclear=withheld or proactive),
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
                                defer_idempotent_resend=not (withheld or proactive or file),
-                               park_interrupted_send=proactive or file),
+                               park_interrupted_send=withheld or proactive or file),
             worker=("withheld-review-publication" if withheld else "gateway-proactive-drain"
                     if proactive else "gateway-file-drain" if file else "gateway-result-drain"),
             revalidate=(lambda *a: _proactive_dispatch_veto(*a)) if proactive else None)
@@ -12779,7 +13119,6 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
 
 
 LOST_REPLIES_KEPT = 200
-_LOST_NOTICE_PREFIX = "proactive-owner-notice-lost-replies-"
 # Entries the list could not take: kept here, and in a file beside the list, until it can.
 _LOST_UNSAVED: "dict[str, dict]" = {}
 _LOST_UNSAVED_READ = False
@@ -12866,6 +13205,24 @@ def _save_unsaved_lost() -> None:
             _durable_write(_unsaved_lost_file(), "{}")      # left behind, it only puts the same entries in again
 
 
+def _keep_lost(key: str, entry: dict, what: str) -> None:
+    """Into the list, or, while it cannot take the entry, into the file beside it: the caller never waits for it."""
+    if _change_lost_replies({key: entry}):
+        return
+    with _LOST_REPLIES_MUTEX:
+        _save_unsaved_lost()                            # reads what an earlier process left, before it is written over
+        _LOST_UNSAVED[key] = entry
+        kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
+    _log(f"{what}, and the list of lost replies could not take it; the owner is told once it "
+         f"can{'' if kept else ', unless the bridge restarts first'}")
+
+
+def _kept_lost(key: str, run) -> bool:
+    """Whether this retry run is noted already, in the list or beside it."""
+    entry = (_load_lost_replies() or {}).get(key) or _LOST_UNSAVED.get(key)
+    return entry is not None and entry.get("run") == run
+
+
 def _note_lost_reply(tid: str, record: dict, generation) -> None:
     """Keep what the owner is told about a reply given up on: which message it was for (its room and event id,
     never its words), when it was written, and the agent and owner it was for when it first entered delivery.
@@ -12878,8 +13235,7 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
         return
     # A result whose file cannot be moved comes here every pass: one retry run is told once.
     run = (record.get("retry") or {}).get("started_at")
-    lost = _load_lost_replies()
-    if ((lost or {}).get(tid) or _LOST_UNSAVED.get(tid) or {"run": object()}).get("run") == run:
+    if _kept_lost(tid, run):
         return
     made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
     agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
@@ -12895,14 +13251,32 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
             pass
     entry = {"room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
              "agent": agent, "owner": owner, "written": generation.mtime_ns / 1e9 if generation is not None else None}
-    if not _change_lost_replies({tid: entry}):
-        with _LOST_REPLIES_MUTEX:
-            _LOST_UNSAVED[tid] = entry
-            kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
-        _log(f"result {tid}: given up on, and the list of lost replies could not take it; the owner is told once it "
-             f"can{'' if kept else ', unless the bridge restarts first'}")
+    _keep_lost(tid, entry, f"result {tid}: given up on")
     if not (agent and owner):
         _log(f"result {tid}: given up on, and whose it was is not known; the notice is held")
+
+
+def _note_unsure_message(name: str, item_id: str, item: dict, *, lost: bool = False, files=()) -> None:
+    """Keep what the owner is told about a message of the agent's own: that it may not have arrived, that it
+    surely did not (`lost`), or how many of `files` ((name, surely) each) are missing below it; its room, never
+    its words. Nothing is ever said about a notice."""
+    if is_owner_notice(name) or (not files and item.get("status") == "DELIVERED"):
+        return
+    # A resend may be set aside again without a retry run of its own.
+    key, run = item_id.replace("~", "-"), [(item.get("retry") or {}).get("started_at"), item.get("resend_epoch")]
+    if _kept_lost(key, run):
+        return
+    made_for = item.get("made_for") if isinstance(item.get("made_for"), dict) else {}
+    agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
+    room_id = ""
+    if agent and owner:                                 # nobody it is known to be for: kept without its room
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            room_id = str(json.loads(item.get("payload") or "").get("room_id") or "")
+    _keep_lost(key, {
+        "own": True, "files": len(files), "sure": lost or bool(files) and all(surely for _n, surely in files),
+        "room_id": room_id, "event_id": str(item.get("provider_ref") or "") if files and room_id else "",
+        "gave_up_at": time.time(), "run": run, "agent": agent, "owner": owner,
+        "written": _PROACTIVE_SEND.__dict__.get("written")}, f"proactive {name}: may be missing")
 
 
 # One notice names this many lost replies and counts the rest.
@@ -12917,16 +13291,24 @@ def _short(text: str) -> str:
 def _lost_reply_line(entry: dict, now: float) -> str:
     if entry.get("list_damaged"):
         return "some earlier answers, whose list was damaged"
-    room, written = str(entry.get("room") or ""), entry.get("written")
+    if entry.get("review"):
+        return f"a private review of a result I held back from a shared room (`{entry['review']}`)"
+    if entry.get("release"):
+        return f"the result you released from review `{entry['release']}`"
+    room, written, files = str(entry.get("room") or ""), entry.get("written"), entry.get("files") or 0
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
-    return ("one of my answers" + (f" in {room}" if room else "")
+    return ((f"{files} files for " if files > 1 else "a file for " if files else "")
+            + ("one of my messages" if entry.get("own") else "one of my answers") + (f" in {room}" if room else "")
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
-def _asked_link(entry: dict) -> str:
-    """A link to the message an entry's answer was for; the server decides who can open it."""
+def _about_link(entry: dict, owner_dm: str = "") -> str:
+    """A link to the message an entry is about, else to the room a message of the agent's own was for; the
+    server decides who can open it."""
     room_id, event_id = str(entry.get("room_id") or ""), str(entry.get("event_id") or "")
-    return room_link(room_id, event_id) if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id) else ""
+    if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id):
+        return room_link(room_id, event_id)
+    return room_link(room_id) if room_id and entry.get("own") and room_id != owner_dm else ""
 
 
 def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
@@ -12943,26 +13325,41 @@ def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str],
 
 
 def _lost_notice_words(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str) -> str:
-    """What the owner reads about these lost replies. It never quotes a question or names who asked: being in a
+    """What the owner reads: what surely did not arrive, then what may not have, in the words the other bridges use
+    (src/unsent_message.py). It never quotes a question, a message or a file's name, and names nobody: being in a
     room does not prove that its older messages may be read. For a room the owner `reads` it gives the room's name
-    and a link to the message, else neither. The text is offered only for the owner's own DM."""
+    and a link, else neither. A text is offered only for the owner's own DM."""
     if all(e.get("list_damaged") for e in entries):
         return "I couldn't get some answers through to the server, and my list of them was damaged."
-    entries = sorted(entries, key=lambda e: not e.get("room_id"))
-    shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
-             for e in entries[:LOST_REPLIES_SHOWN]]
-    offered = len(entries) == len(shown) and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
-    lines = [(_lost_reply_line(e, now), _asked_link(e)) for e in shown]
-    if len(entries) == 1:
-        (line, link), = lines
-        return (f"I couldn't get {line}{',' if ', written ' in line else ''} through to the server, so it probably "
-                "never arrived." + (f" It was for this message: {link}" if link else "")
-                + ("\n\nI still have the text, so ask me if you want it." if offered else ""))
-    more = len(entries) - len(lines)
-    return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
-            + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "") for line, link in lines)
-            + (f"\n- {more} more" if more else "")
-            + ("\n\nI still have the texts, so ask me if you want them." if offered else ""))
+    parts, left = [], LOST_REPLIES_SHOWN
+    for unsure in (False, True):
+        group = sorted((e for e in entries if bool(e.get("own") and not e.get("sure")) is unsure),
+                       key=lambda e: not e.get("room_id"))
+        if not group:
+            continue
+        shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
+                 for e in group[:max(1, left)]]
+        left -= len(shown)
+        more = len(group) - len(shown)
+        offered = not more and all(e.get("review") or e.get("release") or owner_dm and e.get("room_id") == owner_dm for e in shown)
+        lines = [(_lost_reply_line(e, now), _about_link(e, owner_dm)) for e in shown]
+        if len(entries) == 1:
+            (line, link), = lines
+            files, comma = shown[0].get("files"), "," if ", written " in line else ""
+            text = (f"I couldn't confirm that {line}{comma} arrived." if unsure else f"I couldn't send {line}." if files else
+                    f"I couldn't get {line}{comma} through to the server, so it probably never arrived.")
+            about = "this message" if shown[0].get("event_id") else "this room"
+            tail = ("If you don't see it, ask me for it again." if unsure else "Ask me for it again if you want it."
+                    if files else "I still have the text, so ask me if you want it.")
+            return text + (f" It was for {about}: {link}" if link else "") + (f"\n\n{tail}" if offered else "")
+        head = ("I couldn't confirm that these arrived:" if unsure else
+                "I couldn't get these through to the server, so they probably never arrived:")
+        tail = ("If you don't see one of them, ask me for it again." if unsure else
+                "I still have the texts, so ask me if you want them.")
+        parts.append(head + "\n\n" + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "")
+                                                for line, link in lines)
+                     + (f"\n- {more} more" if more else "") + (f"\n\n{tail}" if offered else ""))
+    return "\n\n".join(parts)
 
 
 def _lost_notice_at_send(stem: str, body: str) -> str:
@@ -13717,12 +14114,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 if delivered == "kept":
                     _retire_superseded(tid, generation)
                     return changed
-            _holder = (skip.extra or "").strip()
-            # An out-of-grammar holder is sender-controlled; name its shape,
-            # never its bytes.
-            _shown = (_holder if local_task_protocol.valid_archive_lookup_id(_holder)
-                      else f"<malformed, {len(_holder)} chars>")
-            _log(f"dedup {action} for {tid} (holder {_shown} is not a valid delivery for this task)")
+            _log(f"dedup {action} for {tid} (holder {shown_holder(skip.extra)} is not a valid delivery for this task)")
             with _retiring(tid):  # the archive and the id's retirement are one step to a wake
                 if not _archive_result(rfile, tid, generation):
                     return changed
@@ -13814,6 +14206,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
+        owner_alone = bool(room) and not away and room == _ROUTING["owner_dm"]
+        task_text = team_result_guard.task_text_of(TASKS_DIR, tid)
         digest = _answer_digest(raw)
         sent = 0
         deferred = False
@@ -13850,7 +14244,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                out_body += f"\n{_attachment_note(fp, reason)}"
+                out_body += f"\n{_attachment_note(fp, reason, owner_alone, task_text)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
@@ -14590,8 +14984,7 @@ def _maybe_start_event_channel() -> None:
             from .human_action import HandlerChain
             handler = HandlerChain(claimants + [handler])
         if ha_owner and ha_room:
-            poster = CardPoster(store, URL, _AUTH_HEADERS,
-                                ha_room, log=_log,
+            poster = CardPoster(store, _post_room_op, ha_room, log=_log,
                                 include_a2ui=os.environ.get("SPARROW_HA_A2UI", "")
                                 .strip().lower() in ("1", "true", "yes", "on"))
         # 👀 receipt: OPT-IN because it scopes by room_id alone, so default-on
@@ -14631,8 +15024,7 @@ def _start_agent_cards() -> None:
     thread of its own: a card that cannot be posted never touches task delivery."""
     try:
         from .connector_cards import Poster
-        poster = Poster(_STATE, lambda payload: _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S),
-                        log=_log)
+        poster = Poster(_STATE, lambda payload: _post_room_op(payload), log=_log)
     except Exception as e:  # noqa: BLE001 - cards are additive
         _log(f"agent-card: sweep not started: {diagnostics.describe(e)}")
         return

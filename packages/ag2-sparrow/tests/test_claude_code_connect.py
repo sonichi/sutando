@@ -21,7 +21,6 @@ import threading
 import time
 import unittest
 import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -399,7 +398,7 @@ class ConnectCode(UndoSeams, AgentRootBase):
         out, err = io.StringIO(), io.StringIO()
         stdin = io.StringIO(CODE + "\n") if stdin is None else stdin
         with mock.patch.object(sm, "_run", side_effect=fake), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: (sleeps if sleeps is not None else []).append(s))), \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

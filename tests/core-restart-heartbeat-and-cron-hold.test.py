@@ -12,6 +12,7 @@ Run: python3 tests/core-restart-heartbeat-and-cron-hold.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launcher_stubs import PGREP_STUB
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -75,8 +76,7 @@ class ClaudeLauncherEnsuresHeartbeat(unittest.TestCase):
         (self.td / "home").mkdir()
         stubs = {
             "claude": 'echo $$ > "$HOME/claude.pid"\nsleep 120\n',
-            "pgrep": ('[ "$*" = "-ax claude" ] || exit 0\n'
-                      '[ -s "$HOME/claude.pid" ] && echo "$(cat "$HOME/claude.pid") claude"\n'),
+            "pgrep": PGREP_STUB,
             "lsof": "exit 1\n", "launchctl": "exit 1\n",
         }
         for name, body in stubs.items():

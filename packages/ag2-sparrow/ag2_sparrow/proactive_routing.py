@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 # Bridges that deliver proactive files; any other activity channel (voice, github-commits)
@@ -286,10 +287,27 @@ def proactive_destination(name) -> "str | None":
     return m.group(1) if m else None
 
 
+# Ten digits after words nobody writes by chance: any other name, dates and times in it included, has no end.
+_EXPIRES_RE = re.compile(r"\Aproactive-expires-at-(\d{10})-")
+
+
+def expiring_filename(ts, until: float, channel: "str | None" = None, worker: "str | None" = None) -> str:
+    """A proactive name no bridge posts once `until` (epoch seconds) has passed: its words are true only for a while."""
+    return proactive_filename(f"expires-at-{int(until):010d}-{ts}", channel, worker)
+
+
+def is_expired(name, now: "float | None" = None) -> bool:
+    """Whether a proactive name carries an end that has passed. Every bridge asks this before it claims a file."""
+    m = _EXPIRES_RE.match(Path(name).name)
+    return bool(m) and (time.time() if now is None else now) >= int(m.group(1))
+
+
 def nobody_may_send(name, state_file_path: Path, this_channel: str) -> bool:
     """Whether a bridge must leave a proactive file alone whatever its tag, its address or the owner's activity say:
-    it is about a message that was only read, or that cannot be told, or it is an owner notice, which only its own
-    bridge can check. Asked before every claim; the workspace is the activity file's."""
+    its time is over (is_expired), it is about a message that was only read, or that cannot be told, or it is an owner
+    notice, which only its own bridge can check. Asked before every claim; the workspace is the activity file's."""
+    if is_expired(name):
+        return True
     try:
         from .watched_tasks import withheld  # noqa: PLC0415 - it imports this module
     except ImportError:

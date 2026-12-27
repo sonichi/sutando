@@ -102,10 +102,10 @@ except Exception:  # pragma: no cover — best-effort telemetry
         return None
 from result_markers import parse_markers  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
-from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
+from policy.egress.result import (NOT_ALLOWED, NOT_FOUND, file_left_out_line, guard_proactive_for_destination,  # noqa: E402
                                   guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
@@ -123,6 +123,7 @@ from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
 from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
+from chat_redaction import clean_chat_copy, redact_chat_body  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
 from slack_proactive_receipts import mark_delivered as mark_proactive_delivered  # noqa: E402
@@ -600,7 +601,7 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
                 access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
             if not delivered:
                 send.failed(_srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(False)))
-            print(f"  [dedup] unresolved for {task_id}", flush=True)
+            print(f"  [dedup] {report_record(task_id, holder_id, payload)}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         if send.begun:
@@ -986,11 +987,11 @@ def _format_slack_context(messages: list[dict], label: str) -> tuple[str, set[st
     lines = []
     secret_types = set()
     for message in messages:
-        text = " ".join(str(message.get("text") or "").split())
+        # Cleaned before its lines are joined: a vault command covers its own line only.
+        filtered = clean_chat_copy(str(message.get("text") or ""))
+        text = " ".join(filtered.text.split())
         if not text:
             continue
-        filtered = filter_chat_secrets(text)
-        text = filtered.text
         secret_types.update(filtered.secret_types)
         text = _resolve_slack_mentions(text)[:_THREAD_CONTEXT_MESSAGE_MAX_CHARS]
         lines.append(f"  {_slack_actor_label(message)}: {text}")
@@ -1198,7 +1199,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None,
     if access_tier == "owner":
         write_owner_activity(
             "slack",
-            initial_secret_filter.text or safe_attachment.text,
+            redact_chat_body(text) or safe_attachment.text,
             channel_id=event.get("channel"),
         )
 
@@ -1360,6 +1361,7 @@ def _write_task(event: dict, prefix: str, text: str, username: str | None,
         f"channel_id: {channel}\n"
         f"{reply_thread_header}"
         f"user_id: {user_id}\n"
+        f"{'sender_kind: agent' + chr(10) if event.get('bot_id') else ''}"
         f"access_tier: {access_tier}\n"
         f"priority: {priority}\n"
         f"task: {user_task_text}\n"
@@ -1651,6 +1653,8 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             break
 
     file_paths = [a.value for a in parsed.actions if a.kind == "attach"]
+    # A Slack direct message has an id with D. One that a reply was sent on to can be somebody else's.
+    owner_alone = access_tier == "owner" and channel.startswith("D") and not redirected
 
     # Track real delivery: the Slack helpers swallow API errors, so the
     # outbound obs event must consult these rather than assume success.
@@ -1721,7 +1725,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file access denied: {attachment_notice_name(fpath, access_tier)})",
+                    text=file_left_out_line(fpath, NOT_ALLOWED, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1737,7 +1741,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file not found: {attachment_notice_name(fpath, access_tier)})",
+                    text=file_left_out_line(fpath, NOT_FOUND, owner_alone),
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1

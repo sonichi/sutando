@@ -51,7 +51,7 @@ for _p in (str(_SRC), str(_REPO / "packages" / "ag2-sparrow")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from proactive_routing import (BRIDGE_CHANNELS, body_target_channel,  # noqa: E402
+from proactive_routing import (BRIDGE_CHANNELS, body_target_channel, is_expired,  # noqa: E402
                                lane_claims_card, lane_claims_proactive, proactive_destination,
                                should_claim_proactive)
 from workspace_default import resolve_workspace  # noqa: E402
@@ -566,7 +566,7 @@ def _ag2space_proactive_claim_gate(path: Path) -> bool:
     """Claim when routing says the owner lives here; otherwise claim only what
     no other bridge will ever take (see _routed_bridge_still_owns). A file a pool
     worker's session stamped is that worker's own lane's, never a core lane's."""
-    if not lane_claims_proactive(path.name):
+    if not lane_claims_proactive(path.name) or is_expired(path.name):
         return False
     if _tagged_voice_result(path.name) and not _voice_result_room_verified(path):
         return False

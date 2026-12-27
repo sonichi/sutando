@@ -504,8 +504,8 @@ the modules the delivery path itself uses (`result_markers` + `send_allowlist`),
 the guard cannot drift from what it enforces.
 
 Why: on 2026-08-04 a finished video was attached from `skill-repos/`, which is not
-on the allowlist. The bridge posted a literal `(file not allowed: ...)` into the
-owner's channel and the task archived as delivered -- the file existed, the marker
+on the allowlist. The bridge only posted a line saying that the file was not sent
+(today: "I couldn't attach a file to this message.") into the owner's channel and the task archived as delivered -- the file existed, the marker
 parsed, the write succeeded, nothing errored. Every signal available to the author
 said "sent". The owner found it: *"Can't see this file. And I don't want to
 babysit."* The check therefore has to run where the marker is **authored**.
