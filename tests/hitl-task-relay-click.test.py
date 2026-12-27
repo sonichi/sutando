@@ -681,6 +681,23 @@ class TaskRelayClickTests(unittest.TestCase):
         self.assertEqual([f.read_text() for f in (TMP / "tasks").glob(f"*{tap['id']}*.txt")], [text])
         self.assertEqual((self.mgr.get(req.id).revision, self._handed_off(req)), (before, False), "nothing ran again")
 
+    def test_words_typed_with_a_yes_reach_the_core_and_the_card_stays_open(self):
+        req = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="Do you want to proceed?", title="Agent needs your confirmation",
+            guard=f"tui:{os.urandom(4).hex()}", device={"id": f"{self.SEAT_SESSION}-{os.urandom(3).hex()}"},
+            actions=[Action(id="deny", kind="reject_once", label="No"), Action(id="allow", kind="allow_once", label="Yes")],
+            subject={"session": self.SEAT_SESSION, "source": "tui", "option_for_action": {"deny": 1, "allow": 0}}))
+        self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
+        tap = self._task(task="Yes", source_message_id="$held", hitl_action={
+            "hitl_id": req.id, "expected_revision": req.revision, "action_id": "allow", "guard": req.guard,
+            "answer": "if safe"})
+        self.assertTrue(rgb._take_served_task(tap, set(), []), "queued as a task, not consumed")
+        text = next((TMP / "tasks").glob(f"*{tap['id']}*.txt")).read_text()
+        self.assertIn("\ntask: if safe [", text)
+        self.assertIn("was not pressed", text)
+        self.assertIn("requested_worker: core", text)
+        self.assertEqual(self.mgr.get(req.id).status, "pending")
+
     def test_words_survive_a_stop_between_the_tap_and_its_task(self):
         """A typed `<label>: <words>` reply names no revision, so a second serve would press the button again."""
         req = self._session_card()

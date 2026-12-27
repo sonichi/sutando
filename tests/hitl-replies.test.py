@@ -5,6 +5,7 @@ driver as an action file. Unrelated traffic is never claimed; a rejected reply
 changes nothing. Chain-compatible with the bridge's HandlerChain."""
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -613,6 +614,256 @@ class ReplyHandlerTests(unittest.TestCase):
         self.assertEqual(chain.offer(event(None, eid="$chat")), ["$chat"])
         self.assertEqual(seen, ["$chat"])
         self.assertEqual(self.mgr.get(self.req.id).chosen_action, "allow")
+
+
+class WordsWithAYesHoldItBack(unittest.TestCase):
+    """The monitor presses a card's key without reading what was typed with it, so a Yes that comes
+    with words must not reach it. Uses the real gate and the real driver, with a recorded key press."""
+
+    PROMPT = "Claude Code can't rule out a dangerous removal.\nDo you want to proceed?\n❯ 1. Yes\n  2. No"
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ciw_words", REPO / "src" / "core-input-watch.py")
+        cls.monitor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.monitor)
+
+    def setUp(self):
+        from hitl import tui_gate
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mgr = HitlManager(HitlStore(Path(tmp.name) / "state" / "hitl" / "requirements"))
+        self.h = HitlReplyHandler(self.mgr, OWNER, workspace=Path(tmp.name), log=lambda *_: None)
+        self.req = self.mgr.create(tui_gate.requirement_for(
+            "blocked-human", "selection", self.PROMPT, "s", "awaiting user: selection", "blocked"))
+        self.mgr.record_projection(self.req.id, self.req.revision, "$card")
+
+    def _tap(self, action="allow", answer=None, eid="$t1", revision=None):
+        card = self.mgr.get(self.req.id)
+        payload = reply_for(card, action, revision=revision)
+        self.h.offer(event({**payload, **({"answer": answer} if answer is not None else {})}, eid=eid))
+        return self.h.last_outcome
+
+    def _pressed(self):
+        keys = []
+        self.monitor.drive_escalations(self.mgr, "s", self.PROMPT, "blocked-human", lambda k: keys.append(k) or True)
+        return keys
+
+    def test_a_yes_with_a_condition_presses_nothing_and_the_words_go_to_the_agent(self):
+        self.assertEqual(self._tap(answer="if safe"), "held")
+        self.assertEqual(self._pressed(), [])
+        card = self.mgr.get(self.req.id)
+        self.assertEqual((card.status, card.chosen_action, card.answer), ("pending", None, None))
+        said = self.h.last_words
+        self.assertTrue(said.startswith("if safe ["), said)
+        self.assertIn("was not pressed", said)
+        self.assertNotIn("handled apart", said)
+
+    def _shown(self):
+        from hitl.projector import fallback_body
+        card = HitlManager(self.mgr.store).get(self.req.id)       # read back, as after a restart
+        texts = card.to_wire()["message"], fallback_body(card)
+        return "\n====\n".join(texts)
+
+    def _finding(self, text, req_id=None):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("card_finding", REPO / "scripts" / "card-finding.py")
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        return script.main([req_id or self.req.id], text, roots=[self.mgr.store.root])
+
+    def test_the_card_says_it_was_not_run_until_it_is_answered(self):
+        self.assertNotIn("Not run yet", self._shown())
+        before = self.req.revision
+        self._tap(answer="if safe")
+        self.assertGreater(self.mgr.get(self.req.id).revision, before, "the card is sent again")
+        self.assertEqual(self._shown().count("Not run yet: I read your words first."), 2)
+        self._tap(answer="and only once", eid="$t2")
+        self.assertEqual(self._shown().count("Not run yet"), 2, "said once on each surface")
+        self.assertEqual(self._tap(eid="$t3"), "applied")
+        self.assertNotIn("Not run yet", self._shown())
+
+    def test_the_agent_puts_its_finding_on_the_card_and_only_a_plain_yes_runs_it(self):
+        self._tap(answer="if safe")
+        self.assertIn(f"scripts/card-finding.py {self.req.id}", self.h.last_words)
+        self.assertIn("the owner decides, not you", self.h.last_words)
+        seen = self.mgr.get(self.req.id).revision
+        self.assertEqual(self._finding("It only runs tests.\nIt deletes nothing."), 0)
+        self.assertEqual(self._shown().count("What I found: It only runs tests. It deletes nothing."), 2)
+        self.assertEqual((self.mgr.get(self.req.id).status, self._pressed()), ("pending", []))
+        self.assertEqual(self._tap(eid="$t2", revision=seen), "rejected", "a Yes from before the finding")
+        self.assertEqual(self._pressed(), [])
+        self._tap(answer="and only in the copy", eid="$t3")
+        self.assertNotIn("What I found", self._shown(), "new words are not answered by the old finding")
+        self._finding("Yes, only in the copy.")
+        self.assertEqual((self._tap(eid="$t4"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_a_finding_is_refused_where_no_tap_waits_and_never_shows_a_secret(self):
+        self.assertEqual(self._finding("fine"), 1, "nobody typed words on it")
+        self._tap(answer="if safe")
+        for text, rc in (("  ", 2), ("x" * 601, 2), ("fine", 0)):
+            self.assertEqual(self._finding(text), rc, text[:5])
+        self.assertEqual(self._finding("fine", "../x"), 2)
+        self.assertEqual(self._finding("the token ghp_" + "a1B2" * 9), 0)
+        self.assertNotIn("ghp_a1B2", self._shown())
+        self._tap(eid="$t2")
+        self.assertEqual(self._finding("fine"), 1, "already answered")
+
+    def test_the_card_says_when_nobody_answers_the_words(self):
+        from hitl import held
+        from hitl.projector import project_pass
+        self._tap(answer="if safe")
+        at = held.state(self.mgr.get(self.req.id))["at"]
+        sent = []
+
+        def drive(now):
+            project_pass(HitlManager(self.mgr.store), lambda p: sent.append(p) or {"ok": True, "event_id": "$card"},
+                         "!dm:x", clock=lambda: now)
+        drive(at + held.UNREAD_AFTER_S - 1)
+        self.assertIn("I read your words first", sent[-1]["body"])
+        count = len(sent)
+        drive(at + held.UNREAD_AFTER_S)
+        self.assertEqual(len(sent), count + 1)
+        self.assertIn("nobody has answered your words so far", sent[-1]["body"])
+        drive(at + held.UNREAD_AFTER_S + 60)
+        self.assertEqual(len(sent), count + 1, "said once")
+        self.assertEqual(self._finding("It is safe."), 0)
+        self.assertNotIn("nobody has answered", self._shown())
+
+    def test_the_card_says_when_the_prompt_is_gone_before_a_second_yes(self):
+        self._tap(answer="if safe")
+        self.assertEqual(self.monitor.resolve_escalations(self.mgr, "s"), [self.req.id])
+        self.assertEqual(self._shown().count("Closed without a second “Yes”."), 2)
+        self.assertNotIn("Sutando has continued its work", self._shown())
+
+    def test_a_card_answered_or_never_held_closes_as_before(self):
+        self._tap(answer="if safe")
+        self._tap("deny", eid="$t2")
+        self.monitor.resolve_escalations(self.mgr, "s")
+        self.assertNotIn("Closed without", self._shown())
+        self.assertIn("Resolved", self._shown())
+
+    def test_a_yes_alone_presses_it_also_after_a_held_one(self):
+        for answer in (None, "", "Yes"):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self._tap(answer="if safe")
+                self.assertEqual(self._pressed(), [])
+                self.assertEqual(self._tap(answer=answer, eid="$t2"), "applied")
+                self.assertEqual((self.h.last_words, self._pressed()), ("", ["Enter"]))
+
+    def test_a_no_with_words_is_still_pressed(self):
+        self.assertEqual(self._tap("deny", answer="use the other folder"), "applied")
+        self.assertEqual(self._pressed(), ["Down", "Enter"])
+        self.assertIn("handled apart", self.h.last_words)
+
+    def test_a_held_tap_served_again_changes_nothing_and_its_words_are_still_owed(self):
+        self._tap(answer="if safe")
+        first, revision = self.h.last_words, self.mgr.get(self.req.id).revision
+        self.assertEqual(self._tap(answer="if safe"), "held")
+        self.assertEqual((self.h.last_words, self.mgr.get(self.req.id).revision), (first, revision))
+
+    def test_a_yes_from_before_the_words_does_not_go_through_afterwards(self):
+        shown = self.req.revision
+        self._tap(answer="if safe")
+        self.assertEqual(self._tap(eid="$old", revision=shown), "rejected")
+        self.assertEqual(self._pressed(), [])
+
+    def test_words_with_a_yes_after_the_yes_was_taken_do_not_undo_it(self):
+        self._tap()
+        self.assertEqual(self._tap(answer="if safe", eid="$t2"), "rejected")
+        self.assertIn("that button did nothing", self.h.last_words)
+        self.assertEqual(self._pressed(), ["Enter"])
+
+    def test_a_typed_reply_of_the_label_and_a_condition_is_held_too(self):
+        task = {"id": "task-1", "source_message_id": "$typed", "user_id": OWNER, "channel_id": "!dm:x",
+                "reply_to_event": "$card", "task": "Yes - if safe"}
+        self.assertEqual(self.h.offer_task(task), "held")
+        self.assertEqual(self._pressed(), [])
+
+    def test_continue_on_a_press_enter_screen_is_held_too(self):
+        from hitl import tui_gate
+        self.PROMPT = "This will replace the file.\nPress Enter to continue…"
+        self.req = self.mgr.create(tui_gate.requirement_for(
+            "blocked-human", "press-enter", self.PROMPT, "s", "awaiting user: press-enter", "blocked"))
+        self.assertEqual(self._tap("continue", answer="if safe"), "held")
+        self.assertEqual(self._pressed(), [])
+        self._tap("continue", eid="$t2")
+        self.assertEqual(self._pressed(), ["Enter"])
+
+
+def connected_to_desktop_events(root):
+    """Shipped Python files, other than the two modules themselves, that reach the runtime-event cards."""
+    reach = re.compile(r"\bsupervise_once\b|\bhitl\.(?:events|supervisor)\b"
+                       r"|\bhitl\s+import\b[^\n]*\b(?:events|supervisor)\b")
+    own = {root / "src" / "hitl" / "events.py", root / "src" / "hitl" / "supervisor.py"}
+    return sorted(str(p.relative_to(root)) for top in ("src", "skills", "packages", "scripts")
+                  for p in (root / top).rglob("*.py")
+                  if p not in own and "tests" not in p.parts
+                  and reach.search(p.read_text(encoding="utf-8", errors="replace")))
+
+
+class WordsWithAYesOnADesktopCard(unittest.TestCase):
+    """A card from the desktop's runtime event names its session only as the device, and its driver types
+    what the action file says. Built by the real `ingest`."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        self.mgr = HitlManager(HitlStore(self.ws / "state" / "hitl" / "requirements"))
+        self.h = HitlReplyHandler(self.mgr, OWNER, workspace=self.ws, log=lambda *_: None)
+
+    def _card(self, kind="permission", options=(("1", "Yes"), ("2", "Yes, and don't ask again"), ("4", "No")), **ev):
+        d = events_dir(self.ws)
+        d.mkdir(parents=True, exist_ok=True)
+        guard = f"g-{kind}-{len(self.mgr.store.all())}"
+        (d / "e.json").write_text(json.dumps({
+            "schema": "space.ag2.hitl.runtime_event.v1", "session": "core-3", "socket": "/s", "runtime": "claude",
+            "kind": kind, "prompt": "Run it?", "guard": guard,
+            "options": [{"id": i, "label": label} for i, label in options], **ev}))
+        ingest(self.mgr, self.ws)
+        return next(r for r in self.mgr.active() if r.guard == guard)
+
+    def _tap(self, card, action, answer=None, eid="$t1"):
+        payload = reply_for(self.mgr.get(card.id), action)
+        self.h.offer(event({**payload, **({"answer": answer} if answer else {})}, eid=eid))
+        path = actions_dir(self.ws) / f"{card.id}.json"
+        return self.h.last_outcome, path.exists()
+
+    def test_a_yes_with_words_hands_the_driver_nothing(self):
+        for action, label in (("1", "Yes"), ("2", "Yes, and don't ask again")):
+            with self.subTest(label):
+                card = self._card()
+                self.assertEqual(self._tap(card, action, "if safe"), ("held", False))
+                self.assertTrue(self.h.last_words.startswith("if safe ["), "a held tap's words go to an agent")
+                self.assertIn(f"press “{label}” without typing", self.mgr.get(card.id).to_wire()["message"])
+                self.assertEqual(self._tap(card, action, eid="$t2"), ("applied", True), "a Yes alone goes ahead")
+
+    def test_a_no_with_words_still_goes_through(self):
+        card = self._card(options=(("1", "Yes"), ("4", "No, and tell Claude what to do differently")))
+        self.assertEqual(self._tap(card, "4", "use the copy"), ("applied", True))
+
+    def test_a_plan_approval_is_held_and_a_choice_is_not(self):
+        plan = self._card("confirmation", (("1", "Yes, and auto-accept edits"), ("3", "No, keep planning")))
+        self.assertEqual(self._tap(plan, "1", "but not the tests"), ("held", False))
+        choice = self._card("choice", (("1", "tsconfig.json"), ("2", "tsconfig.base.json")))
+        self.assertEqual(self._tap(choice, "1", "and hurry"), ("applied", True))
+
+    def test_nothing_turns_these_events_into_cards_until_their_words_reach_an_agent(self):
+        found = connected_to_desktop_events(REPO)
+        self.assertEqual(found, [], "Something now makes cards from the desktop's runtime events. Words typed on "
+                         "such a card reach no agent: its session is in `device`, not in `subject`. Close that open "
+                         "point of issue 7736 first, then drop this test.")
+
+    def test_the_guard_sees_each_way_of_connecting_them(self):
+        for line in ("supervise_once(m, send, room)", "from hitl.events import ingest", "from hitl import events",
+                     "from .hitl.events import ingest", "import hitl.supervisor"):
+            with self.subTest(line), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "src").mkdir()
+                (Path(tmp) / "src" / "new_caller.py").write_text(line + "\n")
+                self.assertEqual(connected_to_desktop_events(Path(tmp)), ["src/new_caller.py"])
 
 
 class TestFallbackCarriesTheNote(unittest.TestCase):

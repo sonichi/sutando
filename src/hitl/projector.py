@@ -22,7 +22,7 @@ try:
 except ImportError:
     from send_failure_policy import ROOM_REFUSAL_ATTEMPTS, is_room_membership_refusal    # src/
 
-from . import renotify
+from . import held as held_taps, renotify
 from .manager import HitlManager
 from .schema import (
     CATEGORY_BLOCKED,
@@ -95,7 +95,7 @@ def fallback_body(req: HumanRequirement) -> str:
     where = f" (on {host} · {name})" if host and name else f" (on {host or name})" if (host or name) else ""
     lead = _CATEGORY_HEADS.get(category_of(req.kind),
                                _CATEGORY_HEADS[CATEGORY_BLOCKED])
-    head = f"{lead} — {req.message}{where}"
+    head = f"{lead} — {req.shown_message()}{where}"
     receipt = (req.subject or {}).get("receipt")
     if req.terminal and isinstance(receipt, dict):
         closer = _RECEIPT_LINES.get(receipt.get("outcome"), _RECEIPT_NOT_DONE)
@@ -103,6 +103,8 @@ def fallback_body(req: HumanRequirement) -> str:
             closer = _RECEIPT_STILL_BLOCKED
     else:
         closer = _KIND_STATUS_LINES.get((req.kind, req.status)) or _STATUS_LINES.get(req.status)
+    if req.terminal and held_taps.line(req):
+        closer = None            # the message says how it closed; Sutando did not carry it on
     if closer:
         return f"{head}\n\n{closer}"
     return head
@@ -334,6 +336,8 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
     out = ProjectionPass([], [], [])
     held: List[Tuple[HumanRequirement, int, str, BaseException]] = []
     for req in manager.store.all():
+        if held_taps.unread(req, now):
+            req = manager.note_held(req.id, late=True) or req
         if not manager.needs_projection(req.id) or _backing_off(manager, req, now, mono):
             continue
         target = manager.projection_target(req.id)

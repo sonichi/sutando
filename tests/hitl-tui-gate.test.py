@@ -55,20 +55,10 @@ class TestRequirement(unittest.TestCase):
         self.assertEqual(r.title, "Agent needs your confirmation")
         self.assertEqual([a.label for a in r.actions], ["No", "Yes", "Open terminal"])
         self.assertEqual([a.kind for a in r.actions], ["reject_once", "allow_once", "open_terminal"])
-        self.assertEqual(r.message, "Dangerous rm operation on a possibly-empty path Do you want to proceed?"
-                         + G.words_do_not_wait("Yes", "No"))
+        self.assertEqual(r.message, "Dangerous rm operation on a possibly-empty path Do you want to proceed?")
         self.assertEqual(r.subject["option_for_action"], {"deny": 2, "allow": 0})
         self.assertEqual(r.subject["source"], G.SOURCE)
         self.assertEqual(r.device, {"id": "s", "name": "s"})
-
-    def test_only_a_card_with_an_approving_button_says_words_do_not_hold_it_back(self):
-        self.assertTrue(req("permission", PERM).message.endswith(
-            "\n\n“Yes” runs it at once, even if you type a condition. "
-            "If you have a condition, choose “No”: that stops this action, and you can write what you want instead."))
-        self.assertTrue(req("press-enter", PRESS).message.endswith(
-            "\n\n“Continue” runs it at once, even if you type a condition."))
-        for gate, prompt in (("selection", SELECT), ("login", LOGIN), ("fable-limit", FABLE)):
-            self.assertNotIn("even if you type", req(gate, prompt).message, gate)
 
     def test_the_yes_and_no_buttons_carry_the_terminals_own_words(self):
         """A client numbers each button by its row; "No" never matched Claude Code's own row."""

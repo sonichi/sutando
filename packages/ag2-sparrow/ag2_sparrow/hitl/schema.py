@@ -12,6 +12,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from . import held
 from .host import device_host
 
 WIRE_FIELD = "space.ag2.hitl"
@@ -176,6 +177,11 @@ class HumanRequirement:
         self.revision += 1
         self.updated_at = time.time()
 
+    def shown_message(self) -> str:
+        """The message a reader sees, with where a held-back tap stands (hitl.held)."""
+        line = held.line(self)
+        return f"{self.message}\n\n{line}" if line else self.message
+
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
         machine's label) when the producer left it out. Every card, one place.
@@ -222,7 +228,7 @@ class HumanRequirement:
             "status": self.status,
             "revision": self.revision,
             "guard": self.guard,
-            "message": self.message,
+            "message": self.shown_message(),
         }
         if self.title:
             wire["title"] = self.title

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Put what you found on a card the owner answered with words.
+
+Usage: printf '%s' "<one or two plain sentences>" | python3 scripts/card-finding.py <hitl id>
+
+A Yes that came with words was not pressed (src/hitl/held.py). This shows the finding on that card,
+with its buttons open again; the owner decides. It presses nothing. Secrets are redacted.
+Exit: 0 shown on the card at its next update; 1 the card no longer waits (say it in chat); 2 usage."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from chat_redaction import redact_chat_body  # noqa: E402
+
+from hitl import held  # noqa: E402
+from hitl.manager import HitlManager, HitlStore, store_roots  # noqa: E402
+
+
+def main(argv, text, roots=None) -> int:
+    finding = " ".join(redact_chat_body(text).split())
+    if len(argv) != 1 or not HitlStore.valid_id(argv[0]) or not finding:
+        print("usage: printf '%s' \"<finding>\" | card-finding.py <hitl id>", file=sys.stderr)
+        return 2
+    if len(finding) > held.FINDING_MAX:
+        print(f"too long: {len(finding)} characters, at most {held.FINDING_MAX}", file=sys.stderr)
+        return 2
+    for root in roots if roots is not None else store_roots():
+        if root.is_dir() and HitlManager(HitlStore(root)).note_held(argv[0], finding=finding):
+            print("on the card")
+            return 0
+    print("this card no longer waits for an answer; say what you found in chat", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin.read()))
