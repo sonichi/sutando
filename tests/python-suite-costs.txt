@@ -994,6 +994,7 @@
 0 tests/pending-questions-divider-anchor.test.py
 2 tests/pending-questions-failure-paths.test.py
 1 tests/pending-questions-honest-notify.test.py
+7 tests/pending-questions-lock.test.py
 0 tests/pending-questions-masked-divider-warns.test.py
 0 tests/pending-questions-notify-key.test.py
 1 tests/pending-questions-poll-reuse.test.py
