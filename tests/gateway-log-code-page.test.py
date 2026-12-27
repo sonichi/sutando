@@ -115,6 +115,12 @@ class LogCodePage(unittest.TestCase):
         with mock.patch.object(sys, "stdout", io.StringIO()):
             gw._escape_unprintable_output()
 
+    def test_it_is_set_before_the_bridge_can_end_or_log(self):
+        with mock.patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO(), "cp1252")), mock.patch.object(gw, "TOKEN", ""), \
+                mock.patch.object(gw.gateway_instance, "install_scrubbing_excepthooks"):
+            self.assertRaises(SystemExit, gw.main)
+            self.assertEqual(sys.stdout.errors, "backslashreplace")
+
     def test_a_line_that_cannot_be_written_stops_nothing(self):
         for broken in (OSError(28, "No space left on device"), ValueError("I/O operation on closed file")):
             with self.subTest(broken), mock.patch.object(gw, "print", side_effect=broken, create=True), \
