@@ -102,6 +102,15 @@ WAKE_NO_ANSWER = (
     "No answer is not a yes: do not do what you asked about. Finish what does not depend on it, and say in the "
     "result what still waits")
 WAKE_SEVERAL = "is one of several that closed"
+# A result is posted where its task was asked: the server takes no other place from a result, so what
+# belongs in the answer's own thread goes there as a room Action.
+WAKE_THREAD_RULE = (
+    "The answer quoted above was given in a thread of this task's room, `{thread}`. Go on in that thread: send "
+    "what the room should read with `room.message.send`, top-level `task_id` `{task_id}` and `thread_root` "
+    "`{thread}` in its `arguments`, then make this task's result only `[no-send]`. A result with text is posted "
+    "where the task was asked, not in that thread: write one only if that send is not available to you or was "
+    "refused.")
+_THREAD_ROOT_RE = re.compile(r"\$[A-Za-z0-9._~:/+=-]{1,254}")
 # What a closed question says when no answer came with it; the outcomes are the server's own words.
 NO_ANSWER = {
     "expired": "no answer: the question expired unanswered",
@@ -1538,6 +1547,13 @@ def _said(answer: dict) -> str:
     return f"answered {_quoted(answer.get('text') or '')}"
 
 
+def _answer_thread(blocker: dict) -> "str | None":
+    """The thread a question was answered in, as the server names it; None without an answer or for
+    anything that is not an event id."""
+    root = blocker.get("thread_root")
+    return root if type(root) is str and _THREAD_ROOT_RE.fullmatch(root) and _answers(blocker) else None
+
+
 def render_wake(text: str, wake: dict) -> str:
     """The task text with each resolved blocker appended as room data, on the task's one line."""
     parts = []
@@ -1546,6 +1562,9 @@ def render_wake(text: str, wake: dict) -> str:
             continue
         said = "; ".join(_said(a) for a in _answers(b)) or NO_ANSWER.get(
             str(b.get("outcome")), "no answer: the question closed without one")
+        thread = _answer_thread(b)
+        if thread:          # last, so a reader of the line without it still finds every other part
+            said += f", in thread {_quoted(thread)}"
         parts.append(f"question_id {_quoted(b.get('question_id'))}, outcome {_quoted(b.get('outcome'))}, "
                      f"answered_by {_quoted(b.get('answered_by'))}: {said}")
     if not parts:
@@ -1568,6 +1587,17 @@ def wake_turn_rule(episode: str, wake: "dict | None" = None) -> str:
     if len(kinds) > 1:
         what, then = WAKE_SEVERAL, " ".join(f"If it {w}: {t}." for w, t in kinds).rstrip(".")
     return WAKE_TURN_RULE.format(episode=episode, what=what, then=then)
+
+
+def wake_thread_rule(task_id: str, task: dict) -> "str | None":
+    """Where the new turn's reply goes when every answer was given in one thread that is not the task's
+    own; None (the result's usual place) for no thread, different threads, or an answer outside one."""
+    blockers = (task.get("wake") or {}).get("resolved_blockers") or []
+    threads = {_answer_thread(b) for b in blockers if isinstance(b, dict) and _answers(b)}
+    thread = threads.pop() if len(threads) == 1 else None
+    if thread is None or thread == task.get("thread_root"):
+        return None
+    return WAKE_THREAD_RULE.format(task_id=task_id, thread=thread)
 
 
 def rerun_rule(verdict: str) -> str:

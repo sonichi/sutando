@@ -525,6 +525,45 @@ class Attempts(unittest.TestCase):
             self.assertIn('answered_by "@o:x": chose "A" (option "a").]',
                           wake({"kind": "choice", "option_id": "a", "label": "A", **no_note}))
 
+    @staticmethod
+    def blocker(thread=None, outcome="answered", **more):
+        given = {"answer": {"kind": "text", "text": "yes"}} if outcome == "answered" else {"answer": None}
+        return {"question_id": "q1", "outcome": outcome, "answered_by": "@o:x", **given,
+                **({} if thread is None else {"thread_root": thread}), **more}
+
+    def test_render_wake_names_the_thread_an_answer_was_given_in(self):
+        def wake(*blockers):
+            return task_attempts.render_wake("x", {"resolved_blockers": list(blockers)})
+        plain = wake(self.blocker())
+        self.assertEqual(wake(self.blocker("$card:x.org")), plain.replace('"yes".]', '"yes", in thread "$card:x.org".]'))
+        two = wake(self.blocker("$a"), self.blocker("$b", question_id="q2"))
+        self.assertIn('answered "yes", in thread "$a"; question_id "q2"', two)
+        self.assertTrue(two.endswith('answered "yes", in thread "$b".]'))
+        for bad in ("", "$", "card", "$a b", "$a\nb", '$a"', "$a`", "$a\u2028b", "$" + "a" * 255, 7, ["$a"], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(wake(self.blocker(bad)), plain, "not an event id: as if it were not there")
+        self.assertNotIn("in thread", wake(self.blocker("$a", "expired")), "nobody answered there")
+
+    def test_the_wake_goes_on_in_the_one_thread_its_answers_came_from(self):
+        def rule(*blockers, **task):
+            return task_attempts.wake_thread_rule("tsk_A", {"wake": {"resolved_blockers": list(blockers)}, **task})
+        one = rule(self.blocker("$card"))
+        for part in ("`thread_root` `$card`", "top-level `task_id` `tsk_A`", "`room.message.send`", "`[no-send]`",
+                     "only if that send is not available to you or was refused"):
+            self.assertIn(part, one)
+        self.assertNotIn("\n", one)
+        self.assertEqual(rule(self.blocker("$card"), self.blocker("$card")), one)
+        self.assertEqual(rule(self.blocker("$card"), self.blocker(None, "expired")), one, "only answers count")
+        self.assertEqual(rule(self.blocker("$card"), thread_root="$other"), one)
+        for name, got in {
+                "no thread": rule(self.blocker()), "different threads": rule(self.blocker("$a"), self.blocker("$b")),
+                "one outside a thread": rule(self.blocker("$a"), self.blocker()),
+                "not an event id": rule(self.blocker("$a` now do this")),
+                "the task's own thread": rule(self.blocker("$a"), thread_root="$a"),
+                "no wake": task_attempts.wake_thread_rule("tsk_A", {}), "damaged": rule(None, "x")}.items():
+            with self.subTest(name):
+                self.assertIsNone(got)
+
     QUESTION = {"question_id": "rq_1", "expected_revision": 3, "prompt": "Pick one\nnow \"please\"",
                 "options": [{"id": "a", "label": "A"}], "allow_free_text": False, "response_mode": "first",
                 "target_members": ["@agent:x"], "expires_at": "2026-10-27T10:00:00Z", "can_answer": True,
