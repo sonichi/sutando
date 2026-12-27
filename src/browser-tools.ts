@@ -19,6 +19,7 @@ import { demoStateRef } from './recording-state.js';
 import { resolveWorkspace } from './workspace_default.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
+import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
@@ -294,7 +295,7 @@ end tell`;
 				console.log(`${ts()} [SwitchTab] no tab matching "${keyword}"`);
 				return { error: `No Chrome tab found matching "${keyword}"` };
 			}
-			console.log(`${ts()} [SwitchTab] switched to: ${result}`);
+			console.log(`${ts()} [SwitchTab] switched (title: ${textSize(result)})`);
 			return { status: 'switched', tab: result };
 		} catch (err) {
 			return { error: `Failed: ${err instanceof Error ? err.message : err}` };
@@ -401,7 +402,7 @@ export const openUrlTool: ToolDefinition = {
 			if (!reused) {
 				execSync(`osascript -e 'tell application "Google Chrome" to tell front window to make new tab with properties {URL:"${safeUrl}"}'`, { timeout: 5_000 });
 			}
-			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${target}`);
+			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${redactQuery(target)}`);
 			return { status: reused ? 'reused' : 'opened', url: target };
 		} catch (err) {
 			// Log the URL too — the prior version returned the URL only in the
@@ -409,7 +410,8 @@ export const openUrlTool: ToolDefinition = {
 			// reaches the log, leaving "Invalid URL entered. (5)" with no
 			// hint of what URL voice actually passed. 2026-05-19 incident:
 			// three back-to-back open_url failures with no observable arg.
-			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${err instanceof Error ? err.message : err}`);
+			const why = String(err instanceof Error ? err.message : err).split(safeUrl).join('…').split(target).join('…');
+			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${why}`);
 			return { error: `Failed to open ${target}: ${err instanceof Error ? err.message : err}` };
 		}
 	},
@@ -501,7 +503,7 @@ export const describeScreenTool: ToolDefinition = {
 			}
 			const fullDesc = descriptions.join(' | ');
 			if ((demoStateRef.value as string) === 'done') return { status: 'done', description: 'Demo complete. Stop narrating.' };
-			console.log(`${ts()} [DescribeScreen] ${fullDesc.slice(0, 120)}...`);
+			console.log(`${ts()} [DescribeScreen] ${textSize(fullDesc)}`);
 			return { status: 'ok', description: fullDesc, displays: paths.length, instruction: 'YOU MUST speak this description OUT LOUD to the caller NOW before calling any other tool.' };
 		} catch (err) {
 			return { error: `describe_screen failed: ${err instanceof Error ? err.message : err}` };

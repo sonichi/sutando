@@ -16,6 +16,7 @@ import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
+import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -1019,7 +1020,7 @@ export function startRecordingNarration(session: any): void {
 			const desc = await describeScreenshot(path, previousDescs);
 			if (desc && desc !== lastDesc) {
 				nextDescRef.value = desc;
-				console.log(`${ts()} [Recording] pre-captured: ${desc.slice(0, 60)}...`);
+				console.log(`${ts()} [Recording] pre-captured: ${textSize(desc)}`);
 				// Try injecting immediately if Gemini already finished speaking
 				if (!narrationSpeakingRef.value) {
 					console.log(`${ts()} [Recording] Gemini idle — injecting immediately`);
@@ -1071,7 +1072,7 @@ export function startRecordingNarration(session: any): void {
 		// Screen stays on the captured content while Gemini narrates it — no scroll during speech.
 		// Scroll will advance AFTER speech finishes (in preCapture, which scrolls → captures → describes).
 		injectText(session, `[System: Narrate what's new on screen. You just said: "${lastSaid}". The screen now shows: "${desc}". DO NOT read this description verbatim — rephrase it in your own words as a natural continuation. One sentence, ~5 seconds. Do NOT say "anything else", "can I help", "is there", or any conversational filler — ONLY describe what is on screen.]`);
-		console.log(`${ts()} [Recording] pushed: ${desc}`);
+		console.log(`${ts()} [Recording] pushed: ${textSize(desc)}`);
 		// Start pre-capturing next while Gemini speaks this one
 		setTimeout(preCapture, 2000);
 	};
