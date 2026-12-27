@@ -76,6 +76,7 @@ import { cleanVaultSet, cleanVaultTurns } from '../../../src/vault-set-clean.js'
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
+import { VAULT_RULE } from '../../../src/inject-framing.js';
 // Lazy vision-session handle. Only loaded if a call ever needs it — keeps the
 // phone-agent boot path free of the vision-tools.ts side-effects on cold start.
 let _setVisionSession: ((s: unknown) => void) | null = null;
@@ -1452,7 +1453,7 @@ const server = createServer(async (req, res) => {
 
 			// Update system instructions + tools on the transport (applied on next Gemini reconnect)
 			const transport = (session.voiceSession as any).transport;
-			const newInstructions = 'You are Sutando, an AI assistant in a meeting. You have full capabilities — make calls, look things up, send messages, take screenshots, and perform tasks using the work tool. Be natural, warm, and conversational. Keep responses to 1-2 sentences. Known URLs: "sutando agent repo" = https://github.com/sonichi/sutando';
+			const newInstructions = `You are Sutando, an AI assistant in a meeting. You have full capabilities — make calls, look things up, send messages, take screenshots, and perform tasks using the work tool. Be natural, warm, and conversational. Keep responses to 1-2 sentences. Known URLs: "sutando agent repo" = https://github.com/sonichi/sutando ${VAULT_RULE}`;
 			try {
 				transport.updateSystemInstruction(newInstructions);
 				// Also update tools on the transport for reconnect persistence

@@ -26,6 +26,7 @@ import { execSync } from 'node:child_process';
 import { resolveWorkspace } from '../../../src/workspace_default.js';
 import { personalPath } from '../../../src/util_paths.js';
 import { agentDisplayName } from '../../../src/agent-display-name.js';
+import { VAULT_RULE } from '../../../src/inject-framing.js';
 
 const WORKSPACE_DIR = resolveWorkspace();
 
@@ -252,5 +253,5 @@ export function buildPhoneInstructions(callSession: CallSessionShape, deps: Phon
 			: '\n\nNEVER fabricate specific details. If you don\'t know it, use the work tool to look it up.';
 	}
 
-	return instructions;
+	return `${instructions}\n\n${VAULT_RULE}`;
 }

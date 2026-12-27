@@ -173,6 +173,12 @@ test('with no name every phone prompt introduces the agent unnamed', () => {
 	}
 });
 
+test('in every kind of call, only the name of the key is said of a value given for the vault', () => {
+	const rule = 'Never say a value given for the vault; say only the name of the key.';
+	for (const [name, text] of Object.entries(outputs)) assert.strictEqual(text.split(rule).length, 2, name);
+	assert.ok(cs.includes('https://github.com/sonichi/sutando ${VAULT_RULE}`;'), 'a meeting approved during the call too');
+});
+
 test('tryFastPath tripwire unchanged', () => {
 	assert.deepStrictEqual(anchors.regions, expected.regions);
 });
