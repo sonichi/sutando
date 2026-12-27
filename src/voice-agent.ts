@@ -1245,6 +1245,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	bindVoiceUsageMeter(recorder, VOICE_NATIVE_AUDIO_MODEL, session);
 	meetingDictation = attachMeetingDictation({
 		session: session as any,
+		turnsBefore: () => session.conversationContext.items,
 		notePathFor: (stamp) => sharedPersonalPath(`notes/meeting-${stamp}.md`, WORKSPACE_DIR),
 		onExitByVoice: () => {
 			noteMeetingState(false);

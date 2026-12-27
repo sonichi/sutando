@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:f
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
+import { cleanVaultTurns } from '../src/vault-set-clean.js';
 import { attachMeetingDictation, createMeetingEntryGate, findExitCommand, isMeetingExitPhrase, MEETING_ENTRY_SAY, MEETING_EXIT_PHRASE, MEETING_OVER_CONTEXT, meetingStamp, restoreAfterFreshConnection } from '../src/meeting-dictation.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -72,7 +73,7 @@ describe('meeting dictation', () => {
 		assert.match(readFileSync(t.md.notePath!, 'utf-8'), /\] Do not stop dictation until we finish the budget review\.\n$/);
 	});
 
-	function setup(opts: { switching?: () => Promise<void>; notePathFor?: (d: string) => string; inject?: boolean; log?: (m: string) => void } = {}) {
+	function setup(opts: { switching?: () => Promise<void>; notePathFor?: (d: string) => string; inject?: boolean; log?: (m: string) => void; before?: Array<{ role: string; content: string }> } = {}) {
 		const dir = mkdtempSync(join(tmpdir(), 'meet-'));
 		let mode: 'agent' | 'transcription' = 'agent';
 		const buffer: string[] = [];
@@ -100,7 +101,7 @@ describe('meeting dictation', () => {
 		};
 		const md = attachMeetingDictation({
 			session, notePathFor: opts.notePathFor ?? ((d) => join(dir, `notes/meeting-${d}.md`)),
-			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}),
+			onExitByVoice: () => { exitedByVoice++; }, log: opts.log ?? (() => {}), turnsBefore: () => opts.before ?? [],
 		});
 		return { md, provider, buffer, injected, injectModes, get mode() { return mode; }, get exitedByVoice() { return exitedByVoice; } };
 	}
@@ -168,6 +169,41 @@ describe('meeting dictation', () => {
 		assert.ok(logs.some((l) => /exit phrase heard/.test(l)));
 		assert.match(t.injected[0], /4 lines were left out of the note/);
 		assert.doesNotMatch(logs.join('\n'), /come back/, 'the log does not say the words');
+	});
+
+	it('leaves out in any conversation what the cleaner hides when it sees the whole of it', async () => {
+		let seed = 7;
+		const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+		const pick = <T>(from: readonly T[]) => from[random(from.length)];
+		const parts = ['vault set TEST_KEY', 'vault set', 'TEST_KEY', 'zq81-Tw4x', 'z q 8 1', 'dash T w 4 x', 'it is zq81', 'hold on a second', 'what do you need?', 'okay',
+			'We ship on Friday.', 'Ann takes the release notes.', 'The budget is 4200.', 'z', '8 1', 'no, zq82-Tw5'] as const;
+		for (let n = 0; n < 25; n++) {
+			const said = ['vault set TEST_KEY', ...Array.from({ length: 5 + random(12) }, () => pick(parts))];
+			const whole = cleanVaultTurns(said.map((content) => ({ role: 'user', content }))).texts;
+			const t = setup();
+			await t.md.enter();
+			const path = t.md.notePath!;
+			said.forEach((line) => t.provider.say(line));
+			const note = readFileSync(path, 'utf-8').split('\n').filter((l) => l.startsWith('- [')).map((l) => l.replace(/^- \[[\d:]+\] /, ''));
+			assert.equal(note.length, said.length);
+			for (const [i, line] of said.entries()) {
+				const why = `conversation ${n}, line ${i}: ${said.join(' | ')}`;
+				if (whole[i] !== line) assert.notEqual(note[i], line, why);
+				else if (/\.$/.test(line)) assert.equal(note[i], line, why);
+			}
+		}
+	});
+
+	it('a line may belong to what was said just before the meeting', async () => {
+		const t = setup({ before: [{ role: 'user', content: 'vault set TEST_KEY' }, { role: 'assistant', content: 'What is the value?' }] });
+		await t.md.enter();
+		const path = t.md.notePath!;
+		t.provider.say('zq81-Tw4x');
+		t.provider.say('We ship on Friday.');
+		const note = readFileSync(path, 'utf-8');
+		assert.doesNotMatch(note, /zq81/);
+		assert.match(note, /\] We ship on Friday\.\n$/);
+		assert.ok(/turnsBefore: \(\) => session\.conversationContext\.items,/.test(readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8')));
 	});
 
 	it('tells the agent how many lines were left out, also ordinary ones, and says nothing when none was', async () => {

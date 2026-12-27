@@ -8,7 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
 import { framedSystem } from './inject-framing.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { turnCleaner } from './vault-set-clean.js';
 
 const EXIT_PATTERN =
 	/\b(?:(?:end|stop|exit|finish)\s+(?:the\s+)?(?:dictation|transcription|meeting(?:\s+mode)?|note[- ]?taking)|done\s+dictating|(?:the\s+)?meeting\s+is\s+over|(?:(?:switch|go|get)\s+(?:back\s+)?to\s+|back\s+to\s+)?(?:the\s+)?active\s+mode|sutando,?\s+come\s+back)\b/gi;
@@ -143,20 +143,6 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	};
 }
 
-/** Lines a command stays known for: a later line may hold its value. */
-const LINES_KEPT = 12;
-
-/** Cleans a meeting's lines as they come; a line that belongs to no command stays as it was said. */
-function lineCleaner(): (text: string) => string {
-	let before: Array<{ role: string; content: string }> = [];
-	return (text) => {
-		const lines = [...before, { role: 'user', content: text }];
-		const { texts, open } = cleanVaultTurns(lines);
-		before = open ? lines.slice(-LINES_KEPT) : [];
-		return texts[texts.length - 1];
-	};
-}
-
 export interface MeetingDictationSession {
 	setTranscriptionMode(mode: 'agent' | 'transcription'): Promise<void>;
 	getTranscriptionMode(): 'agent' | 'transcription';
@@ -174,6 +160,8 @@ export interface MeetingDictationDeps {
 	/** Called after an exit phrase returned the session to agent mode. */
 	onExitByVoice: () => void;
 	log: (msg: string) => void;
+	/** The conversation the meeting interrupts. */
+	turnsBefore?: () => ReadonlyArray<{ role: string; content?: string | null }>;
 	now?: () => Date;
 }
 
@@ -187,7 +175,8 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	let lines: string[] = [];
 	let unsaved = 0;
 	let leftOut = 0;
-	let clean = lineCleaner();
+	let turns = turnCleaner();
+	const clean = (line: string) => turns([{ role: 'user', content: line }])[0];
 	// The meeting-ended context until the model has finished a turn after it: a provider connection
 	// replaced before that took it with it, so the fresh one gets it again.
 	let unacknowledged: string | null = null;
@@ -244,7 +233,8 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		headerAt = now();
 		notePath = deps.notePathFor(meetingStamp(headerAt));
 		lines = [];
-		clean = lineCleaner();
+		turns = turnCleaner();
+		turns(deps.turnsBefore?.() ?? []); // a line of the meeting may belong to what was said just before it
 		unsaved = 0;
 		leftOut = 0;
 		deps.session.clearDictationBuffer();
