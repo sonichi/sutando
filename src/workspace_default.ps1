@@ -83,6 +83,57 @@ print(resolve_workspace(), end="")
     }
 }
 
+# Parse a .env into the current process environment (mirrors `set -a; source .env`).
+function Import-SutandoDotEnv([string]$envFile) {
+    Get-Content $envFile | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith('#')) {
+            $kv = $line -split '=', 2
+            if ($kv.Length -eq 2) {
+                $key = $kv[0].Trim()
+                $val = $kv[1].Trim().Trim('"').Trim("'")
+                [Environment]::SetEnvironmentVariable($key, $val, 'Process')
+            }
+        }
+    }
+}
+
+# The route startup.ps1 will get: asked from the repo folder with .env applied, as it does.
+# The caller's folder and environment are put back afterwards. An error names the step, never a value.
+function Resolve-SutandoStartupRoute {
+    $ErrorActionPreference = 'Stop'
+    $step = 'go to the repo folder'
+    try {
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+        $envFile = Join-Path $repo '.env'
+        $before = [Environment]::GetEnvironmentVariables('Process')
+        Push-Location $repo
+        try {
+            $step = 'read .env'
+            if (Test-Path $envFile) { Import-SutandoDotEnv $envFile }
+            $step = 'read the launch route'
+            $route = Resolve-SutandoLaunchRoute
+            $step = "put the caller's folder and environment back"
+        } finally {
+            try {
+                foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
+                    if (-not $before.ContainsKey($name)) { Remove-Item -LiteralPath "env:$name" }
+                }
+                foreach ($name in $before.Keys) {
+                    if ([Environment]::GetEnvironmentVariable($name) -cne $before[$name]) {
+                        [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process')
+                    }
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+        return $route
+    } catch {
+        throw "could not $step"
+    }
+}
+
 function Resolve-SutandoLaunchRoute {
     # 'powershell' or 'posix': the same answer as `sutando-config.sh launch-route`.
     # With no usable Python or bash the route is 'powershell', the Windows default.
