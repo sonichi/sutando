@@ -1536,6 +1536,33 @@ class ModelSwitchWayOut(unittest.TestCase):
                 self.assertIsNone(clh._launch_config_dir())
             self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"), "not cached as unknown")
 
+    def test_an_unreadable_config_is_resolved_afresh_each_time(self):
+        from unittest import mock
+        import sutando_config
+        repo = self.fake_repo(None)
+        (repo / "sutando.config.local.json").write_text("{not json")
+        calls = []
+        real = clh._resolve_seat
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.object(clh, "_resolve_seat", side_effect=lambda r: calls.append(r) or real(r)), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            self.assertIsNone(clh._seat_inputs(repo))
+            clh._launch_config_dir()
+            clh._launch_config_dir()
+        self.assertEqual(len(calls), 2, "no inputs to key on, nothing kept")
+
+    def test_a_resolver_that_breaks_mid_read_is_unknown_and_its_group_ended(self):
+        from unittest import mock
+        import sutando_config
+        repo = self.fake_repo(None)
+        killed = []
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch("subprocess.Popen.communicate", side_effect=OSError("pipe")), \
+                mock.patch("os.killpg", side_effect=lambda pid, sig: killed.append(pid)), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            self.assertEqual(clh._resolve_seat(repo), (None, False))
+        self.assertEqual(len(killed), 1)
+
     def test_health_check_revives_a_core_switched_away_from_the_hold(self):
         from unittest import mock
         spec = importlib.util.spec_from_file_location("hc_6291", str(REPO / "src" / "health-check.py"))
