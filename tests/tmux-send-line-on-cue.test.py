@@ -54,6 +54,9 @@ class OnCue(OnTmux):
     def types(self, words):
         return f'"$REAL_TMUX" -S {self.sock} send-keys -t {self.SEAT} -l "{words}"\n' + self.shows(words)
 
+    def presses_enter(self):
+        return f'"$REAL_TMUX" -S {self.sock} send-keys -t {self.SEAT} Enter\nuntil [ -e "$CUE_DIR/taken" ]; do sleep 0.05; done\n'
+
     def draws(self, rows, sign):
         (self.dir / f"rows-{sign[:4]}").write_text(rows)
         return f'cp "$CUE_DIR/rows-{sign[:4]}" "$CUE_DIR/next"; mv "$CUE_DIR/next" "$CUE_DIR/below"\n' + self.shows(sign)
@@ -92,19 +95,20 @@ class OnCue(OnTmux):
                 self.assertIn("an unknown line stands below its input box: 'Delete it? (yes/no)'", self.said)
 
     def test_the_last_look_gets_no_answer(self):
-        """One late look hangs for longer than a look may take. Our word goes all the same; not once somebody typed behind it."""
+        """One late look hangs for longer than a look may take. Our word goes all the same; not once somebody typed behind it,
+        and where they sent it meanwhile, that is no "nothing went" (10), or the caller sends it again."""
         def late(t, then):
             hang = ('[ -e "$CUE_DIR/hung" ] || { [ $(($(date +%s) - $(cat "$CUE_DIR/began"))) -lt 7 ] || { touch "$CUE_DIR/hung"\n'
                     + then + 'exec sleep 6; }; }\n')
             return {BEFORE_TYPING: 'date +%s > "$CUE_DIR/began"\n' + t.draws(UNKNOWN, "Delete it"), **{n: hang for n in range(BEFORE_ENTER, 60)}}
 
         def go(pane, typed):
-            got = pane.cued(lambda t: late(t, t.types(" with the") if typed else ""))
+            got = pane.cued(lambda t: late(t, {"words": t.types(" with the"), "enter": t.presses_enter(), "": ""}[typed]))
             return got, (pane.dir / "hung").exists()
-        for typed, (got, hung), said in self.each(go, (False, True)):
+        for typed, (got, hung), said in self.each(go, ("", "words", "enter")):
             with self.subTest(typed=typed):
                 self.assertTrue(hung, "no look was held")
-                self.assertEqual(got, (9, "continue with the", "", "") if typed else (10, "", "", ""), said)
+                self.assertEqual(got, {"words": (9, "continue with the", "", ""), "enter": (9, "", "x", "continue\n"), "": (10, "", "", "")}[typed], said)
 
     def test_somebody_types_behind_our_word_at_every_later_look(self):
         for look in (DRAWN, BEFORE_ENTER):

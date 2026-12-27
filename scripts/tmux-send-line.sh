@@ -152,7 +152,7 @@ unstage() {
   key_when "$held" dialog "" "${bs[@]}" || return 1
   echo "tmux-send-line: removed '${held:0:60}' from the composer" >&2
 }
-# Takes the line out of a composer that holds exactly it: 0 once it stands there no more, 1 with why (WHY) when it does or
+# Takes the line out of a composer that holds exactly it: 0 once our keys took it out, 1 with why (WHY) when it does or
 # may. Looked at again only while the whole line is there: what else stands in the box, a beginning of it too, is a person's.
 clear_own() {
   local t0=$SECONDS went="" last="it could not be read"
@@ -160,7 +160,8 @@ clear_own() {
   while [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
     look "$LINE" dialog
     case "$SEEN" in
-      empty) return 0 ;;
+      # Emptied by our keys, or --clear-own asks no more than that. Else our line may have been sent: never "removed".
+      empty) [ -n "$went$CLEAROWN" ] && return 0; WHY="it is empty, but not by our keys"; return 1 ;;
       unread) ;;
       more) WHY="it holds other text"; return 1 ;;
       # Past our keys a beginning of the line may be the box still being drawn; anything else is new text, ours is gone.
