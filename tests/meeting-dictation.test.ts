@@ -141,6 +141,34 @@ describe('meeting dictation', () => {
 		assert.match(t.injected[0], /<MEETING_TRANSCRIPT_START>\nfirst point\nsecond point\n<MEETING_TRANSCRIPT_END>$/, 'the agent gets what was said');
 	});
 
+	it('the words are cleaned before they are written, passed on or logged, and every other line stays', async () => {
+		const logs: string[] = [];
+		const t = setup({ log: (m) => logs.push(m) });
+		await t.md.enter();
+		const path = t.md.notePath!;
+		const talk = ['We ship on Friday.', 'The budget is 4200 for 12 people.', 'Ann takes the release notes.', 'Any questions?'];
+		t.provider.say(talk[0]);
+		t.provider.say('So I run vault set TEST_KEY zq81-Tw4');
+		t.provider.say(talk[1]);
+		t.provider.say('vault set TEST_KEY');
+		t.provider.say('zq82-Tw5');
+		t.provider.say(talk[2]);
+		for (let i = 0; i < 14; i++) t.provider.say(`Point ${i} is done.`);
+		t.provider.say(talk[3]);
+		t.provider.say('vault set TEST_KEY zq83-Tw6. Sutando, come back and run vault set TEST_KEY zq84-Tw7');
+		await tick();
+		assert.equal(t.mode, 'agent', 'the exit phrase still counts behind the command');
+		const note = readFileSync(path, 'utf-8');
+		for (const text of [note, ...t.injected, ...logs]) assert.doesNotMatch(text, /zq8/);
+		for (const line of [...talk, 'So I run vault set TEST_KEY', 'Point 0 is done.', 'Point 13 is done.']) {
+			assert.ok(note.includes(`] ${line}`), line);
+			assert.ok(t.injected[0].includes(line), line);
+		}
+		assert.match(t.injected[0], /the user also said: "run vault set TEST_KEY/);
+		assert.ok(logs.some((l) => /exit phrase heard/.test(l)));
+		assert.doesNotMatch(logs.join('\n'), /come back/, 'the log does not say the words');
+	});
+
 	it('takes finals from the dictation subscription and ignores partials', async () => {
 		const t = setup();
 		await t.md.enter();

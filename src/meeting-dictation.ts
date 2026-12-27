@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DictationTranscriptEvent } from 'bodhi-realtime-agent';
 import { framedSystem } from './inject-framing.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
 
 const EXIT_PATTERN =
 	/\b(?:(?:end|stop|exit|finish)\s+(?:the\s+)?(?:dictation|transcription|meeting(?:\s+mode)?|note[- ]?taking)|done\s+dictating|(?:the\s+)?meeting\s+is\s+over|(?:(?:switch|go|get)\s+(?:back\s+)?to\s+|back\s+to\s+)?(?:the\s+)?active\s+mode|sutando,?\s+come\s+back)\b/gi;
@@ -141,6 +142,20 @@ export function createMeetingEntryGate(opts: { fallbackMs: number; onFire: () =>
 	};
 }
 
+/** Lines a command stays known for: a later line may hold its value. */
+const LINES_KEPT = 12;
+
+/** Cleans a meeting's lines as they come; a line that belongs to no command stays as it was said. */
+function lineCleaner(): (text: string) => string {
+	let before: Array<{ role: string; content: string }> = [];
+	return (text) => {
+		const lines = [...before, { role: 'user', content: text }];
+		const { texts, open } = cleanVaultTurns(lines);
+		before = open ? lines.slice(-LINES_KEPT) : [];
+		return texts[texts.length - 1];
+	};
+}
+
 export interface MeetingDictationSession {
 	setTranscriptionMode(mode: 'agent' | 'transcription'): Promise<void>;
 	getTranscriptionMode(): 'agent' | 'transcription';
@@ -170,6 +185,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	let notePath: string | null = null;
 	let lines: string[] = [];
 	let unsaved = 0;
+	let clean = lineCleaner();
 	// The meeting-ended context until the model has finished a turn after it: a provider connection
 	// replaced before that took it with it, so the fresh one gets it again.
 	let unacknowledged: string | null = null;
@@ -189,17 +205,19 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		if (partial || !text) return;
 		const command = findExitCommand(text);
 		if (command) {
-			deps.log(`[MeetingDictation] exit phrase heard: "${text}"`);
+			deps.log(`[MeetingDictation] exit phrase heard`);
 			if (command.before) record(command.before);
 			if (command.following) record(command.following);
-			void serial(() => exit({ byVoice: true, request: command.after }));
+			const request = command.after && clean(command.after);
+			void serial(() => exit({ byVoice: true, request }));
 			return;
 		}
 		record(text);
 	});
 
-	function record(text: string): void {
+	function record(said: string): void {
 		if (!notePath) return;
+		const text = clean(said);
 		lines.push(text);
 		try {
 			writeHeader();
@@ -223,6 +241,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		headerAt = now();
 		notePath = deps.notePathFor(meetingStamp(headerAt));
 		lines = [];
+		clean = lineCleaner();
 		unsaved = 0;
 		deps.session.clearDictationBuffer();
 		try {
