@@ -3,7 +3,7 @@
  * console, the session record, the live transcript and, for the user's own words, to the relay agent.
  */
 import type { ConversationItem } from 'bodhi-realtime-agent';
-import { turnCleaner, type Conversation, type TurnCleaner } from './vault-set-clean.js';
+import { cleanVaultTurns, turnCleaner, type Conversation, type TurnCleaner } from './vault-set-clean.js';
 
 export interface VoiceTurnLogOptions {
 	/** The live conversation. */
@@ -15,6 +15,15 @@ export interface VoiceTurnLogOptions {
 	/** The user's own words, cleaned; not the runtime's `[System:` prompts. */
 	onUserTurn: (said: string) => void;
 	clean?: TurnCleaner;
+}
+
+/** Two transcriptions of one user turn, for the console: neither is shown when either holds something to clean. */
+export function heardOtherwise(items: Conversation['items'], live: string, shadow: string): string {
+	const at = items.findLastIndex((i) => i?.role === 'user' && i.content?.trim() === live.trim());
+	const before = at < 0 ? items : items.slice(0, at);
+	const asSaid = (turn: Conversation['items'][number]) => cleanVaultTurns([...before, turn], undefined, items).texts.at(-1) === turn.content;
+	return asSaid(items[at] ?? { role: 'user', content: live }) && asSaid({ role: 'user', content: shadow })
+		? `live="${live}" shadow="${shadow}"` : '[words withheld]';
 }
 
 /** The turn.end handler: every item after the cursor once, in order. `callOver`: the user hung up for good. */

@@ -162,7 +162,7 @@ export function writeChatTask(taskDescription: string): string {
 	if (submitted instanceof Promise) {
 		submitted.catch(e => console.error(`${ts()} [TaskBridge] chat-task relay submit failed: ${e}`));
 	}
-	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${taskDescription.slice(0, 100)}`);
+	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${cleanVaultSet(taskDescription).slice(0, 100)}`);
 	return taskId;
 }
 
