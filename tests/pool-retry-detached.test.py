@@ -14,7 +14,6 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -60,10 +59,13 @@ WRAPPER = textwrap.dedent('''
     if "--in-place" not in sys.argv:  # the session that asked: the watcher shares its group
         watcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         (ws / "watcher.pid").write_text(str(watcher.pid))
-    else:
-        (ws / "retry.pid.new").write_text(str(os.getpid()))
-        (ws / "retry.pid.new").rename(ws / "retry.pid")
-    sys.exit(pm.main(sys.argv[1:], runner=runner))
+        sys.exit(pm.main(sys.argv[1:], runner=runner))
+    signal.alarm(60)  # the detached retry: it ends itself, so nothing outside ever has to
+    (ws / "began").touch()
+    try:
+        pm.main(sys.argv[1:], runner=runner)
+    finally:
+        (ws / "ended").touch()  # its last write
 ''')
 
 
@@ -73,39 +75,6 @@ def _alive(pid):
     except ProcessLookupError:
         return False
     return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()[:1] not in ("", "Z")
-
-
-def _look(pid):
-    """(start time, command line) of `pid` now; None when there is no such process (or it has ended, unreaped)."""
-    r = subprocess.run(["ps", "-ww", "-o", "stat=,lstart=,command=", "-p", str(pid)], capture_output=True,
-                       text=True, timeout=10, env=isolated_child_env(LC_ALL="C", TZ="UTC"))
-    if r.returncode not in (0, 1) or r.stderr.strip():
-        raise RuntimeError(f"ps could not say what process {pid} is: {r.stderr.strip()}")
-    words = r.stdout.split(None, 6)
-    return None if len(words) < 7 or words[0][0] == "Z" else (" ".join(words[1:6]), words[6].strip())
-
-
-class _Detached:
-    """The one process that recorded its pid in `record` and names this test's own `folder` in its command."""
-
-    def __init__(self, record, folder, look=_look, kill=os.kill):
-        self.record, self.folder, self.look, self.kill, self.first = record, str(folder), look, kill, None
-
-    def started(self):
-        return self.record.exists()
-
-    def running(self):
-        """Whether the recorded pid is that process still, and not a later one that was given its number."""
-        now = self.look(int(self.record.read_text())) if self.started() else None
-        if now is None or self.folder not in now[1]:
-            return False
-        self.first = self.first or now
-        return now == self.first
-
-    def end(self):
-        """Killed only when it is that process at this moment; anything else is left alone."""
-        if self.running():
-            self.kill(int(self.record.read_text()), signal.SIGKILL)
 
 
 class RetryOutlivesItsSession(unittest.TestCase):
@@ -120,69 +89,25 @@ class RetryOutlivesItsSession(unittest.TestCase):
             asked = subprocess.Popen([sys.executable, str(wrapper), "--workspace", str(ws), "--repo", str(REPO),
                                       "retry", WID], env=env, start_new_session=True,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            retry = _Detached(ws / "retry.pid", ws)
-            try:
-                asked.wait(timeout=30)
-                deadline = time.time() + 20
-                while time.time() < deadline and not (ws / "restarted").exists():
-                    retry.running()
-                    time.sleep(0.2)
-                log = (ws / "logs" / f"pool-retry-{WID}.log")
-                detail = log.read_text() if log.exists() else asked.stderr.read().decode()
-                self.assertTrue(retry.started(), "the detached retry never started: " + detail)
-                self.assertTrue((ws / "restarted").exists(), "the seat was never restarted: " + detail)
-                # It lifts the pause again as its last step: only its end shows what it leaves, and frees the folder.
-                deadline = time.time() + 30
-                while time.time() < deadline and retry.running():
-                    time.sleep(0.05)
-                self.assertFalse(retry.running(), "the detached retry never ended")
-            finally:
-                retry.end()
+            asked.wait(timeout=30)
+            deadline = time.time() + 20
+            while time.time() < deadline and not (ws / "restarted").exists():
+                time.sleep(0.2)
+            log = (ws / "logs" / f"pool-retry-{WID}.log")
+            detail = log.read_text() if log.exists() else asked.stderr.read().decode()
+            self.assertTrue((ws / "began").exists(), "the detached retry never started: " + detail)
+            self.assertTrue((ws / "restarted").exists(), "the seat was never restarted: " + detail)
+            # It lifts the pause again as its last step: only its end shows what it leaves, and frees the folder.
+            deadline = time.time() + 30
+            while time.time() < deadline and not (ws / "ended").exists():
+                time.sleep(0.05)
+            self.assertTrue((ws / "ended").exists(), "the detached retry never ended")
             self.assertEqual((ws / "paused").read_text(), "0", "the seat was left paused")
             pid = int((ws / "watcher.pid").read_text())
             deadline = time.time() + 5
             while time.time() < deadline and _alive(pid):
                 time.sleep(0.1)
             self.assertFalse(_alive(pid), "the asking session was closed, as live")
-
-    def test_the_clean_up_ends_only_its_own_process_never_one_that_was_given_its_number(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            record, killed, at = Path(tmp) / "retry.pid", [], {}
-            own = ("Sat Dec 26 10:00:00 2026", f"python3 {tmp}/pool_manage_wrapper.py --workspace {tmp} --in-place")
-
-            def detached():
-                return _Detached(record, tmp, look=lambda pid: at.get(pid), kill=lambda pid, sig: killed.append(pid))
-
-            never = detached()
-            never.end()
-            self.assertEqual((never.started(), never.running(), killed), (False, False, []), "nothing was recorded")
-            record.write_text("4242")
-            others = {"another program": ("Sat Dec 26 10:00:07 2026", "/usr/bin/some-editor notes.txt"),
-                      "another test's retry": (own[0], own[1].replace(tmp, "/elsewhere")),
-                      "the same command, started later": ("Sat Dec 26 10:00:07 2026", own[1]),
-                      "nobody": None}
-            for who, now in others.items():
-                with self.subTest(who):
-                    seen = detached()
-                    at[4242] = own
-                    self.assertTrue(seen.running())
-                    at[4242] = now
-                    self.assertFalse(seen.running())
-                    seen.end()
-                    self.assertEqual(killed, [])
-            at[4242] = others["another program"]  # taken over before the test looked for the first time
-            detached().end()
-            self.assertEqual(killed, [])
-
-            def silent(pid):
-                raise RuntimeError("ps could not say")
-            unsure = _Detached(record, tmp, look=silent, kill=lambda pid, sig: killed.append(pid))
-            self.assertRaisesRegex(RuntimeError, "ps could not say", unsure.end)
-            self.assertEqual(killed, [], "in doubt nothing is killed, and the test says so")
-            at[4242] = own
-            detached().end()
-            self.assertEqual(killed, [4242])
-
 
 if __name__ == "__main__":
     unittest.main()
