@@ -366,7 +366,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`util_paths.py`** — Resolve personal-asset paths with private-dir-first lookup.
 - **`util_paths.ts`** — TypeScript twin of src/util_paths.py — personal-asset path resolution.
 - **`vault-secret.ts`** — Read a secret the owner stored with `vault set KEY …` from the Keychain item that src/vault_intercept.py writes (`security add-generic-password -a sutando -s KEY`).
-- **`vault-set-clean.ts`** — Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/task_body_guard.py's `clean-vault`, called rather than copied.
+- **`vault-set-clean.ts`** — Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/vault_turns.py, called rather than copied.
 - **`vault_intercept.py`** — Bridge-level vault secret interception.
 - **`vault_set_grammar.py`** — Pure `vault set KEY VALUE` grammar: finds each command, reads its value, or redacts it.
 - **`vault_turns.py`** — Cleans the turns of a call, in which a `vault set` may come in parts: the command, its name and its value.
