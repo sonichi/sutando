@@ -82,6 +82,8 @@ def hooks(env=None, room=None, notified=None, surfaced=None, outcome="sent", ws=
 
 FIRE = "check:file_exists flags/fire"
 HOLD = "check:file_exists flags/hold"
+PROPOSAL = {"option": "drop", "because": "It was shared with them on Monday.", "at": T0.isoformat(), "by": ""}
+FOUND = "It was shared with them on Monday."
 
 
 class _Ws(unittest.TestCase):
@@ -252,11 +254,11 @@ class Due(_Ws):
         (self.ws / "flags").mkdir(exist_ok=True)
         (self.ws / "flags" / "fire").write_text("x")
 
-    def reminded(self, *ids, at=T0 - timedelta(hours=2)):
+    def reminded(self, *ids, at=T0 - timedelta(hours=2), **more):
         def apply(records):
             for r in records:
                 if r["id"] in ids:
-                    store.touch(r, notified_at=at.isoformat())
+                    store.touch(r, notified_at=at.isoformat(), **more)
         store.mutate(self.ws, apply)
 
     def test_fired_row_turns_due_and_its_holder_is_told_once(self):
@@ -324,7 +326,7 @@ class Due(_Ws):
         a, b = self.add(FIRE), self.add(FIRE)
         late1 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         late2 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
-        self.reminded(late1, late2)
+        self.reminded(late1, late2, at=T0 - timedelta(hours=2), proposal=PROPOSAL)
         self.fire_flag()
         notified, surfaced = [], []
 
@@ -348,7 +350,7 @@ class Due(_Ws):
         late = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         self.add(HOLD, "--deadline", (T0 + timedelta(hours=1)).isoformat())
         done = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
-        self.reminded(late, done)
+        self.reminded(late, done, proposal=PROPOSAL)
         self.cli("done", done)
         surfaced = []
         for _ in range(3):
@@ -390,6 +392,10 @@ class _Clocked(_Ws):
         with mock.patch.object(triggers, "_run", self.fake_run):
             return commitments.due(self.ws, self.h)
 
+    def propose(self, cid, option="drop", because=FOUND):
+        with redirect_stderr(io.StringIO()):
+            return self.cli("propose", cid, "--option", option, "--because", because, h=self.h)[0]
+
     def late_row(self):
         a = self.add(FIRE, "--deadline", (T0 - timedelta(hours=3)).isoformat())
         (self.ws / "flags").mkdir(exist_ok=True)
@@ -410,11 +416,24 @@ class OverdueGrace(_Clocked):
     def test_the_owner_is_asked_once_after_the_grace_naming_the_holder(self):
         a = self.late_row()
         self.due_at(0)
+        self.assertEqual(self.propose(a), 0)
+        self.assertEqual(self.due_at(59)["surfaced"], [])
         self.assertEqual(self.due_at(60)["surfaced"], [a])
         self.due_at(120)
         self.assertEqual(len(self.asked), 1)
         self.assertIn("Pro Dev's commitment is past due: a shareable line.", self.asked[0])
-        self.assertIn("it is still open an hour or more after I reminded Pro Dev", self.asked[0])
+        self.assertIn("it is still open; I reminded Pro Dev at Tue Dec 1, 1:00 AM CET.", self.asked[0])
+
+    def test_a_reminder_before_the_deadline_leaves_the_whole_grace_after_it(self):
+        a = self.add(HOLD, "--deadline", (T0 + timedelta(hours=2)).isoformat())
+        self.due_at(60)
+        self.assertEqual(self.notified, [a])
+        for minutes in (121, 126, 179):
+            self.assertEqual(self.due_at(minutes)["unproposed"], [], minutes)
+        self.propose(a)
+        self.assertEqual(self.due_at(180)["surfaced"], [a])
+        self.assertIn("It was due Tue Dec 1, 3:00 AM CET, and it is still open; I reminded Pro Dev at Tue Dec 1, "
+                      "2:00 AM CET.", self.asked[0])
 
     def test_a_row_the_holder_closes_within_the_grace_is_never_asked_about(self):
         a = self.late_row()
@@ -429,6 +448,7 @@ class OverdueGrace(_Clocked):
         a = self.add(HOLD, "--deadline", T0.isoformat())
         self.due_at(59)
         self.assertEqual(self.asked, [])
+        self.propose(a)
         self.assertEqual(self.due_at(60)["surfaced"], [a])
         self.assertIn("its trigger has not fired and Pro Dev has not been reminded", self.asked[0])
 
@@ -437,6 +457,7 @@ class OverdueGrace(_Clocked):
         inner = []
 
         def notify(rec, room):
+            store.mutate(self.ws, lambda rs: store.set_proposal(rs, a, "drop", FOUND, ""))
             inner.append(self.due_at(120)["surfaced"])
             return "sent"
         self.h.notify_holder = notify
@@ -445,13 +466,14 @@ class OverdueGrace(_Clocked):
         self.h.notify_holder = lambda rec, room: "uncertain"
         b = self.late_row()
         self.due_at(0)
+        self.propose(b)
         self.assertTrue(self.rec(b).get("notified_at_claim"))
         self.assertEqual(self.due_at(240)["surfaced"], [a])
         self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
         self.due_at(241)
         self.assertTrue(self.rec(b).get("notified_at_uncertain"))
         self.assertEqual(self.due_at(301)["surfaced"], [b])
-        self.assertIn("I tried to remind Pro Dev an hour or more ago, but it may not have reached them",
+        self.assertIn("I tried to remind Pro Dev at Tue Dec 1, 5:01 AM CET, but it may not have reached them",
                       self.asked[-1])
 
     def test_question_wording_and_unreadable_times(self):
@@ -488,8 +510,8 @@ class EarlyReminder(_Clocked):
         self.due_at(110)
         self.assertEqual(self.notified, [a])
         self.assertEqual(self.asked, [])
-        self.due_at(120)
-        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.due_at(120)["unproposed"], [])
+        self.assertEqual([r["id"] for r in self.due_at(180)["unproposed"]], [a])
 
     def test_the_lead_comes_from_the_hook_and_the_manifest(self):
         self.h.reminder_lead = lambda: 1800
@@ -556,14 +578,15 @@ class NoSummary(_Clocked):
     def test_an_overdue_row_without_a_summary_never_becomes_an_owner_card(self):
         a = self.private_late_row()
         self.due_at(0)
-        for minutes in (60, 120, 300):
-            self.due_at(minutes)
-        self.assertEqual(self.asked, [])
+        self.due_at(60)
         [told] = self.mentions(self.LEAD)
-        self.assertIn(a, told)
-        self.assertIn("summary", told)
+        self.assertIn(f"summary {a} --summary", told)
         self.assertNotIn("testers", told)
         self.assertNotIn("share it", told)
+        self.assertEqual(self.propose(a), 2, "nothing the owner may read")
+        for minutes in (120, 300):
+            self.due_at(minutes)
+        self.assertEqual(self.asked, [])
 
     def test_without_a_lead_it_is_reported_not_put_to_the_owner(self):
         self.h.lead_agent = lambda: ""
@@ -571,7 +594,8 @@ class NoSummary(_Clocked):
         self.due_at(0)
         out = self.due_at(60)
         self.assertEqual((self.asked, out["surfaced"]), ([], []))
-        self.assertTrue(any(a in e and "summary" in e for e in out["errors"]), out["errors"])
+        self.assertEqual([r["id"] for r in out["unproposed"]], [a])
+        self.assertIn(f"summary {a} --summary", commitments.unproposed_line(out["unproposed"][0]))
 
     def test_summary_refuses_an_unknown_row_and_a_bad_id(self):
         self.self_held()
@@ -588,6 +612,7 @@ class NoSummary(_Clocked):
         self.due_at(60)
         rc, _ = self.cli("summary", a, "--summary", "a shareable line")
         self.assertEqual((rc, self.rec(a)["summary"]), (0, "a shareable line"))
+        self.assertEqual(self.propose(a), 0)
         self.due_at(120)
         self.due_at(240)
         self.assertEqual(len(self.asked), 1)
@@ -595,7 +620,8 @@ class NoSummary(_Clocked):
 
 
 class LeadFirst(_Clocked):
-    """With COMMITMENTS_LEAD set, an overdue row goes to the holder's lead; the owner only after its window."""
+    """An overdue row goes to the holder's lead, and to every pass of the core; the owner hears of it only
+    with a proposal of somebody who looked."""
     LEAD = "@lead.agent:hs"
 
     def setUp(self):
@@ -609,48 +635,89 @@ class LeadFirst(_Clocked):
     def mentions(self, who):
         return [r[4] for r in self.runs if r[2:4] == ["mention", who]]
 
-    def test_the_lead_is_told_first_and_the_owner_once_after_the_window(self):
+    def test_the_owner_is_never_asked_without_a_proposal_and_the_lead_is_reminded_ever_later(self):
         a = self.late_row()
         self.due_at(0)
-        out = self.due_at(60)
-        self.assertEqual((out["lead_notified"], out["surfaced"], self.asked), ([a], [], []))
+        self.assertEqual(self.due_at(60)["lead_notified"], [a])
         [told] = self.mentions(self.LEAD)
         self.assertTrue(told.startswith("Pro Dev's commitment is past due: a shareable line. It was due "))
-        for part in ("You are its lead", f"drop {a}", f"escalate {a}", "take it over / reassign it",
-                     "If it is still open an hour from now, the owner is asked"):
+        for part in ("You are its lead. Look at its real state first.", f"done {a}", f"drop {a}", "take it over or reassign",
+                     f"propose {a} --option drop|wait|escalate --because", "The owner is not asked without that"):
             self.assertIn(part, told)
-        self.due_at(119)
-        self.assertEqual(self.asked, [])
-        self.assertEqual(self.due_at(120)["surfaced"], [a])
-        self.due_at(300)
-        self.assertEqual(len(self.asked), 1)
-        self.assertEqual(len(self.mentions(self.LEAD)), 1)
-        self.assertIn("I told Team Lead, its lead, at Tue Dec 1, 2:00 AM CET, and it is still open.", self.asked[0])
+        when = [m for m in range(61, 60 * 24 * 8, 7) if self.due_at(m)["lead_notified"]]
+        hours = [round((b - x) / 60) for x, b in zip([60] + when, when)]
+        self.assertEqual(hours, [1, 2, 4, 8, 16, 24, 24, 24, 24, 24, 24])
+        out = self.due_at(60 * 24 * 8)
+        self.assertEqual((self.asked, [r["id"] for r in out["unproposed"]]), ([], [a]), "and every pass still lists it")
 
-    def test_a_holder_who_is_the_lead_goes_straight_to_the_owner(self):
+    def test_a_proposal_reaches_the_owner_once_with_what_was_found_first(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(self.propose(a, "wait", "The testers answer\n on Friday."), 0)
+        out = self.due_at(61)
+        self.assertEqual((out["surfaced"], out["unproposed"]), ([a], []))
+        self.due_at(600)
+        self.assertEqual((len(self.asked), len(self.mentions(self.LEAD))), (1, 1))
+        argv = self.card_of(-1)
+        self.assertEqual(argv[argv.index("--default") + 1], "Keep waiting")
+        self.assertEqual(argv[argv.index("--reason") + 1], "The testers answer on Friday.")
+        self.assertEqual([o.split("=")[0] for o in self.options_of(-1)], ["Keep waiting", "Drop it", "Escalate"])
+        self.assertEqual(self.propose(a), 2, "the owner has it already")
+
+    def test_the_card_the_owner_reads_opens_with_the_proposal(self):
+        """Through the real card builder: no "None proposed", and Approve says which choice it is."""
+        sys.path.insert(0, str(REPO / "skills" / "pending-questions" / "scripts"))
+        import pending_questions_ask as pqa
+        import pending_questions_store as pqs
+        a = self.late_row()
+        self.due_at(0)
+        self.propose(a)
+        self.due_at(60)
+        argv = self.card_of(-1)
+        options = [tuple(o.split("=", 1)) for o in self.options_of(-1)]
+        label, why = argv[argv.index("--default") + 1], argv[argv.index("--reason") + 1]
+        text = pqa.card_message(argv[2], None, label, why, options)
+        self.assertIn(f"Why Approve: {FOUND}", text)
+        self.assertEqual(pqa.card_choices(label, options)[0],
+                         ("Approve", "Drop it: close it; Pro Dev stops working on it"))
+        self.assertEqual([c for c, _ in pqa.card_choices(label, options)], ["Approve", "Keep waiting", "Escalate"])
+        page = pqs.row_body(argv[2], label, why, options, "sent")
+        self.assertNotIn("None proposed", page)
+        self.assertIn(f"Drop it — {FOUND}", page)
+
+    def test_a_holder_who_is_the_lead_is_the_cores_to_look_into(self):
         self.h.lead_agent = lambda: "@agent:hs"
         a = self.late_row()
         self.due_at(0)
-        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        out = self.due_at(60)
+        self.assertEqual((out["surfaced"], [r["id"] for r in out["unproposed"]]), ([], [a]))
         self.assertEqual(self.mentions("@agent:hs"), [])
-        self.assertNotIn("its lead", self.asked[0])
+        self.propose(a)
+        self.assertEqual(self.due_at(61)["surfaced"], [a])
 
-    def test_no_lead_configured_keeps_the_old_flow(self):
+    def test_with_no_lead_the_core_looks_and_the_owner_is_asked_with_what_it_found(self):
         self.h.lead_agent = lambda: ""
         a = self.late_row()
-        self.due_at(0)
-        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        for minutes in (0, 60, 5000):
+            out = self.due_at(minutes)
+        self.assertEqual((self.asked, [r["id"] for r in out["unproposed"]]), ([], [a]))
+        self.propose(a)
+        self.assertEqual(self.due_at(5001)["surfaced"], [a])
         self.assertEqual(self.mentions(self.LEAD), [])
         self.assertEqual(commitments._lead_mxid(), "")
         with mock.patch("skill_config.config_value", return_value=" @x:hs "):
             self.assertEqual(commitments._lead_mxid(), "@x:hs")
         self.assertEqual(commitments._lead_window_sec(), 3600)
 
-    def test_an_unreachable_room_goes_straight_to_the_owner(self):
+    def test_an_unreachable_room_leaves_the_row_listed_and_a_proposal_still_reaches_the_owner(self):
         self.h.room = FakeRoom(up=False)
         a = self.late_row()
         self.due_at(0)
-        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        out = self.due_at(60)
+        self.assertEqual((out["surfaced"], [r["id"] for r in out["unproposed"]]), ([], [a]))
+        self.propose(a)
+        self.assertEqual(self.due_at(61)["surfaced"], [a])
 
     def test_this_agent_as_lead_is_told_in_its_own_output(self):
         a = self.late_row()
@@ -659,87 +726,104 @@ class LeadFirst(_Clocked):
             self.clock[0] = T0 + timedelta(minutes=60)
             with mock.patch.object(triggers, "_run", self.fake_run):
                 rc, out = self.cli("due", h=self.h)
-        self.assertIn(f"Commitment {a} is overdue and this agent is its holder's lead", out)
-        self.assertEqual(self.mentions(self.LEAD), [])
-        self.due_at(120)
-        self.assertEqual(len(self.asked), 1)
+            with mock.patch.object(triggers, "_run", self.fake_run):
+                _, again = self.cli("due", h=self.h)
+        for said in (out, again):
+            self.assertIn(f"NEEDS A PROPOSAL: Commitment {a}, held by Pro Dev, was due Mon Nov 30, 10:00 PM CET: "
+                          "a shareable line. Look at its real state first.", said)
+        self.assertEqual((self.mentions(self.LEAD), self.asked), ([], []))
 
-    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
-        self.h.notify_lead = lambda rec, room, lead: "not_sent"
+    def test_a_lead_notice_that_was_not_sent_is_tried_again_and_never_handed_to_the_owner(self):
+        tries = []
+        self.h.notify_lead = lambda rec, room, lead: tries.append(1) or "not_sent"
         a = self.late_row()
-        self.due_at(0)
-        out = self.due_at(60)
-        self.assertEqual((out["lead_notified"], out["surfaced"]), ([], [a]))
-        self.assertIn("I could not reach Team Lead, its lead, about it.", self.asked[0])
-        self.assertFalse(self.rec(a).get("lead_notified_at"))
-        self.due_at(200)
-        self.assertEqual(len(self.asked), 1)
+        for minutes in (0, 60, 61):
+            out = self.due_at(minutes)
+        self.assertEqual((len(tries), out["lead_notified"], self.asked), (2, [], []))
+        self.assertTrue(self.rec(a)["lead_unreached_at"])
+        self.h.notify_lead = commitments._notify_lead
+        self.assertEqual(self.due_at(62)["lead_notified"], [a])
+        self.assertIsNone(self.rec(a)["lead_unreached_at"])
+        line = commitments.unproposed_line(self.due_at(63)["unproposed"][0])
+        self.assertIn("Team Lead, its lead, was told at Tue Dec 1, 2:02 AM CET.", line)
 
-    def test_lead_retry_and_owner_fallback_exclude_each_other_across_passes(self):
+    def test_overlapping_passes_tell_the_lead_and_ask_the_owner_once(self):
         tries, inner = [], []
 
-        def lead_fails(rec, room, who):
+        def tell(rec, room, who):
             tries.append(rec["id"])
-            inner.append(self.due_at(60))  # an overlapping pass while the lead send is in flight
-            return "not_sent"
-        self.h.notify_lead = lead_fails
+            inner.append(self.due_at(60))
+            return "sent"
         real_surface = self.h.surface_owner
 
         def surface(rec, room):
-            inner.append(self.due_at(60))  # an overlapping pass while the owner fallback is in flight
+            inner.append(self.due_at(61))
             return real_surface(rec, room)
-        self.h.surface_owner = surface
+        self.h.notify_lead, self.h.surface_owner = tell, surface
         a = self.late_row()
         self.due_at(0)
         self.due_at(60)
-        self.assertEqual(tries, [a])
+        self.propose(a)
+        self.due_at(61)
         self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], []), ([], [])])
-        self.assertEqual(len(self.asked), 1)
-        self.assertTrue(self.rec(a)["lead_unreached_at"])
-        self.due_at(120)
-        self.due_at(240)
         self.assertEqual((tries, len(self.asked)), ([a], 1))
 
-    def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
-        tries = []
-        self.h.notify_lead = lambda rec, room, who: tries.append(rec["id"]) or "not_sent"
+    def test_a_question_that_was_not_sent_is_asked_again_without_telling_the_lead(self):
         self.h.surface_owner = lambda rec, room: "not_sent"
         a = self.late_row()
         self.due_at(0)
+        self.propose(a)
         self.due_at(60)
         self.h.surface_owner = commitments._surface_owner
         self.assertEqual(self.due_at(61)["surfaced"], [a])
-        self.due_at(200)
-        self.assertEqual((tries, len(self.asked)), ([a], 1))
+        self.due_at(500)
+        self.assertEqual((self.mentions(self.LEAD), len(self.asked)), ([], 1))
 
-    def test_an_uncertain_lead_notice_reaches_the_owner_after_its_lease_and_the_window(self):
-        self.h.notify_lead = lambda rec, room, lead: "uncertain"
+    def test_an_uncertain_lead_notice_counts_as_one_and_the_next_comes_after_the_wait(self):
+        tries = []
+        self.h.notify_lead = lambda rec, room, lead: tries.append(1) or "uncertain"
         a = self.late_row()
         self.due_at(0)
         self.due_at(60)
-        self.assertEqual(self.asked, [])
         self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
         self.due_at(80)
-        self.assertTrue(self.rec(a)["lead_notified_at_uncertain"])
+        self.assertEqual((self.rec(a)["lead_notified_at_uncertain"], self.rec(a)["lead_rounds"]), (True, 1))
         self.due_at(139)
-        self.assertEqual(self.asked, [])
-        self.assertEqual(self.due_at(140)["surfaced"], [a])
-        self.assertIn("I tried to tell Team Lead, its lead, at Tue Dec 1, 2:20 AM CET, but it may not have "
-                      "reached them, and it is still open.", self.asked[0])
+        self.assertEqual(len(tries), 1)
+        self.due_at(140)
+        self.assertEqual((len(tries), self.asked), (2, []))
 
-    def test_a_lead_escalation_brings_the_owner_in_once_through_the_escalation(self):
+    def test_after_an_escalation_too_the_owner_is_asked_only_with_a_proposal_made_since(self):
         a = self.late_row()
         self.due_at(0)
+        self.propose(a, "escalate")
         self.due_at(60)
-        self.clock[0] = T0 + timedelta(minutes=70)
-        with mock.patch.object(triggers, "_run", self.fake_run):
-            self.cli("escalate", a, h=self.h)
-        self.due_at(99)
-        self.assertEqual(self.asked, [])
-        self.due_at(100)
-        self.due_at(400)
-        self.assertEqual(len(self.asked), 1)
-        self.assertIn("Team Lead was asked to find a solution", self.asked[0])
+        self.assertEqual(self.escalate(a)[0], 0)
+        self.assertEqual(self.due_at(89)["unproposed"], [])
+        out = self.due_at(90)
+        self.assertEqual((len(self.asked), [r["id"] for r in out["unproposed"]]), (1, [a]), "the old one was answered")
+        self.assertEqual(self.propose(a, "escalate"), 2, "it is escalated already")
+        self.assertNotIn("escalate --because", commitments.unproposed_line(out["unproposed"][0]))
+        self.assertEqual(self.propose(a, "drop"), 0)
+        self.assertEqual(self.due_at(91)["surfaced"], [a])
+        self.due_at(900)
+        self.assertEqual(len(self.asked), 2)
+        self.assertIn("Team Lead was asked to find a solution", self.asked[1])
+
+    def test_a_proposal_that_cannot_be_put_to_the_owner_is_refused(self):
+        early = self.add(HOLD, "--deadline", (T0 + timedelta(hours=9)).isoformat())
+        none = self.add(HOLD)
+        a = self.late_row()
+        for cid in (early, none, "cm-00000000", "not-an-id"):
+            self.assertEqual(self.propose(cid), 2, cid)
+        for because in (" \n ", "x" * 201):
+            self.assertEqual(self.propose(a, because=because), 2)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.cli("propose", "--option", "drop", "--because", "x")[0], 2)
+        self.cli("done", a)
+        self.assertEqual(self.propose(a), 2)
+        with self.assertRaises(store.StoreError):
+            store.set_proposal([], a, "drop", "x", "")
 
     def escalate(self, cid):
         with mock.patch.object(triggers, "_run", self.fake_run):
@@ -747,8 +831,10 @@ class LeadFirst(_Clocked):
 
     def test_escalate_asks_the_lead_to_find_a_solution_then_the_owner_once_more(self):
         a = self.late_row()
-        for minute in (0, 60, 120):
-            self.due_at(minute)
+        self.due_at(0)
+        self.due_at(60)
+        self.propose(a)
+        self.due_at(120)
         self.assertEqual(self.options_of(-1)[-1], "Escalate=Ask Team Lead to find a solution")
         self.clock[0] = T0 + timedelta(minutes=120)
         self.assertEqual(self.escalate(a)[0], 0)
@@ -758,13 +844,15 @@ class LeadFirst(_Clocked):
         self.assertIn("Push Pro Dev, reassign it, take it over, or drop it with a reason", ask)
         self.assertEqual(self.mentions("@agent:hs"), [])
         self.assertEqual(self.rec(a)["escalated_to"], self.LEAD)
+        self.clock[0] += timedelta(minutes=1)
+        self.propose(a)
         self.due_at(149)
         self.assertEqual(len(self.asked), 1)
         self.due_at(150)
         self.due_at(400)
         self.assertEqual(len(self.asked), 2)
         self.assertIn("Team Lead was asked to find a solution for Pro Dev's commitment: a shareable line. It "
-                      "was due Mon Nov 30, 10:00 PM CET, and it is still open 30 minutes after I asked.",
+                      "was due Mon Nov 30, 10:00 PM CET. I asked at Tue Dec 1, 3:00 AM CET, and it is still open.",
                       self.asked[1])
         self.assertEqual([o.split("=")[0] for o in self.options_of(-1)], ["Drop it", "Keep waiting"])
 
@@ -772,8 +860,9 @@ class LeadFirst(_Clocked):
         sends = []
         self.h.escalate_lead = lambda rec, room, lead: sends.append(lead) or "uncertain"
         a = self.late_row()
-        for minute in (0, 60, 120):
-            self.due_at(minute)
+        self.due_at(0)
+        self.propose(a)
+        self.due_at(120)
         self.assertEqual(len(self.asked), 1)
         with redirect_stderr(io.StringIO()):
             self.assertEqual(self.escalate(a)[0], 1)
@@ -784,22 +873,28 @@ class LeadFirst(_Clocked):
         out = self.due_at(210)
         self.assertIn(f"{a}: an earlier escalation may or may not have gone out; not repeated", out["errors"])
         self.assertEqual((self.rec(a)["escalated_to"], self.rec(a)["escalated_at_uncertain"]), (self.LEAD, True))
+        self.assertEqual(self.propose(a), 0)
         self.due_at(239)
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.due_at(240)["surfaced"], [a])
         self.due_at(500)
         self.assertEqual((sends, len(self.asked)), ([self.LEAD], 2))
         self.assertIn("Team Lead was asked to find a solution", self.asked[1])
-        self.assertIn("after I asked (the ask may not have reached them).", self.asked[1])
+        self.assertIn("I asked at Tue Dec 1, 4:30 AM CET (the ask may not have reached them), and it is still open.",
+                      self.asked[1])
+
+    def card_of(self, index):
+        return [r for r in self.runs if str(r[1]).endswith("ask-owner.py")][index]
 
     def options_of(self, index):
-        asks = [r for r in self.runs if str(r[1]).endswith("ask-owner.py")]
-        return [asks[index][i + 1] for i, x in enumerate(asks[index]) if x == "--option"]
+        argv = self.card_of(index)
+        return [argv[i + 1] for i, x in enumerate(argv) if x == "--option"]
 
     def test_with_no_separate_lead_escalate_pings_the_holder(self):
         self.h.lead_agent = lambda: "@agent:hs"
         a = self.late_row()
         self.due_at(0)
+        self.propose(a)
         self.due_at(60)
         self.assertEqual(self.options_of(-1)[-1], "Escalate=Ping Pro Dev again now, marked urgent")
         self.escalate(a)
@@ -811,6 +906,8 @@ class LeadFirst(_Clocked):
         a = self.late_row()
         self.due_at(0)
         self.due_at(60)
+        self.propose(a)
+        self.due_at(61)
         self.assertEqual(self.options_of(-1)[-1], "Escalate=Ping Pro Dev again now, marked urgent")
         self.escalate(a)
         self.assertEqual(len(self.mentions("@agent:hs")), 1)
@@ -829,6 +926,7 @@ class LeadFirst(_Clocked):
         self.clock[0] = T0 + timedelta(minutes=10)
         self.assertEqual(self.escalate(a)[0], 0)
         self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], [])])
+        self.propose(a)
         self.assertEqual(self.due_at(39)["surfaced"], [])
         self.assertEqual(self.due_at(40)["surfaced"], [a])
         self.assertEqual(self.due_at(61)["lead_notified"], [])
@@ -840,7 +938,8 @@ class OwnerQuestion(_Ws):
     """The overdue question reads like a person wrote it; ids stay in the card's context."""
     REC = {"id": "cm-0000abcd", "summary": "share the build with the three testers.",
            "holder": "@sky-lark.agent:s.space", "deadline": "2026-12-19T17:00:00+00:00",
-           "status": "due", "notified_at": "2026-12-19T16:00:00+00:00"}
+           "status": "due", "notified_at": "2026-12-19T16:00:00+00:00",
+           "proposal": {"option": "drop", "because": FOUND, "at": "2026-12-20T00:00:00+00:00"}}
 
     def ask(self, rec):
         calls = []
@@ -851,17 +950,25 @@ class OwnerQuestion(_Ws):
     def test_the_question_is_plain_and_passes_card_options(self):
         argv = self.ask(self.REC)
         self.assertEqual(argv[2], "Pro Dev's commitment is past due: share the build with the three testers. "
-                                  "It was due Sat Dec 19, 6:00 PM CET, and it is still open an hour or more "
-                                  "after I reminded Pro Dev.")
+                                  "It was due Sat Dec 19, 6:00 PM CET, and it is still open; I reminded "
+                                  "Pro Dev at Sat Dec 19, 5:00 PM CET.")
         for raw in ("cm-", "@", "s.space", "+00:00"):
             self.assertNotIn(raw, argv[2])
         context = argv[argv.index("--context") + 1]
-        self.assertIn("cm-0000abcd", context)
-        self.assertEqual(self.options(argv), ["Drop it=Close it; Pro Dev stops working on it",
+        self.assertIn("Commitment cm-0000abcd; holder ", context)
+        self.assertTrue(context.endswith("; proposed: Drop it."))
+        self.assertEqual(self.options(argv), ["Drop it=Drop it: close it; Pro Dev stops working on it",
                                               "Keep waiting=Leave it open",
                                               "Escalate=Ping Pro Dev again now, marked urgent"])
         self.assertIn("--unless-open", argv)
         self.assertEqual(argv[argv.index("--acts-on-answer") + 1], "self", "the click comes back to this loop")
+
+    def test_no_proposal_is_no_question(self):
+        for proposal in (None, {}, {"option": "drop", "at": "2026-12-20T00:00:00+00:00"}, "drop",
+                         {"option": "sell", "because": "x", "at": "2026-12-20T00:00:00+00:00"},
+                         {"option": "drop", "because": "x", "at": "garbled"}):
+            with mock.patch.object(triggers, "_run", side_effect=AssertionError):
+                self.assertEqual(commitments._surface_owner({**self.REC, "proposal": proposal}, None), commitments.NOT_SENT)
 
     @staticmethod
     def options(argv):
@@ -880,7 +987,7 @@ class OwnerQuestion(_Ws):
 
     def test_the_room_row_question_is_plain_too(self):
         argv = self.ask({"room_row": "r1", "holder": "@holder:example.invalid", "summary": "public summary",
-                         "deadline": "2026-12-19T17:00:00+00:00", "status": "open"})
+                         "deadline": "2026-12-19T17:00:00+00:00", "status": "open", "proposal": self.REC["proposal"]})
         self.assertEqual(argv[2], "Pro Dev's commitment in the shared Commitments table is past due: public "
                                   "summary. It was due Sat Dec 19, 6:00 PM CET, and its trigger has not fired "
                                   "and Pro Dev has not been reminded.")
@@ -903,6 +1010,7 @@ class OwnerQuestion(_Ws):
         long = self.ask({**self.REC, "summary": "word " * 100})[2]
         self.assertIn("…", long)
         self.assertEqual(commitments.local_when("garbled"), "garbled")
+        self.assertEqual(commitments._waited({"notified_at": "t", "notified_at_local": True}, "H"), "it is still open")
         with mock.patch("local_task_protocol.host_zone_name", return_value=None):
             self.assertRegex(commitments.local_when(self.REC["deadline"]), r"^Sat Dec 19, \d+:00 [AP]M")
 
@@ -917,6 +1025,7 @@ class Escalate(_Clocked):
     def test_escalate_then_one_more_question_after_the_wait(self):
         a = self.late_row()
         self.due_at(0)
+        self.propose(a)
         self.due_at(60)
         self.assertEqual(len(self.asked), 1)
         rc, out = self.escalate(a)
@@ -930,6 +1039,7 @@ class Escalate(_Clocked):
         sent = len(self.runs)
         self.assertEqual(self.escalate(a)[0], 1)
         self.assertEqual(len(self.runs), sent)
+        self.propose(a)
         self.due_at(89)
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.due_at(90)["surfaced"], [a])
@@ -937,7 +1047,7 @@ class Escalate(_Clocked):
         self.assertEqual(len(self.asked), 2)
         self.assertIn("Pro Dev has not answered the escalation about their commitment: a shareable line.",
                       self.asked[1])
-        self.assertIn("still open 30 minutes after I escalated it", self.asked[1])
+        self.assertIn("I escalated it at Tue Dec 1, 2:00 AM CET, and it is still open.", self.asked[1])
         options = [self.runs[-1][i + 1] for i, x in enumerate(self.runs[-1]) if x == "--option"]
         self.assertEqual([o.split("=")[0] for o in options], ["Drop it", "Keep waiting"])
 
@@ -996,6 +1106,14 @@ class OnClick(_Clocked):
         self.assertIn("URGENT", self.runs[-1][4])
         self.assertEqual(self.click("Escalate", self.context_of(c))[0], 2)
 
+    def test_approve_does_what_the_card_proposed_even_if_the_row_says_otherwise_by_now(self):
+        for option, want in (("drop", "dropped"), ("wait", "left open; nothing sent"), ("escalate", "escalated")):
+            a = self.late_row()
+            self.propose(a, option)
+            context = self.context_of(a)
+            self.propose(a, "drop" if option == "wait" else "wait")
+            self.assertEqual(self.click("Approve", context), (0, f"{a}: {want}\n"))
+
     def test_a_room_row_drop_without_a_shared_room_stays_pending(self):
         rc, out = self.click("Drop it", "Commitments table row r1; holder @h:hs.")
         self.assertEqual(rc, 3)
@@ -1004,10 +1122,11 @@ class OnClick(_Clocked):
     def test_bad_clicks_are_refused(self):
         a = self.late_row()
         self.assertEqual(self.click("Drop it", "no id here")[0], 2)
+        self.assertEqual(self.click("Approve", self.context_of(a))[0], 2, "nothing was proposed there")
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.click("Approve", self.context_of(a))
+            self.click("Yes", self.context_of(a))
         with self.assertRaises(ValueError):
-            commitments.on_click(self.ws, self.h, "Approve", self.context_of(a))
+            commitments.on_click(self.ws, self.h, "Yes", self.context_of(a))
 
 
 class Privacy(_Ws):
@@ -1441,7 +1560,8 @@ class Paths(_Ws):
         self.assertTrue(any("rows held locally" in e for e in out["errors"]))
 
     def test_default_senders(self):
-        rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "deadline": "2027-01-01T00:00:00+00:00"}
+        rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "deadline": "2027-01-01T00:00:00+00:00",
+               "proposal": PROPOSAL}
         self.assertEqual(commitments._notify_holder(rec, None), commitments.NOT_SENT)
         for reply, want in (((0, '{"ok": true}'), commitments.SENT), ((0, '{"ok": false, "state": "held"}'), commitments.SENT),
                             ((0, '{"ok": false}'), commitments.NOT_SENT), ((1, '{"ok": false}'), commitments.UNCERTAIN),
