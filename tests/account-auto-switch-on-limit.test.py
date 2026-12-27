@@ -27,6 +27,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -87,7 +88,7 @@ class Base(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(td.name) / "claude"
         self.cfg.mkdir()
-        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         self.expected, self.moving, self.refused, self.broken, self.switches, self.moves, self.slow = [], {}, set(), set(), [], [], 0.0
@@ -148,6 +149,35 @@ class Policy(Base):
         self.assertEqual(self.lines(), [f"[dm-only]\n{label('A')} hit its usage limit (resets {when}), "
                                         f"so I switched to {label('B')}.\n"])
 
+    def test_the_line_says_when_a_worker_keeps_the_core_from_going_back(self):
+        self.save("A", "B")
+        beside = self.cfg.with_name(self.cfg.name + "-workers")
+        for wid, which in (("1" * 32, "A"), ("2" * 32, "B")):
+            (beside / wid).mkdir(parents=True)
+            (beside / wid / ".claude.json").write_text(json.dumps({"oauthAccount": account(which)}))
+        named = lambda accounts, folder: (signins.current_key(folder), True)  # noqa: E731 - no Keychain here
+        with mock.patch.object(signins, "_key_known", named):
+            self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
+        self.assertTrue(self.lines()[0].endswith(
+            f"so I switched to {label('B')}. Worker 11111111 is still on {label('A')}, so I can't go back to it until "
+            "that worker leaves it.\n"), self.lines())
+
+    def test_the_line_says_when_the_way_back_is_not_known(self):
+        self.save("A", "B")
+        beside = self.cfg.with_name(self.cfg.name + "-workers") / ("1" * 32)
+        beside.mkdir(parents=True)
+        with mock.patch.object(signins, "_key_known", lambda accounts, folder: ("", False)):
+            self.assertEqual(self.run_limit()["status"], ls.SWITCHED)
+        self.assertTrue(self.lines()[0].endswith(
+            f"so I switched to {label('B')}. {signins.STAYS_UNREAD.format(label=label('A'))}\n"), self.lines())
+
+    def test_the_line_says_when_the_sign_in_left_was_not_saved(self):
+        said = signins.LEFT_UNSAVED.format(label=label("A"))
+        words = f"Switched to {label('B')}. {said} Sessions follow on their next request."
+        self.assertEqual(signins.said_left_unsaved(words), said)
+        self.assertEqual(signins.said_left_unsaved("Switched. Sessions follow on their next request."), "")
+        self.assertTrue(ls.owner_line("A", "", "B", [], said).endswith(f"so I switched to B. {said}"))
+
     def test_a_saved_sign_in_the_token_service_refuses_is_skipped_and_named(self):
         self.save("A", "B", "C")           # B used most recently, so it is tried first
         self.refused = {key("B")}
@@ -174,6 +204,18 @@ class Policy(Base):
                                 (False, signins.UNCHECKED.format(label="B", why="x"), True),
                                 (False, "Couldn't switch: the sign-in could not be written.", False), (True, "", False)):
             self.assertEqual(signins.left_unchanged(ok, words), same)
+
+    def test_a_keychain_that_does_not_answer_is_not_asked_for_every_account(self):
+        self.save("A", "B", "C")
+        tried = []
+
+        def locked(ws, cdir, k, expect="", **_kw):
+            tried.append(k)
+            return False, f"Couldn't switch to it: its saved sign-in could not be read. Nothing changed. {signins.MAY_BE_LOCKED}"
+        with mock.patch.object(self, "switch", locked):
+            self.assertEqual(self.run_limit()["status"], ls.NONE)
+        self.assertEqual((len(tried), self.on(), self.lines()), (1, key("A"), []))
+        self.assertEqual(self.run_limit(now=T0 + 5)["status"], ls.SWITCHED, "unlocked: the next limit tries again")
 
     def test_a_sign_in_that_changes_under_the_switch_tries_no_other_account(self):
         self.save("A", "B", "C", "D")

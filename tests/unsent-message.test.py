@@ -90,6 +90,7 @@ import unsent_message as um  # noqa: E402
 
 sb, tb, db = load("slack-bridge"), load("telegram-bridge"), load("discord-bridge")
 import slack_result_delivery as srd  # noqa: E402
+from policy.egress import account_identity  # noqa: E402
 
 BACKEND = srd.DesignAClaimBackend
 PARTLY, UNSURE = um.SAID[um.Fate.PARTLY], um.SAID[um.Fate.UNCONFIRMED]
@@ -137,6 +138,13 @@ def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
 
+REAL_FSYNC = os.fsync
+
+
+def no_flush(_fd):
+    """One function for every set-up, so that a case which sets up again can still tell that its own patch is gone."""
+
+
 class Stop(BaseException):
     """Ends a loop; not an Exception, so no handler takes it for a failure."""
 
@@ -158,6 +166,13 @@ class Base(unittest.TestCase):
         um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear(), pr._TO_GO.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
+        nobody = account_identity.Known((), ())     # what a hermetic run reads anyway, but it looks on every send
+        patches = [mock.patch.object(account_identity, "known", lambda *a, **k: nobody)]
+        if os.fsync is REAL_FSYNC:      # not over a case's own fault: several set up again while one is on
+            patches.append(mock.patch.object(os, "fsync", no_flush))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
             p = mock.patch("time." + name, fn)
             p.start()
@@ -270,6 +285,12 @@ class Base(unittest.TestCase):
             real(folder)
         with mock.patch.object(pr, "flush_folder", flush):
             yield
+
+    def assert_pauses(self, at):
+        """Six tries or more, at these times, none before the pause after the one before it was over."""
+        self.assertGreaterEqual(len(at), 6, "it is tried again")
+        early = [(n, b - a) for n, (a, b) in enumerate(zip(at, at[1:])) if b - a < min(2.0 ** n, um.PACE_MAX_S) - 0.001]
+        self.assertEqual(early, [], "(try, seconds until the next)")
 
     def said(self):
         return [what for _, _, what in self.chat]
@@ -892,6 +913,21 @@ class Chat:
                 at.clear()
             self.both("The answer", broken, check, limit + 1800)
 
+    def test_a_failed_message_is_not_tried_again_before_its_pause_is_over(self):
+        for error in (OFFLINE, self.refusal()):
+            at = []
+
+            def broken(kind, what, error=error, at=at):
+                if what != "The answer":
+                    return None
+                at.append(self.now)
+                return error
+
+            def check(own, at=at):
+                self.assert_pauses(at)
+                at.clear()
+            self.both("The answer", broken, check, 200)
+
     def setUp(self):
         super().setUp()
         self.start = self.now
@@ -1488,6 +1524,12 @@ class Discord(Base):
                         self.assertEqual((len(self.told()), self.told()[0].split("\n")[0], [k for k in self.kept() if "The answer" in k] != []),
                                          (1, "1 answer from a call is older than a day and wasn't sent; ask me for it." if old else um.given_up("discord"), True))
                         self.assertNotIn("The answer", self.said())
+
+    def test_a_failed_message_is_not_tried_again_before_its_pause_is_over_on_any_way(self):
+        for way in self.ROUTES:
+            for fails in ("refused", "offline"):
+                with self.subTest(way=way, fails=fails):
+                    self.assert_pauses(self.discord_tries(way, fails, 200, 60))
 
     def test_a_channel_that_may_have_it_is_not_followed_by_the_dm(self):
         """A message of its own for a channel: refused there it goes to the DM, as before; unclear there, it does not."""
@@ -2152,6 +2194,7 @@ class Rule(unittest.TestCase):
         `which` stand still or have ended: each waits for a word before it goes on, so that is certain."""
         racer = ("import os, sys, time\nsys.path[:0] = sys.argv[4:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
+                 "pr._LOCK_WAIT_S = None\n"  # the race is for the mark: however slow the disk, nobody gives up on the lock
                  "def word():\n    if sys.stdin.readline() == 'stand still\\n': time.sleep(600)\n"
                  "root, rounds, wait = Path(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\n"
                  "print('started', flush=True)\nword()\nprint('ready', flush=True)\nword()\n"

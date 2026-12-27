@@ -158,7 +158,7 @@ def _windows_api():
 
 def _windows_process_identity(pid: int) -> ProcessIdentity:
     unknown = ProcessIdentity(pid, OwnerState.UNKNOWN)
-    if not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or pid > 0xFFFFFFFF:
         return unknown
     try:
         api = _windows_api()
@@ -201,6 +201,14 @@ def process_identity(pid: int) -> ProcessIdentity:
     if linux is not None:
         return linux
     return _darwin_process_identity(pid)
+
+
+def pid_alive(pid: int) -> Optional[bool]:
+    """None when neither life nor death is confirmed."""
+    state = process_identity(pid).state
+    if state == OwnerState.UNKNOWN:
+        return None
+    return state == OwnerState.ALIVE
 
 
 def _darwin_process_identity(pid: int) -> ProcessIdentity:  # pragma: no cover - macOS-only; the Linux gate takes the /proc path

@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -42,6 +41,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Optional
+
+from file_lock import locked_file
 
 SCHEMA = 1
 SUBDIR = "core-block-signal"
@@ -198,9 +199,7 @@ def record_event(state_dir, socket: str, pane_id: str, pane_pid: int, payload: d
                  runtime: str, session: str, now: Optional[float] = None) -> Optional[Path]:
     """Apply one hook event to the pane's record under its lock; None when nothing changed."""
     path = record_path(state_dir, socket, pane_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(f"{path}.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked_file(Path(f"{path}.lock"), create_mode=0o666):
         current = read(state_dir, socket, pane_id)
         step = decide(current, payload, pane_pid)
         if step is None:

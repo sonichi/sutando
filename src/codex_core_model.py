@@ -144,7 +144,10 @@ def pending(state_dir) -> tuple:
 
 @contextlib.contextmanager
 def _locked(state_dir):
-    import fcntl
+    try:
+        import fcntl
+    except ModuleNotFoundError:
+        from file_lock import FLOCK as fcntl
     os.makedirs(state_dir, exist_ok=True)
     with open(Path(state_dir) / LOCK, "a") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)

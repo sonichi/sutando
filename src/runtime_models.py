@@ -112,7 +112,7 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
         else:
             (trailing if rows else leading).append(line.strip())
     footer = _FOOTER.get(runtime or "claude")
-    if (not rows or len(leading) > 2 or len(trailing) > 2
+    if (not rows or len(leading) > 2 or len([t for t in trailing if t != _MAX_NOTE and not _FAST_HINT.fullmatch(t)]) > 2
             or (footer is not None and not any(footer.search(t) for t in trailing))):
         return []
     seen, out = set(), []
@@ -163,10 +163,14 @@ _TITLE_WORDS = "Your pick is the default for new sessions. For other models, use
 _EFFORT = re.compile(r"(?:○ Low|◐ Medium|● High|◉ xHigh|◈ Max) effort(?: \(default\))? ←/→ to adjust"
                      rf"|○ Effort not supported for (?:{_FAMILIES}) \d+(?:\.\d+)*")
 _MAX_NOTE = "May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest tasks."
+#: Only a hint, under every row, on an account that may use fast mode. While it is on, which costs extra, other words stand there.
+_FAST_HINT = re.compile(rf"Use /fast to turn on fast mode \((?:{_FAMILIES}) \d+(?:\.\d+)*\)\.")
 _FOOT_LINE = re.compile(r"(?:↑/↓ to navigate · )?s to use this session only · [Ee]nter to save · [Ee]sc to cancel")
-_FOOT = re.compile(rf"(?:(?:{_EFFORT.pattern}) )?(?:(?<=adjust ){re.escape(_MAX_NOTE)} )?{_FOOT_LINE.pattern}")
+_FOOT = re.compile(rf"(?:(?:{_EFFORT.pattern}) )?(?:(?<=adjust ){re.escape(_MAX_NOTE)} )?(?:{_FAST_HINT.pattern} )?{_FOOT_LINE.pattern}")
 _FOOT_END = re.compile(r"\benter to (?:save|expand) · esc to cancel$", re.I)
-_MORE_FOOT = "Enter to expand · Esc to cancel"
+#: The foot while "More models" is marked. Enter would open that row, so it is never pressed.
+_MORE_LINE = re.compile(r"(?:↑/↓ to navigate · )?[Ee]nter to expand · [Ee]sc to cancel")
+_MORE_FOOT = re.compile(rf"(?:{_FAST_HINT.pattern} )?{_MORE_LINE.pattern}")
 MORE = "more"
 
 
@@ -255,9 +259,10 @@ def menu_frame(pane: Optional[str]) -> Optional[Dict]:
     if " ".join(over) not in ("", _TITLE_WORDS):
         odd = next((ln for ln in over if ln not in _TITLE_WORDS), " ".join(over))
     odd = odd or next((" ".join(t.split()) for t in rows.values() if not _known_row(t)), "")
-    foot_ok = " ".join(foot) == _MORE_FOOT if at == MORE else bool(_FOOT.fullmatch(" ".join(foot)))
+    foot_ok = bool((_MORE_FOOT if at == MORE else _FOOT).fullmatch(" ".join(foot)))
     if not odd and not foot_ok:
-        odd = next((ln for ln in foot if not (_EFFORT.fullmatch(ln) or _FOOT_LINE.fullmatch(ln) or ln == _MORE_FOOT or ln in _MAX_NOTE)), " ".join(foot) or "no foot")
+        known = (_EFFORT, _FAST_HINT, _FOOT_LINE, _MORE_LINE)
+        odd = next((ln for ln in foot if not (ln in _MAX_NOTE or any(p.fullmatch(ln) for p in known))), " ".join(foot) or "no foot")
     if not odd and (at is None or not (rows or more)):
         odd = "no marked row"
     return {"rows": rows, "more": more, "total": hidden["↑"] + len(rows) + more + hidden["↓"], "at": at, "unknown": odd,

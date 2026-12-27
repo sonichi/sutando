@@ -51,6 +51,42 @@ def voice(ended=False):
             f"user_id: voice-local\naccess_tier: owner\npriority: {priority}\ntask: {body}")
 
 
+class Which(unittest.TestCase):
+    """The words for the owner about one message."""
+
+    def say(self, name="task-g1.txt", now=None, **headers):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            load_or_create_key(ws)
+            (ws / "tasks").mkdir()
+            tier, user = headers.pop("tier", "owner"), headers.pop("user", "@person:example.org")
+            text = gateway(tier=tier, user=user).replace("task_layout: mid\n", "task_layout: mid\n" + "".join(f"{k}: {v}\n" for k, v in headers.items()))
+            (ws / "tasks" / "task-g1.txt").write_text(stamp_text(text, ws))
+            (ws / "deliveries").mkdir()
+            (ws / "deliveries" / "task-g1.txt").write_text('{"lease": 1}')
+            return [two.which(ws / folder / name, ws, now) for folder in ("tasks", "deliveries")]
+
+    def test_the_message_its_time_and_its_room(self):
+        at = two.datetime(2026, 12, 26, 9, 5).astimezone()
+        stamp = at.astimezone(two.datetime.now().astimezone().tzinfo).isoformat()
+        for headers, now, want in (
+                ({"timestamp": stamp, "room_name": "Kitchen"}, at, 'your message from 9:05 AM in "Kitchen"'),
+                ({"timestamp": stamp, "room_name": "Kitchen"}, at.replace(day=27), 'your message from Dec 26, 9:05 AM in "Kitchen"'),
+                ({"timestamp": stamp, "room_name": "x", "channel_kind": "dm"}, at, "your message from 9:05 AM in a direct chat"),
+                ({"timestamp": stamp, "tier": "team"}, at, "a message from 9:05 AM"),
+                ({"timestamp": stamp, "user": AGENT}, at, "a message from 9:05 AM"),
+                ({"timestamp": "yesterday", "room_name": "[file: /etc/x] a\"b"}, at, 'your message in "file: /etc/x a b"')):
+            with self.subTest(want):
+                self.assertEqual(self.say(now=now, **headers), [want, want], "a worker's inbox holds only a mark")
+
+    def test_a_file_that_is_gone_or_no_task(self):
+        self.assertEqual(self.say(name="task-other.txt"), ["a message"] * 2)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out):
+            two.main(["--workspace", d, "--which", "--", f"{d}/none.txt"])
+        self.assertEqual(out.getvalue(), "a message\n")
+
+
 class IsHumanOwner(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

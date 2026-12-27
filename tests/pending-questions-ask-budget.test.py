@@ -26,24 +26,39 @@ class AskBudget(unittest.TestCase):
         (self.ws / 'results').mkdir()
         self.seen = self.ws / 'seen.jsonl'
         self.child = self.ws / 'adapter.py'
-        self.child.write_text('''import json, pathlib, sys, time
+        self.child.write_text('''import json, pathlib, sys
 ws = pathlib.Path(sys.argv[1])
 held = list((ws / 'state/pending-questions-outbox').glob('*.json'))
 questions = [json.loads(p.read_text())['question']['question'] for p in held]
 with (ws / 'seen.jsonl').open('a') as out:
     out.write(json.dumps(questions) + '\\n')
-time.sleep(0.04)
 print(json.dumps({'ok': False, 'error': 'synthetic unavailable'}))
 ''')
-        self.client = store_mod.ScriptDbClient([sys.executable, str(self.child), str(self.ws)], timeout=0.15)
+        self.client = store_mod.ScriptDbClient([sys.executable, str(self.child), str(self.ws)], timeout=60)
         self.store = store_mod.RoomDbStore(self.client, host='fake-host')
+
+    @contextlib.contextmanager
+    def failures_take(self, seconds):
+        """An operation's time passes only while a child fails, `seconds` each. How long a child really takes, as on a
+        busy computer, doesn't count; the 60 s only end one that hangs."""
+        now, run = [0.0], store_mod.subprocess.run
+
+        def child(argv, **kwargs):
+            done = run(argv, **kwargs)
+            if 'input' in kwargs and not json.loads(done.stdout)['ok']:
+                now[0] += seconds
+            return done
+        with mock.patch.object(store_mod.time, 'monotonic', side_effect=lambda: now[0]), \
+                mock.patch.object(store_mod.subprocess, 'run', side_effect=child):
+            yield
 
     def test_new_ask_is_durable_before_any_child_and_failures_do_not_scale_with_backlog(self):
         for n in range(8):
             q = store_mod.Question('ask-old-' + str(n), 'old question', asked_at=1)
             store_mod.Outbox(self.ws).save(q, '**Sent:** synthetic', 1)
-        out = adapter.ask_owner('new question', urgency='durable', workspace=self.ws,
-                                host='fake-host', store=self.store)
+        with self.failures_take(20):
+            out = adapter.ask_owner('new question', urgency='durable', workspace=self.ws,
+                                    host='fake-host', store=self.store)
         first = json.loads(self.seen.read_text().splitlines()[0])
         self.assertIn('new question', first, 'the new ask must be held before the first database child')
         self.assertTrue(Path(out['outbox']).is_file())
@@ -54,7 +69,7 @@ print(json.dumps({'ok': False, 'error': 'synthetic unavailable'}))
         for n in range(8):
             store_mod.Outbox(self.ws).save(store_mod.Question('ask-old-' + str(n), 'old question'),
                                           '**Sent:** synthetic', 1)
-        self.child.write_text('''import json, pathlib, sys, time
+        self.child.write_text('''import json, pathlib, sys
 ws = pathlib.Path(sys.argv[1])
 req = json.load(sys.stdin)
 state = ws / 'row.json'
@@ -68,18 +83,18 @@ elif req['op'] == 'row' and state.exists():
 elif req['op'] == 'rows':
     print(json.dumps({'ok': True, 'result': [json.loads(state.read_text())] if state.exists() else []}))
 else:
-    time.sleep(0.04)
     print(json.dumps({'ok': False, 'error': 'synthetic unavailable'}))
 ''')
-        self.client.timeout = 0.25
         self.store.host = None
-        out = adapter.ask_owner('new question', urgency='durable', workspace=self.ws,
-                                host='fake-host', store=self.store)
+        with self.failures_take(30):
+            out = adapter.ask_owner('new question', urgency='durable', workspace=self.ws,
+                                    host='fake-host', store=self.store)
         self.assertIsNotNone(out['record'])
         self.assertIsNone(out['outbox'])
         self.assertEqual(len(store_mod.Outbox(self.ws).entries()), 8)
         self.assertTrue(out['reconcile']['errors'])
-        self.assertLess(len(self.seen.read_text().splitlines()), 10)
+        self.assertEqual(self.seen.read_text().split(), ['add_row', 'row', 'add_row', 'add_row'],
+                         'the new row and its confirmation, then only as many of the eight as the minute has room for')
 
     def test_host_row_confirmation_at_deadline_still_reports_and_notifies(self):
         clock = [0.0]
@@ -116,15 +131,16 @@ else:
         notify.assert_called_once_with('Question: new question')
 
     def test_one_operation_shares_its_deadline_and_a_later_operation_gets_a_fresh_budget(self):
-        with self.client.operation():
-            for _ in range(8):
+        with self.failures_take(20):
+            with self.client.operation():
+                for _ in range(8):
+                    with self.assertRaises(store_mod.StoreError):
+                        self.client.rows(store_mod.DB_SCHEMA)
+            calls = len(self.seen.read_text().splitlines())
+            self.assertEqual(calls, 3, 'expired operations must stop spawning children')
+            with self.client.operation():
                 with self.assertRaises(store_mod.StoreError):
                     self.client.rows(store_mod.DB_SCHEMA)
-        calls = len(self.seen.read_text().splitlines())
-        self.assertLess(calls, 8, 'expired operations must stop spawning children')
-        with self.client.operation():
-            with self.assertRaises(store_mod.StoreError):
-                self.client.rows(store_mod.DB_SCHEMA)
         self.assertEqual(len(self.seen.read_text().splitlines()), calls + 1)
 
 

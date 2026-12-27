@@ -195,6 +195,12 @@ _LOCK_POLL_S = 0.02
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        if __package__:
+            from .outbox import pid_alive
+        else:
+            from outbox import pid_alive
+        return pid_alive(pid) is not False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -204,6 +210,34 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+_released_windows_locks = set()
+
+
+def _journal_guard(lock: Path, timeout: float):
+    if __package__:
+        from .file_lock import locked_file
+    else:
+        from file_lock import locked_file
+    return locked_file(lock.with_name(lock.name + ".guard"), timeout=timeout)
+
+
+def _reclaim_windows_lock(lock: Path) -> bool:
+    # Serialize the comparison and removal with other contenders and normal release.
+    try:
+        with _journal_guard(lock, 0):
+            held = lock.read_text(encoding="utf-8").split()
+            if len(held) != 3 or not held[0].isascii() or not held[0].isdigit():
+                return False
+            pid, body = int(held[0]), " ".join(held)
+            if (pid == os.getpid() and body in _released_windows_locks) or not _pid_alive(pid):
+                _unlink_if_holding(lock, body)
+                _released_windows_locks.discard(body)
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def _take_journal_lock(state_dir: Path, wait_s: "float | None" = None) -> "tuple[Path, str] | None":
     """The proxy's journal lock: an O_EXCL file holding "<pid> <token> <start_ms>". A holder whose
     pid is dead is broken; a live or half-written one is waited on. None when the wait runs out."""
@@ -211,10 +245,26 @@ def _take_journal_lock(state_dir: Path, wait_s: "float | None" = None) -> "tuple
     lock.parent.mkdir(parents=True, exist_ok=True)
     body = f"{os.getpid()} {secrets.token_hex(8)} {int(time.time() * 1000)}"
     deadline = time.monotonic() + (JOURNAL_LOCK_WAIT_S if wait_s is None else wait_s)
+    retrying = False
     while True:
         try:
             fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as e:
+            if os.name != "nt" and isinstance(e, PermissionError):
+                raise
+            if os.name == "nt":  # PermissionError there: another process is just removing the lock
+                # Even a zero wait permits one immediate open after a reclaim.
+                if not retrying and _reclaim_windows_lock(lock):
+                    retrying = True
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                time.sleep(min(_LOCK_POLL_S, remaining))
+                if time.monotonic() >= deadline:
+                    return None
+                retrying = False
+                continue
             try:
                 held = lock.read_text().split()
             except FileNotFoundError:
@@ -244,6 +294,19 @@ def _unlink_if_holding(lock: Path, body: str) -> None:
 
 def _release_journal_lock(held: "tuple[Path, str] | None") -> None:
     if held is not None:
+        if os.name == "nt":
+            deadline = time.monotonic() + JOURNAL_LOCK_WAIT_S
+            while True:
+                try:
+                    with _journal_guard(held[0], 0):
+                        _unlink_if_holding(*held)
+                    return
+                except (PermissionError, TimeoutError):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _released_windows_locks.add(held[1])
+                        return
+                    time.sleep(min(_LOCK_POLL_S, remaining))
         _unlink_if_holding(*held)
 
 

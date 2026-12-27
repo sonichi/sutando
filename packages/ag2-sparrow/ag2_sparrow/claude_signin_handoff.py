@@ -44,6 +44,7 @@ NOT_A_CODE = "that does not look like a sign-in code; copy the whole code from t
 REFUSED_CODE = "Claude Code did not accept that code"
 NOT_FINISHED = "the sign-in did not finish in time"
 ENDED = "Claude Code's sign-in ended before it finished"
+NOT_HERE = "signing in this way is not available on Windows yet"
 SEAL_FILE = "seal"          # a card's private key for this sign-in's code (card_seal): gone when the sign-in ends
 
 END = object()              # what `give_checked`'s check returns to end the sign-in it looked at, under the same lock
@@ -56,6 +57,11 @@ NO_BROWSER = "/usr/bin/true"    # the sign-in opens no browser on this computer:
 
 class Refused(Exception):
     """Nothing was changed; the message is the one line for the caller."""
+
+
+def available() -> bool:
+    """Whether a sign-in can wait here at all: its code goes in through a FIFO, which Windows lacks."""
+    return hasattr(os, "mkfifo")
 
 
 def isolated_env(base, config_dir) -> dict:
@@ -135,6 +141,8 @@ def start(env: dict, state_dir, claude: str, login_args=(), popen=subprocess.Pop
 
 
 def _start(env, d, claude, login_args, popen, wait_s, sleep) -> str:
+    if not available():  # said before an earlier sign-in is ended
+        raise Refused(NOT_HERE)
     end(d)
     d.mkdir(parents=True, mode=0o700)
     os.mkfifo(str(d / "code"), 0o600)

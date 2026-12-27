@@ -70,6 +70,7 @@ _KNOWN_TOP_LEVEL_KEYS = {
     "skills",
     "notifications",
     "egress",
+    "launch",
 }
 
 # Blocks every consumer reads with `.get()`. A scalar here is what the schema's
@@ -86,6 +87,7 @@ _OBJECT_TOP_LEVEL_KEYS = {
     "skills",
     "notifications",
     "egress",
+    "launch",
 }
 
 _SUPPORTED_CORE_RUNTIMES = {"claude", "codex"}
@@ -666,6 +668,36 @@ def resolve_macos_notifications(repo_root: Optional[Path] = None) -> bool:
     return val is True
 
 
+_LAUNCH_ROUTES = ("powershell", "posix")
+# A Cygwin or MSYS Python names itself this way on a Windows host; it must give the native answer.
+_WINDOWS_PLATFORMS = ("win32", "cygwin", "msys")
+
+
+def resolve_launch_route(repo_root: Optional[Path] = None, platform: Optional[str] = None) -> str:
+    """Which launchers start Sutando on this host: ``powershell`` (src/*.ps1) or ``posix`` (src/*.sh).
+
+    macOS and Linux are always ``posix``. Windows, whichever Python answers (native, Cygwin or
+    MSYS), is ``powershell`` unless a host that embeds
+    the engine sets ``launch.windows_route: "posix"``; any other value, or a config that
+    cannot be read, keeps ``powershell`` so an existing Windows installation never changes route.
+    """
+    if (platform or sys.platform) not in _WINDOWS_PLATFORMS:
+        return "posix"
+    try:
+        val = (load_config(repo_root).get("launch") or {}).get("windows_route")
+    except Exception as exc:  # noqa: BLE001 - a launcher must get an answer, never a traceback
+        print(f"sutando config: cannot read launch.windows_route ({exc}); using powershell",
+              file=sys.stderr)
+        return "powershell"
+    if val is None:
+        return "powershell"
+    if val not in _LAUNCH_ROUTES:
+        print(f"sutando config: launch.windows_route must be one of {', '.join(_LAUNCH_ROUTES)}, "
+              f"got {val!r}; using powershell", file=sys.stderr)
+        return "powershell"
+    return val
+
+
 def resolve_dotenv(repo_root: Optional[Path] = None,
                    workspace: Optional[Path] = None) -> Path:
     """Resolve the `.env` path through the canonical 2-tier fallback.
@@ -758,7 +790,13 @@ def persist_desktop_runtime_selection(runtime: str, repo_root: Optional[Path] = 
 @contextlib.contextmanager
 def _json_file_lock(path: Path):
     """Exclusive flock on ``<path>.lock``, held across one read-merge-replace."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            from .file_lock import FLOCK as fcntl
+        except ImportError:
+            from file_lock import FLOCK as fcntl
     with open(path.with_name(path.name + ".lock"), "a") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         yield

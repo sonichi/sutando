@@ -1,0 +1,13 @@
+7 7
+\x1b[38;5;174m ▐\x1b[48;5;16m▛███▛█\x1b[39m\x1b[49m   \x1b[1mClaude\x1b[0m \x1b[1mCode\x1b[0m \x1b[38;5;248mv2.1.353\x1b[39m
+\x1b[38;5;174m▝▜\x1b[48;5;16m█████\x1b[49m█▀\x1b[39m  \x1b[38;5;248mOpus\x1b[39m \x1b[38;5;248m5.5\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mClaude\x1b[39m \x1b[38;5;248mMax\x1b[39m
+\x1b[38;5;174m ▝▝\x1b[39m   \x1b[38;5;174m▝▝\x1b[39m   \x1b[38;5;248m/…/demo
+
+\x1b[2m▎\x1b[0m \x1b[38;5;248mDebug\x1b[39m \x1b[38;5;248mmode\x1b[39m \x1b[38;5;248menabled\x1b[39m \x1b[38;5;248m·\x1b[39m \x1b[38;5;248mlogging\x1b[39m \x1b[38;5;248mto\x1b[39m \x1b[38;5;248m/…/demo
+
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ \x1b[38;5;153m/exit\x1b[7m\x1b[39m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;153m❯ /\x1b[1mexit\x1b[0m\x1b[38;5;153m                       \x1b[1mExit\x1b[0m\x1b[38;5;153m the CLI\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/context\x1b[39m                    \x1b[38;5;248mShow\x1b[39m \x1b[38;5;248mwhat\x1b[39m \x1b[38;5;248mfills\x1b[39m \x1b[38;5;248mthe\x1b[39m \x1b[38;5;248mcontext\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/usage-credits\x1b[39m              \x1b[38;5;248mConfigure\x1b[39m \x1b[38;5;248musage\x1b[39m \x1b[38;5;248mcredits\x1b[39m \x1b[38;5;248mor\x1b[39m \x1b[38;5;248mrequest\x1b[39m \x1b[38;5;248mthem\x1b[39m \x1b[38;5;248mfrom\x1b[39m \x1b[38;5;248myour\x1b[39m \x1b[38;5;248madmin\x1b[39m \x1b[38;5;248mwhen\x1b[39m \x1b[38;5;248myou\x1b[39m \x1b[38;5;248mhit\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mlimit\x1b[39m
