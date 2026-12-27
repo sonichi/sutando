@@ -42,8 +42,11 @@ _WITH_UNIT = re.compile(r"\d{3}(?=[块塊円圆圓枚册冊頁页箱杯瓶盒張
 # A turn that speaks of a code, of a part of one or of noting it down: no number in it is taken for an ordinary one.
 _OF_A_CODE = re.compile(r"[码碼位桁段密]|数字|數字|(?<!\d)[号號]|[验驗][证證]|認[証證]|认证|暗[証号號]|授[权權]|コード|ナンバー|ピン(?![クチト])"
                         r"|번호|자리|숫자|코드|비번|비밀|인증|핀(?!란드)|(?<![a-z])(?:pin|code|cvv|cvc|otp)(?![a-z])"
-                        r"|[前后後]面|剩下|[最末][后後尾]|结尾|結尾|[开開][头頭]|接下[来來]|[记記](?:一下|下|住|录|錄)"
-                        r"|最初|残り|続き|次は|つぎは|メモ|覚え|나머지|마지막|다음은|앞은|뒤는|메모|기억|적어", re.IGNORECASE)
+                        r"|[前后後背反正]面|裏|뒷면|앞면|刚才|剛才|さっき|방금|再[说說]|もう一度|다시|剩下|[最末][后後尾]|结尾|結尾|[开開][头頭]|接下[来來]|[记記](?:一下|下|住|录|錄)"
+                        r"|最初|残り|続き|次[はに]|つぎは|メモ|覚え|나머지|마지막|다음은|앞은|뒤는|메모|기억|적어", re.IGNORECASE)
+# What stands before a number that may be an answer: "is" or what marks a topic, or fewer than four letters since the
+# last comma or full stop. A request has said more by then.
+_ANSWERS = re.compile(r"(?:(?:^|[^\w\s])\s*(?:\w\s*){0,3}|[是为為成叫はがも]|から|[은는이가건게요고도])\s*$")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -64,14 +67,14 @@ def _only_talk(text: str, tokens: "list[str]") -> bool:
 
 def _too_long_a_number(word: str, turn: str) -> bool:
     """A number of three digits or more in `word`: no year, and not one such as 100元 when the whole turn is a long
-    sentence with no other such number that speaks of no secret and no code."""
+    sentence with no other such number that speaks of no secret and no code, and the number is no answer."""
     word, text = (re.sub(r"\d{4}[年년]", "年", t) for t in (word, turn))
     if not re.search(r"\d{3}", word):
         return False
     numbers = [n for n in _DIGITS.finditer(text) if re.search(r"\d{3}", n[0])]
-    letters = sum(c not in _NUMERALS for c in grammar._EAST_ASIAN.findall(text))
+    letters = sum(c.isalpha() and c not in _NUMERALS for c in grammar._EAST_ASIAN.findall(text))
     return not (len(numbers) == 1 and _WITH_UNIT.match(text, numbers[0].start())
-                and letters >= 10 and not grammar._SECRET_EAST_ASIAN.search(text) and not _OF_A_CODE.search(text))
+                and letters >= 10 and not _ANSWERS.search(text[:numbers[0].start()]) and not grammar._SECRET_EAST_ASIAN.search(text) and not _OF_A_CODE.search(text))
 
 
 def _odd(word: str, said: str = "") -> bool:
@@ -91,11 +94,10 @@ def _ordinary(word: str, said: str = "") -> bool:
     return bool(_LETTERS.fullmatch(word)) and _plain(word) and len(word) > 1
 
 
-def _on_its_own(tokens: "list[str]") -> bool:
+def _on_its_own(tokens: "list[str]", turn: str) -> bool:
     """A turn that is little but one odd word; Chinese or Japanese words beside it don't count."""
-    turn = " ".join(tokens)
-    said = [t for t in tokens if t.lower() not in _FILLERS and not (grammar._EAST_ASIAN.search(t) and _ordinary(t, turn))]
-    return len(said) <= 2 and any(_odd(t, turn) for t in said)
+    said = [t for t in tokens if t.lower() not in _FILLERS]
+    return sum(not grammar._EAST_ASIAN.search(t) for t in said) <= 2 and any(_odd(t, turn) for t in said)
 
 
 def _spelled(tokens: "list[str]") -> bool:
@@ -175,10 +177,11 @@ def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool
         if role != "user":
             waiting = LATER if waiting == REST else waiting  # a pause inside a value has no answer in it
         elif waiting in (REST, LATER):
-            tokens = _tokens(grammar._seen(text))
-            broken_off = tokens and not any(_ordinary(t, " ".join(tokens)) for t in tokens)
+            seen = grammar._seen(text)
+            tokens = _tokens(seen)
+            broken_off = tokens and not any(_ordinary(t, seen) for t in tokens)
             in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
-            hide = bool(waiting == REST and broken_off or _on_its_own(tokens) or in_pieces)
+            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces)
             left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
             waiting, spelled = (REST if hide else LATER) if left else None, hide and _spelled(tokens)
         elif waiting:

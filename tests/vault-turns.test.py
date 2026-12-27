@@ -203,11 +203,39 @@ class Parts(unittest.TestCase):
 
     def test_an_ordinary_number_stays_hidden_too_beside_such_a_word_and_shows_without_it(self):
         for much, plain in (("帮我订一个能坐100人的位子，明天下午", "帮我订一个能坐100人的地方，明天下午"), ("这一段时间我想存300元，你提醒我", "这几个星期我想存300元，你提醒我"),
-                            ("内緒で300円のコードを二本買ってください", "内緒で300円のケーブルを二本買ってください"), ("내일 100명 앉을 자리를 예약해 주세요", "내일 100명 앉을 식당을 예약해 주세요"),
+                            ("母には内緒で300円のコードを二本買ってください", "母には内緒で300円のケーブルを二本買ってください"),
+                            ("내일 저녁에 100명 앉을 자리를 예약해 주세요", "내일 저녁에 100명 앉을 식당을 예약해 주세요"),
                             ("帮我记一下明天要买100个杯子和蛋糕", "请你明天去买100个杯子和蛋糕，好吗")):
             for start in (["vault set KEY zqhunter2"], ["vault set KEY 48213"]):
                 self.assertEqual([vault_turns.clean_turns(turns([*start, text]))[1][-1] for text in (much, plain)], [True, False], (much, plain))
             self.assertFalse(vault_turns.clean_turns(turns([much]))[1][-1], "without a command nothing is hidden")
+
+    def test_a_number_that_may_be_an_answer_stays_hidden(self):
+        """By what stands before it: nothing or little since the last comma or full stop, or "is" or what marks a topic."""
+        said = {"zh": ("", "答案应该是", "我想把它改成", "我们就叫", "不对，是", "好的，", "没错。", "那就", "用", "上面写", "你听好", "这个", "大概", "纸上", "刚才说的那个", "卡片背面印", "我再说一遍"),
+                "ja": ("", "たぶん正しくは", "多分これが", "たしかそれも", "その裏から", "はい、", "えっと", "じゃあ", "紙に", "まず", "カードの裏に", "さっき言った", "もう一度言うと", "この手帳のここから", "この本を見て次に"),
+                "ko": ("", "아마 정답은 ", "제 생각에 그게 ", "아마 이건 ", "네, ", "음 ", "그럼 ", "종이에 ", "먼저 ", "카드 뒷면에 ", "제가 방금 말한 ", "다시 말하면 ", "제가 지금 확인해 보니까, ")}
+        after = {"zh": ("分店那边也会用到的", "本周之内都要用到的", "张先生也会用到这个"), "ja": ("人事部でも使いますので", "名古屋のほうで使います"), "ko": ("원장님도 쓰실 거예요 오늘", "장부에도 적혀 있어요 이미")}
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for between in ([], ["> 好的。"]):
+                for language, before in said.items():
+                    for text in (f"{b}482{a}" for b in before for a in after[language]):
+                        self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+                        self.assertFalse(vault_turns.clean_turns(turns([text]))[1][-1], "without a command nothing is hidden")
+
+    def test_such_a_number_does_not_let_a_value_beside_it_through(self):
+        for text in ("200人，请你帮我买一些东西回来ok book it zq12", "是100元，请你帮我买一些东西 100元的 then zq-9_x please", "。。。、、、我想存着这100元。。。、、、"):
+            self.assertTrue(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", text]))[1][-1], text)
+
+    def test_a_request_that_said_enough_before_its_number_shows(self):
+        """The price of the test above: the second list, requests too, stays hidden while the watch runs."""
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for text in ("请你明天去买100个杯子和蛋糕，好吗", "明天下午要来200人，请准备好午饭", "周末聚餐每人要交150元，别忘了告诉大家", "预算大概就800美元左右，帮我找酒店吧", "一共要订250张椅子，下周一送到公司",
+                         "明日の会議に100人来るので部屋を取ってください", "コピー用紙を500枚注文しておいてください", "来週までに200個の箱を用意してください", "엄마한테 500원 보내라고 알려 주세요 오늘",
+                         "이번 주에 300장 인쇄해야 하니까 알려 주세요", "book a table for 100 people tomorrow"):
+                self.assertFalse(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
+            for text in ("门票是120元，请帮我买两张明天的", "予算は800円ぐらいでお弁当を探してください", "友達に300円返すのを思い出させてください", "내일 100명 앉을 식당을 예약해 주세요"):
+                self.assertTrue(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
 
     def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
         for start in (["vault set KEY"], ["vault set KEY zqa1"]):
