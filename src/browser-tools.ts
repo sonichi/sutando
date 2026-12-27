@@ -330,10 +330,14 @@ export const closeTabTool: ToolDefinition = {
 // Susan's PR #919 review: regex strip is safer than `new URL()`-based
 // redaction since the failure path is often an unparseable URL.
 const redactQuery = (u: string): string => {
-	// split on the first '?' instead of /\?.*$/ — linear, no polynomial
+	// Cut at the first '?' or '#', then drop user:password@. Linear: no
 	// backtracking on inputs with many '?' (CodeQL js/polynomial-redos).
-	const i = u.indexOf('?');
-	return JSON.stringify(i === -1 ? u : u.slice(0, i + 1) + '…');
+	const i = u.search(/[?#]/);
+	const kept = i === -1 ? u : u.slice(0, i + 1) + '…';
+	const start = kept.indexOf('://') === -1 ? 0 : kept.indexOf('://') + 3;
+	const slash = kept.indexOf('/', start);
+	const at = kept.lastIndexOf('@', slash === -1 ? kept.length : slash);
+	return JSON.stringify(at < start ? kept : kept.slice(0, start) + '…@' + kept.slice(at + 1));
 };
 
 export const openUrlTool: ToolDefinition = {

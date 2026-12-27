@@ -69,6 +69,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
+import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -753,7 +754,7 @@ const mainAgent: MainAgent = {
 			const turns = ctx.getRecentTurns(2) as Array<{ role?: string; content?: string }>;
 			const lastAssistant = turns.filter(t => t?.role === 'assistant').pop();
 			const lastText = (lastAssistant?.content || '').trim();
-			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length} "${lastText.slice(0, 50)}"`);
+			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length}`);
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
@@ -1151,7 +1152,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 					}),
 					divergenceCorrection: VOICE_DIVERGENCE_CORRECTION,
 					onTranscriptionDivergence: (live: string, shadow: string, turnId?: number) => {
-						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live="${live}" shadow="${shadow}"`);
+						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live=${textSize(live)} shadow=${textSize(shadow)}`);
 					},
 				}
 			: {}),
@@ -1484,7 +1485,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				tm.flush = () => { try { reset(); } catch {} origFlush(); };
 			},
 			onBlocked: (buffered) =>
-				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${buffered.slice(0, 120)}`),
+				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${textSize(buffered)}`),
 			log: (m) => console.log(`${ts()} ${m}`),
 		});
 	})();
@@ -1557,7 +1558,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
 				const said = cleaned[n];
-				console.log(`${ts()}   [${item.role}] ${said}`);
+				console.log(`${ts()}   [${item.role}] ${textSize(said)}${said.startsWith('[System:') ? ' (system message)' : ''}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
 				// the voice-table row ConversationLogStore writes
@@ -1814,7 +1815,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			console.log(`${ts()} [CallResult] Queueing call result for the conversation`);
 			// Same queue as task results, so a call that lands with them is spoken in turn, not over them.
 			durable.enqueue({ text: `[System: The phone call just completed. Tell the user this result naturally.]\n\nCall transcript:\n${transcript}`, framed: true });
-		} catch (err) { console.error(`${ts()} [CallResult] Error:`, err); }
+		} catch (err) {
+			// Only its name: a JSON error quotes the file, which holds the call's transcript.
+			console.error(`${ts()} [CallResult] Error: ${(err as Error)?.name ?? 'unknown'}`);
+		}
 	}, 2000);
 
 	// L2 initialized (Step 12): tools are loaded, the VoiceSession is
