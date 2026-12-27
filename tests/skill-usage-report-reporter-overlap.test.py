@@ -35,6 +35,7 @@ REPO = Path(__file__).resolve().parents[1]
 SKILL = REPO / "skills" / "skill-usage-report"
 sys.path.insert(0, str(SKILL))
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 from usage_lock import claim_lock, lock_path, reporter_run_lock, run_lock_path  # noqa: E402
 
 

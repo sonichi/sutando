@@ -15,6 +15,7 @@ from pathlib import Path
 
 REPO = Path(__file__).parent.parent
 sys.path.insert(0, str(REPO / "src"))
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 import quota_projection as qp  # noqa: E402
 
 SPAN5 = qp.WINDOW_SPANS["5h"]

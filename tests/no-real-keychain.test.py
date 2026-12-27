@@ -45,8 +45,11 @@ def missing_guard(source, names):
     tree = ast.parse(source)
     said = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     said |= {f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module for a in n.names}
-    said |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and " " not in n.value}
-    word = re.compile(rf"(?<![\w-])(?:{'|'.join(map(re.escape, sorted(names)))})(?![\w-])")
+    prose = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+    for text in (n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in prose):
+        # A command line in one string: only its files count, so that a sentence about a module does not.
+        said |= {text} if len(text.split()) == 1 else {w.strip("'\"`,;()") for w in text.split() if "/" in w and w.strip("'\"`,;()").endswith(".py")}
+    word = re.compile(rf"(?<![\w-])(?:{'|'.join(map(re.escape, sorted(names)))})(?![\w-])|^/usr/bin/security$")
     named = sorted(s for s in said if word.search(s))
     if not named:
         return None

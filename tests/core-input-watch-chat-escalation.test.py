@@ -26,6 +26,7 @@ spec = u.spec_from_file_location("ciw", SRC / "core-input-watch.py")
 M = u.module_from_spec(spec)
 spec.loader.exec_module(M)
 
+import _helpers  # noqa: E402,F401 - no test reaches the real Keychain
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
 from hitl.schema import STATUS_RESOLVED  # noqa: E402
 
