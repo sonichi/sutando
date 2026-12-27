@@ -141,6 +141,7 @@ def _windows_checks(arch, results: Path, old: float) -> None:
             check("even the first candidate stays", all(p.exists() for p in candidates))
             check("the refusal is reported", "cannot verify open writers" in err.getvalue())
 
+    _windows_move_calls(arch, results, refusal)
     if sys.platform != "win32":
         return
     import _winapi
@@ -156,6 +157,119 @@ def _windows_checks(arch, results: Path, old: float) -> None:
         _winapi.CloseHandle(handle)
     check("the same file moves after close", arch.sweep(results) == 0 and not shared.exists()
           and any(results.glob("archive-*/shared-writer.txt")))
+    _windows_races(arch, old)
+
+
+def _windows_move_calls(arch, results: Path, refusal) -> None:
+    """The Windows calls themselves, with stand-ins, so every system checks them."""
+    path, target = results / "from.txt", results / "to.txt"
+    seen = Mock(st_size=4, st_mtime_ns=7)
+    win, crt, api = Mock(GENERIC_READ=0x80000000), Mock(), Mock()
+    crt.open_osfhandle.return_value = 99
+    rename = api.return_value.SetFileInformationByHandle
+    with patch.dict(sys.modules, _winapi=win, msvcrt=crt), \
+            patch("ctypes.WinDLL", api, create=True), \
+            patch("ctypes.get_last_error", lambda: 183, create=True), \
+            patch("ctypes.WinError", lambda code: refusal(code), create=True), \
+            patch.object(arch.os, "fstat", return_value=seen), patch.object(arch.os, "close") as close:
+        def move(now=seen):
+            close.reset_mock()
+            return arch._windows_move(path, now, target)
+
+        win.CreateFile.return_value, rename.return_value = 17, 1
+        check("a file as listed is moved and its handle closed", move() is None and close.call_args.args == (99,))
+        check("the handle may rename and shares nothing", win.CreateFile.call_args.args[1:] ==
+              (0x80010000, 0, 0, win.OPEN_EXISTING, 0, 0))
+        rename.reset_mock()
+        check("a changed size or time keeps the file",
+              move(Mock(st_size=5, st_mtime_ns=7)) == move(Mock(st_size=4, st_mtime_ns=8))
+              == "changed since the listing" and not rename.called and close.called)
+        rename.return_value = 0
+        for name, setup, code in (("a refused rename", None, 183), ("an unclear refusal", refusal(5), 5)):
+            win.CreateFile.side_effect = setup
+            try:
+                raised = move()
+            except OSError as exc:
+                raised = exc.winerror
+            check(f"{name} is an error", raised == code, str(raised))
+        win.CreateFile.side_effect = [refusal(32), refusal(33), refusal(2), refusal(3)]
+        check("open or missing files stay without an error",
+              [move() for _ in range(4)] == [arch.STILL_OPEN] * 2 + ["gone since the listing"] * 2)
+
+        queue = Path(tempfile.mkdtemp(prefix="archiver-move-"))
+        for name in ("a.txt", "b.txt"):
+            (queue / name).write_text("complete")
+            os.utime(queue / name, (1, 1))
+        out = io.StringIO()
+        with patch.object(sys, "platform", "win32"), patch.object(arch, "paths_held_open", return_value=set()), \
+                patch.object(arch, "_windows_move", side_effect=[arch.STILL_OPEN, None]) as moves, \
+                contextlib.redirect_stdout(out):
+            check("one open file does not stop the next", arch.sweep(queue) == 0 and moves.call_count == 2
+                  and "archived 1 stale" in out.getvalue() and "1 still-open" in out.getvalue(), out.getvalue())
+
+
+def _windows_races(arch, old: float) -> None:
+    """Real files: what another program does after the listing or during the move."""
+    import _winapi
+
+    queue = Path(tempfile.mkdtemp(prefix="archiver-race-"))
+
+    def stale(name, text="complete"):
+        path = queue / name
+        path.write_text(text)
+        os.utime(path, (old, old))
+        return path
+
+    def archived(name):
+        return [p.read_text() for p in queue.glob(f"archive-*/{name}")]
+
+    raced = stale("raced.txt")
+    real_fstat, refused = os.fstat, []
+
+    def fstat(fd):
+        seen = real_fstat(fd)
+        for act in (lambda: open(raced, "a"), lambda: raced.unlink(), lambda: raced.rename(queue / "taken.txt")):
+            try:
+                act()
+            except PermissionError:
+                refused.append(True)
+        return seen
+
+    with patch.object(arch.os, "fstat", fstat):
+        rc = arch.sweep(queue)
+    check("write, delete and rename are refused between check and move", rc == 0 and len(refused) == 3
+          and archived("raced.txt") == ["complete"], f"{rc} {refused} {archived('raced.txt')}")
+
+    changed, busy, gone, free = (stale(n) for n in ("changed.txt", "busy.txt", "gone.txt", "zfree.txt"))
+    handles = []
+
+    def after_listing(paths):
+        changed.write_text("complete, and more")
+        gone.unlink()
+        handles.append(_winapi.CreateFile(str(busy), _winapi.GENERIC_WRITE, 7, 0, _winapi.OPEN_EXISTING, 0, 0))
+        return set()
+
+    with patch.object(arch, "paths_held_open", after_listing):
+        rc = arch.sweep(queue)
+    _winapi.CloseHandle(handles[0])
+    check("changed, open and missing files stay and the rest moves", rc == 0
+          and changed.read_text() == "complete, and more" and busy.exists() and archived("zfree.txt") == ["complete"]
+          and not archived("changed.txt") and not archived("gone.txt"))
+
+    again = stale("zfree.txt", "a second answer")
+    with contextlib.redirect_stderr(io.StringIO()):
+        rc = arch.sweep(queue)
+    check("an archived file is never overwritten", rc == 1 and again.read_text() == "a second answer"
+          and archived("zfree.txt") == ["complete"])
+    check("a file left for later moves in the next sweep", archived("busy.txt") == ["complete"])
+
+    deep = queue / ("d" * 120) / ("e" * 120)
+    os.makedirs("\\\\?\\" + str(deep))
+    long_name = Path("\\\\?\\" + str(deep / "\u7ed3\u679c-\U0001f600.txt"))
+    long_name.write_text("complete")
+    os.utime(long_name, (old, old))
+    check("a long path and a name outside ASCII move too", arch.sweep(Path("\\\\?\\" + str(deep))) == 0
+          and not long_name.exists())
 
 
 def main() -> int:
