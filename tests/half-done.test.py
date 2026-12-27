@@ -109,6 +109,15 @@ class HalfDone(unittest.TestCase):
             self.do("started", seat="w1")
         self.assertEqual(self.which("task-2.txt", seat="w1"), ["task-2.txt"], "marked before anything else can fail")
 
+    def test_a_clean_up_that_fails_each_time_does_not_undo_the_start(self):
+        self.do("begin", "--", T)
+        self.open("task-new.txt")
+        with mock.patch.object(hd, "tidy", side_effect=OSError("no")):
+            for do in (("started",), ("cut", "--", "task-3.txt")):
+                self.do(*do)
+                self.assertEqual(self.rc, 0, "a 1 here would give every message the warning")
+            self.assertEqual(self.which(T, "task-new.txt", "task-3.txt"), [T, "task-3.txt"])
+
     def test_the_stop_hook_says_so_without_names_when_the_script_cannot_run(self):
         repo = self.ws / "repo"
         (repo / "src").mkdir(parents=True)
@@ -118,6 +127,7 @@ class HalfDone(unittest.TestCase):
         (repo / "src" / "half_done.py").unlink()
         said = self.hook(repo)
         self.assertLess(said.index("may have been cut off in the middle"), said.index("send the letter"))
+        self.assertIn(hd.line(["x"]).split(": ", 1)[1].split(". ")[0], said, "and asks for the same")
 
     def hook(self, repo=REPO):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",

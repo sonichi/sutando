@@ -37,7 +37,7 @@ GONE_S = 30 * 24 * 3600
 
 def line(names) -> str:
     """What goes with such tasks; the Mod's cutOffLine says the same."""
-    return (f"A turn on {', '.join(names)} was cut off in the middle: look at what is already done before you go on, and send or "
+    return (f"A turn on {', '.join(names)} was cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or "
             "post nothing a second time. If all of it is done, only write its result.")
 
 
@@ -93,6 +93,14 @@ def tidy(workspace: Path, now: "float | None" = None) -> None:
             path.unlink(missing_ok=True)
 
 
+def _tidy_if_it_can(workspace: Path) -> None:
+    """A clean-up that fails takes nothing back: what was to be written is written."""
+    try:
+        tidy(workspace)
+    except Exception as e:  # noqa: BLE001 - it runs again at the next write
+        print(f"half_done: old records stay for now: {e}", file=sys.stderr)
+
+
 def end(workspace: Path, names, by: str) -> None:
     for name in names:
         path = _path(workspace, name)
@@ -129,12 +137,12 @@ def main(argv=None) -> int:
         if a.do in ("begin", "cut"):
             for name in a.tasks:
                 _write(ws, name, by, a.do == "cut")
-            tidy(ws)
+            _tidy_if_it_can(ws)
         elif a.do == "end":
             end(ws, a.tasks, by)
         elif a.do == "started":
             started(ws, by)
-            tidy(ws)
+            _tidy_if_it_can(ws)
         else:
             found = which(ws, a.tasks, by)
             if found:
