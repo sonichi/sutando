@@ -182,6 +182,16 @@ export function cutOffNotice(times: number, since: number, worker: string, which
     + 'Part of it may be done. It stays open, and I take it up again when I next finish something else, so there is no need to ask again.'
 }
 
+/** The tasks that a tool call names by their file, by their ids. */
+export function tasksNamed(call: unknown): string[] {
+  return [...new Set([...JSON.stringify(call ?? '').matchAll(/(task-[A-Za-z0-9._~+@:-]{1,250}?)\.txt/g)].map((m) => m[1]))]
+}
+
+/** The tasks whose file a tool's result shows, by the header it begins with. */
+export function tasksShown(text: unknown): string[] {
+  return typeof text === 'string' ? [...new Set([...text.matchAll(/(?:^|\s)id: (task-[A-Za-z0-9._~+@:-]{1,250})(?=\s|$)/g)].map((m) => m[1]))] : []
+}
+
 /** One owner notice: its result name, fixed at the first try. */
 interface Notice {
   name: string | null
@@ -405,6 +415,8 @@ export class TaskWatch {
   // Open tasks not sent now, each looked at again by itself (lookAgain); and those it never got an answer for.
   private looking = new Set<string>()
   private asked = new Set<string>()
+  // The tasks this turn has begun with, not only been told of (begun).
+  private touched = new Set<string>()
   // What midTurn named in the running turn.
   private named: string[] = []
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
@@ -425,6 +437,7 @@ export class TaskWatch {
     this.turnRunning = true
     this.turnTools = 0
     this.named = []
+    this.touched.clear()
     this.turnText = text
     this.mainTurns++
     this.starts.push(text)
@@ -444,11 +457,11 @@ export class TaskWatch {
     const cut = took.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
     for (const n of took) {
       const broken = cut.includes(n) || how.reason === 'aborted' && this.turnTools > 0
-      if (broken || this.turnTools || this.half.has(n)) this.keep(broken ? 'cut' : 'end', [n])
-      if (broken) this.half.add(n)
+      if (broken && this.touched.has(n)) this.half.add(n)
       else if (this.half.has(n)) detach(this.stillPending(`TASK_FILE: ${n}`, true))     // forgets it once closed
       if (!cut.includes(n)) this.cut.delete(n)
     }
+    this.keep((how.reason === 'error' || how.reason === 'aborted') && this.turnTools ? 'cut' : 'end')      // all it had under way
     this.noticed = this.noticed.filter((n) => !cut.includes(n))
     // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
@@ -519,10 +532,10 @@ export class TaskWatch {
   }
 
   /** A turn on `names` began its work, ended, or was cut off: src/half_done.py keeps it for the next process and the Stop hook. */
-  private keep(what: 'begin' | 'cut' | 'end', names: readonly string[]): void {
+  private keep(what: 'begin' | 'cut' | 'end', names: readonly string[] = [], ...how: string[]): void {
     const py = this.py
     const ws = this.ws
-    if (py && ws && names.length) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, '--', ...names])).catch(() => null)
+    if (py && ws) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, ...how, '--', ...names])).catch(() => null)
   }
 
   /** Once for each process, until it has worked: what this session's last process had under way was cut off. */
@@ -833,11 +846,22 @@ export class TaskWatch {
   }
 
   /** A main-loop tool call runs: the session works, also when its turn began before this module was loaded. */
-  toolBegan(agentId?: string): void {
+  toolBegan(agentId?: string, call?: unknown): void {
+    const told = [...taskNames(this.turnText), ...this.named]
+    this.begun(call === undefined ? told : tasksNamed(call), agentId)     // a call that can't be read may be on any of them
     if (agentId !== undefined) return
     this.toolsRunning++
-    if (!this.turnTools++) this.keep('begin', taskNames(this.turnText))
+    this.turnTools++
     this.works()
+  }
+
+  /** The session, or a subagent of it, has begun with these tasks: a call names their file, or a result shows their text. */
+  begun(tasks: readonly string[], agentId?: string): void {
+    const told = [...taskNames(this.turnText), ...this.named]
+    const names = tasks.map((t) => told.find((n) => n === t || n.slice(n.lastIndexOf('/') + 1) === `${t}.txt`) ?? (t.endsWith('.txt') ? t : `${t}.txt`))
+    const fresh = agentId === undefined ? names.filter((n) => !this.touched.has(n)) : names
+    for (const n of fresh) if (agentId === undefined) this.touched.add(n)
+    if (fresh.length) this.keep('begin', fresh, ...(agentId === undefined ? [] : ['--agent']))
   }
 
   toolEnded(agentId?: string): void {
@@ -997,7 +1021,6 @@ export class TaskWatch {
     for (const n of named) this.verdicts.delete(n)
     this.noticed.push(...named)
     this.named.push(...named)
-    this.keep('begin', named)
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
@@ -1501,13 +1524,14 @@ export const register: Register = (on) => {
   // A main loop's tool call carries the owner tasks that arrived during its turn; see TaskWatch.midTurn.
   on('tool.call', async ($, e, next) => {
     const w = watch
-    w?.toolBegan(e.agentId)
+    w?.toolBegan(e.agentId, e)
     let result: ToolCallResult
     try {
       result = await next(e)
     } finally {
       w?.toolEnded(e.agentId)
     }
+    w?.begun(tasksShown((result as { text?: unknown }).text), e.agentId)
     if (!w || e.agentId !== undefined) return result
     return withTaskContext(result, () => w.midTurn(e.agentId, next.signal))
   }).catch(($, e, next) => next(e)) // A hook that fails or overruns: next replays the tool's own result, untouched.

@@ -93,6 +93,32 @@ class HalfDone(unittest.TestCase):
         self.do("end", "--", T)
         self.assertEqual(self.files(), [])
 
+    def test_a_turns_end_or_cut_is_for_all_it_had_under_way(self):
+        self.open("task-2.txt")
+        self.do("begin", "--", T, "task-2.txt")
+        self.do("begin", "--", "task-other.txt", seat="w2")
+        self.do("end", "--")
+        self.assertEqual(self.files(), ["task-other.json"], "another session's stays")
+        self.do("begin", "--", T, "task-2.txt")
+        self.do("cut", "--")
+        self.assertEqual(self.which(T, "task-2.txt"), [T, "task-2.txt"])
+        self.assertEqual(self.do("begin", "--"), [])
+
+    def test_what_a_subagent_had_stays_until_the_task_is_closed(self):
+        self.do("begin", "--agent", "--", T)
+        self.do("begin", "--", T)
+        self.do("end", "--")
+        self.assertEqual(self.which(), [T], "it may have gone on after the turn, and nothing tells how far")
+        self.answer()
+        self.do("end", "--", T)
+        self.assertEqual(self.files(), [])
+
+    def test_the_stop_hook_puts_what_it_shows_on_record_where_the_mod_ends_it(self):
+        self.hook()
+        self.assertEqual(self.files() if (self.ws / "state" / hd.FOLDER).exists() else [], [])
+        self.hook(SUTANDO_TASK_WATCH_MOD="1")
+        self.assertEqual((self.files(), self.which(), self.which(seat="w2")), (["task-1.json"], [], [T]))
+
     def test_no_session_clears_what_another_left(self):
         self.do("begin", "--", T, seat="w1")
         self.do("end", "--", T, seat="w2")
@@ -130,9 +156,9 @@ class HalfDone(unittest.TestCase):
         said = self.hook(repo)
         self.assertLess(said.index("may have been cut off in the middle"), said.index("send the letter"))
 
-    def hook(self, repo=REPO):
+    def hook(self, repo=REPO, **more):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), SUTANDO_CORE_SESSION="1",
-                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0")
+                                 SUTANDO_STOP_HOOK_WATCHER_GATE="0", **more)
         return json.loads(subprocess.run(["bash", str(repo / "src/check-pending-tasks.sh")], env=env, input="{}",
                                          capture_output=True, text=True, timeout=60).stdout)["reason"]
 

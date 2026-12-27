@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Which open tasks may be half done: a turn on them was cut off in the middle, so what is done must not be done twice.
 
-One small record per task at <workspace>/state/half-done/<task>.json: the run, since when, whose session, and whether a
-turn on it was cut off (`cut`) or is only under way. No message text. This file is the only reader and writer; the
+One small record per task at <workspace>/state/half-done/<task>.json: the run, since when, whose session, whether a turn on it
+was cut off (`cut`) or is only under way, and whether a subagent had it (`agent`). No message text. A task gets one when its
+file is named in a tool call or its text is shown to the session, not when the session is only told of it. This file is the only reader and writer; the
 task-watch Mod and the Stop hook (check-pending-tasks.sh) call it.
 
-    half_done.py [--workspace DIR] begin <task>...   a turn on them made its first tool call
-    half_done.py [--workspace DIR] cut <task>...     an error or a person's Stop ended that turn
-    half_done.py [--workspace DIR] end <task>...     it ended by itself; a cut stays until the task is closed, and so does
-                                                     one that a background agent goes on with (task_delegation)
+    half_done.py [--workspace DIR] begin [--agent] <task>...   this session, or a subagent of it, has begun with them
+    half_done.py [--workspace DIR] cut [<task>...]   an error or a person's Stop ended the turn: these, or all it had under way
+    half_done.py [--workspace DIR] end [<task>...]   it ended by itself: these, or all it had under way; a cut stays until the task
+                                                     is closed, and so does what a subagent had or goes on with (task_delegation)
     half_done.py [--workspace DIR] started           this session starts: what its last process had under way was cut off
     half_done.py [--workspace DIR] which <task>...   prints those of them that may be half done, one per line
     half_done.py [--workspace DIR] line <task>...    prints the sentence for them, or nothing
@@ -72,14 +73,15 @@ def _read(path: Path) -> "dict | None":
     return {**rec, "cut": rec.get("cut") is not False} if isinstance(rec, dict) and isinstance(rec.get("task"), str) else {"task": "", "cut": True}
 
 
-def _write(workspace: Path, name: str, by: str, cut: bool) -> None:
+def _write(workspace: Path, name: str, by: str, cut: bool, agent: bool = False) -> None:
     path = _path(workspace, name)
     if path is None:
         return
     old = _read(path) or {}
     cut = cut or bool(old) and old.get("by") != by         # taken over from a session that was in the middle of it
     if cut or not old.get("cut"):
-        write_status(f"{FOLDER}/{path.name}", {"task": _id(name), "since": old.get("since") or time.time(), "by": by, "cut": cut}, workspace)
+        write_status(f"{FOLDER}/{path.name}", {"task": _id(name), "since": old.get("since") or time.time(), "by": by, "cut": cut,
+                                               **({"agent": True} if agent or old.get("agent") else {})}, workspace)
 
 
 def _records(workspace: Path) -> list:
@@ -104,14 +106,12 @@ def end(workspace: Path, names, by: str) -> None:
     for name in names:
         path = _path(workspace, name)
         rec = _read(path) if path else None
-        if rec and (not rec["cut"] and rec.get("by") == by and not is_delegated(workspace, _id(name), task_file=_file(workspace, name)) or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
+        if rec and (not rec["cut"] and rec.get("by") == by and not rec.get("agent") and not is_delegated(workspace, _id(name), task_file=_file(workspace, name)) or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
             path.unlink(missing_ok=True)
 
 
-def started(workspace: Path, by: str) -> None:
-    for _, rec in _records(workspace):
-        if not rec["cut"] and rec.get("by") == by:
-            _write(workspace, rec["task"], by, True)
+def _under_way(workspace: Path, by: str) -> list:
+    return [rec["task"] for _, rec in _records(workspace) if not rec["cut"] and rec.get("by") == by]
 
 
 def which(workspace: Path, names, by: str) -> list:
@@ -119,7 +119,7 @@ def which(workspace: Path, names, by: str) -> list:
     for name in names:
         path = _path(workspace, name)
         rec = _read(path) if path else None
-        if rec and (rec["cut"] or rec.get("by") != by):
+        if rec and (rec["cut"] or rec.get("agent") or rec.get("by") != by):
             found.append(name)
     return found
 
@@ -129,19 +129,17 @@ def main(argv=None) -> int:
     ap.add_argument("--workspace")
     ap.add_argument("do", choices=("begin", "cut", "end", "started", "which", "line"))
     ap.add_argument("tasks", nargs="*")
+    ap.add_argument("--agent", action="store_true", help="with begin: a subagent has them, which may go on after the turn")
     a = ap.parse_args(argv)
     ws = Path(a.workspace) if a.workspace else resolve_workspace(migrate=False)
     by = session_seat()
     try:
-        if a.do in ("begin", "cut"):
-            for name in a.tasks:
-                _write(ws, name, by, a.do == "cut")
+        if a.do in ("begin", "cut", "started"):
+            for name in a.tasks or ([] if a.do == "begin" else _under_way(ws, by)):
+                _write(ws, name, by, a.do != "begin", a.agent)
             tidy(ws)
         elif a.do == "end":
-            end(ws, a.tasks, by)
-        elif a.do == "started":
-            started(ws, by)
-            tidy(ws)
+            end(ws, a.tasks or _under_way(ws, by), by)
         else:
             found = which(ws, a.tasks, by)
             if found:

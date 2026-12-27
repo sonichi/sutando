@@ -171,7 +171,7 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   that its task is still open. The same goes for a message named in the middle of such a turn. Every copy of a
   message that a turn was cut off on, by an error or by the person's Stop, says so until its task is closed: look at what is done, do nothing
   twice, and if all is done only write the result. Which tasks these are is kept in `state/half-done/`, one small record per task
-  without its text (`src/half_done.py`), from the turn's first tool call on: so a session that is started anew, or another one that gets the
+  without its text (`src/half_done.py`), from the moment a tool call names its file or shows its text, so not for one that was only announced: so a session that is started anew, or another one that gets the
   task, says it too, and so does the Stop hook. At a usage limit it waits until that is gone from the screen, at most 3 hours, and uses up no try. After the
   fourth try the owner is told once, and it is not sent again by the clock; it stays open, so the Stop hook hands it over after the next turn that ends well.
 - **A task that a background agent works on is not sent.** Before every submit, whatever brings it about, `task_disposition.py --held` says

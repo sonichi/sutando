@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
+import { Announcements, FAILED_STARTS, FAILED_STARTS_AGAIN_MS, FAILED_STARTS_MS, TaskWatch, backoffMs, isTaskLine, midTurnNotice, ownerTasks, repoFromPluginRoot, takeLines, taskNames, tasksNamed, tasksShown, versionAtLeast, withTaskContext, withoutHandled } from '../hooks/register'
 import type { On } from 'claude-code'
 import type { Child, End, Host, Piece } from '../hooks/register'
 import { MIN_CLAUDE_VERSION } from '../hooks/version'
@@ -141,12 +141,13 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         return outcomes.length ? outcomes.shift()! : 'rc=0\n'
       }
       if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
-        const [what, , ...of] = argv.slice(4)
+        const what = argv[4]
+        const of = argv.includes('--') ? argv.slice(argv.indexOf('--') + 1) : []
         if (opts.keeperFails === true || opts.keeperFails && argv[4] === 'started' && opts.keeperFails-- > 0) return null
         const kept = opts.kept ?? new Map<string, boolean>()
         if (what === 'started') for (const n of kept.keys()) kept.set(n, true)
         if (what === 'which') return `${of.filter((n) => kept.get(n)).join('\n')}\n`
-        for (const n of of) {
+        for (const n of of.length ? of : [...kept].filter(([, cut]) => !cut).map(([n]) => n)) {
           if (what === 'end') { if (!kept.get(n)) kept.delete(n) } else kept.set(n, what === 'cut' || kept.get(n) === true)
         }
         return ''
@@ -1122,6 +1123,49 @@ test('what may be half done outlives the process: cut off, or in the middle of a
   mid.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
   await mid.clock.advance(5_000)
   expect(mid.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+})
+
+test('pure: which tasks a tool call names by their file, and whose text a result shows', () => {
+  expect(tasksNamed({ tool: 'Read', file_path: '/ws/tasks/task-1.txt' })).toEqual(['task-1'])
+  expect(tasksNamed({ tool: 'Bash', command: 'cat tasks/task-1~~2.txt tasks/task-chat-3.txt; ls results/task-1~~2.txt' })).toEqual(['task-1~~2', 'task-chat-3'])
+  for (const none of [undefined, {}, { command: 'ls tasks; cat tasks/*.txt; echo task-1' }]) expect(tasksNamed(none)).toEqual([])
+  expect(tasksShown('1\tid: task-1\n2\tsource: chat\nid: task-2\n')).toEqual(['task-1', 'task-2'])
+  for (const none of [undefined, 'task-1.txt\ntask-2.txt', '{"id": "task-1", "preview": "x"}']) expect(tasksShown(none)).toEqual([])
+})
+
+test('only a task the turn has begun with counts as half done, not the others it was told of', async () => {
+  const LINE = (n: number) => CUT.replace('task-1.txt', `task-${n}.txt`)
+  const begin: Record<string, (h: ReturnType<typeof setup>) => void> = {
+    'its file is read': (h) => { h.w.toolBegan(undefined, { tool: 'Read', file_path: '/ws/tasks/task-3.txt' }); h.w.toolEnded() },
+    'its text is shown': (h) => { h.w.toolBegan(undefined, { tool: 'Bash', command: 'cat tasks/*3.txt' }); h.w.toolEnded(); h.w.begun(tasksShown('id: task-3\ntask: x')) },
+    'a subagent reads it': (h) => h.w.toolBegan('sub', { tool: 'Read', file_path: '/ws/tasks/task-3.txt' }),
+    nothing: () => undefined,
+  }
+  for (const how of Object.keys(begin)) for (const end of ['error', 'died'] as const) {
+    const kept = new Map<string, boolean>()
+    const h = setup({ owner: true, silent: true, kept })
+    await h.clock.advance(0)
+    h.w.turnStart(undefined, 'a start-up turn')
+    for (const n of [1, 2, 3, 4]) more(h, n)
+    await h.clock.advance(5_000)
+    h.w.toolBegan(undefined, { tool: 'Bash', command: 'ls tasks' }); h.w.toolEnded()
+    expect(taskNames(h.w.midTurn() ?? '').length).toBe(4)
+    begin[how](h)
+    if (end === 'error') {
+      h.w.turnIdle(undefined, { reason: 'error', answer: '' })
+      void h.w.flush()
+    }
+    await h.clock.advance(1_000)
+    expect([how, end, [...kept.keys()]]).toEqual([how, end, how === 'nothing' ? [] : ['task-3.txt']])
+    h.w.end('exit')
+    const next = setup({ silent: true, kept })
+    await next.clock.advance(0)
+    for (const n of [1, 2, 3, 4]) more(next, n)
+    await next.clock.advance(20_000)
+    const said = [...new Set(next.submitted.join('\n').split('\n'))]
+    expect(taskNames(said.join('\n')).length).toBe(4)
+    expect(said.filter((l) => l.includes('cut off'))).toEqual(how === 'nothing' ? [] : [LINE(3)])
+  }
 })
 
 test('the record of a cut is written before the message goes out again', async () => {
