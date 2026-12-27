@@ -131,6 +131,7 @@ try {
     $posix = '{"launch": {"windows_route": "posix"}}'
     $relative = '{"workspace": {"path": "ws"}}'
     $named = Join-Path $temp 'named'
+    $around = { (Get-Location).Path; Get-ChildItem env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }
     foreach ($case in @(
         @{ Name = 'relative path, posix'; Config = $relative; Repo = $posix; Caller = '{}'; Refused = $true },
         @{ Name = 'relative path, powershell'; Config = $relative; Repo = '{}'; Caller = $posix; Refused = $false },
@@ -153,7 +154,6 @@ try {
             if (($LASTEXITCODE -eq 1) -ne $case.Refused -or ($said -match 'started') -eq $case.Refused) {
                 throw "$($case.Name): startup.ps1 exited $LASTEXITCODE and said $said"
             }
-            $around = { (Get-Location).Path; Get-ChildItem env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }
             $before = (& $around) -join "`n"
             $global:LASTEXITCODE = 0
             $stops = if ($case.Refused) { @() } else { @('/PID 10 /T /F', '/PID 20 /T /F') }
@@ -166,7 +166,60 @@ try {
             Pop-Location
         }
     }
-    Write-Output 'Windows restart: 5 stop plans, the detached relaunch, the refused route and 4 shared answers passed.'
+
+    # An error halfway through the check ends startup.ps1, so it stops nothing here either.
+    function Assert-Refused($name, $step) {
+        $before = (& $around) -join "`n"
+        $RestartTest.Launches.Clear()
+        foreach ($restartArgs in @{}, @{ Detached = $true }) {
+            $global:LASTEXITCODE = 0
+            Assert-Kills $name $table $restartArgs @()
+            if ($LASTEXITCODE -ne 1 -or $RestartTest.Launches.Count -or $RestartTest.Startups) {
+                throw "${name}: exited $LASTEXITCODE, relaunched or started"
+            }
+        }
+        $said = & $restart 6>&1 2>&1 | Out-String
+        if ($said -notmatch "nothing was stopped.*$step" -or $said -match 'secret') { throw "${name}: said $said" }
+        if (((& $around) -join "`n") -cne $before) { throw "${name}: the caller's folder or environment changed" }
+    }
+    # Both scripts in their own process: in this file's try block, PowerShell ends a script at errors it otherwise passes.
+    function Assert-EnvErrorEndsBoth($name) {
+        $said = & (Get-Process -Id $PID).Path -NoProfile -File $startupCheck 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 1 -or $said -match 'started') { throw "${name}: startup.ps1 went on and said $said" }
+        foreach ($flags in @(), @('-Detached')) {
+            $said = & (Get-Process -Id $PID).Path -NoProfile -File $run @flags 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 1 -or $said -match 'called|secret' -or $said -notmatch 'nothing was stopped.*could not read \.env') {
+                throw "${name}: restart.ps1 $flags said $said"
+            }
+        }
+    }
+    $env:SUTANDO_DEFAULT_WORKSPACE = $null
+    Push-Location $elsewhere
+    try {
+        $standIns = 'Get-CimInstance', 'taskkill', 'Wait-Process', 'Start-Sleep', 'pwsh', 'Start-Process'
+        $run = Join-Path $checkout 'src/run-restart.ps1'
+        Set-Content $run -Encoding utf8 -Value (@($standIns | ForEach-Object { "function $_ { Write-Host 'called $_' }" }) + @(
+            "& `"`$PSScriptRoot/restart.ps1`" @args", 'exit $LASTEXITCODE'))
+        $dotEnv = Join-Path $checkout '.env'
+        Set-Content $dotEnv 'GEMINI_API_KEY=secret'
+        $lock = [IO.File]::Open($dotEnv, 'Open', 'ReadWrite', 'None')
+        try { Assert-EnvErrorEndsBoth 'a .env another program has locked' } finally { $lock.Close() }
+        Set-Content $dotEnv @('GEMINI_API_KEY=secret', 'SUTANDO_HALF_READ=secret', '=secret')
+        Assert-EnvErrorEndsBoth 'a .env that fails halfway'
+        Assert-Refused 'a .env that fails halfway' 'could not read \.env'
+
+        Set-Content $dotEnv 'GEMINI_API_KEY=secret'
+        # The folder is put back for the test's own sake; restart.ps1 is told that it failed.
+        & {
+            function Pop-Location { Microsoft.PowerShell.Management\Pop-Location; throw 'secret' }
+            Assert-Refused 'a folder that cannot be put back' "could not put the caller's folder and environment back"
+        }
+        Set-Content (Join-Path $checkout 'src/workspace_default.ps1') 'function {'
+        Assert-Refused 'a reader that cannot be loaded' 'could not load src/workspace_default\.ps1'
+    } finally {
+        Pop-Location
+    }
+    Write-Output 'Windows restart: 5 stop plans, the detached relaunch, the refused route, 4 shared answers and 4 failed checks passed.'
 } finally {
     $env:SUTANDO_WORKSPACE = $previousWorkspace
     $env:SUTANDO_TEST_MODE = $previousTestMode

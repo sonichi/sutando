@@ -99,21 +99,38 @@ function Import-SutandoDotEnv([string]$envFile) {
 }
 
 # The route startup.ps1 will get: asked from the repo folder with .env applied, as it does.
-# The caller's folder and environment are put back afterwards.
+# The caller's folder and environment are put back afterwards. An error names the step, never a value.
 function Resolve-SutandoStartupRoute {
-    $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    $envFile = Join-Path $repo '.env'
-    $before = [Environment]::GetEnvironmentVariables('Process')
-    Push-Location $repo
+    $ErrorActionPreference = 'Stop'
+    $step = 'go to the repo folder'
     try {
-        if (Test-Path $envFile) { Import-SutandoDotEnv $envFile }
-        return Resolve-SutandoLaunchRoute
-    } finally {
-        Pop-Location
-        foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
-            if (-not $before.ContainsKey($name)) { Remove-Item -LiteralPath "env:$name" }
+        $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+        $envFile = Join-Path $repo '.env'
+        $before = [Environment]::GetEnvironmentVariables('Process')
+        Push-Location $repo
+        try {
+            $step = 'read .env'
+            if (Test-Path $envFile) { Import-SutandoDotEnv $envFile }
+            $step = 'read the launch route'
+            $route = Resolve-SutandoLaunchRoute
+            $step = "put the caller's folder and environment back"
+        } finally {
+            try {
+                foreach ($name in @([Environment]::GetEnvironmentVariables('Process').Keys)) {
+                    if (-not $before.ContainsKey($name)) { Remove-Item -LiteralPath "env:$name" }
+                }
+                foreach ($name in $before.Keys) {
+                    if ([Environment]::GetEnvironmentVariable($name) -cne $before[$name]) {
+                        [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process')
+                    }
+                }
+            } finally {
+                Pop-Location
+            }
         }
-        foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name], 'Process') }
+        return $route
+    } catch {
+        throw "could not $step"
     }
 }
 
