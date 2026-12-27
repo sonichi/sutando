@@ -281,17 +281,40 @@ class EventDispatchTests(FakeTmuxHarness):
         self.assertEqual(self._notifications(calls, 3), 3, "a restarted core is a new episode")
 
     def test_a_hung_notification_does_not_stall_delivery(self):
-        calls = self._osascript_stub("exec sleep 30")
+        # No clock: the notification, and the 2 s after which the notifier kills one, last until the notifier has ended.
+        pidfile, go = self.root / "osascript.pid", self.root / "let-go"
+        hold = f'while [ -d "{self.root}" ] && [ ! -e "{go}" ]; do /bin/sleep 0.05; done'
+        calls = self._osascript_stub(f'echo $$ > "{pidfile}"\n{hold}')
+        self.addCleanup(go.touch)
+        (self.bin / "sleep").write_text(f'#!/bin/bash\n[ "$1" = 2 ] || exec /bin/sleep "$@"\n{hold}\n')
+        (self.bin / "sleep").chmod(0o755)
         self.pane_file.write_text(DRAFT_FOOTER + "\n")
         self.write_task("task-h.txt")
         env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"}
-        started = time.monotonic()
         result = self.run_event("task-h.txt", env_extra=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(time.monotonic() - started, 6)
         self.assertIn("delivery blocked:", (self.logs_dir / "claude-task-notifier.log").read_text())
-        # The backgrounded stub writes into the temp dir; wait for it so cleanup cannot race it.
+        self._until(lambda: pidfile.exists() and pidfile.read_text().strip())
         self.assertEqual(self._notifications(calls, 1), 1)
+        pid = int(pidfile.read_text())
+        os.kill(pid, 0)     # it still hangs: the notifier did not wait for it to be killed either
+        # It works in the temp dir: gone before that is removed.
+        go.touch()
+        self._until(lambda: not self._alive(pid))
+
+    def _until(self, true, timeout=60):
+        end = time.monotonic() + timeout
+        while not true():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
     def test_a_notification_ignoring_term_is_killed(self):
         pidfile = self.root / "osascript.pid"

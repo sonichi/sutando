@@ -563,10 +563,8 @@ jobs:
             exit 1
           fi
           # Per-file cap: without it one hung suite burns the job budget and
-          # the job is CANCELED mid-suite. 240s, not 120s: instrumentation slows
-          # race/bench-style tests well past their bare runtime (same cap as
-          # scripts/coverage-gate.sh, which ran this suite before).
-          FILE_TIMEOUT=240
+          # the job is CANCELED mid-suite. suite-limit.sh sets it from the file's known cost.
+          COSTS=tests/python-suite-costs.txt
           rm -f .coverage coverage.xml
           find . -maxdepth 1 -name '.coverage.*' -delete
 
@@ -577,7 +575,7 @@ jobs:
           python3 scripts/real_home_guard.py before "$RECDIR/home-names"
           bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" \
             env SUTANDO_TEST_SUBPROCESS_COVERAGE=1 PYTHONFAULTHANDLER=1 \
-            timeout -k 5 -s ABRT "$FILE_TIMEOUT" python3 -m coverage run --rcfile=.coveragerc
+            bash scripts/suite-limit.sh "$COSTS" python3 -m coverage run --rcfile=.coveragerc
           _idx=0
           while IFS= read -r f; do
             _idx=$((_idx + 1))
@@ -588,7 +586,7 @@ jobs:
             echo "$output" | grep -E 'FAIL|^Results:' || true
             if [ "$rc" -ne 0 ]; then
               if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-                echo "::error::TIMED OUT (>${FILE_TIMEOUT}s): $f"
+                echo "::error::TIMED OUT (>$(bash scripts/suite-limit.sh "$COSTS" "$f")s): $f"
               else
                 echo "::error::FAILED: $f (exit $rc)"
               fi
