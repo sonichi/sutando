@@ -266,6 +266,7 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
         "caret": caret,
     }
     kind, title, message, actions = FALLBACK_KIND, f"{session} · {state}", fallback_message, []
+    asks = None  # the text of a command dialog; its first line names the command
     option_for_action: Dict[str, int] = {}
 
     if (episode == LIMIT_EPISODE or _NEVER_ONE_CLICK.search(prompt or "")
@@ -277,14 +278,16 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
         actions = [Action(id="authenticate", kind="authenticate", label=label)]
     elif gate == "press-enter":
         kind, title = "confirmation", "Agent needs your confirmation"
-        message = command_message(prompt, history, command) or question(prompt, detail)
+        asks = command_message(prompt, history, command)
+        message = asks or question(prompt, detail)
         actions = [Action(id="continue", kind="continue", label="Continue")]
     elif options and caret is not None:
         # Kind follows the OPTIONS: classify() names a Yes/No dialog `selection`.
         # No caret means keys_for can never answer it, so a button would only go stale.
         yes = next((i for i, o in enumerate(options) if _YES.match(o)), None)
         no = next((i for i, o in enumerate(options) if _NO.match(o)), None)
-        message = command_message(prompt, history, command) or question(prompt, detail)
+        asks = command_message(prompt, history, command)
+        message = asks or question(prompt, detail)
         if yes is not None and no is not None:
             kind, title = "permission", "Agent needs your confirmation"
             option_for_action = {"deny": no, "allow": yes}
@@ -297,6 +300,8 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
             option_for_action = {f"opt{i + 1}": i for i in range(len(options))}
             actions = [Action(id=f"opt{i + 1}", kind="select", label=o) for i, o in enumerate(options)]
 
+    if asks:
+        title = asks.split("\n", 1)[0]  # some clients show only the title
     if episode == LIMIT_EPISODE and controls is not None and options and caret is not None:
         for i, label in safe_limit_options(options):
             option_for_action[f"opt{i + 1}"] = i
