@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""A command typed into Claude Code's input box opens a list of commands: above the box in its full-screen mode, below it
+in the other, its first row marked like the prompt. The box stays the box, and our line is sent from it.
+
+The screens are the real 2.1.353's (tests/fixtures/claude-command-list: the cursor, then the styled screen).
+Run: python3 tests/pane-command-list.test.py
+"""
+import re
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO / "src")]
+from _helpers.claude_pane import HAS_TMUX, RULE, SENDER, OnTmux, drawn  # noqa: E402
+
+import claude_model_switch, pane_composer  # noqa: E401, E402
+from delivery import pane_gate  # noqa: E402
+
+SCREENS = REPO / "tests" / "fixtures" / "claude-command-list"
+OLDER = REPO / "tests" / "fixtures" / "pane-claude-slash-command-menu.txt"
+LIST = ("  ❯ /model                      Switch model (currently Opus 5.5)\n"
+        "    /model-switch               Change the core's model: send /model to its pane, wait for the CLI\n"
+        "                                to accept it (answering its confirm dialog only under --confirm)\n"
+        "    /exit                       Exit the CLI\n")
+MODE = "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+
+
+def screen(name):
+    first, _, rest = drawn(SCREENS / f"{name}.txt").partition("\n")
+    return rest, tuple(map(int, first.split()))
+
+
+def box(text, below, above="⏺ ok\n\n"):
+    return f"{above}{RULE}❯ {text}\n{RULE}{below}"
+
+
+class Reading(unittest.TestCase):
+    def test_the_real_screens_say_our_line_stands_in_the_box_and_may_go(self):
+        for name, line, width in (("below-model", "/model", 120), ("below-exit", "/exit", 120), ("below-no-match", "/schedule-crons", 120),
+                                  ("below-model-80x24", "/model", 80), ("none-model-name", "/model claude-opus-5-5", 120)):
+            capture, cursor = screen(name)
+            for below in ("dialog", "known"):
+                self.assertEqual(pane_gate.may_key(capture, holds=line, width=width, below=below, cursor=cursor)[:2], (pane_gate.MAY, ""), (name, below))
+            self.assertEqual(pane_gate.prompt_row(capture, pane_gate.CLAUDE), cursor[1], name)
+            self.assertEqual((pane_composer.pending_text(capture, pane_gate.CLAUDE, width), pane_composer.composer_text(pane_composer.frame_plain(capture))), (line, line), name)
+            self.assertEqual((pane_composer.box_text(capture), claude_model_switch.pane_composer.composer_boxed(capture)), (line, True), name)
+            self.assertEqual(pane_gate.what_stands(capture, width=width), "text", name)
+            self.assertEqual(pane_gate.may_key(capture, holds=line, width=width, below="dialog", cursor=(cursor[0], cursor[1] + 2))[0], "away", name)
+
+    def test_the_list_above_the_box_reads_as_before(self):
+        capture = OLDER.read_text(encoding="utf-8")
+        self.assertEqual(pane_gate.may_key(capture, holds="/mod", below="dialog")[0], pane_gate.MAY)
+
+    def test_letters_of_a_person_in_the_box_are_still_seen(self):
+        for typed, state in (("/model", pane_gate.MAY), ("/model please", "more"), ("/modelx", "more"), ("/mod", "part"), ("/exit", "other")):
+            self.assertEqual(pane_gate.may_key(box(typed, LIST), holds="/model", below="dialog")[0], state, typed)
+
+    def test_the_marked_row_may_be_any_of_the_list_and_rows_may_wrap(self):
+        rows = LIST.replace("❯", " ").splitlines()
+        for i in (0, 1, 3):
+            marked = "\n".join(r.replace("    /", "  ❯ /", 1) if n == i else r for n, r in enumerate(rows)) + "\n"
+            self.assertEqual(marked.count("❯"), 1)
+            self.assertEqual(pane_gate.may_key(box("/model", marked), holds="/model", below="dialog")[0], pane_gate.MAY, marked)
+
+    def test_a_dialog_or_a_picker_is_never_taken_for_the_list(self):
+        ask = "  Press Enter to accept, Esc to cancel\n"
+        for what, below in {"a numbered choice": "  Switch model?\n  ❯ 1. Yes, switch\n    2. No\n  Enter to confirm · Esc to cancel\n",
+                            "a choice of paths": "  Trust this folder?\n  ❯ /home/me/work   the project\n    /tmp   somewhere\n  Enter to confirm · Esc to cancel\n",
+                            "a question over the list": ask + LIST, "a question under it": LIST + ask,
+                            "a picker under it": LIST + "\n Select a worker\n   1. one\n Enter to confirm · Esc to cancel\n",
+                            "a description that asks": LIST.replace("Exit the CLI", "Exit\n                                Do you trust the files here? Enter to confirm · Esc to cancel")}.items():
+            for wanted in ("dialog", "known"):
+                self.assertNotEqual(pane_gate.may_key(box("/model", below), holds="/model", below=wanted)[0], pane_gate.MAY, (what, wanted))
+
+    def test_the_box_is_known_by_its_place_whatever_stands_in_it(self):
+        for text in ("hello", "", "a word /model"):
+            self.assertEqual(pane_composer.pending_text(box(text, LIST), pane_gate.CLAUDE), text)
+            self.assertNotEqual(pane_gate.may_key(box(text, LIST), holds=text, below="known")[0], pane_gate.MAY, "the list is not that text's own")
+        for what, capture in {"no rule over it": f"⏺ ok\n❯ /model\n{RULE}{LIST}",
+                              "no rule under it": f"{RULE}❯ /model\n{LIST}", "no box in view": LIST}.items():
+            row = pane_gate.prompt_row(capture, pane_gate.CLAUDE)
+            self.assertIn("Switch model", capture.splitlines()[row], what)
+
+    def test_the_marked_row_of_anything_but_the_list_stays_the_last_prompt(self):
+        """So that a question drawn under a box that is still in view is seen as one."""
+        for below in ("  Trust this folder?\n  ❯ /home/me   the project\n", "  ❯ 1. Yes, switch\n", "  ❯ Yes\n", "  Which one shall I run?\n  ❯ /model   Switch model\n", LIST.replace("❯", " ") + "  ❯ No, go back\n", "❯ /model   at the first column\n"):
+            capture = box("/model", below)
+            row = capture.splitlines()[pane_composer.prompt_index(capture.splitlines(), pane_gate.CLAUDE)]
+            self.assertIn(row + "\n", below, below)
+
+    def test_our_line_is_taken_out_of_the_box_not_of_the_list(self):
+        self.assertEqual(pane_gate._unstaged(box("/model", LIST), pane_gate.CLAUDE, "/model"), box("", LIST).rstrip("\n"))
+
+    def test_the_older_line_in_the_transcript_is_not_the_box(self):
+        capture = box("", MODE, above=f"❯ /model\n  ⎿  Kept model as Opus 5.5\n{RULE}")
+        self.assertEqual(pane_composer.pending_text(capture, pane_gate.CLAUDE), "")
+
+
+@unittest.skipUnless(HAS_TMUX, "tmux not installed")
+class Sending(OnTmux):
+    def type(self, line, *flags):
+        r = subprocess.run(["bash", SENDER, self.SEAT, line, "--socket", self.sock, *(flags or ("--refuse-if-pending",))], capture_output=True, text=True, timeout=120)
+        self.said = r.stderr
+        return r.returncode
+
+    def test_each_command_we_type_goes_out_with_the_list_below_the_box(self):
+        def sends(pane, case):
+            line, late, below = case
+            pane.pane(then_rows=RULE + below, then="typed", late=late)
+            pane.assertEqual((pane.type(line), pane.got()), (0, line + "\n"), pane.said)
+        none = '  No commands match "/schedule-crons"\n'
+        self.each(sends, (("/model", 0, LIST), ("/model", 1.5, LIST), ("/exit", 0, LIST.replace("❯", " ").replace("    /exit", "  ❯ /exit")), ("/schedule-crons", 0, none),
+                          ("/schedule-crons", 0, "  ❯ /schedule-crons             Schedule the crons\n"), ("/model claude-opus-5-5", 0, MODE)))
+
+    def test_with_a_question_under_the_list_no_key_goes_not_even_to_take_our_line_out(self):
+        self.pane(then_rows=RULE + LIST + "  Trust it? Press Enter to accept, Esc to cancel\n", then="typed")
+        self.assertEqual((self.type("/model"), self.box(), self.got("enters")), (9, "/model", ""), self.said)
+
+    def test_clear_own_takes_a_command_out_that_was_left_there(self):
+        self.pane(rows=RULE + LIST, draft="/model")
+        self.assertIn("Switch model", self.screen())
+        self.assertEqual((self.type("/model", "--clear-own"), self.box(), self.got("enters")), (0, "", ""), self.said)
+
+    def test_a_person_who_types_behind_it_keeps_every_letter_and_nothing_is_sent(self):
+        self.pane(then_rows=RULE + LIST, then="typed")
+        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "/model", "--socket", self.sock, "--refuse-if-pending"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.until(lambda: "❯ /model\n" in self.screen())
+        subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", self.SEAT, "-l", " is it"], check=True)
+        said = sender.communicate(timeout=90)[1]
+        time.sleep(0.3)
+        shown = re.search(r"(?m)^❯ (.*)$", self.screen())
+        if self.got():      # our Enter was first
+            self.assertEqual(self.got(), "/model\n", said)
+        else:
+            self.assertEqual((sender.returncode, shown and shown.group(1).rstrip(), self.got("enters")), (9, "/model is it", ""), said)
+
+
+if __name__ == "__main__":
+    unittest.main()
