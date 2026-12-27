@@ -47,7 +47,7 @@ def draw():
     if menu:
         sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(MENU)); sys.stdout.flush(); return
     go_on = turn or os.path.exists(d + "/go_on")       # a turn that something else started
-    top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
+    top = say.get("above", []) + ["● done.", "✻ Worked for 27s · done 6:54 PM"]
     top += ["✳ Thinking… (2s · esc to interrupt)"] if go_on else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
     if say.get("continued"):        # a full screen, on which "continue" was sent once before: what is taken now moves it up
