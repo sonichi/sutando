@@ -7,6 +7,7 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) ('sutando restart ' + [guid]::NewGu
 New-Item -ItemType Directory -Path $temp | Out-Null
 $previousWorkspace = $env:SUTANDO_WORKSPACE
 $previousTestMode = $env:SUTANDO_TEST_MODE
+$previousDefault = $env:SUTANDO_DEFAULT_WORKSPACE
 $env:SUTANDO_WORKSPACE = $temp
 $env:SUTANDO_TEST_MODE = '1'
 
@@ -107,9 +108,68 @@ try {
         if ($RestartTest.Launches.Count -or $RestartTest.Startups) { throw 'a refused route relaunched or started' }
     }
     Assert-Kills 'StopOnly on the posix route' $table @{ StopOnly = $true } @('/PID 10 /T /F', '/PID 20 /T /F')
-    Write-Output 'Windows restart: 5 stop plans, the detached relaunch and the refused route passed.'
+
+    # startup.ps1 asks from the repo folder with .env applied; restart.ps1 has to get the same answer from anywhere.
+    $env:SUTANDO_WORKSPACE = $null
+    $env:SUTANDO_TEST_MODE = $null
+    $checkout = Join-Path $temp 'checkout'
+    foreach ($file in 'src/restart.ps1', 'src/startup.ps1', 'src/workspace_default.ps1', 'src/sutando_config.py',
+        'scripts/native-arguments.ps1', 'scripts/sutando-config.sh', 'scripts/python-binary.sh') {
+        New-Item -ItemType Directory -Force -Path (Split-Path (Join-Path $checkout $file)) | Out-Null
+        Copy-Item (Join-Path $repo $file) (Join-Path $checkout $file)
+    }
+    Set-Content (Join-Path $checkout 'sutando.config.json') '{}'
+    $restart = Join-Path $checkout 'src/restart.ps1'
+    # startup.ps1 up to the end of its route check: nothing after it is in the copy that runs.
+    $startupText = Get-Content (Join-Path $checkout 'src/startup.ps1') -Raw
+    $check = [regex]::Match($startupText, "(?s)^.*?\(Resolve-SutandoLaunchRoute\) -ne 'powershell'\) \{.*?\r?\n\}")
+    if (-not $check.Success) { throw 'startup.ps1 has no route check' }
+    $startupCheck = Join-Path $checkout 'src/startup-check.ps1'
+    Set-Content $startupCheck ($check.Value + "`nWrite-Host 'started'") -Encoding utf8
+
+    $elsewhere = Join-Path $temp 'elsewhere'
+    $posix = '{"launch": {"windows_route": "posix"}}'
+    $relative = '{"workspace": {"path": "ws"}}'
+    $named = Join-Path $temp 'named'
+    foreach ($case in @(
+        @{ Name = 'relative path, posix'; Config = $relative; Repo = $posix; Caller = '{}'; Refused = $true },
+        @{ Name = 'relative path, powershell'; Config = $relative; Repo = '{}'; Caller = $posix; Refused = $false },
+        @{ Name = 'only in .env, posix'; Config = '{}'; Named = $posix; Refused = $true },
+        @{ Name = '.env over the caller, powershell'; Config = '{}'; Named = '{}'; Caller = $posix; Refused = $false
+           Preset = (Join-Path $elsewhere 'ws') }
+    )) {
+        Set-Content (Join-Path $checkout 'sutando.config.local.json') $case.Config
+        foreach ($place in @{ Repo = (Join-Path $checkout 'ws'); Caller = (Join-Path $elsewhere 'ws'); Named = $named }.GetEnumerator()) {
+            New-Item -ItemType Directory -Force -Path $place.Value | Out-Null
+            Set-Content (Join-Path $place.Value 'sutando.config.local.json') ($case[$place.Key] ?? '{}')
+        }
+        $dotEnv = @('GEMINI_API_KEY=dummy')
+        if ($case.ContainsKey('Named')) { $dotEnv += "SUTANDO_DEFAULT_WORKSPACE=`"$named`"" }
+        Set-Content (Join-Path $checkout '.env') $dotEnv
+        $env:SUTANDO_DEFAULT_WORKSPACE = $case.Preset
+        Push-Location $elsewhere
+        try {
+            $said = & (Get-Process -Id $PID).Path -NoProfile -File $startupCheck 2>&1 | Out-String
+            if (($LASTEXITCODE -eq 1) -ne $case.Refused -or ($said -match 'started') -eq $case.Refused) {
+                throw "$($case.Name): startup.ps1 exited $LASTEXITCODE and said $said"
+            }
+            $around = { (Get-Location).Path; Get-ChildItem env: | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }
+            $before = (& $around) -join "`n"
+            $global:LASTEXITCODE = 0
+            $stops = if ($case.Refused) { @() } else { @('/PID 10 /T /F', '/PID 20 /T /F') }
+            Assert-Kills $case.Name $table @{ Detached = $true } $stops
+            if (($LASTEXITCODE -eq 1) -ne $case.Refused -or ($RestartTest.Startups -eq 0) -ne $case.Refused) {
+                throw "$($case.Name): restart.ps1 and startup.ps1 disagree"
+            }
+            if (((& $around) -join "`n") -cne $before) { throw "$($case.Name): the caller's folder or environment changed" }
+        } finally {
+            Pop-Location
+        }
+    }
+    Write-Output 'Windows restart: 5 stop plans, the detached relaunch, the refused route and 4 shared answers passed.'
 } finally {
     $env:SUTANDO_WORKSPACE = $previousWorkspace
     $env:SUTANDO_TEST_MODE = $previousTestMode
+    $env:SUTANDO_DEFAULT_WORKSPACE = $previousDefault
     Remove-Item -Recurse -Force $temp
 }
