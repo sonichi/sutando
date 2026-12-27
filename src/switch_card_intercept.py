@@ -7,9 +7,10 @@ its limit. So the core's task watcher (watch-tasks-stream.sh) asks this module f
 announces a task: a request it recognises gets its card posted here and a `[no-send]` result, and
 the core never sees it. Anything else, or any failure, goes to the core as before.
 
-While the core cannot answer (out of usage, signed out, or under a limit hold), the owner's tap on the account
-card is acted on here too (`tap`): its handler runs, or a click that answers no card of this agent's is refused
-in the card's fixed words. The card's Retry is plain words, which the limit hold acts on.
+The owner's tap on the account card is acted on here too, always (`tap`): its handler runs once, whatever the
+core is doing. While the core cannot answer (out of usage, signed out, or under a limit hold), a click that
+answers no card of this agent's is refused here in the card's fixed words; else the core answers it. The card's
+Retry is plain words, which the limit hold acts on.
 
 Recognised only when the whole message is the request: an owner-tier DM whose words, after
 greetings and "please" / "can you" are dropped, are one of the phrases below, or a short question
@@ -337,8 +338,8 @@ def core_waits(workspace: Path, now=time.time) -> bool:
         return False
 
 
-# The card handlers a tap runs here while the core cannot: the account card's (which hands a "Runs on" pick
-# to the runtime card's). Any other card's tap waits for the core.
+# The card handlers a tap runs here whatever the core is doing: the account card's (which hands a "Runs on"
+# pick to the runtime card's). Any other card's tap waits for the core.
 TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
 # A worker's own model card: its tap runs here whatever the worker is doing.
 WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
@@ -347,12 +348,13 @@ TAP_TIMEOUT_S = 120
 
 
 def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
-        run=subprocess.run, log=None, worker: bool = False) -> str:
-    """The owner's tap on a card, acted on in code while the core cannot answer: a forged or stale click is
-    refused in the card's fixed words, and an account card's command runs its handler once, under a claim
-    (card_tap_outcome). ANSWERED; HELD when its answer or its outcome record was not written (never the
-    core's: the watcher's retry answers it from the record); '' when the core takes it (not a tap, the core
-    can answer, plain words, another card's command, or a handler that never started)."""
+        run=subprocess.run, log=None, worker: bool = False, held: Optional[list] = None) -> str:
+    """The owner's tap on a card, acted on in code: an account card's command runs its handler once, under a
+    claim (card_tap_outcome), and while the core cannot answer a forged click is refused in the card's fixed
+    words. ANSWERED; HELD when its answer or its outcome record was not written, or another holder has the
+    task (never the core's: the watcher's retry answers it from the record); '' when the core takes it (not a
+    tap, plain words, another card's command, a forged click it can answer, or a handler that never started).
+    `held` receives the hold taken on the task, for the caller to release."""
     import agent_card
     import card_tap_outcome as outcome
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
@@ -387,8 +389,6 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
             return HELD
         log(f"{name}: a tap already run here; answered from its record")
         return reply(outcome.answer(rec))
-    if not worker and not core_waits(workspace):
-        return ""
     verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
                                        platform_taps=agent_card.declared_platform_taps(workspace))
     handlers = WORKER_TAP_HANDLERS if worker else TAP_HANDLERS
@@ -396,10 +396,15 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
                    or not _worker_lane(workspace, verdict.lane)):
         return ""       # anything else, a forged click or a card posted on another lane included, is the worker's
     if verdict.verdict == agent_card.FORGED:
+        if not core_waits(workspace):
+            return ""
         log(f"{name}: a tap that answers no card of mine ({verdict.why}); refused while the core waits")
         return ANSWERED if say_in_room(results_dir, name, verdict.say) else HELD
     if verdict.verdict != agent_card.COMMAND or verdict.handler not in handlers:
         return ""
+    if _hold(task_file, workspace, [] if held is None else held) == HELD:
+        log(f"{name}: another holder has this tap; not acted on here")
+        return HELD
     nonce = outcome.claim(workspace, task, limit_s=TAP_TIMEOUT_S)
     if nonce is None:
         if outcome.read(workspace, task):
@@ -427,7 +432,7 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
     if not outcome.finish(workspace, task, nonce, line):
         log(f"{name}: the tap's outcome was not recorded; held, its retry tells it as unconfirmed")
         return HELD
-    log(f"{name}: a tap on the {verdict.command.kind} card acted on while the core waits")
+    log(f"{name}: a tap on the {verdict.command.kind} card acted on in code")
     return reply(line)
 
 
@@ -531,7 +536,7 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
     log = log or (lambda msg: print(f"switch-card: {msg}", file=sys.stderr, flush=True))
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
-        tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, held=held)
         if tapped:
             return tapped
         import agent_triggers
@@ -608,7 +613,7 @@ def _worker_intercept(task_file: Path, workspace: Path, results_dir: Path, repo:
     name = Path(task_file).name
     try:
         text = Path(task_file).read_text(encoding="utf-8", errors="replace")
-        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, worker=True)
+        tapped = tap(task_file, text, workspace, results_dir, repo, run, log, worker=True, held=held)
         if tapped:
             return tapped
         req = request(text, workspace)

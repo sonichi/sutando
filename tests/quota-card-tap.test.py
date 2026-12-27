@@ -198,11 +198,25 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
                          (0, {"status": "say", "say": "You're already on alice@example.com · Acme."}))
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
 
-    def test_a_tap_waits_for_the_core_when_it_can_answer(self):
+    def test_a_tap_acts_in_code_when_no_limit_is_on_record(self):
         _, eid = self.quota_card()
         self.quota.cleared()
+        self.assertFalse(sci.core_waits(self.ws))
         path = self.tap_task("Use alice@example.com · Acme", eid)
-        self.assertEqual(self.intercept(path), "")
+        self.assertEqual(self.intercept(path), sci.ANSWERED)
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.told_once(path, "Switched to alice@example.com")
+
+    def test_a_click_that_is_no_account_command_is_the_cores_when_it_can_answer(self):
+        card, eid = self.quota_card()
+        self.quota.cleared()
+        use = [i for i in suite.picks(card) if i["reply"].startswith("Use ")][0]["reply"]
+        for n, (words, event, kw) in enumerate(((use, eid, {"user": "@guest:s.space", "tier": "guest"}),
+                                                (use, eid, {"user": "@mallory:s.space"}), (use, "$lookalike", {}),
+                                                (use, eid, {"kind": "group", "room": ROOM}), (acc.RETRY_WORDS, eid, {}))):
+            path = self.tap_task(words, event, name=f"task-y{n}", **kw)
+            self.assertEqual((self.intercept(path), self.answer(path)), ("", ""), kw)
+        self.assertEqual(getattr(self, "handler_runs", 0), 0)
         self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
 
     def test_the_monitor_still_cards_a_typed_message(self):
@@ -428,6 +442,53 @@ class TapOutcome(QuotaCard, suite.SelfRunBase):
             self.assertIsNone(sci.result_out(self.ws, self.ws / "results", task))
         with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
             self.assertIsNone(sci.result_out(self.ws, self.ws / "results", task))
+
+    def test_the_task_is_held_from_the_core_while_its_tap_runs(self):
+        import task_delegation
+        self.quota.cleared()
+        seen = []
+
+        def looks(argv, **kw):
+            seen.append(task_delegation.holder(self.ws, self.path.stem, task_file=self.path))
+            return self.inproc(argv, **kw)
+        self.assertEqual(self.watcher(looks), sci.ANSWERED)
+        self.assertEqual(seen, [task_delegation.BACKGROUND_HOLDER], "the core's Stop hook would hand it over")
+
+    def test_a_task_another_agent_holds_is_not_acted_on_here(self):
+        import task_delegation
+        self.quota.cleared()
+        task_delegation.mark(self.ws, self.path.stem)
+        self.assertEqual(self.watcher(), sci.HELD)
+        self.assertEqual((getattr(self, "handler_runs", 0), card_tap_outcome.read(self.ws, self.path.stem)), (0, {}))
+
+    def test_a_core_that_reaches_a_running_tap_waits_and_gives_the_same_answer(self):
+        self.quota.cleared()
+        nonce = card_tap_outcome.claim(self.ws, self.path.stem, limit_s=60)
+        naps = []
+
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 3:
+                card_tap_outcome.finish(self.ws, self.path.stem, nonce, "Switched to A.")
+        with mock.patch.object(card_tap_outcome.time, "sleep", nap):
+            self.assertEqual(self.core_runs_it()["say"], "Switched to A.")
+        self.assertEqual((len(naps), self.identity()["emailAddress"]), (3, "bob@work.io"))
+
+    def test_a_core_that_waited_long_enough_is_told_unconfirmed_and_runs_nothing(self):
+        card_tap_outcome.claim(self.ws, self.path.stem, limit_s=10**6)
+        naps = []
+        with mock.patch.object(card_tap_outcome.time, "sleep", naps.append):
+            self.assertEqual(self.core_runs_it()["say"], card_tap_outcome.UNCONFIRMED)
+        self.assertEqual(sum(naps), card_tap_outcome.WAIT_S)
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+
+    def test_a_tap_the_core_ran_first_switches_once(self):
+        self.quota.cleared()
+        self.assertIn("alice@example.com", self.core_runs_it()["say"])
+        self.sign_in(suite.ACCT_B, suite.OAUTH_B)                   # and the core is back on B since
+        self.assertEqual(self.watcher(), "", "the switch retired that card: its tap is stale, the core's to answer")
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
+        self.assertEqual(len(self.switches()), 1)
 
     def switches(self):
         return [line for line in (self.ws / "state" / "recovery" / "audit.jsonl").read_text().splitlines()

@@ -1,11 +1,12 @@
 """A card tap the task watcher ran in the core's place, recorded so it never runs twice.
 
-While the core cannot answer, the watcher acts on the owner's tap itself (switch_card_intercept.tap). It
+The watcher acts on the owner's tap on the account card itself (switch_card_intercept.tap). It
 claims the tap here before it runs the card's handler and records the handler's answer once it has it.
 Whoever reaches the same task later (a retry of the watcher, or the core once it is back) answers from
 this record and runs nothing: the recorded answer, or, for a claim whose outcome was never recorded (a
 handler that timed out, crashed or printed nothing it could read), that the outcome is unconfirmed. Only
-the claim's own run (its nonce in CLAIM_ENV) is let through by the handler.
+the claim's own run (its nonce in CLAIM_ENV) is let through by the handler; any other run waits, up to
+WAIT_S, for a live claim's answer.
 
 A claim whose owner can still finish (its process alive, or still inside the handler's time limit) is
 live: another watcher holds the task rather than answer it. The task's one result has one writer: whoever
@@ -31,6 +32,7 @@ KEEP_S = 14 * 86400
 STARTED, DONE = "started", "done"
 MARGIN_S = 30.0
 LEASE_S = 60.0
+WAIT_S = 60.0      # shorter than the time a core gives one command
 UNCONFIRMED = ("I started acting on that tap but couldn't confirm how it ended, so I won't run it again. "
                "Ask me for the account card to see where things stand now.")
 _TASK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_~-]{0,199}")
@@ -190,7 +192,10 @@ def release(workspace, task: str, nonce: str) -> None:
 def owned_elsewhere(workspace, task: str) -> Optional[str]:
     """For a card's handler: the answer to give, without acting, when the watcher already claimed this
     tap and this run is not that claim's own; None when the handler may act."""
-    rec = read(workspace, task)
+    rec, waited = read(workspace, task), 0.0
+    while rec and os.environ.get(CLAIM_ENV) != rec.get("claim") and live(rec) and waited < WAIT_S:
+        time.sleep(0.5)
+        rec, waited = read(workspace, task), waited + 0.5
     if not rec or (rec.get("claim") and os.environ.get(CLAIM_ENV) == rec.get("claim")):
         return None
     return answer(rec)
