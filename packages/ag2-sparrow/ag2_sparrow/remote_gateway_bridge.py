@@ -6721,6 +6721,8 @@ def _seat_lock_held(path: Path) -> bool:
         import fcntl
     except ImportError:  # pragma: no cover - Windows
         from .file_lock import FLOCK as fcntl
+        if fcntl is None:
+            return False
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:
