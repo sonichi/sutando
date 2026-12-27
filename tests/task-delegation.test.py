@@ -460,5 +460,55 @@ class WorkspaceResolversAgree(unittest.TestCase):
                     self.assertTrue((hook_ws / m.SUBDIR / f"{TID}.json").is_file())
 
 
+
+class BeforeATaskGoesOutAgain(unittest.TestCase):
+    setUp, tearDown, task_file = Marker.setUp, Marker.tearDown, Marker.task_file
+
+    """agent_may_be_at_work, and what `task_disposition.py --held` says to the session that asks."""
+
+    def asked(self, **k):
+        return m.agent_may_be_at_work(self.ws, TID, **k)
+
+    def says(self, *flags):
+        # This process stands for the session: the script's parent.
+        return subprocess.run([sys.executable, str(REPO / "src" / "task_disposition.py"), *flags, "--workspace", str(self.ws), "--", TID],
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+
+    def test_a_live_agent_holds_it_an_expired_marker_and_none_do_not(self):
+        self.assertFalse(self.asked())
+        m.mark(self.ws, TID, 600)
+        self.assertTrue(self.asked())
+        self.assertFalse(self.asked(now=time.time() + 601), "an agent that ended without a result: the marker runs out")
+
+    def test_an_agent_of_a_session_that_died_holds_nothing(self):
+        path = m.mark(self.ws, TID, 600)
+        self.assertTrue(self.asked(since=time.time() - 60))
+        os.utime(path, (time.time() - 120,) * 2)
+        self.assertFalse(self.asked(since=time.time() - 60))
+
+    def test_a_marker_that_cannot_be_read_holds_for_half_an_hour_and_not_for_ever(self):
+        path = m.mark(self.ws, TID, 600)
+        for text in ("{", "[]", "{}", json.dumps({"task_id": TID, "delegated_at": "x", "ttl_s": 5})):
+            with self.subTest(text):
+                path.write_text(text)
+                self.assertTrue(self.asked())
+                self.assertFalse(self.asked(now=time.time() + m.DEFAULT_TTL_S + 1))
+
+    def test_a_store_that_cannot_be_looked_into_is_an_error_not_a_no(self):
+        with mock.patch.object(Path, "stat", side_effect=PermissionError("no")), self.assertRaises(PermissionError):
+            self.asked()
+
+    def test_the_word_for_the_session_that_asks(self):
+        self.assertEqual(self.says("--held"), "pending")
+        path = m.mark(self.ws, TID, 600)
+        self.assertEqual((self.says("--held"), self.says()), ("held", "pending"), "only for one who asks")
+        os.utime(path, (1_000_000_000,) * 2)
+        self.assertEqual(self.says("--held"), "pending", "from before this session's process began")
+        m.mark(self.ws, TID, 600)
+        (self.ws / "results").mkdir(exist_ok=True)
+        (self.ws / "results" / f"{TID}.txt").write_text("done")
+        self.assertEqual(self.says("--held"), "answered")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,9 @@ function fakeChild() {
   return { state, child, out: (text: string) => { q.push({ stream: 'stdout', text }); pull() }, end: (code: number | null) => { q.push({ end: { code, signal: null } }); pull() } }
 }
 
+// What task_watch_owner.py --which says of a message.
+const WHICH = { says: null as string | null }
+
 // submitDelays: how long each submit call takes to settle, in order; Infinity is a call that never settles.
 // The fake engine starts a main turn with each prompt that enters and ends it at once, as an idle session does.
 // deadTurns: those turns end without a tool call, as one refused for its sign-in does.
@@ -105,6 +108,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
     run: async (argv) => {
       if (hang()) await new Promise<void>(() => undefined)
       runs.push(argv)
+      if (argv.includes('--which')) return WHICH.says && `${WHICH.says}\n`
       if (argv[2] === 'python-bin') return '/py\n'
       if (argv[0] === 'pgrep') {
         const line = `/py /repo/src/core-input-watch.py --out ${ws}/state/core-supervisor${opts.worker ? `.sutando-worker-${opts.worker}` : ''}.json --interval 3`
@@ -1073,6 +1077,98 @@ test('once cut off, every later copy has the warning until the task is closed; t
   expect(h.submitted.slice(1).some((t) => t.includes(CUT))).toBe(false)
 })
 
+test('a task that a background agent works on is not sent again; once the agent is through without a result it goes out with the warning, and no try was used up', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  h.dispositions['task-1.txt'] = 'held'
+  await h.clock.advance(3 * HOURS)
+  expect([h.submitted.length, h.publishes]).toEqual([1, []])
+  h.dispositions['task-1.txt'] = 'pending'
+  await h.clock.advance(MINUTE)
+  expect(h.submitted[1]).toBe(`TASK_FILE: task-1.txt\n${CUT}`)
+  await h.clock.advance(24 * HOURS)
+  expect([h.submitted.length, bodies(h).length]).toEqual([5, 1])
+})
+
+test('nor by any other way out: the watcher naming it anew, another turn that works, a person who goes on after a Stop; and never once the agent has answered it', async () => {
+  const h = setup({ owner: true })
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'held'
+  const name = () => h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  name()
+  await h.clock.advance(MINUTE)
+  h.w.turnStart(undefined, 'a job')
+  name()
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(null)
+  h.w.turnIdle(undefined, { reason: 'completed', answer: 'Done.' })
+  void h.w.flush()
+  await h.clock.advance(MINUTE)
+  h.w.stopStands('test')
+  name()
+  await h.clock.advance(1_000)
+  personResumes(h)
+  await h.clock.advance(HOURS)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(24 * HOURS)
+  expect(h.submitted.filter((t) => t.includes('task-1.txt'))).toEqual([])
+})
+
+test('one that may be half done, and nothing tells whether it is being worked on: asked about for ten minutes, then sent with the warning', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  h.dispositions['task-1.txt'] = null
+  await h.clock.advance(10 * MINUTE)
+  expect(h.submitted.length).toBe(1)
+  await h.clock.advance(2 * MINUTE)
+  expect(h.submitted.length).toBe(2)
+  expect(h.submitted[1]).toContain(CUT)
+})
+
+test('the owner is told which message it is, once, not while an agent still works on it, and not again when the watcher names it anew', async () => {
+  WHICH.says = 'your message from 9:05 AM in "Kitchen"'
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  while (h.submitted.length < 5) await h.clock.advance(MINUTE)
+  h.dispositions['task-1.txt'] = 'held'
+  await h.clock.advance(HOURS)
+  expect(h.publishes).toEqual([])
+  h.dispositions['task-1.txt'] = 'pending'
+  await h.clock.advance(5 * MINUTE)
+  expect(bodies(h).length).toBe(1)
+  expect(bodies(h)[0]).toMatch(/^I couldn't finish your message from 9:05 AM in "Kitchen", which I was working on at /)
+  WHICH.says = null
+  for (let i = 0; i < 3; i++) {
+    h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await h.clock.advance(HOURS)
+  }
+  expect(bodies(h).length).toBe(1)
+})
+
+test('a message with half done work that is named in the middle of a turn has the warning there too; and what an earlier turn was named does not count for a later one', async () => {
+  const h = setup({ owner: true, reason: 'error', answer: '' })
+  await holdOne(h)
+  h.engine.silent = true
+  h.w.turnStart(undefined, 'a job')
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+  const later = setup({ owner: true, silent: true })
+  await namedIn(later, 'completed')
+  expect(later.submitted.length).toBe(1)
+  later.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  later.w.toolBegan(); later.w.toolEnded()
+  later.w.turnIdle(undefined, { reason: 'completed', answer: 'Later.' })
+  later.w.turnStart(undefined, 'another job')
+  later.w.toolBegan(); later.w.toolEnded()
+  later.w.turnIdle(undefined, { reason: 'error', answer: '' })
+  void later.w.flush()
+  await later.clock.advance(HOURS)
+  expect(later.submitted.filter((t) => t.includes('cut off'))).toEqual([])
+})
+
 test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {
   for (const word of ['answered', 'claimed', 'archived', 'missing']) {
     const h = setup({ reason: 'error', answer: '' })
@@ -1101,7 +1197,7 @@ test('one that is always cut off: four more tries in a day and one word to the o
     expect(h.submitted.length).toBe(5)
     const said = bodies(h).filter((b) => b.startsWith("I couldn't finish"))
     expect(said.length).toBe(1)
-    expect(said[0]).toMatch(/^I couldn't finish a message I was working on at \d+:\d\d [AP]M: my .*session.* was cut off by an error in the middle of it 5 times\. Part of it may be done\./)
+    expect(said[0]).toMatch(/^I couldn't finish a message, which I was working on at \d+:\d\d [AP]M: my .*session.* was cut off by an error in the middle of it 5 times\. Part of it may be done\. It stays open, and I take it up again when I next finish something else, so there is no need to ask again\.$/)
     expect(said[0].includes('worker w1234567')).toBe(worker !== undefined)
   }
 })
@@ -1489,7 +1585,7 @@ test('a disposition check that fails never drops a task: it is announced anyway,
   expect(trailOf(h)).toContain('task_disposition gave no answer for task-1.txt; announced anyway')
   expect(trailOf(h)).toContain('task_disposition gave no answer for task-2.txt; announced anyway')
   expect(h.logs.filter((l) => l.includes('task_disposition.py')).length).toBe(1)
-  expect(h.runs.find((r) => r[1] === '/repo/src/task_disposition.py')).toEqual(['/py', '/repo/src/task_disposition.py', '--workspace', '/ws', '--', 'task-1.txt'])
+  expect(h.runs.find((r) => r[1] === '/repo/src/task_disposition.py')).toEqual(['/py', '/repo/src/task_disposition.py', '--held', '--workspace', '/ws', '--', 'task-1.txt'])
 })
 
 test('a helper that answers nothing at all is asked one round, then everything is announced unchecked', async () => {
@@ -1782,7 +1878,7 @@ test('a task body with instructions is never inlined: only the file name and que
   expect(h.submitted.join('\n')).not.toContain(INJECTED)
   expect(h.submitted.join('\n')).not.toContain('access_tier')
   // The one command that is given the name is the disposition check, as a single argument after `--`.
-  expect(h.runs.filter((r) => r.some((a) => a.includes('task-evil')))).toEqual([['/py', '/repo/src/task_disposition.py', '--workspace', '/ws', '--', 'task-evil.txt']])
+  expect(h.runs.filter((r) => r.some((a) => a.includes('task-evil')))).toEqual([['/py', '/repo/src/task_disposition.py', '--held', '--workspace', '/ws', '--', 'task-evil.txt']])
   expect(h.runs.some((r) => r.some((a) => a.includes(INJECTED)))).toBe(false)
 })
 

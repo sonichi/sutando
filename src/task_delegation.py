@@ -29,6 +29,7 @@ hook through the `holder` command, scripts/unanswered-tasks.py, the orphan class
 named by the caller's injected lookup, else BACKGROUND_HOLDER for a live marker, else None.
 The `holder` command injects the router sentinel lookup only when given `--deliveries`.
 A published result clears its task's marker (src/result_publish.py).
+`agent_may_be_at_work()` is asked before a task is announced to the session (task_disposition.py --held).
 
 This is distinct from a worker-pool delivery sentinel (src/delivery/task_dispatch.py):
 that hands a task to another runtime instance with no expiry, and notifiers route on it.
@@ -157,6 +158,27 @@ def is_delegated(workspace, task_id: str, *, task_file=None, now: float | None =
         return False
     age = (time.time() if now is None else now) - at
     return -_FUTURE_SLACK_S <= age < ttl
+
+
+def agent_may_be_at_work(workspace, task_id: str, *, task_file=None, since: float | None = None,
+                         now: float | None = None) -> bool:
+    """The one rule before a task goes out again: may a background agent of this session still work on it? `since`: when the
+    session's process began; its agents live in it, so a marker from before that is a dead agent's. A marker that can't be
+    read holds for DEFAULT_TTL_S from its last write: doing it twice is worse than half an hour's wait. OSError propagates."""
+    path = marker_path(workspace, task_id)
+    now = time.time() if now is None else now
+    try:
+        written = path.stat().st_mtime
+        if since is not None and written < since:
+            return False
+        d = _read_marker(path)
+    except FileNotFoundError:
+        return False
+    except ValueError:
+        return now - written < DEFAULT_TTL_S
+    if not isinstance(d, dict) or d.get("task_id") != task_id or not (_finite(d.get("delegated_at")) and _finite(d.get("ttl_s"))):
+        return now - written < DEFAULT_TTL_S
+    return is_delegated(workspace, task_id, task_file=task_file, now=now)
 
 
 def holder(workspace, task_id: str, *, task_file=None, worker_holder=None,
