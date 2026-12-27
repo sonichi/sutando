@@ -806,7 +806,8 @@ def _atomic_private_json(path: Path, payload: dict) -> None:
     os.chmod(path.parent, 0o700)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):  # without it (Windows) the file has its folder's access rules
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
@@ -4109,7 +4110,8 @@ def _backup_tier_map_to_disk(tm):
         # sequence leaves a window where the tmp holds the same authorization data
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
-            os.fchmod(fh.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o600)
             fh.write(payload)
         os.replace(tmp, _TIER_MAP_BACKUP_FILE)
     except Exception:
@@ -6717,8 +6719,8 @@ def _seat_lock_held(path: Path) -> bool:
     """Whether a running seat holds this lock (seat.py holds `taking.lock` exclusively once it serves)."""
     try:
         import fcntl
-    except ImportError:
-        return False
+    except ImportError:  # pragma: no cover - Windows
+        from .file_lock import FLOCK as fcntl
     try:
         fd = os.open(path, os.O_RDONLY)
     except OSError:

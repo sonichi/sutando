@@ -122,7 +122,8 @@ def write_turn_context(state_dir: Path, context: dict) -> Path:
         with os.fdopen(fd, "w") as fh:
             json.dump(context, fh, sort_keys=True)
             fh.flush()
-            os.fchmod(fh.fileno(), 0o400)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), 0o400)
             os.fsync(fh.fileno())
         # link() fails on an existing name where rename() would silently replace it
         os.link(tmp, path)

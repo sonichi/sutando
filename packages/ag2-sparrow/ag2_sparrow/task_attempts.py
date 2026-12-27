@@ -1495,7 +1495,8 @@ def write_if_absent(path: Path, text: str, claim: "Callable[[list], bool] | None
         with os.fdopen(fd, "wb") as fh:
             fh.write(text.encode("utf-8"))
             fh.flush()
-            os.fchmod(fh.fileno(), mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         if claim is not None and not claim(file_identity(Path(tmp))):
             return False

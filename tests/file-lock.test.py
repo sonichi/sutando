@@ -150,8 +150,10 @@ class LockContract(unittest.TestCase):
                 file_lock.try_lock_fd(42)
 
     def test_posix_delegation(self):
-        fake = Mock(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
+        fake = Mock(LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
         with patch.object(file_lock, "fcntl", fake):
+            file_lock.lock_fd(42, shared=True)
+            fake.flock.assert_called_with(42, 1)
             file_lock.lock_fd(42)
             fake.flock.assert_called_with(42, 2)
             file_lock.lock_fd(42, blocking=False)

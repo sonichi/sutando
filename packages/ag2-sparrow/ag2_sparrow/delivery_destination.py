@@ -14,8 +14,8 @@ from pathlib import Path
 
 try:
     import fcntl
-except ImportError:  # Windows
-    fcntl = None
+except ModuleNotFoundError:  # pragma: no cover - Windows, where file_lock.FLOCK answers the flock call
+    from .file_lock import FLOCK as fcntl
 
 from .outbox import ITEMS_DIR, list_items, valid_pid
 from .proactive_routing import PROACTIVE_OUTBOX_DIRNAME, is_bare_room
@@ -55,15 +55,12 @@ def send_lock(result_dir: Path, wait: "float | None" = None):
     every process and restart locks the same inode. The drain holds it across the outbox's
     dispatch-time recheck and send, and a producer holds it while it commits an answer or a
     message about a task; acquisition is the linearization point. Released on every exit; SendLockUnavailable when it cannot be taken
-    within `wait` seconds. A platform without flock (no Hatch there) skips it."""
-    if fcntl is None:
-        yield
-        return
+    within `wait` seconds."""
     wait = PRODUCER_LOCK_WAIT_S if wait is None else wait
     try:
         lock_dir = Path(result_dir) / SEND_LOCK_DIR
         lock_dir.mkdir(mode=0o700, exist_ok=True)
-        fd = os.open(lock_dir / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock_dir / "lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as e:
         raise SendLockUnavailable(str(e)) from e
     try:
