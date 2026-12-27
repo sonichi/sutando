@@ -893,13 +893,13 @@ class OwnStop(BridgeStop):
     """A run a newer run of the same task replaces keeps its turn; after an Escape of its own the skill types the next
     line itself, and leaves the Mod a mark that says whose Escape it was."""
 
-    WHERE = ("77", "%3", "sutando-core")
+    WHERE = ("77", "%3", "sutando-core", "4711")
 
     class Tmux(FakeTmux):
         def __call__(self, argv):
-            if argv[-1] == "#{pid}\t#{pane_id}\t#{session_name}":
+            if argv[-1] == "#{pid}\t#{pane_id}\t#{session_name}\t#{pane_pid}":
                 self.calls.append(argv)
-                return "77\t%3\tsutando-core\n"
+                return "77\t%3\tsutando-core\t4711\n"
             return super().__call__(argv)
 
     def mark(self):
@@ -1088,15 +1088,15 @@ class OwnStop(BridgeStop):
         again = self.Tmux()                             # no key went, so the same cancel may try again; after one it may not
         self.assertEqual([self.cancel(TARGET, again)[0], self.cancel(TARGET, again)[0]], [1, 1])
 
-    def resume(self, codes, turn_after=None, answered_after=None, tmux=None):
+    def resume(self, codes, turn_after=None, answered_after=None, tmux=None, clears=(5,)):
         """resume() against a sender that exits with `codes` in turn; what it was asked, and its verdict."""
         asked, now, self.cleared = [], [0.0], []
         tmux = tmux or self.Tmux()
 
         def send(line, session, runtime, **k):
             if k.get("clear_own"):
-                self.cleared.append(line)
-                return si_outcome(5)                    # not our own line: left as it is
+                self.cleared.append(line)               # 5, not our own line: left as it is
+                return si_outcome(clears[min(len(self.cleared), len(clears)) - 1])
             asked.append((line, session, runtime, k))
             return si_outcome(codes[min(len(asked), len(codes)) - 1])
 
@@ -1130,6 +1130,12 @@ class OwnStop(BridgeStop):
         for stop in ({"turn_after": 2}, {"answered_after": 2}):
             asked, ok, _ = self.resume([5], **stop)
             self.assertEqual((len(asked), ok), (2, True), "somebody went on already")
+
+    def test_a_clearing_that_could_not_be_tried_is_tried_again(self):
+        for clears, times in (((12, 75, None, 0), 4), ((12, 5), 2), ((5,), 1)):
+            with self.subTest(clears):
+                asked, ok, _ = self.resume([5, 5, 5, 5, 0], clears=clears)
+                self.assertEqual((ok, self.cleared), (True, [f"TASK_FILE: {TARGET}.txt"] * times))
 
     def test_a_turn_id_that_cannot_be_read_right_after_the_escape_is_no_new_turn(self):
         for missing in (None, ""):
@@ -1305,14 +1311,16 @@ class RealPane(BridgeStop):
         self.until(lambda: (d / "stopped").exists())
         return d
 
-    def test_while_our_line_waits_no_other_window_and_no_new_session_of_that_name_gets_it(self):
-        for new_session in (False, True):
+    def test_while_our_line_waits_no_other_window_and_no_session_started_anew_gets_it(self):
+        for new_session in (False, True, "in the same pane"):
             with self.subTest(new_session=new_session):
                 self.pane(draft="half a sentence")          # so our line can't go yet
                 self.start("task_cancelled")
                 self.until(lambda: self.got("stopped"))
                 time.sleep(3)
-                if new_session:
+                if new_session == "in the same pane":
+                    other = self.another_window("respawn-pane", "-k", "-t", "=sutando-core:0")
+                elif new_session:
                     subprocess.run(["tmux", "-S", self.sock, "set-option", "-g", "exit-empty", "off"], check=True)
                     subprocess.run(["tmux", "-S", self.sock, "kill-session", "-t", "=sutando-core"], check=True)
                     other = self.another_window("new-session", "-d", "-s", "sutando-core", "-x", "90", "-y", "20")

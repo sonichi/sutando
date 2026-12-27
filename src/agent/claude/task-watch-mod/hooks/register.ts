@@ -45,11 +45,14 @@ export const FAILED_STARTS_AGAIN_MS = 3 * 3_600_000
  */
 export const FAILED_STARTS = 5
 const FAILED_STARTS_SURE = 2
-/** What a dead turn took is sent again after these waits, the last one as often as it dies: an idle session has no
- *  later turn that would bring it back. The second try falls before the first notice. */
-export const DEAD_TURN_AGAIN_MS = [60_000, 480_000, 1_800_000]
-/** The same once the owner has heard of it for the last time: a message whose turns always die goes out a few times a day. */
-export const DEAD_TURN_LATER_MS = 3 * 3_600_000
+/** A message whose turn died, or was answered in words only, goes out again after these waits, each message by its own count;
+ *  the last one for good, a few times a day. The second try falls before the first notice. */
+export const DEAD_TURN_AGAIN_MS = [60_000, 480_000, ...Array.from({ length: 6 }, () => 1_800_000), 3 * 3_600_000]
+/** Other work in the session brings a message back at once, unless it died more often than this while that work went well:
+ *  then the fault is the message's own. */
+const DEATHS_PASSING = 2
+/** So many turns that died on one message, in a session that works otherwise, and its owner hears of it. */
+const DEATHS_TOLD = 5
 const STUCK_TICK_MS = 60_000
 // Every so many ticks it is asked whether anything of the run still waits.
 const STUCK_CHECK_TICKS = 5
@@ -68,9 +71,9 @@ const WORDS_ONLY_AGAIN = 3
 const QUEUED_LINE_MS = 2_000
 /** How often our line for the person is tried again while something stands in the input box. */
 const GO_ON_AGAIN_MS = 10_000
-// Only into an empty box, and Enter only while it holds exactly this line and this very pane is the session's window in
+// Only into an empty box, and Enter only while it holds exactly this line and this very pane, with the same process, is the session's window in
 // front, where the sender types. $1 the shared sender, $2 the tmux socket, $3 this pane, $4 the line. Prints `rc=<the sender's exit>`.
-const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && [ -n "$s" ] || exit 1; w="$(printf \'[ "$(tmux -S %q display-message -p -t %q "#{pane_id}")" = %q ]\' "$2" "$s" "$3")"; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while "$w" >/dev/null 2>&1; echo "rc=$?"'
+const GO_ON_SH = 's="$(tmux -S "$2" display-message -p -t "$3" "#{session_name}")" && i="$(tmux -S "$2" display-message -p -t "$3" "#{pane_id} #{pane_pid}")" && [ -n "$s" ] && [ -n "$i" ] || exit 1; w="$(printf \'[ "$(tmux -S %q display-message -p -t %q "#{pane_id} #{pane_pid}")" = %q ]\' "$2" "$s" "$i")"; bash "$1" "$s" "$4" --socket "$2" --runtime claude --refuse-if-pending --only-while "$w" >/dev/null 2>&1; echo "rc=$?"'
 // The sender's exits after which the line may stand in the box or have been sent: never typed a second time. After 10 it
 // was taken out again and no Enter went, so that is tried again like text in the box (5) or a question there (11).
 const GO_ON_UNSURE = new Set(['9', '125'])
@@ -245,8 +248,9 @@ export function stuckNotice(n: number, since: number, worker: string, account: b
 
 /** The owner's message about one message that turn after turn ended without an answer for; it is not announced again.
  *  `which` is task_watch_owner.py's: "your message from 9:05 AM in ..." for one the owner sent, else "a message ...". */
-export function unansweredNotice(times: number, worker: string, which: string): string {
-  return `I gave no answer to ${which || 'a message'}: ${sessionName(worker)} took it up ${times} times and wrote none. I'm not trying it again by myself.`
+export function unansweredNotice(times: number, worker: string, which: string, goesOn = false): string {
+  return `I gave no answer to ${which || 'a message'}: ${sessionName(worker)} took it up ${times} times and wrote none. `
+    + (goesOn ? 'I go on trying a few times a day.' : "I'm not trying it again by myself.")
     + (which.startsWith('your ') ? ' If you still need the answer, please ask me again.' : '')
 }
 
@@ -259,6 +263,20 @@ export function runningAgainNotice(worker: string): string {
 /** How a start failed: refused by the engine (with its words), or taken, open or begun without anything coming of it. */
 type Failure = 'refused' | 'no turn' | 'still open' | 'a turn without a tool call'
 
+/** A message that a turn of ours took and left open: since when, how many turns died on it, how many of them with other work
+ *  going well since the one before (`own`, by `worked`), how many had only words, whether the last one was cut off in the
+ *  middle of its work, and the turn whose wait counts (0: none waits). */
+interface Again {
+  since: number
+  deaths: number
+  own: number
+  worked: number
+  words: number
+  cut: boolean
+  turn: number
+  told: boolean
+}
+
 /** One run of failed starts: since when, how long the computer was awake in it, its tasks, and the owner's notices. */
 interface Stuck {
   since: number
@@ -268,9 +286,6 @@ interface Stuck {
   why: string
   names: Set<string>
   told: number
-  /** A dead turn's tasks wait to be sent again, and how often they were. */
-  resending: boolean
-  resent: number
   nextTell: number
   notice: Notice
 }
@@ -422,18 +437,16 @@ export class TaskWatch {
   private stuck: Stuck | null = null
   // The owner was told that the session is stuck, and has not heard since that it works again.
   private toldStuck = false
-  // The one wait after a dead turn that counts (sendAgain): a later one ends the one before.
-  private againId = 0
+  // What a turn the person stopped had taken: looked at again after a later turn.
   private takenInVain = new Set<string>()
-  // How often a task's turn ended with words and no tool call; one that failed is not counted, it was never tried.
-  private wordsOnly = new Map<string, number>()
+  private again = new Map<string, Again>()
+  // Counts the turns that worked, by their tool calls.
+  private worked = 0
   private toolsRunning = 0
   private turnTools = 0
   private turnBy: string | undefined
   private givenUp = false
   private worker: string | null = null
-  // Messages whose last turn an error cut off after its first tool call: since when, how often sent again, by which turn.
-  private cut = new Map<string, { since: number; tries: number; turn: number }>()
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -470,27 +483,18 @@ export class TaskWatch {
     // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
-    const cut = ours.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
-    for (const n of ours) if (!cut.includes(n)) this.cut.delete(n)
     // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
-    if (ours.length && !this.turnTools) {
-      // Whatever it said, no tool call means no result file: its task is looked at again after a later turn.
-      for (const n of ours) {
-        const times = answered ? (this.wordsOnly.get(n) ?? 0) + 1 : 0
-        if (answered) this.wordsOnly.set(n, times)
-        if (times <= WORDS_ONLY_AGAIN) this.takenInVain.add(n)
-        else {
-          this.note(`${n} was answered in words only ${times} times and still waits; not announced again`)
-          detach(this.tellUnanswered(n, times))
-        }
+    const died = how.reason === 'error' || !this.turnTools && !answered && how.reason !== 'aborted'
+    for (const n of ours) {
+      if (died) detach(this.comeBack(n, how.reason === 'error' && (this.turnTools > 0 || this.again.get(n)?.cut === true) ? 'cut' : 'dead'))
+      else if (answered && !this.turnTools) detach(this.comeBack(n, 'words'))
+      else {
+        this.again.delete(n)
+        if (!this.turnTools) this.takenInVain.add(n)
       }
-      if (!answered && how.reason !== 'aborted') this.failedStart('a turn without a tool call', ours)
     }
-    for (const n of cut) {
-      this.takenInVain.delete(n)        // it has a clock of its own
-      detach(this.cutOff(n))
-    }
+    if (ours.length && died && !this.turnTools) this.failedStart('a turn without a tool call', ours)
     this.turnBy = undefined
     if (how.reason === 'aborted') {
       this.stopSeen = true
@@ -504,25 +508,46 @@ export class TaskWatch {
   }
 
   /**
-   * An error, a usage limit most of all, ended the turn on `n` in the middle of its work. The engine runs no Stop hook then,
-   * so in an idle session nothing else brings the message back. It is sent again after a wait; whether its task is
-   * still open is asked right before the submit, as for any other (drain). Tries at a usage limit are not counted.
+   * A turn of ours ended and left `n` open: it died without a tool call, or an error (a usage limit most of all) cut it off
+   * in the middle of its work, or it had only words. The engine runs no Stop hook after an error, and an idle session has no
+   * later turn, so each such message has a clock of its own. Whether its task is still open is asked right before the
+   * submit, as for any other (drain). At a usage limit it waits for the end of that, and no death is counted.
    */
-  private async cutOff(n: string): Promise<void> {
-    const c = this.cut.get(n) ?? { since: 0, tries: 0, turn: 0 }
+  private async comeBack(n: string, how: 'cut' | 'dead' | 'words'): Promise<void> {
+    const c = this.again.get(n) ?? { since: 0, deaths: 0, own: 0, worked: -1, words: 0, cut: false, turn: 0, told: false }
     const turn = c.turn = this.mainTurns
-    this.cut.set(n, c)
-    const over = () => this.stopped || this.cut.get(n) !== c || c.turn !== turn
+    this.again.set(n, c)
+    c.cut = how === 'cut'
+    if (how !== 'words') {
+      c.deaths++
+      if (c.worked !== this.worked) c.own++
+      c.worked = this.worked
+    } else if (++c.words > WORDS_ONLY_AGAIN) {
+      c.turn = 0
+      this.note(`${n} was answered in words only ${c.words} times and still waits; not announced again`)
+      return this.tellUnanswered(n, c.words)
+    }
+    const waits = c.cut ? CUT_OFF_AGAIN_MS : DEAD_TURN_AGAIN_MS
+    const over = () => this.stopped || this.again.get(n) !== c || c.turn !== turn
     const atLimit = async () => LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')
     c.since ||= await this.host.now()
-    await this.host.sleep(CUT_OFF_AGAIN_MS[0])
+    await this.host.sleep(waits[0])
+    if (over()) return
     if (await atLimit()) {
+      if (how !== 'words' && !over()) c.deaths--
       for (let waited = 0; !over() && waited < CUT_OFF_AT_LIMIT_MS && await atLimit(); waited += STUCK_TICK_MS) await this.host.sleep(STUCK_TICK_MS)
-    } else if (c.tries === CUT_OFF_AGAIN_MS.length) {
+    } else if (c.cut && c.deaths > waits.length) {
       return over() ? undefined : this.tellCutOff(n, c)
-    } else await this.host.sleep(CUT_OFF_AGAIN_MS[c.tries++] - CUT_OFF_AGAIN_MS[0])
+    } else {
+      if (how === 'dead' && c.deaths >= DEATHS_TOLD && !c.told && !this.toldStuck) {
+        c.told = true
+        detach(this.tellUnanswered(n, c.deaths, true))
+      }
+      await this.host.sleep(waits[Math.min(how === 'words' ? c.words : c.deaths, waits.length) - 1] - waits[0])
+    }
     if (over() || this.turnRunning && this.turnText.includes(`TASK_FILE: ${n}`)) return
-    this.note(`sending again what an error cut off (try ${c.tries}): ${n}`)
+    c.turn = 0
+    this.note(`sending again what a turn left open (${c.deaths} died on it, ${c.words} had only words): ${n}`)
     this.noticed.push(n)
     if (this.turnRunning) return        // checked and sent when that turn ends
     this.requeueNoticed()
@@ -530,21 +555,34 @@ export class TaskWatch {
   }
 
   /** It is given up: the owner hears of it once, if its task still waits. */
-  private async tellCutOff(n: string, c: { since: number; tries: number }): Promise<void> {
+  private async tellCutOff(n: string, c: Again): Promise<void> {
     const worker = await this.workerId()
     const notice: Notice = { name: null }
-    while (!this.stopped && this.cut.get(n) === c) {
+    while (!this.stopped && this.again.get(n) === c) {
       if ((await this.stillPending(`TASK_FILE: ${n}`, true)) === null) return
-      const { end } = await this.publish(notice, () => (this.stopped || this.cut.get(n) !== c ? null : cutOffNotice(c.tries + 1, c.since, worker)))
-      this.note(`${n} was cut off ${c.tries + 1} times and is not sent again; the owner notice: ${end}`)
+      const { end } = await this.publish(notice, () => (this.stopped || this.again.get(n) !== c ? null : cutOffNotice(c.deaths, c.since, worker)))
+      this.note(`${n} was cut off ${c.deaths} times and is not sent again; the owner notice: ${end}`)
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
     }
   }
 
+  /**
+   * `text`, or the part of it that goes out now: a message that a turn left open before goes alone, after the new ones, so
+   * one that kills its turn takes no other with it. The rest goes back in front of the buffer.
+   */
+  private apart(text: string): string {
+    const names = taskNames(text)
+    const before = names.filter((n) => this.again.has(n))
+    if (names.length < 2 || !before.length) return text
+    const now = before.length < names.length ? names.filter((n) => !this.again.has(n)) : before.slice(0, 1)
+    this.ann.unshift(withoutHandled(text, new Set(now)) ?? '')
+    return withoutHandled(text, new Set(names.filter((n) => !now.includes(n)))) ?? text
+  }
+
   /** `text` with the warning for those of its messages whose last turn was cut off. */
   private warned(text: string): string {
-    const cut = taskNames(text).filter((n) => this.cut.has(n))
+    const cut = taskNames(text).filter((n) => this.again.get(n)?.cut)
     return cut.length ? `${text}\n${cutOffLine(cut)}` : text
   }
 
@@ -784,32 +822,14 @@ export class TaskWatch {
   private failedStart(how: Failure, names: readonly string[], why = ''): void {
     if (TOLD_ELSEWHERE_RE.test(why)) return this.brokenOff()
     if (this.stopped) return
-    const run = this.stuck ?? { since: 0, waited: 0, refusals: 0, sure: 0, why: '', names: new Set<string>(), told: 0, nextTell: 0, notice: { name: null }, resending: false, resent: 0 }
+    const run = this.stuck ?? { since: 0, waited: 0, refusals: 0, sure: 0, why: '', names: new Set<string>(), told: 0, nextTell: 0, notice: { name: null } }
     if (how === 'refused') run.refusals++
     else run.sure++
-    if (how === 'a turn without a tool call' && !run.resending) detach(this.sendAgain(run))
     run.why = why || run.why
     for (const n of names) run.names.add(n)
     if (this.stuck) return
     this.stuck = run
     detach(this.watchStuck(run))
-  }
-
-  /** After a dead turn: what it took is announced again once the wait is over, if it still waits (stillPending). Not at
-   *  a usage limit but once it has lifted, also when the run has ended for it; a turn that worked has taken them all. */
-  private async sendAgain(run: Stuck): Promise<void> {
-    run.resending = true
-    const id = ++this.againId
-    await this.host.sleep(run.told > 1 ? DEAD_TURN_LATER_MS : DEAD_TURN_AGAIN_MS[Math.min(run.resent, DEAD_TURN_AGAIN_MS.length - 1)])
-    while (!this.stopped && id === this.againId && LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')) await this.host.sleep(STUCK_TICK_MS)
-    run.resending = false
-    if (this.stopped || id !== this.againId || !this.takenInVain.size) return
-    run.resent++
-    this.note(`sending again what a dead turn took (try ${run.resent}): ${[...this.takenInVain].join(' ')}`)
-    this.noticed.push(...this.takenInVain)
-    this.takenInVain.clear()
-    this.requeueNoticed()
-    await this.deliver()
   }
 
   /**
@@ -872,6 +892,7 @@ export class TaskWatch {
    * tasks that dead turns took are looked at again when this turn ends: they were delivered, and maybe not handled.
    */
   private works(): void {
+    this.worked++
     this.takeUpAgain()
     this.stuck = null
     this.givenUp = false
@@ -880,10 +901,17 @@ export class TaskWatch {
     detach(this.tellRunningAgain())
   }
 
-  /** What turns without a tool call took goes back to be checked and announced when this turn ends; not what this very turn is about. */
+  /** A turn that worked brings back, when it ends, what stopped turns took and what died for the session's sake; what dies while
+   *  other work goes well waits for its own time. Not what this very turn is about, nor what was cut off in the middle of its work. */
   private takeUpAgain(): void {
-    this.noticed.push(...[...this.takenInVain].filter((n) => !this.turnText.includes(`TASK_FILE: ${n}`)))
+    const other = (n: string) => !this.turnText.includes(`TASK_FILE: ${n}`)
+    this.noticed.push(...[...this.takenInVain].filter(other))
     this.takenInVain.clear()
+    for (const [n, c] of this.again) {
+      if (!c.turn || c.cut || c.own > DEATHS_PASSING || !other(n)) continue
+      c.turn = 0
+      this.noticed.push(n)
+    }
   }
 
   /** A main-loop tool call runs: the session works, also when its turn began before this module was loaded. */
@@ -899,14 +927,14 @@ export class TaskWatch {
   }
 
   /** Once for each message given up; a definite failure is tried again, an unknown outcome is not. */
-  private async tellUnanswered(name: string, times: number): Promise<void> {
+  private async tellUnanswered(name: string, times: number, goesOn = false): Promise<void> {
     const worker = await this.workerId()
     const path = name.startsWith('/') ? name : `${this.inbox}/${name}`
     const which = this.py && this.ws
       ? (await this.host.run([this.py, `${this.repo}/src/task_watch_owner.py`, '--workspace', this.ws, '--which', '--', path]))?.trim() ?? '' : ''
     const notice: Notice = { name: null }
     while (!this.stopped) {
-      const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker, which)))
+      const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker, which, goesOn)))
       this.note(`the owner notice about a message without an answer: ${end}`)
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
@@ -1193,18 +1221,19 @@ export class TaskWatch {
       while (!this.stopped && !this.turnRunning && !this.paused) {
         const held = this.ann.take()
         if (!held) return
-        const text = await this.stillPending(held)
+        const open = await this.stillPending(held)
         if (this.stopped) return
-        if (text === null) {
+        if (open === null) {
           this.nothingLeft()
           continue
         }
         if (this.turnRunning || this.paused) {
           // A main turn began, or a Stop landed, during the check: back in front, checked again at the next flush.
-          this.ann.unshift(text)
+          this.ann.unshift(open)
           this.showWaiting()
           continue
         }
+        const text = this.apart(open)
         if (text !== held) this.showWaiting(taskNames(text).length)
         const id = ++this.submits
         let timedOut = false
