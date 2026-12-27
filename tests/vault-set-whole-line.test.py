@@ -237,6 +237,26 @@ class Grammar(unittest.TestCase):
             self.assertTrue(answer >= 0 or out == text, text)
             self.assertEqual(grammar.redact_vault_commands(out), out, text)
 
+    def test_a_value_without_quotes_may_go_on_in_the_next_line(self):
+        """When that line is a lone word that is no plain one, or behind a line long enough to be broken; or a text that
+        begins with a part of a key. Else the value ends with its line, and what follows stays."""
+        long = "zq" + "A1b2" * 16
+        for text in (f"vault set KEY {long}\nzqrest", f"vault set KEY {long}\nzq-9_x", "vault set KEY zqone\nzq-9_x", "vault set KEY zqone\nzq2b9c4 and more", "vault set KEY zqone\nzqa_bcd= then restart",
+                     f"@bot vault set KEY {long}\nzq2b9c4 zqd8\nlast"):
+            seen = []
+            out = grammar.replace_commands(text, lambda c: seen.append(c.value) or "X")
+            self.assertEqual((seen, "zq" in out.replace("@bot ", "")), ([None], False), text)
+        for value in ("zqone", long):
+            for after in ("\nplease test it", "\n2pm is fine", "\nhttps://a.example/1 is the page", "\nfollow-up tomorrow, thanks", "\n3 things are open", "\n\nzq-9_x", "\n- a list", ""):
+                seen = []
+                self.assertEqual((grammar.replace_commands(f"vault set KEY {value}{after}", lambda c: seen.append(c.value) or "X"), seen), (f"X{after}", [value]), after)
+        seen = []
+        self.assertEqual((grammar.replace_commands("vault set KEY zqone\nthanks", lambda c: seen.append(c.value) or "X"), seen), ("X\nthanks", ["zqone"]))
+
+    def test_what_stands_before_the_command_is_read_as_before(self):
+        for before, opens in (("[tag] ", True), ("[[tag] ", True), ("[a [b] c] ", False), ("[no end ", False), ("[[[ ", True), ("<@1> ", True), ("<@1 ", True), ("<#no end ", False), ("@a]word ", True), ("[a] <@b> [ ", True)):
+            self.assertEqual(grammar._opens(before), opens, before)
+
     def test_formatting_closed_after_the_value_is_no_part_of_it(self):
         for text, value in (("`vault set KEY zqword`", "zqword"), ("**vault set KEY zqword**", "zqword"), ('_vault set KEY "zqa b"_', "zqa b"),
                             ("||vault set KEY zqword||", "zqword"), ("**`vault set KEY zqword`**", "zqword"), ("vault set KEY zqword*", "zqword*")):
@@ -262,7 +282,7 @@ class Grammar(unittest.TestCase):
     def test_a_long_message_is_read_in_time(self):
         import time
         began = time.monotonic()
-        for text in ('vault set K "' * 4000, "@a" * 30000 + " vault set k v", "vault set K v " * 4000, "vault set k " + "a-" * 20000):
+        for text in ('vault set K "' * 4000, "@a" * 30000 + " vault set k v", "[" * 200_000 + " vault set K v", "<#" * 100_000 + " vault set K v", "vault set K v " * 4000, "vault set k " + "a-" * 20000):
             grammar.redact_vault_commands(text)
         self.assertLess(time.monotonic() - began, 5)
 
