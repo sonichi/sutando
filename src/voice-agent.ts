@@ -74,6 +74,7 @@ import { createConversationSummarizer, geminiSummarize } from './voice-conversat
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
 import { recordToolCall } from './conversation-store.js';
+import { forgetRemoved } from './vault-set-clean.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
 import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
@@ -1063,6 +1064,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			const goesOn = sessionRef?.conversationContext ?? { items: [] };
 			conversationLogStore.callOver(goesOn);
 			logTurns?.callOver(goesOn);
+			// Once the call's last lines and the task about it are written.
+			void conversationLogStore.drain().then(() => forgetRemoved(goesOn));
 		},
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
