@@ -289,6 +289,23 @@ class AdapterEdgeTests(unittest.TestCase):
         self.assertEqual(self.ha.poll_resolution(aid)[0], "resolved")
         self.assertEqual(self.ha.manager.get(aid).chosen_action, "approve")
 
+    def test_the_daemon_that_looks_right_after_the_answer_sees_who_gave_it(self):
+        """Another process may settle the request as soon as the answer is saved (#6156)."""
+        daemon = HumanActionAdapter(str(Path(self.tmp.name) / "ha"))
+        for rid, answer in (("r-now-a", {"1": [2]}), ("r-now-b", {"1": "Deny"})):
+            with self.subTest(answer=answer):
+                aid, seen = self.ha.open_approval(self._req(rid, action="x")), []
+                accept = self.ha.manager.apply_action
+
+                def then_the_daemon_looks(*args, **kwargs):
+                    took = accept(*args, **kwargs)
+                    seen.append(daemon.poll_resolution(aid))
+                    return took
+                with mock.patch.object(self.ha.manager, "apply_action", then_the_daemon_looks):
+                    self.ha.resolve(aid, answer, "@owner:x")
+                self.assertEqual([(got[0], got[2]) for got in seen], [("resolved", "@owner:x")])
+                self.assertEqual(self.ha.poll_resolution(aid)[2], "@owner:x")
+
     def test_answer_shape_fallbacks(self):
         aid = self.ha.open_approval(self._req("r-shape", action="x"))
         req = self.ha.manager.get(aid)

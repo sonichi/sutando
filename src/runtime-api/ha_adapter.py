@@ -198,17 +198,15 @@ class HumanActionAdapter:
             action_id_chosen = FREE_TEXT_ACTION if any(x.id == FREE_TEXT_ACTION for x in req.actions) \
                 else self._label_action(req, None, text=str(a))
             payload = str(a)
+        def by(cur: HumanRequirement) -> None:
+            cur.decided_by = resolved_by
         try:
+            # Who answered lands in the answer's own write: the daemon settles the request as soon as it sees one.
             self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision,
                                                   action_id=action_id_chosen, guard=req.guard,
-                                                  answer=payload))
+                                                  answer=payload), patch=by)
         except StaleRequirementError:
             return  # a late or duplicate answer changes nothing
-        with self.manager.store.locked():
-            cur = self.manager.get(action_id)
-            if cur is not None and not cur.terminal:
-                cur.decided_by = resolved_by
-                self.manager.store.save(cur)
         self.manager.resolve(action_id)
 
     @staticmethod
