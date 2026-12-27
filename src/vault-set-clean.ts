@@ -10,7 +10,19 @@ import { requirePython } from './python-binary.js';
 import { findRepoRoot } from './sutando_config.js';
 
 /** Never narrower than the grammar, which reads what this finds. */
-const NAMES_IT = /vault[^a-z0-9]*set(?![a-z0-9])/i;
+const COMMAND = /vault[^a-z0-9]*set(?![a-z0-9])/i;
+const decoded = (text: string) => text.replace(/(?:%[0-9a-f]{2})+/gi, (codes) => Buffer.from(codes.replaceAll('%', ''), 'hex').toString());
+/** An address is read without its encoding too, that of an address inside another one included. */
+const NAMES_IT = { test(text: string): boolean {
+	let seen = text;
+	for (let round = 0; round < 6; round++) {
+		if (COMMAND.test(seen)) return true;
+		const next = plain(decoded(seen));
+		if (next === seen || !seen.includes('%')) return false;
+		seen = next;
+	}
+	return false;
+} };
 /** One character at a time, as the grammar does: over the whole text a mark would join a letter or split off one. */
 const plain = (text: string) => Array.from(text, (c) => {
 	const one = c.normalize('NFKC');

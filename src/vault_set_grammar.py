@@ -5,13 +5,15 @@ Canonical source for `vault_intercept.py` and the vendored ag2-sparrow copy; sta
 A command is accepted in two forms, each filling its line to the end: `vault set KEY word`, and
 `vault set KEY "text"` with any kind of quotes, where the text may run over lines. In any other form it
 cannot be told where the value ends, so the command has no value and everything after it goes, to the end
-of the message. Only a sentence that mentions the command is left alone (`_is_mention`).
+of the message. Only a sentence that mentions the command is left alone (`_is_mention`). An address or a
+file name that holds the command encoded (`%20`, `+`) is left out whole, and never stored from.
 """
 from __future__ import annotations
 
 import re
 import unicodedata
 from typing import Callable, NamedTuple, Optional
+from urllib.parse import unquote_plus
 
 COMPUTER = "`python3 skills/secret-vault/secret-vault.py set KEY`"
 NOT_OWNER = "[vault: non-owner tier — ignored, with everything after it]"
@@ -38,6 +40,8 @@ NOT_HERE = ("[vault: not stored here, and removed with everything after it. AGEN
             f"the computer, with {COMPUTER} in the Sutando folder; never repeat any of it]")
 RESENT = ("[vault: not stored from this re-sent copy, and everything after the command was removed; send it again if the "
           "key is not stored]")
+LEFT_OUT = "[left out: it names the vault command, and nothing was stored]"
+LEFT_OUT_TO_THE_END = "[left out, with everything after it: it names the vault command, and nothing was stored]"
 
 # Exactly what this repository writes in place of a value: a cleaned command is not read again.
 _OURS = "|".join([*map(re.escape, (NOT_OWNER, STORED, NOT_LISTED, EMPTY, FAILED, NOTHING_WRITTEN, UNREADABLE, UNRECOGNISED,
@@ -193,12 +197,57 @@ def _read(text: str, view: str, m: "re.Match") -> "tuple[Optional[Command], int,
     return Command(key, text[first:last], quoted), start, last, end
 
 
+# An address or a file name, as far as an encoder leaves it in one piece.
+_PIECE = re.compile(r"[^\s\"<>]+")
+
+
+def _decoded(piece: str) -> str:
+    """`piece` without its encoding, that of an address inside another address too."""
+    for _ in range(5):
+        plain = unquote_plus(piece)
+        if plain == piece:
+            break
+        piece = plain
+    return piece
+
+
+def _encoded_command(text: str) -> "tuple[int, int, str] | None":
+    """(start, end, the piece decoded) of the first piece of `text` that holds the command only once it is decoded."""
+    for m in _PIECE.finditer(text):
+        piece = m.group()
+        if ("%" in piece or "+" in piece) and not _COMMAND.search(_seen(piece)):
+            plain = _decoded(piece)
+            if _COMMAND.search(_seen(plain)):
+                scheme = re.search(r"[A-Za-z][A-Za-z0-9.-]*://", piece)
+                before = scheme.start() if scheme else 0  # text joined to the address, unless the command is in it
+                return m.start() + (0 if _COMMAND.search(_seen(_decoded(piece[:before]))) else before), m.end(), plain
+    return None
+
+
+def _leave_out_encoded(text: str) -> str:
+    """`text` with each such piece left out whole, and with all that follows it where the value may stand there."""
+    out = []
+    found = _encoded_command(text)
+    while found:
+        start, end, plain = found
+        joined = plain + text[end:]
+        view = _seen(joined)
+        last = list(_COMMAND.finditer(_seen(plain)))[-1]
+        whole = re.match(r"[^\s=&#]+[\s=]+\S", view[last.end():len(plain)])  # a name and something after it
+        if not whole and _read(joined, view, _COMMAND.search(view, last.start()))[0]:
+            return "".join([*out, text[:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
+        out += (text[:start], LEFT_OUT)
+        text = text[end:]
+        found = _encoded_command(text)
+    return "".join(out) + text
+
+
 def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
     """`text` with each command replaced by what `handle` answers for it, None to leave it. A command with no
     value, and one answered ToTheEnd, takes everything after it. An attached file it covers stays."""
     view, out, done = _seen(text), [], 0
     if "vault" not in view.lower():
-        return text
+        return _leave_out_encoded(text)
     m = _COMMAND.search(view)
     while m:
         command, start, value_end, end = _read(text, view, m)
@@ -210,12 +259,12 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
                     covered[len(covered.rstrip()):])
             done = end
         m = _COMMAND.search(view, end)
-    return "".join(out) + text[done:]
+    return _leave_out_encoded("".join(out) + text[done:])
 
 
 def names_the_command(line: str) -> bool:
     """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
-    return bool(_COMMAND.search(_seen(line)))
+    return bool(_COMMAND.search(_seen(line)) or _encoded_command(line))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
