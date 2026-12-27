@@ -185,6 +185,30 @@ class Parts(unittest.TestCase):
                              "最初は482元気ですか、つぎは後で言いますね", "最初は482次は大文字で後で言いますから", "처음은 482원래 나머지는 나중에 말할게요 잠깐만요"):
                     self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
 
+    def test_a_number_called_a_code_stays_hidden(self):
+        named = {"zh": ("我的安全码是", "安全碼是", "后三位是", "最后一段是", "这个数字是", "會員卡號是", "编号是", "验证是", "授权是", "PIN是", "后面的是", "剩下的是", "帮我记一下",
+                        "數字是", "认证是", "末尾是", "结尾是", "結尾是", "开头是", "接下来是"),
+                 "ja": ("確認コードは", "会員番号は", "下の桁は", "ナンバーは", "ピンは", "認証は", "残りは", "続きは", "つぎは", "メモして、", "暗証は", "最初は", "次は", "覚えて、"),
+                 "ko": ("확인 번호는 ", "세 자리는 ", "코드는 ", "숫자는 ", "비번은 ", "핀은 ", "인증은 ", "나머지는 ", "마지막은 ", "메모해 줘 ",
+                        "비밀은 ", "다음은 ", "앞은 ", "뒤는 ", "기억해 줘 ", "적어 줘 ")}
+        after = {"zh": ("元旦前后都可以用的", "块状的那种也可以用", "人民广场那边要用的", "个性化的那个要用的", "本周之内都要用到的", "分店那边也会用到的", "名单里面也有写到的", "张先生也会用到这个", "页面上也有写着这个"),
+                 "ja": ("元旦までに使いますので", "人事部でも使いますので", "個室のほうで使いますので", "本日中に使いますので", "分かりましたかどうぞ", "名古屋のほうで使います"),
+                 "ko": ("원장님도 쓰실 거예요 오늘", "명절 전까지 쓸 거예요 저도", "장부에도 적혀 있어요 이미", "개월 동안 쓸 거예요 저도")}
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"]):
+            for between in ([], ["> 好的。"]):
+                for language, names in named.items():
+                    for name in names:
+                        for rest in after[language]:
+                            self.assertTrue(vault_turns.clean_turns(turns([*start, *between, f"{name}482{rest}"]))[1][-1], (name, rest))
+
+    def test_an_ordinary_number_stays_hidden_too_beside_such_a_word_and_shows_without_it(self):
+        for much, plain in (("帮我订一个能坐100人的位子，明天下午", "帮我订一个能坐100人的地方，明天下午"), ("这一段时间我想存300元，你提醒我", "这几个星期我想存300元，你提醒我"),
+                            ("内緒で300円のコードを二本買ってください", "内緒で300円のケーブルを二本買ってください"), ("내일 100명 앉을 자리를 예약해 주세요", "내일 100명 앉을 식당을 예약해 주세요"),
+                            ("帮我记一下明天要买100个杯子和蛋糕", "请你明天去买100个杯子和蛋糕，好吗")):
+            for start in (["vault set KEY zqhunter2"], ["vault set KEY 48213"]):
+                self.assertEqual([vault_turns.clean_turns(turns([*start, text]))[1][-1] for text in (much, plain)], [True, False], (much, plain))
+            self.assertFalse(vault_turns.clean_turns(turns([much]))[1][-1], "without a command nothing is hidden")
+
     def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
         for start in (["vault set KEY"], ["vault set KEY zqa1"]):
             for between in ([], ["> 好的。"]):
