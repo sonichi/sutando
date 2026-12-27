@@ -747,6 +747,25 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
                 card.message = message
                 self.assertTrue(held.shown(card).startswith(first + "\n"), held.shown(card))
 
+    def test_a_line_the_client_would_cut_stays_whole_and_the_standing_goes_above_the_buttons(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        head = "Not run yet, checking your words: "
+        fits = "Wants to run: “find . " + "x" * (120 - len(head) - 23) + "”"
+        card.message = fits + "\n\nGo on?"
+        self.assertEqual(held.shown(card).split("\n")[0], head + fits)
+        self.assertEqual(len(head + fits), 120)
+        self.assertTrue(held.effects(card)["allow"].startswith("Your words are being checked first,"))
+        card.message = f"Mars (tmux session s-1)\n\n{fits}x\n\nGo on?"
+        self.assertTrue(held.shown(card).startswith(card.message + "\n"), "nothing before the command's line")
+        self.assertTrue(held.effects(card)["allow"].startswith("Not run yet. Your words are being checked first,"))
+        card.message = f"{fits}{'x' * 9}"
+        card.subject["held"]["finding"] = "x" * held.FINDING_MAX
+        self.assertEqual(held.effects(card)["allow"], "Not run yet. " + "x" * held.FINDING_MAX)
+        card.message = "```\nrm -rf ./build\n```\n\n" + "Go on, " * 20 + "yes?"
+        self.assertTrue(held.shown(card).startswith("Not run yet, words checked.\n\n```\n"), held.shown(card))
+
     def test_a_yes_from_an_old_card_is_not_held_and_a_late_note_never_replaces_a_finding(self):
         shown = self.req.revision
         self._tap(answer="if safe")

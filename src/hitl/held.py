@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 KEY = "held"   # on a requirement's subject: {taps: {event id: {words, check, code}}, check, code, answered, label, at, ...}
 TAPS_KEPT = 8
 CLIENT_LINE_MAX = 200        # UTF-16 units: the clients drop a longer effect line and cut a longer outcome
+CLIENT_FIRST_LINE_MAX = 120  # the web client cuts a longer first line at its first sentence end, "find ." too
 FOUND = "What I found: "
 FINDING_MAX = CLIENT_LINE_MAX - len(FOUND)      # the whole finding shows with the buttons
 UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
@@ -176,21 +177,28 @@ def _standing(req: Any) -> str:
 _LEAD_ONLY = re.compile(r"\(tmux session [^)\s]+\)\s*$|^(?:[^\W_]| ){1,24}[:：]$")
 
 
+def _headed(req: Any) -> tuple:
+    """(the message with where the words stand before its question, whether that fitted). The clients fold all
+    but the question's line, and cut a long one, so a line that would become too long stays as it was."""
+    standing, lines = _standing(req), req.message.split("\n")
+    if not standing:
+        return req.message, True
+    filled = [i for i, said in enumerate(lines) if said.strip()] or [0]
+    at = filled[1] if len(filled) > 1 and _LEAD_ONLY.search(lines[filled[0]].strip()) else filled[0]
+    block = lines[at].lstrip().startswith("```")     # a command comes first: its code block stays whole
+    asked = lines[filled[-1] if block else at].strip()
+    line = f"{standing}: {asked}" if asked.endswith("?") or not block else f"{standing}."
+    if units(line) > CLIENT_FIRST_LINE_MAX:
+        if not block:
+            return req.message, False
+        line = f"{standing}."
+    lines[at] = f"{line}\n\n{lines[at]}" if block else line
+    return "\n".join(lines), True
+
+
 def shown(req: Any) -> str:
-    """The card's message with where the words stand. The clients fold all but the question's line, so the
-    standing goes before the question, in its sentence: a long line is cut at the first sentence's end."""
-    text, standing = req.message, _standing(req)
-    if standing:
-        lines = text.split("\n")
-        filled = [i for i, said in enumerate(lines) if said.strip()] or [0]
-        at = filled[1] if len(filled) > 1 and _LEAD_ONLY.search(lines[filled[0]].strip()) else filled[0]
-        if lines[at].lstrip().startswith("```"):     # a command comes first: its code block stays whole
-            asked = lines[filled[-1]].strip()
-            lines.insert(at, f"{standing}: {asked}\n" if asked.endswith("?") else f"{standing}.\n")
-        else:
-            lines[at] = f"{standing}: {lines[at].strip()}"
-        text = "\n".join(lines)
-    said = line(req)
+    """The card's message with where the words stand."""
+    text, said = _headed(req)[0], line(req)
     return f"{text}\n\n{said}" if said else text
 
 
@@ -199,7 +207,8 @@ def effects(req: Any) -> Dict[str, str]:
     if not state(req) or req.status != "pending":
         return {}
     action = state(req).get("action") or next((a.id for a in req.actions if approves(req, a)), "")
-    return {action: _fit(line(req).split("\n")[0])}
+    said = line(req).split("\n")[0]
+    return {action: _fit(said if _headed(req)[1] else f"Not run yet. {said.removeprefix(FOUND)}")}
 
 
 def closed(req: Any) -> Optional[str]:
