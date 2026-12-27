@@ -479,7 +479,6 @@ WRITERS = {
     "src/friction-detector.py": "from result_publish import publish_text",
     "src/discord-bridge.py": "from result_publish import publish_text",
     "src/local_record.py": "from result_publish import publish_text",
-    "skills/deal-finder/scripts/scan.py": "from result_publish import publish_text",
     "skills/pending-questions/scripts/pending_questions_remind.py": "from result_publish import publish_text",
     "skills/import-claude-context/scripts/finalize.py": "from result_publish import publish_text",
     "skills/schedule-crons/scripts/codex-scheduler.py": "from result_publish import publish_text",

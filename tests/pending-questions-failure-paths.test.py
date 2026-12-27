@@ -395,7 +395,7 @@ class TestAdapterLookupsAndMarks(rdb._Ws):
         w = adapter.ensure_writes(maps, schema, "agent", 1)
         self.assertEqual([o["id"] for o in w["props"]["pendingq|status"]["options"]], ["open", "answered", "resolved"])
         self.assertNotIn("pendingq|priority", w["props"], "a prop with its options is not rewritten")
-        self.assertEqual(w["views"]["pendingq|board"]["hidden"], ["ask_id", "host", "recovery", "closed"])
+        self.assertEqual(w["views"]["pendingq|board"]["hidden"], ["ask_id", "host", "recovery", "closed", "answer"])
         self.assertEqual(len(w["views"]["pendingq|board"]["filter"]), 2)
         self.assertEqual(adapter.ensure_writes({**maps, "props": {}, "views": {}}, schema, "a", 1).keys(), {"props", "views"})
 

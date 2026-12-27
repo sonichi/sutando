@@ -81,7 +81,11 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
         "standing s.space instructions",
     ),
     "packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py": (
+        "blocked by a filter in front of s.space, so",
+        '"it was blocked by a filter in front of s.space"',
         "looking at S.space in a window",
+        "listener token from s.space",
+        "settings in s.space",
     ),
     "packages/ag2-sparrow/ag2_sparrow/adapters/claude_code/ag2space-inbox/hooks/hooks.json": (
         "s.space inbox connector",

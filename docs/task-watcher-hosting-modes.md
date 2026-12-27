@@ -8,6 +8,11 @@ produce two notifications for one pending task; it is named under "Known issues 
 issue that closes it. This page is the design as it stands on `main` after #4477, #4585 and #4602;
 the behaviour is pinned by the tests named at the end.
 
+On native Windows, a shell watcher PID cannot establish Windows process identity.
+The Task Watcher badge reports `unknown` and a bound room stays reserved.
+Interactive pane typing declines a lease for the same reason. The journal clears a lock only
+when its native writer is confirmed dead. A busy file or uncertain owner makes it wait.
+
 ## The hosting modes
 
 | mode | who runs the watcher | how tasks reach the agent | when it is used |
@@ -153,6 +158,20 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
+- **A session in which no message starts anything tells its owner.** A failed start is a submit the engine
+  refuses, one it takes with no turn after it, one that stays open while the session is idle, and a turn
+  started by our message that ends with neither a tool call nor an answer, unless the person stopped it. When starts fail for 10 minutes (at least 5
+  refusals, or 2 of the others) the Mod writes one owner message, the same way as for a hold: which
+  session, how many messages still wait and since when, and what helps; after 3 hours a second and last
+  one. What a dead turn took is sent again after 1 and 8 minutes, then every half hour, so one passing
+  server fault heals itself; not at a usage limit. Time behind a running turn, and time the computer sleeps, is not counted. Only a main-loop tool
+  call ends the run as working; the owner then hears that it runs again, and tasks that dead turns took
+  are checked once more. When none of its messages waits any more the run ends without a word. A Stop
+  (above) and a usage limit are not counted: they have notices of their own. The input monitor's
+  `state/core-supervisor*.json` tells the account question, a limit and a running turn, and counts only
+  while that monitor runs. A plugin reload or restart starts over.
+- The engine keeps every open submit and lets it in later, even for a task that is finished by then. After
+  one is given up with no turn since, the next copy goes only once a turn has run, or after two hours.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and
   end, each announcement and stderr line the watcher printed, and each submit's start and outcome
   (`ok`, `failed`, `timeout`, settled late). The watcher itself appends one line per start to

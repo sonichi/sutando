@@ -8,6 +8,7 @@ Run: python3 tests/claude-account-identity.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -18,6 +19,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -253,7 +255,7 @@ class Surfaces(Workspace):
     def test_read_quota_routes_the_record_of_the_core_still_on_its_launch_account(self):
         import core_limit_hold as clh
         clh.record_launch_account(self.ws, self.a)
-        self.sl(self.core)
+        self.sl(self.core, now=time.time())
         self._login(Path(self.core), ORG_B)  # the folder switches; the core has not restarted
         out = json.loads(self._read_quota(["read-quota.py", "--json"]))
         self.assertTrue(out["routed"], out)
@@ -398,6 +400,10 @@ class _Launched(Workspace):
         patch = mock.patch.object(cfg, "workspace", return_value=self.ws)
         patch.start()
         self.addCleanup(patch.stop)
+        # The launcher resolves the core's folder as this workspace's configured seat.
+        seat = mock.patch.dict(os.environ, seat_env(self.core, self.ws))
+        seat.start()
+        self.addCleanup(seat.stop)
         self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
         self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
         if self.STORED:
@@ -541,9 +547,10 @@ class LaunchAccount(_Launched):
         def read_while_relaunched(folder):
             self.clh.record_launch_account(self.ws, self.b)
             return real(folder)
-        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
-            rec = self.record(self.CORE_ENV)
-        self.assertEqual(list(rec["accounts"]), [self.a], "the launch read before the relaunch")
+        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertFalse(self.sl(self.core, now=T0 + 60, five=55), "relaunched between the check and the write")
+        self.assertFalse(self.path.exists(), "so nothing is filed, under either run's account")
 
     def test_the_record_label_is_read_only_for_the_digest_asked(self):
         self.sl(self.core)

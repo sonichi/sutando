@@ -29,6 +29,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "flaky-to-author" / "scripts"))
 import flaky_key as fk  # noqa: E402
+from python_checks import python_check_extent  # noqa: E402
 
 
 def _generic_tests(n: int) -> str:
@@ -427,6 +428,74 @@ class Titles(unittest.TestCase):
         for key in ("__proto__", "'__proto__'"):
             src = f"defineSurface('s', {{\n  {key}: base,\n  b: run,\n}});\n"
             self.assertEqual(fk.scenarios(src), [("__proto__", 1, "unsure-key"), ("b", 2, "key")], key)
+
+
+class PythonChecks(unittest.TestCase):
+    """A script-style Python suite's checks, titled by the reporter the file itself defines."""
+
+    def titles(self, reporter, body):
+        return [(t, line) for t, line, kind in fk.scenarios(reporter + body) if kind == "check"]
+
+    def test_the_title_is_the_argument_the_reporter_prints_after_its_verdict(self):
+        for reporter, call in (
+                ("def check(name, cond, detail=''):\n    print(('  ok  ' if cond else '  FAIL ') + name)\n", "check('keeps it', x)"),
+                ("def check(cond, label):\n    print(f\"{'PASS' if cond else 'FAIL'}: {label}\")\n", "check(x, 'keeps it')"),
+                ("def check(cond, label):\n    print('ok ', label) if cond else print('FAIL', label)\n", "check(x, label='keeps it')"),
+                ("def ok(name, cond):\n    print(f\"  {'✓' if cond else '✗'} {name}\")\n", "ok('keeps it', x)")):
+            with self.subTest(reporter=reporter):
+                self.assertEqual(self.titles(reporter, call + "\n"), [("keeps it", reporter.count("\n"))])
+
+    REPORTER = "def check(name, cond):\n    print(('ok ' if cond else 'FAIL ') + name)\n"
+
+    def test_a_part_filled_in_at_run_time_is_shown_as_a_gap(self):
+        src = self.REPORTER + "check(f'stops within {n}s of it', x)\ncheck('part ' + 'one of ' + kind, x)\n"
+        self.assertEqual([t for t, _ in self.titles(src, "")], ["stops within …s of it", "part one of …"])
+        self.assertEqual(fk.written_name(src, "stops within 15s of it"), "stops within …s of it")
+
+    def test_a_pass_and_a_fail_reporter_make_one_check(self):
+        two = "def good(m):\n    print('ok', m)\ndef bad(m):\n    print('FAIL', m)\n"
+        self.assertEqual(self.titles(two, "good('keeps it') if x else bad('keeps it')\n"), [("keeps it", 4)])
+
+    def test_a_title_checked_in_two_places_is_listed_twice_so_nobody_is_named_for_it(self):
+        self.assertEqual(self.titles(self.REPORTER, "check('keeps it', x)\ncheck('keeps it', y)\n"),
+                         [("keeps it", 2), ("keeps it", 3)])
+
+    TABLE = "CASES = [\n    ('keeps it', 1),\n    # why\n    ('drops it',\n     2),\n]\n"
+    LOOP = "for name, n in CASES:\n    ok = run(n)\n    print(f\"  {'PASS' if ok else 'FAIL'} {name} (n={n})\")\n"
+
+    def test_the_rows_of_a_table_are_checks_titled_by_the_column_the_loop_prints(self):
+        status = "for name, n in CASES:\n    status = 'PASS' if run(n) else 'FAIL'\n    print(f'  {status} {name}')\n"
+        inside = "def main():\n" + "".join("    " + line + "\n" for line in self.LOOP.splitlines())
+        for loop in (self.LOOP, status, inside):
+            with self.subTest(loop=loop):
+                self.assertEqual(self.titles(self.TABLE, loop), [("keeps it", 1), ("drops it", 3)])
+                self.assertEqual(python_check_extent(self.TABLE + loop, "drops it"), (3, 5), "its own row and the comment")
+        second = "CASES = [(1, 'keeps it'), (2, 'drops it')]\n" + self.LOOP.replace("name, n in", "n, name in")
+        self.assertEqual([t for t, _ in self.titles(second, "")], ["keeps it", "drops it"])
+
+    def test_a_table_nothing_is_guessed_from(self):
+        for what, src in {
+                "no verdict before the name": self.TABLE + "for name, n in CASES:\n    print(name)\n",
+                "two names after a verdict": self.TABLE + "for a, b in CASES:\n    print('ok', a)\n    print('FAIL', b)\n",
+                "a verdict word among other text": self.TABLE + "for name, n in CASES:\n    s = 'ok ' + run(n)\n    print(s, name)\n",
+                "a table that is filled later": self.TABLE + "CASES = load()\n" + self.LOOP,
+                "a table from a call": "CASES = load()\n" + self.LOOP,
+                "rows of another length": "CASES = [('keeps it',)]\n" + self.LOOP,
+                "a title that is no text": "CASES = [(NAME, 1)]\n" + self.LOOP}.items():
+            with self.subTest(what=what):
+                self.assertEqual(self.titles(src, ""), [])
+
+    def test_nothing_is_guessed(self):
+        for what, src in {
+                "a reporter from another file": "from harness import check\ncheck('keeps it', x)\n",
+                "a function that prints no verdict": "def check(name, c):\n    print('running ' + name)\ncheck('keeps it', x)\n",
+                "a verdict after the name": "def check(name, c):\n    print(name + ' ok')\ncheck('keeps it', x)\n",
+                "a title held in a variable": self.REPORTER + "check(title, x)\n",
+                "two parameters printed as the title": "def check(a, b):\n    print('ok', a)\n    print('FAIL', b)\ncheck('keeps it', 'other one')\n",
+                "a file that does not parse": self.REPORTER + "check('keeps it', x\n",
+                "a JS file": "const check = (n) => console.log('ok ' + n);\ncheck('keeps it');\n"}.items():
+            with self.subTest(what=what):
+                self.assertEqual(self.titles(src, ""), [])
 
 
 class Cost(unittest.TestCase):

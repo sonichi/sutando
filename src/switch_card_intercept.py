@@ -19,9 +19,10 @@ asked, in the order account, model, core. "switch to sonnet" names its own choic
 that asks why or about a failure needs an answer, so both stay with the core (and the limit hold). The card scripts check that the
 room is the core's checked owner DM, so a card can never be posted anywhere else.
 
-Anyone but the owner asking the same (which account / model, or to switch) gets one line from here, in a
-room or a DM, and never a card (`not_owner`): team the model's name as the model card reads it
-(`model_card.py status`), a guest to ask the owner; the account is told to no one but the owner.
+Anyone but the owner whose whole message asks the same (which account / model, or to switch) gets one line
+from here, in a room or a DM, and never a card (`not_owner`): team the model's name as the model card reads
+it (`model_card.py status`), a guest to ask the owner; the account is told to no one but the owner. A
+message that says anything more is the core's, unanswered; its task block carries the same rule.
 
 A pool worker's watcher asks with `--worker`: only the owner's bare model request in their DM with that
 worker gets its card (the worker's own, model_card.py), and a tap on that card runs its handler here,
@@ -175,8 +176,8 @@ def limit_lead(workspace: Path, now=time.time) -> str:
     for any card is answered by the limit's card first."""
     import core_quota_notice
     rec = _limit(workspace, now)
-    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""),
-                                   credits=bool(rec.get("credits"))) if rec else ""
+    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""), credits=bool(rec.get("credits")),
+                                   switched=bool(rec.get("switched"))) if rec else ""
 
 
 def limit_in_room(workspace: Path, now=time.time) -> str:
@@ -219,7 +220,8 @@ sender_tier = card_words.sender_tier
 
 def not_owner(task_text: str, workspace: Optional[Path] = None) -> Optional[dict]:
     """{tier, kinds, switch, zh} when a sender who is not the owner asks which account or model the core is
-    on, or asks it to switch (the owner's own recognisers, and a pick by name), in a room or a DM; else None."""
+    on, or asks it to switch (a bare request or a pick by name), in a room or a DM, and says nothing else;
+    else None, and the core reads the message."""
     import local_task_protocol as ltp
     import task_envelope
     parsed = task_envelope.attested_task_headers(task_text, workspace)
@@ -232,9 +234,10 @@ def not_owner(task_text: str, workspace: Optional[Path] = None) -> Optional[dict
     if (h.get("content_modalities") or "text").strip() not in ("", "text"):
         return None
     _reply, words = ltp.split_reply_context(ltp.sender_words(parsed))
-    bare = kind_of(words)
-    kinds = list(dict.fromkeys(kinds_of(words) + sorted(card_words.owner_only_kinds(words))))
-    switch = bool(bare and _SWITCHES.search(normalize(words))) or card_words.names_a_pick(normalize(words))
+    said = card_words.lone_ask(words)
+    bare = kind_of(said)
+    kinds = list(dict.fromkeys(([bare] if bare else []) + sorted(card_words.owner_only_kinds(said))))
+    switch = bool(bare and _SWITCHES.search(normalize(said))) or card_words.names_a_pick(normalize(said))
     if not switch and not set(kinds) & {"account", "model"}:
         return None     # a question about the core alone, or other words: the core's
     return {"tier": tier, "kinds": kinds, "switch": switch, "zh": card_words.is_zh(words)}
@@ -531,6 +534,10 @@ def _intercept(task_file: Path, workspace: Path, results_dir: Path, repo: Path, 
         tapped = tap(task_file, text, workspace, results_dir, repo, run, log)
         if tapped:
             return tapped
+        import agent_triggers
+        import task_envelope
+        if agent_triggers.read_only_message(task_envelope.attested_task_headers(text, workspace).headers):
+            return ""       # a message that is only read asks this agent nothing
         req = request(text, workspace)
     except Exception as exc:  # noqa: BLE001 - never stand between a task and the core
         if _claimed(workspace, Path(task_file).stem):

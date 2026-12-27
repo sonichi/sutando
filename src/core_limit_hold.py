@@ -297,7 +297,7 @@ def _served_after(payload, hold: dict, account: Optional[str]) -> bool:
     before, since = hold.get("released_numbers"), hold["released_at"]
     if not record or not before or _numbers(record) == before:
         return False
-    checked = qa._parse_when(record.get("last_checked"))
+    checked = qa.observed_at(record)
     refusals = [qa._parse_when(r.get("ts")) for r in qa.record_rejections(record) if r.get("status") == 429]
     last = max([since] + [at for at in refusals if at is not None and at >= since])
     headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
@@ -333,7 +333,7 @@ def record_evidence(payload, now: float, account: Optional[str] = None) -> Optio
         return None
     at, rej = newest
     state = qa.classify_limit_state(payload)
-    checked = qa._parse_when(payload.get("last_checked"))
+    checked = qa.observed_at(payload)
     if state != "rejected" and checked is not None and checked > at + SERVED_SLACK_S:
         return None
     headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
@@ -581,16 +581,84 @@ def _binds(hold: dict, launch_model: Optional[str], launch_account: Optional[str
     return _same_family(hold.get("model"), launch_model) and _same_account(hold.get("account"), launch_account)
 
 
+_RESOLVE_CCD = 'source "$1/src/claude_config_dir.sh" && resolve_claude_config_dir "$1" core-limit-hold'
+
+
+# A stuck helper must not stall a reading: past this the seat is unknown.
+_RESOLVE_TIMEOUT_S = 3.0
+_seat_cache: dict = {}
+
+
 def _launch_config_dir() -> Optional[str]:
-    """The config dir the launcher runs the core in: its export when set, else the resolver it
-    exports from, so a caller the launcher did not start (the watchdog) reads the same seat."""
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        return os.environ["CLAUDE_CONFIG_DIR"]
-    try:
-        from sutando_config import resolve_claude_sutando_config_dir
-        return str(resolve_claude_sutando_config_dir())
-    except Exception:
+    """The config dir the launcher runs the core in, from the launcher's own resolver
+    (src/claude_config_dir.sh): the configured seat over a caller's CLAUDE_CONFIG_DIR, so the
+    watchdog reads the seat it launches. None where the launcher would refuse to start, and
+    where the resolver cannot be run or does not answer in time (unknown, never the caller's)."""
+    from sutando_config import _find_repo_root
+    repo = _find_repo_root()
+    if repo is None:
         return None
+    key = _seat_inputs(repo)
+    if key is not None and key in _seat_cache:
+        return _seat_cache[key]
+    seat, answered = _resolve_seat(repo)
+    if key is not None and answered:
+        if len(_seat_cache) >= 32:
+            _seat_cache.clear()
+        _seat_cache[key] = seat
+    return seat
+
+
+def _seat_inputs(repo) -> Optional[tuple]:
+    """Everything the resolver's answer depends on: the environment, and the files it reads as
+    they stand now. None when they cannot be named, so the answer is not kept."""
+    import sutando_config as sc
+    root = Path(repo)
+    files = [root / "sutando.config.json", root / "sutando.config.local.json",
+             root / "scripts" / "sutando-config.sh", root / "src" / "claude_config_dir.sh"]
+    try:
+        repo_cfg = sc._expand_vars(sc._deep_merge(sc._load_json(files[0]), sc._load_json(files[1])), root)
+        files.append(sc._workspace_layer_path(repo_cfg, root))
+    except Exception:  # noqa: BLE001 - an unreadable config is resolved afresh each time
+        return None
+
+    def stamp(path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (str(root), tuple(sorted(os.environ.items())), tuple((str(f), stamp(f)) for f in files))
+
+
+def _resolve_seat(repo) -> tuple:
+    """(seat, whether the resolver answered): one that could not run, timed out, failed or was killed did not."""
+    import signal
+    import subprocess
+    try:
+        proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    try:
+        out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1)
+        return None, False
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return None, False
+    # Command substitution drops trailing newlines only; a seat name may end in spaces.
+    seat = (out or "").rstrip("\n")
+    # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success; any
+    # other exit, or a signal, is no answer, so it is never kept.
+    answered = proc.returncode in (0, 2)
+    return (seat if answered and seat else None), answered
 
 
 def launch_config_dir() -> Optional[str]:
@@ -1461,11 +1529,24 @@ def observe_session_switch(workspace: Path, seat: Optional[str] = None,
         return None
 
 
+# A continue nobody saw taken is looked at again this long after it was typed.
+CONTINUE_AGAIN_S = 20.0
+
+
+def continue_again(rec, now: Optional[float] = None, stopped_line: bool = False) -> bool:
+    """Whether a session that stands stopped at an empty input box may be sent the continue of record `rec` once more:
+    nobody saw it taken, or (`stopped_line`) the CLI still shows below its last turn that it stopped for the change, so
+    that none ran since. Once per switch: a second one is never followed by a third."""
+    now = time.time() if now is None else now
+    return bool(isinstance(rec, dict) and not rec.get("again") and (rec.get("state") == "unknown" or (stopped_line and rec.get("state")))
+                and now - float(rec.get("unknown_at") or rec.get("at") or 0) >= CONTINUE_AGAIN_S)
+
+
 def claim_account_continue(workspace: Path, now: Optional[float] = None,
                            stopped_line: bool = False) -> Optional[str]:
     """The switch key to send the core's one "continue" for, claimed, else None: its folder's sign-in
     switched (switch_due), the folder holds no stored sign-in file, and no continue was claimed for
-    that switch yet. A claim that cannot be recorded is None."""
+    that switch yet, or one that is due again (continue_again). A claim that cannot be recorded is None."""
     switch = observe_session_switch(workspace, None, now)
     if not switch_due(switch, now, stopped_line) or stored_signin(_launch_config_dir()):
         return None
@@ -1476,17 +1557,46 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
                 done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 done = {}
-            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
+            same = isinstance(done, dict) and done.get("key") == key
+            if same and not continue_again(done, now, stopped_line) or isinstance(done, dict) and _newer_switch(done.get("key"), key):
                 return None
             # The switch lock is held through the claim write, so no switch is recorded between them.
             with _state_lock(workspace, SWITCH_FILE):
                 if not _current_switch(workspace, key):
                     return None
+                # An earlier word nobody saw taken may still stand in the box: a send refused for it gives its record back.
+                left = {"before": done} if same or isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
+                left.update({"again": True} if same else {})
                 write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
-                                                     "state": "claimed"}, workspace=Path(workspace))
+                                                     "state": "claimed", **left}, workspace=Path(workspace))
     except (OSError, ValueError):
         return None
     return key
+
+
+# A worker seat's own record of its one continue; its writer is the pool's account move.
+SEAT_CONTINUE_FILE = "account-move-continue.json"
+# How a continue typed and never seen taken is recorded; a later switch of the account changes the word, not the box.
+LEFT_STATES = ("unknown", "superseded")
+
+
+def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = False,
+                  now: Optional[float] = None, older_than: float = 0.0) -> bool:
+    """Whether the account-switch continue typed for the core (or worker `seat`) may still stand in its input box:
+    typed, never seen taken, and not removed or seen gone since, however long ago. `removed` records that it was taken out."""
+    now = time.time() if now is None else now
+    try:
+        name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
+        with _state_lock(workspace, name):
+            rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+            if not isinstance(rec, dict) or rec.get("state") not in LEFT_STATES or rec.get("removed") \
+                    or now - float(rec.get("at") or 0) < older_than:
+                return False
+            if removed:
+                write_status(name, {**rec, "removed": True}, workspace=Path(workspace))
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _current_switch(workspace: Path, key: str) -> bool:
@@ -1498,6 +1608,111 @@ def _current_switch(workspace: Path, key: str) -> bool:
         return int((data.get(fk) or {}).get("gen")) == int(gen)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
+
+
+# A limit seen this soon after an account change, or after the continue sent for it, may still be the old account's.
+ACCOUNT_SETTLE_S = 120.0
+# Sign-ins that differ from the recorded one keep the owner unasked for this long together, however often they change
+# and also when none is ever recorded; one seen SWITCH_FRESH_S after the last starts anew.
+UNRECORDED_QUIET_S = 600.0
+UNRECORDED_FILE = "core-signin-unrecorded.json"
+_UNRECORDED: dict = {}      # the same, for when it cannot be kept
+_monotonic = time.monotonic
+_AGES: dict = {}            # {(workspace, seat, what): (its time, its age when this process first saw it, _monotonic then)}
+
+
+def _age(workspace: Path, seat: Optional[str], what: str, at: float, now: float) -> float:
+    """Seconds since `at`, by this process's own running time from its first look on: a wall clock that is set neither
+    prolongs nor ends a wait. A time still to come counts as now."""
+    here = (str(workspace), seat or "", what)
+    if _AGES.get(here, (None,))[0] != at:
+        _AGES[here] = (at, max(0.0, now - at), _monotonic())
+    _, then, seen = _AGES[here]
+    return then + max(0.0, _monotonic() - seen)
+
+
+def _unrecorded(workspace: Path, folder, switch: dict, account: Optional[str], now: float) -> dict:
+    """{"account", "since": when this sign-in of `folder` was first seen without a record, "first": when the first of a run
+    of them was, "over": the record it differed from}. For `account` seen now while `switch` is what is recorded, or with
+    None only as it was kept. It outlives a monitor's restart; where it cannot be written it is kept in this process."""
+    fk, over = _folder_key(folder), f"{switch.get('gen')}:{switch.get('epoch')}"
+
+    def whole(kept) -> dict:
+        return kept if isinstance(kept, dict) and all(isinstance(kept.get(k), str) for k in ("account", "over")) and all(
+            _number(kept.get(k)) is not None for k in ("since", "first")) else {}
+
+    def read() -> dict:
+        try:
+            data = json.loads(status_read_path(UNRECORDED_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def keep(value: dict) -> None:
+        _UNRECORDED[here] = value
+        try:
+            with _state_lock(workspace, UNRECORDED_FILE):
+                write_status(UNRECORDED_FILE, {**read(), fk: value}, workspace=Path(workspace))
+        except (OSError, ValueError):
+            pass
+    here = (str(workspace), fk)
+    found = [k for k in (whole(read().get(fk)), whole(_UNRECORDED.get(here))) if k]
+    kept = max(found, key=lambda k: k["since"], default={})
+    recent = bool(kept) and now - kept["since"] <= SWITCH_FRESH_S
+    if account is None:
+        if kept and not recent and kept["account"] != switch.get("account"):
+            keep({})            # the recorded sign-in is back for long: another one later is news
+            return {}
+        return kept
+    if kept.get("account") != account or kept["over"] != over:
+        kept = {"account": account, "since": now, "first": kept["first"] if recent else now, "over": over}
+        keep(kept)
+    return kept
+
+
+def account_change(workspace: Path, seat: Optional[str] = None, now: Optional[float] = None) -> dict:
+    """What the last change of the sign-in the core (or worker `seat`) runs on means for a usage limit it shows:
+    {} with none on record, else {"since", "continued": it was sent continue for it, "waits": the limit may be the
+    old account's, so no model is switched for it, "quiet": so soon after it that nobody is asked or told}. It is taken
+    for the new account's ACCOUNT_SETTLE_S after the change or its continue, and only when that continue went out or the
+    session made requests since; without either, SWITCH_FRESH_S after the change. A change nobody
+    recorded counts from when it was first seen (_unrecorded), also once its record comes. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        folder = launch_folder(workspace, seat)
+        switch = last_signin_change(workspace, folder) if folder else None
+        account = account_fingerprint(str(folder)) if switch else None
+        if account and account != switch.get("account"):
+            seen = _unrecorded(workspace, folder, switch, account, now)
+            age, together = (_age(workspace, seat, k, seen[k], now) for k in ("since", "first"))
+            settling = age < ACCOUNT_SETTLE_S and together < UNRECORDED_QUIET_S
+            return {"since": seen["since"], "continued": False, "waits": together <= SWITCH_FRESH_S,
+                    "quiet": settling and not stored_signin(folder)}
+        if not switch or int(switch.get("gen") or 0) < 1:
+            return {}
+        try:
+            name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
+            rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+        rec = rec if isinstance(rec, dict) and rec.get("key") == f"{_folder_key(folder)}:{switch['gen']}" and not rec.get("removed") else {}
+        state = rec.get("state") or ("sent" if rec else "")
+        since, continued = float(switch.get("since") or 0), state in ("claimed", "sent")
+        seen = _unrecorded(workspace, folder, switch, None, now)
+        if seen.get("account") == switch.get("account") and seen["over"].split(":")[0] == str(int(switch["gen"]) - 1):
+            since = seen["since"]       # this very change, first seen before its record came
+        try:
+            used = state == "sent" or _signin_use(workspace, seat)[2] in (None, LIKELY)
+        except Unread:
+            used = False
+        age = _age(workspace, seat, "since", since, now)
+        sent = _number(rec.get("at"))
+        settling = age < ACCOUNT_SETTLE_S or (sent is not None and _age(workspace, seat, "sent", sent, now) < ACCOUNT_SETTLE_S)
+        fresh = age <= SWITCH_FRESH_S
+        return {"since": since, "continued": continued, "waits": fresh and (settling or not used),
+                "quiet": fresh and settling and not stored_signin(folder)}      # with that file its restart is on its way
+    except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
+        return {}
 
 
 def _newer_switch(held, key: str) -> bool:
@@ -1513,7 +1728,7 @@ def _newer_switch(held, key: str) -> bool:
 
 def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
-    "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
+    "unknown" keep the claim (an unknown one is typed once more at most; "removed" is one taken out again), "refused" gives it back so the
     next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
@@ -1521,10 +1736,13 @@ def settle_account_continue(workspace: Path, key: str, verdict: str, now: Option
             if isinstance(done, dict) and done.get("key") == key:
                 if verdict == "unknown" and done.get("state") == "unknown":
                     return
+                before = done.pop("before", None) or {}
+                if verdict == "removed":
+                    verdict, done["removed"] = "unknown", True
                 kept = {**done, "state": verdict}
                 if verdict == "unknown":
                     kept["unknown_at"] = time.time() if now is None else now
-                write_status(ACCOUNT_CONTINUE_FILE, {} if verdict == "refused" else kept, workspace=Path(workspace))
+                write_status(ACCOUNT_CONTINUE_FILE, before if verdict == "refused" else kept, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
 
@@ -1612,6 +1830,14 @@ def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
 
 
+def signed_in(workspace: Path, seat: Optional[str] = None) -> str:
+    """The fingerprint of the account the core's (or worker `seat`'s) folder is signed in to now, "none" when unread."""
+    try:
+        return account_fingerprint(str(launch_folder(workspace, seat) or "")) or "none"
+    except Exception:  # noqa: BLE001 - a reading only
+        return "none"
+
+
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
     if not seat:
         return _launch_config_dir()
@@ -1656,7 +1882,8 @@ SIGNIN_USE_FILE = "session-signin-use.json"
 MOVE_SETTLE_S = 15 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
-_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "transcript")
+_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "adopted", "transcript")
+_LAUNCH_IDS = ("history_epoch", "switch_lineage", "switch_epoch")
 _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 
 
@@ -1713,6 +1940,34 @@ def _confirmed_for(seen: dict, switch: dict, now_on: str) -> Optional[float]:
     return at if _of_this_change(seen, switch, now_on) and at is not None and since is not None and at >= since else None
 
 
+def _adoption(seen: dict) -> dict:
+    """What a session kept when it was adopted (_adopted): {} when it was not, or it cannot be read."""
+    kept = seen.get("adopted") if isinstance(seen, dict) else None
+    whole = isinstance(kept, dict) and _number(kept.get("at")) is not None and all(
+        isinstance(kept.get(k), str) and kept[k] for k in _LAUNCH_IDS)
+    return kept if whole else {}
+
+
+def _adopted(record: dict, seen: dict) -> dict:
+    """The launch record a session is judged by. One written before launches kept the ids of the switch
+    record they found is adopted once by the session itself (observe_session_use): it is judged as if
+    it had found the history, lineage and entry there at that moment, and as if its folder's sign-in
+    had changed then. Nothing before that moment is taken as known, and adoption confirms nothing."""
+    kept = _adoption(seen)
+    if not kept or any(isinstance(record.get(k), str) for k in _LAUNCH_IDS):
+        return record
+    return {**record, **{k: kept[k] for k in _LAUNCH_IDS}, "adopted_at": _number(kept["at"])}
+
+
+def _adoptable(record: dict, seen: dict, switch: dict, history: Optional[dict]) -> bool:
+    """Whether a session may be adopted now: its launch kept no id, it was not adopted before, and
+    neither the switch record's history nor its folder's entry was lost and written anew."""
+    return (not any(isinstance(record.get(k), str) for k in _LAUNCH_IDS) and "adopted" not in seen
+            and isinstance(history, dict) and isinstance(history.get("id"), str) and not history.get("lost")
+            and not history.get("unread") and not switch.get("lost") and not switch.get("unread")
+            and _epoch(switch) is not None and _lineage(switch) is not None)
+
+
 def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict],
                    history: Optional[dict] = None) -> Optional[float]:
     """When the sign-in of a running session's folder last changed under it, None when it has not:
@@ -1725,10 +1980,24 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     launch must have found this very history (`history_epoch`). A launch that found another one, or
     one whose record has since vanished, or a history that began with a record written anew and that
     the launch did not find, is a change of no known time, whatever the accounts say. A launch that
-    found none, in a history that did not begin with a loss, is taken as unchanged while nothing shows
-    a change, and after one cannot be confirmed either. The folder's own entries carry a lineage in
+    kept no id knows nothing of before. It is unchanged only at first sight, while its folder has no
+    entry at all; once there is one it is unknown until the session adopts it (_adopted), and from then
+    changed no earlier than its adoption, also when the folder reads as the launch account. The folder's own entries carry a lineage in
     the same way (_lineage): an entry written anew for this folder alone ends it, and a later ordinary
     change does not bring it back."""
+    since = _changed_as_launched(record, launched, now_on, switch, history)
+    if any(isinstance(record.get(k), str) for k in _LAUNCH_IDS[:2]) and "adopted_at" not in record:
+        return since
+    # A launch that kept no id knows nothing of before: once its folder has an entry it is never unchanged.
+    adopted = _number(record.get("adopted_at"))
+    if adopted is None:
+        return float("inf") if switch else since
+    return max(adopted, since or 0.0)
+
+
+def _changed_as_launched(record: dict, launched: str, now_on: str, switch: Optional[dict],
+                         history: Optional[dict] = None) -> Optional[float]:
+    """_changed_under for a launch record taken at its word."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and (switch.get("unread") or switch.get("account") != now_on):
@@ -1781,9 +2050,9 @@ def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
     if stored_signin(folder):
         return launched, now_on, HELD if now_on != launched else None
     switch = _switch_seen(workspace, folder) or {}
-    if _changed_under(record, launched, now_on, switch, _history_seen(workspace)) is None:
-        return now_on, now_on, None
     seen = _seen_use(workspace, seat, record)
+    if _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace)) is None:
+        return now_on, now_on, None
     current = _of_this_change(seen, switch, now_on)
     if _confirmed_for(seen, switch, now_on) is not None:
         return now_on, now_on, None
@@ -1956,9 +2225,13 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         switch = observe_session_switch(workspace, seat, now)
         if not switch:
             return
-        since = _changed_under(record, launched, switch["account"], switch, _history_seen(workspace))
         spent, resets = requests_from_statusline(status), resets_from_statusline(status)
-        seen = _seen_use(workspace, seat, record)
+        seen, history = _seen_use(workspace, seat, record), _history_seen(workspace)
+        adopting = _adoptable(record, seen, switch, history)
+        if adopting:
+            seen = {**seen, "adopted": {"history_epoch": history["id"], "switch_lineage": _lineage(switch),
+                                        "switch_epoch": _epoch(switch), "at": now}}
+        since = _changed_under(_adopted(record, seen), launched, switch["account"], switch, history)
         new, kept = dict(seen), seen.get("requests_ms")
         if since is None:
             new = {"launched_at": record.get("at"), "filed": resets or seen.get("filed") or {}}
@@ -1969,6 +2242,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 before = seen.get("filed") if "gen" not in seen or seen.get("confirmed") is not None else seen.get("before")
                 if switch.get("from") in (None, switch["account"]) and "gen" in seen:
                     before = {}  # a history written anew: what it showed may be this same account's
+                if adopting and launched != switch["account"]:
+                    before = _recorded_windows(workspace, launched, now)  # what its launch account's entry shows
                 new, kept = {"launched_at": record.get("at"), "gen": switch["gen"], "to": switch["account"],
                              "epoch": switch.get("epoch"), "requests_ms": spent, "grown": 0,
                              "before": _still_open(before, now)}, None
@@ -1984,10 +2259,12 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                     new["filed"] = resets
             elif now - since >= MOVE_SETTLE_S and clear and reading_bound(_transcript(status), since + MOVE_SETTLE_S):
                 new.update(confirmed=now, filed=resets)
+        if "adopted" in seen:
+            new["adopted"] = seen["adopted"]
         path = _transcript(status) or seen.get("transcript")
         if isinstance(path, str) and path:
             new["transcript"] = path  # where a limit this session shows is looked up (limit_failure_turn)
-        if new != seen:
+        if new != seen or adopting:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
@@ -2009,7 +2286,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
     seen = _seen_use(workspace, seat, record)
     if _confirmed_for(seen, switch, now_on) is None:
         return {}, None, None
-    return seen, now_on, _changed_under(record, launched, now_on, switch, _history_seen(workspace))
+    return seen, now_on, _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace))
 
 
 def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
@@ -2049,13 +2326,10 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     now_on = _folder_account(folder)
     if not now_on or stored_signin(folder):
         return now_on, None, {}
-    since = _changed_under(record, launched, now_on, _switch_seen(workspace, folder), _history_seen(workspace))
-    return now_on, since, _seen_use(workspace, seat, record)
-
-
-def _judged_by(workspace: Path, env) -> tuple:
-    known, seat = session_seat(env)
-    return _judged(workspace, known, seat, env)
+    seen = _seen_use(workspace, seat, record)
+    since = _changed_under(_adopted(record, seen), launched, now_on, _switch_seen(workspace, folder),
+                           _history_seen(workspace))
+    return now_on, since, seen
 
 
 def _limit_tied(since: Optional[float], transcript) -> bool:
@@ -2081,43 +2355,46 @@ def limit_attributable(workspace: Path, seat: Optional[str] = None, transcript=N
         return False
 
 
-def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
-    """Whether a reading must not be filed under its folder's account. After that folder's sign-in
-    changed (_judged_by), a reading is filed only when its transcript ties it to a request started
-    after the settle period (reading_bound) and its windows do not contradict the account
-    (_contradicted). What cannot be read is withheld. False for a session nothing changed under."""
+HOLD = ("hold",)
+
+
+def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None, transcript=None) -> tuple:
+    """The one decision on what a session reports, made once and compared again at the write:
+    HOLD (file nothing), or ("file", the account it is bound to (its launch account under a stored
+    sign-in, else its folder's; None only when no account is known), what it was made against, the
+    windows to leave out). With `status` it decides a
+    reading (reading_bound, _left_out); without, a usage limit (_limit_tied, in `transcript`). "Reject"
+    and "leave nothing out" are never the same answer, and what cannot be read is HOLD. What it was
+    made against is the launch, the folder's account, its entry in the switch record (generation, id,
+    lineage), the record's history and the session's own confirmation: any of them changing between
+    the decision and the write makes the two decisions differ."""
     try:
         now = time.time() if now is None else now
-        now_on, since, seen = _judged_by(workspace, env)
-        if since is None:
-            return False
-        if not now_on or reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
-            return True
-        return _contradicted(workspace, seen, now_on, resets_from_statusline(status), now)
+        known, seat = session_seat(env)
+        now_on, since, seen = _judged(workspace, known, seat, env)
+        record = _launch_record(workspace, seat) if known else {}
+        folder = _record_folder(record, seat) if known and _record_account(record) else None
+        folder = folder or (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+        entry = _switch_seen(workspace, folder) or {}
+        against = (record.get("at"), _record_account(record), now_on, entry.get("gen"), _epoch(entry),
+                   _lineage(entry), (_history_seen(workspace) or {}).get("id"), seen.get("epoch"),
+                   seen.get("confirmed"), _adoption(seen).get("at"))
+        if since is None:  # a stored sign-in keeps the session on its launch account
+            held = bool(folder) and bool(_record_account(record)) and stored_signin(folder)
+            return ("file", _record_account(record) if held else now_on, against, ())
+        if not now_on:
+            return HOLD
+        if status is None:
+            return ("file", now_on, against, ()) if _limit_tied(since, transcript or seen.get("transcript")) else HOLD
+        if reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
+            return HOLD
+        resets = resets_from_statusline(status)
+        out = _left_out(workspace, seen, now_on, resets, now)
+        if out is None or (resets and out == set(resets)):
+            return HOLD
+        return ("file", now_on, against, tuple(sorted(out)))
     except (OSError, ValueError, TypeError):
-        return True
-
-
-def windows_left_out(workspace: Path, status, env=None, now: Optional[float] = None) -> tuple:
-    """The usage windows of a reading that must not be filed with the rest of it (_left_out), for a
-    session its folder's sign-in changed under; () for any other, and when the whole reading is
-    withheld anyway (reading_withheld says so). Raises what cannot be read."""
-    now = time.time() if now is None else now
-    now_on, since, seen = _judged_by(workspace, env)
-    if since is None or not now_on:
-        return ()
-    return tuple(sorted(_left_out(workspace, seen, now_on, resets_from_statusline(status), now) or ()))
-
-
-def limit_withheld(workspace: Path, env=None, transcript=None) -> bool:
-    """Whether a usage limit a session reports must not be filed under its folder's account: that
-    folder's sign-in changed and the failure cannot be tied to a turn begun after the settle period
-    (_limit_tied). `transcript` is the session's own, as its hook names it. Unread is withheld."""
-    try:
-        _now_on, since, seen = _judged_by(workspace, env)
-        return not _limit_tied(since, transcript or seen.get("transcript"))
-    except (OSError, ValueError, TypeError):
-        return True
+        return HOLD
 
 
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
@@ -2152,6 +2429,27 @@ def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bo
     try:
         return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
     except Unread:
+        return None
+
+
+def folder_change(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
+    """What the folder's present sign-in change is, as the filing decision binds it (account, generation,
+    time, epoch id, lineage, the switch record's history id), when the core (or worker `seat`) is not
+    confirmed on it yet (between_accounts); None otherwise and for anything unread. Read only, digests
+    only: nothing is filed or decided from it, a display only compares it again at the moment of sending."""
+    try:
+        record = _launch_record(workspace, seat)
+        _, now_on, state = _signin_use(workspace, seat)
+        if state not in (PENDING, LIKELY) or not now_on:
+            return None
+        switch = _switch_seen(workspace, _record_folder(record, seat)) or {}
+        since, gen = _number(switch.get("since")), switch.get("gen")
+        if switch.get("account") != now_on or since is None or not isinstance(gen, int):
+            return None  # the change on record is not for the account the folder reads as now
+        history = (_history_seen(workspace) or {}).get("id")
+        return {"account": now_on, "gen": gen, "since": since, "epoch": _epoch(switch),
+                "lineage": _lineage(switch), "history": history}
+    except Exception:  # noqa: BLE001 - unread is no reading
         return None
 
 
@@ -2200,6 +2498,90 @@ def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional
     except OSError:
         return False
     return bool((spawn or _spawn_relaunch)(workspace, {"command": list(command)}, None))
+
+
+SEAT_WAITING_FILE = "core-seat-menu-waiting.json"
+#: A held seat still on its usage-limit menu this long after its account moved gets one card (note_seat_waiting).
+SEAT_WAITING_CARD_S = 60.0
+
+
+def seat_move_due(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
+    """What the held worker `seat` is owed a move for: the key of the switch (seat_switch_due) or the account
+    its folder is signed in to now (seat_account_change); None when neither. Read-only."""
+    return (seat_switch_due(workspace, seat, now) or seat_account_change(workspace, seat, now)) if seat else None
+
+
+def _seat_waiting(workspace: Path, seat: str) -> dict:
+    try:
+        got = json.loads(status_read_path(_seat_file(SEAT_WAITING_FILE, seat), Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def note_seat_waiting(workspace: Path, seat: str, to: str, now: Optional[float] = None) -> float:
+    """When `seat` was first found waiting on its limit screen, kept until it leaves that screen (the
+    key of its move changing after the switch is no longer fresh does not restart it). A record that cannot
+    be kept gives `now`."""
+    now = time.time() if now is None else now
+    got = _seat_waiting(workspace, seat)
+    since = got.get("since")
+    if isinstance(since, (int, float)) and not isinstance(since, bool) and since <= now + 60:
+        return float(since)
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {"to": to, "since": now}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+    return now
+
+
+def seat_carded(workspace: Path, seat: str) -> bool:
+    """Whether the stuck-screen card for the seat's present wait was made (open or closed)."""
+    return _seat_waiting(workspace, seat).get("carded") is True
+
+
+SEAT_CARD_RETRY_S = 30.0
+
+
+def seat_card_due(workspace: Path, seat: str, now: float) -> bool:
+    """Whether the stuck-screen card should be tried now: not made yet, and the last try (a post that
+    failed, or another card for the seat then open) at least SEAT_CARD_RETRY_S ago."""
+    got = _seat_waiting(workspace, seat)
+    tried = got.get("tried")
+    if got.get("carded") is True:
+        return False
+    return not (isinstance(tried, (int, float)) and not isinstance(tried, bool) and 0 <= now - tried < SEAT_CARD_RETRY_S)
+
+
+def note_seat_card_tried(workspace: Path, seat: str, now: float) -> None:
+    """Keep when the card was last tried and not made, so the next try waits."""
+    got = _seat_waiting(workspace, seat)
+    if not got:
+        return
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {**got, "tried": now}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
+def mark_seat_carded(workspace: Path, seat: str) -> None:
+    """Keep that the card was made: a closed one does not come back until the seat leaves the screen."""
+    got = _seat_waiting(workspace, seat)
+    if not got:
+        return
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {**got, "carded": True}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
+def clear_seat_waiting(workspace: Path, seat: str) -> None:
+    """The seat is off its limit screen: nothing is waiting any more. Never raises."""
+    try:
+        from workspace_default import status_path
+        status_path(_seat_file(SEAT_WAITING_FILE, seat), Path(workspace)).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
 
 
 def refund_seat_restart(workspace: Path, seat: str) -> None:
@@ -2665,6 +3047,13 @@ def main(argv=None) -> int:
     sub.add_parser("status", help="print the hold record")
     held = sub.add_parser("held", help="exit 0 and print the reason while a hold is in force")
     held.add_argument("--workspace", default="", help="the workspace to read (default: the resolved one)")
+    left = sub.add_parser("left-continue", help="exit 0 while an account-switch continue may stand unsent in a seat's input box")
+    left.add_argument("--workspace", required=True)
+    left.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
+    left.add_argument("--removed", action="store_true", help="record that it was taken out")
+    who = sub.add_parser("signed-in", help="print the fingerprint of the account a session's folder is signed in to, or none")
+    who.add_argument("--workspace", required=True)
+    who.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
     sub.add_parser("clear", help="lift the hold now")
     rel = sub.add_parser("relaunch", help="restart a live core from outside it (the monitor's action)")
     rel.add_argument("--workspace", required=True)
@@ -2682,6 +3071,11 @@ def main(argv=None) -> int:
         return 0 if relaunch_core(Path(args.workspace), args.launcher or None, args.model or None,
                                   args.switch_entry or None, command=command, task=args.task or None,
                                   seat=args.seat or None) else 1
+    if args.cmd == "left-continue":
+        return 0 if left_continue(Path(args.workspace), args.seat or None, args.removed) else 1
+    if args.cmd == "signed-in":
+        print(signed_in(Path(args.workspace), args.seat or None))
+        return 0
     if args.cmd == "held":
         hold = active_hold(Path(args.workspace) if args.workspace else resolve_workspace())
         if hold:

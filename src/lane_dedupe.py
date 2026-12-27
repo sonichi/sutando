@@ -25,6 +25,9 @@ Within one agent, which lane answers is first-come unless the caller names the e
 `OWNER_WAIT_S` for an owner's claim and settles as a duplicate once it appears; past the wait it
 claims as before, so a message the owner never receives is still answered once.
 
+A copy that is only read (`agent_triggers.read_only_served`) never stands in for one that may be answered:
+it claims under a tier of its own, and is a duplicate once another lane holds the one to answer.
+
 Claims expire after `TTL_S` and expired rows are pruned on each claim. A task without a
 `source_message_id` is never deduped; a hook or Summon task dedupes on its own fire or Summon,
 never on a message id, and is delivered when that identity is missing. Any store failure (unwritable
@@ -41,9 +44,15 @@ import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from local_task_protocol import RUN_SEPARATOR
+try:
+    from .agent_triggers import read_only_served
+    from .local_task_protocol import RUN_SEPARATOR
+except ImportError:  # a flat load (src/ on the path) has no parent package
+    from agent_triggers import read_only_served
+    from local_task_protocol import RUN_SEPARATOR
 
 STORE_NAME = "gateway-seen.sqlite3"
+READ_ONLY = "+read-only"        # on the claimed tier of a copy that is only read
 # Shared by every lane in the workspace; `scoped_key` keeps each pool worker's claims apart from the core's.
 TTL_S = 24 * 3600
 BUSY_TIMEOUT_S = 2.0
@@ -127,7 +136,7 @@ def _ensure_content_schema(con: sqlite3.Connection) -> None:
 
 
 # Each makes the task an action on the message rather than a reading of it.
-_ACTION_FIELDS = ("hitl_click", "picker_command", "picker_args", "event_type", "agent_trigger_id")
+_ACTION_FIELDS = ("hitl_click", "card_click", "picker_command", "picker_args", "event_type", "agent_trigger_id")
 
 
 def content_of(task: Mapping[str, object]) -> Optional[str]:
@@ -290,6 +299,12 @@ def duplicate_reason(state_dir: Path, task: Mapping[str, object], lane: str, *,
     if event is None:
         return None
     tier = tier_of(task)
+    if read_only_served(task):
+        holder = holder_of(state_dir, event, tier, now=now)
+        if holder is not None and holder != lane:
+            return (f"lane dedupe: message {task.get('source_message_id')} on lane {lane_label(lane)} is only read, "
+                    f"and lane {lane_label(holder)} has the copy to answer; settled as a redelivery")
+        tier += READ_ONLY
     if owner_lanes and lane not in owner_lanes:
         if defer:
             owner = holder_of(state_dir, event, tier)

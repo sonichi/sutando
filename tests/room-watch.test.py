@@ -157,6 +157,15 @@ class WatchState(unittest.TestCase):
         self.assertEqual(self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "policy"],
                                       json.dumps(card))[1], "not_watching")
 
+    def test_a_quiet_watch_goes_by_its_watch_mode_alone(self):
+        for card, verdict in (({"visibility": "all", "trigger": "mention", "watchMode": "observe"}, "watching"),
+                              ({"watchMode": "observe"}, "watching"), ({"visibility": "all", "trigger": "mention"}, "not_watching"),
+                              ({"visibility": "all", "trigger": "mention", "watchMode": "loud"}, "not_watching")):
+            self.assertEqual(self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "policy"],
+                                          json.dumps({"agent": AGENT, "card": card}))[1], verdict, card)
+        other = json.dumps({"agent": "@other:hs.example", "card": {"watchMode": "observe"}})
+        self.assertEqual(self.run_cli(["record", "--room", ROOM, "--agent", AGENT, "--source", "policy"], other)[1], "not_watching")
+
     def test_reply_gate_batches_and_stops_agent_chains(self):
         gate = ["may-reply", "--room", ROOM, "--sender-kind"]
         self.assertEqual(self.run_cli(gate + ["human"], now=0.0), (0, "reply"))

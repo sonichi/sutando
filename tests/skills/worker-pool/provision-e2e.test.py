@@ -389,7 +389,8 @@ class EachRuleHasACheckThatFails(Base):
 
 class Edges(Base):
     def test_a_redeem_that_fails_stops_the_run_and_names_the_agent_left_behind(self):
-        rows, rc, text = self.go(preview=lambda token: {"verified": False, "error": "auth_rejected"})
+        rows, rc, text = self.go(preview=lambda token: {"verified": False, "authenticated": False,
+                                                                "error": "auth_rejected"})
         self.assertEqual((rc, rows[e2e.REDEEM][0], rows[e2e.WHOAMI][0]), (1, e2e.FAIL, e2e.SKIP))
         self.assertEqual(rows[e2e.WRONG_SECRET], (e2e.INCOMPLETE, "refused (http 403 wrong_secret), but the "
                                                   "claim was never redeemed, so it was not shown to be valid"))

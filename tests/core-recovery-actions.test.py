@@ -253,12 +253,13 @@ class CardButtons(Base):
                          ["Default (Opus 5.5)", "Opus 5.5", "Sonnet 5 (1M context)", "Fable 5.1", "Haiku 4.5"])
         req = self.card()
         shown = [a.label for a in req.actions if a.id.startswith("switch_model:")]
-        self.assertEqual(shown, ["Switch to Sonnet 5 (1M context)", "Switch to Fable 5.1", "Switch to Haiku 4.5"])
-        self.assertIn("This runtime offers: Default (Opus 5.5) · Opus 5.5 (in use) · Sonnet 5 (1M context) · "
-                      "Fable 5.1 · Haiku 4.5.", req.message)
+        self.assertEqual(shown, ["Switch to Sonnet 5 (1M context) (may cost extra)", "Switch to Fable 5.1 (may cost extra)",
+                                 "Switch to Haiku 4.5 (may cost extra)"])
+        self.assertIn("This runtime offers: Default (Opus 5.5) (may cost extra) · Opus 5.5 (may cost extra) (in use) · "
+                      "Sonnet 5 (1M context) (may cost extra) · Fable 5.1 (may cost extra) · Haiku 4.5 (may cost extra).", req.message)
         capped = self.card(kind="turn-rejected", prompt=FABLE_REFUSED)
         self.assertNotIn(sw(self.ws, "fable-5-1"), [a.id for a in capped.actions], "the capped model is not offered")
-        self.assertIn("Fable 5.1 (hit its limit)", capped.message)
+        self.assertIn("Fable 5.1 (may cost extra) (hit its limit)", capped.message)
 
     def test_a_tap_sets_exactly_the_model_its_button_names(self):
         req = self.card()
@@ -383,7 +384,13 @@ class Routing(Base):
         self.assertFalse(recovery.actions_dir(self.ws).exists(), "a non-owner never resolves")
         payload = self.payload(req, "restart_core")
         self.assertEqual(self.click(req, "restart_core", payload=payload), "applied")
-        self.assertEqual(self.click(req, "restart_core", payload=payload), "rejected", "a replay is stale")
+        handed = sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json"))
+        self.assertEqual(self.click(req, "restart_core", payload=payload), "duplicate",
+                         "the same tap again: already applied, quiet, never run twice")
+        self.assertEqual(sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json")), handed)
+        forged = {**payload, "guard": "not-the-guard"}
+        self.assertEqual(self.click(req, "restart_core", payload=forged), "rejected", "a forged tap is refused")
+        self.assertEqual(self.click(req, "restart_core", payload={**payload, "expected_revision": 99}), "rejected")
         other = self.card(kind="unknown", prompt=UNKNOWN)
         self.assertEqual(self.click(other, sw(self.ws, "haiku")), "rejected", "an id the card did not offer")
 
@@ -1702,8 +1709,11 @@ class StaleTapAnswered(Base):
         req = self.card(kind="unknown", prompt=UNKNOWN)
         payload = self.payload(req, "restart_core")
         self.click(req, "restart_core", payload=payload)
-        self.assertEqual(self.click(req, "restart_core", payload=payload), "rejected")
+        handed = sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json"))
+        self.assertEqual(self.click(req, "restart_core", payload=payload), "duplicate")
         self.assertNotIn("receipt", self.mgr.get(req.id).subject, "the running tap's answer is not overwritten")
+        self.assertEqual(sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json")), handed,
+                         "the second tap handed nothing to the executor")
 
     def test_a_forged_stale_hand_off_leaves_an_open_card_that_later_says_only_cleared(self):
         req = self.card(kind="unknown", prompt=UNKNOWN)

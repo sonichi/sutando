@@ -354,6 +354,111 @@ class Outcomes(Base):
         self.assertIn("--operation-id", res["reason"])
 
 
+class StoppedOnTheWay(Base):
+    """What stands in front of the server answers instead of it: the real client on a stand-in network."""
+
+    PAGE = b"<html><title>Attention Required! | Cloudflare</title>secret-looking-words</html>"
+    RAY = {"cf-ray": "8f1c2d3e4a5b6c7d-SFO", "Content-Type": "text/html"}
+    BLOCKED = "refused by something in between (403 from Cloudflare, Ray ID 8f1c2d3e4a5b6c7d-SFO)"
+
+    def ask(self, at, code, body, headers, verb="execute", session=None, act=WRITE):
+        """`act` with `code`, `body` and `headers` answered at the URLs `at`, the fake server elsewhere."""
+        _, pp = action._owners()
+        at = (at,) if isinstance(at, str) else at
+
+        def opened(req, timeout=None):
+            if req.full_url in at:
+                raise pp.urllib.error.HTTPError(req.full_url, code, "x", headers, io.BytesIO(body))
+            payload = json.loads(req.data) if req.data else None
+            _s, _h, answer = self.server(req.get_method(), req.full_url, payload=payload,
+                                         bearer=req.get_header("Authorization").partition(" ")[2])
+            resp = mock.MagicMock(status=200, headers={})
+            resp.read.return_value = json.dumps(answer).encode()
+            resp.__enter__.return_value = resp
+            return resp
+        with mock.patch.object(pp.urllib.request, "build_opener", return_value=mock.Mock(open=opened)):
+            return action.run(verb, ROOM, act, {}, workspace=self.ws, environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(),
+                              session=session, **({"no_task": True, "operation_id": "op-1"} if verb == "execute" else {}))
+
+    def test_a_page_at_the_sign_in_means_nothing_was_sent(self):
+        for at in (RELAY + "/v1/mcp/discovery", MINT):
+            with self.subTest(at):
+                res = self.ask(at, 403, self.PAGE, self.RAY)
+                self.assertEqual((res["ok"], res["state"], res["reason"]), (False, "not_sent", self.BLOCKED + "; nothing was sent"))
+                self.assertEqual(self.server.sent("room.action.execute"), [])
+
+    def test_whatever_answers_the_call_itself_it_may_have_run(self):
+        for code, body, headers, says in (
+                (403, self.PAGE, self.RAY, self.BLOCKED), (502, self.PAGE, {}, "answered by something in between (502 from Cloudflare)"),
+                (403, b"", {"cf-mitigated": "challenge"}, "(403 from Cloudflare)"), (403, b"<html>nginx</html>", {}, "(403 with a web page)"),
+                (500, b"", {}, "the MCP endpoint answered http 500"), (403, b'{"error": "no"}', {}, "answered http 403")):
+            with self.subTest(says):
+                res = self.ask(MCP, code, body, headers)
+                self.assertEqual((res["ok"], res["state"]), (False, "unknown"))
+                self.assertIn(says, res["reason"])
+                self.assertIn("it may have run", res["reason"])
+
+    def test_any_failure_before_the_call_itself_sent_nothing(self):
+        for at in (RELAY + "/v1/mcp/discovery", MINT):
+            for code, body in ((502, self.PAGE), (500, b""), (401, self.PAGE)):
+                with self.subTest(at, code=code):
+                    res = self.ask(at, code, body, {})
+                    self.assertEqual(res["state"], "not_sent")
+                    self.assertTrue(res["reason"].endswith("; nothing was sent"), res["reason"])
+
+    def test_a_second_call_on_a_signed_in_session_is_judged_by_itself(self):
+        session = action.Session()
+        self.assertTrue(self.ask("", 0, b"", {}, session=session)["ok"])
+        self.assertEqual(self.ask(MCP, 502, self.PAGE, {}, session=session)["state"], "unknown")
+        self.assertEqual(self.ask(RELAY + "/v1/mcp/discovery", 502, self.PAGE, {}, session=action.Session())["state"], "not_sent")
+
+    def two_step(self, first, then_mint):
+        """An execute whose first call the server takes in and `first` answers; then `then_mint` answers each sign-in."""
+        _, pp = action._owners()
+        calls = []
+
+        def request(method, url, **kw):
+            answer = self.server(method, url, **kw)
+            if url == MCP:
+                calls.append(kw["payload"]["params"]["arguments"]["operation_id"])
+                return first if len(calls) == 1 else answer
+            if url == MINT and calls and then_mint is not None:
+                if isinstance(then_mint, Exception):
+                    raise then_mint
+                return then_mint
+            return answer
+        res = action.run("execute", ROOM, WRITE, {}, workspace=self.ws, environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(),
+                         request=request, no_task=True, operation_id="op-1")
+        return res, calls, pp
+
+    def test_a_call_that_was_taken_in_stays_uncertain_when_the_new_sign_in_fails(self):
+        _, pp = action._owners()
+        for mint in ((403, {}, {}), (500, {}, {}), pp.TransportError("TimeoutError"), pp.ProvisionError(self.BLOCKED)):
+            for first in ((401, {}, {}), (401, {}, {"error": "unauthorized"})):
+                with self.subTest(mint=str(mint), first=first):
+                    res, calls, _pp = self.two_step(first, mint)
+                    self.assertEqual((res["state"], res["operation_id"], calls), ("unknown", "op-1", ["op-1"]))
+                    self.assertIn("it may have run", res["reason"])
+                    self.assertNotIn("nothing was sent", res["reason"])
+
+    def test_the_servers_own_refusal_of_the_sign_in_is_proof_that_nothing_ran(self):
+        first = (200, {}, {"result": {"isError": True, "structuredContent": {"code": "AUTHENTICATION_FAILED"}}})
+        res, calls, _pp = self.two_step(first, (500, {}, {}))
+        self.assertEqual((res["state"], len(calls)), ("not_sent", 1))
+
+    def test_the_retry_after_a_new_sign_in_carries_the_same_operation_id(self):
+        res, calls, _pp = self.two_step((401, {}, {}), None)
+        self.assertEqual((res["ok"], calls), (True, ["op-1", "op-1"]), res)
+
+    def test_a_401_page_still_signs_in_again(self):
+        res = self.ask(MCP, 401, self.PAGE, self.RAY)
+        self.assertEqual(len([c for c in self.server.calls if c["url"] == MINT]), 2, res)
+
+    def test_a_read_names_the_page_too(self):
+        res = self.ask(MCP, 403, self.PAGE, self.RAY, verb="read", act="room.commons.pages.list")
+        self.assertEqual((res["state"], res["reason"]), ("failed", self.BLOCKED))
+
+
 class RefusedHere(Base):
     def core(self, room=ROOM, **kw):
         return action.run("execute", room, WRITE, kw.pop("arguments", {}), workspace=self.ws, environ={},

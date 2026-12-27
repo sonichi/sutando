@@ -38,6 +38,7 @@ from pathlib import Path
 
 from ... import (account_switch, card_desk, claude_local_records as records, connect_bridge as cb, connector_cards,
                  quota_notice)
+from ...agent_triggers import read_only_message
 from ...cli_wedge_patterns import ABNORMAL_PATTERNS, PROVIDER_LIMIT_PATTERNS
 from . import account_card, detector, inbox
 
@@ -231,7 +232,7 @@ def _owner_task(root, task_id: str) -> "tuple[str | None, float, bool]":
     """(the room an owner task's notice goes to, when the task arrived, whether that room is the owner's DM,
     where the card may name the account): the room it was sent in (the owner's
     DM is kept as the DM room too), else the DM room last seen. None for a task that is not the owner's own
-    words (another sender, a card tap) or that cannot be read; '' when no room is known yet."""
+    words (another sender, a card tap), that was only read (a watched room), or that cannot be read; '' when no room is known yet."""
     agent_card, _ = connector_cards._core()
     path = Path(root) / "tasks" / (task_id + ".txt")
     try:
@@ -240,7 +241,8 @@ def _owner_task(root, task_id: str) -> "tuple[str | None, float, bool]":
         arrived = _sent_at(sent, path)
     except (OSError, ValueError):
         return None, 0.0, False
-    if agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent):
+    if (agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent)
+            or read_only_message(sent)):
         return None, 0.0, False
     seen = str(sent.get("channel_id") or "")
     if agent_card.owner_may_act(sent) is None:

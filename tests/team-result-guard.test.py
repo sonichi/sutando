@@ -480,8 +480,8 @@ def notice_class() -> list:
     fails = []
     out, reason = guard.guard_result_for_tier(
         "[channel: 123456789012345678]\nbody", "team", REPO, secret_filter=_clean)
-    if reason != "result delivery control marker" or "delivery-control marker" not in out \
-            or "content" in out.lower():
+    if reason != "result delivery control marker" or out != guard.TEAM_LEAK_RESULT_MARKER \
+            or "content" in out.lower() or "private" in out.lower():
         fails.append(f"marker notice must claim ONLY the marker: {reason!r} / {out[:80]!r}")
     # The marker raises before the scanner runs, so the notice must never
     # assert a content conclusion on any marker path.
@@ -496,11 +496,17 @@ def notice_class() -> list:
             fails.append(f"{name}: expected the marker notice, got {o[:60]!r}")
         if "content" in o.lower():
             fails.append(f"{name}: notice asserts a content conclusion the guard never evaluated")
+    unasked, held = guard.guard_proactive_for_destination(
+        "An ordinary line.", "!room:example.org", "!dm:example.org", "guest", REPO, secret_filter=_leaky)
+    if held is None:
+        fails.append("the message was not held back (fixture broken)")
+    elif "answer" in unasked.lower():
+        fails.append(f"nobody asked, and the room reads of an answer: {unasked!r}")
     out2, reason2 = guard.guard_result_for_tier(
         "the token is ghp_" + "a" * 36, "team", REPO, secret_filter=_leaky)
     if reason2 is None:
         fails.append("secret control did not withhold at all (fixture broken)")
-    elif "delivery-control marker" in out2 or "may contain sensitive information" not in out2:
+    elif out2 != guard.TEAM_LEAK_RESULT:
         fails.append(f"secret withhold is not generic: {out2[:100]!r}")
     return fails
 

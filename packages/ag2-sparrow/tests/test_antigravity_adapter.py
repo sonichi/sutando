@@ -2042,7 +2042,8 @@ class GatewayMediaMarkerTest(unittest.TestCase):
     def test_a_relay_redirect_off_origin_is_not_followed(self):
         body = "[ag2space-media: %s/v1/media/s.space/bounce mime=text/plain name=a.txt] hi" % self.base
         out = self.fetch(body)
-        self.assertEqual(out["body"], body)
+        self.assertEqual(out["body"], body + "\n\nNote: an attachment named \"a.txt\" couldn't be downloaded; "
+                         "ask the sender to resend it if you need it.")
         self.assertEqual(out["attachments"], "")
         self.assertEqual([p for p, _ in self.seen], ["/relay/v1/media/s.space/bounce"],
                          "one GET, the redirect not followed")
@@ -2561,6 +2562,21 @@ class SspaceToolsTest(unittest.TestCase):
         self.assertNotIn("ag2-space MCP tools", unattested, "Team is an attested collaborator, as #6645 has it")
         guest = gc.wake_prompt("task-1", {"access_tier": "guest"}, "hi", [], "/w")
         self.assertNotIn("MCP", guest)
+
+    def test_a_turn_that_can_send_a_card_is_told_how_and_what_else_to_do_when_none_can_be_sent(self):
+        for headers, told in (({"access_tier": "owner"}, True), ({"access_tier": "team", "collaborator": "true"}, True),
+                              ({"access_tier": "guest"}, False)):
+            with self.subTest(headers):
+                prompt = gc.wake_prompt("task-1", headers, "remove that page", [], "/w")
+                for words in ("For a yes your owner has not given yet", "one question card for one decision", "expires_in_seconds 604800", '"Yes, remove Weekly notes" and "No"',
+                              "tell two things of one name apart in words", "keep the exact ids and version in your notes under the question's id",
+                              "a guest who goes by Lin", "repeat the same call with the same operation_id", "can't confirm the question arrived",
+                              "with no HANDOFF block", "If no card can be sent, use the HANDOFF block", "not why",
+                              "This one card to your owner is allowed, also when someone else's request led to it",
+                              "which room is your DM with your owner, treat it as no card", "read back with room.question.inspect",
+                              "a yes with a condition is a new question"):
+                    self.assertEqual(words in prompt, told, words)
+                self.assertEqual(prompt.rfind("use the HANDOFF block") > prompt.find("HANDOFF block instead"), told, "the last word on it")
 
     def test_install_hands_the_connector_the_agents_token_file(self):
         cfg = {"ACP_COMMAND": "agy acp", "CWD": "/c", "TOKEN_ENV_FILE": "/a/agent.env", "AGENT_ID": "@agy:s.space"}

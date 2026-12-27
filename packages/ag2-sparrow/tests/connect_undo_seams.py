@@ -104,11 +104,12 @@ class UndoSeams:
             with mock.patch.object(cb, "wire_bridge", return_value="the bridge was refused"):
                 return self.connect(self.backend(), fake)
         with mock.patch.object(cb, "wire_bridge", side_effect=OSError("bridge write failed")):
+            got = (None, "", "")
             try:
-                self.install_seat(fake)
+                got = self.install_seat(fake)
             except OSError:
                 refused.append("raised")
-        return None, "", ""
+        return None, *got[1:]       # what an install that never reached its bridge write said
 
     def test_seam_an_external_start_between_the_probe_and_the_start_call_is_never_ours(self):
         for name, mac in MANAGERS:
@@ -226,7 +227,7 @@ class UndoSeams:
                     verbs = after_start(fake)
                     try:
                         self.assertTrue(rc or refused, out + err)
-                        self.assertTrue(successor)
+                        self.assertTrue(successor, out + err)
                         self.assertIsNone(successor[0].poll(), "the successor is alive")
                         self.assertFalse(STOPS & set(verbs), "the job was not stopped by name over it")
                         if how == "connect":
@@ -460,6 +461,64 @@ class UndoSeams:
                                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                             cb.unwire_bridge(cb_cfg(self.local), self.local.command, bridge)
                             cm.uninstall(self.local)
+
+    def _bridge_gone(self, fake, mac):
+        self._done(fake)
+        with mock.patch.object(cm, "is_macos", return_value=mac), mock.patch.object(sm, "_run", side_effect=fake), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            cb.unwire_bridge(cb_cfg(self.local), self.local.command, cb.bridge_shape(self.local))
+            cm.uninstall(self.local)
+
+    def test_a_session_that_holds_its_root_just_as_the_wait_ends_keeps_its_bridge(self):
+        """The wait runs out, the look under the lock finds the session: the install succeeded, so its bridge starts."""
+        bridge = cb.bridge_shape(self.local)
+        for name, mac in MANAGERS:
+            with self.subTest(manager=name):
+                fake, real, looks = self._real(mac, "late"), cm._fresh_holder, []
+
+                def found_at_the_second_look(*a, **kw):
+                    looks.append(real(*a, **kw))
+                    return looks[-1] if len(looks) > 1 else None
+                try:
+                    with mock.patch.object(cm, "is_macos", return_value=mac), \
+                            mock.patch.object(cm, "_fresh_holder", side_effect=found_at_the_second_look):
+                        rc, out, err = self.install_seat(fake)
+                        unit = cm.supervisor_path(bridge)
+                        self.assertEqual((rc, len(looks)), (0, 2), out + err)
+                        self.assertTrue(unit.exists(), "the bridge unit of an install that succeeded stays")
+                        self.assertTrue(fake.active, "and its bridge was started")
+                        self.assertNotIn("removed", err)
+                finally:
+                    self._bridge_gone(fake, mac)
+
+    def test_an_install_after_one_that_failed_or_was_cancelled_succeeds(self):
+        """Neither leaves a running session or a bridge unit behind, and the next install gets both."""
+        bridge = cb.bridge_shape(self.local)
+        for name, mac in MANAGERS:
+            for how in ("failed", "cancelled"):
+                with self.subTest(manager=name, first=how):
+                    fake = self._real(mac, f"again-{how}")
+                    try:
+                        with mock.patch.object(cm, "is_macos", return_value=mac):
+                            if how == "failed":
+                                with mock.patch.object(cm, "_holder_problem", return_value="the launcher was refused (test)"):
+                                    self.assertNotEqual(self.install_seat(fake)[0], 0)
+                                self.assertFalse(cm.supervisor_path(bridge).exists(), "its own unit, never started, is removed")
+                            else:
+                                with mock.patch.object(cb, "wire_bridge", side_effect=KeyboardInterrupt), \
+                                        self.assertRaises(KeyboardInterrupt):
+                                    self.install_seat(fake)
+                                self.assertFalse(cm.supervisor_path(bridge).exists())
+                            if how == "failed":
+                                self.assertTrue(fake.runner.spawned, "it had started a session to stop")
+                            self.assertTrue(all(p.poll() is not None or _until(lambda p=p: p.poll() is not None) for p in fake.runner.spawned),
+                                            "the session it started was stopped")
+                            self.assertFalse(fake.active)
+                            rc, out, err = self.install_seat(fake)
+                            self.assertEqual(rc, 0, out + err)
+                            self.assertTrue(cm.supervisor_path(bridge).exists() and fake.active, err)
+                    finally:
+                        self._bridge_gone(fake, mac)
 
     def test_verify_fails_when_the_session_job_is_gone_but_a_bridge_is_configured(self):
         for name, mac in MANAGERS:

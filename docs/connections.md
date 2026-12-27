@@ -342,11 +342,16 @@ under `state/connections-launch/<instance>.json`:
 
 | `state` | When |
 |---|---|
-| `pending` | Saved; no sidecar yet (bridge not up, or never launched). |
+| `pending` | Waiting for a first poll or confirmation of a Windows bridge whose writer cannot be observed. |
 | `connected` | The sidecar says `connected: true`. |
 | `disconnected` | The sidecar says `connected: false` for a non-auth reason. |
 | `parked` | With `reason: disabled`: the owner disconnected the row; its bridge is stopped and no launcher starts it until `reconnect` (whatever a stale sidecar still says). With `reason: parked`: `park`, `park_legacy` or `promote(park=True)` stopped it; down until `unpark` or a promote back. |
 | `failed` | With `reason`: `no_token`, `no_identity` (a named row whose gateway named no agent), `launch_failed`, `lease_timeout`, `exited` (the child ended and no other process holds the lease; `rc` in the launch record), `retained_lease`, `auth_rejected` (the sidecar reports a 401/403 or a pending re-enrol). |
+
+On Windows, if the writer cannot be observed, a positive flag needs a successful poll
+within 180 seconds. Otherwise the row waits in `pending` with `status.connected` set to
+`null`. Promotion gives a matching lease holder time to confirm its connection before
+the normal timeout. It does not stop that bridge just because the poll is old.
 
 Readers that must not write take the record through the read-only helpers, which never import
 from the environment: `read_rows`, `primary_row`, `primary_server` (the install's default server
@@ -1053,6 +1058,30 @@ itself. A host can move that job to sparrowd. Nothing changes until the opt-in f
 - Each restart raises the wrapper's alert, within the same deliberate-restart window and cooldown.
   There are two exceptions: a poll stall (rc 69), and a start that failed before any bridge ran
   (rc 78, for example a named primary with no recorded agent).
+- The worker's launcher refuses a start (rc 78) for several reasons: a named primary with no recorded
+  agent, a lane already running under an alias, a supervisor outside sparrowd, an eviction that did
+  not complete, or a launch record that could not be written while an earlier record is still at its
+  path. No bridge is started, the worker retries with backoff and no alert is sent. While it waits,
+  health-check's gateway-bridge check warns that sparrowd could not start its core bridge. The reason
+  is the launcher's latest `[sparrow-core-bridge]` line in the log sparrowd writes to
+  (`logs/remote-gateway-bridge.log` when startup launched it).
+- For the launch-record reason the line reads `lane <name> not started: the launch record <path> was
+  not written ... and the earlier one could not be removed ...` (or names the records lock). The earlier
+  record is left byte for byte. To fix it, make `<workspace>/state` and
+  `<workspace>/state/connections-launch` owned and writable by the user the engine runs as (a folder
+  restored from a backup or created from an elevated session is the usual cause); on Windows, also
+  close whatever holds the old record open. The next retry then starts the lane. Until then `status`
+  still shows the earlier record.
+- While the opt-in file is there, health-check's `--fix` does nothing to the gateway bridge, whatever
+  its check row said earlier: it does not restart the gateway's launchd job, kill that job's child,
+  evict a bridge or spawn one. It reads the file's presence itself before each of those acts. Only a
+  file proven absent under a workspace folder that exists counts as "not opted in", and only then does
+  it restart as it did before (through launchd where this checkout owns the job, else directly). A
+  workspace or `state` folder it cannot read, a missing workspace, or a `core.enabled` that is a folder
+  or a link to nothing counts as unknown, and unknown refuses like opted in. The launchd job is
+  refused too because its wrapper reads the file with the wrapper library's check, which takes all of
+  those unknowns for "not set" and would then start a bare bridge. sparrowd's own scan uses that same
+  check. The reads are not a lock: a change between the last read and the act is not excluded.
 - One supervisor per bridge. A stray bridge of this checkout whose parent is gone is evicted. A
   bridge that another live process keeps (an app's keepalive, the gate-off wrapper) is refused, and
   the worker retries until that supervisor is gone.
@@ -1079,6 +1108,16 @@ Undo: `rm "$(bash scripts/sutando-config.sh workspace)/state/sparrowd/core.enabl
 deliberate restart as in step 1, then `launchctl kickstart -k gui/$(id -u)/com.sutando.gateway-bridge`.
 The wrapper stops sparrowd with its bridge and goes back to launching the bridge itself. Any other
 `sparrowd.py --core` drops its core on its next scan (within 30 s).
+
+## Sparrow MCP stdio boundary
+
+Sparrow's `mcp_name_shim` adapts granted MCP tool names for clients with restricted
+identifier alphabets. A client method name must be a string: other values receive
+the existing method-not-allowed error when a reply is requested, or are dropped
+as notifications. Non-string tool names in a server's `tools/list` answer are
+omitted. Both cases leave later valid traffic usable on the same connection;
+tool and per-turn grants still apply. This changes no credential or connection
+configuration. See the [package MCP guide](../packages/ag2-sparrow/README.md).
 
 ## Known servers
 

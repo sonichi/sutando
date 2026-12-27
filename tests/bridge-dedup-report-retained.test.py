@@ -22,6 +22,7 @@ isolate_os_environ()
 import asyncio
 import atexit
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -29,8 +30,10 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -74,7 +77,8 @@ def _load_harness():
 
 H = _load_harness()
 
-from dedup_recovery import report_disposition  # noqa: E402
+from dedup_recovery import (  # noqa: E402
+    ANOTHER_CHATS, NO_ANSWER_FOUND, NOT_CONFIRMED, SOMEBODY_ELSES, report_disposition, report_record)  # noqa: E402
 
 
 class DispositionContract(unittest.TestCase):
@@ -98,6 +102,81 @@ class DispositionContract(unittest.TestCase):
         """This decides whether a question survives; the unknown case retains."""
         self.assertEqual(report_disposition("defer", None), "retain")
         self.assertEqual(report_disposition("something-new", True), "retain")
+
+
+class WhatIsRead(unittest.TestCase):
+    """The asker reads plain words; the ids are in the log line, and a malformed one only by its shape."""
+
+    def test_no_internal_word_in_a_line(self):
+        for line in (NO_ANSWER_FOUND, SOMEBODY_ELSES, ANOTHER_CHATS, NOT_CONFIRMED):
+            for word in ("task", "`", "{", "fold", "holder", "marker", "gateway", "operator", "deliver", "re-ask"):
+                self.assertNotIn(word, line)
+            self.assertTrue(line.startswith("I ") and "your message" in line and "send it to me again" in line, line)
+
+    def test_the_log_line_names_both_tasks(self):
+        self.assertEqual(report_record("task-1", " task-2 ", "W"), "unresolved for task-1 (put together with task-2); its line: W")
+        self.assertIn("(put together with no task)", report_record("task-1", None, "W"))
+        odd = report_record("task-1", "../../etc/passwd", "W")
+        self.assertIn("<malformed, 16 chars>", odd)
+        self.assertNotIn("passwd", odd)
+
+
+class AsAReply(unittest.TestCase):
+    """The line is a reply to the message it is about, where the platform has replies."""
+
+    def test_discord(self):
+        try:
+            db = H._load("_rr_discord_reply", "discord-bridge.py")
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            self.skipTest(f"discord-bridge not importable: {str(e)[:60]}")
+        no, cut = type("Refused", (Exception,), {"status": 400}), type("Cut", (Exception,), {"status": 502})
+        fake = types.SimpleNamespace(MessageReference=lambda **k: k, HTTPException=(no, cut))
+        chan, posts = types.SimpleNamespace(id=7), []
+
+        def run(message_id, error=None):
+            posts.clear()
+
+            async def post(_to, words, **kw):
+                posts.append((words, kw.get("reference")))
+                if error and kw.get("reference"):
+                    raise error
+            with mock.patch.object(db, "discord", fake), contextlib.redirect_stdout(io.StringIO()):
+                asyncio.run(db._as_a_reply(post, chan, "W", message_id))
+            return list(posts)
+        ref = {"message_id": 42, "channel_id": 7, "fail_if_not_exists": False}
+        self.assertEqual(run(None), [("W", None)])
+        self.assertEqual(run(42), [("W", ref)])
+        self.assertEqual(run(42, no("a system message")), [("W", ref), ("W", None)])
+        for unclear in (cut("gone"), OSError("broke")):
+            with self.assertRaises(type(unclear)):
+                run(42, unclear)
+            self.assertEqual(posts, [("W", ref)], "it may have arrived: not sent again")
+
+    def test_telegram(self):
+        tg = H._load("_rr_telegram_reply", "telegram-bridge.py")
+        for header, want in (("source_message_id: 42\n", {"message_id": 42, "allow_sending_without_reply": True}),
+                             ("source_message_id: 4x\n", None), ("", None)):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as td:
+                H._seed(tg, td, "", header + H.ORIG.replace("task:", "dedup_requeue_count: 1\ntask:"))
+                calls = []
+                out = io.StringIO()
+                with mock.patch.object(tg, "api", lambda method, **k: calls.append(k) or {"ok": True}), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(tg._dedup_recover(H.TID, H.HOLDER, "5"), (None, "archive"))
+                self.assertEqual([(c["text"], c.get("reply_parameters")) for c in calls], [(NO_ANSWER_FOUND, want)])
+                self.assertIn(f"unresolved for {H.TID} (put together with {H.HOLDER})", out.getvalue())
+        with tempfile.TemporaryDirectory() as td:
+            H._seed(tg, td, "")
+            (tg.TASKS_DIR / "task-9.txt").mkdir()
+            self.assertIsNone(tg._asked_in("task-9"))
+            self.assertIsNone(tg._asked_in("task-none"))
+
+
+    def test_telegram_takes_the_message_from_the_headers_only(self):
+        tg = H._load("_rr_telegram_headers", "telegram-bridge.py")
+        with tempfile.TemporaryDirectory() as td:
+            H._seed(tg, td, "", H.ORIG + "source_message_id: 7\n")
+            self.assertIsNone(tg._asked_in(H.TID))
 
 
 class DiscordRealLoop(unittest.TestCase):
@@ -126,7 +205,7 @@ class DiscordRealLoop(unittest.TestCase):
 
             async def send(self, text, **kw):
                 if send_raises:
-                    raise RuntimeError("channel unavailable")
+                    raise ConnectionRefusedError(errno.ECONNREFUSED, "channel unavailable")
                 # Discord rejects a content-only send with no content; accepting
                 # it here let a None payload read as delivered.
                 if not text:
@@ -169,6 +248,28 @@ class DiscordRealLoop(unittest.TestCase):
             "log": buf.getvalue(),
         }
 
+    def test_the_real_loop_replies_to_the_message_the_line_is_about(self):
+        asked = []
+
+        async def reply(_post, _channel, words, message_id):
+            asked.append((words, message_id))
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(self.db, "_as_a_reply", reply):
+            self.db.pending_reply_anchors.clear()          # as after a restart: only the file knows it
+            self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False,
+                           orig="source_message_id: 42\n" + H.ORIG + "dedup_requeue_count: 1\n")
+        self.assertEqual(asked, [(NO_ANSWER_FOUND, 42)])
+
+    def test_the_line_does_not_wake_the_agent_that_asked(self):
+        asked = []
+
+        async def reply(_post, _channel, words, message_id):
+            asked.append((words, message_id))
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(self.db, "_as_a_reply", reply):
+            self.db.pending_reply_anchors.clear()
+            self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False,
+                           orig="source_message_id: 42\nsender_kind: agent\n" + H.ORIG + "dedup_requeue_count: 1\n")
+        self.assertEqual([m for _w, m in asked], [None])
+
     def test_a_failed_report_retains_both_files(self):
         """The defect: the send raised and the question was archived regardless."""
         with tempfile.TemporaryDirectory() as td:
@@ -183,8 +284,9 @@ class DiscordRealLoop(unittest.TestCase):
         """The fix must not strand every recovery; a told asker is terminal."""
         with tempfile.TemporaryDirectory() as td:
             r = self._one_pass(td, f"[deduped: {H.HOLDER}]", send_raises=False)
-            self.assertTrue(any("delivered nothing" in s for s in r["sent"]),
+            self.assertTrue(r["sent"] == [NO_ANSWER_FOUND],
                             f"asker never told; sent={r['sent']}")
+            self.assertIn(f"unresolved for {H.TID} (put together with {H.HOLDER})", r["log"])
             self.assertFalse(r["result_remaining"], "retained a report that WAS delivered")
 
     def test_a_planner_that_raises_retains_both_files(self):
@@ -229,7 +331,7 @@ class DiscordRealLoop(unittest.TestCase):
                                send_raises=False, holder_channel=9999)
             self.assertTrue(r["sent"] and all(r["sent"]),
                             f"control broken: the notify never sent a real body ({r['sent']!r})")
-            self.assertIn("different room", r["sent"][0])
+            self.assertEqual(r["sent"][0], ANOTHER_CHATS)
             self.assertFalse(r["result_remaining"],
                              "retained a cross-channel notice that WAS delivered")
 
@@ -262,6 +364,8 @@ class WrapperDisposition(unittest.TestCase):
             mod._send_reply = lambda *a, **k: False
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "retain")
             mod._send_reply = lambda *a, **k: True
+            self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "retain", "not at once: it waits a second first")
+            mod._srd.TRIES.forget(mod.RESULTS_DIR / f"{H.TID}.txt")
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "archive")
 
     def test_slack_retains_when_the_post_raises(self):
@@ -285,8 +389,9 @@ class WrapperDisposition(unittest.TestCase):
             self.skipTest("telegram-bridge not importable")
         with tempfile.TemporaryDirectory() as td:
             H._seed(mod, td, "", H.ORIG + "dedup_requeue_count: 1\n")
-            mod.send_reply = lambda *a, **k: {"ok": False}
+            mod.send_reply = lambda *a, **k: {"ok": False, "fate": mod.unsent_message.Fate.REFUSED}
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, 77)[1], "retain")
+            self.assertTrue((mod.RESULTS_DIR / f"{H.TID}.txt").exists(), "a plain no is tried again")
             mod.send_reply = lambda *a, **k: {"ok": True}
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, 77)[1], "archive")
 

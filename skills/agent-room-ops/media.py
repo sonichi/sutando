@@ -16,7 +16,7 @@ import os
 import tempfile
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason,
+from _gateway import (account_refusal, gate_allows, load_gate, gateway, http_request, degrade_reason_from,
                     quote, HTTPError, URLError)
 from relations import RelationError, relation_fields
 import action as _action
@@ -128,7 +128,7 @@ def fetch_media(ref, agent_mxid=None, room_id=None, *, gate=None, dest_dir=None)
         # body can't OOM the agent before the cap check below.
         _, body, hdrs = http_request("GET", url, headers, max_bytes=MAX_BYTES)
     except HTTPError as e:
-        return _result(False, ref=ref, room_id=room_id, reason=degrade_reason(e.code))
+        return _result(False, ref=ref, room_id=room_id, reason=degrade_reason_from(e))
     except (URLError, TimeoutError) as e:
         return _result(False, ref=ref, room_id=room_id, reason=f"network error: {e}")
     cl = hdrs.get("Content-Length")
@@ -206,6 +206,9 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
         return _result(False, room_id=room_id, reason=f"stat failed: {e}")
     if size > MAX_BYTES:
         return _result(False, room_id=room_id, path=path, reason=f"file exceeds {MAX_BYTES} bytes")
+    refused = account_refusal(room_id, caption, files=(path,))
+    if refused:
+        return _result(False, room_id=room_id, reason=refused)
     try:
         with open(path, "rb") as f:
             content = f.read()
@@ -242,7 +245,7 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     try:
         _, body, _ = http_request("POST", url, headers, data=payload)
     except HTTPError as e:
-        return _result(False, room_id=room_id, path=path, reason=degrade_reason(e.code))
+        return _result(False, room_id=room_id, path=path, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, path=path, reason=f"network error: {e}")
     try:

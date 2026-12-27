@@ -6,6 +6,7 @@ from __future__ import annotations
 import multiprocessing
 import errno
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+from _helpers.subprocess_coverage import covered_code  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 import file_lock
 
@@ -82,6 +84,24 @@ class LockContract(unittest.TestCase):
                 close.assert_called_once()
                 with self.assertRaises(OSError):
                     os.fstat(close.call_args.args[0])
+
+    def test_timeout_gives_up_on_a_held_lock_and_takes_a_free_one(self):
+        # The waiter runs in a child with a parent deadline: an unbounded wait fails here, not hangs.
+        code = ("import sys, file_lock\n"
+                "try:\n"
+                "    with file_lock.locked_file(sys.argv[1], timeout=0.2):\n"
+                "        print('taken')\n"
+                "except file_lock.LockTimeout as e:\n"
+                "    print('timeout', isinstance(e, TimeoutError))\n")
+
+        def waiter(path):
+            return subprocess.run([sys.executable, "-c", covered_code(code), str(path)], capture_output=True, text=True, timeout=30,
+                                  env={**os.environ, "PYTHONPATH": str(Path(file_lock.__file__).parent)}).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock"
+            with locked_file(path):
+                self.assertEqual(waiter(path), "timeout True")
+            self.assertEqual(waiter(path), "taken")
 
     @unittest.skipUnless(os.name == "nt", "Windows contention errno")
     def test_windows_retry_classification(self):

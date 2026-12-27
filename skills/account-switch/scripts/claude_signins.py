@@ -434,9 +434,21 @@ def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_mo
             approve = [tuple(p) for p in approve] if by == signin_moves.TAP else []
             if approve and approve != pairs_drawn(ws, cdir, key):
                 return False, REWORDED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key, by, approve)
+            moved = _switch(ws, cdir, key, by, approve)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
+    if moved[0] is True and by == signin_moves.TAP:
+        _release_hold(ws, key)
+    return moved
+
+
+def _release_hold(ws: Path, key: str) -> None:
+    """The owner's own switch to `key` worked: the automatic switch's hold on it is dropped."""
+    try:
+        import limit_switch
+        limit_switch.release(ws, key)
+    except Exception:  # noqa: BLE001 - advisory: the hold simply ends by itself
+        pass
 
 
 def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=()) -> tuple:
@@ -507,7 +519,9 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
-    if signin_moves.record(ws, cdir, key, by) and approve:
+    left_key = account_digest(was_acct) or ""
+    if signin_moves.record(ws, cdir, key, by, left={"key": left_key} if left_key else None,
+                            confirmed=bool(approve) and by == signin_moves.TAP) and approve:
         signin_moves.approve_move(ws, approve, was_acct, entry["account"])
     try:
         accounts = _index(ws)

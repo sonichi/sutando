@@ -245,11 +245,13 @@ class LimitRecovery(unittest.TestCase):
             received = ws / "received.txt"
             script = ws / "fixture.py"
             script.write_text("from pathlib import Path\n"
-                              "print(\"You've hit your weekly limit\")\n"
+                              "rule = '─' * 60\n"
+                              "print(\"❯ check the inbox\\n  ⎿  You've hit your weekly limit · resets 9pm\\n\")\n"
+                              "print(rule + '\\n\\n' + rule + '\\n  ⏵⏵ bypass permissions on', end='\\x1b[2A\\r', flush=True)\n"
                               f"Path({str(received)!r}).write_text(input('❯ '))\n"
                               "import time; time.sleep(30)\n")
             cmd = ["tmux", "-S", socket]
-            subprocess.run(cmd + ["-f", "/dev/null", "new-session", "-d", "-s", "fixture",
+            subprocess.run(cmd + ["-f", "/dev/null", "new-session", "-d", "-s", "fixture", "-x", "200", "-y", "20",
                 f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"], check=True)
             try:
                 for _ in range(100):

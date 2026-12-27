@@ -62,6 +62,10 @@ if (-not $env:GEMINI_API_KEY) {
 # --- Workspace resolution ----------------------------------------------------
 
 . "$PSScriptRoot/workspace_default.ps1"
+if ((Resolve-SutandoLaunchRoute) -ne 'powershell') {
+    Write-Host "  X this host uses the posix launch route (launch.windows_route) - run: bash src/startup.sh"
+    exit 1
+}
 $WORKSPACE = Resolve-SutandoWorkspace
 foreach ($d in 'logs','tasks','results','data','state') {
     New-Item -ItemType Directory -Force -Path (Join-Path $WORKSPACE $d) | Out-Null

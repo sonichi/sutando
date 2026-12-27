@@ -326,41 +326,43 @@ kill "$holder" "$keeper" 2>/dev/null || true
 wait "$holder" "$keeper" 2>/dev/null || true
 
 echo "10. A holder that LOSES its lease must defer, not restart alongside the reaper"
-# A is stopped (SIGSTOP models a scheduler stall) and its lock aged, B reaps and
-# acquires, A resumes. Exactly one may decide.
+# A is held at its own pause between polls and its lock aged, B reaps and acquires,
+# A resumes. Exactly one may decide.
 WS10="$TMP/ws10"; mkws "$WS10"; LOCK10="$WS10/state/locks/graceful-restart.lock"
 printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS10/state/core-status.json"
 keep_busy "$WS10" "$TMP/ws10_goidle" >/dev/null 2>&1 &
 keeper10=$!
-GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_A.out" 2>&1 &
+# Not SIGSTOP: that can freeze A while a helper takes the kernel lock for it, and then
+# B can never get in. A's 1 s poll sleep is always outside the guarded step.
+mkdir -p "$TMP/bin10"
+printf '#!/bin/bash\n[ "$1" = 1 ] || exec /bin/sleep "$@"\ntouch "%s/ws10_held"\nwhile [ ! -e "%s/ws10_go" ]; do /bin/sleep 0.05; done\nexec /bin/sleep "$@"\n' "$TMP" "$TMP" > "$TMP/bin10/sleep"
+chmod +x "$TMP/bin10/sleep"
+PATH="$TMP/bin10:$PATH" GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_A.out" 2>&1 &
 A=$!
 B=""   # set -u: the setup-failure path still reaches `wait "$B"`
 # Every step waits for its effect: a step that never happened must not read as
 # a concurrent restart.
-if ! wait_for 'grep -q "quiet gate" "$TMP/ws10_A.out"'; then
+if ! wait_for '[ -e "$TMP/ws10_held" ]'; then
   say FAIL "case 10 SETUP: A never reached the gate — scenario not exercised (not a concurrency bug)"
 else
   rid_A="$(cat "$LOCK10/rid" 2>/dev/null)"
-  # Never stop A inside its guarded renewal: B could not take the lock at all then.
-  for _ in $(seq 1 100); do
-    kill -STOP "$A" 2>/dev/null
-    python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
-      "${LOCK10%.lock}.guard" 2>/dev/null && break
-    kill -CONT "$A" 2>/dev/null; sleep 0.1
-  done
   touch -t 202001010000 "$LOCK10"
   GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_B.out" 2>&1 &
   B=$!
   wait_for 'grep -q "quiet gate" "$TMP/ws10_B.out"' && [ "$(cat "$LOCK10/rid" 2>/dev/null)" != "$rid_A" ] \
     || say FAIL "case 10 SETUP: B never took the lease from A — scenario not exercised (not a concurrency bug)"
-  kill -CONT "$A" 2>/dev/null  # A resumes holding a lease it no longer owns
 fi
+touch "$TMP/ws10_go"         # A resumes holding a lease it no longer owns
 touch "$TMP/ws10_goidle"     # release both from the busy gate
-wait "$A" 2>/dev/null; wait "$B" 2>/dev/null
+ra10=0; rb10=0; wait "$A" 2>/dev/null || ra10=$?; wait "$B" 2>/dev/null || rb10=$?
 kill "$keeper10" 2>/dev/null || true; wait "$keeper10" 2>/dev/null || true
 decisions=$(cat "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | grep -c "would exec" || true)
 if [ "$decisions" = 1 ]; then
   say ok "exactly ONE restart decision after a lease loss (the resumed holder deferred)"
+  # A crashed holder also decides nothing, so its exit code and reason are checked too.
+  [ "$ra10:$rb10" = "4:$DRY_OK" ] && grep -q "lost the restart lease" "$TMP/ws10_A.out" && grep -q "would exec" "$TMP/ws10_B.out" \
+    && say ok "the resumed holder exited 4 for the lost lease; the reaper made the decision" \
+    || say FAIL "case 10: A rc=$ra10, B rc=$rb10: $(tail -1 "$TMP/ws10_A.out")"
 else
   say FAIL "$decisions restart decisions after a lease loss — concurrent destructive restart: $(grep -h 'would exec\|lost the restart lease' "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
 fi

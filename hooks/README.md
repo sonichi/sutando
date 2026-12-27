@@ -504,8 +504,8 @@ the modules the delivery path itself uses (`result_markers` + `send_allowlist`),
 the guard cannot drift from what it enforces.
 
 Why: on 2026-08-04 a finished video was attached from `skill-repos/`, which is not
-on the allowlist. The bridge posted a literal `(file not allowed: ...)` into the
-owner's channel and the task archived as delivered -- the file existed, the marker
+on the allowlist. The bridge only posted a line saying that the file was not sent
+(today: "I couldn't attach a file to this message.") into the owner's channel and the task archived as delivered -- the file existed, the marker
 parsed, the write succeeded, nothing errored. Every signal available to the author
 said "sent". The owner found it: *"Can't see this file. And I don't want to
 babysit."* The check therefore has to run where the marker is **authored**.
@@ -674,3 +674,17 @@ string at a time, the same scope limit the other two hooks accept. Deploy is the
 per-node registration as `context-source-guard.py`'s "Deploy (per node)" section above
 (`PreToolUse` → `Bash` matcher, `$CLAUDE_CONFIG_DIR` awareness) — not done as part of
 landing this hook's source.
+
+## `shell-trap-guard.py`: commands Claude Code's own safety check cannot read
+
+Besides the macOS shell traps, the guard refuses (exit 2, one line telling the agent how to write it) two shapes that
+set off Claude Code's safety check ("can't be sure it read this command the way the shell will", "runs rm and could
+not be checked"), which stops a session at a permission card the owner cannot judge:
+
+- `zsh_expansion`: a zsh-only parameter expansion with flags, `${(f)x}`, `${(s:|:)x}`, outside single quotes and heredoc bodies;
+- `rm_recursive_var`: `rm -r`/`-rf`/`--recursive` on an operand with an unquoted `$` or backtick (a quoted `"$D"` is not refused).
+
+It only refuses or stays silent: it never allows, approves or changes a command, and a command it is unsure about goes
+on to the normal check. It is already registered for the core, the pool workers and their subagents by
+`src/agent/claude/cli/session-launch.sh`. `SHELL_TRAP_GUARD_UNREADABLE=0` turns just these two off;
+`SHELL_TRAP_GUARD_RULES` can name any subset. Each refusal is logged with the others.

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""ask-owner applies the owner-question gate an installed skill declares, and only that.
+"""ask-owner applies every owner-question gate an installed skill declares, and only those.
 
 - Skill absent (no `owner_question_gate` in either root): a question that mentions a flaky test is
   asked exactly as before, with nothing about a gate on stderr.
 - Skill present (the shipped skills/flaky-to-author, found by the manifest field): the same question
   is refused, exit 3, its reason on stderr naming the skill's command, and nothing is recorded.
-- `--question-gate <path>` overrides the scan.
+- `--question-gate <path>` adds one more gate to the declared ones; it replaces none.
 - A gate that is configured but cannot run holds the question with exit 4 and nothing recorded: any
-  declared gate whose script is missing (an incomplete install), even beside a working one, two
-  usable declarers, a gate that fails to
-  load, one that raises. With no gate intentionally, an unrelated question still goes through.
+  declared gate whose script is missing (an incomplete install), even beside a working one, a gate
+  that fails to load, one that raises. With no gate intentionally, an unrelated question still goes
+  through.
+- Several declarers all run: any refusal refuses, and each reason is printed. A gate whose `refusal`
+  takes a third argument gets the card; a two-argument gate is called as before.
 In-process, a temp workspace, no network: the shipped gate refuses this question before any call.
 """
 import contextlib
@@ -52,8 +54,8 @@ class QuestionGate(unittest.TestCase):
         return rc, err.getvalue()
 
     def test_the_shipped_skill_declares_the_gate(self):
-        found = skill_roots.declared(ask_owner.GATE, self.ws)
-        self.assertEqual(found.script, REPO / "skills" / "flaky-to-author" / "scripts" / "flaky_gate.py")
+        self.assertIn(REPO / "skills" / "flaky-to-author" / "scripts" / "flaky_gate.py",
+                      ask_owner.resolve_gates(self.ws))
 
     def test_with_the_skill_present_its_gate_refuses(self):
         rc, err = self.ask()
@@ -82,18 +84,24 @@ class QuestionGate(unittest.TestCase):
 
     def test_with_the_skill_absent_ask_owner_is_unchanged(self):
         with self.without_shipped_skills():
-            self.assertIsNone(skill_roots.declared(ask_owner.GATE, self.ws).script)
+            self.assertEqual(ask_owner.resolve_gates(self.ws), [])
             self.assertEqual(self.ask(), ("proceeded", ""))
             rc, err = ask_owner_main(self, ["Merge #123 despite the absent CLA check?"])
         self.assertEqual((rc, err), ("proceeded", ""))
 
-    def test_an_override_gate_is_used(self):
+    def test_an_override_gate_is_added_and_replaces_none(self):
         ok = self.ws / "allow.py"
         ok.write_text("def refusal(question, context):\n    return ''\n")
-        self.assertEqual(self.ask("--question-gate", str(ok)), ("proceeded", ""))
         no = self.ws / "deny.py"
         no.write_text("def refusal(question, context):\n    return 'not today'\n")
-        self.assertEqual(self.ask("--question-gate", str(no)), (3, "not today\n"))
+        rc, err = self.ask("--question-gate", str(ok))
+        self.assertEqual(rc, 3, "the declared gate still refuses")
+        self.assertIn("flaky-to-author.py --repo", err)
+        with self.without_shipped_skills():
+            self.assertEqual(self.ask("--question-gate", str(ok)), ("proceeded", ""))
+            self.assertEqual(self.ask("--question-gate", str(no)), (3, "not today\n"))
+            self.owner_skill("declared", gate="def refusal(question, context):\n    return 'declared says no'\n")
+            self.assertEqual(self.ask("--question-gate", str(no)), (3, "declared says no\nnot today\n"))
 
     def test_an_incomplete_install_holds_the_question(self):
         with self.without_shipped_skills():
@@ -129,12 +137,29 @@ class QuestionGate(unittest.TestCase):
             rc, err = self.ask()
         self.assert_held(rc, err, "failed (RuntimeError: down)")
 
-    def test_two_declarers_hold_the_question(self):
+    def test_two_declarers_both_run(self):
         with self.without_shipped_skills():
             self.owner_skill("one")
             self.owner_skill("two")
-            rc, err = self.ask()
-        self.assert_held(rc, err, "more than one skill declares owner_question_gate")
+            self.assertEqual(self.ask(), ("proceeded", ""))
+            shutil.rmtree(self.ws / "skills")
+            self.owner_skill("one", gate="def refusal(question, context):\n    return 'one says no'\n")
+            self.owner_skill("two", gate="def refusal(question, context):\n    return 'two says no'\n")
+            self.assertEqual(self.ask(), (3, "one says no\ntwo says no\n"))
+            shutil.rmtree(self.ws / "skills")
+            self.owner_skill("one")
+            self.owner_skill("two", gate="def refusal(question, context):\n    return 'two says no'\n")
+            self.assertEqual(self.ask(), (3, "two says no\n"))
+
+    def test_a_gate_that_takes_the_card_gets_it(self):
+        gate = ("def refusal(question, context, card):\n"
+                "    return '|'.join([card['default'], card['kind'], card['users_get_it'], "
+                "card['acts_on_answer'], card['options'][0][0]])\n")
+        with self.without_shipped_skills():
+            self.owner_skill("card", gate=gate)
+            rc, err = self.ask("--default", "do it", "--kind", "merge", "--users-get-it", "next release",
+                               "--acts-on-answer", "self", "--option", "Not now=nothing happens")
+        self.assertEqual((rc, err), (3, "do it|merge|next release|self|Not now\n"))
 
 
 def ask_owner_main(case, argv):

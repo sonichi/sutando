@@ -140,19 +140,19 @@ def check_discard_behavior(func: str, fn_name: str) -> None:
             skip_tail or func,
         )
 
-    send_candidates = [i for i in (func.find(".send("), func.find("deliver_text(")) if i != -1]
+    send_candidates = [i for i in (func.find("discord_one_try.post("), func.find("send.start("), func.find("deliver_text(")) if i != -1]
     send_idx = min(send_candidates) if send_candidates else -1
     if send_idx != -1 and skip_idx > send_idx:
         fail(
             f"{fn_name}'s skip-marker check appears AFTER the first send call "
-            "(.send(/deliver_text() — a suppressed body could still be sent "
+            "(post()/deliver_text() — a suppressed body could still be sent "
             "before the check runs",
             func,
         )
 
-    if "continue" not in skip_tail:
+    if not re.search(r"^ +(continue|return)$", skip_tail, re.MULTILINE):
         fail(
-            f"{fn_name}'s skip-marker branch doesn't `continue` shortly after — "
+            f"{fn_name}'s skip-marker branch doesn't `continue` or `return` shortly after — "
             "it may fall through into redirect/DM-send logic anyway",
             skip_tail,
         )
@@ -162,7 +162,7 @@ def main() -> int:
     check_behavioral()
 
     src = BRIDGE.read_text()
-    for fn_name in ("poll_proactive", "poll_dm_fallback"):
+    for fn_name in ("poll_proactive", "_forward"):
         func = extract_func(src, fn_name)
         if not func:
             fail(f"couldn't locate `async def {fn_name}(...)` in discord-bridge.py")

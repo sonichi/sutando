@@ -99,6 +99,7 @@ def run_with_popen_stub(checks: list, *, action="restart",
         with mock.patch.object(hc, "WORKSPACE_DIR", Path(td)), \
              mock.patch.object(hc, "_bridge_interpreter", return_value="python3"), \
              mock.patch.object(hc, "_bridge_supervision", return_value=("absent", None)), \
+             mock.patch.object(hc, "_sparrowd_core_opted_in", return_value=False), \
              mock.patch.object(hc, "_load_channel_env", side_effect=_channel_env), \
              mock.patch.object(hc, "token_from_vault", return_value=""), \
              mock.patch.object(hc.subprocess, "Popen", side_effect=fake_popen):

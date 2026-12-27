@@ -34,7 +34,7 @@ import time
 import urllib.request
 
 from _gateway import (HTTP_TIMEOUT, gate_allows, load_gate, gateway, http_json,
-                      degrade_reason_from, urlencode, HTTPError, URLError)
+                      degrade_reason_from, server_words, urlencode, HTTPError, URLError)
 import receipt as _receipt
 
 DEFAULT_WAIT = 30
@@ -83,13 +83,13 @@ def _op_call(op, room_id, agent_mxid, gate, extra=None, *, gated=True):
     try:
         _status, res = http_json("POST", f"{base}/v1/room", headers, payload)
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=op != "events_subscriptions"))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     if not isinstance(res, dict):
         return _result(False, room_id=room_id, reason="malformed gateway response")
     if res.get("error"):
-        return _result(False, room_id=room_id, reason=str(res["error"]))
+        return _result(False, room_id=room_id, reason=server_words(res))
     return res
 
 

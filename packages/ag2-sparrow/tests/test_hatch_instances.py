@@ -299,7 +299,7 @@ class Instances(ha.Base):
         self.install("install", "--mxid", AGENT, "--no-service")
         self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
         dev_tasks, dev_results = self.dev_root() / "task_dir", self.dev_root() / "result_dir"
-        dev_tasks.mkdir(parents=True)
+        dev_tasks.mkdir(exist_ok=True, parents=True)
         dev_results.mkdir(parents=True)
         (dev_tasks / f"{DEV_TID}.txt").write_text(ha.task_text(DEV_TID, "$ev1", "@bob:dev.ag2.space"))
         result = dev_results / f"{DEV_TID}.txt"
@@ -321,7 +321,7 @@ class Instances(ha.Base):
         self.register("ag2-sparrow-hatch.dev")
         dev_state = self.dev_root() / "state"
         dev_state.mkdir(parents=True, exist_ok=True)
-        (self.dev_root() / "task_dir").mkdir()
+        (self.dev_root() / "task_dir").mkdir(exist_ok=True)
         (dev_state / "gateway-status.dev.json").write_text(json.dumps({"connected": True, "ts": int(time.time())}))
         hatch_cli.set_instance("dev")
         sha = hatch_cli._sha256(hatch_cli.hook_script())
@@ -338,7 +338,11 @@ class Instances(ha.Base):
         primary = self.cli("verify")
         self.assertEqual(primary.returncode, 1)
         self.assertIn("FAIL hook definition:", primary.stdout, "the primary's hook is not registered")
-        self.assertNotIn("dev", primary.stdout.split("Manual test")[0])
+        # Without the temp folder's path, whose random name may hold a "dev".
+        said = primary.stdout.split("Manual test")[0]
+        for folder in {str(self.home), str(self.home.resolve())}:
+            said = said.replace(folder, "~")
+        self.assertNotIn("dev", said)
 
     def test_keepalive_and_uninstall_with_an_instance_touch_only_that_instance(self):
         self.install("install", "--mxid", AGENT, "--no-service")
@@ -378,7 +382,7 @@ class Instances(ha.Base):
         self.install("install", "--mxid", AGENT, "--no-service")
         self.install("--instance", "dev", "install", "--mxid", DEV_AGENT, "--no-service")
         dev_tasks = self.dev_root() / "task_dir"
-        dev_tasks.mkdir(parents=True)
+        dev_tasks.mkdir(exist_ok=True, parents=True)
         (self.dev_root() / "result_dir").mkdir()
         (dev_tasks / f"{DEV_TID}.txt").write_text(ha.task_text(DEV_TID, "$ev1", "@bob:dev.ag2.space"))
         self.add_task("task-1784700000009", "$primary")  # the primary's, never dev's

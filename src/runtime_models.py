@@ -54,7 +54,7 @@ def _key(label: str) -> str:
 
 def _claude_entry(text: str) -> Dict:
     parts = re.split(r"\s{2,}", text.strip(), maxsplit=1)
-    label, desc = parts[0], (parts[1] if len(parts) > 1 else "")
+    label, desc = parts[0].removesuffix("✔").strip(), (parts[1] if len(parts) > 1 else "")
     own = _MODEL.search(label)
     runs = own or _MODEL.search(desc)
     model = f"{runs.group(1)} {runs.group(2)}" if runs else None
@@ -98,12 +98,16 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
     trailing: List[str] = []  # its footer, below them
     for line in pane[heads[-1].end():].splitlines():
         hit = _ROW.match(line)
+        if runtime != "codex" and not trailing and (_SCROLL.match(line) or _MORE_ROW.match(line)):
+            continue
         if hit and not trailing:
             # A row whose own description says it is billed apart (extra usage, credits) is a
             # purchase however its label reads: it never becomes a button.
             row = (_codex_entry if runtime == "codex" else _claude_entry)(hit.group(2))
-            rows.append(dict(row, billed=bool(_BILLED.search(hit.group(2)))))
-        elif not line.strip() or (rows and not trailing and line.startswith(" " * 6)):
+            rows.append(dict(row, text=hit.group(2)))
+        elif rows and not trailing and line.startswith(" " * 6) and line.strip():
+            rows[-1]["text"] += " " + line.strip()  # wrapped: its billing may stand here
+        elif not line.strip():
             continue
         else:
             (trailing if rows else leading).append(line.strip())
@@ -112,12 +116,177 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
             or (footer is not None and not any(footer.search(t) for t in trailing))):
         return []
     seen, out = set(), []
+    known = runtime == "codex" or free_models(pane) is not None
     for row in rows[:MAX_ENTRIES]:
-        billed = row.pop("billed")
+        text = row.pop("text")
+        billed = bool(_BILLED.search(text))
+        if runtime != "codex" and not (known and _free_row(text)):
+            row["unclear"] = True  # not known to be free: a button for it says so, nothing picks it by itself
         if row["key"] not in seen and _plain(row["label"]) and not billed:
             seen.add(row["key"])
             out.append(row)
     return out
+
+
+#: Claude Code's own words for a row that costs nothing extra, read off 2.1.353 and 2.1.358, and for one that does. A
+#: menu with a row in any other words is unclear as a whole until they are added here.
+_FREE_WORDS = ("Most efficient for simpler tasks", "For your toughest challenges", "For complex work and everyday tasks",
+               "Fastest for quick answers")
+_DEFAULT_WORDS = ("Best for everyday, complex tasks",)      # seen on the Default row only
+_PAID_WORDS = ("Billed as extra usage",)
+_FAMILIES = "Opus|Sonnet|Haiku|Fable"
+
+
+def _one_of(words) -> str:
+    return "(?:%s)" % "|".join(map(re.escape, words))
+
+
+def _rows_in(words, default=()) -> "re.Pattern":
+    """A row in these words, as either menu writes it: "Opus  Opus 5.5 · words", or "Opus 5.5  words"."""
+    return re.compile(rf"Default \(recommended\)(?: ✔)?\s{{2,}}(?:{_FAMILIES}) \d+(?:\.\d+)* · {_one_of((*words, *default))}"
+                      rf"|(?P<label>{_FAMILIES})(?P<wide> \(1M context\))?(?: ✔)?\s{{2,}}(?P=label) \d+(?:\.\d+)* · {_one_of(words)}"
+                      rf"|(?:{_FAMILIES}) \d+(?:\.\d+)*(?: ✔)?\s{{2,}}{_one_of(words)}")
+
+
+_FREE_ROW, _PAID_ROW = _rows_in(_FREE_WORDS, _DEFAULT_WORDS), _rows_in(_PAID_WORDS)
+#: The row Claude Code adds for a model picked by its id: known in exactly this form, and never free by itself.
+_BY_ID_ROW = re.compile(r"(Opus|Sonnet|Haiku|Fable) (\d+(?:\.\d+)*)(?: ✔)?\s{2,}Efficient for routine tasks \((claude-[a-z0-9-]+)\)")
+#: The row of the model in use when it was picked by its id and Claude Code has no name for it: no price, and never a target.
+_CUSTOM_ROW = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-\d+(?:-\d+)* ✔\s{2,}Custom model")
+#: In a low window the list scrolls and says how much is out of view; its last row, which has no number, opens more.
+_SCROLL = re.compile(r"^\s*([↑↓]) (\d+) more\s*$")
+_MORE_ROW = re.compile(r"^\s*(?:[❯›»>]\s*)?▸\s+More models\s*$")
+_CARET = re.compile(r"^\s*[❯›»>]\s")
+#: The only words that may stand in the menu beside its rows: over them, and at its foot.
+_TITLE_WORDS = "Your pick is the default for new sessions. For other models, use --model."
+#: What stands under the rows about the marked one's effort, as 2.1.353 writes it.
+_EFFORT = re.compile(r"(?:○ Low|◐ Medium|● High|◉ xHigh|◈ Max) effort(?: \(default\))? ←/→ to adjust"
+                     rf"|○ Effort not supported for (?:{_FAMILIES}) \d+(?:\.\d+)*")
+_MAX_NOTE = "May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest tasks."
+_FOOT_LINE = re.compile(r"(?:↑/↓ to navigate · )?s to use this session only · [Ee]nter to save · [Ee]sc to cancel")
+_FOOT = re.compile(rf"(?:(?:{_EFFORT.pattern}) )?(?:(?<=adjust ){re.escape(_MAX_NOTE)} )?{_FOOT_LINE.pattern}")
+_FOOT_END = re.compile(r"\benter to (?:save|expand) · esc to cancel$", re.I)
+_MORE_FOOT = "Enter to expand · Esc to cancel"
+MORE = "more"
+
+
+def _free_row(text: str) -> bool:
+    m = _FREE_ROW.fullmatch(text.strip())
+    return bool(m) and not m.group("wide")
+
+
+def _by_id_row(text: str) -> bool:
+    m = _BY_ID_ROW.fullmatch(text.strip())
+    return bool(m) and m.group(3) == f"claude-{m.group(1).lower()}-{m.group(2).replace('.', '-')}"
+
+
+def _known_row(text: str) -> bool:
+    return any(p.fullmatch(text.strip()) for p in (_FREE_ROW, _PAID_ROW, _CUSTOM_ROW)) or _by_id_row(text)
+
+
+def menu_open(pane: Optional[str]) -> bool:
+    """Whether Claude Code's model menu stands open at the bottom of `pane`."""
+    heads = list(_PICKER_HEAD["claude"].finditer(pane or ""))
+    last = [ln for ln in pane[heads[-1].end():].splitlines() if ln.strip()][-2:] if heads else []
+    return any(_FOOTER["claude"].search(ln) for ln in last)
+
+
+def menu_fence(pane: Optional[str]) -> Optional[str]:
+    """The tmux condition that this very menu is still up: its title, and its foot line as the last thing on the screen
+    (two lines where a low width breaks it), each on the row where `pane` shows it. None when no menu stands open there,
+    or when the same line also stands further up, where tmux could not tell the two apart."""
+    lines = [ln.rstrip() for ln in (pane or "").splitlines()]
+    shown = [i for i, ln in enumerate(lines) if ln]
+    title = max((i for i, ln in enumerate(lines) if _PICKER_HEAD["claude"].match(ln)), default=None)
+    foot = next((shown[-n:] for n in (1, 2) if _FOOT_END.search(" ".join(lines[i].strip() for i in shown[-n:]))), None)
+    if title is None or not foot or foot[0] <= title:
+        return None
+    return rows_fence(lines, (title, *foot))
+
+
+def rows_fence(lines: List[str], rows) -> Optional[str]:
+    """The tmux condition that each of `rows` (indexes into the screen's `lines`) still stands where it does; None when the
+    same line also stands further up, where tmux could not tell the two apart."""
+    out = "1"
+    for at in rows:
+        # Only letters, digits and spaces are taken literally: neither tmux nor its regex gives them a meaning.
+        shape = "^" + re.sub(r"[^A-Za-z0-9 ]+", ".+", lines[at]) + "$"
+        if next(i for i, ln in enumerate(lines) if re.search(shape, ln)) != at:
+            return None
+        out = "#{&&:#{==:#{C/r:%s},%d},%s}" % (shape, at + 1, out)
+    return out
+
+
+def menu_frame(pane: Optional[str]) -> Optional[Dict]:
+    """What one look at the open model menu shows, None when it is not open: `rows` {number: text, joined with the
+    indented lines under it}, `more` (its last row, "More models", is in view), `total` rows with those scrolled out,
+    `at` (the marked row), `size` of the window, and `unknown`: the first words in it that are not recognized, ''
+    when all are. Any line that is not recognized may qualify any row."""
+    if not menu_open(pane):
+        return None
+    lines = pane[list(_PICKER_HEAD["claude"].finditer(pane))[-1].end():].splitlines()
+    over: List[str] = []
+    foot: List[str] = []
+    rows: Dict[int, str] = {}
+    hidden, more, at, last, odd = {"↑": 0, "↓": 0}, False, None, None, ""
+    for line in lines:
+        said = " ".join(line.split())
+        scroll, hit = _SCROLL.match(line), _ROW.match(line)
+        if not said:
+            continue
+        if scroll and not foot and not hidden[scroll.group(1)] and (scroll.group(1) == "↑") == (not rows and not more):
+            hidden[scroll.group(1)] = int(scroll.group(2))
+        elif (hit or _MORE_ROW.match(line)) and not foot and not hidden["↓"] and not more:
+            number = int(hit.group(1)) if hit else MORE
+            if hit and number != (last + 1 if last else hidden["↑"] + 1):
+                odd = odd or said
+            if hit:
+                rows[number], last = hit.group(2), number
+            else:
+                more = True
+            if _CARET.match(line):
+                at = number if at is None else at
+        elif not rows and not more and not hidden["↑"]:
+            over.append(said)
+        elif last and not more and not hidden["↓"] and not foot and line.startswith(" " * 6):
+            rows[last] += " " + line.strip()
+        else:
+            foot.append(said)
+    if " ".join(over) not in ("", _TITLE_WORDS):
+        odd = next((ln for ln in over if ln not in _TITLE_WORDS), " ".join(over))
+    odd = odd or next((" ".join(t.split()) for t in rows.values() if not _known_row(t)), "")
+    foot_ok = " ".join(foot) == _MORE_FOOT if at == MORE else bool(_FOOT.fullmatch(" ".join(foot)))
+    if not odd and not foot_ok:
+        odd = next((ln for ln in foot if not (_EFFORT.fullmatch(ln) or _FOOT_LINE.fullmatch(ln) or ln == _MORE_FOOT or ln in _MAX_NOTE)), " ".join(foot) or "no foot")
+    if not odd and (at is None or not (rows or more)):
+        odd = "no marked row"
+    return {"rows": rows, "more": more, "total": hidden["↑"] + len(rows) + more + hidden["↓"], "at": at, "unknown": odd,
+            "size": (len(pane.splitlines()), max((len(ln) for ln in pane.splitlines() if ln.startswith("▔")), default=0))}
+
+
+def entries_of(texts: Dict[int, str]) -> List[Dict]:
+    """The rows of a whole, recognized menu as list entries: a paid one left out, one not known to be free `unclear`."""
+    out = []
+    for _, text in sorted(texts.items()):
+        if not _PAID_ROW.fullmatch(text.strip()):
+            entry = _claude_entry(text)
+            out.append(entry if _free_row(text) else {**entry, "unclear": True})
+    return out
+
+
+def unknown_in_menu(pane: Optional[str]) -> str:
+    """What makes the menu in `pane` unclear, as the screen says it: '' when no menu is up or all of it is recognized."""
+    frame = menu_frame(pane)
+    return frame["unknown"] if frame else ""
+
+
+def free_models(pane: Optional[str]) -> Optional[List[Dict]]:
+    """The rows of the model menu in `pane` that are known to cost nothing extra. None when no menu is up, a line in it is
+    not known, or not all of its rows are in view (src/model_menu.py reads such a list whole)."""
+    frame = menu_frame(pane)
+    if not frame or frame["unknown"] or len(frame["rows"]) + frame["more"] != frame["total"]:
+        return None
+    return [e for e in entries_of(frame["rows"]) if not e.get("unclear")]
 
 
 _FOOTER = {"claude": re.compile(r"Esc to cancel", re.I), "codex": None}
@@ -220,6 +389,11 @@ def offer(workspace: Path, runtime: Optional[str], current: Optional[str], limit
             if e.get("arg") and e.get("arg") != "default" and not _same(e, current) and not _same(e, limited)]
 
 
+def shown_as(entry: Dict) -> str:
+    """A row's name for a person: one whose cost its menu did not say in known words says so."""
+    return entry["label"] + (" (may cost extra)" if entry.get("unclear") else "")
+
+
 def summary(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str]) -> Optional[str]:
     """One card line naming every model the runtime offers, the one in use and the capped one marked."""
     rows = entries(workspace, runtime)
@@ -230,7 +404,7 @@ def summary(workspace: Path, runtime: Optional[str], current: Optional[str], lim
         alias = e.get("arg") == "default"  # it follows whatever the runtime defaults to
         marks = [m for m, on in (("in use", e.get("current") or (not alias and _same(e, current))),
                                  ("hit its limit", not alias and _same(e, limited))) if on]
-        names.append(e["label"] + (f" ({', '.join(marks)})" if marks else ""))
+        names.append(shown_as(e) + (f" ({', '.join(marks)})" if marks else ""))
     return "This runtime offers: " + " · ".join(names) + "."
 
 

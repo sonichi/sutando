@@ -1932,8 +1932,15 @@ def cmd_session_account(ws: Path, args, *, clock=time.time) -> int:
         ok = None not in pair and signin_moves.approve_pair(ws, *pair, now=clock())
         return _emit({"status": "approved" if ok else "not-approved"}, 0 if ok else 1)
     got = signin_moves.expected(ws, clh.launch_folder(ws, args.seat or None), clock())
-    if None not in pair:
-        got["approved"] = signin_moves.approved(ws, *pair)
+    if args.start == "" and args.dest and args.org is not None:
+        # A second screen names no start: only the switch's own consent can cover it.
+        got["approved"] = signin_moves.covers(got, None, args.dest, args.org)
+        got["via"] = "switch" if got["approved"] else None
+    elif None not in pair:
+        by_pair = signin_moves.approved(ws, *pair)
+        by_switch = not by_pair and signin_moves.covers(got, *pair)
+        got["approved"] = by_pair or by_switch
+        got["via"] = "pair" if by_pair else "switch" if by_switch else None
     return _emit(got)
 
 

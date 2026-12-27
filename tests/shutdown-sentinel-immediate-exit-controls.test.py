@@ -58,6 +58,7 @@ NEEDED = (
     "src/delivery/session_account_gate.py",
     "src/pane_key_policy.py",
     "src/limit_wording.py",
+    "src/quiet_args.py",
     "src/runtime_observation.py",
     "src/local_task_protocol.py",
     "src/task_priority.py",
