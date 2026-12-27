@@ -45,7 +45,11 @@ class Rejection(unittest.TestCase):
         """What a new process starts with: nothing in memory."""
         gw._FAILED_TAKES.update(file=None, tries={})
         gw._TAKE_FAULTS["acks_unread"] = False
-        gw._INFLIGHT_DEGRADED = False
+        gw._INFLIGHT_DEGRADED = gw._TAKE_FAULTS["no_tasks_dir"] = False
+        with mock.patch.object(gw, "_take_locks", return_value=True), mock.patch.object(gw, "ONCE_BUDGET_S", 1), \
+                mock.patch.object(gw, "_ownership_problem", return_value=""), \
+                mock.patch.object(gw, "_record_hook_pass"), mock.patch.object(gw, "_serve_once", return_value=0):
+            gw.main()
 
     def stage(self, path, text):
         if self.fault and path.name.startswith("task-"):
@@ -170,6 +174,50 @@ class Rejection(unittest.TestCase):
             self.serve({"id": "task-OTHER1", "task": "hi"})
             self.assertTrue(self.queued("task-OTHER1"))
 
+    def test_a_message_stored_in_folders_that_vanished_is_never_rejected(self):
+        """Stored, its ack lost; then the workspace folders are gone, and nothing can be stored."""
+        real = type(gw.TASKS_DIR).mkdir
+
+        def ejected(path, *a, **kw):
+            if path == gw.TASKS_DIR:
+                raise PermissionError(13, "denied")
+            return real(path, *a, **kw)
+
+        def unacked(method, path, body=None, **kw):
+            if path.endswith("/ack"):
+                raise urllib.error.URLError("down")
+            return self.req(method, path, body, **kw)
+
+        def cancel():
+            self.assertIsNone(gw._queue_cancel_instruction("task-OTHER1", "stopped"))
+        forms = {"cannot be made again": (ejected, lambda: None, lambda: None),
+                 "made again by the next try": (real, lambda: None, lambda: None),
+                 "made again for a cancel": (real, lambda: None, cancel),
+                 "made again by another service": (real, lambda: None, lambda: gw.TASKS_DIR.mkdir()),
+                 "gone after the start": (real, self.restart, lambda: None),
+                 "gone after the start, and nothing makes it": (real, self.restart, lambda: early.start())}
+        early = mock.patch.object(gw, "_write_task", side_effect=FULL)
+        self.addCleanup(early.stop)
+        for name, (mkdir, before, after) in forms.items():
+            with self.subTest(name), mock.patch.object(gw, "_req", unacked):
+                self.setUp()
+                self.serve()
+                self.assertTrue(self.queued())
+                self.inflight.clear()
+                before()
+                for folder in (gw.TASKS_DIR, gw.RESULTS_DIR, gw._STATE):
+                    shutil.rmtree(folder)
+                gw._STATE.mkdir()
+                if before != self.restart:
+                    self.restart()
+                self.fault = FULL
+                with mock.patch.object(type(gw.TASKS_DIR), "mkdir", mkdir):
+                    after()
+                    self.failing(6)
+                self.assertEqual(self.rejections(), [])
+                self.fault = None
+                shutil.rmtree(gw.TASKS_DIR, ignore_errors=True)
+
     def test_a_stored_message_is_never_told_to_try_again(self):
         """Its ack is lost and it is served again while nothing can be written, wherever its file has gone since."""
         month = gw.ARCHIVE_RESULTS_DIR / "2026-12"
@@ -195,7 +243,6 @@ class Rejection(unittest.TestCase):
             "answered and archived": lambda: move(month / f"{TID}.txt"),
             "moved to a dated folder by the clean-up": lambda: move(gw.RESULTS_DIR / "archive-2026-12-20" / f"{TID}.txt"),
             "archived where it cannot be read": lambda: (move(month / "other.txt"), gw.PENDING_ACK_FILE.unlink()),
-            "gone with the drive it was on": lambda: [shutil.rmtree(d) for d in (gw.TASKS_DIR, gw.RESULTS_DIR, gw._STATE)],
             "only its owed ack is left": lambda: move(gw._STATE / "elsewhere.txt"),
             "and that cannot be read": lambda: (move(gw._STATE / "elsewhere.txt"),
                                                 gw.PENDING_ACK_FILE.write_text("{")),

@@ -826,7 +826,18 @@ def _atomic_private_json(path: Path, payload: dict) -> None:
 
 # `storing`: the last error a durable write hid from its caller. `tasks`: broker id -> why this round could not
 # store it, a kind from _take_fault_kind.
-_TAKE_FAULTS: dict = {"storing": None, "tasks": {}, "acks_unread": False}
+_TAKE_FAULTS: dict = {"storing": None, "tasks": {}, "acks_unread": False, "no_tasks_dir": False}
+
+
+def _note_tasks_dir() -> None:
+    """A missing tasks folder, on an ejected drive for one, may have held messages: until a restart none is rejected."""
+    if not os.path.isdir(TASKS_DIR):
+        _TAKE_FAULTS["no_tasks_dir"] = True
+
+
+def _make_tasks_dir() -> None:
+    _note_tasks_dir()                     # before it exists again, empty
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _stage_durable(path: Path, text: str) -> "Path | None":
@@ -6865,7 +6876,7 @@ def _queue_cancel_instruction(tid: str, reason: str, ctl: "str | None" = None) -
     now = time.time()
     ctl = ctl or _new_ctl_id()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    _make_tasks_dir()
     if not _durable_write(TASKS_DIR / f"{ctl}.txt",
                           task_attempts.cancel_task_text(tid, ctl, stamp, reason)):
         _log(f"task {tid}: cancel instruction not written — retried next beat")
@@ -8559,7 +8570,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         durable = _settle_as_handled(tid)
         _log(f"{duplicate} ({tid})")
         return tid, durable
-    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    _make_tasks_dir()
     edit_of = _edited_original(task)
     lines = []
     # Which instance took delivery (shared-room fan-out: each Sutando writes its own
@@ -10441,8 +10452,8 @@ def _maybe_stored_here(broker_id: str, inflight: "set[str]") -> bool:
     try:
         first = _local_tid(broker_id)
         folders = (TASKS_DIR, TASKS_DIR / "archive", RESULTS_DIR, ARCHIVE_RESULTS_DIR, _held_dir())
-        # Without its tasks folder, on an ejected drive for one, nothing here shows what was stored.
-        if not TASKS_DIR.is_dir() or any(_named_in(folder, first) for folder in folders):
+        _note_tasks_dir()
+        if _TAKE_FAULTS["no_tasks_dir"] or any(_named_in(folder, first) for folder in folders):
             return True
         runs, held, acks, leases = {first}, _load_held(), _load_pending_acks(), _load_pending_leases()
         if held is None or task_attempts.UNKNOWN in (acks, leases) or _TAKE_FAULTS["acks_unread"] or _INFLIGHT_DEGRADED:
@@ -15695,6 +15706,7 @@ def main() -> int | None:
         # A live bridge already polls this workspace, or polls as this agent from another: stand
         # down. 75 tells a supervising wrapper not to relaunch; a plain exit would loop it.
         sys.exit(STAND_DOWN_EXIT_CODE)
+    _note_tasks_dir()                     # before anything here, or another service, makes it again
     if ONCE_BUDGET_S:
         problem = _ownership_problem()
         if problem:
