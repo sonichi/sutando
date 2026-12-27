@@ -19,7 +19,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import _helpers  # noqa: F401 - a temp folder of its own
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "scripts"))
@@ -265,7 +267,7 @@ class Workflow(unittest.TestCase):
             with self.subTest(event):
                 out = d / f"out-{event}"
                 subprocess.run(["bash", "-c", body], cwd=d / "pr", check=True, capture_output=True,
-                               env={**os.environ, "BASE_REF": "main", "EVENT": event, "GITHUB_OUTPUT": str(out)})
+                               env=isolated_child_env(BASE_REF="main", EVENT=event, GITHUB_OUTPUT=str(out)))
                 key, _, value = out.read_text().strip("\n").partition("=")
                 self.assertEqual((key, value.split()), ("tests", want))
 
@@ -298,7 +300,7 @@ class Leg(unittest.TestCase):
             "[ \"$1 $2 $3\" = '-m coverage combine' ] && echo \"the leg's\" > .coverage\n"
             f"[ \"$2\" = --again ] && exit {again_rc}\nexit 0\n")
         done = subprocess.run(["bash", "-e", "-c", legs.step_body()], cwd=fx, capture_output=True, text=True,
-                              env={**os.environ, "SHARD": "1", "LEG_OUT": str(td), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"})
+                              env=isolated_child_env(SHARD="1", LEG_OUT=str(td), PATH=f"{td / 'bin'}:{os.environ['PATH']}"))
         data = {p.name: p.read_text().strip() for p in (*fx.glob(".coverage*"), *fx.glob("suites-run*"))}
         return done, (td / "calls").read_text(), data
 
