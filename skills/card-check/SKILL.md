@@ -20,16 +20,16 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
 | `card-kind: <kind>` | The question's kind. Plain kinds: `design-choice`, `who-reviews`, `wording`, `order-of-work`. |
 | `question-ref: <id>` | One id per question, the same on every card for it. |
 | `lead-card: <card id>` | The lead's card for this question; an answer counts for that card only. |
-| `lead-asked: <time with zone>` | When the lead was asked. It can only lengthen the wait; it proves nothing. |
+| `lead-asked: <time with zone>` | When the lead was asked; needed for the wait. It can only lengthen it and proves nothing. |
 | `urgent: yes` | The lead gets the short wait, also at night. |
 | `tried-by: <link>` | Merge cards: the message in which someone else says what they tried. |
-| `Not tried: <reason>` | Merge cards: nothing could be tried. The owner reads this line. |
+| `Not tried: <reason>` | Merge cards: nothing could be tried; a reason of three words or more. The owner reads this line. |
 | `pr-author: <agent id>`, `pr-helper: <agent id>` | Merge cards: who opened the pull request, and a helper that acted for them. |
 
 ## What happens
 
 - **A plain kind, no lead's card named:** refused. Ask the lead in a direct chat with the lead
-  only (nothing enforces where yet), then send the card again with `question-ref:` and `lead-card:`.
+  only (nothing enforces where yet), then send the card again with `question-ref:`, `lead-card:` and `lead-asked:`.
 - **The wait** (15 minutes; 5 when urgent) **is not over:** refused, with the minutes left. **Over:**
   the card goes, and must say so: the check refuses once more with the exact line to add. Until
   the lead's card can be read that line is "Lead's card not checked.", never "did not answer".

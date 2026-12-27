@@ -42,6 +42,9 @@ TRY = "https://chat.example/room/message/1"
 HEAD = "1a2b3c4d5e6f7a8b9c0d"
 DAY = datetime(2026, 3, 2, 18, 0, tzinfo=timezone.utc)
 ASKED = "question-ref: q1\nlead-card: c1"
+STATED = f"{ASKED}\nlead-asked: 2026-03-02T17:00:00Z"
+PR2 = "https://github.com/example-org/example-repo/pull/102"
+PR3 = "example-org/other-repo#103"
 AT = "2026-03-02T18:00:00Z"
 UNCHECKED = "Lead's card not checked."
 L2 = "The lead was asked at 6:00 PM UTC and did not answer."
@@ -50,14 +53,15 @@ L2 = "The lead was asked at 6:00 PM UTC and did not answer."
 class Stub(gate.Readers):
     """Stand-in readers; `calls` holds every read the check made."""
 
-    def __init__(self, base="main", lead=None, tried=None):
-        self.base, self.lead, self.tried, self.calls = base, lead, tried, []
+    def __init__(self, base="main", lead=None, tried=None, heads=None):
+        self.base, self.lead, self.tried, self.calls, self.heads = base, lead, tried, [], heads or {}
         if lead == "open":
             self.lead = {"question_ref": "q1", "state": "open", "text": "", "asked_at": AT}
 
     def pr_info(self, repo, number):
         self.calls.append("pr_info")
-        return None if self.base is None else {"base": self.base, "draft": False, "head": HEAD}
+        return None if self.base is None else {"base": self.base, "draft": False,
+                                               "head": self.heads.get(number, HEAD)}
 
     def lead_card(self, card_id):
         self.calls.append("lead_card")
@@ -280,6 +284,10 @@ class Cases(unittest.TestCase):
         self.to_owner(self.decide(context, "merge"), ["L6"])
         self.assertNotIn("try_message", self.io.calls)
         self.held("M8", self.decide(f"{PR}\nNot tried:\npr-author: agent-a", "merge"))
+        for thin in ("-", "n/a", "no time", "- - - later"):
+            d = self.held("M16", self.decide(f"{PR}\nNot tried: {thin}\npr-author: agent-a", "merge"))
+            self.assertIn("at least 3 words", d.text)
+            self.held("M16", self.decide(f"{PR}\nNot tried: {thin}\ntried-by: {TRY}\npr-author: agent-a", "merge"))
         self.held("M8", self.decide(f"{PR}\nnothing was Not tried: here\npr-author: agent-a", "merge"))
 
     def test_case_22_a_card_that_asks_to_approve_needs_no_tried_by(self):
@@ -384,21 +392,67 @@ class Cases(unittest.TestCase):
         self.to_owner(self.decide(f"{context}\nlead-asked: 2026-03-02T18:10:00Z\n{L2}", minutes=25), ["L2"])
 
     def test_a_named_lead_card_that_cannot_be_read_is_not_no_answer(self):
-        context = f"card-kind: wording\n{ASKED}"
+        context = f"card-kind: wording\n{STATED}"
         for io_ in (Stub(lead=None), gate.Readers()):
             self.io = io_
-            for text in (context, f"{context}\nlead-asked: 2026-03-02T17:00:00Z"):
-                d = self.decide(text)
-                self.needs_line(d, UNCHECKED)
-                self.assertNotIn(gate.NO_ANSWER_PREFIX, d.text)
+            d = self.decide(context)
+            self.needs_line(d, UNCHECKED)
+            self.assertNotIn(gate.NO_ANSWER_PREFIX, d.text)
             self.held("M14", self.decide(f"{context}\n{L2}"))
             d = self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
             self.assertEqual(d.rule, "R16")
         night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
         self.assertEqual(self.held("M3", self.decide(f"{context}\n{UNCHECKED}", now=night)).rule, "R7")
 
-    def test_a_typed_did_not_answer_line_is_refused_when_no_lead_card_was_read(self):
+    def test_a_named_lead_card_with_no_asked_time_does_not_skip_the_wait(self):
         context = f"card-kind: wording\n{ASKED}\n{UNCHECKED}"
+        for io_ in (Stub(lead=None), gate.Readers(), Stub(lead={"question_ref": "q1", "state": "open", "text": ""})):
+            self.io = io_
+            for minutes in (0, 30, 24 * 60):
+                d = self.held("M15", self.decide(context, minutes=minutes))
+                self.assertEqual((d.outcome, d.would_go), ("refused", "lead"))
+                self.assertIn("`lead-asked: <time with its zone>`", d.text)
+            self.held("M15", self.decide(f"{context}\nlead-asked: yesterday"))
+            self.held("M2", self.decide(f"{context}\nlead-asked: 2026-03-02T17:50:00Z"))
+
+    def test_a_merge_card_that_names_two_pull_requests_checks_both(self):
+        context = f"{PR}\n{PR2}\ntried-by: {TRY}\npr-author: agent-a"
+        self.io = Stub(tried={"sender": "agent-a", "text": f"tried at {HEAD[:7]}"})
+        self.assertIn("example-org/example-repo#101", self.held("M10", self.decide(context, "merge")).text)
+        self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]}"}, heads={102: "9f8e7d6c5b4a"})
+        d = self.held("M11", self.decide(context, "merge"))
+        self.assertIn("9f8e7d6 of example-org/example-repo#102", d.text)
+        self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]} and 9f8e7d6"}, heads={102: "9f8e7d6c5b4a"})
+        d = self.to_owner(self.decide(context, "merge"))
+        self.assertEqual(d.author_known, "yes")
+        self.assertEqual([r["pr"] for r in gate.read_records(self.ws)[0]], [101, 102])
+
+    def test_a_merge_card_that_names_three_pull_requests_checks_each(self):
+        context = f"{PR}\n{PR2}\n{PR3}\ntried-by: {TRY}\npr-author: agent-a"
+        heads = {103: "abcdef012345"}
+        self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]}"}, heads=heads)
+        self.assertIn("abcdef0 of example-org/other-repo#103", self.held("M11", self.decide(context, "merge")).text)
+        self.assertEqual(self.io.calls.count("pr_info"), 3)
+        self.io = Stub(tried={"sender": "agent-a", "text": f"tried at {HEAD[:7]} abcdef0"}, heads=heads)
+        self.held("M10", self.decide(context, "merge"))
+        self.io = Stub(tried={"sender": "agent-b", "text": f"tried at {HEAD[:7]} abcdef0"}, heads=heads)
+        self.to_owner(self.decide(context, "merge"))
+        self.io = Stub(tried=None, heads=heads)
+        self.needs_line(self.decide(context, "merge"), f"Try not checked: {TRY}")
+
+    def test_a_card_that_names_a_pull_request_and_is_not_a_merge_is_counted_apart(self):
+        for context, kind in ((f"about {PR}", "other"), ("see example-org/example-repo#101", None),
+                              (f"card-kind: money\n{PR}", None)):
+            self.assertEqual(self.check(context, kind), "", "no refusal")
+        self.check("about #101 and merging in general", "other")
+        self.check("card-kind: money\nwe merge it later")
+        self.check(f"{PR}\nNot tried: no test site\nAuthor not known.", "merge")
+        kinds = [r["kind"] for r in self.rows()]
+        self.assertEqual(kinds, [gate.UNDECLARED] * 3 + ["other", "money", "merge"])
+        self.assertEqual({r["outcome"] for r in self.rows()}, {"sent"})
+
+    def test_a_typed_did_not_answer_line_is_refused_when_no_lead_card_was_read(self):
+        context = f"card-kind: wording\n{STATED}\n{UNCHECKED}"
         for io_ in (Stub(lead=None), gate.Readers(),
                     Stub(lead={"question_ref": "q1", "state": "open", "text": ""})):
             self.io = io_
@@ -411,7 +465,7 @@ class Cases(unittest.TestCase):
         self.to_owner(self.decide(f"card-kind: wording\n{ASKED}\n{L2}", minutes=30), ["L2"])
 
     def test_an_ordinary_sentence_with_did_not_answer_is_not_refused(self):
-        context = f"card-kind: wording\n{ASKED}\n{UNCHECKED}"
+        context = f"card-kind: wording\n{STATED}\n{UNCHECKED}"
         for io_ in (Stub(lead=None), gate.Readers()):
             self.io = io_
             for prose in ("The reviewer did not answer the second question, so I left it open.",

@@ -37,6 +37,9 @@ if str(REPO / "src") not in sys.path:
 STATE = ("state", "card-check")
 ZEROS = "0" * 64
 LIST_SIZE = 4
+REASON_WORDS = 3
+# The counted kind of a card that names a pull request by its identifier and is not declared a merge.
+UNDECLARED = "names-a-pull-request-not-declared-as-a-merge"
 # Kinds that stay the owner's whatever the list says; a list that holds one is broken.
 NEVER_PLAIN = frozenset({"merge", "other", "test-site-restart", "skill-removal"})
 KEYS = ("card-kind", "question-ref", "lead-asked", "lead-card", "urgent", "tried-by", "pr-author", "pr-helper")
@@ -278,28 +281,38 @@ def author_ids(ws: Optional[Path], pr, said: dict, head, now, write: bool) -> "t
 
 
 def merge_rules(context, said: dict, prs: list, now, ws, io: Readers, write: bool) -> Decision:
-    """A merge card says who tried the change: a link to their message, or why nothing was tried."""
-    link = said.get("tried-by", "")
-    if "not-tried" not in said and not _LINK.match(link):
+    """A merge card says who tried the change: a link to their message, or why nothing was tried.
+    Every pull request the card names is checked; the first that fails refuses the card."""
+    link, reason = said.get("tried-by", ""), said.get("not-tried")
+    if reason is not None and sum(1 for w in reason.split() if any(c.isalnum() for c in w)) < REASON_WORDS:
+        return _held("R10", "M16", f"`Not tried:` needs a reason of at least {REASON_WORDS} words, so the owner can "
+                     "tell why nothing was tried.", would_go="owner")
+    if reason is None and not _LINK.match(link):
         return _held("R10", "M8", "a merge card needs a context line `tried-by: <link to the message of the agent or "
                      "person who tried it>`, or `Not tried: <reason>`. A name is not a link.", would_go="owner")
-    pr = prs[0] if len(prs) == 1 else None
-    info = io.pr_info(*pr) if pr else None
-    head = (info or {}).get("head")
-    known, ids = author_ids(ws, pr, said, head, now, write)
-    last = []
-    if "not-tried" in said:
-        last.append(("L6", said["not-tried-line"]))
-    else:
-        tried = io.try_message(link)
+    tried = io.try_message(link) if reason is None else None
+    knowns, unchecked = [], not prs
+    for pr in prs:
+        head = (io.pr_info(*pr) or {}).get("head")
+        known, ids = author_ids(ws, pr, said, head, now, write)
+        knowns.append(known)
+        if reason is not None:
+            continue
         if tried is None or not head:
-            last.append(("L5", f"Try not checked: {link}"))
+            unchecked = True
         elif known == "yes" and tried.get("sender") in ids:
-            return _held("R11", "M10", "the linked try was sent by the pull request's author or the author's helper. "
-                         "Someone else must try it.", would_go="owner", author=known)
+            return _held("R11", "M10", f"the linked try was sent by the author of {pr[0]}#{pr[1]} or the author's "
+                         "helper. Someone else must try it.", would_go="owner", author=known)
         elif head[:7].lower() not in str(tried.get("text") or "").lower():
-            return _held("R11", "M11", f"the linked try does not name commit {head[:7]}. The change is tried again "
-                         "at this commit.", would_go="owner", author=known)
+            return _held("R11", "M11", f"the linked try does not name commit {head[:7]} of {pr[0]}#{pr[1]}. The "
+                         "change is tried again at this commit.", would_go="owner", author=known)
+    known = ("record-broken" if "record-broken" in knowns
+             else "yes" if knowns and all(k == "yes" for k in knowns) else "no")
+    last = []
+    if reason is not None:
+        last.append(("L6", said["not-tried-line"]))
+    elif unchecked:
+        last.append(("L5", f"Try not checked: {link}"))
     if known != "yes":
         last.append(("L4", "Author not known."))
     return _with_lines(context, [], last, Decision("sent", "owner", "R10", author_known=known))
@@ -335,17 +348,20 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
         return _held("R16", "M14", f"the context holds a line that starts `{NO_ANSWER_PREFIX}`, which is this check's "
                      "own line, and the lead's card was not read. Remove that line.")
     asked = max(read_at, stated_at) if read_at and stated_at else read_at or stated_at
+    if asked is None:
+        return _held("R7", "M15", "the wait starts when the lead was asked, and this card does not say when. Add "
+                     "the context line `lead-asked: <time with its zone>`.")
     urgent = said.get("urgent", "").lower() in ("1", "true", "yes", "on")
     wait = int(cfg("CARD_CHECK_URGENT_WAIT_MINUTES" if urgent else "CARD_CHECK_WAIT_MINUTES"))
     here = _local(now, cfg)
-    asked_local = _local(asked, cfg) if asked else here
-    ready, overnight = asked_local + (timedelta(minutes=wait) if asked else timedelta(0)), False
+    asked_local = _local(asked, cfg)
+    ready, overnight = asked_local + timedelta(minutes=wait), False
     if not urgent and in_night(ready, cfg):
         ready, overnight = night_end(ready, cfg), True
+    if not urgent and in_night(here, cfg):
+        return _held("R7", "M3", "a plain question does not wake the owner. It waits for the lead, or until "
+                     f"{shown_time(night_end(here, cfg))}.", outcome="waiting")
     if here < ready:
-        if not urgent and in_night(here, cfg):
-            return _held("R7", "M3", "a plain question does not wake the owner. It waits for the lead, or until "
-                         f"{shown_time(night_end(here, cfg))}.", outcome="waiting")
         left = -(-int((ready - here).total_seconds()) // 60)
         return _held("R6", "M2", f"the lead has {left} minutes left to answer.", outcome="waiting")
     if read_at is None:
@@ -390,7 +406,8 @@ def decide(question, context, card, *, now: datetime, cfg: Callable[[str], str],
     return lead_rules(context, kind, said, now, cfg, io)
 
 
-def count(ws: Path, said: dict, card: dict, decision: Decision, on: bool, now: datetime) -> None:
+def count(ws: Path, said: dict, card: dict, decision: Decision, on: bool, now: datetime,
+          names_pr: bool = False) -> None:
     """Append one row for this card: ids, kind and outcome only, never the card's text."""
     path = Path(ws, *STATE, "counts.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,9 +419,10 @@ def count(ws: Path, said: dict, card: dict, decision: Decision, on: bool, now: d
                 seq += json.loads(row).get("question_ref") == ref
             except ValueError:
                 continue
-    kind = "merge" if card.get("kind") == "merge" else (said.get("card-kind") or card.get("kind") or "not-known-yet")
+    kind = ("merge" if card.get("kind") == "merge" else UNDECLARED if names_pr
+            else said.get("card-kind") or card.get("kind") or "not-known-yet")
     row = {"ts": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "question_ref": ref, "card_seq": seq,
-           "kind": kind.lower()[:40], "would_go": decision.would_go, "outcome": decision.outcome,
+           "kind": kind.lower()[:60], "would_go": decision.would_go, "outcome": decision.outcome,
            "rule": decision.rule, "message": decision.message, "lines": list(decision.lines),
            "author_known": decision.author_known, "check_on": on, "answered_after_s": None, "wrong_stop": False}
     with path.open("a", encoding="utf-8") as f:
@@ -423,7 +441,8 @@ def check(question, context, card, *, now: datetime, cfg: Callable[[str], str], 
         ws = None
     decision = decide(question, context, card, now=now, cfg=cfg, io=io if on else Offline(), ws=ws, write=on)
     try:
-        count(ws, stated(context), dict(card or {}), decision, on, now)
+        count(ws, stated(context), dict(card or {}), decision, on, now,
+              names_pr=bool(pull_requests(f"{question or ''}\n{context or ''}")[0]))
     except Exception as e:  # noqa: BLE001 - counting never routes
         print(f"card-check: this card was not counted ({type(e).__name__}).", file=sys.stderr)
     return decision.text if on else ""
