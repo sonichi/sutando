@@ -51,8 +51,8 @@ _BREAKS = re.compile("\r\n|[\n\r\v\f\x85  ]")
 # before a colon (a mail address is none). `plain` changes nothing of that, and an agent that is named gets the message as a task.
 _NOTIFIES = re.compile(r"@room\b|@[^\s:@]+:[^\s:]+|(?<![\w./#=+\-@])@([a-z0-9._=/+\-]+)(?![\w\-/+=@]|\.[\w\-])", re.IGNORECASE)
 # Links a client shows as other words than their address: Markdown's, matrix.to, and the link pages of the spaces, each
-# named `to.` before its server, whichever server that is. A host written with % or with other letters than ASCII could be any.
-_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f])|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
+# named `to.` before its server, whichever server that is. A host written with %, with other letters than ASCII or with xn-- for them could be any.
+_OTHER_WORDS = re.compile(r"\][(:]|://[^\s/?#]*(?:%|[^\x00-\x7f]|(?<![\w-])xn--)|matrix\.to|(?<![\w.-])to\.(?:[\w-]+\.)*space(?![\w-]|\.\w)", re.IGNORECASE)
 # States in which this install still waits for the owner, or acts: an equal request joins them.
 _RUNNING = ("sending", "unknown", "open", "approved", "doing", "held")
 
