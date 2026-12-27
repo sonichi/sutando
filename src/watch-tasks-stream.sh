@@ -1145,6 +1145,7 @@ settle_own_claims_on_shutdown() {
 cleanup() {
   [ "${CLEANING_UP:-0}" -eq 0 ] || return
   CLEANING_UP=1
+  stop_read_timer
   # EXIT and signal traps share this function. Disarm EXIT before spawning
   # cleanup helpers so a subshell cannot recursively re-enter the trap.
   trap - EXIT
@@ -1405,7 +1406,9 @@ if [ "$WATCHER_ROLE" = "session" ]; then
   : > "$TASKS_DIR/.ready-$$-$probe_n"
   ready=0
   while [ "$(date +%s)" -lt "$READY_DEADLINE" ]; do
-    if ! read_event 1 <&3; then
+    event="" rc=0
+    IFS= read -r -t 1 event <&3 || rc=$?
+    if ! join_event "$rc"; then
       kill -0 "$FSWATCH_PID" 2>/dev/null || break
       # A probe written before fswatch subscribed raises nothing: write a fresh one.
       probe_n=$((probe_n + 1))
@@ -1526,7 +1529,10 @@ while :; do
   if [ "$t" -eq 0 ] || [ "$t" -gt "$catchup_left" ]; then
     t="$catchup_left"
   fi
-  read_event "$t" <&3; rc=$?
+  # Read here, not in read_event: a signal's cleanup that outlasts a read in a function crashes bash 5.
+  event=""
+  IFS= read -r -t "$t" event <&3; rc=$?
+  join_event "$rc"
   path="$event"
   # bash 3.2's `read -t` alarm can cut a TERM trap's cleanup short and resume here.
   [ "${CLEANING_UP:-0}" -eq 0 ] || { CLEANING_UP=0; cleanup; exit 0; }

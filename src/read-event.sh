@@ -9,11 +9,22 @@ read_event() {
   local rc=0
   event=""
   IFS= read -r -t "$1" event || rc=$?
+  join_event "$rc"
+}
+
+# join_event <status of a timed read into $event>: the rest of read_event, for a loop that reads by itself.
+join_event() {
   event="$EVENT_CUT$event"
   EVENT_CUT=""
-  [ "$rc" -eq 0 ] || { EVENT_CUT="$event"; event=""; }
-  [ "$rc" -ne 0 ] || [ -z "${ANNOUNCED_LOG:-}" ] || printf '%s\n' "$event" >> "$ANNOUNCED_LOG.read"
-  return "$rc"
+  [ "$1" -eq 0 ] || { EVENT_CUT="$event"; event=""; }
+  [ "$1" -ne 0 ] || [ -z "${ANNOUNCED_LOG:-}" ] || printf '%s\n' "$event" >> "$ANNOUNCED_LOG.read"
+  return "$1"
+}
+
+# First thing in a cleanup: the timed read that the signal interrupted still has its alarm set, and going off in there it can
+# cut the cleanup short or crash bash. Another timed read clears it; ignoring ALRM helps only bash 3.2.
+stop_read_timer() {
+  IFS= read -r -t 1 _ < /dev/null || true
 }
 
 # queue_lost_announcements: for the caller's time-outs. An announcement in ANNOUNCED_LOG that never came is queued, once.

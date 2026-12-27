@@ -116,5 +116,31 @@ class CutOnItsWayFromFswatch(unittest.TestCase):
                 self.assertEqual(got, (["/in/task-1.txt"] if major >= 4 else ["sk-1.txt"]) + ["/in/task-2.txt", "ready=1"])
 
 
+class StoppedWhileItReads(unittest.TestCase):
+    """A stop that takes longer than the read may: the read's time runs out in the middle of the cleanup. bash 5 then crashed
+    where the read stood in a function, and 3.2 cut the cleanup short. The watcher's own loops with its own cleanup and traps;
+    only what the cleanup calls is replaced, and its first step is slow."""
+    SLOW = 'slow() { local x; x="$(/bin/sleep 2.5; echo cleaned)"; echo "$x"; }\nlog_notifier() { :; }\n'
+
+    def stopped(self, bash, script):
+        done = subprocess.run([bash, "-c", 'dir=$(mktemp -d); mkfifo "$dir/events"; exec 4<> "$dir/events"\n'
+                                           f'(/bin/sleep 0.6; kill -TERM $$) > /dev/null &\n. "{SHARED}"\n{self.SLOW}{script}\n'],
+                              capture_output=True, text=True, timeout=60)
+        self.assertIn(done.returncode, (0, 143), f"{done.stdout[-200:]} {done.stderr[-300:]}")
+        self.assertEqual(done.stdout.split(), ["cleaned", "to-its-end"], done.stderr[-300:])
+
+    def test_the_watcher_in_both_its_loops(self):
+        text = CutOnItsWayFromFswatch.WATCHER
+        own = "\n".join(re.search(rx, text, re.M | re.S).group(0) for rx in (r"^cleanup\(\) \{\n.*?^\}$", r"^trap cleanup EXIT$", r"^trap 'cleanup; exit 0'.*?$"))
+        loops = {"main loop": r"^while :; do\n  # A due deadline.*?^done$", "own probe": r'^  while \[ "\$\(date \+%s\)" -lt "\$READY_DEADLINE" \]; do\n.*?^  done$'}
+        around = ('set -u\nrelease_start_lock() { slow; }; sentinel_release_if_owner() { :; }; settle_own_claims_on_shutdown() { echo to-its-end; }\n'
+                  'retry_held_tasks_if_due() { :; }; held_read_timeout() { echo 1; }; proc_is_zombie() { return 1; }; handle_event() { :; }; restart_fswatch() { return 1; }\n'
+                  'PID_FILE=none CATCHUP_NEXT=1000 CATCHUP_INTERVAL=1000 TASKS_DIR="$dir/in"; mkdir "$TASKS_DIR"; READY_DEADLINE=$(( $(date +%s) + 30 )) probe_n=0 PRE_READY_EVENTS=""\n'
+                  '/bin/sleep 30 > /dev/null 2>&1 & FSWATCH_PID=$!; exec 3< "$dir/events"\n')
+        for (major, bash), (name, rx) in itertools.product(_bashes().items(), loops.items()):
+            with self.subTest(bash=major, loop=name):
+                self.stopped(bash, around + own + "\n" + re.search(rx, text, re.M | re.S).group(0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
