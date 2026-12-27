@@ -121,7 +121,9 @@ class Hooks(unittest.TestCase):
         self.addCleanup(self.ledger_left_intact)
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(gw, "_log", self.logs.append).start()
-        mock.patch.object(gw, "_limit_seen_at", None).start()
+        for name, value in (("_limit_seen_at", None), ("_limit_saved_at", None), ("_limit_seen_loaded", False)):
+            mock.patch.object(gw, name, value).start()
+        gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
 
     def ledger_left_intact(self):
         """Every test leaves the shared ledger readable and this process its owner."""
@@ -2086,7 +2088,8 @@ class Hooks(unittest.TestCase):
     def test_a_switch_out_of_a_limit_keeps_a_half_done_task_for_its_whole_window(self):
         for after in (None, "long ago"):             # what the record says once the core has moved on
             with self.subTest(after=after):
-                gw._limit_seen_at = None
+                gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
+                self.bridge_restarts()
                 tid = f"task-half-done-at-the-switch-{after and 1}"
                 _, clock = self.held_in_queue(tid)
                 self.row(tid, clock[0] + 5, "working")
@@ -2102,6 +2105,54 @@ class Hooks(unittest.TestCase):
                     self.assertTrue(self.beat(tid), f"{later} s after the switch")
                 clock[0] = switch + gw.task_attempts.STALLED_S
                 self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def bridge_restarts(self):
+        """What a new bridge process starts with: nothing in memory."""
+        gw._limit_seen_at = gw._limit_saved_at = None
+        gw._limit_seen_loaded = False
+
+    def test_a_restart_after_a_switch_no_record_shows_keeps_the_whole_window(self):
+        tid = "task-half-done-at-the-restart"
+        _, clock = self.held_in_queue(tid)
+        self.row(tid, clock[0] + 5, "working")
+        start = clock[0]
+        switch = start + 4 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else None).start()
+        for minutes in range(10, 241, 10):
+            clock[0] = start + minutes * 60
+            self.assertTrue(self.beat(tid))
+        self.bridge_restarts()
+        clock[0] = switch + gw.task_attempts.STALLED_S - 1
+        self.assertTrue(self.beat(tid), "the new process knows the limit held until the switch")
+        clock[0] += 1
+        self.assertFalse(self.beat(tid), "and one it then leaves is still found")
+
+    def test_the_saved_time_is_written_now_and_then_not_on_every_beat(self):
+        clock = [1_000_000.0]
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0]).start()
+        with mock.patch.object(gw, "_durable_write", wraps=gw._durable_write) as write:
+            for _ in range(int(gw.LIMIT_SEEN_WRITE_S)):
+                gw._limit_held_until()
+                clock[0] += 1
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(gw._limit_held_until(), clock[0])
+            self.assertEqual(write.call_count, 2)
+        self.bridge_restarts()
+        self.assertEqual(gw._load_limit_seen(), clock[0])
+
+    def test_a_saved_time_that_cannot_be_true_is_ignored(self):
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: None).start()
+        for text in (json.dumps({"at": gw.time.time() + 3600}), json.dumps({"at": True}), '{"at": "soon"}', "[]", "{", ""):
+            with self.subTest(text=text):
+                gw._LIMIT_SEEN_FILE.write_text(text)
+                self.bridge_restarts()
+                self.assertIsNone(gw._limit_held_until())
+
+    def test_a_time_that_cannot_be_saved_still_counts(self):
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: 1_000_000.0).start()
+        with mock.patch.object(gw, "_durable_write", return_value=False):
+            self.assertEqual(gw._limit_held_until(), 1_000_000.0)
+            self.assertEqual(gw._limit_held_until(), 1_000_000.0)
 
     def test_a_task_out_of_the_queue_is_not_lost_while_a_limit_holds(self):
         tid = "task-archived-at-the-limit"
