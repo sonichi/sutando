@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Which open tasks may be half done: a turn on them was cut off in the middle, so what is done must not be done twice.
+
+One small record per task at <workspace>/state/half-done/<task>.json: the run, since when, whose session, and whether a
+turn on it was cut off (`cut`) or is only under way. No message text. This file is the only reader and writer; the
+task-watch Mod and the Stop hook (check-pending-tasks.sh) call it.
+
+    half_done.py [--workspace DIR] begin <task>...   a turn on them made its first tool call
+    half_done.py [--workspace DIR] cut <task>...     an error or a person's Stop ended that turn
+    half_done.py [--workspace DIR] end <task>...     it ended by itself; a cut stays until the task is closed
+    half_done.py [--workspace DIR] started           this session starts: what its last process had under way was cut off
+    half_done.py [--workspace DIR] which <task>...   prints those of them that may be half done, one per line
+    half_done.py [--workspace DIR] line <task>...    prints the sentence for them, or nothing
+
+A record under way counts for every session but its own, since a task can go to another one when its session dies. One
+that can't be read counts as cut off: rather a warning too many. Exit 1 when a record could not be written.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from local_task_protocol import split_run_id, valid_archive_lookup_id
+from seat_guard import session_seat
+from task_disposition import ANSWERED, CLAIMED, PENDING, task_dispositions
+from workspace_default import resolve_workspace, status_path, write_status
+
+FOLDER = "half-done"
+#: A task that is gone may be on its way to a newer run or another folder; its record goes after this.
+GONE_S = 24 * 3600
+
+
+def line(names) -> str:
+    """What goes with such tasks; the Mod's cutOffLine says the same."""
+    return (f"A turn on {', '.join(names)} was cut off in the middle: look at what is already done before you go on, and send or "
+            "post nothing a second time. If all of it is done, only write its result.")
+
+
+def _id(name: str) -> str:
+    stem = Path(name).name
+    return stem[:-4] if stem.endswith(".txt") else stem
+
+
+def _path(workspace: Path, name: str) -> "Path | None":
+    """All runs of one task share a record: a newer run starts on what the one before left."""
+    task = _id(name)
+    try:
+        return status_path(f"{FOLDER}/{split_run_id(task)[0]}.json", workspace) if valid_archive_lookup_id(task) else None
+    except ValueError:
+        return None                             # no run of anything
+
+
+def _read(path: Path) -> "dict | None":
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        rec = None
+    return {**rec, "cut": rec.get("cut") is not False} if isinstance(rec, dict) and isinstance(rec.get("task"), str) else {"task": "", "cut": True}
+
+
+def _write(workspace: Path, name: str, by: str, cut: bool) -> None:
+    path = _path(workspace, name)
+    if path is None:
+        return
+    old = _read(path) or {}
+    if cut or not old.get("cut"):
+        write_status(f"{FOLDER}/{path.name}", {"task": _id(name), "since": old.get("since") or time.time(), "by": by, "cut": cut}, workspace)
+
+
+def _records(workspace: Path) -> list:
+    return [(p, r) for p in sorted(status_path(FOLDER, workspace).glob("*.json")) if (r := _read(p)) is not None]
+
+
+def tidy(workspace: Path, now: "float | None" = None) -> None:
+    """Drops the records of answered tasks, and after a day of those that are gone."""
+    records = _records(workspace)
+    state = task_dispositions(workspace, [r["task"] for _, r in records])
+    for path, rec in records:
+        now_is = state.get(rec["task"])
+        old = (now or time.time()) - path.stat().st_mtime > GONE_S
+        if now_is == ANSWERED or now_is not in (PENDING, CLAIMED) and old:
+            path.unlink(missing_ok=True)
+
+
+def end(workspace: Path, names) -> None:
+    for name in names:
+        path = _path(workspace, name)
+        rec = _read(path) if path else None
+        if rec and (not rec["cut"] or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
+            path.unlink(missing_ok=True)
+
+
+def started(workspace: Path, by: str) -> None:
+    for _, rec in _records(workspace):
+        if not rec["cut"] and rec.get("by") == by:
+            _write(workspace, rec["task"], by, True)
+
+
+def which(workspace: Path, names, by: str) -> list:
+    found = []
+    for name in names:
+        path = _path(workspace, name)
+        rec = _read(path) if path else None
+        if rec and (rec["cut"] or rec.get("by") != by):
+            found.append(name)
+    return found
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--workspace")
+    ap.add_argument("do", choices=("begin", "cut", "end", "started", "which", "line"))
+    ap.add_argument("tasks", nargs="*")
+    a = ap.parse_args(argv)
+    ws = Path(a.workspace) if a.workspace else resolve_workspace(migrate=False)
+    by = session_seat()
+    try:
+        if a.do in ("begin", "cut"):
+            for name in a.tasks:
+                _write(ws, name, by, a.do == "cut")
+            tidy(ws)
+        elif a.do == "end":
+            end(ws, a.tasks)
+        elif a.do == "started":
+            tidy(ws)
+            started(ws, by)
+        else:
+            found = which(ws, a.tasks, by)
+            if found:
+                print(line([Path(n).name for n in found]) if a.do == "line" else "\n".join(found))
+    except OSError as e:
+        print(f"half_done: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

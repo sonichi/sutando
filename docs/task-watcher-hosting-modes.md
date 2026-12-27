@@ -170,7 +170,9 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   the message back. The Mod sends it again after 1 minute, then 8, 30 and 180 minutes, each time after the check
   that its task is still open. The same goes for a message named in the middle of such a turn. Every copy of a
   message that a turn was cut off on, by an error or by the person's Stop, says so until its task is closed: look at what is done, do nothing
-  twice, and if all is done only write the result. At a usage limit it waits until that is gone from the screen, at most 3 hours, and uses up no try. After the
+  twice, and if all is done only write the result. Which tasks these are is kept in `state/half-done/`, one small record per task
+  without its text (`src/half_done.py`), from the turn's first tool call on: so a session that is started anew, or another one that gets the
+  task, says it too, and so does the Stop hook. At a usage limit it waits until that is gone from the screen, at most 3 hours, and uses up no try. After the
   fourth try the owner is told once, and it is not sent again.
 - The engine keeps every open submit and lets it in later, even for a task that is finished by then. After
   one is given up with no turn since, the next copy goes only once a turn has run, or after two hours.

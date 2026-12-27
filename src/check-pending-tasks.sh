@@ -353,6 +353,12 @@ elif [ -n "$UNPROCESSED" ]; then
     echo '{}'
     exit 0
   fi
+  # A task that a turn was cut off on may be half done: said before its body, so nothing is done twice.
+  # shellcheck disable=SC2086
+  HALF_DONE="$("$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" line -- $UNPROCESSED_NAMES 2>/dev/null)" || HALF_DONE=""
+  [ -z "$HALF_DONE" ] || UNPROCESSED="$HALF_DONE
+
+$UNPROCESSED"
   # `reason` is what a blocking Stop delivers to the model, so the task names and
   # bodies ride it (a top-level additionalContext is not read on this event; it is
   # kept for the wire-shape pin). A real JSON encoder: hand-rolled escaping put a raw

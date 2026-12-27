@@ -393,6 +393,8 @@ export class TaskWatch {
   private cut = new Map<string, { since: number; tries: number; turn: number }>()
   // Messages with work that may be half done, until their tasks are closed: every copy of one says so (warned).
   private half = new Set<string>()
+  // Writes of the same knowledge to disk (src/half_done.py), one after the other: it outlives this process.
+  private kept: Promise<unknown> = Promise.resolve()
   // What midTurn named in the running turn.
   private named: string[] = []
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
@@ -431,7 +433,9 @@ export class TaskWatch {
     const took = [...new Set([...ours, ...this.named])]
     const cut = took.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
     for (const n of took) {
-      if (cut.includes(n) || how.reason === 'aborted' && this.turnTools) this.half.add(n)
+      const broken = cut.includes(n) || how.reason === 'aborted' && this.turnTools > 0
+      if (broken || this.turnTools || this.half.has(n)) this.keep(broken ? 'cut' : 'end', [n])
+      if (broken) this.half.add(n)
       else if (this.half.has(n)) detach(this.stillPending(`TASK_FILE: ${n}`, true))     // forgets it once closed
       if (!cut.includes(n)) this.cut.delete(n)
     }
@@ -466,6 +470,7 @@ export class TaskWatch {
     const over = () => this.stopped || this.cut.get(n) !== c || c.turn !== turn
     const atLimit = async () => LIMIT_KIND_RE.test((await this.screen())?.kind ?? '')
     c.since ||= await this.host.now()
+    await this.kept
     await this.host.sleep(CUT_OFF_AGAIN_MS[0])
     if (await atLimit()) {
       for (let waited = 0; !over() && waited < CUT_OFF_AT_LIMIT_MS && await atLimit(); waited += STUCK_TICK_MS) await this.host.sleep(STUCK_TICK_MS)
@@ -491,6 +496,20 @@ export class TaskWatch {
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
     }
+  }
+
+  /** A turn on `names` began its work, ended, or was cut off: src/half_done.py keeps it for the next process and the Stop hook. */
+  private keep(what: 'begin' | 'cut' | 'end', names: readonly string[]): void {
+    const py = this.py
+    const ws = this.ws
+    if (py && ws && names.length) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, '--', ...names])).catch(() => null)
+  }
+
+  /** Which of `names` may be half done by what an earlier process, or another session, left on record. */
+  private async recall(names: readonly string[]): Promise<void> {
+    if (!this.py || !this.ws || !names.length) return
+    const out = await this.host.run([this.py, `${this.repo}/src/half_done.py`, '--workspace', this.ws, 'which', '--', ...names], DISPOSITION_TIMEOUT_MS)
+    for (const n of (out ?? '').split('\n')) if (names.includes(n)) this.half.add(n)
   }
 
   /** `text` with the warning for those of its messages that a turn was cut off on. */
@@ -758,7 +777,7 @@ export class TaskWatch {
   toolBegan(agentId?: string): void {
     if (agentId !== undefined) return
     this.toolsRunning++
-    this.turnTools++
+    if (!this.turnTools++) this.keep('begin', taskNames(this.turnText))
     this.works()
   }
 
@@ -880,6 +899,7 @@ export class TaskWatch {
         for (const n of [...this.verdicts.keys()]) if (!held.includes(n)) this.verdicts.delete(n)
         const fresh = held.filter((n) => !this.verdicts.has(n))
         if (!fresh.length) return
+        await this.recall(fresh)
         const paths = fresh.map((n) => (n.startsWith('/') ? n : `${inbox}/${n}`))
         const owners = ownerTasks(fresh, await this.host.run([py, `${this.repo}/src/task_watch_owner.py`, '--workspace', ws, '--', ...paths]))
         const left = owners.length ? await this.stillPending(owners.map((n) => `TASK_FILE: ${n}`).join('\n')) : null
@@ -917,6 +937,7 @@ export class TaskWatch {
     for (const n of named) this.verdicts.delete(n)
     this.noticed.push(...named)
     this.named.push(...named)
+    this.keep('begin', named)
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
@@ -1048,6 +1069,7 @@ export class TaskWatch {
         const held = this.ann.take()
         if (!held) return
         const text = await this.stillPending(held)
+        if (text !== null) await this.recall(taskNames(text))
         if (this.stopped) return
         if (text === null) {
           this.nothingLeft()
@@ -1202,6 +1224,7 @@ export class TaskWatch {
     if (!ws) return 'no workspace resolved'
     this.trail = `${ws.replace(/\/+$/, '')}/${TRAIL_FILE}`
     this.py = py
+    if (!this.ws) await this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, 'started'])
     this.ws = ws
     const raw = await this.host.run([py, `${this.repo}/src/watcher_rearm.py`, 'watch-argv', '--repo', this.repo, '--workspace', ws])
     const argv = (raw ?? '').split('\n').filter((l) => l.length > 0)

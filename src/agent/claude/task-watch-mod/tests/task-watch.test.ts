@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[] } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; kept?: Map<string, boolean> } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -135,6 +135,16 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       if (argv[0] === 'bash' && argv[5] === '/repo/src/result_publish.py') {
         publishes.push(argv.slice(6))
         return outcomes.length ? outcomes.shift()! : 'rc=0\n'
+      }
+      if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
+        const [what, , ...of] = argv.slice(4)
+        const kept = opts.kept ?? new Map<string, boolean>()
+        if (what === 'started') for (const n of kept.keys()) kept.set(n, true)
+        if (what === 'which') return `${of.filter((n) => kept.get(n)).join('\n')}\n`
+        for (const n of of) {
+          if (what === 'end') { if (!kept.get(n)) kept.delete(n) } else kept.set(n, what === 'cut' || kept.get(n) === true)
+        }
+        return ''
       }
       if (argv[1] === '/repo/src/task_disposition.py') {
         const name = argv[argv.length - 1]
@@ -223,8 +233,8 @@ test('the unchanged watcher is spawned with watcher_rearm.py\'s argv after the h
   await h.clock.advance(0)
   expect(h.runs.map((r) => r.slice(0, 3).join(' '))).toEqual([
     'bash /repo/scripts/sutando-config.sh python-bin', 'bash /repo/scripts/sutando-config.sh workspace',
-    '/py /repo/src/watcher_rearm.py watch-argv', '/py /repo/src/watcher_identity.py role-present'])
-  expect(h.runs[3]).toEqual(['/py', '/repo/src/watcher_identity.py', 'role-present', 'session', '--inbox', INBOX])
+    '/py /repo/src/half_done.py --workspace', '/py /repo/src/watcher_rearm.py watch-argv', '/py /repo/src/watcher_identity.py role-present'])
+  expect(h.runs[4]).toEqual(['/py', '/repo/src/watcher_identity.py', 'role-present', 'session', '--inbox', INBOX])
   expect(h.spawns).toEqual([[...WATCH_ARGV, 'cwd=/repo']])
   h.children[0].out('TASK_FILE: task-1.txt\n')
   await h.clock.advance(100)
@@ -1073,6 +1083,42 @@ test('once cut off, every later copy has the warning until the task is closed; t
   expect(h.submitted.slice(1).some((t) => t.includes(CUT))).toBe(false)
 })
 
+test('what may be half done outlives the process: cut off, or in the middle of a turn when it died, the next one says so', async () => {
+  for (const how of ['error', 'aborted', 'died'] as const) for (const named of [false, true]) {
+    const kept = new Map<string, boolean>()
+    const h = setup({ silent: true, owner: true, kept })
+    await h.clock.advance(0)
+    if (named) {
+      h.w.turnStart(undefined, 'a job')
+      h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+      await h.clock.advance(5_000)
+      expect(h.w.midTurn()).toBe(midTurnNotice(['task-1.txt']))
+    } else h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+    h.w.toolBegan(); h.w.toolEnded()
+    if (how !== 'died') h.w.turnIdle(undefined, { reason: how, answer: '' })
+    await h.clock.advance(1_000)            // before the wait is over
+    expect(kept.get('task-1.txt')).toBe(how !== 'died')
+    h.w.end('exit')
+    const next = setup({ silent: true, kept })
+    await next.clock.advance(0)
+    next.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+    await next.clock.advance(1_000)
+    expect(next.submitted[0]).toContain(CUT)
+  }
+  // Ended by itself: nothing is kept. A task named mid-turn that an earlier process left half done says so too.
+  const kept = new Map<string, boolean>()
+  const well = setup({ kept })
+  await holdOne(well)
+  await well.clock.advance(1_000)
+  expect(kept.size).toBe(0)
+  const mid = setup({ silent: true, owner: true, kept: new Map([['task-1.txt', true]]) })
+  await mid.clock.advance(0)
+  mid.w.turnStart(undefined, 'a job')
+  mid.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await mid.clock.advance(5_000)
+  expect(mid.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+})
+
 test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {
   for (const word of ['answered', 'claimed', 'archived', 'missing']) {
     const h = setup({ reason: 'error', answer: '' })
@@ -1781,8 +1827,10 @@ test('a task body with instructions is never inlined: only the file name and que
   expect(h.submitted).toEqual(['TASK_FILE: task-evil.txt\nQUEUE: 1 pending after this'])
   expect(h.submitted.join('\n')).not.toContain(INJECTED)
   expect(h.submitted.join('\n')).not.toContain('access_tier')
-  // The one command that is given the name is the disposition check, as a single argument after `--`.
-  expect(h.runs.filter((r) => r.some((a) => a.includes('task-evil')))).toEqual([['/py', '/repo/src/task_disposition.py', '--workspace', '/ws', '--', 'task-evil.txt']])
+  // The commands that are given the name, the disposition check and the record of half-done work, have it as a single argument after `--`.
+  const given = h.runs.filter((r) => r.some((a) => a.includes('task-evil')))
+  expect(new Set(given.map((r) => r[1]))).toEqual(new Set(['/repo/src/task_disposition.py', '/repo/src/half_done.py']))
+  expect(given.every((r) => r.slice(-2).join(' ') === '-- task-evil.txt')).toBe(true)
   expect(h.runs.some((r) => r.some((a) => a.includes(INJECTED)))).toBe(false)
 })
 
