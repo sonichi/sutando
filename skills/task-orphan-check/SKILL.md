@@ -120,7 +120,7 @@ Otherwise:
 
 1. `ts=$(date +%s)`.
 
-2. **Take each orphan's preview from its `preview` field in the classifier's row.** It is the first 100 characters of the request itself (the `task:` value), parsed by `ltp.parse_task_headers` and `ltp.sender_words` — never the top of the file, which is header lines, and never the bridge-injected `===SUTANDO SYSTEM INSTRUCTIONS===` block that follows a non-owner request. It is the first line of the request only, with any `[file: ...]`, `[no-send]` or `[channel: ...]` marker already made inert and a quoted s.space reply stripped; paste it as is, never re-expand it. A row with no `preview` (unreadable file) shows none. The archived task file stays intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
+2. **Take each orphan's preview from its `preview` field in the classifier's row.** It is the first 100 characters of the request itself (the `task:` value), parsed by `ltp.parse_task_headers` and `ltp.sender_words` — never the top of the file, which is header lines, and never the bridge-injected `===SUTANDO SYSTEM INSTRUCTIONS===` block that follows a non-owner request. It is the first line of the request only, with any `[file: ...]`, `[no-send]` or `[channel: ...]` marker already made inert and a quoted s.space reply stripped; paste it as is, never re-expand it. A row with no `preview` (unreadable file) shows none. `(may be partly done)` at its end stands there for the owner, who decides whether to put the task back: keep it. The archived task file stays intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
 
 3. Resolve a **readable channel label** for each orphan, then group.
 

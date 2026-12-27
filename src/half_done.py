@@ -31,8 +31,8 @@ from task_disposition import ANSWERED, CLAIMED, PENDING, task_dispositions
 from workspace_default import resolve_workspace, status_path, write_status
 
 FOLDER = "half-done"
-#: A task that is gone may be on its way to a newer run or another folder; its record goes after this.
-GONE_S = 24 * 3600
+#: A task that left the folder unanswered can be put back, as the owner can with one the orphan check archived; its record goes after this.
+GONE_S = 30 * 24 * 3600
 
 
 def line(names) -> str:
@@ -80,7 +80,7 @@ def _records(workspace: Path) -> list:
 
 
 def tidy(workspace: Path, now: "float | None" = None) -> None:
-    """Drops the records of answered tasks, and after a day of those that are gone."""
+    """Drops the records of answered tasks, and after GONE_S of those that left the folder unanswered."""
     records = _records(workspace)
     state = task_dispositions(workspace, [r["task"] for _, r in records])
     for path, rec in records:

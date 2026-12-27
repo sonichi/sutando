@@ -126,10 +126,31 @@ class HalfDone(unittest.TestCase):
         self.assertEqual(len(self.files()), 4, "one that is gone may come back as a newer run")
         for name in self.files():
             os.utime(folder / name, (time.time() - hd.GONE_S - 60,) * 2)
+        self.assertEqual(hd.GONE_S, 30 * 24 * 3600)
         self.open("task-2.txt")
         self.answer("task-2.txt")
         self.do("started")
         self.assertEqual(self.files(), ["task-1.json"], "still open, however old")
+
+    def test_a_task_put_back_from_the_archive_finds_its_record(self):
+        archive = self.ws / "tasks" / "archive"
+        archive.mkdir()
+        self.do("cut", "--", T)
+        (self.ws / "tasks" / T).rename(archive / T)
+        record = self.ws / "state" / hd.FOLDER / "task-1.json"
+        os.utime(record, (time.time() - 29 * 24 * 3600,) * 2)
+        self.do("started")
+        self.do("begin", "--", "task-other.txt")        # the usual clean-up runs here too
+        (archive / T).rename(self.ws / "tasks" / T)
+        self.assertEqual(self.which(), [T])
+
+    def test_a_task_gone_for_good_leaves_nothing_after_the_30_days(self):
+        self.do("cut", "--", T)
+        (self.ws / "tasks" / T).unlink()
+        os.utime(self.ws / "state" / hd.FOLDER / "task-1.json", (time.time() - hd.GONE_S - 60,) * 2)
+        self.open("task-2.txt")
+        self.do("begin", "--", "task-2.txt")            # no timer: the next turn on any task clears it away
+        self.assertEqual(self.files(), ["task-2.json"])
 
     def test_a_name_that_is_no_task_and_a_folder_that_cannot_be_written(self):
         self.do("cut", "--", "..", "", "a b.txt", "task-1~~1.txt")

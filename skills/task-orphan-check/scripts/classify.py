@@ -87,7 +87,8 @@ measures how long the sender has waited, not this inbox.
 
 A row of a task that stays open and is not a worker's also has `half_done` when a
 turn on it was cut off in the middle (src/half_done.py): the sentence to follow
-before working on it. It changes no verdict.
+before working on it, and its `preview` ends in "(may be partly done)" for the
+owner's recovery message. It changes no verdict.
 
 Usage:
   python3 skills/task-orphan-check/scripts/classify.py [--workspace DIR] [--now EPOCH]
@@ -426,6 +427,7 @@ def classify_workspace(workspace: Path, now: float | None = None) -> dict:
                    "reason": f"unreadable task file ({exc}); treated as orphan"}
         if row["verdict"] not in ("done", "worker-held") and (warning := half_done_line(path, workspace)):
             row["half_done"] = warning
+            row["preview"] = f"{row.get('preview', '')} (may be partly done)".strip()
         out["tasks"].append(row)
     counts: dict = {}
     for row in out["tasks"]:

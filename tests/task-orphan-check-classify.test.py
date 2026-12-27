@@ -917,6 +917,7 @@ class TestHalfDone(unittest.TestCase):
             queued = {"task-cut": 10, "task-running": 10, "task-broken": 10, "task-old": 900, "task-clean": 10, "task-answered": 10}
             for name, ago in queued.items():
                 (ws / "tasks" / f"{name}.txt").write_text(chat_task_text(name, NOW - ago))
+            plain = {t: r["preview"] for t, r in self.rows(ws).items()}
             (ws / "results" / "task-answered.txt").write_text("done")
             before = {t: (r["verdict"], r["reason"]) for t, r in self.rows(ws).items()}
             keep = [sys.executable, str(REPO / "src" / "half_done.py"), "--workspace", str(ws)]
@@ -928,6 +929,10 @@ class TestHalfDone(unittest.TestCase):
         self.assertEqual({t: (r["verdict"], r["reason"]) for t, r in rows.items()}, before)
         self.assertEqual({t: r["half_done"] for t, r in rows.items() if "half_done" in r},
                          {t: half_done.line([f"{t}.txt"]) for t in ("task-cut", "task-running", "task-broken", "task-old")})
+        # What the owner reads on that task's line of the recovery message: a few plain words, pasted as they are.
+        self.assertEqual({t: r["preview"].removeprefix(plain[t]).strip() for t, r in rows.items()},
+                         {t: "(may be partly done)" if "half_done" in r else "" for t, r in rows.items()})
+        self.assertIn("`(may be partly done)` at its end stands there for the owner", (SCRIPT.parents[1] / "SKILL.md").read_text())
 
     def test_when_it_cannot_be_told_the_warning_is_there(self):
         mod = _load()
