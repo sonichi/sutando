@@ -65,6 +65,7 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
+from file_lock import locked_file  # noqa: E402
 import quota_availability as qa  # noqa: E402
 from claude_account import account_digest, account_fingerprint, oauth_account  # noqa: E402,F401
 
@@ -1335,15 +1336,10 @@ SWITCH_FILE = "core-signin-switches.json"
 SWITCH_FRESH_S = 30 * 60.0
 
 
-@contextlib.contextmanager
 def _state_lock(workspace: Path, name: str):
-    """Exclusive lock for a read-then-write of state record `name` across processes."""
-    import fcntl
-    lock = Path(workspace) / "state" / f".{name}.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "a+b") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+    """Exclusive lock for a read-then-write of state record `name` across processes. The worker pool's
+    account move takes the same lock for a seat's SEAT_CONTINUE_FILE (`_seat_lock`)."""
+    return locked_file(Path(workspace) / "state" / f".{name}.lock", create_mode=0o666)
 
 
 # In the switch record: when a record that was there and could not be read was written anew. A folder

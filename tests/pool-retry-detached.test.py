@@ -59,7 +59,13 @@ WRAPPER = textwrap.dedent('''
     if "--in-place" not in sys.argv:  # the session that asked: the watcher shares its group
         watcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         (ws / "watcher.pid").write_text(str(watcher.pid))
-    sys.exit(pm.main(sys.argv[1:], runner=runner))
+        sys.exit(pm.main(sys.argv[1:], runner=runner))
+    signal.alarm(60)  # the detached retry: it ends itself, so nothing outside ever has to
+    (ws / "began").touch()
+    try:
+        pm.main(sys.argv[1:], runner=runner)
+    finally:
+        (ws / "ended").touch()  # its last write
 ''')
 
 
@@ -89,10 +95,13 @@ class RetryOutlivesItsSession(unittest.TestCase):
                 time.sleep(0.2)
             log = (ws / "logs" / f"pool-retry-{WID}.log")
             detail = log.read_text() if log.exists() else asked.stderr.read().decode()
+            self.assertTrue((ws / "began").exists(), "the detached retry never started: " + detail)
             self.assertTrue((ws / "restarted").exists(), "the seat was never restarted: " + detail)
-            deadline = time.time() + 5
-            while time.time() < deadline and (ws / "paused").read_text() != "0":
-                time.sleep(0.1)
+            # It lifts the pause again as its last step: only its end shows what it leaves, and frees the folder.
+            deadline = time.time() + 30
+            while time.time() < deadline and not (ws / "ended").exists():
+                time.sleep(0.05)
+            self.assertTrue((ws / "ended").exists(), "the detached retry never ended")
             self.assertEqual((ws / "paused").read_text(), "0", "the seat was left paused")
             pid = int((ws / "watcher.pid").read_text())
             deadline = time.time() + 5

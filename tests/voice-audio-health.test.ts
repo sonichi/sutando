@@ -277,10 +277,12 @@ describe('P7 D7.1 engine ledger — ingress speech tracker (canonical evidence)'
 		const s = fakeSession();
 		led.wrapSession(s);
 		const jumbo = Buffer.alloc(4 * 1024 * 1024); // 4 MiB of silence
-		const t0 = process.hrtime.bigint();
+		const reads: number[] = [];
+		const read = jumbo.readInt16LE.bind(jumbo);
+		jumbo.readInt16LE = (o = 0) => { reads.push(o); return read(o); };
 		s.handleAudioFromClient(jumbo);
-		const us = Number(process.hrtime.bigint() - t0) / 1000;
-		assert.ok(us < 5000, `jumbo frame took ${us.toFixed(0)}µs — scan not bounded`);
+		assert.ok(reads.length > 0, 'the scan reads through readInt16LE');
+		assert.ok(reads.length <= 4096 && Math.max(...reads) < 8192, `scan not bounded: ${reads.length} reads`);
 		assert.equal(led.getSnapshot(true).deliveredBytes, jumbo.length, 'bytes still fully accounted');
 	});
 });

@@ -117,17 +117,17 @@ class OwnWord(OnTmux):
             pane.assertIn(pane.got(), ("", "continue\n"))
         self.each(types, (None, 0.2, 0.4, 0.6, 0.8, 1.0))
 
-    def held_at_key(self, nth, *flags):
+    def held_at_key(self, nth, *flags, line="continue"):
         """The sender, stopped after its look, as its `nth` key is on the way to the server; it goes on at `<dir>/go`."""
         bin_ = self.dir / "bin"
         bin_.mkdir()
         (bin_ / "tmux").write_text(f"""#!/bin/bash
-case " $* " in *" if-shell "*) echo x >> {self.dir}/keys
+case " $* " in *" if-shell "*|*" send-keys "*) echo x >> {self.dir}/keys
   if [ "$(wc -l < {self.dir}/keys)" -eq {nth} ]; then touch {self.dir}/held; until [ -e {self.dir}/go ]; do sleep 0.05; done; fi ;; esac
 exec {shutil.which("tmux")} "$@"
 """)
         (bin_ / "tmux").chmod(0o755)
-        sender = subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, *flags], text=True,
+        sender = subprocess.Popen(["bash", SENDER, self.SEAT, line, "--socket", self.sock, *flags], text=True,
                                   env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"},
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.until((self.dir / "held").exists)
@@ -152,6 +152,43 @@ exec {shutil.which("tmux")} "$@"
             pane.assertEqual((pane.box(), pane.got()), ("could yo", "continue\n"), pane.said)
         clear, send = (1, ("--clear-own",), "continue"), (2, ("--refuse-if-pending", "--require-stopped"), "")
         self.each(types, [(*key, screen) for key in (clear, send) for screen in ("helpers", "continued")])
+
+    def test_the_same_for_every_line_that_is_sent(self):
+        """A colon and a tilde, a command, a model's brackets, and a path that begins with a variable."""
+        def types(pane, case):
+            line, (nth, flags, draft) = case
+            words = ("could you look at the oven and tell me " * 6)[:len(line) - 1] + "x"
+            pane.pane(draft=draft and line)
+            sender = pane.held_at_key(nth, *flags, line=line)
+            pane.person(words)
+            (pane.dir / "go").touch()
+            pane.said = sender.communicate(timeout=90)[1]
+            time.sleep(0.5)
+            pane.assertEqual((pane.box(), pane.got()), (words, line + "\n"), pane.said)
+        ways = (1, ("--clear-own",), True), (2, ("--refuse-if-pending",), "")
+        self.each(types, [(line, way) for line in ("TASK_FILE: task-a~b~~2.txt", "/schedule-crons", "/model claude-opus-5-5[1m]",
+                                                   "TASK_FILE: $SUTANDO_WORKSPACE_DIR/tasks/task-0a1b2c3d4e5f.txt")
+                          for way in ways])
+
+    def test_what_a_person_types_before_a_model_command_is_not_sent_with_it(self):
+        """The sender has looked and is about to type; or its line stands there, and the person opens the menu with it."""
+        def types(pane, nth):
+            pane.pane()
+            sender = pane.held_at_key(nth, "--refuse-if-pending", line="/model")
+            if nth == 1:
+                subprocess.run(["tmux", "-S", pane.sock, "send-keys", "-t", pane.SEAT, "-l", "delete all"], check=True)
+                pane.until(lambda: pane.box() == "delete all")
+            else:
+                subprocess.run(["tmux", "-S", pane.sock, "send-keys", "-t", pane.SEAT, "Enter"], check=True)
+                pane.until(lambda: "/model" not in pane.screen())
+            (pane.dir / "go").touch()
+            pane.said = sender.communicate(timeout=90)[1]
+            time.sleep(0.5)
+            if nth == 1:
+                pane.assertEqual((pane.box(), pane.got(), sender.returncode), ("delete all", "", 5), pane.said)
+            else:
+                pane.assertEqual((pane.got(), pane.got("answered")), ("/model\n", ""), "no Enter for the menu: " + pane.said)
+        self.each(types, (1, 2))
 
     def test_our_word_is_sent_and_removed_where_an_earlier_one_is_in_view(self):
         def alone(pane, case):

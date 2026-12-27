@@ -188,9 +188,31 @@ class Policy(Base):
                       "the core's model is unchanged.", said)
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0), "the window is per session")
 
+    ACCOUNT_WIDE = ("You've hit your session limit · resets 4pm", "5-hour limit reached ∙ resets 4pm", "You've hit your weekly limit · resets 9pm",
+                    "You've reached your usage limit · resets 3am", "Usage limit reached · resets 3am", MENU,
+                    "You are out of tokens for now", "You've reached your Zebra limit")     # and words nobody knows
+
+    def test_a_limit_for_all_models_or_in_unknown_words_changes_nothing(self):
+        for prompt in self.ACCOUNT_WIDE:
+            for current in ("claude-opus-5-6", "fable", None):
+                run, memo = Runner(), {}
+                self.assertEqual(self.step(memo, run, prompt=prompt, menu=prompt is MENU, current=current), las.NONE, prompt)
+                self.assertIsNone(self.step(memo, run, prompt=prompt, menu=prompt is MENU, current=current), "once per limit")
+                self.assertEqual((run.asked, run.switches, self.keys, self.lines()), ([], [], [], []), "no menu, no key, no word to the owner")
+        self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0), "a limit of one model may still switch")
+        self.assertEqual(self.step({}, Runner()), las.SWITCHED)
+
+    def test_a_limit_that_names_a_model_in_any_known_way_still_switches(self):
+        for n, prompt in enumerate((REFUSED, "You've hit your Fable limit · resets 3am", "Fable weekly limit reached ∙ resets 3am")):
+            run = Runner()
+            self.assertEqual(self.step({}, run, prompt=prompt, now=1000.0 + n * (las.WINDOW_S + 1)), las.SWITCHED, prompt)
+            self.assertEqual(run.switches[0][2], "claude-opus-5-5")
+
+    UNDER = "❯ go on\n  ⎿  " + REFUSED + "\n" + MENU      # the limit menu in the turn whose refusal names the model
+
     def test_a_menu_gets_one_escape_first(self):
         run, memo = Runner(), {}
-        self.assertEqual(self.step(memo, run, prompt=MENU, menu=True), las.ESCAPED)
+        self.assertEqual(self.one(memo, run, prompt=MENU, menu=True, pane=self.UNDER), las.ESCAPED)
         self.assertEqual((self.keys, run.switches), (["Escape"], []))
         self.assertIsNone(self.step(memo, run, prompt=MENU, menu=True), "never a second Escape")
         self.assertEqual(self.step(memo, run, prompt=None, menu=False), las.SWITCHED)
@@ -295,6 +317,43 @@ class Free(Base):
                 self.assertIsNone(runtime_models.free_models((MENUS / f"{version}-{width}-columns.txt").read_text()))
         self.assertEqual(las.card_order(), ["claude-opus-5-6", "sonnet", "sonnet", "haiku", "fable"])
         self.assertIsNone(las.choose(rows, "claude-opus-5-6", None, ("claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"), order))
+
+    FAST = MENUS / "2.1.353-fast-mode"
+    HINT = "  Use /fast to turn on fast mode (Opus 5.5).\n"
+
+    def test_the_hint_about_fast_mode_is_known_and_nothing_to_pick(self):
+        """As the real 2.1.353 draws it under every row, for an account that may use fast mode."""
+        for name in ("200", "120", "80", "max-effort-120"):
+            menu = (self.FAST / f"hint-{name}-columns.txt").read_text()
+            self.assertIn(self.HINT, menu)
+            self.assertEqual(runtime_models.unknown_in_menu(menu), "", name)
+            for rows in (runtime_models.free_models(menu), runtime_models.parse_picker(menu, "claude")):
+                self.assertEqual([r["label"] for r in rows if not r.get("unclear")], ["Default (Opus 5.5)", "Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"], name)
+            self.assertIsNotNone(runtime_models.menu_fence(menu))
+            self.picker, self.keys, run = menu, [], Runner()
+            self.assertEqual(self.step({}, run), las.SWITCHED)
+            self.assertEqual((run.switches[0][2], set(self.keys)), ("claude-opus-5-5", {"Down", "Escape"}))
+            las._write(self.ws, "sutando-core", None, 1000.0)
+        live = menu.replace("(Opus 5.5).", "(Fable 5.2).")      # the words of a menu that was not read
+        self.assertEqual(runtime_models.unknown_in_menu(live), "")
+        for width in (44, 60):
+            self.assertIsNone(runtime_models.free_models((self.FAST / f"hint-{width}-columns.txt").read_text()))
+
+    def test_only_that_hint_is_known_and_a_menu_with_fast_mode_on_is_not(self):
+        menu = (self.FAST / "hint-120-columns.txt").read_text()
+        said = self.HINT.strip()
+        for other in (said + " It is billed as extra usage.", "Use /fast to turn off fast mode (Opus 5.5).", said.replace("Opus 5.5", "Opus 5.5 · $8/$40 per Mtok"),
+                      said.replace("(Opus 5.5)", ""), "Fast mode is on (/fast). Switching models can turn it off.", said + " " + said):
+            self.nothing(menu.replace(said, other), las.UNREAD, las.quoted(other))
+        self.nothing(menu.replace(self.HINT, self.HINT + "\n" + self.HINT), las.UNREAD)
+        effort = "  ◐ Medium effort (default) ←/→ to adjust\n"
+        self.assertIn(effort, menu)
+        self.nothing(menu.replace(self.HINT, "").replace(effort, self.HINT + "\n" + effort), las.UNREAD)
+        on = (self.FAST / "on-120-columns.txt").read_text()
+        self.assertIn("Fast mode is on", on)
+        self.nothing(on, las.UNREAD)
+        self.assertIn("per Mtok", self.lines()[-1].read_text(), "the price is what it stops at")
+        self.nothing(on.replace(" · (↯) $8/$40 per Mtok", ""), las.UNREAD, "Fast mode is on (/fast). Switching models can turn it off.")
 
     def test_the_model_in_use_under_its_bare_id_is_known_and_never_a_target(self):
         """"claude-opus-5-6 ✔  Custom model": as Claude Code draws it for a session started with that id."""
@@ -767,6 +826,30 @@ class Scrolled(Base):
         k["look"] = k.get("look", self.look) if memo.get("asked_at") else lambda: IDLE
         return las.step(memo, self.ws, "/s.sock", "sutando-core", "claude", REFUSED, seat=None, current="fable", menu=False,
                         send_key=self.keys.append, press=press or self.press, env={}, now=1000.0, run=runner, **k)
+
+    def test_more_models_marked_with_the_longer_key_line_is_known_and_never_entered(self):
+        """The captured looks, with the key line as a live session showed it, and with the hint about fast mode."""
+        short, hint = "  Enter to expand · Esc to cancel", self.HINT_LINE
+        self.assertIn(short, self.frames["more"])
+        real = dict(self.frames)
+        for foot in ("  ↑/↓ to navigate · Enter to expand · Esc to cancel", "  ↑/↓ to navigate · enter to expand · esc to cancel",
+                     hint + "\n\n" + short, hint + "\n\n  ↑/↓ to navigate · Enter to expand · Esc to cancel"):
+            self.frames, self.at, self.open, self.keys = {**real, "more": real["more"].replace(short, foot)}, 1, True, []
+            self.assertIsNotNone(runtime_models.menu_fence(self.frames["more"]), foot)
+            got = self.read()
+            self.assertEqual((len(got["rows"] or {}), got["why"], got["closed"], set(self.keys)), (6, "", True, {"Down", "Escape"}), foot)
+            self.assertFalse([t for t in got["rows"].values() if "More models" in t])
+        for foot in ("  ↑/↓ to navigate · Enter to buy · Esc to cancel", "  ↑/↓ to navigate · Enter to expand", "  Paid models\n" + short,
+                     "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel"):
+            self.frames, self.at, self.open, self.keys = {**real, "more": real["more"].replace(short, foot)}, 1, True, []
+            self.assertIsNone(self.read()["rows"], foot)
+        for n in range(1, 7):       # a model's row under the foot of "More models" is no menu we know
+            menu = re.sub(r"  (?:↑/↓ to navigate · )?s to use this session only · Enter to save · Esc to cancel", "  ↑/↓ to navigate · Enter to expand · Esc to cancel", real[n])
+            self.assertNotEqual(menu, real[n])
+            for menu in (menu, re.sub(r"\n  [○◐●◉◈] .*\n", "\n", menu)):
+                self.assertNotEqual(runtime_models.unknown_in_menu(menu), "", n)
+
+    HINT_LINE = "  Use /fast to turn on fast mode (Fable 5.2)."
 
     def test_a_tall_window_put_together_from_the_seven_rows(self):
         """Not captured: built from the captured rows, all in view at once."""
@@ -1251,7 +1334,7 @@ class AccountChange(Base):
     """A usage limit and a change of the account it was hit on, in either order: real sign-in, launch and continue records."""
 
     SEAT = "sutando-worker-x"
-    LIMIT = "❯ go on\n  ⎿ \u00a0You've hit your weekly limit · resets 9pm\n\n"
+    LIMIT = "❯ go on\n  ⎿ \u00a0You've hit your Opus limit · resets 9pm\n\n"
 
     def setUp(self):
         super().setUp()
@@ -1293,7 +1376,7 @@ class AccountChange(Base):
         with mock.patch.object(M, "session_model", lambda ws, seat: "claude-opus-5-6"):
             did, self.memo = M.auto_switch_step(
                 self.memo, self.ws, "/s.sock", self.SEAT, "claude", "Worker one", state, "usage-limit" if state == "blocked-human" else None,
-                "You've hit your weekly limit · resets 9pm" if state == "blocked-human" else None, at, step=step, send=self.keys.append,
+                "You've hit your Opus limit · resets 9pm" if state == "blocked-human" else None, at, step=step, send=self.keys.append,
                 pane=self.screen if pane is None else pane, press=press, moving=moving,
                 look=look or (lambda: KEPT if self.shut else marked(pane, self.steps) or IDLE))
         return did
@@ -1418,7 +1501,7 @@ class AccountChange(Base):
             self.sign_in(who, self.t + at)
         self.assertEqual(self.unrecorded(8001, 8119, 8121), [las.WAITS, las.WAITS, None])
 
-    def worker_step(self, at, cards, text="You've hit your weekly limit · resets 9pm"):
+    def worker_step(self, at, cards, text="You've hit your Opus limit · resets 9pm"):
         """What the worker's own monitor does at its limit once the automatic model switch had its say."""
         did = self.tick(at)
         wall = at + self.clock_off
@@ -1875,12 +1958,12 @@ class Monitor(Base):
             self.assertEqual(self.call({}, "blocked-known", "fable-limit", "Switch to Opus and continue", 1.0)[2], [],
                              "the CLI's own switch row is answered by the auto-answer, as before")
             self.assertEqual(self.call({}, "blocked-human", "usage-limit", "x", 1.0, enabled=False)[0], None)
-            did, memo, got = self.call({}, "blocked-human", "usage-limit", "Usage limit reached · resets 3pm", 1.0)
+            did, memo, got = self.call({}, "blocked-human", "usage-limit", "You've hit your Fable limit · resets 3pm", 1.0)
         self.assertEqual((did, got[0][1]["ready"]), (las.ASKED, True))
 
     def test_after_an_escape_it_runs_once_the_menu_is_gone_and_the_memo_expires(self):
         with mock.patch("recovery_actions.current_model", lambda ws: "fable"):
-            did, memo, _ = self.call({}, "blocked-human", "session-limit", MENU, 10.0)
+            did, memo, _ = self.call({}, "blocked-human", "session-limit", MENU, 10.0, pane=Policy.UNDER)
             self.assertEqual((did, self.keys), (las.ESCAPED, ["Escape"]))
             self.assertEqual(self.call(memo, "running", None, None, 10.5)[2], [], "only once idle at its box")
             did, memo, _ = self.call(memo, "idle-ready", None, None, 11.0)
@@ -2140,20 +2223,20 @@ class WorkerWatcher(unittest.TestCase):
         self.run_ = Runner()
         self.keys = []
 
-    def tick(self, memo, state, kind, prompt, now):
+    def tick(self, memo, state, kind, prompt, now, pane=""):
         step = lambda memo_, *a, **k: las.step(memo_, *a, run=self.run_, **k)  # noqa: E731
         pressed = []
         for _ in range(4):      # through the model menu it opens
             did, memo = M.auto_switch_step(memo, self.ws, "/s.sock", self.SESSION, "claude", "Worker one", state, kind,
                                            prompt, now, True, step=step, send=self.keys.append,
-                                           pane=PICKER if memo.get("asked_at") else "", press=pressed.append,
+                                           pane=PICKER if memo.get("asked_at") else pane, press=pressed.append,
                                            look=lambda: KEPT if "Escape" in pressed else marked(PICKER, pressed.count("Down")) if memo.get("asked_at") else IDLE)
             if did not in (las.ASKED, las.READ):
                 break
         return did, memo
 
-    def test_a_limit_menu_naming_no_model_escapes_then_switches_past_the_capped_model(self):
-        did, memo = self.tick({}, "blocked-human", "session-limit", MENU, 10.0)
+    def test_a_limit_menu_under_a_refusal_naming_the_model_escapes_then_switches_past_it(self):
+        did, memo = self.tick({}, "blocked-human", "session-limit", MENU, 10.0, pane=Policy.UNDER)
         self.assertEqual((did, self.keys, self.run_.switches), (las.ESCAPED, ["Escape"], []))
         did, memo = self.tick(memo, "running", None, None, 11.0)
         self.assertEqual((did, self.run_.switches), (None, []), "resumes only once idle at its composer")
@@ -2162,16 +2245,15 @@ class WorkerWatcher(unittest.TestCase):
         switch, = self.run_.switches
         self.assertEqual(switch[2], "claude-opus-5-5")
         self.assertEqual(switch[-3:], ["--target", "worker", "--shared-folder"])
-        self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "fable")
+        self.assertEqual(las.spent(self.ws, self.SESSION, 12.0)["from"], "Fable")
         # A second tick, and a second limit episode in the window, never pick the capped model.
         self.assertEqual(self.tick(memo, "idle-ready", None, None, 13.0)[0], None)
-        self.assertEqual(self.tick({}, "blocked-human", "session-limit", MENU, 20.0)[0], las.SPENT)
+        self.assertEqual(self.tick({}, "blocked-human", "session-limit", MENU, 20.0, pane=Policy.UNDER)[0], las.SPENT)
         self.assertEqual([s[2] for s in self.run_.switches], ["claude-opus-5-5"])
 
-    def test_a_refused_turn_naming_no_model_switches_past_the_workers_capped_model(self):
+    def test_a_refused_turn_naming_no_model_leaves_the_worker_on_its_model(self):
         did, _ = self.tick({}, "blocked-human", "turn-rejected", "You've hit your usage limit · resets 3am", 10.0)
-        self.assertEqual(did, las.SWITCHED)
-        self.assertEqual(self.run_.switches[0][2], "claude-opus-5-5")
+        self.assertEqual((did, self.keys, self.run_.asked, self.run_.switches), (las.NONE, [], [], []))
 
     def test_a_worker_whose_model_is_unknown_and_a_limit_naming_none_gets_the_card(self):
         import quota_status

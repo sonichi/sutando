@@ -158,6 +158,12 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
+- **A Stop of our own is no person's.** `stop_interrupt.py` (agent-activity) presses Escape for a cancelled
+  task and then types the next announcement itself, which ends the engine's Stop as a person's input does,
+  so the hold above is over in seconds. If that line can't be typed, the hold stays, and the owner is told
+  that the session stopped a cancelled task itself and what is in the way. The Mod knows by a mark for this
+  pane and tmux server, written within 10 seconds of the end of a turn the engine calls `aborted`; one mark
+  is used up by one stopped turn.
 - **A session in which no message starts anything tells its owner.** A failed start is a submit the engine
   refuses, one it takes with no turn after it, one that stays open while the session is idle, and a turn
   started by our message that ends with neither a tool call nor an answer, unless the person stopped it. When starts fail for 10 minutes (at least 5
