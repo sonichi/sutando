@@ -178,7 +178,7 @@ HEOF
 chmod +x "$RHANDLER"
 
 run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it unset
-    local with_resolver="$1" outfile="$RTMP/sweep-$1.out" pid i resolver_env=""
+    local with_resolver="$1" outfile="$RTMP/sweep-$1.out" pid i began=no resolver_env=""
     [ "$with_resolver" -eq 1 ] && resolver_env="$RRESOLVER"
     : > "$outfile"
     rm -f "$RTMP/handler-began"
@@ -192,13 +192,13 @@ run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it un
     # Wait for the handler to be RUNNING, not merely probed: a TERM before that
     # finds no claim, and the watcher rightly has nothing to leave.
     for i in $(seq 1 300); do
-        [ -e "$RTMP/handler-began" ] && break
+        [ -e "$RTMP/handler-began" ] && { began=yes; break; }
         sleep 0.1
     done
-    [ -e "$RTMP/handler-began" ] || echo "  the handler never began: $(cat "$RTMP/sweep-$1.err")" >&2
+    [ "$began" = yes ] || echo "  the handler never began; the watcher wrote: $(cat "$RTMP/sweep-$1.err")" >&2
     kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
-    printf '%s|%s|%s\n' \
+    printf '%s|%s|%s|%s\n' "$began" \
         "$(grep -c 'TASK_FILE:' "$outfile" 2>/dev/null || true)" \
         "$(grep -c 'leaving .* to the next watcher' "$RTMP/sweep-$1.err" 2>/dev/null || true)" \
         "$(grep -o 'leaving [^ ]* to the next watcher' "$RTMP/sweep-$1.err" 2>/dev/null | head -1)"
@@ -210,8 +210,9 @@ run_shutdown_sweep() {  # $1 = 1 to set SUTANDO_INBOX_RESOLVER, 0 to leave it un
 # Into a variable first: bash 3.2 applies the IFS of the read inside its $(...) too,
 # where `$(seq ...)` is then one word and the wait a single pass.
 swept="$(run_shutdown_sweep 1)"
-IFS='|' read -r n_emit n_left left_line <<< "$swept"
+IFS='|' read -r began n_emit n_left left_line <<< "$swept"
 echo "  shutdown mid-run, resolver configured: emits=$n_emit left=$n_left ${left_line:-<nothing>}"
+check "the handler had begun when the TERM came" "yes" "$began"
 check "a TERM mid-run announces no TASK_FILE to the live core" "0" "$n_emit"
 check "...and logs exactly one 'leaving to the next watcher' line" "1" "$n_left"
 check "...naming the RESOLVED payload, not the sentinel" \
@@ -224,8 +225,9 @@ check "no terminal refusal was published" "0" "$(ls "$RWS/results" 2>/dev/null |
 # pass even if resolution never engaged.
 : > "$RINBOX/task-probe1.txt"
 swept="$(run_shutdown_sweep 0)"
-IFS='|' read -r n_emit n_left left_line <<< "$swept"
+IFS='|' read -r began n_emit n_left left_line <<< "$swept"
 echo "  shutdown mid-run, no resolver:          emits=$n_emit left=$n_left ${left_line:-<nothing>}"
+check "...without a resolver too, the handler had begun when the TERM came" "yes" "$began"
 check "...with no resolver configured, still nothing is announced" "0" "$n_emit"
 check "...and the control logs the unresolved inbox entry, not the payload" \
       "leaving $RINBOX/task-probe1.txt to the next watcher" "$left_line"
