@@ -151,6 +151,28 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.started(), "add-generic-password -s KEY\n", "and nothing after it reaches the real one")
 
 
+class OwnKeychain(unittest.TestCase):
+    def test_a_test_with_one_of_its_own_sees_its_answers_and_the_questions(self):
+        look = ["security", "find-generic-password", "-a", "sutando", "-w", "-s"]
+        path = os.environ["PATH"]
+        with fake_security.keychain(THERE="made up") as asked:
+            self.assertEqual(asked(), [])
+            self.assertEqual([subprocess.run([*look, n], capture_output=True).stdout for n in ("THERE", "MISSING")], [b"made up\n", b""])
+            self.assertEqual(asked(), ["THERE", "MISSING"])
+        self.assertEqual(os.environ["PATH"], path)
+
+    def test_a_test_that_rests_on_a_missing_key_fails_when_nobody_asked_for_it(self):
+        class Case(unittest.TestCase):
+            @fake_security.rests_on_a_missing_key("KEY")
+            def test_asks(self):
+                subprocess.run(["security", "find-generic-password", "-s", "KEY"], capture_output=True)
+
+            @fake_security.rests_on_a_missing_key("KEY")
+            def test_asks_for_another(self):
+                subprocess.run(["security", "find-generic-password", "-s", "OTHER"], capture_output=True)
+        self.assertEqual([len(Case(name).run().failures) for name in ("test_asks", "test_asks_for_another")], [0, 1])
+
+
 class Installed(unittest.TestCase):
     def test_in_this_process_and_in_a_python_child_that_was_given_a_path_without_it(self):
         self.assertIn(os.path.dirname(no_keychain.STAND_IN), os.environ["PATH"].split(os.pathsep))

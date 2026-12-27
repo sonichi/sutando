@@ -9,6 +9,7 @@ is appended to `argv.log`.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
@@ -112,6 +113,18 @@ def keychain(**items: str):
             yield lambda: [opt(argv, "-s") for argv in asked(store) if argv[0].startswith("find-")]
         finally:
             os.environ["PATH"] = before
+
+
+def rests_on_a_missing_key(name: str):
+    """For a whole test method: it runs with an empty `keychain()` of its own, and must have led to a look for `name`."""
+    def wrap(test):
+        @functools.wraps(test)
+        def run_it(self, *args):
+            with keychain() as names:
+                test(self, *args)
+                self.assertIn(name, names(), "nobody asked the Keychain for it")
+        return run_it
+    return wrap
 
 
 def item(store, account: str, service: str) -> Path:
