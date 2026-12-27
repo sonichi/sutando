@@ -203,17 +203,18 @@ _KEY = r"(?:<KEY>|\[name\]|[A-Z][A-Z0-9_]*)"
 # Sutando's own help lines: the command with a fixed text in the value's place, or in a fixed sentence. Never a pattern
 # that a real value could fit. tests/report-feedback.test.py reads the source for such lines.
 _OWN_HELP = re.compile("|".join((
-    rf"vault set {_KEY} (?:<value>|<the agent's gateway URL>|<the agent's relay token>|…)(?![^\s,.`)])", rf"\(`vault set {_KEY}`\)",
+    rf"vault set {_KEY} <value>(?=`?, then )", rf"vault set {_KEY} <the agent's (?:gateway URL|relay token)>(?=[`)]|\s*$)",
+    rf"`vault set {_KEY} …`", rf"\(`vault set {_KEY}`\)",
     rf"unquoted `vault set(?: {_KEY})?` (?:is REFUSED|\(can't validate\))", "vault set it to the agent's relay token",
     r"vault set the token, then bash src/restart\.sh", r"vault set: (?:missing KEY \(value is read from stdin\)|pass the value on stdin, not argv)")))
 
 
 def _line_to_clean(line: str) -> str:
-    """`line` as the cleaning may read it. Our own help line goes alone: nothing of it goes on in the next lines. A very
-    long one is cut, since the grammar is slow on it; around a command so that no end of the value can be read, and then
-    everything after it goes too."""
+    """`line` as the cleaning may read it. Our own help line goes alone, but for the first half of a command at its end,
+    which the next line may go on with. A very long one is cut, since the grammar is slow on it; around a command so that
+    no end of the value can be read, and then everything after it goes too."""
     if names_the_command(line) and not names_the_command(_OWN_HELP.sub(" ", line)):
-        return VAULT_LINE
+        return VAULT_LINE + ("\nvault" if re.search(r"vault[\W_]*$", vault_set_grammar._seen(line), re.IGNORECASE) else "")
     if len(line) <= LONG_LINE:
         return line
     command = vault_set_grammar._COMMAND.search(vault_set_grammar._seen(line))

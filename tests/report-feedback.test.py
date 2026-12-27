@@ -85,7 +85,18 @@ class TestReportFeedbackRedaction(unittest.TestCase):
                     shown = self.excerpt(f"started\n[made-up-bridge] {line}\n{after}")[0]
                     self.assertTrue(shown.endswith(f"started\n<line removed: vault command>\n{after}".rstrip()), (line, shown))
         self.assertGreaterEqual(checked, 12)
-        for real in ("vault set KEY <zqvalue>", "vault set KEY <value>zq\nzq2", "vault set KEY <zq>\nzq-2x", "vault set KEY zqone <value>\nzq2", "vault set KEY <value> vault set B zq\nzq2 zq3"):
+        for real in ("vault set KEY <zqvalue>", "vault set KEY <value>zq\nzq2", "vault set KEY <zq>\nzq-2x", "vault set KEY zqone <value>\nzq2", "vault set KEY <value>, then vault set B zqone zqtwo\nzq2 zq3"):
+            self.assertNotIn("zq", self.excerpt(f"[a-bridge] {real}\nlast")[0], real)
+
+    def test_a_command_that_begins_at_the_end_of_a_help_line_goes_with_its_value(self):
+        for end in ("vault", "VAULT", "`vault", "vault:", "vault ", "ｖａｕｌｔ"):
+            for after in ("set KEY zqone", "set KEY zqone zqtwo\nzqthree", "set thing zqplain"):
+                text = self.excerpt(f"started\n[a-bridge] fix: vault set KEY <value>, then restart {end}\n{after}")[0]
+                self.assertNotIn("zq", text, (end, after))
+                self.assertIn("started\n<line removed: vault command>", text)
+
+    def test_only_what_stands_behind_the_placeholder_in_our_own_lines_makes_a_help_line(self):
+        for real in ("vault set KEY … zqone\nzqtwo", "vault set KEY …\nzq-2x", "vault set KEY …, zqone\nzqtwo", "vault set KEY <value> zqone\nzqtwo", "vault set KEY <value>\nzq-2x", "`vault set KEY <value>` zqone\nzqtwo", "vault set KEY <value>, zqone\nzqtwo", "vault set KEY <the agent's gateway URL> zqone\nzqtwo"):
             self.assertNotIn("zq", self.excerpt(f"[a-bridge] {real}\nlast")[0], real)
 
     @staticmethod
