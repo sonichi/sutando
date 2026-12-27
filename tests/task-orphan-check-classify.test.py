@@ -898,5 +898,42 @@ class TestInboxAge(ClassifyBase):
         self.assertEqual((self.one()["age_s"], self.one()["age_from"]), (12, "local_time"))
 
 
+class TestHalfDone(unittest.TestCase):
+    """A task whose turn was cut off carries the warning; its verdict is what it was."""
+
+    def rows(self, ws: Path) -> dict:
+        done = subprocess.run([sys.executable, str(SCRIPT), "--workspace", str(ws), "--now", str(NOW)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return {r["id"]: r for r in json.loads(done.stdout)["tasks"]}
+
+    def test_the_warning_goes_with_each_open_task_that_may_be_half_done_and_changes_no_verdict(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import half_done
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            for d in ("tasks", "results", "state"):
+                (ws / d).mkdir()
+            queued = {"task-cut": 10, "task-running": 10, "task-broken": 10, "task-old": 900, "task-clean": 10, "task-answered": 10}
+            for name, ago in queued.items():
+                (ws / "tasks" / f"{name}.txt").write_text(chat_task_text(name, NOW - ago))
+            (ws / "results" / "task-answered.txt").write_text("done")
+            before = {t: (r["verdict"], r["reason"]) for t, r in self.rows(ws).items()}
+            keep = [sys.executable, str(REPO / "src" / "half_done.py"), "--workspace", str(ws)]
+            subprocess.run([*keep, "begin", "--", "task-running.txt"], check=True)
+            subprocess.run([*keep, "cut", "--", "task-cut.txt", "task-old.txt"], check=True)
+            for name in ("task-broken", "task-answered"):
+                (ws / "state" / half_done.FOLDER / f"{name}.json").write_text("{half a rec")
+            rows = self.rows(ws)
+        self.assertEqual({t: (r["verdict"], r["reason"]) for t, r in rows.items()}, before)
+        self.assertEqual({t: r["half_done"] for t, r in rows.items() if "half_done" in r},
+                         {t: half_done.line([f"{t}.txt"]) for t in ("task-cut", "task-running", "task-broken", "task-old")})
+
+    def test_when_it_cannot_be_told_the_warning_is_there(self):
+        mod = _load()
+        with unittest.mock.patch.object(mod.half_done, "which", side_effect=RuntimeError("x")):
+            self.assertIn("cut off in the middle", mod.half_done_line(Path("task-1.txt"), Path("/nowhere")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

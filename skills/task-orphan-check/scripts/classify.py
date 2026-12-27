@@ -85,6 +85,10 @@ requeue does not make a task look fresh. status-ack's deadline
 (`status_ack_policy.intake_at`) stays on the sender's `timestamp:` on purpose: it
 measures how long the sender has waited, not this inbox.
 
+A row of a task that stays open and is not a worker's also has `half_done` when a
+turn on it was cut off in the middle (src/half_done.py): the sentence to follow
+before working on it. It changes no verdict.
+
 Usage:
   python3 skills/task-orphan-check/scripts/classify.py [--workspace DIR] [--now EPOCH]
 Prints one JSON object: {"workspace", "tasks": [...], "counts": {...}}.
@@ -108,6 +112,7 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 import core_limit_hold  # noqa: E402
+import half_done  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 from result_markers import neutralize_markers  # noqa: E402
 
@@ -390,6 +395,16 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
     return row
 
 
+def half_done_line(path: Path, workspace: Path) -> str:
+    """The warning for a task that may be half done, or ''. A turn on record as under way counts too: whoever ran it is
+    gone when this pass runs. When it can't be told, the warning."""
+    try:
+        cut = bool(half_done.which(workspace, [path.name], by=None))
+    except Exception:  # noqa: BLE001 - rather a warning too many than work done twice
+        cut = True
+    return half_done.line([path.name]) if cut else ""
+
+
 def classify_workspace(workspace: Path, now: float | None = None) -> dict:
     now = time.time() if now is None else now
     tasks_dir = workspace / "tasks"
@@ -409,6 +424,8 @@ def classify_workspace(workspace: Path, now: float | None = None) -> dict:
         except OSError as exc:  # unreadable file: conservative, surface it
             row = {"file": path.name, "id": path.stem, "verdict": "orphan",
                    "reason": f"unreadable task file ({exc}); treated as orphan"}
+        if row["verdict"] not in ("done", "worker-held") and (warning := half_done_line(path, workspace)):
+            row["half_done"] = warning
         out["tasks"].append(row)
     counts: dict = {}
     for row in out["tasks"]:
