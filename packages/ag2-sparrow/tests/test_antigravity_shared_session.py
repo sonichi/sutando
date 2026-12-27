@@ -51,6 +51,13 @@ def task_text(tid, body, tier="owner", channel="!a:s.space", user="@alice:s.spac
     return "\n".join(lines + ["task: " + body]) + "\n"
 
 
+def setUpModule():
+    """The key is asked for by name: the stand-in on PATH answers."""
+    asked = mock.patch.object(gk, "SECURITY", "security")
+    asked.start()
+    unittest.addModuleCleanup(asked.stop)
+
+
 class Work:
     def __init__(self, d):
         self.root = Path(d) / "work"

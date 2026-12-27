@@ -78,12 +78,13 @@ class Guard(unittest.TestCase):
         log = self.dir / "started"
         return log.read_text() if log.exists() else ""
 
-    def test_a_change_is_refused_however_it_is_started(self):
+    def test_the_real_one_and_every_change_are_refused_however_they_are_started(self):
         real, add = str(self.real), ["add-generic-password", "-s", "KEY"]
         for start in (lambda: subprocess.run(["security", *add]), lambda: subprocess.run([real, *add]), lambda: subprocess.Popen(["security", *add], env={"PATH": str(self.real.parent)}),
                       lambda: subprocess.run("security delete-generic-password -s KEY", shell=True), lambda: subprocess.run(["sh", "-c", f"x=$({real} add-generic-password -s KEY)"]),
                       lambda: subprocess.run(["security", "-i"], input=b""), lambda: os.system("security delete-generic-password -s KEY"), lambda: os.posix_spawn(real, ["security", *add], {}),
-                      lambda: subprocess.run(["security", "delete-keychain"]), lambda: subprocess.run(["security", *add], env={"PATH": "/nowhere"}),
+                      lambda: subprocess.run(["security", "delete-keychain"]), lambda: subprocess.run([real, "find-generic-password", "-s", "KEY"]),
+                      lambda: subprocess.run(["security", "find-generic-password", "-s", "KEY"]), lambda: subprocess.run(f"echo; {real} find-generic-password -s KEY", shell=True),
                       lambda: subprocess.run([no_keychain.STAND_IN, *add])):
             with self.assertRaises(no_keychain.RealKeychain):
                 start()
@@ -110,6 +111,10 @@ class Guard(unittest.TestCase):
         self.assertEqual(no_keychain.with_stand_in("/own:/bin"), f"/own:/bin:{ours}")
 
     def test_a_stand_in_of_the_tests_own_and_other_programs_run(self):
+        with self.assertRaises(FileNotFoundError):  # none at all: nothing can run
+            subprocess.run(["security", "add-generic-password"], env={"PATH": "/nowhere"})
+        found = subprocess.run([no_keychain.STAND_IN, "find-generic-password", "-s", "KEY"], capture_output=True)
+        self.assertEqual((found.returncode, found.stdout), (44, b""))
         fake_security.install(self.dir / "bin", self.dir / "store")
         env = isolated_child_env(PATH=f"{self.dir}/bin:{os.environ['PATH']}")
         add = ["add-generic-password", "-a", "sutando", "-s", "KEY", "-w", "zq", "-U"]

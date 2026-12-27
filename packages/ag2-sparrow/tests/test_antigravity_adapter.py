@@ -27,6 +27,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
+from _helpers.passwd_home.no_keychain import with_stand_in  # noqa: E402
 
 isolate_os_environ()
 
@@ -43,11 +44,14 @@ _REAL_LOCK_HOME = holder_lock._home
 # Only while this module runs: other modules in the same process (pytest) must see the real lock home.
 def setUpModule():
     holder_lock._home = lambda: LOCK_HOME
+    gemini_key.SECURITY = "security"  # by name: the stand-in on PATH answers
 
 
 def tearDownModule():
     holder_lock._home = _REAL_LOCK_HOME
-from ag2_sparrow.adapters.antigravity import cli, antigravity_connector as gc  # noqa: E402
+    gemini_key.SECURITY = REAL_SECURITY
+from ag2_sparrow.adapters.antigravity import cli, antigravity_connector as gc, gemini_key  # noqa: E402
+REAL_SECURITY = gemini_key.SECURITY
 from ag2_sparrow import card_desk, connector_cards, model_switch  # noqa: E402
 from ag2_sparrow.result_markers import parse_markers, render_skill_prelude  # noqa: E402
 from ag2_sparrow.team_guardrail import AG2SPACE_GUEST_SCOPE, SHARED_TRUST_BOUNDARY, TEAM_GUARDRAIL  # noqa: E402
@@ -2139,7 +2143,7 @@ class InstallVerifyTest(unittest.TestCase):
         (self.work / "results").mkdir()
         self.cwd = t / "cwd"
         self.cwd.mkdir()
-        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.bin})
+        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": with_stand_in("%s:/usr/bin:/bin" % self.bin)})
         self.env.start()
 
     def tearDown(self):

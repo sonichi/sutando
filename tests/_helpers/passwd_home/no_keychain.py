@@ -2,11 +2,11 @@
 
 1. `no_keychain_bin/security`, a stand-in that holds nothing and refuses every change, stands on PATH before the real
    program, for this process and every process it starts, in any language. It never starts the real one.
-2. In Python a start of `security` for anything but a look (`find-…`) raises, by its full path too.
+2. In Python every start of the real program raises, by its full path too, and a change asked of the stand-in.
 
 `tests/_helpers/__init__.py` installs both, so any import from `_helpers` does, and `sitecustomize` beside this file in
 every Python child of a hermetic test. A stand-in of the test's own, first on PATH, runs as before. Not seen: the full
-path of the real program in a script or program that is not Python.
+path of the real program in a script or program that is not Python, or a PATH given to one without the stand-in.
 """
 import os
 import re
@@ -15,7 +15,7 @@ import sys
 
 REAL = "/usr/bin/security"
 STAND_IN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "no_keychain_bin", "security")
-_IN_A_SHELL = re.compile(r"(?:^|[\s;&|(`])([^\s;&|(`]*/)?security\s+(?:-i\b|(?!find-)[a-z]+-[a-z-]*(?:password|keychain|certificate|identity)s?\b)")
+_IN_A_SHELL = re.compile(r"(?:^|[\s;&|(`])((?:[^\s;&|(`]*/)?security)\s+(-[ihpqvl]\b|[a-z]+-[a-z-]+)")
 _allowed = []
 
 
@@ -23,10 +23,11 @@ class RealKeychain(BaseException):
     """Not an Exception: the code under test answers those itself, and the call would go unnoticed."""
 
 
-def _is_refused(program, env):
-    """Whether `program` is the real one, the refusing stand-in or none at all; else it is a stand-in of the test's own."""
-    found = program if os.path.dirname(program) else shutil.which(program, path=(os.environ if env is None else env).get("PATH"))
-    return not found or os.path.realpath(found) in (os.path.realpath(REAL), os.path.realpath(STAND_IN))
+def _found(program, env):
+    """Which program would start: the real one, the refusing stand-in, or None for a test's own or none at all."""
+    path = program if os.path.dirname(program) else shutil.which(program, path=(os.environ if env is None else env).get("PATH"))
+    at = os.path.realpath(path) if path else None
+    return next((p for p in (REAL, STAND_IN) if at == os.path.realpath(p)), None)
 
 
 def _hook(event, args):
@@ -42,15 +43,16 @@ def _hook(event, args):
     words = [os.fsdecode(a) for a in ([argv] if isinstance(argv, (str, bytes)) else argv)]
     name = os.path.basename(program)
     if name == "security":
-        changes = not (len(words) > 1 and words[1].startswith("find-"))
+        calls = [(program, words[1] if len(words) > 1 else "")]
     elif name in ("sh", "bash", "zsh") and "-c" in words[:-1]:
-        changes = _IN_A_SHELL.search(words[words.index("-c") + 1])
-        program = (changes and changes.group(1) or "") + "security"
+        calls = _IN_A_SHELL.findall(words[words.index("-c") + 1])
     else:
         return
-    if changes and not _allowed and _is_refused(program, env):
-        raise RealKeychain("a test would change the real Keychain with `security`: patch the call, or put "
-                           "the stand-in of tests/_helpers/fake_security.py on PATH")
+    for called, verb in calls:
+        found = _found(called, env)
+        if not _allowed and found and (found == REAL or not verb.startswith("find-")):
+            raise RealKeychain(f"a test would run `security {verb}` on the real Keychain: patch the call, or put "
+                               "the stand-in of tests/_helpers/fake_security.py on PATH")
 
 
 def with_stand_in(path):
