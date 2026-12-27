@@ -20,6 +20,7 @@ journaled, rather than refused.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -256,6 +257,8 @@ def open_confined_attachment(path, root) -> int:
     if any(part in ("", ".", "..") for part in components):
         raise ValueError("invalid attachment path")
 
+    if not hasattr(os, "O_DIRECTORY"):
+        raise OSError(errno.ENOTSUP, "attachments cannot be confined to a directory on this system")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_fd = os.open(trusted_root, directory_flags)
     current_fd = root_fd

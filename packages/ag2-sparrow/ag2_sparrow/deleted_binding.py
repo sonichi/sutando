@@ -16,6 +16,7 @@ endings are kept. Stdlib only.
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import time
 from typing import List, Optional
@@ -43,6 +44,8 @@ def _same(path: str, text: str, st: os.stat_result) -> bool:
 
 
 def _append_sidecar(path: str, lines: str) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise OSError(errno.ENOTSUP, "this system cannot keep the retired lines to this user alone")
     fd = os.open(path + RETIRED_SUFFIX, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8", newline="") as fh:
         os.fchmod(fh.fileno(), 0o600)

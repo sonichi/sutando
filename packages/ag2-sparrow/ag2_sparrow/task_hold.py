@@ -7,7 +7,7 @@ only a whole, well-formed marker counts, anything else is not a hold."""
 from __future__ import annotations
 
 import contextlib
-import fcntl
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +16,11 @@ import secrets
 import stat
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - Windows, where file_lock.FLOCK answers the flock call
+    from .file_lock import FLOCK as fcntl
 
 from .delivery_core.contract import Defer
 
@@ -55,10 +60,22 @@ def _valid_since(value) -> bool:
     return since is not None and since <= time.time() + SINCE_SKEW_S
 
 
+_DIR_FDS = hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
+class HoldsUnavailable(OSError):
+    """This system cannot confine a hold to its directory: a caller refuses, it never goes on as if nothing were held."""
+
+    def __init__(self):
+        super().__init__(errno.ENOTSUP, "task holds are not available on this system")
+
+
 def _open_dir(result_dir: Path, create: bool) -> "int | None":
     """An fd on the literal hold dir; None when it does not exist. A symlink or a
     non-directory there raises ValueError: nothing is ever read or written through it."""
     path = Path(result_dir) / HOLD_DIR
+    if create and not _DIR_FDS:
+        raise HoldsUnavailable()  # before the directory is made: an absent one says nothing is held
     if create:
         try:
             os.mkdir(path, 0o700)
@@ -68,6 +85,8 @@ def _open_dir(result_dir: Path, create: bool) -> "int | None":
         st = os.lstat(path)
     except FileNotFoundError:
         return None
+    if not _DIR_FDS:
+        raise HoldsUnavailable()
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{path} is a symlink or not a directory")
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -234,10 +253,12 @@ def _quietly(op, *args, **kwargs) -> None:
 
 
 def read(result_dir: Path, tid: str) -> "dict | None":
-    """{"reason", "since", "token"} for a whole, well-formed marker; None for anything else."""
+    """{"reason", "since", "token"} for a whole, well-formed marker; None for anything else. HoldsUnavailable is raised."""
     try:
         name = _name(tid)
         dfd = _open_dir(result_dir, create=False)
+    except HoldsUnavailable:
+        raise
     except (ValueError, OSError):
         return None
     if dfd is None:
