@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -63,10 +64,74 @@ class TestReportFeedbackRedaction(unittest.TestCase):
     def test_a_vault_command_that_goes_on_in_the_next_lines_takes_them_with_it(self):
         for command in ("vault\nset KEY zqone", "vault set KEY\nzqone zqtwo", "vault set\nKEY zqone", 'vault set KEY "zqone\nzqtwo\nzqthree"', 'vault set KEY {\n"a": "zqone"\n}',
                         "@someone: vault set MY KEY zqone\nzqtwo", "vault set KEY “zqone\nzqtwo"):
-            for below in (0, 37, 38, 39, 45):
+            for below in (0, 37, 38, 39, 45, 150):
                 text, _names = self.excerpt("a line\n" * 3 + command + "\nlast" + "\na line" * below, "another log\nstopped\n")
                 self.assertNotIn("zq", text, (command, below))
                 self.assertIn("another log\nstopped", text, "a log is cut by its own command only")
+
+    def test_a_long_key_leaves_none_of_its_lines_wherever_it_ends(self):
+        key = "vault set KEY -----BEGIN PRIVATE KEY-----\n" + "zqAAAA\n" * 50 + "-----END PRIVATE KEY-----"
+        for below in (0, 5, 20, 28, 33, 37, 39, 60, 140):
+            self.assertNotIn("zq", self.excerpt(f"started\n{key}" + "\na line" * below)[0], below)
+
+    def test_our_own_help_lines_go_alone(self):
+        """Every string of the source that holds the command, as it is written to a log: the 20 lines after it stay."""
+        after = "".join(f"line {n}\n" for n in range(20))
+        checked = 0
+        for text in self.our_lines():
+            for line in text.split("\n"):
+                if report_feedback.names_the_command(line):
+                    checked += 1
+                    shown = self.excerpt(f"started\n[made-up-bridge] {line}\n{after}")[0]
+                    self.assertTrue(shown.endswith(f"started\n<line removed: vault command>\n{after}".rstrip()), (line, shown))
+        self.assertGreaterEqual(checked, 12)
+        for real in ("vault set KEY <zqvalue>", "vault set KEY <value>zq\nzq2", "vault set KEY <zq>\nzq-2x", "vault set KEY zqone <value>\nzq2", "vault set KEY <value> vault set B zq\nzq2 zq3"):
+            self.assertNotIn("zq", self.excerpt(f"[a-bridge] {real}\nlast")[0], real)
+
+    @staticmethod
+    def our_lines():
+        """The strings of the product code that hold the command, with KEY for whatever is filled in. Not the answers that
+        stand in place of a value, which the grammar knows, nor what tells an agent how to answer (chat_secret_filter)."""
+        import ast
+        import subprocess
+        repo = Path(__file__).resolve().parents[1]
+        listed = subprocess.run(["git", "ls-files", "-z", "src", "skills", "packages/ag2-sparrow/ag2_sparrow"], cwd=repo, capture_output=True, text=True, check=True).stdout.split("\0")
+        for name in listed:
+            path = repo / name
+            if ".test." in name or path.name.startswith("test_") or path.name in ("vault_set_grammar.py", "vault_turns.py", "chat_secret_filter.py", "report-feedback.py"):
+                continue
+            if not name.endswith((".py", ".sh")) or not re.search(r"vault[\s\"']+set", source := path.read_text(encoding="utf-8")):
+                continue
+            if name.endswith(".sh"):
+                for line in source.splitlines():
+                    if "vault set" in line and not line.lstrip().startswith("#"):
+                        yield re.sub(r"\$\{?\w+\}?", "KEY", line).replace("\\`", "`").strip().removeprefix("echo ").strip('"')
+            if name.endswith(".py"):
+                tree = ast.parse(source)
+                skip = {id(p) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for p in ast.walk(n) if p is not n}
+                skip |= {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+                for n in ast.walk(tree):
+                    if id(n) in skip:
+                        continue
+                    if isinstance(n, ast.JoinedStr):
+                        text = "".join(p.value if isinstance(p, ast.Constant) else "KEY" for p in n.values)
+                    elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                        text = n.value
+                    else:
+                        continue
+                    if "vault set" in text and not re.search(r"vault set KEY KEY", text):
+                        yield text
+
+    def test_a_very_long_line_is_read_fast_and_hides_no_command(self):
+        import time
+        many = "[" * 200_000
+        for log in (f"{many} vault set KEY zqone", f"{many} vault set KEY zqone {many}\nzqtwo", f"{many} vault\nset KEY zqone", f"vault\nset {many} zqone\nzqtwo", f"vault set KEY zqone{many}\nzqtwo", f'vault set KEY "zqone {many}\nzqtwo"',
+                    "a word " * 1_000 + "vault set KEY zqone\nlast", "a word " * 1_000 + "vault set KEY\nzqone", "vault set KEY " + "zq" * 5_000 + "\nzqtwo", "[File attached: " * 20_000 + "vault set KEY zqone"):
+            began = time.monotonic()
+            self.assertNotIn("zq", self.excerpt(log)[0], log[:40])
+            self.assertLess(time.monotonic() - began, 20, log[:40])
+        text = self.excerpt("started\n" + "a word " * 2_000 + "the end\nstopped")[0]
+        self.assertTrue(text.endswith("a word the end\nstopped") and " … " in text and len(text) < 5_000, len(text))
 
     def test_redacts_slack_app_token(self):
         token = "xapp-" + "1-" + "A" * 12 + "-" + "B" * 12 + "-" + "C" * 20
