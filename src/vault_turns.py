@@ -35,10 +35,13 @@ _DIGITS_READ_OUT = re.compile("[零〇幺一二两兩三四五六七八九]{4,}"
 _NUMERALS = "零〇幺一二两兩三四五六七八九十百千"
 _DIGITS = re.compile(r"\d+(?:[-.,/]\d+)*")
 # A number of three digits with its unit, as in 100元. Speech recognition drops commas, so a word that only begins
-# like a unit (元気, 本来, 分开, 원래) is none, and any other word after a number may follow a value.
-_WITH_UNIT = re.compile(r"\d{3}(?=[块塊円圆圓枚册冊頁页箱杯瓶盒張张]|元(?![気气氣来來旦素々])|人(?![家们們間间生])|[个個](?![人别別性])"
-                        r"|本(?![来來人身当當日物])|分(?![か开開别別享成为為给給])|名(?![字前])|美元|美金|[欧歐]元"
-                        r"|원(?![래하인])|명(?![령함])|장(?![소난])|개(?![인발]))")
+# like a unit (元気, 本来, 分开, 원래) is none; the list of those words cannot be complete.
+_WITH_UNIT = re.compile(r"\d{3}(?=[块塊円圆圓枚册冊頁页箱杯瓶盒]"
+                        r"|[張张](?!先生|小姐|女士|老[师師]|医生|さん|[总總貼贴口开力])|元(?![气気氣來来旦素々])"
+                        r"|人(?![家们們間间生気气事民类類力員员])|[個个](?![人别別性])"
+                        r"|本(?![来來人身当當日物周週月年社店校部次场場地案])|分(?![か开開别別享成为為给給])"
+                        r"|名(?![字前单單义義称稱片古刺札])|美元|美金|[欧歐]元"
+                        r"|원(?![래하인본장])|명(?![령함의단절])|장(?![소난부님기미])|개(?![인발]))")
 # A turn that speaks of a code, of a part of one or of noting it down: no number in it is taken for an ordinary one.
 _OF_A_CODE = re.compile(r"[码碼位桁段密]|数字|數字|(?<!\d)[号號]|[验驗][证證]|認[証證]|认证|暗[証号號]|授[权權]|コード|ナンバー|ピン(?![クチト])"
                         r"|번호|자리|숫자|코드|비번|비밀|인증|핀(?!란드)|(?<![a-z])(?:pin|code|cvv|cvc|otp)(?![a-z])"
