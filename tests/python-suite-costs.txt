@@ -571,6 +571,7 @@
 16 tests/gateway-outage-recovery.test.py
 2 tests/gateway-outbound-characterization.test.py
 1 tests/gateway-outbound-single-entrypoint.test.py
+35 tests/gateway-own-message-sent-once.test.py
 8 tests/gateway-owner-dm-exact-members.test.py
 6 tests/gateway-owner-dm-must-be-private.test.py
 4 tests/gateway-owner-mention.test.py
