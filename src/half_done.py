@@ -12,7 +12,8 @@ task-watch Mod and the Stop hook (check-pending-tasks.sh) call it.
     half_done.py [--workspace DIR] which <task>...   prints those of them that may be half done, one per line
     half_done.py [--workspace DIR] line <task>...    prints the sentence for them, or nothing
 
-A record under way counts for every session but its own, since a task can go to another one when its session dies. One
+A record under way counts for every session but its own, since a task can go to another one when its session dies; that one
+never clears it before the task is closed. One
 that can't be read counts as cut off: rather a warning too many. Exit 1 when a record could not be written.
 """
 from __future__ import annotations
@@ -69,6 +70,7 @@ def _write(workspace: Path, name: str, by: str, cut: bool) -> None:
     if path is None:
         return
     old = _read(path) or {}
+    cut = cut or bool(old) and old.get("by") != by         # taken over from a session that was in the middle of it
     if cut or not old.get("cut"):
         write_status(f"{FOLDER}/{path.name}", {"task": _id(name), "since": old.get("since") or time.time(), "by": by, "cut": cut}, workspace)
 
@@ -88,11 +90,11 @@ def tidy(workspace: Path, now: "float | None" = None) -> None:
             path.unlink(missing_ok=True)
 
 
-def end(workspace: Path, names) -> None:
+def end(workspace: Path, names, by: str) -> None:
     for name in names:
         path = _path(workspace, name)
         rec = _read(path) if path else None
-        if rec and (not rec["cut"] or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
+        if rec and (not rec["cut"] and rec.get("by") == by or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
             path.unlink(missing_ok=True)
 
 
@@ -126,7 +128,7 @@ def main(argv=None) -> int:
                 _write(ws, name, by, a.do == "cut")
             tidy(ws)
         elif a.do == "end":
-            end(ws, a.tasks)
+            end(ws, a.tasks, by)
         elif a.do == "started":
             tidy(ws)
             started(ws, by)

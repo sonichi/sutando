@@ -82,6 +82,24 @@ class HalfDone(unittest.TestCase):
         self.assertEqual(self.which(T, "task-2.txt", seat="w2"), [T], "w2 still works on its own")
         self.assertEqual(self.which(T, seat=""), [T])
 
+    def test_no_session_clears_what_another_left(self):
+        self.do("begin", "--", T, seat="w1")
+        self.do("end", "--", T, seat="w2")
+        self.assertEqual(self.which(seat="w2"), [T], "w2 had nothing of its own to end")
+        self.do("begin", "--", T, seat="w2")            # handed over, since w1 is gone
+        self.do("end", "--", T, seat="w2")
+        self.assertEqual((self.which(seat="w1"), self.which(seat="w2")), ([T], [T]), "still open")
+        self.answer()
+        self.do("end", "--", T, seat="w2")
+        self.assertEqual(self.files(), [])
+
+    def test_a_task_closed_before_the_restart_is_forgotten(self):
+        self.open("task-2.txt")
+        self.do("cut", "--", T, "task-2.txt")
+        self.answer()
+        self.do("started")
+        self.assertEqual((self.which(T, "task-2.txt"), self.files()), (["task-2.txt"], ["task-2.json"]))
+
     def test_a_newer_run_of_the_task_and_a_path_are_the_same_work(self):
         self.do("cut", "--", T)
         self.assertEqual(self.which("task-1~~2.txt", "/in/task-1.txt", "task-11.txt"), ["task-1~~2.txt", "/in/task-1.txt"])

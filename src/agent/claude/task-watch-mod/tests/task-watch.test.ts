@@ -74,7 +74,7 @@ function fakeChild() {
 // tiers: what it prints for a task path, over that; tierFails: it exits non-zero;
 // tierDelay: it answers after that long.
 // hookCallsHang: a host call made while `hook.on` (inside a tool.call hook the person interrupted) never settles.
-function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; kept?: Map<string, boolean> } = {}) {
+function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: string; submitDelays?: number[]; silent?: boolean; dropSubmits?: number; dropReason?: string; dispositions?: Record<string, string | null>; tiers?: Record<string, string>; owner?: boolean; tierFails?: boolean; tierDelay?: number; hookCallsHang?: boolean; worker?: string; nameDelay?: number; screen?: string; monitorDead?: boolean; ws?: string; answer?: string; reason?: string; deadTurns?: boolean; publishOutcomes?: (string | null)[]; kept?: Map<string, boolean>; keeperFails?: boolean } = {}) {
   const clock = fakeClock()
   const submitted: string[] = []
   const attempts: string[] = []
@@ -138,6 +138,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
       }
       if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
         const [what, , ...of] = argv.slice(4)
+        if (opts.keeperFails) return null
         const kept = opts.kept ?? new Map<string, boolean>()
         if (what === 'started') for (const n of kept.keys()) kept.set(n, true)
         if (what === 'which') return `${of.filter((n) => kept.get(n)).join('\n')}\n`
@@ -1117,6 +1118,23 @@ test('what may be half done outlives the process: cut off, or in the middle of a
   mid.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
   await mid.clock.advance(5_000)
   expect(mid.w.midTurn()).toBe(`${midTurnNotice(['task-1.txt'])}\n${CUT}`)
+})
+
+test('the record of a cut is written before the message goes out again', async () => {
+  const h = setup({ reason: 'error', answer: '' })
+  await holdOne(h)
+  let at = -1
+  while (h.submitted.length < 2) {
+    if (at < 0) at = h.runs.some((r) => r[1] === '/repo/src/half_done.py' && r[4] === 'cut') ? h.submitted.length : -1
+    await h.clock.advance(1_000)
+  }
+  expect(at).toBe(1)
+})
+
+test('when the record cannot be asked for, the message still goes out, with the warning', async () => {
+  const h = setup({ silent: true, keeperFails: true })
+  await holdOne(h)
+  expect(h.submitted).toEqual([`TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n${CUT}`])
 })
 
 test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {

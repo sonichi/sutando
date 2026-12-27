@@ -505,11 +505,12 @@ export class TaskWatch {
     if (py && ws && names.length) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, '--', ...names])).catch(() => null)
   }
 
-  /** Which of `names` may be half done by what an earlier process, or another session, left on record. */
+  /** Which of `names` may be half done by what an earlier process, or another session, left on record; all, when it can't be told. */
   private async recall(names: readonly string[]): Promise<void> {
     if (!this.py || !this.ws || !names.length) return
-    const out = await this.host.run([this.py, `${this.repo}/src/half_done.py`, '--workspace', this.ws, 'which', '--', ...names], DISPOSITION_TIMEOUT_MS)
-    for (const n of (out ?? '').split('\n')) if (names.includes(n)) this.half.add(n)
+    const out = await this.host.run([this.py, `${this.repo}/src/half_done.py`, '--workspace', this.ws, 'which', '--', ...names])
+    if (out === null) this.note(`src/half_done.py gave no answer; said to be cut off: ${names.join(' ')}`)
+    for (const n of out === null ? names : out.split('\n')) if (names.includes(n)) this.half.add(n)
   }
 
   /** `text` with the warning for those of its messages that a turn was cut off on. */
