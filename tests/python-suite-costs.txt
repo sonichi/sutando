@@ -16,7 +16,7 @@
 8 tests/account-card-codex-api-key.test.py
 1 tests/account-card-seal-python.test.py
 15 tests/account-card-sign-in-again.test.py
-151 tests/account-card.test.py
+12 tests/account-card.test.py
 16 tests/account-identity-egress.test.py
 1 tests/account-screen-record.test.py
 17 tests/account-signin-labels.test.py
@@ -68,7 +68,9 @@
 25 tests/ag2-sparrow-claude-routine.test.py
 0 tests/ag2-sparrow-cli-wedge-patterns.test.py
 7 tests/ag2-sparrow-cloud-session-contract.test.py
-149 tests/ag2-sparrow-codex-connector.test.py
+46 tests/ag2-sparrow-codex-connector-part2.test.py
+36 tests/ag2-sparrow-codex-connector-part3.test.py
+66 tests/ag2-sparrow-codex-connector.test.py
 108 tests/ag2-sparrow-codex-device-login.test.py
 68 tests/ag2-sparrow-codex-local-connect-part2.test.py
 71 tests/ag2-sparrow-codex-local-connect.test.py
@@ -601,7 +603,7 @@
 68 tests/gateway-relay-result-no-ceiling-part3.test.py
 60 tests/gateway-relay-result-no-ceiling.test.py
 10 tests/gateway-repeated-tasks.test.py
-155 tests/gateway-reply-outlasts-outage.test.py
+23 tests/gateway-reply-outlasts-outage.test.py
 46 tests/gateway-result-files-sent-once.test.py
 6 tests/gateway-result-worker-attribution.test.py
 1 tests/gateway-results-archive-month-folders.test.py
@@ -994,6 +996,7 @@
 0 tests/pending-questions-divider-anchor.test.py
 2 tests/pending-questions-failure-paths.test.py
 1 tests/pending-questions-honest-notify.test.py
+7 tests/pending-questions-lock.test.py
 0 tests/pending-questions-masked-divider-warns.test.py
 0 tests/pending-questions-notify-key.test.py
 1 tests/pending-questions-poll-reuse.test.py
@@ -1617,9 +1620,12 @@
 0 tests/unanswered-tasks-json.test.py
 1 tests/unanswered-tasks.test.py
 1 tests/unreadable-tier-never-substitutes-the-notice.test.py
-100 tests/unsent-message-part2.test.py
-89 tests/unsent-message-part3.test.py
-74 tests/unsent-message.test.py
+33 tests/unsent-message-part2.test.py
+66 tests/unsent-message-part3.test.py
+61 tests/unsent-message-part4.test.py
+21 tests/unsent-message-part5.test.py
+26 tests/unsent-message-part6.test.py
+19 tests/unsent-message.test.py
 1 tests/util-paths-ccd-banner.test.py
 1 tests/util-paths-hosts-resolution.test.py
 0 tests/util-paths-memory-dir.test.py
@@ -1679,7 +1685,8 @@
 12 tests/withheld-review-decision-final.test.py
 6 tests/withheld-review-dm.test.py
 1 tests/withheld-review-intake-owner-bounded.test.py
-101 tests/withheld-review-one-room.test.py
+48 tests/withheld-review-one-room-part2.test.py
+90 tests/withheld-review-one-room.test.py
 1 tests/withheld-review-owner-bound.test.py
 5 tests/withheld-review-room-refusal.test.py
 4 tests/withheld-review-room-upgraded.test.py

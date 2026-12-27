@@ -2199,11 +2199,11 @@ class TestStaleLimitBanner(unittest.TestCase):
         stale, _ = _mod.limit_step(pane, _mod.limit_baseline(_LIVE_BEFORE), "/nonexistent-ws")
         self.assertTrue(stale)
 
-    def _polls(self, panes):
-        """Drive limit_step + compose_state over successive captures, as the loop does."""
+    def _polls(self, panes, every=3.0):
+        """Drive limit_step + compose_state over successive captures `every` seconds apart, as the loop does."""
         baseline, out = None, []
-        for pane in panes:
-            stale, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws")
+        for n, pane in enumerate(panes):
+            stale, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws", now=n * every)
             st = compose_state(pane, "idle", True, limit_stale=stale)
             out.append((st[0], st[3]))
         return out
@@ -2214,6 +2214,101 @@ class TestStaleLimitBanner(unittest.TestCase):
         self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, third]),
                          [("blocked-human", "usage-limit"), ("idle-ready", None),
                           ("blocked-human", "usage-limit")])
+
+    # The next turn's first seconds: its spinner is up and the finished turn above has left the screen.
+    _TAIL = _SURVEY + _WORKER_FOOTER + _LIMIT_BANNER + _BYPASS_FOOTER
+    _JUST_STARTED = "❯ task-b\n✳ Choreographing… (4s)\n" + _TAIL
+
+    def test_a_turn_that_just_started_does_not_bring_the_stale_banner_back(self):
+        """The finished turn that outran the banner scrolls away before the new one has run long enough to count."""
+        self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, self._JUST_STARTED, self._TAIL])[1:],
+                         [("idle-ready", None)] * 3)
+
+    def test_a_turn_that_ran_and_shows_no_finished_row_yet_has_outrun_the_banner(self):
+        """A turn ended, and its reply stood on screen with no finished row."""
+        flying = "❯ task-b\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n" + self._TAIL
+        ended = "⏺ The rest of the push is ready in the worktree.\n  Nothing is committed.\n" + self._TAIL
+        self.assertEqual(self._polls([_LIVE_BEFORE, flying, ended])[1:], [("idle-ready", None)] * 2)
+        refused = "❯ task-b\n  ⎿  You've hit your usage limit\n" + self._TAIL
+        self.assertEqual(self._polls([_LIVE_BEFORE, flying, refused])[2], ("blocked-human", "usage-limit"))
+
+    def test_a_refusal_no_poll_saw_is_blocked_once_nothing_on_screen_shows_a_turn_ran(self):
+        """The refused turn and its rows came and went between two polls: the screen is unknown, not still outrun."""
+        blocked, ready = ("blocked-human", "usage-limit"), ("idle-ready", None)
+        gone = "⏺ An earlier reply.\n" + self._TAIL
+        flying = "❯ task-b\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n" + self._TAIL
+        for ran in (_LIVE_PANE, flying):
+            self.assertEqual(self._polls([_LIVE_BEFORE, ran, gone, gone, gone, gone], every=20.0),
+                             [blocked, ready, ready, ready, ready, blocked])
+        # Turns too short to prove anything do not extend it.
+        self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE] + [self._JUST_STARTED] * 4, every=20.0)[-1], blocked)
+
+    def test_an_unknown_stretch_blocks_once_until_work_is_seen_again(self):
+        """Every change to blocked is one message to the owner: short turns and blank looks add none."""
+        blocked = ("blocked-human", "usage-limit")
+        unknown = ["⏺ An earlier reply.\n" + self._TAIL, self._JUST_STARTED] * 25
+        flying = "❯ task-b\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n" + self._TAIL
+
+        def warnings(panes):
+            out = self._polls(panes)
+            return sum(b == blocked != a for a, b in zip(out, out[1:]))
+        self.assertEqual(warnings([_LIVE_BEFORE, _LIVE_PANE] + unknown), 1)
+        self.assertEqual(warnings([_LIVE_BEFORE, _LIVE_PANE] + unknown + [flying] + unknown), 2)
+
+    def test_the_bound_counts_time_since_work_was_seen_not_looks(self):
+        gone = "⏺ An earlier reply.\n" + self._TAIL
+        for gap, stale in ((59.0, True), (61.0, False), (3600.0, False)):
+            baseline = None
+            for pane, now in ((_LIVE_BEFORE, 0.0), (_LIVE_PANE, 3.0), (gone, 3.0 + gap)):
+                got, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws", now=now)
+            self.assertEqual(got, stale, gap)
+
+    def test_a_banner_stays_outrun_while_the_turn_that_ran_is_on_screen(self):
+        self.assertEqual(self._polls([_LIVE_BEFORE] + [_LIVE_PANE] * 3 + [self._JUST_STARTED], every=3600.0)[1:4],
+                         [("idle-ready", None)] * 3)
+        self.assertEqual(self._polls([_LIVE_BEFORE] + [_LIVE_PANE] * 30 + [self._JUST_STARTED], every=30.0)[1:],
+                         [("idle-ready", None)] * 31)
+
+    def test_a_turn_that_just_started_under_a_standing_banner_is_still_blocked(self):
+        self.assertEqual(self._polls([_LIVE_BEFORE, self._JUST_STARTED])[1], ("blocked-human", "usage-limit"))
+
+    def test_a_refusal_after_the_finished_turn_scrolled_away_is_blocked(self):
+        for done in ("", "✻ Cooked for 2s · done 2:05 PM\n"):
+            refused = "❯ task-b\n  ⎿  You've hit your usage limit\n" + done + self._TAIL
+            stale, baseline = False, None
+            for pane in (_LIVE_BEFORE, _LIVE_PANE, self._JUST_STARTED, refused):
+                stale, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws")
+            self.assertFalse(stale, done)
+            # Its rows gone too, the banner stands until a turn runs again.
+            self.assertFalse(_mod.limit_step(self._TAIL, baseline, "/nonexistent-ws")[0], done)
+
+    def test_a_refusal_with_no_finished_row_below_the_finished_turn_is_blocked(self):
+        """The finished turn is still on screen; the refused one below it never shows a row."""
+        above, refusal = _EARLIER_TURN + _LATER_TURN, "❯ task-b\n  ⎿  You've hit your usage limit\n"
+        blocked, ready = ("blocked-human", "usage-limit"), ("idle-ready", None)
+        for below, want in ((refusal, blocked),
+                            (refusal + "❯ /login\n  ⎿  Login successful\n", ready),
+                            (refusal + "❯ task-c\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n", ready)):
+            panes = [_LIVE_BEFORE, _LIVE_PANE] + [above + below + self._TAIL] * 40
+            self.assertEqual(self._polls(panes)[2:], [want] * 40, below)
+        for quoted in ("❯ check the auth log\n⏺ Bash(tail -1 auth.log)\n  ⎿  Login successful\n",
+                       "❯ the worker printed:\n  ⎿  Login successful\n", "❯ /show-log\n  ⎿  Login successful\n",
+                       "● The CLI printed this line:\n  ⎿  Login successful\n", "  ⎿  Login successful\n"):
+            pane = above + refusal + quoted + self._TAIL
+            self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, pane])[-1], blocked, quoted)
+
+    def test_a_refusal_that_stood_when_the_banner_showed_yields_to_an_accepted_record(self):
+        pane = _EARLIER_TURN + "❯ task-b\n  ⎿  You've hit your usage limit\n" + self._TAIL
+        gate = sys.modules[_mod.limit_step.__module__]
+        for accepted in (True, False):
+            with unittest.mock.patch.object(gate, "provider_allows_now", return_value=accepted):
+                _, baseline = _mod.limit_step(pane, None, "/nonexistent-ws")
+                self.assertEqual(_mod.limit_step(pane, baseline, "/nonexistent-ws")[0], accepted)
+
+    def test_a_new_banner_after_the_finished_turn_scrolled_away_is_blocked(self):
+        self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, self._JUST_STARTED,
+                                      self._TAIL.replace("Oct 13", "Oct 20")])[-1],
+                         ("blocked-human", "usage-limit"))
 
     def test_a_new_banner_after_the_stale_verdict_turns_it_off(self):
         third = _LIVE_PANE.replace("Oct 13", "Oct 20")

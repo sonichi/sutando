@@ -2,10 +2,14 @@
 """Which tasks the task-watch Mod may name to a running turn: the human owner's, and their schedules' runs.
 
     python3 src/task_watch_owner.py --workspace DIR -- <task file>...
+    python3 src/task_watch_owner.py --workspace DIR --which -- <task file>
 
 Prints one line per path, in order: `owner`, or an empty line for any other task, an unreadable or
 oversized file, or a header that cannot be trusted. Every task still reaches the session at its turn's
 end; this only decides which may interrupt a turn in progress, so anything in doubt answers no.
+
+With `--which` it prints one message in words for the owner, `your message from 9:05 AM in "Kitchen"`: `your` only for
+what the owner wrote (is_human_owner), else `a message`; time and room only when the file has them.
 
 `owner` is either the human owner's own message from a person's channel (is_human_owner), or an s.space
 schedule's run at owner tier (is_owner_schedule_run). The platform writes a run as a bridge event
@@ -17,7 +21,9 @@ any other agent, is not named.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -79,14 +85,45 @@ def _verdict(path: Path, workspace: Path) -> str:
         return ""
 
 
+def _clean(name: str) -> str:
+    """A room's name is anybody's words: one short line, without what a result marker is made of."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\[\]\"]", " ", name).split())[:60]
+
+
+def which(path: Path, workspace: Path, now: "datetime | None" = None) -> str:
+    """The message of this task in words, "a message" when its file can't be read. A pool worker's inbox holds only a
+    mark under the task's name; the task itself lies in the shared folder."""
+    for at in (path, workspace / "tasks" / path.name):
+        try:
+            text = at.read_text(encoding="utf-8", errors="replace") if at.stat().st_size <= MAX_BYTES else ""
+        except OSError:
+            continue
+        headers = attested_task_headers(text, workspace).headers
+        if not headers.get("id"):
+            continue
+        said = "your message" if is_human_owner(text, workspace) else "a message"
+        try:
+            sent = datetime.fromisoformat((headers.get("timestamp") or "").strip().replace("Z", "+00:00")).astimezone()
+            today = sent.date() == (now or datetime.now()).astimezone().date()
+            said += f" from {'' if today else f'{sent:%b} {sent.day}, '}{sent.hour % 12 or 12}:{sent:%M} {'AM' if sent.hour < 12 else 'PM'}"
+        except ValueError:
+            pass
+        room = _clean(headers.get("room_name") or "")
+        if (headers.get("channel_kind") or "").strip() == "dm":
+            return said + " in a direct chat"
+        return said + (f' in "{room}"' if room else "")
+    return "a message"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--workspace", required=True, help="workspace root (its task-hmac key verifies envelopes)")
+    ap.add_argument("--which", action="store_true", help="say in words which message each file is")
     ap.add_argument("paths", nargs="*", help="task files")
     args = ap.parse_args(argv)
     workspace = Path(args.workspace)
     for p in args.paths:
-        print(_verdict(Path(p), workspace))
+        print(which(Path(p), workspace) if args.which else _verdict(Path(p), workspace))
     return 0
 
 

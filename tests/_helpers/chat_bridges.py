@@ -20,7 +20,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import types
 import urllib.request
 from dataclasses import dataclass
@@ -28,21 +27,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from _helpers import fake_security
+from _helpers.temp_cleanup import folder_without
 from _helpers.vault_shapes import MARK
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
 
-
-def without_mark(folder: str) -> Path:
-    """`folder`, or a new one while its random name holds MARK: logs and tasks name it, and the tests look for MARK there."""
-    while MARK in Path(folder).name:
-        os.rmdir(folder)
-        folder = tempfile.mkdtemp(prefix="chat-bridges-")
-    return Path(folder)
-
-
-BOX = without_mark(tempfile.mkdtemp(prefix="chat-bridges-"))
+BOX = Path(folder_without(MARK, "chat-bridges-"))
 WS, STORE = BOX / "ws", BOX / "keychain"
 INDEX = WS / "state" / "secret-vault" / "keys.json"
 SENT: list = []

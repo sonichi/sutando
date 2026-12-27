@@ -8,6 +8,11 @@ produce two notifications for one pending task; it is named under "Known issues 
 issue that closes it. This page is the design as it stands on `main` after #4477, #4585 and #4602;
 the behaviour is pinned by the tests named at the end.
 
+On native Windows, a shell watcher PID cannot establish Windows process identity.
+The Task Watcher badge reports `unknown` and a bound room stays reserved.
+Interactive pane typing declines a lease for the same reason. The journal clears a lock only
+when its native writer is confirmed dead. A busy file or uncertain owner makes it wait.
+
 ## The hosting modes
 
 | mode | who runs the watcher | how tasks reach the agent | when it is used |
@@ -153,6 +158,12 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
+- **A Stop of our own is no person's.** `stop_interrupt.py` (agent-activity) presses Escape for a cancelled
+  task and then types the next announcement itself, which ends the engine's Stop as a person's input does,
+  so the hold above is over in seconds. If that line can't be typed, the hold stays, and the owner is told
+  that the session stopped a cancelled task itself and what is in the way. The Mod knows by a mark for this
+  pane and tmux server, written within 10 seconds of the end of a turn the engine calls `aborted`; one mark
+  is used up by one stopped turn.
 - **A session in which no message starts anything tells its owner.** A failed start is a submit the engine
   refuses, one it takes with no turn after it, one that stays open while the session is idle, and a turn
   started by our message that ends with neither a tool call nor an answer, unless the person stopped it. When starts fail for 10 minutes (at least 5
