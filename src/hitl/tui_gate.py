@@ -208,9 +208,11 @@ def _option_label(option: str, short: str) -> str:
     return text if 0 < len(text) <= OPTION_LABEL_MAX else short
 
 
-def words_do_not_wait(label: str) -> str:
+def words_do_not_wait(yes: str, no: str = "") -> str:
     """Said on a card with one approving button: the monitor presses it before anyone reads the words."""
-    return f"\n\nWords you type with “{label}” don't hold it back: it goes ahead at once."
+    said = f"\n\n“{yes}” runs it at once, even if you type a condition."
+    return (f"{said} If you have a condition, choose “{no}”: that stops this action, and you can write "
+            "what you want instead.") if no else said
 
 
 def _open_terminal() -> Action:
@@ -298,7 +300,7 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
             # 2026-11-24: "No" never matched "No, and tell Claude what to do differently (esc)").
             actions = [Action(id="deny", kind="reject_once", label=_option_label(options[no], "No")),
                        Action(id="allow", kind="allow_once", label=_option_label(options[yes], "Yes"))]
-            message += words_do_not_wait(actions[1].label)
+            message += words_do_not_wait(actions[1].label, actions[0].label)
         else:
             kind, title = "choice", "Agent needs a decision"
             option_for_action = {f"opt{i + 1}": i for i in range(len(options))}
