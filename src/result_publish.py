@@ -45,6 +45,10 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
+The CLI refuses a task's or a proactive result (exit 2, nothing written) that attaches a file which isn't there or which
+the bridge would leave out by its own rule (`policy/egress/attachment.py`), names the file and says where to copy it.
+Where that can't be known here, the body goes out and the bridge decides. `--allow-undeliverable` and `--machine-notice` skip it.
+
 The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
 `STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
 
@@ -65,7 +69,7 @@ __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED"
            "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "EXIT_TASK_CLOSED",
            "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
            "is_task_result", "is_proactive_result", "stage_text",
-           "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
+           "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "refused_files", "retired_path",
            "result_labels_for", "read_stdin", "NoStdin", "main"]
 
 STAGED_SUFFIX = ".tmp"
@@ -297,6 +301,56 @@ def _unrouted_cron_task(path: str | Path) -> str | None:
     if any((headers.get(k) or "").strip() for k in ("channel_id", "chat_id")):
         return None
     return task_id
+
+
+def _task_source(path) -> str:
+    """The `source` of the task `path` answers; "" for any other result, and when its task cannot be read."""
+    protocol, _, archive, wsd = _helpers()
+    task_id = archive.task_id_from_filename(Path(path).name)
+    if task_id is None:
+        return ""
+    try:
+        tasks = _task_home(task_id, wsd.resolve_workspace(migrate=False).resolve())["tasks"]
+        found = archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id)
+        headers = protocol.parse_task_headers(found.read_text(encoding="utf-8")).headers if found else {}
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+    return (headers.get("source") or "").strip().casefold()
+
+
+# The bridges that send by `policy.egress.attachment` alone. Slack also sends from the folder it keeps received files in.
+_CANONICAL_BRIDGES = ("ag2space", "remote-gateway", "discord", "telegram")
+_SLACK_INBOX = "slack-inbox"
+
+
+def refused_files(path: str | Path, text: str) -> "list[tuple[str, str]]":
+    """(file, why) for each attachment of `text` that the bridge delivering `path` would leave out.
+
+    What cannot be known here is let through: a task from a source with rules of its own, and a file the policy
+    keeps for the owner's DM, since only the bridge knows who is in the room when it sends."""
+    files = [a.value for a in _helpers()[1].parse_markers(text).actions if a.kind == "attach"]
+    if not files:
+        return []
+    try:
+        from policy.egress import attachment
+    except ImportError:         # a copy without the engine's policy
+        return []
+    source = _task_source(path)
+    workspace = _helpers()[3].resolve_workspace(migrate=False)
+    # A pool worker's lane sends from its own results folder, the one this result goes to.
+    own = (str(Path(path).parent),) + (() if source in _CANONICAL_BRIDGES else (str(workspace / _SLACK_INBOX),))
+    owner_dm = getattr(attachment, "is_owner_dm_sendable", None)
+    out = []
+    for name in files:
+        outcome, real = attachment.classify_attachment(name, own)
+        if outcome == attachment.ATTACH_EMPTY:
+            out.append(("[file:]", "it names no file"))
+        elif outcome == attachment.ATTACH_MISSING:
+            out.append((real, "there is no such file"))
+        elif outcome == attachment.ATTACH_REFUSED and (not source or source in (*_CANONICAL_BRIDGES, "slack")) \
+                and not (owner_dm and owner_dm(real, workspace)):
+            out.append((real, "it is outside the folders files may be sent from"))
+    return out
 
 
 def _skips_delivery(text: str) -> bool:
@@ -633,6 +687,18 @@ def _main(argv: list[str]) -> int:
                                                 for a in _helpers()[1].parse_markers(text).actions
                                                 if a.kind in ("redirect", "thread")]
         text, title, outcome = "".join(lead) + account.FIXED_LINE, None, None
+    if not (allow or machine) and (is_task_result(path) or is_proactive_result(path)):
+        try:
+            left_out = refused_files(path, text)
+        except Exception as exc:  # noqa: BLE001 - the bridge checks again; a reply never waits on this
+            print(f"result_publish: warning: attachment check not run ({type(exc).__name__})", file=sys.stderr)
+            left_out = []
+        if left_out:
+            print("result_publish: refused, the reader would get this without its file; nothing was published\n"
+                  + "".join(f"  {name}: {why}\n" for name, why in left_out)
+                  + f"Copy the file to {Path(path).parent} and name that copy in the marker, then publish again. "
+                  "A marker that is only being talked about goes in backticks", file=sys.stderr)
+            return 2
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "
