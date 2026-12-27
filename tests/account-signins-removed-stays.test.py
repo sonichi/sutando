@@ -150,10 +150,35 @@ class Cases(one.ClaudeBase):
         self.remove(NEW, names=email_of(GONE))
         self.desktop(self.D, "kept", oauth("copy"), meta=email_of(GONE))
         self.assertEqual([self.start(NO), self.start(RENAMED)], ["waits", "held"])
+        left = cs.import_desktop(self.ws, self.store)["left"][0]
+        self.assertEqual((left["name"], left["kept"]), (RENAMED["emailAddress"], GONE["emailAddress"]))
+        line = acc.not_brought([left])
+        self.assertIn("I didn't bring over the sign-in of alice@married.example: the desktop app kept it under "
+                      "alice@example.com, an address of an account you removed. Nothing was deleted.", line)
+        self.assertNotIn("couldn't tell", line)
+        self.assertIn("I didn't bring over 2 sign-ins: the desktop app kept them under addresses of accounts you removed.",
+                      acc.not_brought([left, left]))
+        both = acc.not_brought([left, {"key": "k", "fp": "f", "name": "b@x.example"}])
+        self.assertIn("the sign-in of alice@married.example", both)
+        self.assertIn("a sign-in the desktop app kept under b@x.example: I couldn't tell whose it is", both)
         # The kept identity names another account id than the profile does: not the one kept, so not the one removed.
         part = {"accountUuid": GONE["accountUuid"], "emailAddress": GONE["emailAddress"]}
         self.assertEqual(cs._under_kept_email(part, UNRELATED, {cs.account_digest(part): 1}), "")
         self.assertEqual(cs._under_kept_email(part, RENAMED, {cs.account_digest(part): 1}), gone.HELD)
+
+    def test_known_limit_a_copy_kept_under_another_saved_account_comes_back_after_the_address_changed(self):
+        """Nothing on record links the two addresses. Removed again, it is known by its ids."""
+        for by, names in ((OLD, GONE), (NEW, email_of(GONE))):
+            with self.subTest(by=by):
+                for path in [*self.ws.joinpath("state").glob("*"), *self.store.glob("*")]:
+                    path.unlink()
+                self.keychain.unlink(missing_ok=True)
+                self.remove(by, names=names)
+                cs._keep(self.ws, cs._index(self.ws), cs.account_digest(UNRELATED), cs._identity(UNRELATED), oauth("b"))
+                self.desktop(self.D, "kept", oauth("copy"), meta=UNRELATED)
+                self.assertEqual([self.start(NO), self.start(RENAMED)], ["waits", "saved"])
+                self.assertTrue(cs.forget(self.ws, self.ws / "no-sign-in", cs.account_digest(RENAMED))[0])
+                self.assertEqual([self.start(NO), self.start(RENAMED)], ["removed", "removed"])
 
     def test_every_part_both_name_must_agree(self):
         """One shared part is not enough: another person on the removed account's email is another account."""

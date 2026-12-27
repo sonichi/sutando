@@ -382,6 +382,14 @@ HELD_NAMED = 3  # a card whose text is over its limit is not drawn, or not poste
 
 def not_brought(copies: list) -> str:
     """The line about desktop copies that were not brought over; "" for none."""
+    moved = [x for x in copies if x.get("kept")]    # the profile named the account: only its old address was removed
+    if moved:
+        x, short = moved[0], lambda n: ac.md_escape(n if len(n) <= 80 else n[:79] + "…")
+        what = (f"the sign-in of {short(masked(x['name']))}: the desktop app kept it under {short(masked(x['kept']))}"
+                if len(moved) == 1 else f"{len(moved)} sign-ins: the desktop app kept them under addresses")
+        said = (f"I didn't bring over {what}{', an address of an account' if len(moved) == 1 else ' of accounts'} you removed. Nothing "
+                f"was deleted. To use {'it' if len(moved) == 1 else 'one'} here, tap \"{ADD_WORDS}\" and sign in to that account.")
+        return " ".join(w for w in (said, not_brought([x for x in copies if not x.get("kept")])) if w)
     if not copies:
         return ""
     names = [n for n in dict.fromkeys(masked(x["name"]) for x in copies) if n]

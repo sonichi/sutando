@@ -159,7 +159,8 @@ Otherwise `import-desktop` compares a copy by the parts when its key is not a re
   Once the profile says whose it is, it is counted in `forgotten`, or added.
 - When asking again changes nothing (the profile refused the token, or named the owner and the removal names only
   part of an account), it is reported with `retry: false`, `held: true`, `fp` and `name`, and the import settles.
-  The core's account card then says once for each such copy that it was not brought over, that nothing was
+  With `kept`, the profile did name the account, and only the address the desktop kept is a removed one's: `name` is
+  the account's address now. The core's account card then says once for each such copy that it was not brought over, that nothing was
   deleted, and that "Add account" brings it back (three addresses at most, then how many more); the card's
   fallback line says it in short. It counts as said only after a card with it was posted
   (`state/claude-signins-desktop-told.json`); until then the import is not marked done. After a crash right after
@@ -175,8 +176,10 @@ Otherwise `import-desktop` compares a copy by the parts when its key is not a re
   that names another organisation on that email. After a removal recorded without parts, also when the profile
   confirms it: the same account under another spelling of its email or a changed one, when the desktop's copy does
   not name the email as it was removed either, since that record is a digest of the email as written. (When it does,
-  the profile's ids with that email are the removed key, and the copy counts as removed.) Never say that a removed
-  account cannot come back.
+  the profile's ids with that email are the removed key, and the copy counts as removed.) After a removal that names
+  an email alone, or one recorded without parts: a copy the desktop kept under a different account that is saved here,
+  once the profile names the removed account under an address it changed to since. Never say that a removed account
+  cannot come back.
 - What the owner is not told: a refused copy beside a working saved account of the name it was kept under settles
   without a word (usually an older copy of that account, but it can be another organisation's); a copy waits for
   as long as the profile gives no usable answer; and another organisation's sign-in that was once saved under the
