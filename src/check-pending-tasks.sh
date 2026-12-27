@@ -355,7 +355,8 @@ elif [ -n "$UNPROCESSED" ]; then
   fi
   # A task that a turn was cut off on may be half done: said before its body, so nothing is done twice.
   # shellcheck disable=SC2086
-  HALF_DONE="$("$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" line -- $UNPROCESSED_NAMES 2>/dev/null)" || HALF_DONE=""
+  HALF_DONE="$("$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" line -- $UNPROCESSED_NAMES 2>/dev/null)" \
+    || HALF_DONE="A turn on one of these may have been cut off in the middle: look at what is already done before you go on, and send or post nothing a second time."
   [ -z "$HALF_DONE" ] || UNPROCESSED="$HALF_DONE
 
 $UNPROCESSED"

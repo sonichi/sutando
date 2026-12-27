@@ -395,6 +395,8 @@ export class TaskWatch {
   private half = new Set<string>()
   // Writes of the same knowledge to disk (src/half_done.py), one after the other: it outlives this process.
   private kept: Promise<unknown> = Promise.resolve()
+  // What the process before this one had under way is on record as cut off (markStarted).
+  private marked = false
   // What midTurn named in the running turn.
   private named: string[] = []
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
@@ -505,10 +507,16 @@ export class TaskWatch {
     if (py && ws && names.length) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, '--', ...names])).catch(() => null)
   }
 
+  /** Once for each process, until it has worked: what this session's last process had under way was cut off. */
+  private async markStarted(py: string, ws: string): Promise<boolean> {
+    return this.marked ||= (await this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, 'started'])) !== null
+  }
+
   /** Which of `names` may be half done by what an earlier process, or another session, left on record; all, when it can't be told. */
   private async recall(names: readonly string[]): Promise<void> {
     if (!this.py || !this.ws || !names.length) return
-    const out = await this.host.run([this.py, `${this.repo}/src/half_done.py`, '--workspace', this.ws, 'which', '--', ...names])
+    const out = await this.markStarted(this.py, this.ws)
+      ? await this.host.run([this.py, `${this.repo}/src/half_done.py`, '--workspace', this.ws, 'which', '--', ...names]) : null
     if (out === null) this.note(`src/half_done.py gave no answer; said to be cut off: ${names.join(' ')}`)
     for (const n of out === null ? names : out.split('\n')) if (names.includes(n)) this.half.add(n)
   }
@@ -1225,7 +1233,7 @@ export class TaskWatch {
     if (!ws) return 'no workspace resolved'
     this.trail = `${ws.replace(/\/+$/, '')}/${TRAIL_FILE}`
     this.py = py
-    if (!this.ws) await this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, 'started'])
+    await this.markStarted(py, ws)
     this.ws = ws
     const raw = await this.host.run([py, `${this.repo}/src/watcher_rearm.py`, 'watch-argv', '--repo', this.repo, '--workspace', ws])
     const argv = (raw ?? '').split('\n').filter((l) => l.length > 0)
