@@ -6,7 +6,7 @@ Run: python3 tests/health-check-vault-push-lag.test.py
 """
 from __future__ import annotations
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -59,7 +59,7 @@ class VaultPushLag(unittest.TestCase):
     def git(self, *args, cwd=None, **env):
         ids = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))}
         subprocess.run(["git", *args], cwd=cwd or self.ws, check=True, capture_output=True,
-                       env={**os.environ, **ids, **env})
+                       env=hermetic_env(**ids, **env))
 
     def commit(self, hours):
         when = f"{int(time.time() - hours * 3600)} +0000"
@@ -359,7 +359,7 @@ class VaultPushLag(unittest.TestCase):
 
     def test_a_ref_that_is_no_commit_is_skipped(self):
         blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.ws, input=b"x",
-                              capture_output=True, check=True).stdout.decode().strip()
+                              env=hermetic_env(), capture_output=True, check=True).stdout.decode().strip()
         self.git("update-ref", "refs/remotes/origin/host/odd/ffffff", blob)
         self.peer("other-host", days=14)
         self.assertIn("nothing new from other-host", self.run_check()["detail"])
@@ -378,9 +378,26 @@ class VaultPushLag(unittest.TestCase):
     def test_a_peer_with_nothing_new_is_named_without_claiming_its_backup_failed(self):
         self.peer("other-host", days=14)
         got = self.run_check()
+        self.assertEqual(got, {"name": "memory-sync", "status": "ok",
+                               "detail": "workspace vault last fetched 0.5h ago; nothing new from other-host in the "
+                                         "vault for 14d (idle, switched off, or its backup stopped)"})
+
+    def test_a_stopped_download_here_is_named_first_and_no_other_computer_is(self):
+        self.peer("other-host", days=14)
+        self.fetched(hours=72)
+        self.assertEqual(self.run_check(), {"name": "memory-sync", "status": "warn",
+                                            "detail": "workspace vault last fetched 72h ago (stale)"})
+        self.commit(hours=48)
+        got = self.run_check()["detail"]
+        self.assertTrue(got.startswith("workspace vault last fetched 72h ago (stale); workspace backup is not"), got)
+        self.assertNotIn("other-host", got)
+
+    def test_a_quiet_computer_is_still_named_beside_a_problem_here(self):
+        self.peer("other-host", days=14)
+        self.commit(hours=48)
+        got = self.run_check()
         self.assertEqual(got["status"], "warn")
-        self.assertEqual(got["detail"], "nothing new from other-host in the vault for 14d "
-                                        "(idle, switched off, or its backup stopped)")
+        self.assertRegex(got["detail"], r"^workspace backup is not reaching .*; nothing new from other-host ")
 
     def test_an_active_or_long_retired_peer_is_not(self):
         self.peer("laptop", days=2)

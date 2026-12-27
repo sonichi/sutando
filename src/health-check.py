@@ -2883,7 +2883,7 @@ VAULT_FETCH_STALE_H = 48
 VAULT_UNPUSHED_WARN_H = 24
 # sync-workspace.sh alerts at the same count by default; it removes the file on a successful push.
 VAULT_REFUSED_WARN_COUNT = 3
-# A peer with nothing new for longer than the upper bound is taken as retired, so it stops warning.
+# A peer with nothing new for longer than the upper bound is taken as retired, so it is no longer named.
 VAULT_PEER_QUIET_DAYS = (7, 30)
 
 
@@ -3021,7 +3021,7 @@ def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
 
 
 def _vault_push_problem() -> "str | None":
-    """What is wrong with backups LEAVING this workspace, or a peer's arriving; None when fine.
+    """What is wrong with backups LEAVING this workspace; None when fine.
 
     Read from local git state only. The caller asks only when the sync is on."""
     git_dir = WORKSPACE_DIR / ".git"
@@ -3049,6 +3049,14 @@ def _vault_push_problem() -> "str | None":
         if age_h > VAULT_UNPUSHED_WARN_H:
             problems.append(f"workspace backup is not reaching the vault: {len(unpushed)} commit(s) unpushed, "
                             f"oldest {age_h / 24:.0f}d ago; run bash scripts/sync-workspace.sh --push-only to see why")
+    return "; ".join(problems) or None
+
+
+def _vault_quiet_peers() -> "list[str]":
+    """Other computers with nothing new in the vault for a while, as this one last downloaded it."""
+    if not (WORKSPACE_DIR / ".git" / "FETCH_HEAD").exists():
+        return []
+    quiet = []
     low, high = VAULT_PEER_QUIET_DAYS
     for line in _vault_git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
                            "refs/remotes/origin/host/") or []:
@@ -3057,9 +3065,9 @@ def _vault_push_problem() -> "str | None":
             continue
         days = (time.time() - int(stamp)) / 86400
         if peer.split("/")[0] != _host_label() and low < days < high:
-            problems.append(f"nothing new from {peer.split('/')[0]} in the vault for {days:.0f}d "
-                            f"(idle, switched off, or its backup stopped)")
-    return "; ".join(problems) or None
+            quiet.append(f"nothing new from {peer.split('/')[0]} in the vault for {days:.0f}d "
+                         f"(idle, switched off, or its backup stopped)")
+    return quiet
 
 
 def check_memory_sync() -> dict:
@@ -3097,8 +3105,6 @@ def check_memory_sync() -> dict:
         # a warn (#2069).
         return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)" + _VAULT_JOB_NOTES[job]}
     problem = _vault_push_problem()
-    if problem:
-        return {"name": name, "status": "warn", "detail": problem}
     # Current model (sync-workspace.sh): the workspace ITSELF is a git repo with
     # the vault as a remote — sync = git fetch/merge/push on the workspace, no
     # separate clone dir. So the freshness signal is the workspace's own
@@ -3110,10 +3116,13 @@ def check_memory_sync() -> dict:
         if ws_git_fetch.exists():
             age_h = (time.time() - ws_git_fetch.stat().st_mtime) / 3600
             if age_h > VAULT_FETCH_STALE_H:
-                return {"name": name, "status": "warn",
-                        "detail": f"workspace vault last fetched {age_h:.0f}h ago (stale)"}
-            return {"name": name, "status": "ok",
-                    "detail": f"workspace vault last fetched {age_h:.1f}h ago"}
+                # No word on other computers: without a download, silence says nothing about them.
+                detail = f"workspace vault last fetched {age_h:.0f}h ago (stale)"
+                return {"name": name, "status": "warn", "detail": "; ".join(filter(None, [detail, problem]))}
+            # A quiet computer cannot be fixed from here, so it is told but never warns.
+            detail = problem or f"workspace vault last fetched {age_h:.1f}h ago"
+            return {"name": name, "status": "warn" if problem else "ok",
+                    "detail": "; ".join([detail, *_vault_quiet_peers()])}
         return {"name": name, "status": "ok", "detail": "workspace git repo, never fetched"}
     # Legacy memory-sync clone dir: PR #764 renamed legacy ~/.sutando-memory-sync/
     # → ~/.sutando/memory-sync/. Check new path first; fall back to legacy
