@@ -88,6 +88,12 @@ def install(bindir, store) -> None:
     program.chmod(0o755)
 
 
+def asked(store) -> list:
+    """What the installed stand-in was asked, one argv each: a test whose assertion rests on its answer checks that too."""
+    log = Path(store) / "argv.log"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
 def item(store, account: str, service: str) -> Path:
     return Path(store) / f"item.{account}.{service}"
 

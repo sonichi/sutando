@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""No test can change the real macOS Keychain: the guard in tests/_helpers refuses the program, and every test file that
-names a module that runs `security` brings the guard in before it imports anything of the project.
+"""The guard in tests/_helpers keeps the real macOS Keychain out of a test, and a test file that names a module that runs
+`security` brings it in before it imports anything of the project. That second check helps against forgetting it. It is no
+proof that every test and every process a test starts is covered: a file that reaches such a module through another one, or
+a test that is not Python, is not found.
 
 Run: python3 tests/no-real-keychain.test.py
 """
@@ -88,6 +90,7 @@ class Guard(unittest.TestCase):
                       lambda: subprocess.run(["security", "-i"], input=b""), lambda: os.system("security delete-generic-password -s KEY"), lambda: os.posix_spawn(real, ["security", *add], {}),
                       lambda: subprocess.run(["security", "delete-keychain"]), lambda: subprocess.run([real, "find-generic-password", "-s", "KEY"]),
                       lambda: subprocess.run(["security", "find-generic-password", "-s", "KEY"]), lambda: subprocess.run(f"echo; {real} find-generic-password -s KEY", shell=True),
+                      lambda: subprocess.run(f"echo; \"{real}\" find-generic-password -s KEY", shell=True), lambda: subprocess.run(f"'{real}' -i", shell=True),
                       lambda: subprocess.run([no_keychain.STAND_IN, *add])):
             with self.assertRaises(no_keychain.RealKeychain):
                 start()
@@ -127,15 +130,25 @@ class Guard(unittest.TestCase):
         self.assertEqual(subprocess.run("echo security review", shell=True, capture_output=True).stdout, b"security review\n")
         self.assertEqual(self.started(), "")
 
-    def test_a_file_that_needs_the_real_one_is_skipped_but_on_a_hosted_mac(self):
-        hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
-        for platform, env in (("darwin", {}), ("linux", hosted), ("darwin", {**hosted, "RUNNER_ENVIRONMENT": "self-hosted"})):
-            with patch.object(sys, "platform", platform), patch.dict(os.environ, {"GITHUB_ACTIONS": "", **env}), self.assertRaises(unittest.SkipTest):
-                no_keychain.this_file_changes_the_keychain_of_a_hosted_mac()
-        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {**hosted, "PATH": no_keychain.with_stand_in(os.environ["PATH"])}), patch.object(no_keychain, "_allowed", []):
-            no_keychain.this_file_changes_the_keychain_of_a_hosted_mac()
-            subprocess.run(["security", "add-generic-password", "-s", "KEY"], check=True)
-        self.assertEqual(self.started(), "add-generic-password -s KEY\n")
+    def test_the_real_one_is_for_one_child_on_a_hosted_mac_and_nothing_after_it(self):
+        script = self.dir / "script.sh"
+        script.write_text("security add-generic-password -s KEY\necho \"[$PYTHONPATH]\"\n")
+        run = ["/bin/sh", str(script)]
+        hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "PATH": no_keychain.with_stand_in(os.environ["PATH"])}
+        for platform, env in (("darwin", {"GITHUB_ACTIONS": ""}), ("linux", hosted), ("darwin", {**hosted, "RUNNER_ENVIRONMENT": "self-hosted"})):
+            with patch.object(sys, "platform", platform), patch.dict(os.environ, env), self.assertRaises(unittest.SkipTest):
+                no_keychain.run_with_the_real_one(run)
+        self.assertEqual(self.started(), "")
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {**hosted, "PYTHONPATH": str(REPO / "tests" / "_helpers" / "passwd_home")}):
+            before = dict(os.environ)
+            done = no_keychain.run_with_the_real_one(run, capture_output=True, text=True)
+            self.assertEqual((done.stdout, self.started()), ("[]\n", "add-generic-password -s KEY\n"), done.stderr)
+            self.assertEqual(dict(os.environ), before, "the test's own process has the stand-in as before")
+            subprocess.run(run, capture_output=True)
+            for start in (lambda: subprocess.run([str(self.real), "add-generic-password"]), lambda: no_keychain.run_with_the_real_one([str(self.real), "add-generic-password"])):
+                with self.assertRaises(no_keychain.RealKeychain):
+                    start()
+        self.assertEqual(self.started(), "add-generic-password -s KEY\n", "and nothing after it reaches the real one")
 
 
 class Installed(unittest.TestCase):
@@ -147,7 +160,7 @@ class Installed(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
 
 
-class EveryTestFile(unittest.TestCase):
+class TestFilesThatNameSuchAModule(unittest.TestCase):
     def test_each_that_names_such_a_module_has_the_guard_first(self):
         names = store_modules()
         self.assertLessEqual({"vault_intercept", "claude_setup_token", "keychain_service", "secret-vault"}, names)
@@ -158,10 +171,11 @@ class EveryTestFile(unittest.TestCase):
     def test_what_counts_as_the_guard(self):
         names = {"vault_intercept", "secret-vault"}
         for good in ("import os\nimport _helpers\nimport vault_intercept\n", "from _helpers.hermetic_env import isolate_os_environ\nfrom vault_intercept import x\n",
-                     "import other\n", "# vault_intercept\nimport other\n", '"""About the vault_intercept module."""\nimport other\n', "import my_vault_intercept_twin\n"):
+                     "import other\n", "# vault_intercept\nimport other\n", '"""About the vault_intercept module."""\nimport other\n', "import my_vault_intercept_twin\n",
+                     "import os\nWHY = 'the vault_intercept module and vault_intercept.py are named here'\n"):
             self.assertIsNone(missing_guard(good, names), good)
         for bad in ("import vault_intercept\n", "import vault_intercept\nimport _helpers\n", "import other\nimport _helpers\nimport vault_intercept\n", "def f():\n    import vault_intercept\n",
-                    "import os\nRUN = 'skills/secret-vault/secret-vault.py'\n", "def f():\n    import _helpers\nimport os\nX = 'vault_intercept.py'\n"):
+                    "import os\nRUN = 'skills/secret-vault/secret-vault.py'\n", "import os\nRUN = 'python3 skills/secret-vault/secret-vault.py list'\n", "import os\nRUN = ['/usr/bin/security', '-h']\n", "def f():\n    import _helpers\nimport os\nX = 'vault_intercept.py'\n"):
             self.assertIsNotNone(missing_guard(bad, names), bad)
 
 
