@@ -607,8 +607,7 @@ def _launch_config_dir() -> Optional[str]:
     repo = _find_repo_root()
     if repo is None:
         return None
-    key = (str(repo), os.environ.get("CLAUDE_CONFIG_DIR"), os.environ.get("SUTANDO_WORKSPACE"),
-           os.environ.get("SUTANDO_TEST_MODE"))
+    key = (str(repo), tuple(sorted(os.environ.items())))  # the resolver reads the environment
     memo = _seat_memo
     if memo is not None and key in memo:
         return memo[key]
