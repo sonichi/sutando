@@ -8,6 +8,8 @@
 
 import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-agent';
 import { frameTaskResult, framedSystem } from './inject-framing.js';
+import { cleanVaultSet, cleanVaultTurns } from './vault-set-clean.js';
+import { renderItems } from './voice-conversation-summary.js';
 import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
 
 /** How a voice task's result reached the user. `injected`: handed to the model, turn never confirmed. */
@@ -321,7 +323,9 @@ export function createSpeechGate(opts: { quietMs?: number; maxHoldMs?: number; n
 
 /** The request a cut-off call sent, joined to the one the user went on to say. */
 export function joinCutOffRequest(earlier: string, later: string): string {
-	return `${later} (the user also said, just before, cut off mid-sentence: "${earlier.replace(/"/g, "'")}"; if that asks for something else, do it too)`;
+	// Cleaned in the order they were said, which the joined text no longer has.
+	const [first, then] = cleanVaultTurns([earlier, later].map((content) => ({ role: 'user', content }))).texts;
+	return `${then} (the user also said, just before, cut off mid-sentence: "${first.replace(/"/g, "'")}"; if that asks for something else, do it too)`;
 }
 
 /** One result on its way to the model. */
@@ -453,13 +457,9 @@ export function createHandoffPacer(deps: {
 	};
 }
 
-/** The last `n` spoken lines of the live conversation, oldest first, as "user: …" / "assistant: …". System lines are left out. */
-export function recentConversationLines(items: ReadonlyArray<{ role?: string; content?: string }>, n: number): string {
-	return items
-		.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim() && !i.content.startsWith('[System:'))
-		.slice(-n)
-		.map((i) => `${i.role}: ${i.content!.replace(/\s+/g, ' ').trim()}`)
-		.join('\n');
+/** The last `n` spoken lines of the live conversation, oldest first, as "user: …" / "assistant: …", cleaned. System lines are left out. */
+export function recentConversationLines(items: ReadonlyArray<{ role: string; content?: string | null }>, n: number): string {
+	return renderItems(items.filter((i) => !i.content?.startsWith('[System:')), n, items);
 }
 
 /** A question waiting for the model to stop speaking is put anyway after this long. */
@@ -710,7 +710,9 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		let possibleRepeatOf: string | undefined;
 		if (this.deps.check) {
 			// A request with a blank in it (which PR? which file?) is not submitted: the user is asked.
-			const verdict = await this.deps.check({ task: String(args.task ?? ''), recentConversation: this.deps.recentConversation?.() ?? '', openTasks: this.openTasks(), answeredTasks: this.recentlyAnswered() }, signal)
+			// The conversation first: what is cleaned out of it is then known for the request.
+			const recentConversation = this.deps.recentConversation?.() ?? '';
+			const verdict = await this.deps.check({ task: cleanVaultSet(String(args.task ?? '')), recentConversation, openTasks: this.openTasks(), answeredTasks: this.recentlyAnswered() }, signal)
 				.catch((): WorkCheck => ({ action: 'submit' }));
 			if (signal?.aborted) return framedSystem(ENDED.not_sent);
 			if (verdict.action === 'submit') lane = verdict.lane;
@@ -734,7 +736,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		const submitted = await this.deps.submit({ ...ownArgs, ...(lane ? { lane } : {}), ...(possibleRepeatOf ? { possible_repeat_of: possibleRepeatOf } : {}) }, origin);
 		const taskId = submitted.taskId;
 		if (submitted.status !== 'pending' || typeof taskId !== 'string') return JSON.stringify(submitted);
-		const replaces = typeof args.replaces === 'string' ? args.replaces.trim() : '';
+		const replaces = typeof args.replaces === 'string' ? cleanVaultSet(args.replaces).trim() : '';
 		if (replaces) this.supersede(taskId, replaces);
 
 		// The model is silent while a NON_BLOCKING call is open, so a separate notice acknowledges it (the

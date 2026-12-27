@@ -162,7 +162,7 @@ export function writeChatTask(taskDescription: string): string {
 	if (submitted instanceof Promise) {
 		submitted.catch(e => console.error(`${ts()} [TaskBridge] chat-task relay submit failed: ${e}`));
 	}
-	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${taskDescription.slice(0, 100)}`);
+	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${cleanVaultSet(taskDescription).slice(0, 100)}`);
 	return taskId;
 }
 
@@ -1211,7 +1211,9 @@ export const workTool: ToolDefinition = {
 			timeout_minutes?: number;
 			dm_on_timeout?: boolean;
 		};
-		// Cleaned once, before any log, table or card keeps it.
+		// Read before the first await, unless the relay agent captured it when the call began.
+		const { origin, turns, recentAtAsk } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
+		// Cleaned once, before any log, table or card keeps it, and after the conversation.
 		const task = cleanVaultSet(said);
 
 		// Redirect pure screen-viewing tasks to inline tools (faster, no round-trip)
@@ -1221,9 +1223,6 @@ export const workTool: ToolDefinition = {
 		if (screenViewOnly.test(task)) {
 			return { status: 'rejected', message: 'Use describe_screen inline tool directly for screen viewing.' };
 		}
-
-		// Read before the first await, unless the relay agent captured it when the call began.
-		const { origin, turns, recentAtAsk } = (args as { [WORK_ORIGIN]?: WorkOrigin })[WORK_ORIGIN] ?? captureWorkOrigin();
 
 		// Fast path: handle known patterns inline for ~3s vs ~15s via file bridge.
 		// Same pattern as conversation-server's tryFastPath.
@@ -1826,7 +1825,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 						// Hold in queue; don't archive. Next poll will try again.
 						continue;
 					}
-					console.log(`${ts()} [TaskBridge] Voice-only result: ${file} (${result.slice(0, 80)})`);
+					console.log(`${ts()} [TaskBridge] Voice-only result: ${file} (${cleanVaultSet(result).slice(0, 80)})`);
 					onResult(result);
 					_deliveredResults.add(file);
 					setTimeout(() => archiveFile(path, 'results', `voice-${Date.now()}`), 10_000);
@@ -1967,7 +1966,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				// allowlisted prefixes.
 				if (!_shouldFallthrough(file)) continue;
 				if (result) {
-					console.log(`${ts()} [TaskBridge] Result ${file}: ${result.slice(0, 100)}`);
+					console.log(`${ts()} [TaskBridge] Result ${file}: ${cleanVaultSet(result).slice(0, 100)}`);
 					// Delivery affinity (owner-hit 2026-07-09 05:04): a task that
 					// arrived via a REMOTE bridge (gateway/discord/telegram/slack —
 					// anything not voice-origin) has its result delivered BY that

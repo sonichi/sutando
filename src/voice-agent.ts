@@ -68,7 +68,8 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { createVoiceTurnLog } from './voice-turn-log.js';
+import { createVoiceTurnLog, heardOtherwise, sessionLog } from './voice-turn-log.js';
+import { cleanVaultSet } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -733,7 +734,7 @@ const mainAgent: MainAgent = {
 				// Capture what Gemini said so next description has real speech context
 				const turns = ctx.getRecentTurns(1) as Array<{ role?: string; content?: string }>;
 				const last = turns.find(t => t?.role === 'assistant');
-				if (last?.content) lastSpokenRef.value = last.content.trim();
+				if (last?.content) lastSpokenRef.value = cleanVaultSet(last.content.trim());
 				console.log(`${ts()} [Recording] speech done — ready for next description`);
 				// If pre-captured desc is waiting, inject immediately
 				const { nextDescRef } = await import('./recording-state.js');
@@ -754,7 +755,7 @@ const mainAgent: MainAgent = {
 			const turns = ctx.getRecentTurns(2) as Array<{ role?: string; content?: string }>;
 			const lastAssistant = turns.filter(t => t?.role === 'assistant').pop();
 			const lastText = (lastAssistant?.content || '').trim();
-			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length} "${lastText.slice(0, 50)}"`);
+			console.log(`${ts()} [Agent] onTurnCompleted: lastAssistant.length=${lastText.length}`);
 			if (lastText.length === 0 || lastText.length >= 80) return;
 			const FAREWELL_START = /^(goodbye|bye\b|farewell|good\s*bye|see you)/i;
 			if (!FAREWELL_START.test(lastText)) return;
@@ -1086,6 +1087,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
@@ -1160,7 +1162,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 					}),
 					divergenceCorrection: VOICE_DIVERGENCE_CORRECTION,
 					onTranscriptionDivergence: (live: string, shadow: string, turnId?: number) => {
-						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): live="${live}" shadow="${shadow}"`);
+						console.log(`${ts()} [ShadowSTT] model heard ≠ said (turn ${turnId ?? '?'}): ${heardOtherwise(session.conversationContext.items, live, shadow)}`);
 					},
 				}
 			: {}),
@@ -1493,7 +1495,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				tm.flush = () => { try { reset(); } catch {} origFlush(); };
 			},
 			onBlocked: (buffered) =>
-				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${buffered.slice(0, 120)}`),
+				console.error(`${ts()} [OutputSanitizer] BLOCKED fabricated directive spoken aloud: ${cleanVaultSet(buffered).slice(0, 120)}`),
 			log: (m) => console.log(`${ts()} ${m}`),
 		});
 	})();
