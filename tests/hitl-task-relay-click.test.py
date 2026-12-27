@@ -690,10 +690,11 @@ class TaskRelayClickTests(unittest.TestCase):
         self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
         tap = self._task(task="Yes", source_message_id="$held", hitl_action={
             "hitl_id": req.id, "expected_revision": req.revision, "action_id": "allow", "guard": req.guard,
-            "answer": "if safe"})
+            "answer": "if safe, and only if " + "it stays in the copy and " * 150 + "THE LAST WORD"})
         self.assertTrue(rgb._take_served_task(tap, set(), []), "queued as a task, not consumed")
         text = next((TMP / "tasks").glob(f"*{tap['id']}*.txt")).read_text()
-        self.assertIn("\ntask: if safe [", text)
+        self.assertIn("\ntask: if safe, and only if it stays", text)
+        self.assertIn("THE LAST WORD [", text, "the whole condition, however long")
         self.assertIn("was not pressed", text)
         self.assertIn("requested_worker: core", text)
         self.assertEqual(self.mgr.get(req.id).status, "pending")

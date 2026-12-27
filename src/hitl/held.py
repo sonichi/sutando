@@ -62,4 +62,4 @@ def line(req: Any) -> str:
         return f"Not run yet. What I found: {held['finding']}\n\nTo run it, {again}."
     if held.get("late"):
         return f"Not run yet: nobody has answered your words so far. Ask in chat, or to run it, {again}."
-    return f"Not run yet: I read your words first. To run it without waiting, {again}."
+    return "Not run yet. Your words are being checked first, and the answer will appear here."

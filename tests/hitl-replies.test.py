@@ -678,7 +678,8 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         before = self.req.revision
         self._tap(answer="if safe")
         self.assertGreater(self.mgr.get(self.req.id).revision, before, "the card is sent again")
-        self.assertEqual(self._shown().count("Not run yet: I read your words first."), 2)
+        self.assertEqual(self._shown().count("Not run yet. Your words are being checked first,"), 2)
+        self.assertNotIn("To run it", self._shown(), "no second Yes is asked for before the finding")
         self._tap(answer="and only once", eid="$t2")
         self.assertEqual(self._shown().count("Not run yet"), 2, "said once on each surface")
         self.assertEqual(self._tap(eid="$t3"), "applied")
@@ -721,7 +722,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
             project_pass(HitlManager(self.mgr.store), lambda p: sent.append(p) or {"ok": True, "event_id": "$card"},
                          "!dm:x", clock=lambda: now)
         drive(at + held.UNREAD_AFTER_S - 1)
-        self.assertIn("I read your words first", sent[-1]["body"])
+        self.assertIn("Your words are being checked first", sent[-1]["body"])
         count = len(sent)
         drive(at + held.UNREAD_AFTER_S)
         self.assertEqual(len(sent), count + 1)
@@ -769,6 +770,26 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap(answer="if safe")
         self.assertEqual(self._tap(eid="$old", revision=shown), "rejected")
         self.assertEqual(self._pressed(), [])
+
+    def test_a_long_condition_reaches_the_agent_whole(self):
+        words = "only if " + "nothing outside the copy is touched and " * 90 + "THE LAST WORD"
+        self.assertEqual(self._tap(answer=words), "held")
+        self.assertTrue(self.h.last_words.startswith(words + " ["))
+        self.assertNotIn("THE LAST WORD", self._shown(), "the card doesn't repeat it")
+
+    def test_after_a_restart_it_still_waits_and_a_plain_yes_runs_it(self):
+        self._tap(answer="if safe")
+        self.mgr = HitlManager(HitlStore(self.mgr.store.root))
+        self.h = HitlReplyHandler(self.mgr, OWNER, workspace=self.mgr.store.root.parents[2], log=lambda *_: None)
+        self.assertEqual(self._pressed(), [])
+        self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_a_plain_yes_is_not_pressed_on_another_prompt(self):
+        self._tap(answer="if safe")
+        self.assertEqual(self._tap(eid="$t2"), "applied")
+        self.PROMPT = self.PROMPT.replace("a dangerous removal", "a push to main")
+        self.assertEqual(self._pressed(), [])
+        self.assertEqual(self._pressed(), [], "nor on the next pass")
 
     def test_words_with_a_yes_after_the_yes_was_taken_do_not_undo_it(self):
         self._tap()
@@ -838,7 +859,7 @@ class WordsWithAYesOnADesktopCard(unittest.TestCase):
                 card = self._card()
                 self.assertEqual(self._tap(card, action, "if safe"), ("held", False))
                 self.assertTrue(self.h.last_words.startswith("if safe ["), "a held tap's words go to an agent")
-                self.assertIn(f"press “{label}” without typing", self.mgr.get(card.id).to_wire()["message"])
+                self.assertIn("Not run yet.", self.mgr.get(card.id).to_wire()["message"])
                 self.assertEqual(self._tap(card, action, eid="$t2"), ("applied", True), "a Yes alone goes ahead")
 
     def test_a_no_with_words_still_goes_through(self):
