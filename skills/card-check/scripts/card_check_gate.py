@@ -46,7 +46,8 @@ _PR_LINK = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", re.I
 _PR_SHORT = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)#(\d+)\b")
 _PR_BARE = re.compile(r"(?<![\w/])#(\d+)\b")
 _LINK = re.compile(r"^https?://\S+$", re.I)
-_NO_ANSWER = re.compile(r"\b(?:did\s+not|didn['’]t|has\s+not|hasn['’]t|never|no)\s+(?:answer|repl|respon)", re.I)
+# The did-not-answer line starts this way; only a lead's card that was read may put it on a card.
+NO_ANSWER_PREFIX = "The lead was asked at "
 END = "Nothing was sent."
 
 
@@ -329,9 +330,10 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
     if state == "words":
         words = " ".join(str(card.get("text") or "").split())
     read_at = parse_time(str((card or {}).get("asked_at") or ""))
-    if read_at is None and _NO_ANSWER.search(str(context or "")):
-        return _held("R16", "M14", "the context says the lead did not answer, but the lead's card was not read, "
-                     "so nothing shows that. Remove that line.")
+    rows = [r.strip().casefold() for r in str(context or "").splitlines()]
+    if read_at is None and any(r.startswith(NO_ANSWER_PREFIX.casefold()) for r in rows):
+        return _held("R16", "M14", f"the context holds a line that starts `{NO_ANSWER_PREFIX}`, which is this check's "
+                     "own line, and the lead's card was not read. Remove that line.")
     asked = max(read_at, stated_at) if read_at and stated_at else read_at or stated_at
     urgent = said.get("urgent", "").lower() in ("1", "true", "yes", "on")
     wait = int(cfg("CARD_CHECK_URGENT_WAIT_MINUTES" if urgent else "CARD_CHECK_WAIT_MINUTES"))
@@ -349,7 +351,7 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
     if read_at is None:
         last = [("L8", "Lead's card not checked.")]
     else:
-        last = [("L2", f"The lead was asked at {shown_time(_local(read_at, cfg))} and did not answer.")]
+        last = [("L2", f"{NO_ANSWER_PREFIX}{shown_time(_local(read_at, cfg))} and did not answer.")]
     if words:
         last.append(("L3", f"The lead's advice, not an answer: {words}"))
     if overnight:

@@ -390,7 +390,8 @@ class Cases(unittest.TestCase):
             for text in (context, f"{context}\nlead-asked: 2026-03-02T17:00:00Z"):
                 d = self.decide(text)
                 self.needs_line(d, UNCHECKED)
-                self.assertNotIn("did not answer", d.text.split("Add exactly")[1])
+                self.assertNotIn(gate.NO_ANSWER_PREFIX, d.text)
+            self.held("M14", self.decide(f"{context}\n{L2}"))
             d = self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
             self.assertEqual(d.rule, "R16")
         night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
@@ -401,11 +402,22 @@ class Cases(unittest.TestCase):
         for io_ in (Stub(lead=None), gate.Readers(),
                     Stub(lead={"question_ref": "q1", "state": "open", "text": ""})):
             self.io = io_
-            for typed in (L2, "the lead didn't answer", "The lead has not answered yet.", "No answer from the lead."):
+            for typed in (L2, f"  {L2.upper()}  ", "the lead was asked at noon and did not answer",
+                          "The lead was asked at 5:00 PM UTC."):
                 d = self.held("M14", self.decide(f"{context}\n{typed}", minutes=30))
                 self.assertEqual((d.rule, d.outcome), ("R16", "refused"))
+                self.assertIn(f"`{gate.NO_ANSWER_PREFIX}`", d.text)
         self.io = Stub(lead="open")
         self.to_owner(self.decide(f"card-kind: wording\n{ASKED}\n{L2}", minutes=30), ["L2"])
+
+    def test_an_ordinary_sentence_with_did_not_answer_is_not_refused(self):
+        context = f"card-kind: wording\n{ASKED}\n{UNCHECKED}"
+        for io_ in (Stub(lead=None), gate.Readers()):
+            self.io = io_
+            for prose in ("The reviewer did not answer the second question, so I left it open.",
+                          "No reply from the test site yet; it never responds on weekends.",
+                          f"As I wrote before: {L2}", "the lead didn't answer"):
+                self.to_owner(self.decide(f"{context}\n{prose}", minutes=30), ["L8"])
 
     def test_an_unchecked_card_that_waited_overnight_still_says_so(self):
         context = f"card-kind: wording\n{ASKED}\nlead-asked: 2026-03-02T23:00:00Z"
