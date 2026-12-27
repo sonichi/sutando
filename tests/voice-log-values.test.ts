@@ -41,7 +41,14 @@ const KNOWN_SAFE: Record<string, readonly string[]> = {
 		// the recorder's own state: files and seconds
 		'JSON.stringify({ ...parsed, files, duration_seconds })', 'result', 'descIntervalMs', 'durationMs', 'MAX_SPEAKING_TIME',
 	],
-//MORE
+	'meeting-dictation.ts': ['(err as Error).message', 'notePath', 'path'],
+	'relay-agent.ts': [
+		'err.message', 'err', 'String(err)', 'String(submitted.status)', 'taskId', 'id', 'name', 'replaces',
+		// a hand-off is labelled with its task id
+		'current?.h.label', 'h.label', 'current.h.label',
+	],
+	'work-request-check.ts': ['opts.what', 'why', 'err.message', 'String(err)', 'verdict.action', 'verdict.of'],
+	'work-request-rules.ts': ['v.action', 'v.of', 'v.lane'],
 };
 
 const LOG_CALL = /^console\.(log|error|warn|info|debug)$|(^|\.)log$/;
