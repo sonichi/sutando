@@ -85,7 +85,7 @@ class Lock(unittest.TestCase):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             with self.subTest(sig):
                 child = self.holder(NEWER)
-                self.assertIn("Another writer is running", self.save(wait=0.3))
+                self.assertIn("another writer may be running", self.save(wait=0.3))
                 child.send_signal(sig)
                 self.assertEqual(child.wait(), -sig)
                 began = time.monotonic()
@@ -139,6 +139,49 @@ class Lock(unittest.TestCase):
         fresh = os.lstat(self.lock).st_ino
         ledger._drop_left_behind(self.lock, seen)
         self.assertEqual(os.lstat(self.lock).st_ino, fresh)
+
+    def test_where_no_write_bit_is_kept_a_save_still_takes_its_folder_away(self):
+        """As on Windows: the folder looks like an older copy's, and is known by its inode."""
+        with mock.patch.object(ledger, "OUR_FOLDER_MODE", 0o755):
+            for _ in range(3):
+                self.assertIsNone(self.save(wait=0.3))
+                self.assertFalse(self.lock.exists())
+
+    def test_a_folder_that_is_not_the_one_it_made_stays(self):
+        def another():
+            self.lock.rename(self.lock.with_name("gone"))
+            self.lock.mkdir()
+        self.assertEqual(ledger.under_lock(self.lock, another), (None, None))
+        self.assertTrue(self.lock.is_dir())
+
+    def test_the_error_says_what_stands_in_the_way(self):
+        hour = 3600
+        for name, age, words in (("a folder", 0, "has been there for 0 minutes"), ("one from the future", -hour, "is dated in the future")):
+            with self.subTest(name):
+                self.lock.mkdir()
+                os.utime(self.lock, (time.time() - age,) * 2)
+                err = self.save(wait=0.2)
+                self.assertIn(words, err)
+                self.assertIn(f"rmdir '{self.lock}'", err)
+                self.lock.rmdir()
+        self.lock.write_text("mine")
+        self.lock.chmod(0o444)
+        os.utime(self.lock, (time.time() - 4 * hour,) * 2)
+        with mock.patch.object(ledger, "LEFT_BEHIND_WAIT_SEC", 0.05):
+            self.assertIn("is no folder", self.save(wait=0.3))
+        self.assertEqual(self.lock.read_text(), "mine")
+
+    def test_a_lock_that_cannot_be_opened_or_made_is_the_usual_error(self):
+        held = Path(f"{self.lock}.held")
+        held.mkdir()
+        err = self.save(wait=0.2)
+        self.assertIn("could not acquire", err)
+        self.assertIn(f"'{held}' can't be opened (IsADirectoryError)", err)
+        held.rmdir()
+        with mock.patch.object(ledger.os, "mkdir", side_effect=PermissionError):
+            self.assertIn(f"'{self.lock}' can't be made (PermissionError)", self.save(wait=0.2))
+        with self.assertRaises(PermissionError):
+            ledger.under_lock(self.lock, mock.Mock(side_effect=PermissionError))    # the write's own error is not the lock's
 
     def test_what_the_write_raises_frees_the_lock(self):
         with self.assertRaises(ZeroDivisionError):
