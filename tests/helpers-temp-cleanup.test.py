@@ -11,6 +11,9 @@ from _helpers import temp_cleanup
 
 TESTS = Path(__file__).resolve().parent
 SHORT = "/tmp" if os.path.isdir("/tmp") else None
+# tempfile draws names from letters too, which can spell a mark a test here looks for; a test that wants one spells it.
+DIGITS = "tempfile._RandomNameSequence.characters = '0123456789'"
+tempfile._RandomNameSequence.characters = "0123456789"
 
 
 class TempCleanup(unittest.TestCase):
@@ -106,7 +109,7 @@ class TempCleanup(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertFalse(os.path.exists(r.stdout.strip()), "it goes too")
         self.assertEqual(self.left("from _helpers.temp_cleanup import folder_without\nd = folder_without('zq', 'box-')\n"
-                                   "assert os.path.dirname(d) == tempfile.gettempdir()"), [])
+                                   "assert os.path.dirname(d) == tempfile.gettempdir()", before=DIGITS), [])
         for mark in ("12", "box", ""):
             with self.assertRaises(ValueError):
                 temp_cleanup.folder_without(mark, "box-")
