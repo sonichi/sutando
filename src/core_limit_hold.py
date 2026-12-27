@@ -166,8 +166,8 @@ def _zone(name: Optional[str]):
 
 
 def parse_reset(text: str, at: float) -> Optional[float]:
-    """The lift time a refusal message states, as epoch seconds, else None. It lies after `at`, or, for a
-    clock time with no date, less than JUST_PASSED_S before it: a screen outlives the reset it names."""
+    """The lift time a refusal message states, as epoch seconds, else None. It lies after `at`, or,
+    where a clock time is named, less than JUST_PASSED_S before it: a screen outlives the reset it names."""
     m = _RESET_EPOCH.search(text)
     if m:
         return float(m.group(1))
@@ -179,13 +179,15 @@ def parse_reset(text: str, at: float) -> Optional[float]:
         base = datetime.fromtimestamp(at, tz) if tz else datetime.fromtimestamp(at)
         when = base.replace(hour=hour, minute=int(minute or 0), second=0, microsecond=0)
         if month:
-            try:
-                when = when.replace(month=_MONTHS.index(month.lower()) + 1, day=int(day))
-            except ValueError:
-                return None
-            if when.timestamp() <= at:
-                when = when.replace(year=when.year + 1)
-        elif at - when.timestamp() >= JUST_PASSED_S:
+            for year in (when.year - 1, when.year, when.year + 1):
+                try:
+                    dated = when.replace(year=year, month=_MONTHS.index(month.lower()) + 1, day=int(day))
+                except ValueError:
+                    continue            # no such month, or no such day that year
+                if at - dated.timestamp() < JUST_PASSED_S:
+                    return dated.timestamp()
+            return None
+        if at - when.timestamp() >= JUST_PASSED_S:
             when += timedelta(days=1)  # an hour off across a DST change; the grace absorbs it
         elif at - (when - timedelta(days=1)).timestamp() < JUST_PASSED_S:
             when -= timedelta(days=1)  # read after midnight: last night's

@@ -463,6 +463,24 @@ class PausedNotice(Base):
         hold = clh.active_hold(self.ws)
         self.assertEqual(hold["notice_surface"], "account-card", "the hold that takes the owner's replies")
 
+    def test_the_monitor_tells_the_same_reset_on_another_account_as_a_new_limit(self):
+        folder = self.ws / "claude"
+        folder.mkdir()
+
+        def sign_in(who):
+            (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+                "accountUuid": f"uuid-{who}", "emailAddress": f"{who}@example.test", "organizationUuid": f"org-{who}"}}))
+        # Past the quiet minutes after an account change, in which the monitor tells nothing yet.
+        with mock.patch.object(clh, "launch_folder", lambda ws, seat=None: str(folder)), \
+                mock.patch.object(clh, "account_change", lambda *a: {}), \
+                mock.patch.object(M, "account_continue_step", lambda *a: (None, None)):
+            for who, cards in (("a", 1), ("a", 1), ("b", 2), ("b", 2)):
+                sign_in(who)
+                self.tick(USAGE_LIMIT)
+                self.assertEqual(len(self.cards), cards, who)
+                self.tick(WORKED)
+                self.assertFalse(self.record().get("since"), "cleared by the screen")
+
     def test_with_chat_escalation_the_monitors_limit_card_is_not_raised_either(self):
         self.tick(USAGE_LIMIT, escalate=True)
         self.tick(USAGE_LIMIT, escalate=True)

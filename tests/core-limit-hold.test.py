@@ -636,6 +636,22 @@ class EdgePaths(unittest.TestCase):
                     self.assertEqual(clh.parse_reset(text % clock, tonight(*now)), want)
         self.assertEqual(clh.parse_reset(text % "12:10am", at(2026, 10, 18, 23, 50)), at(2026, 10, 19, 0, 10))
 
+    def test_a_reset_with_a_date_that_has_just_passed_is_not_next_years(self):
+        def at(*when):
+            return datetime(*when, tzinfo=timezone.utc).timestamp()
+        text = "You've hit your weekly limit · resets %s (UTC)"
+        for says, now, want in (("Dec 30 at 1pm", (2026, 12, 30, 13, 0, 2), (2026, 12, 30, 13)),
+                                ("Dec 30 at 1pm", (2026, 12, 30, 12, 59, 59), (2026, 12, 30, 13)),
+                                ("Dec 30 at 1pm", (2026, 12, 30, 14, 0, 0), (2027, 12, 30, 13)),
+                                ("Dec 31 at 11:50pm", (2027, 1, 1, 0, 20), (2026, 12, 31, 23, 50)),
+                                ("Jan 2 at 9am", (2026, 12, 30, 13), (2027, 1, 2, 9)),
+                                ("Feb 29 at 9am", (2028, 2, 27, 9), (2028, 2, 29, 9)),
+                                ("Feb 29 at 9am", (2028, 2, 29, 9, 30), (2028, 2, 29, 9))):
+            with self.subTest(says=says, now=now):
+                self.assertEqual(clh.parse_reset(text % says, at(*now)), at(*want))
+        for says in ("Feb 30 at 9am", "Feb 29 at 9am"):
+            self.assertIsNone(clh.parse_reset(text % says, at(2028, 3, 1, 9)), "no such day in reach")
+
     def test_record_shapes(self):
         now = 1_800_000_000.0
         self.assertIsNone(clh.record_evidence("not a dict", now))
