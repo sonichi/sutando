@@ -8,6 +8,7 @@ Run: python3 tests/claude-account-identity.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -399,6 +400,10 @@ class _Launched(Workspace):
         patch = mock.patch.object(cfg, "workspace", return_value=self.ws)
         patch.start()
         self.addCleanup(patch.stop)
+        # The launcher resolves the core's folder as this workspace's configured seat.
+        seat = mock.patch.dict(os.environ, seat_env(self.core, self.ws))
+        seat.start()
+        self.addCleanup(seat.stop)
         self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
         self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
         if self.STORED:

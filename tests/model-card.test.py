@@ -26,6 +26,7 @@ Run: python3 tests/model-card.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -42,8 +43,8 @@ from pathlib import Path
 from unittest import mock
 
 # The core's config dir is a scratch one: no test reads a host's settings.
-_CFG = tempfile.TemporaryDirectory()
-os.environ["CLAUDE_CONFIG_DIR"] = _CFG.name
+_CFG, _SEAT_WS = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+os.environ.update(seat_env(_CFG.name, _SEAT_WS.name))
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills" / "model-switch" / "scripts" / "model_card.py"
