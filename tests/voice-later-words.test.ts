@@ -29,6 +29,28 @@ describe('what was removed once', () => {
 		assert.equal(texts(user('vault set TEST_KEY'), agent('Which value?'), user('zq81tw4x'), agent('好的，zq81tw4x已保存'))[3], '好的，[vault: removed, it was given for the vault before]已保存');
 	});
 
+	it('is found when read out in words, and the other way round', () => {
+		for (const [given, said] of [['zq81-Tw4x', 'z q eight one dash T w four x'], ['482137', 'four eight two one three seven'], ['482137', '四八二一三七'],
+			['48213765', '4821、3765'], ['48213765', '「4821」・3765'], ['4821', '4 8 2 1'], ['4821', '48-21']]) {
+			forgetRemoved();
+			assert.match(texts(user(`vault set TEST_KEY ${given}`), agent(`It is ${said}`))[1], /^It is 「?\[vault: removed/, said);
+		}
+		forgetRemoved();
+		assert.doesNotMatch(texts(user('vault set TEST_KEY'), agent('Which value?'), user('zq eight one dash Tw4x'), agent('I stored zq81-Tw4x'))[3], /zq81/);
+	});
+
+	it('four digits count only when they stand together', () => {
+		for (const said of ['at 12:24', 'on 12/24', 'I have 12. 24 are missing', '12, 24'])
+			assert.equal(texts(user('vault set TEST_KEY 1224'), agent(said))[1], said);
+	});
+
+	it('is remembered whoever wrote the command', () => {
+		assert.doesNotMatch(texts(user('volt set'), agent('I run vault set TEST_KEY zq81-Tw4x'), agent('zq81-Tw4x is stored'))[2], /zq81/);
+		forgetRemoved();
+		cleanVaultSet('Please run vault set TEST_KEY zq81-Tw4x');
+		assert.doesNotMatch(cleanVaultSet('Store zq81-Tw4x'), /zq81/);
+	});
+
 	it('is removed from later turns and texts, also when the command has left the conversation', () => {
 		const clean = turnCleaner();
 		clean([user('vault set TEST_KEY zq81-Tw4x')]);
@@ -74,6 +96,6 @@ describe('what was removed once', () => {
 	it('is forgotten by the voice agent after a call and by the phone after its last one', () => {
 		const at = join(import.meta.dirname ?? '.', '..');
 		assert.ok(/conversationLogStore\.drain\(\)\.then\(\(\) => forgetRemoved\(goesOn\)\)/.test(readFileSync(join(at, 'src/voice-agent.ts'), 'utf-8')));
-		assert.ok(/if \(!activeCalls\.size\) forgetRemoved\(\);/.test(readFileSync(join(at, 'skills/phone-conversation/scripts/conversation-server.ts'), 'utf-8')));
+		assert.ok(/\.finally\(\(\) => \{ if \(!activeCalls\.size\) forgetRemoved\(\); \}\)/.test(readFileSync(join(at, 'skills/phone-conversation/scripts/conversation-server.ts'), 'utf-8')));
 	});
 });

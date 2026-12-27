@@ -1,6 +1,6 @@
 /**
- * Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/task_body_guard.py's
- * `clean-vault`, called rather than copied. Only a text that names the command pays for the call; when it
+ * Removes a `vault set KEY VALUE` from a text before it is written, logged or kept: src/vault_turns.py,
+ * called rather than copied. Only a text that names the command pays for the call; when it
  * cannot be made, the whole text is withheld.
  */
 import { execFile, execFileSync } from 'node:child_process';
@@ -53,7 +53,11 @@ const run = (args: string[], input: string) => {
 		throw e;
 	}
 };
-const runCleaner: Cleaner = (text) => run(['task_body_guard.py', 'clean-vault'], text);
+const runCleaner: Cleaner = (text) => {
+	const done = JSON.parse(run(['vault_turns.py', 'text'], text)) as { text: string; removed: Array<[string, boolean]> };
+	done.removed.forEach(([words, everyone]) => remember(words, everyone));
+	return done.text;
+};
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
 const ASCII = /^[\x00-\x7f]*$/;
 /** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
@@ -65,11 +69,21 @@ const removed = new Map<number, Map<string, boolean>>();
 const MOST_REMOVED = 200;
 const KEY = randomBytes(32);
 const mark = (said: string) => createHmac('sha256', KEY).update(said).digest('base64');
+/** A digit said as a word counts as the digit, a sign said as a word as nothing: _DIGIT_OF and _SIGNS of vault_turns.py. */
+const READ_OUT = new Map<string, string>([...'zero one two three four five six seven eight nine'.split(' ').entries(), ...[...'零一二三四五六七八九'].entries()]
+	.map(([n, word]) => [word, String(n)] as [string, string])
+	.concat([['〇', '0'], ['幺', '1'], ['两', '2'], ['兩', '2']], ['underscore', 'dash', 'hyphen', 'dot', 'slash'].map((sign) => [sign, ''])));
 /** A run of letters and digits, or one Chinese, Japanese or Korean character, which have no spaces. */
-const PIECES = /[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]|(?:(?![\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3])[\p{L}\p{N}])+/gu;
-const pieces = (text: string) => [...text.matchAll(PIECES)].map((m) => ({ from: m.index, to: m.index + m[0].length, said: plain(m[0]).toLowerCase() }));
+const PIECES = /(?=[\p{L}\p{N}])[\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3]|(?:(?![\u3001-\u30ff\u3400-\u9fff\uac00-\ud7a3])[\p{L}\p{N}])+/gu;
+const pieces = (text: string) => [...text.matchAll(PIECES)].map((m) => {
+	const said = plain(m[0]).toLowerCase();
+	return { from: m.index, to: m.index + m[0].length, said: READ_OUT.get(said) ?? said };
+});
+/** Four or five digits are found only when they stand together, or all apart by one space or dash: 12:24 is a time. */
+const apart = (said: string, between: Set<string>) => said.length < 6 && /^\d+$/.test(said) && (between.size > 1 || !/^[ -]?$/.test([...between][0] ?? ''));
 function remember(words: string, everyone: boolean): void {
 	const said = pieces(plain(words)).map((p) => p.said).join('');
+	if (!said) return;
 	const same = removed.get(said.length) ?? new Map<string, boolean>();
 	const id = mark(said);
 	same.set(id, everyone || !!same.get(id));
@@ -86,10 +100,15 @@ function withoutRemoved(text: string, theirs: boolean): string {
 	for (let n = 0; n < all.length; n++) {
 		let said = '';
 		let end = -1;
+		let last = n;
+		const between = new Set<string>();
 		for (let k = n; k < all.length && said.length < longest; k++) {
+			if (!all[k].said) { if (k === n) break; continue; }
+			if (k > n) between.add(text.slice(all[last].to, all[k].from));
+			last = k;
 			said += all[k].said;
 			const everyone = removed.get(said.length)?.get(mark(said));
-			if (everyone || (everyone === false && !theirs)) end = k;
+			if ((everyone || (everyone === false && !theirs)) && !apart(said, between)) end = k;
 		}
 		if (end < 0) continue;
 		out += text.slice(done, all[n].from) + REMOVED;

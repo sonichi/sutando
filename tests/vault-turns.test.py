@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -316,6 +317,26 @@ class WorthLookingFor(unittest.TestCase):
     def test_what_may_be_a_request_is_never_hidden_from_the_user_later(self):
         for text in ("check PR5334", "open the calendar", "remind me at 1530", "call 555", "please check 5334"):
             self.assertNotIn(True, self.found("vault set KEY", text).values(), text)
+
+    def test_number_words_count_as_digits_and_sign_words_as_none(self):
+        self.assertEqual(self.found("vault set KEY", "z q eight one dash T w four x"), {"z q eight one dash T w four x": True})
+        self.assertEqual(self.found("vault set KEY", "four eight two one three seven"), {"four eight two one three seven": True})
+        self.assertEqual(self.found("vault set KEY", "四八二一三七"), {"四八二一三七": True})
+        self.assertEqual(self.found("vault set KEY", "four eight two one"), {"four eight two one": False})
+
+    def test_a_command_is_read_whoever_wrote_it(self):
+        self.assertEqual(self.found("volt set KEY zq81tw4x", "> I run vault set KEY zq81tw4x"), {"zq81tw4x": True})
+        self.assertEqual(vault_turns.clean_text("run vault set KEY zq81tw4x")["removed"], [("zq81tw4x", True)])
+        self.assertEqual(vault_turns.clean_text(DENTIST), {"text": DENTIST, "removed": []})
+        done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py"), "text"], input=b"Please run vault set KEY zq81tw4x", capture_output=True)
+        self.assertEqual(json.loads(done.stdout), {"text": vault_turns.clean_vault("Please run vault set KEY zq81tw4x"), "removed": [["zq81tw4x", True]]})
+
+    def test_a_turn_changed_without_a_typed_command_stops_nothing(self):
+        def left_out(text):
+            return text.replace("zq%20one", "[left out]")
+        with mock.patch.object(vault_turns, "clean_vault", left_out), mock.patch.object(vault_turns.grammar, "names_the_command", lambda t: "zq%20one" in t):
+            texts, withheld, _more, _watch, found = vault_turns._clean_and_collect(turns(["see zq%20one", "> ok", DENTIST]))
+        self.assertEqual((texts, withheld, found), (["see [left out]", "ok", DENTIST], [False] * 3, []))
 
     def test_the_name_and_talk_about_the_command_are_not_looked_for(self):
         for said in (["vault set", "TEST_KEY"], ["vault set", "the wifi password"], ["vault set my AWS secret key"], ["what is the vault set command"], ["> I stored zq81tw4x"], ["book the dentist"]):

@@ -47,6 +47,8 @@ _OF_A_CODE = re.compile(r"[码碼位桁段密]|数字|數字|(?<!\d)[号號]|[�
 # What stands before a number that may be an answer: "is" or what marks a topic, or fewer than four letters since the
 # last comma or full stop. A request has said more by then.
 _ANSWERS = re.compile(r"(?:(?:^|[^\w\s])\s*(?:\w\s*){0,3}|[是为為成叫はがも]|から|[은는이가건게요고도])\s*$")
+_DIGIT_OF = {**dict(zip("zero one two three four five six seven eight nine".split(), "0123456789")),
+             **dict(zip("零一二三四五六七八九", "0123456789")), "〇": "0", "幺": "1", "两": "2", "兩": "2"}
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -161,21 +163,35 @@ def _read(text: str) -> "tuple[str, Optional[str]]":
     return cleaned, waiting
 
 
+def _read_out(token: str) -> bool:
+    return token.lower() in _DIGIT_OF or token.lower() in _SIGNS
+
+
+def _talk(tokens: "list[str]", turn: str) -> bool:
+    """A word of a sentence stands in it; a digit or a sign said as a word is none."""
+    return any(_ordinary(t, turn) and not _read_out(t) for t in tokens)
+
+
 def _worth(tokens: "list[str]", formed: bool) -> "Optional[bool]":
     """Whether these words, once removed, are looked for in later turns: None, no: too short or too ordinary to tell
     from talk; True, in everyone's; False, in all but the user's, who may only be asking again. `formed`: the
     command itself said that this is its value."""
-    said = "".join(c for t in tokens for c in t if c.isalnum())
+    said = "".join(_DIGIT_OF.get(t.lower()) or "".join(_DIGIT_OF.get(c, c) for c in t if c.isalnum())
+                   for t in tokens if len(tokens) == 1 or t.lower() not in _SIGNS)
     turn = " ".join(tokens)
     if said.isdigit():
         return None if len(said) < 4 or re.fullmatch(r"(?:19|20)\d\d", said) else formed or len(said) > 5
-    if not any(_ordinary(t, turn) for t in tokens) and (formed or any(_odd(t, turn) or t.isdigit() for t in tokens)):
+    if not _talk(tokens, turn) and (formed or any(_odd(t, turn) or t.isdigit() or _read_out(t) for t in tokens)):
         return True if len(said) > 4 else None
+    # Mostly digits and signs read out, and nothing longer than a piece of a value: "ab eight one dash cd".
+    apart = sum(_read_out(t) or _odd(t, turn) for t in tokens)
+    if len(said) > 4 and 2 * apart >= len(tokens) > 2 and all(len(t) < 4 or _read_out(t) or _odd(t, turn) for t in tokens):
+        return False
     return formed if len(said) >= (6 if grammar._EAST_ASIAN.search(said) else 12) else None
 
 
-# Fillers that a request begins with: they are no talk around a value. And what is, before one ("no, ...", "api key ...").
-_ASKS = frozenset("check find look looking get tell give".split())
+# Fillers that a request begins with, and a digit: they are no talk around a value. And what is, before one ("no, ...", "api key ...").
+_ASKS = frozenset("one check find look looking get tell give".split())
 _BEFORE_IT = (_FILLERS - _ASKS) | grammar._SECRET_WORDS | {"api", "no", "not", "actually", "sorry"}
 
 
@@ -210,8 +226,8 @@ class _Removed:
             self._parts = [] if any(map(_ordinary, tokens)) else [tokens]
         if not formed:
             view = grammar._seen(text)
-            tokens = _tokens(view[list(grammar._COMMAND.finditer(view))[-1].end():])
-            self.turn(tokens, begins=True)
+            typed = [*grammar._COMMAND.finditer(view)]  # none, when something else was taken out of the text
+            self.turn(_tokens(view[typed[-1].end():]) if typed else [], begins=True)
 
     def turn(self, tokens: "list[str]", begins: bool = False) -> None:
         """The words of a withheld turn, or those behind a command: `begins`, so the first may be the value."""
@@ -219,7 +235,7 @@ class _Removed:
         if not core or _only_a_name(core) and not _spelled(core):
             return
         turn = " ".join(core)
-        talk = any(_ordinary(t, turn) for t in core) and not _spelled(core)
+        talk = _talk(core, turn) and not _spelled(core)
         if not (talk and _names_a_secret(core)):  # "my wifi password": a name, no value
             self._add(core)
         if len(core) > 1:
@@ -272,8 +288,10 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
         if then and role == "user":
             waiting, waited, passed, left, ran_out = then, 0, 0, LATER_TURNS, False
             spelled = then == REST and _spelled(_tokens(grammar._seen(text))[-1:])
-        if role == "user" and clean != text:
-            removed.command(text)
+        if clean != text:
+            by = removed if role == "user" else _Removed()  # a value in parts is the user's own
+            by.command(text)
+            removed.found += by.found if by is not removed else []
         elif hide:
             removed.turn(tokens)
         cleaned.append(WITHHELD if hide else clean)
@@ -281,8 +299,19 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
     return cleaned, withheld, waiting is not None and not ran_out, waiting is not None, removed.found
 
 
-if __name__ == "__main__":  # a JSON list of [role, text] in; what _clean_and_collect answers out
+def clean_text(text: str) -> dict:
+    """One text on its own, by the grammar, and what was removed from it as _clean_and_collect says."""
+    cleaned, removed = clean_vault(text), _Removed()
+    if cleaned != text:
+        removed.command(text)
+    return {"text": cleaned, "removed": removed.found}
+
+
+if __name__ == "__main__":  # `text`: a text in, clean_text out. Else a JSON list of [role, text] in; what _clean_and_collect answers out
     import json
     import sys
+    if sys.argv[1:] == ["text"]:
+        print(json.dumps(clean_text(sys.stdin.buffer.read().decode("utf-8", "replace"))))
+        sys.exit()
     done, hidden, more, watch, taken = _clean_and_collect([(role, text) for role, text in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))])
     print(json.dumps({"texts": done, "withheld": hidden, "open": more, "waiting": watch, "removed": taken}))

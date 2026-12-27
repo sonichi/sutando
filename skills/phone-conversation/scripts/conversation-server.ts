@@ -1026,7 +1026,7 @@ function cleanupCall(callSid: string): void {
 	// Close VoiceSession
 	session.voiceSession.close('call_ended').catch(e =>
 		console.error(`${ts()} [Bodhi] close error:`, e)
-	);
+	).finally(() => { if (!activeCalls.size) forgetRemoved(); });
 
 	// Save transcript
 	if (session.transcript.length > 0) {
@@ -1066,7 +1066,6 @@ function cleanupCall(callSid: string): void {
 			// cleanup only mirrors to conversation.log to avoid duplicate phone-table rows.
 		}
 	}
-	if (!activeCalls.size) forgetRemoved();
 	console.log(`${ts()} [Phone] call finalized: ${callSid}`);
 
 	// Observability: per-call metrics → sqlite (data/conversation.sqlite, #603).
