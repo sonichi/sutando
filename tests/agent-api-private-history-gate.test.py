@@ -99,7 +99,7 @@ check("an unparsable client address is 403", h.check_private_history_auth() is F
 h = handler("::1", {})
 check("IPv6 loopback without an Origin is allowed", h.check_private_history_auth() is True and h.sent == [], h.sent)
 
-print("== end to end on /tasks/history ==")
+print("== end to end on /tasks/history and /logs/voice ==")
 server = http.server.HTTPServer(("127.0.0.1", 0), api.Handler)
 server.timeout = 0.5
 PORT = server.server_address[1]
@@ -128,6 +128,20 @@ def req(path, headers=None, method="GET"):
         return resp.status, (json.loads(raw) if raw else None)
     return serve_while(go)
 
+
+log = Path(_WS) / "logs" / "voice-agent.log"
+s, b = req("/logs/voice")
+check("no log yet: 404", (s, b) == (404, {"error": "voice-agent.log not found"}), (s, b))
+log.parent.mkdir()
+log.write_text("".join(f"line {n}\n" for n in range(40)))
+for token, headers, want in (("", {}, 200), ("", {"Origin": "http://localhost:3000"}, 403),
+                             ("", {"Origin": "https://evil.example"}, 403), ("secret", {}, 401),
+                             ("secret", {"Authorization": "Bearer wrong"}, 401),
+                             ("secret", {"Authorization": "Bearer secret"}, 200)):
+    api.API_TOKEN = token
+    s, b = req("/logs/voice", headers)
+    want_body = {"lines": [f"line {n}" for n in range(10, 40)]} if want == 200 else (REFUSED if want == 403 else UNAUTHORIZED)
+    check(f"/logs/voice, token={token!r}, {headers}: {want}", (s, b) == (want, want_body), (s, b))
 
 api.API_TOKEN = ""
 s, b = req("/tasks/history")
