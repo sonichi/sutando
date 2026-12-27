@@ -23,6 +23,11 @@ from ag2_sparrow import (bounded_file_read, connect_common as cm, deleted_bindin
                          gateway_instance, task_hold, team_result_guard)
 from ag2_sparrow.delivery_core.contract import Defer  # noqa: E402
 
+# The core loads its own copy of these two files from src/.
+sys.path.insert(0, str(REPO / "src"))
+import bounded_file_read as src_file_read  # noqa: E402
+from policy.egress import result as src_result_guard  # noqa: E402
+
 TID = "task-1"
 # On a POSIX system, takes away what Windows lacks before anything of ours is imported.
 LIKE_WINDOWS = """
@@ -151,6 +156,8 @@ class HoldsRefuse(Base):
 
 
 class ReadsWithoutNofollow(Base):
+    reader = bounded_file_read
+
     def setUp(self):
         super().setUp()
         for name in ("O_NOFOLLOW", "O_NONBLOCK"):
@@ -161,7 +168,7 @@ class ReadsWithoutNofollow(Base):
         self.file.write_bytes(b"one\r\ntwo\x1athree")
 
     def read(self, path):
-        return bounded_file_read.read_regular_bytes(str(path), follow=False)
+        return self.reader.read_regular_bytes(str(path), follow=False)
 
     def test_the_bytes_come_back_as_they_are(self):
         self.assertEqual(self.read(self.file), (b"one\r\ntwo\x1athree", ""))
@@ -175,7 +182,7 @@ class ReadsWithoutNofollow(Base):
         self.assertEqual(self.read(self.dir / "link"), (None, "a symlink"))
 
     def test_a_reparse_point_is_refused(self):
-        with mock.patch.object(bounded_file_read, "_is_link", return_value=True):
+        with mock.patch.object(self.reader, "_is_link", return_value=True):
             self.assertEqual(self.read(self.file), (None, "a symlink"))
 
     def test_a_file_swapped_between_the_look_and_the_open_is_refused(self):
@@ -185,7 +192,11 @@ class ReadsWithoutNofollow(Base):
         with mock.patch.object(os, "open", lambda path, *a, **k: real(str(other), *a, **k)):
             data, why = self.read(self.file)
         self.assertIsNone(data)
-        self.assertTrue(bounded_file_read.unreadable(why), why)
+        self.assertTrue(self.reader.unreadable(why), why)
+
+
+class SrcReadsWithoutNofollow(ReadsWithoutNofollow):
+    reader = src_file_read
 
 
 class SendingRefuses(Base):
@@ -206,9 +217,11 @@ class SendingRefuses(Base):
     def test_a_file_that_cannot_be_confined_to_its_task_is_not_opened(self):
         (self.dir / "a.txt").write_text("x", encoding="utf-8")
         root = os.path.realpath(self.dir)
-        with without(os, "O_DIRECTORY"), self.assertRaises(OSError) as raised:
-            team_result_guard.open_confined_attachment(os.path.join(root, "a.txt"), root)
-        self.assertEqual(raised.exception.errno, errno.ENOTSUP)
+        for guard in (team_result_guard, src_result_guard):
+            with self.subTest(guard.__name__):
+                with without(os, "O_DIRECTORY"), self.assertRaises(OSError) as raised:
+                    guard.open_confined_attachment(os.path.join(root, "a.txt"), root)
+                self.assertEqual(raised.exception.errno, errno.ENOTSUP)
 
     def test_an_install_key_whose_owner_cannot_be_checked_is_neither_made_nor_used(self):
         with mock.patch.object(gateway_instance, "binding_key_path", return_value=self.dir / "keys" / "binding.key"), \
