@@ -187,6 +187,8 @@ def parse_reset(text: str, at: float) -> Optional[float]:
                 when = when.replace(year=when.year + 1)
         elif at - when.timestamp() >= JUST_PASSED_S:
             when += timedelta(days=1)  # an hour off across a DST change; the grace absorbs it
+        elif at - (when - timedelta(days=1)).timestamp() < JUST_PASSED_S:
+            when -= timedelta(days=1)  # read after midnight: last night's
         return when.timestamp()
     m = _RESET_IN.search(text)
     if m:
