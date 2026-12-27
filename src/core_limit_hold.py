@@ -65,6 +65,7 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
+from file_lock import locked_file  # noqa: E402
 import quota_availability as qa  # noqa: E402
 from claude_account import account_digest, account_fingerprint, oauth_account  # noqa: E402,F401
 
@@ -576,16 +577,84 @@ def _binds(hold: dict, launch_model: Optional[str], launch_account: Optional[str
     return _same_family(hold.get("model"), launch_model) and _same_account(hold.get("account"), launch_account)
 
 
+_RESOLVE_CCD = 'source "$1/src/claude_config_dir.sh" && resolve_claude_config_dir "$1" core-limit-hold'
+
+
+# A stuck helper must not stall a reading: past this the seat is unknown.
+_RESOLVE_TIMEOUT_S = 3.0
+_seat_cache: dict = {}
+
+
 def _launch_config_dir() -> Optional[str]:
-    """The config dir the launcher runs the core in: its export when set, else the resolver it
-    exports from, so a caller the launcher did not start (the watchdog) reads the same seat."""
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        return os.environ["CLAUDE_CONFIG_DIR"]
-    try:
-        from sutando_config import resolve_claude_sutando_config_dir
-        return str(resolve_claude_sutando_config_dir())
-    except Exception:
+    """The config dir the launcher runs the core in, from the launcher's own resolver
+    (src/claude_config_dir.sh): the configured seat over a caller's CLAUDE_CONFIG_DIR, so the
+    watchdog reads the seat it launches. None where the launcher would refuse to start, and
+    where the resolver cannot be run or does not answer in time (unknown, never the caller's)."""
+    from sutando_config import _find_repo_root
+    repo = _find_repo_root()
+    if repo is None:
         return None
+    key = _seat_inputs(repo)
+    if key is not None and key in _seat_cache:
+        return _seat_cache[key]
+    seat, answered = _resolve_seat(repo)
+    if key is not None and answered:
+        if len(_seat_cache) >= 32:
+            _seat_cache.clear()
+        _seat_cache[key] = seat
+    return seat
+
+
+def _seat_inputs(repo) -> Optional[tuple]:
+    """Everything the resolver's answer depends on: the environment, and the files it reads as
+    they stand now. None when they cannot be named, so the answer is not kept."""
+    import sutando_config as sc
+    root = Path(repo)
+    files = [root / "sutando.config.json", root / "sutando.config.local.json",
+             root / "scripts" / "sutando-config.sh", root / "src" / "claude_config_dir.sh"]
+    try:
+        repo_cfg = sc._expand_vars(sc._deep_merge(sc._load_json(files[0]), sc._load_json(files[1])), root)
+        files.append(sc._workspace_layer_path(repo_cfg, root))
+    except Exception:  # noqa: BLE001 - an unreadable config is resolved afresh each time
+        return None
+
+    def stamp(path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (str(root), tuple(sorted(os.environ.items())), tuple((str(f), stamp(f)) for f in files))
+
+
+def _resolve_seat(repo) -> tuple:
+    """(seat, whether the resolver answered): one that could not run, timed out, failed or was killed did not."""
+    import signal
+    import subprocess
+    try:
+        proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    try:
+        out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1)
+        return None, False
+    except (OSError, subprocess.SubprocessError):
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return None, False
+    # Command substitution drops trailing newlines only; a seat name may end in spaces.
+    seat = (out or "").rstrip("\n")
+    # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success; any
+    # other exit, or a signal, is no answer, so it is never kept.
+    answered = proc.returncode in (0, 2)
+    return (seat if answered and seat else None), answered
 
 
 def launch_config_dir() -> Optional[str]:
@@ -1267,15 +1336,10 @@ SWITCH_FILE = "core-signin-switches.json"
 SWITCH_FRESH_S = 30 * 60.0
 
 
-@contextlib.contextmanager
 def _state_lock(workspace: Path, name: str):
-    """Exclusive lock for a read-then-write of state record `name` across processes."""
-    import fcntl
-    lock = Path(workspace) / "state" / f".{name}.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "a+b") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        yield
+    """Exclusive lock for a read-then-write of state record `name` across processes. The worker pool's
+    account move takes the same lock for a seat's SEAT_CONTINUE_FILE (`_seat_lock`)."""
+    return locked_file(Path(workspace) / "state" / f".{name}.lock", create_mode=0o666)
 
 
 # In the switch record: when a record that was there and could not be read was written anew. A folder

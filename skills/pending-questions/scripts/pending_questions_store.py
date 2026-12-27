@@ -429,7 +429,7 @@ def stale_marks(cells: dict) -> list:
 
 
 class RoomDbStore:
-    """`lock` is a host-local mkdir lock every status transition of this database
+    """`lock` is a host-local lock every status transition of this database
     takes. `host` is this host's label: rows carry their origin host, and a host
     reads only its own (None: a single-host store, every row is its own). `link`
     is the database's page in the room, when the adapter knows it."""

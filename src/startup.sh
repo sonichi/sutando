@@ -56,6 +56,14 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
+# Windows starts through src/startup.ps1 unless the host opted in to these launchers.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)
+  if [ "$(bash "$REPO/scripts/sutando-config.sh" launch-route)" != posix ]; then
+    echo "✗ this host uses the powershell launch route - run: pwsh -File src/startup.ps1 (or set launch.windows_route to posix)" >&2
+    exit 1
+  fi ;;
+esac
+
 # Must run after the PY-validity abort but before ANY workspace-derived write:
 # a write below on a broken link materializes an unhealable real dir.
 _wl_out="$("$PY" "$REPO/src/workspace_layout.py" --ensure)" || {

@@ -27,7 +27,7 @@ from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
 gb, _READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 from _helpers import proactive_lane as pl  # noqa: E402
-from ag2_sparrow import outbox  # noqa: E402
+from ag2_sparrow import outbox, result_ready  # noqa: E402
 
 provider = sys.modules["ag2_sparrow.delivery_core.provider_ag2space"]
 ssl = importlib.import_module("ssl")
@@ -62,7 +62,11 @@ class OwnMessage(unittest.TestCase):
         for p in (mock.patch.object(gb, "LOST_REPLIES_FILE", lost),
                   mock.patch.object(gb, "_empty_is_lost", lambda: True),
                   mock.patch("time.time", lambda: self.now),
-                  mock.patch.object(gb, "_verified_connection", lambda: (pl.AGENT, self.owner))):
+                  mock.patch.object(gb, "_verified_connection", lambda: (pl.AGENT, self.owner)),
+                  # Nothing here reads these, and tens of thousands of passes each pay for them.
+                  mock.patch.object(gb.agent_identity, "LANE_SUPPORTED", False),
+                  mock.patch.object(result_ready, "_sleep", lambda _s: None),
+                  mock.patch("os.fsync", lambda _fd: None)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -90,11 +94,13 @@ class OwnMessage(unittest.TestCase):
         path = self.lane.write(NAME, body + "\n")
         gb.os.utime(path, (self.now, self.now))
 
-    def drain(self, seconds, step=5):
+    def drain(self, seconds, step=5, long=300):
         self.lane.backend().clock = lambda: self.now
-        for _ in range(int(seconds / step)):
+        end = self.now + int(seconds / step) * step
+        fine = self.now + 600           # past the five minutes a repeat is allowed, a long wait takes long steps
+        while self.now < end:
             self.lane.drain()
-            self.now += step
+            self.now += step if self.now < fine else max(step, min(long, end - self.now))
 
     def restart(self):
         for claim in self.lane.results.glob("proactive-*.sending.*"):
@@ -226,7 +232,7 @@ class OwnMessage(unittest.TestCase):
                     self.setUp()
                     self.script(*["offline"] * offline, *[said] * 99)
                     self.write()
-                    self.drain(12 * 3600, 20)
+                    self.drain(12 * 3600, 20, long=60)      # the 45th send needs short steps
                     self.ends(sends, reason)
 
     def test_a_restart_between_the_second_and_the_third_send(self):
@@ -341,7 +347,8 @@ class OwnMessage(unittest.TestCase):
                     self.drain(5)
                 mode[0] = "offline"
                 while self.now < sent[0] + back:
-                    self.drain(5)
+                    step = 5 if self.now < sent[0] + 600 else 60
+                    self.drain(step, step)
                 if restart:
                     self.restart()
                 if back > 300:
@@ -590,9 +597,11 @@ class OwnMessage(unittest.TestCase):
                 self.setUp()
                 self.answers = answers
                 self.write()
-                for _ in range(26 * 60):
-                    with contextlib.suppress(urllib.error.HTTPError):
-                        self.drain(60, 60)
+                end = self.now + 26 * 3600
+                for _ in range(26 * 60):        # a refused sign-in raises, and that pass takes no time
+                    if end - self.now >= 300:
+                        with contextlib.suppress(urllib.error.HTTPError):
+                            self.drain(end - self.now, 300)
                 self.assertEqual(self.lane.where("proactive-1"), "undelivered")
                 self.assertIn(len(self.lane.posts), (sends or len(self.lane.posts),))
                 self.assertRegex(self.told(), r"I couldn't get one of my messages, .*, through to the server, so it "

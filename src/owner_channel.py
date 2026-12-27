@@ -58,6 +58,8 @@ def worker_liveness(workspace: Path, worker_id: str) -> str:
     A sentinel is written once at watcher startup, so its absence cannot
     distinguish "no watcher" from "a live watcher whose file is gone".
     """
+    if os.name == "nt":
+        return UNKNOWN  # A shell sentinel need not contain a native process id.
     state = Path(workspace) / "state"
     # glob swallows a permission error and yields nothing, so an unreadable
     # state dir arrives here as "no sentinels" — already UNKNOWN, not dead.

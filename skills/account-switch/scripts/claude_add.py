@@ -181,6 +181,8 @@ def begin(ws: Path, cdir: Path, *, popen=subprocess.Popen, environ=None, log=lam
     `renew`: a Sign in again, whose sign-in `give` puts in the core's folder."""
     import secrets
     from ag2_sparrow import card_seal
+    if not handoff.available():
+        raise Refused(NOT_STARTED % handoff.NOT_HERE)
     with _lock(ws):
         d, staging = paths(ws)
         if signins.busy(ws):

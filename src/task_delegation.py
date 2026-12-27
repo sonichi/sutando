@@ -46,13 +46,9 @@ import time
 import uuid
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # no flock (Windows): writers there are not serialised
-    fcntl = None
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from file_lock import lock_fd  # noqa: E402
 from local_task_protocol import valid_archive_lookup_id  # noqa: E402
 
 DEFAULT_TTL_S = 1800
@@ -60,6 +56,7 @@ MAX_TTL_S = 4 * 3600
 # Clock skew tolerated before a delegated_at in the future reads as malformed.
 _FUTURE_SLACK_S = 5.0
 _MAX_MARKER_BYTES = 4096
+_MARKER_RETRIES = 3 if os.name == "nt" else 0
 SUBDIR = Path("state") / "task-delegations"
 BACKGROUND_HOLDER = "background-agent"
 WORKER_HOLDER = "worker"
@@ -100,8 +97,7 @@ def _store_lock(d: Path, *, create: bool = True):
         return
     fd = os.open(d.parent / f"{d.name}.lock", os.O_CREAT | os.O_RDWR, 0o600)  # beside the store, not in it
     try:
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_fd(fd)
         yield True
     finally:
         os.close(fd)
@@ -129,7 +125,7 @@ def _write(path: Path, task_id: str, ttl_s: float, now: float) -> str:
             fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        _retry_marker_io(os.replace, tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -226,10 +222,25 @@ def clear(workspace, task_id: str) -> bool:
 
 def _unlink(path: Path) -> bool:
     try:
-        path.unlink()
+        _retry_marker_io(path.unlink)
         return True
     except FileNotFoundError:
         return False
+
+
+def _retry_marker_io(operation, *args) -> None:
+    # Readers can briefly block replacement or deletion on Windows. Keep the store
+    # lock from the ownership check through the last attempt.
+    retries = _MARKER_RETRIES
+    while True:
+        try:
+            operation(*args)
+            return
+        except PermissionError:
+            if not retries:
+                raise
+            retries -= 1
+            time.sleep(0.02)
 
 
 def _sentinel_lookup(deliveries):

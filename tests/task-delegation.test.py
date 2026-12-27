@@ -248,11 +248,58 @@ class Marker(unittest.TestCase):
         bare = importlib.util.module_from_spec(spec)
         with mock.patch.dict(sys.modules, {"fcntl": None}):
             spec.loader.exec_module(bare)
-        self.assertIsNone(bare.fcntl)
+        self.assertIs(bare.lock_fd, m.lock_fd)
         self.task_file("task-x")
         token = bare.acquire(self.ws, "task-x", 60)
         self.assertIsNone(bare.acquire(self.ws, "task-x", 60))
         self.assertTrue(bare.release(self.ws, "task-x", token))
+
+    def test_windows_renewal_waits_for_a_reader_under_the_store_lock(self):
+        import file_lock
+
+        lease = m.acquire(self.ws, TID, 60)
+        marker = m.marker_path(self.ws, TID)
+        replace = os.replace
+
+        def publish(source, target):
+            if os.name != "nt" and not reader.closed:
+                raise PermissionError
+            replace(source, target)
+
+        def wait(seconds):
+            self.assertEqual(seconds, 0.02)
+            with marker.parent.with_suffix(".lock").open("r+b") as probe:
+                self.assertFalse(file_lock.try_lock_fd(probe))
+            self.assertEqual(json.load(reader)["lease_token"], lease)
+            reader.close()
+
+        with marker.open("rb") as reader, mock.patch.object(m, "_MARKER_RETRIES", 3, create=True), \
+                mock.patch.object(os, "replace", publish), mock.patch.object(m.time, "sleep", wait):
+            m.mark(self.ws, TID, 120)
+            self.assertTrue(reader.closed)
+        self.assertFalse(m.release(self.ws, TID, lease))
+        self.assertEqual(json.loads(marker.read_text())["ttl_s"], 120)
+
+    def test_windows_release_waits_briefly_for_a_reader(self):
+        lease = m.acquire(self.ws, TID, 60)
+        marker = m.marker_path(self.ws, TID)
+        with mock.patch.object(m, "_MARKER_RETRIES", 3), mock.patch.object(m.time, "sleep") as sleep:
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    m.release(self.ws, TID, lease)
+            self.assertEqual(sleep.call_count, 3)
+            self.assertTrue(marker.exists())
+            unlink = Path.unlink
+            busy = [True, False]
+
+            def release_reader(path):
+                if busy.pop(0):
+                    raise PermissionError
+                unlink(path)
+
+            with mock.patch.object(Path, "unlink", release_reader):
+                self.assertTrue(m.release(self.ws, TID, lease))
+            self.assertFalse(marker.exists())
 
     def test_two_acquirers_racing_on_one_task_get_one_token(self):
         # A pauses right after its "is anyone holding it" check; B must not get past its own check meanwhile.

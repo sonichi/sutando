@@ -1925,7 +1925,8 @@ def await_started() -> int:
                     why = _holder_problem(shape, root, rec, p)
                     undone = _undo_start(p) if why else ""
                     # A session that never held its root gets no bridge: what waited on it is withdrawn.
-                    undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if why and line)
+                    if why:
+                        undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if line)
             except Busy:
                 undone = _left_unlocked(p)
         if why:

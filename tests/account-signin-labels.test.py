@@ -264,9 +264,12 @@ class ListForTheDesktop(TwoOrganisations):
         rc, out = cli(signins, ["--workspace", str(self.ws), "--config-dir", str(self.cdir), "list"])
         self.assertEqual(rc, 0)
         self.assertEqual(out, {"ok": True, "current": self.ka, "saved": [
-            {"key": self.ka, "label": self.team_name, "current": True, "dead": False},
-            {"key": self.kown, "label": self.own_name, "current": False, "dead": False},
-            {"key": self.kb, "label": "bob@work.io", "current": False, "dead": False}]})
+            {"key": self.ka, "label": self.team_name, "current": True, "dead": False,
+             "email": "alice@example.com"},
+            {"key": self.kown, "label": self.own_name, "current": False, "dead": False,
+             "email": "alice@example.com"},
+            {"key": self.kb, "label": "bob@work.io", "current": False, "dead": False,
+             "email": "bob@work.io"}]})
         self.assertEqual(len({s["label"] for s in out["saved"]}), len({s["key"] for s in out["saved"]}))
 
 

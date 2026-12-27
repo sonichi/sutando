@@ -268,11 +268,12 @@ def _when(at: float, now: float) -> str:
     return core_quota_notice.reset_from_epoch(at, now)
 
 
-def owner_line(left: str, reset: str, to: str, refused: list) -> str:
+def owner_line(left: str, reset: str, to: str, refused: list, stays: str = "") -> str:
+    """`stays`: what may keep the core from going back: a sign-in left unsaved, workers still on that account."""
     said = f"{left} hit its usage limit{f' (resets {reset})' if reset else ''}, so I switched to {to}."
     for label in refused:
         said += f" {label}'s saved sign-in no longer works; sign in again to use it."
-    return said
+    return f"{said} {stays}" if stays else said
 
 
 def all_limited_note(rows: list, held: dict, now: float, guessed=()) -> str:
@@ -384,6 +385,8 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             if not signins.left_unchanged(ok, str(words)):
                 # The folder may be part-way: the ledger keeps the try, and the card shows what is there.
                 return {"status": UNCONFIRMED, "refused": len(refused)}
+            if signins.said_locked(words):
+                break  # every other account's copy is in the same Keychain, and each read waits as long
             if any(r["key"] == row["key"] and r["dead"] for r in signins.saved(ws, cdir, current)):
                 refused.append(row["label"])
         if to is None:
@@ -396,5 +399,7 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         _keep(ws, led, now)
         moves()
         said = reset or (_when(float(reset_at), now) if reset_at else "")
-        told = tell(ws, owner_line(left, said, to["label"], refused), now)
+        stays = signins.no_way_back(left, signins.workers_on(ws, cdir, current), left=True)
+        kept = " ".join(w for w in (signins.said_left_unsaved(str(words)), stays) if w)
+        told = tell(ws, owner_line(left, said, to["label"], refused, kept), now)
         return {"status": SWITCHED, "from": current, "to": to["key"], "refused": len(refused), "told": bool(told)}
