@@ -31,7 +31,7 @@ REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-r
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 from file_lock import locked_file
-from local_record import RecordDir, iso as _iso
+from local_record import RecordDir, iso as _iso, write_text_whole
 from result_markers import neutralize_markers
 from workspace_default import status_path
 
@@ -45,6 +45,10 @@ ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 TERMINAL = ("Answered", "Resolved")
+# A close whose row the store has not shown this many times, an hour or more apart, is put aside.
+NO_ROW_TRIES = 24
+NO_ROW_EVERY_SEC = 3600
+DROPPED_DIR = "dropped"
 
 
 class BadAskId(ValueError):
@@ -97,14 +101,43 @@ def _held_ident(d: dict):
     return inner.get("ask_id")
 
 
+class _Records(RecordDir):
+    """A file no record can be read from is named on stderr once: `said_skipped`, called by the pass that may write,
+    notes which ones were, and they are named again only when the file changed."""
+
+    def __init__(self, directory, ident):
+        super().__init__(directory, ident)
+        self._said, self._skipped = Path(directory) / ".named-unreadable", set()
+
+    def _named(self) -> str:
+        try:
+            return self._said.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            return ""
+
+    def _skip(self, path: Path, why: str) -> None:
+        try:
+            line = f"{path.stat().st_mtime_ns} {path.name!r}"
+        except OSError:
+            line = f"0 {path.name!r}"
+        if line not in self._skipped | set(self._named().splitlines()):
+            super()._skip(path, why)
+        self._skipped.add(line)
+
+    def said_skipped(self) -> None:
+        now = "".join(line + "\n" for line in sorted(self._skipped))
+        if now != self._named():
+            write_text_whole(self._said, now)
+
+
 class Outbox:
     """The held questions and the local close records of one workspace."""
 
     def __init__(self, workspace):
         self.dir = status_path(OUTBOX_DIR, Path(workspace))
         self.closed_dir = self.dir / CLOSED_DIR
-        self._held = RecordDir(self.dir, _held_ident)
-        self._closed = RecordDir(self.closed_dir, lambda d: d.get("ask_id"))
+        self._held = _Records(self.dir, _held_ident)
+        self._closed = _Records(self.closed_dir, lambda d: d.get("ask_id"))
 
     def path(self, ask_id: str) -> Path:
         return self._held.path(safe_ask_id(ask_id))
@@ -127,7 +160,7 @@ class Outbox:
         out = []
         for name, d, p in self._held.entries():
             if not ASK_ID_RE.match(name):
-                print(f"pending-questions outbox: {p.name} is not named by an ask id; left in place", file=sys.stderr)
+                self._held._skip(p, "is not named by an ask id")
                 continue
             out.append({"ask_id": name, "question": d["question"], "sent": str(d.get("sent") or ""),
                         "saved_at": str(d.get("saved_at") or ""), "redeliver": bool(d.get("redeliver")),
@@ -143,9 +176,14 @@ class Outbox:
         if status not in TERMINAL:
             raise ValueError(f"a close is Answered or Resolved, not {status!r}")
         at = datetime.now(timezone.utc).timestamp() if now is None else now
-        return self._closed.write(safe_ask_id(ask_id),
-                                  {"ask_id": ask_id, "status": status, "at": _iso(at), "note": note,
-                                   **({"answer": answer} if answer else {})})
+        record = {"ask_id": safe_ask_id(ask_id), "status": status, "at": _iso(at), "note": note,
+                  **({"answer": answer} if answer else {})}
+        with self._closes_lock():
+            return self._closed.write(ask_id, record)
+
+    def _closes_lock(self):
+        """Held for a write of a close record, and from the read to the write of one that is counted."""
+        return locked_file(self.closed_dir / ".lock", create_mode=0o600, timeout=10)
 
     def closes(self) -> dict:
         """ask id -> close record, for every local close not yet applied to a row."""
@@ -154,6 +192,42 @@ class Outbox:
             if ASK_ID_RE.match(name) and d.get("status") in TERMINAL:
                 out[name] = {**d, "path": p}
         return out
+
+    def close_has_no_row(self, tried: dict, now: Optional[float] = None) -> Optional[Path]:
+        """The store showed rows of this host and none for the close `tried` (from `closes`). Counted on its record, at
+        most once an hour, so a few quick runs on an old copy of the room can't use the count up. Nothing is done when
+        the record is gone or another by now. The last time it is moved to closed/dropped/, and that path returned."""
+        ask_id = tried["ask_id"]
+        with self._closes_lock():
+            if self.closes().get(ask_id) != tried:
+                return None
+            rec = {k: v for k, v in tried.items() if k != "path"}
+            now = datetime.now(timezone.utc).timestamp() if now is None else now
+            if _iso(now - NO_ROW_EVERY_SEC) < str(rec.get("no_row_at") or "") <= _iso(now):
+                return None
+            try:
+                rec.update(no_row=int(rec.get("no_row") or 0) + 1, no_row_at=_iso(now))
+            except (TypeError, ValueError):
+                rec.update(no_row=1, no_row_at=_iso(now))
+            if rec["no_row"] < NO_ROW_TRIES:
+                self._closed.write(ask_id, rec)
+                return None
+            return self._put_aside(tried["path"])
+
+    def _put_aside(self, path: Path) -> Path:
+        """Under the lock, so a free name stays free."""
+        aside, n = self.closed_dir / DROPPED_DIR / path.name, 1
+        aside.parent.mkdir(exist_ok=True)
+        while aside.exists():
+            n += 1
+            aside = aside.with_name(f"{path.stem}.{n}.json")
+        path.rename(aside)
+        return aside
+
+    def said_skipped(self) -> None:
+        """The files this object could not read were named by now; see _Records."""
+        self._held.said_skipped()
+        self._closed.said_skipped()
 
     def delete_close(self, ask_id: str) -> None:
         self._closed.delete(safe_ask_id(ask_id))
