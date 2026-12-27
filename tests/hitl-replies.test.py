@@ -766,6 +766,20 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         card.message = "```\nrm -rf ./build\n```\n\n" + "Go on, " * 20 + "yes?"
         self.assertTrue(held.shown(card).startswith("Not run yet, words checked.\n\n```\n"), held.shown(card))
 
+    def test_the_line_is_counted_as_the_client_does_and_a_command_already_cut_is_not_cut_again(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        head = "Not run yet, checking your words: "
+        room = held.CLIENT_FIRST_LINE_MAX - len(head)
+        for asked, fits in (("🙂" * (room // 2), True), ("🙂" * (room // 2) + "x", False),
+                            ("Wants to run (cut; all below in Details): “find . -name x; echo step; ec … echo step; echo step; rm -rf ~/work”", False)):
+            with self.subTest(asked):
+                card.message = asked + "\n\nGo on?"
+                first, above = held.shown(card).split("\n")[0], held.effects(card)["allow"]
+                self.assertEqual(first, head + asked if fits else asked)
+                self.assertEqual(above.startswith("Not run yet. "), not fits)
+
     def test_a_yes_from_an_old_card_is_not_held_and_a_late_note_never_replaces_a_finding(self):
         shown = self.req.revision
         self._tap(answer="if safe")
