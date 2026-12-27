@@ -4318,10 +4318,22 @@ sys.stdout = _NeverFatalStream(sys.stdout)
 sys.stderr = _NeverFatalStream(sys.stderr)
 
 
+def _escape_unprintable_output() -> None:
+    """A log line may name what stdout's code page has no character for: write that escaped, never raise."""
+    if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            pass  # a full or closed output stays as it is: the bridge starts without it
+
+
 def _log(msg: str) -> None:
     safe = diagnostics.scrub(gateway_credentials.redact_text(msg, globals().get("URL") or ""))
     line = f"[remote-gateway-bridge] {safe}"
-    print(line, flush=True)
+    try:
+        print(line, flush=True)
+    except (OSError, ValueError):
+        pass  # a line that can't be written never stops the message it is about
     _append_log_file(line)
 
 
@@ -15495,6 +15507,7 @@ def main() -> int | None:
     """Serve until the process must end; a returned code is one a supervisor should restart on."""
     # This process holds the gateway URL: nothing uncaught, in any thread, prints it raw.
     gateway_instance.install_scrubbing_excepthooks(lambda: URL)
+    _escape_unprintable_output()
     if _FOUND.fatal:
         _emit_gateway_status(False, error=f"FATAL: {_FOUND.fatal}")
         if gateway_credential_sources.is_seat(os.environ):

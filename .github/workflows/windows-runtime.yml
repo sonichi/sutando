@@ -242,6 +242,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'single-instance.test.py failed' }
           python tests/file-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'file-lock.test.py failed' }
+          python tests/ack-claim-lock-cleanup.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'ack-claim-lock-cleanup.test.py failed' }
+          python tests/task-delegation-process.test.py DelegationProcessTests.test_two_processes_acquiring_one_marker_have_one_winner
+          if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
           python tests/outbox-windows.test.py
