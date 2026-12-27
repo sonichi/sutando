@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import re
 
+from proactive_routing import BARE_ROOM
+
 BUILTIN_SENDERS = frozenset({"slack", "discord", "telegram"})
 
-# `!opaque:server`, or a room v12 id: `!` + unpadded base64url SHA-256 (43 chars).
-GATEWAY_ROOM_RE = re.compile(r"!(?:[^:\s]+:\S+|[A-Za-z0-9_-]{43})")
+# `!opaque:server`, or a room v12 id.
+GATEWAY_ROOM_RE = re.compile(rf"![^:\s]+:\S+|{BARE_ROOM}")
 
 # Distinct from 1 (a send that failed): nothing was sent because nothing may be.
 NO_ROUTE_EXIT = 3

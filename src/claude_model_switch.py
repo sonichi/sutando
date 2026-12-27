@@ -12,6 +12,7 @@ and for ag2-sparrow's claude-local adapter (bundled verbatim; the package drift 
     python3 claude_model_switch.py baseline <model> --settings FILE           # pre-send evidence + FILE's mark
     python3 claude_model_switch.py settled <model> --settings FILE --baseline B  # 1 when the screen shows
                                                        # a NEW switch line (a size-omitted [1m] one only after a fresh save)
+    python3 claude_model_switch.py unavailable <model>  # Claude Code's words that it cannot be used, '' when it said none
     python3 claude_model_switch.py confirm-text         # the text of Claude Code's confirm dialog
 """
 from __future__ import annotations
@@ -111,6 +112,26 @@ def evidence(model: str, shown) -> "tuple[int, int]":
     return accepted_count(model, shown), omitted
 
 
+# Claude Code's own answers that a model cannot be used here; a failed check (network, sign-in) is not one.
+UNAVAILABLE = re.compile(r"\bnot found\b|\bisn.t available\b|\bis not available\b|\bmay not (?:exist|have access)\b"
+                         r"|\brestricted by your organization\b", re.I)
+
+
+def unavailable(model: str, shown) -> str:
+    """Claude Code's answer to the last `/model <model>` on screen when it says the model cannot be used, else ''."""
+    lines = (shown or "").splitlines()
+    at = max((i for i, ln in enumerate(lines) if ln.strip().lstrip("❯> ").strip() == "/model " + model), default=None)
+    if at is None:
+        return ""
+    said = []
+    for ln in lines[at + 1:at + 5]:
+        if not ln.strip() or ln.strip()[:1] in "❯─●⏺✻":
+            break
+        said.append(ln.strip().lstrip("⎿").strip())
+    text = " ".join(said)
+    return text if UNAVAILABLE.search(text) and not text.startswith(MODEL_SET) else ""
+
+
 def saved_setting(settings_file) -> str:
     """The `model` a CLI's settings.json holds, '' when it cannot be read or names none."""
     try:
@@ -166,6 +187,9 @@ def main(argv) -> int:
     if argv[:1] == ["count"] and len(argv) == 2 and MODEL_RE.match(argv[1]):
         print(accepted_count(argv[1], sys.stdin.read()))
         return 0
+    if argv[:1] == ["unavailable"] and len(argv) == 2 and MODEL_RE.match(argv[1]):
+        print(unavailable(argv[1], sys.stdin.read()))
+        return 0
     if argv[:1] == ["baseline"] and len(argv) == 4 and argv[2] == "--settings" and MODEL_RE.match(argv[1]):
         print(baseline(argv[1], sys.stdin.read(), argv[3]))
         return 0
@@ -173,7 +197,7 @@ def main(argv) -> int:
             and MODEL_RE.match(argv[1])):
         print("1" if settled(argv[1], sys.stdin.read(), argv[3], argv[5]) else "0")
         return 0
-    print("usage: claude_model_switch.py model-pattern | accept <model> | count <model> | "
+    print("usage: claude_model_switch.py model-pattern | accept <model> | count <model> | unavailable <model> | "
           "baseline <model> --settings FILE | settled <model> --settings FILE --baseline B | confirm-text", file=sys.stderr)
     return 2
 

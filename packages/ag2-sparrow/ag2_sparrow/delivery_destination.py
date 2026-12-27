@@ -18,7 +18,7 @@ except ImportError:  # Windows
     fcntl = None
 
 from .outbox import ITEMS_DIR, list_items, valid_pid
-from .proactive_routing import PROACTIVE_OUTBOX_DIRNAME
+from .proactive_routing import PROACTIVE_OUTBOX_DIRNAME, is_bare_room
 from .result_markers import parse_markers
 
 # Destination FORMAT validation is the bridge's own job ("the bridge
@@ -142,16 +142,19 @@ def route(body: str, skip_after_channel: bool = True) -> "tuple[str, str | None,
     redirect = next((a for a in parsed.actions if a.kind == "redirect"), None)
     if redirect is not None:
         dest = redirect.value
-        if MATRIX_ROOM_RE.match(dest):
+        if MATRIX_ROOM_RE.match(dest) or is_bare_room(dest):
             return ("send", dest, parsed.body)
         return ("foreign", None, "")
     return ("send", None, parsed.body)
 
 
-def deliverable_here(room: str, own_homeserver: str) -> bool:
+def deliverable_here(room: str, own_homeserver: str, serves_bare=None) -> bool:
     """A gateway posts only to rooms on its own homeserver. Another lane's room
     must be left for that lane: claiming it here fails at the gateway and the
-    retry budget then parks deliverable work as undeliverable."""
+    retry budget then parks deliverable work as undeliverable. A room id that names no
+    server is the lane's only when `serves_bare(room)` says so."""
+    if is_bare_room(room):
+        return serves_bare is not None and bool(serves_bare(room))
     if not own_homeserver:
         return True  # identity unknown: today's behaviour, deliberately
     if ":" not in room:

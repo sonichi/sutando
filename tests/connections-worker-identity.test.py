@@ -902,6 +902,15 @@ class TwoServers(Base):
                          (False, False), "the room's server's identity is disabled: unclaimed, never the home lane")
         self.assertEqual(worker_lane.is_worker_note_lane(a, W, "", self.ws), True)
 
+    def test_a_note_for_a_room_id_that_names_no_server_goes_from_one_lane(self):
+        a, b, bare = self.alpha["instance"], self.beta["instance"], "!" + "A" * 43
+        lanes = lambda room: [i for i in (a, b) if worker_lane.is_worker_note_lane(i, W, room, self.ws)]  # noqa: E731
+        self.assertEqual(lanes(bare), [a], "the home lane")
+        with unittest.mock.patch.object(C, "_stop_row", lambda row, ws, kill: 0):
+            C.disconnect(b, workspace=self.ws, kill=lambda *_a: None)
+        with unittest.mock.patch.object(C, "primary_row", lambda ws=None: None):
+            self.assertEqual((lanes(bare), lanes("")), ([a], []), "its only lane, on the primary's server or not")
+
     def test_the_bridges_worker_gate_picks_one_lane_per_note(self):
         """Through the gate the gateway bridge installs as each lane: each note has at most one claiming lane."""
         rgb = _load_shim()

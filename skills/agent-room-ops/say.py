@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 
-from _gateway import gate_allows, load_gate, gateway, http_json, degrade_reason, HTTPError, URLError
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, HTTPError, URLError
 import receipt as _receipt
 from relations import RelationError, relation_fields
 
@@ -145,6 +145,10 @@ def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
     if not gate_allows(agent_mxid, room_id, gate):
         return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=f"client gate denied for {agent_mxid}")
 
+    refused = account_refusal(room_id, message, extra_content, _a2ui_card(os.environ.get("SUTANDO_WORKER_A2UI")))
+    if refused:
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=refused)
+
     base, headers = gateway(room_id)
     if not base:
         return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="no gateway configured")
@@ -182,7 +186,7 @@ def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
             {"op": "message", "room_id": room_id, "body": message, **rel, **stamp},
         )
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason(e.code))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     # Shared with mention via receipt.classify — one reading of the envelope.

@@ -175,7 +175,8 @@ check("markers past the cap are left as they were", out.count(f"[{TAG}:") == 3, 
 # A quoted marker the fetch cannot use is left untouched, and the block still parses.
 rgb._download_bytes = lambda url, headers, cap: (_ for _ in ()).throw(OSError("down"))
 bad = _reply_task(f"[{TAG}: https://example.com/v1/media/s.space/x mime=image/png name=x.png kind=m.image]", "hm")
-check("failed replied-to fetch → body unchanged", rgb._maybe_fetch_media(bad) == bad)
+check("failed replied-to fetch → body kept, one neutral note after it", rgb._maybe_fetch_media(bad) ==
+      bad + "\n\nNote: an attachment in the quoted message couldn't be downloaded.")
 # A JSON-escaped slash in the quoted record is read as the URL it encodes.
 rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"z")[1]
 fetched.clear()
@@ -192,7 +193,8 @@ _media_dir = rgb.MEDIA_DIR
 rgb.MEDIA_DIR = tmp / "not-a-dir"
 rgb.MEDIA_DIR.write_text("a file where the media dir should be")
 unsaved = f"[{TAG}: https://example.com/v1/media/s.space/u mime=image/png name=u.png kind=m.image]"
-check("unsavable media → body unchanged", rgb._maybe_fetch_media(unsaved) == unsaved)
+check("unsavable media → body kept, and a note names the file", rgb._maybe_fetch_media(unsaved) ==
+      unsaved + "\n\n" + rgb._cut_media_note("u.png", "couldn't be downloaded"))
 rgb.MEDIA_DIR = _media_dir
 
 # Markers in BOTH the message and the quoted reply share one cap: own first, then quoted,
@@ -224,7 +226,8 @@ check("own refs listed before replied-to refs",
 # A body of only broken markers makes at most MAX_MEDIA_PER_TASK attempts.
 attempts.clear()
 broken = " ".join(_m(f"bad{i}") for i in range(CAP + 5))
-check("all-broken body unchanged", rgb._maybe_fetch_media(broken) == broken)
+check("all-broken body kept, each file tried is named after it", rgb._maybe_fetch_media(broken) ==
+      broken + "".join("\n\n" + rgb._cut_media_note(f"bad{i}.png", "couldn't be downloaded") for i in range(CAP)))
 check("all-broken body bounded by the cap", len(attempts) == CAP, str(len(attempts)))
 
 # Only the quoted record's `body` is scanned: room metadata and other quoted fields stay inert.

@@ -557,6 +557,24 @@ class Edges(Base):
 
 
 class MonitorSteps(Base):
+    def test_after_an_account_switch_the_card_does_not_say_whose_limit_it_is(self):
+        from unittest import mock
+        text = "You've hit your weekly limit · resets 9pm"
+        limit = ("blocked-human", "usage-limit", text)
+        for waits in (True, False):
+            q = self.notice("The core")
+            q.save({})
+            with mock.patch.object(M.core_limit_hold, "account_change", return_value={"waits": waits, "quiet": False}) as asked, \
+                    mock.patch.object(M.core_limit_hold, "hold_while_wedged", return_value=None):
+                M.limit_reply_step(self.ws, limit, limit, text, "claude", now=self.now[0], quota=q)
+            self.assertEqual(asked.call_args.args[:2], (self.ws, None), "the core's own")
+            said = self.cards[-1]
+            self.assertEqual("still stands at a usage limit after the account switch" in said, waits, said)
+            self.assertEqual("It may be the previous account's limit" in said, waits)
+            self.assertEqual("has reached its usage limit" in said, not waits, "that would name it as this account's")
+            self.assertEqual(self.record()["switched"], waits)
+        self.assertEqual(len(self.cards), 2, "each limit once")
+
     def test_no_notice_and_a_raising_one_never_stop_the_monitor(self):
         import contextlib
         import io

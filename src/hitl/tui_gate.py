@@ -6,6 +6,7 @@ import hashlib
 import re
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import dialog_command
 from limit_wording import HIT_LIMIT
 
 from . import recovery
@@ -190,6 +191,16 @@ def question(prompt: Optional[str], detail: str) -> str:
     return " ".join(kept[-3:]) if kept else detail
 
 
+def command_message(prompt: Optional[str], history=None, command=None) -> Optional[str]:
+    """The card body for a command dialog (command, reason, question), secrets redacted; None
+    when the screen is no command dialog or cannot be redacted, so the plain question stands."""
+    try:
+        from chat_redaction import redact_chat_body
+        return dialog_command.card_text(prompt, history, redact_chat_body, command)
+    except Exception:  # noqa: BLE001 — an unreadable dialog keeps the plain question
+        return None
+
+
 def _option_label(option: str, short: str) -> str:
     """A button's label as the terminal lists the option, spaces collapsed; `short` when it is
     empty or too long for a button."""
@@ -232,7 +243,8 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
                     episode: Optional[str] = None,
                     controls: Optional[Sequence[str]] = None,
                     model_names: Optional[Dict[str, str]] = None,
-                    guard: Optional[str] = None) -> HumanRequirement:
+                    guard: Optional[str] = None,
+                    history=None, command=None) -> HumanRequirement:
     """The requirement a gate deserves; unparseable or non-semantic gates keep the
     blocked card with no keystroke button, so a key is never guessed. A session with no stamped
     runtime predates the stamp and ran Claude, so `runtime` falls back to "claude".
@@ -240,7 +252,9 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
     `controls`: recovery action ids (hitl.recovery) a blocked card offers instead of a guessed
     keystroke; the caller picks them for the core or the seat. None keeps the card as it was.
     A limit menu also offers its wait-only choices as keystrokes (safe_limit_options).
-    `guard`, when given, is the episode key the caller owns (hitl.core_card.episode_guard)."""
+    `guard`, when given, is the episode key the caller owns (hitl.core_card.episode_guard).
+    `history`, `command`: callables for a longer pane capture and for the full command of the pending
+    permission request (from the CLI's own hook), asked only for a command dialog whose start is cut."""
     options, caret = parse_options(prompt)
     subject: Dict[str, object] = {
         "session": session,
@@ -263,14 +277,14 @@ def requirement_for(state: str, gate: Optional[str], prompt: Optional[str],
         actions = [Action(id="authenticate", kind="authenticate", label=label)]
     elif gate == "press-enter":
         kind, title = "confirmation", "Agent needs your confirmation"
-        message = question(prompt, detail)
+        message = command_message(prompt, history, command) or question(prompt, detail)
         actions = [Action(id="continue", kind="continue", label="Continue")]
     elif options and caret is not None:
         # Kind follows the OPTIONS: classify() names a Yes/No dialog `selection`.
         # No caret means keys_for can never answer it, so a button would only go stale.
         yes = next((i for i, o in enumerate(options) if _YES.match(o)), None)
         no = next((i for i, o in enumerate(options) if _NO.match(o)), None)
-        message = question(prompt, detail)
+        message = command_message(prompt, history, command) or question(prompt, detail)
         if yes is not None and no is not None:
             kind, title = "permission", "Agent needs your confirmation"
             option_for_action = {"deny": no, "allow": yes}

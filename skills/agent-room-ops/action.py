@@ -202,7 +202,7 @@ def _outcome(verb: str, env: Mapping[str, object], pp) -> dict:
         out["reason"] = ("waiting for its approval; do NOT run it again (it runs once approved): "
                          "check it with operation.inspect")
     else:
-        out["reason"] = said or f"the server did not complete it (status {env.get('status')!r})"
+        out["reason"] = _gateway.cut_words(said) or f"the server did not complete it (status {env.get('status')!r})"
     if isinstance(env.get("suggested_action"), str) and env["suggested_action"]:
         out["suggested_action"] = env["suggested_action"]
     return out
@@ -235,7 +235,13 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             if (task_file is None) != bool(no_task):
                 raise Refused("an execute names who it is for: --task-file <the task it answers>, or "
                               "--no-task for work nobody asked for (never both); nothing was sent")
+            told = _gateway.task_only_read(task_file)
+            if told:
+                raise Refused(told)
             asked_by = None if no_task else requester(task_file, workspace)
+            told = _gateway.account_refusal(room_id, arguments)
+            if told:
+                raise Refused(told)
         _, pp = _owners()
         relay, bearer, acting = credential(room_id, agent_mxid, workspace=workspace, environ=environ,
                                            vault=vault)
@@ -255,13 +261,15 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             # this command sends it on Commons writes only, and other Actions refuse it.
             if asked_by and ACTION_RE.fullmatch(action):
                 payload["asked_by"] = asked_by
-        send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)
+        send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX, page=_gateway.page_reason)
         try:
             client = session.client(pp, room_id, acting, relay, bearer, send)
             env = client.tool(TOOLS[verb], payload)
         except pp.ProvisionError as e:
-            # An execute that got no answer may still have run: its outcome is unknown, not "not sent".
-            if verb == "execute":
+            # An execute that got no answer may still have run, unless the sign-in before its call failed.
+            if verb == "execute" and not client.sent:
+                out["reason"] = f"{e}; nothing was sent"
+            elif verb == "execute":
                 out.update(state="unknown", reason=f"{e}; it may have run: check it with operation.inspect, "
                                                    "and send it again only with the same --operation-id")
             else:

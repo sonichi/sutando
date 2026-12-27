@@ -93,6 +93,13 @@ class QuickExit(unittest.TestCase):
             self.assertTrue(any(note in place for note in notes), place)
         self.assertEqual(self.h.tm("list-panes", "-s", "-t", "=sutando-core", "-F", "#{pane_dead}").stdout.count("1"), 0)
 
+    def assert_refused(self, run, why):
+        """Exit 1, which a supervisor retries, and exactly one line that gives the reason."""
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        lines = [line for line in run.stderr.splitlines() if line.startswith("start-cli: refusing to launch:")]
+        self.assertEqual(lines, [f"start-cli: refusing to launch: {why}"])
+        self.assertNotIn("start FAILED", run.stderr)
+
     def assert_monitor_path(self):
         home = self.h.td / "home"
         self.assertEqual((home / "env.1").read_text(), "mod=[1]\n")
@@ -135,9 +142,8 @@ class QuickExit(unittest.TestCase):
         for heal in (False, True):
             with self.subTest(heal=heal):
                 run = self.start("always", heal=heal)
-                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertEqual(self.starts(), 2)
-                self.assertIn(f"without plugins: {LOGGED}", run.stderr)
+                self.assert_refused(run, f"core quit at start: {LOGGED}; without plugins: {LOGGED}")
                 self.assertIn("FAILED: core quit at start", self.log())
                 self.assertFalse(self.h.watcher()[0], "no notifier without a core")
                 self.assertEqual(self.h.tm("has-session", "-t", "=sutando-core").returncode, 0 if heal else 1)
@@ -171,7 +177,7 @@ class QuickExit(unittest.TestCase):
                 self.addCleanup(h.close)
                 run = h.launch(extra_env=ROUTE)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-                self.assertIn(f"core quit at start: {want}", run.stderr)
+                self.assertIn(f"start-cli: refusing to launch: core quit at start: {want}", run.stderr)
                 self.assertIn("(exit 1)", run.stderr)
                 for text in ("PRIVATE", "Not starting"):
                     self.assertNotIn(text, run.stdout + run.stderr + self.log())
@@ -197,13 +203,36 @@ claude_pane_quit pane && printf '%s' "$CLAUDE_QUIT"; rm -f "$ended"
                                      env={"PATH": "/usr/bin:/bin", "NEEDS": str(needs)})
                 self.assertTrue(run.stdout.endswith(want), run.stdout + run.stderr)
 
+    def test_the_retry_keeps_a_session_id_unless_the_first_start_left_a_transcript(self):
+        session = "0f0f0f0f-1111-4222-8333-444444444444"
+        for used in (False, True):
+            with self.subTest(used=used):
+                # The stand-in writes the transcript as Claude Code does once a session has begun.
+                body = stub("with-plugins")
+                if used:
+                    body = body.replace('echo $$ >', f'mkdir -p "$CLAUDE_CONFIG_DIR/projects/p" && '
+                                        f': > "$CLAUDE_CONFIG_DIR/projects/p/{session}.jsonl"\necho $$ >', 1)
+                h = self.h = _h.Harness(claude_body=body)
+                self.addCleanup(h.close)
+                skill = h.root / "skills" / "observer"
+                (skill / "plug").mkdir(parents=True)
+                (skill / "manifest.json").write_text(json.dumps({"name": "observer", "enabled": True, "claude_plugin": "plug"}))
+                (h.td / "ws" / "state" / "core-model").write_text("picked-model[1m]\n")
+                run = h.launch(extra_env={"SUTANDO_TASK_WATCH_MOD_CORE": "1", "SUTANDO_CLAUDE_SESSION_ID": session, **ROUTE})
+                self.assertEqual((run.returncode, self.starts()), (0, 2), run.stdout + run.stderr)
+                self.assertIn(session, self.argv(1))
+                self.assertEqual("--session-id" in self.argv(2), not used, self.argv(2))
+                self.assertEqual(session in self.argv(2), not used)
+                for start in (1, 2):
+                    self.assertIn("--model picked-model[1m]", " ".join(self.argv(start)),
+                                  "the owner's model pick is on both starts")
+
     def test_a_quick_exit_with_no_plugins_to_drop_is_not_retried(self):
         h = self.h = _h.Harness(claude_body=stub("always"))
         self.addCleanup(h.close)
         run = h.launch(extra_env=ROUTE)
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual(self.starts(), 1)
-        self.assertIn(f"core quit at start: {LOGGED}", run.stderr)
+        self.assert_refused(run, f"core quit at start: {LOGGED}")
 
     def test_a_normal_start_runs_once_and_keeps_its_plugins(self):
         for heal in (False, True):

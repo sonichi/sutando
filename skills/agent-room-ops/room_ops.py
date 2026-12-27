@@ -340,6 +340,10 @@ def _run(argv):
     a = ap.parse_args(argv)
     if getattr(a, "task_file", None) is not None:
         _gateway.set_task_file(a.task_file)
+        refused = _gateway.task_only_read(a.task_file)
+        if refused:
+            print(json.dumps({"ok": False, "state": "not_sent", "reason": refused}))
+            return 1 if a.strict else 0
     if a.cmd == "capabilities":
         say_flags = sorted(o for act in sub.choices["say"]._actions for o in act.option_strings
                            if o.startswith("--") and o != "--help")

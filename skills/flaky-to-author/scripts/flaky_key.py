@@ -15,6 +15,7 @@ import re
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from python_checks import python_checks
 from shell_scenarios import printed_as, shell_scenarios
 
 CITE_HINT = "Put each flaky: line on its own line, with nothing after the scenario name"
@@ -608,13 +609,15 @@ def scenarios(text: str) -> list:
     Python test function or class, "call" for the quoted title of a test()/it()/describe() call
     (with .only/.skip/.each and its table) or a pytest parametrize id, "key" for a top-level key of
     the object a defineSurface('name', {...}) call registers (a WebKit acceptance page), "shell" for a
-    check a shell suite reports by title (shell_scenarios.py). The one discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
+    check a shell suite reports by title (shell_scenarios.py), "check" for one a script-style Python
+    suite does (python_checks.py). The one discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
     text = text or ""
     found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
     found += [(name, pos, "key" if sure else "unsure-key") for name, pos, sure in _surface_keys(text)]
     found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
     found += [(m.group(2), m.start(), "call") for m in _PARAM_ID.finditer(text)]
     found += [(title, pos, "shell") for title, pos in shell_scenarios(text)]
+    found += [(title, pos, "check") for title, pos in python_checks(text)]
     for m in _PARAM_IDS.finditer(text):
         found += [(q.group(2), m.start(1) + q.start(), "call") for q in _STRING.finditer(m.group(1))]
     return [(t, text.count("\n", 0, pos), kind) for t, pos, kind in sorted(found, key=lambda f: f[1])]
@@ -627,11 +630,11 @@ def scenario_titles(text: str) -> list:
 
 def written_name(text: str, name: str) -> str:
     """The title the file gives the scenario called `name`: `name` itself when a scenario has it, else
-    the one shell check that prints it (`waits (6s)` is `waits (…s)`), else `name` unchanged."""
+    the one shell or Python check that prints it (`waits (6s)` is `waits (…s)`), else `name` unchanged."""
     titles = scenario_titles(text)
     if name in titles:
         return name
-    prints = [t for t, _, kind in scenarios(text) if kind == "shell" and printed_as(t, name)]
+    prints = [t for t, _, kind in scenarios(text) if kind in ("shell", "check") and printed_as(t, name)]
     return prints[0] if len(set(prints)) == 1 else name
 
 

@@ -79,9 +79,9 @@ echo "3. the probe invocation itself names a module, not a URL"
 probe="$(head -1 "$TMP/argv.log" 2>/dev/null || true)"
 if [ -z "$probe" ]; then
   say FAIL "no python3 invocation recorded — the probe never ran"
-elif printf '%s' "$probe" | grep -qE 'urlopen|https?://'; then
+elif grep -qE 'urlopen|https?://' <<<"$probe"; then
   say FAIL "probe reaches the network: $probe"
-elif printf '%s' "$probe" | grep -q 'import '; then
+elif grep -q 'import ' <<<"$probe"; then
   say ok "probe is a local import: $probe"
 else
   say FAIL "unrecognised probe form: $probe"

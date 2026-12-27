@@ -28,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "src"))  # ahead of the skill's quota_availability shim
 
 import claude_account
+import core_limit_hold
 import quota_availability as qa
 import quota_record as qr
 import session_config_hooks as sch
@@ -69,15 +70,21 @@ class Base(unittest.TestCase):
         self.same = self._login(root / "worker-same", "acct-A")
         self.other = self._login(root / "worker-other", "acct-B")
         # Readers verify a record against the core's current account, read from its config dir.
-        patch = mock.patch.object(claude_account, "core_config_dir", return_value=self.core)
-        patch.start()
-        self.addCleanup(patch.stop)
+        # The launch folder too: unpatched it is this checkout's own, with whatever a test left there.
+        for module, name in ((claude_account, "core_config_dir"), (core_limit_hold, "_launch_config_dir")):
+            patch = mock.patch.object(module, name, return_value=self.core)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     @staticmethod
     def _login(d, uuid):
         d.mkdir()
         (d / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": uuid}}))
         return str(d)
+
+    def keep_sign_in(self):
+        """A stored sign-in file: with one, a running core stays on its account when its folder switches."""
+        Path(self.core, ".credentials.json").write_text("{}")
 
     def sl(self, status, now=None, cd=None):
         return qr.record_statusline(self.ws, status, now=now, config_dir=cd or self.core, core_dir=self.core)
@@ -304,6 +311,7 @@ class Writer(Base):
 
     def test_a_core_still_on_its_launch_account_trusts_its_own_record_after_the_folder_switches(self):
         import core_limit_hold as clh
+        self.keep_sign_in()
         a = claude_account.account_fingerprint(self.core)
         clh.record_launch_account(self.ws, a)
         self.sl(_status(five=40), now=None)
@@ -324,6 +332,7 @@ class Writer(Base):
 
     def test_the_launch_gate_sees_a_429_of_the_core_still_on_its_launch_account(self):
         import core_limit_hold as clh
+        self.keep_sign_in()
         import time as _t
         a = claude_account.account_fingerprint(self.core)
         clh.record_launch_account(self.ws, a)
@@ -1043,6 +1052,7 @@ class HealthCheck(Base):
 
     def test_the_core_on_its_launch_account_is_not_read_as_another_login(self):
         import core_limit_hold as clh
+        self.keep_sign_in()
         clh.record_launch_account(self.ws, claude_account.account_fingerprint(self.core))
         Path(self.core, ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "acct-C"}}))
         self.assertTrue(self.hc._quota_record_from_statusline())

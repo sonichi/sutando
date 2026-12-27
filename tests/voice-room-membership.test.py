@@ -307,6 +307,20 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(gw.reads, 1)
         v._drop_if_stale(theirs)  # answered and removed by the other connection meanwhile
 
+    def test_a_question_whose_room_moved_to_another_connection_during_the_read_is_left_for_it(self):
+        gw, serving = FakeGateway({ROOM: [AGENT, OWNER]}), [True]
+        read = gw.members
+
+        def moves_meanwhile(room):
+            serving[0] = False
+            return read(room)
+        v = vrm.RoomMembershipVerifier(self.tmp, moves_meanwhile, gw.agent_mxid, gw.owner_mxid,
+                                       log=self.logs.append, serves=lambda room: serving[0])
+        request = self._request("mine", {"room_id": ROOM})
+        self.assertEqual(v.service_once(), 0)
+        self.assertTrue(request.exists())
+        self.assertFalse((self.tmp / f"mine{vrm.VERDICT_SUFFIX}").exists())
+
     def test_malformed_requests_are_dropped_not_answered(self):
         gw = FakeGateway({ROOM: [AGENT, OWNER]})
         v = self.make(gw)

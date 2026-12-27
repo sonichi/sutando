@@ -8,6 +8,7 @@ State file ($FAKE_TMUX_STATE): {"lines": [...], "vars": {"pane_pid": ..., ...}, 
 """
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -69,6 +70,11 @@ def run(cmd):
 def main(argv):
     while argv and argv[0] in ("-u", "-S"):
         argv = argv[2:] if argv[0] == "-S" else argv[1:]
+    if argv[:2] == ["display-message", "-p"] and argv[5:7] == [";", "capture-pane"]:     # a look: the pane, then its screen
+        state = load()
+        print(re.sub(r"#\{(\w+)\}", lambda m: str(state["vars"].get(m[1], "")), argv[4]))
+        print("\n".join(state["lines"]))
+        return 0
     if argv[:1] != ["if-shell"] or len(argv) != 3:
         print(f"fake tmux: unsupported call {argv!r}", file=sys.stderr)
         return 2

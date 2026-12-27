@@ -11,10 +11,10 @@ import json
 import os
 import sys
 import tempfile
-import threading
-import time
 import types
 from pathlib import Path
+
+from _helpers.watcher_passes import WatcherPasses
 
 REPO = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("slack_owner", REPO / "src" / "slack_owner.py")
@@ -109,9 +109,7 @@ def main():
     access_file.write_text(json.dumps(current_live_shape))
     proactive = bridge.RESULTS_DIR / "proactive-owner-resolution-test.txt"
     proactive.write_text("owner-only live-path fixture")
-    watcher = threading.Thread(target=bridge.result_watcher, daemon=True)
-    watcher.start()
-    time.sleep(0.3)
+    watcher = WatcherPasses(bridge)
     assert bridge.app.client.opened_for == "rui-owner"
     assert len(bridge.app.client.calls) == 1
 
@@ -119,7 +117,7 @@ def main():
     # path, never guess a team recipient or crash the watcher.
     access_file.write_text("{not-json")
     (bridge.RESULTS_DIR / "proactive-no-owner-test.txt").write_text("must not send")
-    time.sleep(1.2)
+    watcher.next()
     assert len(bridge.app.client.calls) == 1
     print("PASS: proactive Slack notifications resolve only to the configured owner")
 

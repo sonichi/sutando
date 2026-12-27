@@ -71,10 +71,30 @@ def _prose(text: str, cites: list) -> str:
     return text
 
 
-def _names_title(prose: str, title: str) -> bool:
+# One to three plain words ("restarted", "did not restart"): a title that is also everyday prose.
+_ORDINARY = re.compile(r"[A-Za-z][a-z]*(?: [A-Za-z][a-z]*){0,2}")
+_TEST_NOUN = r"(?:tests?|checks?|cases?|scenarios?|assertions?)"
+_BROKE = r"(?:(?:is|was|also|still|keeps?|has) )*(?:flak(?:y|ey|es|ed|ing)|fail(?:s|ed|ing|ure)?)"
+
+
+def _marked_as_test(prose: str, title: str, file: str) -> bool:
+    """Whether prose holds this ordinary title as a test's name, not as plain words: quoted, after
+    `::`, within two words of its file's name, or right beside a test word or a failure."""
+    name = rf"(?<!\w){re.escape(title)}(?!\w)"
+    path = rf"(?<![\w.-])(?:{re.escape(file)}|{re.escape(file.rsplit('/', 1)[-1])})(?!\w)"
+    near = r"[^\w.;!?\n]*(?:\s[\w'’]+){0,2}[^\w.;!?\n]*"
+    marks = (rf"['\"`‘“*]{name}['\"`’”*]", rf"::\s*{name}", rf"{name}{near}{path}", rf"{path}{near}{name}",
+             rf"{name} {_TEST_NOUN}\b", rf"{name} {_BROKE}\b", rf"\bflak(?:y|ey) {name}",
+             rf"\b{_TEST_NOUN}(?: (?:called |named |titled )?|: ?){name}")
+    return any(re.search(m, prose, re.I) for m in marks)
+
+
+def _names_title(prose: str, title: str, file: str) -> bool:
     # A title under 4 characters reads as ordinary prose, so only a quoted one counts.
     if len(title) < 4:
         return any(f"{q}{title}{q}" in prose for q in "'\"`")
+    if _ORDINARY.fullmatch(title):
+        return _marked_as_test(prose, title, file)
     if re.search(rf"(?<!\w){re.escape(title)}(?!\w)", prose, re.I):
         return True
     return named_in(title, prose)  # as a run prints it: `waits (6s)` names the shell check `waits (…s)`
@@ -95,7 +115,13 @@ def uncited_siblings(text: str, cites: list) -> list:
         if unreadable(source):
             out.append(f"{file} could not be read as a shell script, so its other checks are unknown")
             continue
-        named = [t for t in titles if t not in cited and _names_title(prose, t)]
+        # A shell file can read fine and still list too little (its reporter lives elsewhere, a misread
+        # heredoc): when even the cited check isn't found, the list can't clear the others.
+        lost = sorted(cited - set(titles)) if file.lower().endswith(".sh") else []
+        if lost:
+            out.append(f"{file} lists no check {lost[0]!r}, so its other checks are unknown")
+            continue
+        named = [t for t in titles if t not in cited and _names_title(prose, t, file)]
         if named:
             out.append(f"it names {', '.join(named[:3])} in {file}, which no flaky line covers")
     return out
