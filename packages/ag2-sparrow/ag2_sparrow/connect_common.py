@@ -1060,7 +1060,9 @@ class operation_lock:
         return False
 
 
-FENCE_WAIT_S = 60.0     # longer than an install's own settle (CONFIRM_TIMEOUT_S), so a queued operation waits it out
+# Longer than all the looks an install takes for its session (START_SEEN_S, CONFIRM_TIMEOUT_S, AGENT_LOCK_WAIT_S twice,
+# LATE_S), so that a queued operation waits them out; only a process that is slow to end can take it longer.
+FENCE_WAIT_S = 90.0
 _FENCES: dict = {}
 
 
@@ -1840,6 +1842,7 @@ def mark_mutated() -> None:
 def mutated() -> bool:
     return _MUTATED.get(threading.get_ident(), False)
 START_SEEN_S = 5.0      # a manager may report no main pid just after a start it accepted
+LATE_S = 15.0           # one more look for a launcher that nothing stopped: past launchd's 10 s before a restart
 
 
 def _start_pending(shape: Shape, root: str, before: dict, restart: bool, unit: str, root_id, holder,
@@ -1911,7 +1914,8 @@ def await_started() -> int:
     """0 once every pending start has a fresh launcher of its own on its root and what waited on it ran, else
     1 (EXIT_UNUSABLE when only what waited failed: _then). The wait runs
     without the agent lock; a failure is decided and undone only under it (so no launcher can be between
-    admission and the root); when the lock stays busy nothing is stopped and what is left is reported."""
+    admission and the root), after one more look when nothing stopped the launcher (_undo_unless_it_comes); when
+    the lock stays busy nothing is stopped and what is left is reported."""
     failed = 0
     for p in _PENDING.pop(threading.get_ident(), []):
         shape, root = p["shape"], p["root"]
@@ -1919,15 +1923,7 @@ def await_started() -> int:
         why = _holder_problem(shape, root, rec, p)
         undone = ""
         if why:
-            try:
-                with agent_lock(root):
-                    rec = _fresh_holder(shape, root, p["before"], wait_s=0)
-                    why = _holder_problem(shape, root, rec, p)
-                    undone = _undo_start(p) if why else ""
-                    # A session that never held its root gets no bridge: what waited on it is withdrawn.
-                    undone += "".join(f"; {line}" for line in (f() for f in p.get("failed", ())) if why and line)
-            except Busy:
-                undone = _left_unlocked(p)
+            rec, why, undone = _undo_unless_it_comes(p, why)
         if why:
             failed = 1
             print(f"error: {why}{p['advice']}; {undone}", file=sys.stderr)
@@ -1939,6 +1935,40 @@ def await_started() -> int:
         print(f"the managed launcher acquired the expected root: {root} "
               f"({holder(root, rec) if holder is not None else 'launcher pid %s' % rec['pid']})")
     return failed
+
+
+def _undo_unless_it_comes(p: dict, why: str) -> "tuple[dict | None, str, str]":
+    """(its holder, '', '') when the launcher came after all, else (None or who holds the root, why, what was undone).
+    A launcher waits at the agent lock, so a look under it is the last word only once the run is stopped. When nothing
+    was (its manager may start the job again), or the launcher itself has the lock, one more look follows without the
+    lock, and only then the withdrawal."""
+    shape, root = p["shape"], p["root"]
+    rec, stop, last = None, None, False
+
+    def look(wait_s: float) -> "tuple[dict | None, str]":
+        found = _fresh_holder(shape, root, p["before"], wait_s=wait_s)
+        return found, _holder_problem(shape, root, found, p)
+    while True:
+        try:
+            with agent_lock(root):
+                rec, why = look(0)
+                if not why:
+                    return rec, "", ""
+                if stop is None:
+                    stop = _stop_own(p)
+                line, stopped, ours = stop
+                if stopped is not False or last:
+                    # A session that never held its root gets no bridge: what waited on it is withdrawn.
+                    undone = (_undone(p) if ours else "") + line
+                    return rec, why, undone + "".join(f"; {said}" for said in (f() for f in p.get("failed", ())) if said)
+        except Busy:
+            # Nobody on record: a launcher that has just let the lock go, since it holds the root by now.
+            if last or lock_holder_role(root).get("role", "launcher") != "launcher":
+                return rec, why, _left_unlocked(p)
+        last = True
+        rec, why = look(LATE_S)
+        if not why:
+            return rec, "", ""
 
 
 def _then(shape: Shape, root: str, steps) -> int:
@@ -2007,34 +2037,45 @@ def _same_run(now: "dict | None", ident: dict) -> bool:
     return now is not None and all(now[k] == ident[k] for k in ("pid", "start", "invocation"))
 
 
+def _undone(p: dict) -> str:
+    """The undo steps of what the operation did after its start, run: the lines they say."""
+    return "".join(f"{line}; " for line in (undo() for undo in p["undo"]) if line)
+
+
 def _undo_start(p: dict) -> str:
+    """_stop_own, and the operation's own undo steps when the job was still its own: the line saying what was done."""
+    line, _stopped, ours = _stop_own(p)
+    return (_undone(p) if ours else "") + line
+
+
+def _stop_own(p: dict) -> "tuple[str, bool | None, bool]":
     """Under the agent lock only, while the unit on disk is the one this operation published and the
     manager still runs the run its own start began (re-verified just before the signal): ask exactly that
     run to retire. No step names the job to its manager, so no other start is ever stopped; what such a
-    step would remove is left, with the command. The line saying what was done."""
+    step would remove is left, with the command. (what to say; whether it was stopped, None when its unit is
+    another's by now; whether it was still this operation's own run)."""
     shape = p["shape"]
     by_hand = f"stop it by hand ({stop_command(shape)})"
     if not agent_lock_held(p["root"]):
         return (f"this operation does not hold the agent lock, so nothing was stopped; {job_name(shape)} is left as "
-                f"it is (manager {manager_detail(shape)}): {by_hand} if it should not run")
+                f"it is (manager {manager_detail(shape)}): {by_hand} if it should not run"), False, False
     if not p["owned"]:
         return (f"{job_name(shape)} {p['why']}, so it is not this operation's and was left as it is: "
-                f"{by_hand} if it should not run")
+                f"{by_hand} if it should not run"), False, False
     try:
         unit_now = supervisor_path(shape).read_bytes()
     except OSError:
         unit_now = None
     if unit_now != p["unit"] or not _same_run(job_identity(shape), p["ident"]):
         return (f"{job_name(shape)} is no longer the job this connect started (its unit or launcher changed), so "
-                f"it was left as it is: {by_hand}")
-    notes = "".join(f"{line}; " for line in (undo() for undo in p["undo"]) if line)
+                f"it was left as it is: {by_hand}"), None if unit_now != p["unit"] else False, False
     problem = _retire_run(shape, p["ident"])
     if problem:
-        return (f"{notes}{job_name(shape)} could not be stopped ({problem}): {by_hand}, or remove it with "
-                f"{uninstall_command(shape)}")
+        return (f"{job_name(shape)} could not be stopped ({problem}): {by_hand}, or remove it with "
+                f"{uninstall_command(shape)}"), False, True
     left = f"it stays installed and starts again at your next login: {uninstall_command(shape)} removes it"
     print(f"stopped: {job_name(shape)} (the job this operation started, pid {p['ident']['pid']}); {left}")
-    return f"{notes}{job_name(shape)}, {STOPPED}; {left}"
+    return f"{job_name(shape)}, {STOPPED}; {left}", True, True
 
 
 STOPPED = "the job this operation started, was stopped"

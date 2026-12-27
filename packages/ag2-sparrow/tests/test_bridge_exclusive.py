@@ -83,6 +83,9 @@ class BridgeJob:
     def __call__(self, cmd):
         self.calls.append(list(cmd))
         verb, out = verb_of(cmd), ""
+        # As the managers do: neither loads nor enables a job whose file is not there.
+        if (cmd[0], verb) in (("launchctl", "bootstrap"), ("systemctl", "enable")) and not cm.supervisor_path(self.shape).exists():
+            return subprocess.CompletedProcess(cmd, 1, "", "no such unit file\n")
         if self.unknown and verb in ("show", "print"):
             return None
         if verb == "show":

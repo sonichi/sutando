@@ -42,6 +42,9 @@ ALPHA, BETA = "@alpha.agent:ag2.space", "@beta.agent:ag2.space"
 SEGMENTS = {ALPHA: "alpha.agent_ag2.space", BETA: "beta.agent_ag2.space"}
 STARTS = ("restart", "start", "bootstrap", "kickstart")
 LIFECYCLE = (*STARTS, "stop", "bootout", "enable", "disable")
+# How long an install waits for its launcher: the product's own limit for one that comes, however slow the computer is.
+# The first number is the install's first look, the second its one more look.
+COMES_S, NEVER_COMES_S = (30.0, 15.0), (0.3, 0.1)
 
 
 def job(adapter: str, agent: str) -> cm.Shape:
@@ -73,6 +76,8 @@ class Host:
                 return bridge(cmd)
         for name, launcher in self.launchers.items():
             if names(cmd, launcher.shape):
+                if bx.verb_of(cmd) in STARTS:
+                    cm.CONFIRM_TIMEOUT_S, cm.LATE_S = COMES_S if launcher.root else NEVER_COMES_S
                 return launcher(cmd, timeout)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -103,6 +108,10 @@ class MultiBase(fx.AgentRootBase):
         seen = mock.patch.object(cm, "START_SEEN_S", 1.0)
         seen.start()
         self.addCleanup(seen.stop)
+        for name, seconds in zip(("CONFIRM_TIMEOUT_S", "LATE_S"), COMES_S):     # Host changes them with each start
+            limit = mock.patch.object(cm, name, seconds)
+            limit.start()
+            self.addCleanup(limit.stop)
         self.host = Host(self.runners)
         for adapter in CLIS:
             for agent in (ALPHA, BETA):

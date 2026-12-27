@@ -607,6 +607,7 @@ class ConnectBase(unittest.TestCase):
                         mock.patch.object(cm, "is_macos", return_value=False),
                         mock.patch.object(cm, "console_script", return_value=str(self.bin / cli.COMMAND)),
                         mock.patch.object(cm, "CONFIRM_TIMEOUT_S", 2.0), mock.patch.object(cm, "OP_WAIT_S", 1.0),
+                        mock.patch.object(cm, "LATE_S", 0.5),
                         mock.patch.object(launcher, "tmux_version", return_value=(3, 6)),
                         mock.patch.object(launcher, "socket_problem", return_value="")]
         for p in self.patches:

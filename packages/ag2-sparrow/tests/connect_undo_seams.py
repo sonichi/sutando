@@ -169,7 +169,8 @@ class UndoSeams:
                         self.assertTrue(other, "the holder changed after the snapshot")
                         self.assertIsNone(other[0].poll(), "another operation holds the agent lock")
                         self.assertNotEqual(rc, 0, out + err)
-                        self.assertIn("so nothing was stopped", err)
+                        # The launcher had the lock, so one more look finds its session; the bridge waits for the other operation.
+                        self.assertIn("its bridge is not installed: another operation on this agent is in progress", err)
                         self.assertFalse(STOPS & verbs, "nothing was stopped under another operation")
                         signalled.assert_not_called()
                         self.assertIsNotNone(job[0], "the job is left, as reported")
