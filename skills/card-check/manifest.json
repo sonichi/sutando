@@ -1,0 +1,25 @@
+{
+  "name": "card-check",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "A check on a decision card before it goes to the owner, off until a computer turns it on. A question of a plain kind (four listed kinds) goes to the lead agent first and reaches the owner only when the lead sends it up or has not answered in time; every other question goes to the owner at once. A merge card must say who tried the change, or that it was not tried.",
+  "owner_question_gate": "scripts/card_check_gate.py",
+  "config": {
+    "CARD_CHECK": "off",
+    "CARD_CHECK_COUNT": "off",
+    "CARD_CHECK_LEAD": "",
+    "CARD_CHECK_PLAIN_KINDS": "design-choice who-reviews wording order-of-work",
+    "CARD_CHECK_PLAIN_KINDS_HASH": "70db69f6186df10a1a8f610a2e822b2cb67be283dd4c6c106ab58be28c6f28f6",
+    "CARD_CHECK_WAIT_MINUTES": "15",
+    "CARD_CHECK_URGENT_WAIT_MINUTES": "5",
+    "CARD_CHECK_NIGHT_START": "22:00",
+    "CARD_CHECK_NIGHT_END": "08:00",
+    "CARD_CHECK_OWNER_ZONE": "",
+    "CARD_CHECK_OWNER_BRANCHES": "main"
+  },
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  }
+}
