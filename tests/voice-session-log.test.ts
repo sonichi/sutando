@@ -7,17 +7,19 @@ import { join } from 'node:path';
 import { VoiceSession } from 'bodhi-realtime-agent';
 import { sessionLog } from '../src/voice-turn-log.js';
 
+/** The two places of the library where words arrive. */
+type Library = { transport: { onInputTranscription(said: string): void }; shadowStt: { commit(turn: number): void; handleShadowTranscript(said: string, turn: number): void } };
+
 /** The library's session, given `said` as its provider does, with a second transcription that heard `shadow`. */
 function linesOf(log: ((line: string) => void) | undefined, said: string, shadow: string): string[] {
 	const lines: string[] = [];
 	const spy = mock.method(console, 'log', (line: unknown) => { lines.push(String(line)); });
 	try {
 		const provider = { start: async () => {}, stop: async () => {}, feedAudio() {}, commit() {}, configure() {}, onTranscript: undefined as unknown };
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		const session = new VoiceSession({
 			sessionId: 's', userId: 'u', apiKey: 'unused', port: 0, geminiModel: 'unused', upstreamLossPolicy: 'hold',
 			agents: [{ name: 'main', instructions: 'x', tools: [] }], initialAgent: 'main', shadowSttProvider: provider, log,
-		} as never) as any;
+		} as never) as unknown as Library;
 		session.transport.onInputTranscription(said);
 		session.transport.onInputTranscription(`${said}\nand "more"`);
 		session.shadowStt.commit(1);
