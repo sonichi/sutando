@@ -767,6 +767,19 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         card.message = "```\nrm -rf ./build\n```\n\n" + "Go on, " * 20 + "yes?"
         self.assertTrue(held.shown(card).startswith("Not run yet, words checked.\n\n```\n"), held.shown(card))
 
+    def test_an_answer_that_is_not_text_holds_a_yes_too(self):
+        for answer in (["if safe"], {"note": "if safe"}, False, 0):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.assertEqual((self._tap(answer=answer), self._pressed()), ("held", []))
+                self.assertTrue(self.h.last_words.startswith(json.dumps(answer) + " ["), self.h.last_words)
+        for answer in ([], {}):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.assertEqual(self._tap(answer=answer), "applied", "nothing was said")
+        self.setUp()
+        self.assertEqual(self._tap("deny", answer=["if safe"]), "applied", "a No never waits")
+
     def _type(self, text, at=None, eid="$typed"):
         import datetime
         sent = {} if at is None else {"timestamp": datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat()}

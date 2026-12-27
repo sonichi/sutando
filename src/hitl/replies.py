@@ -87,6 +87,14 @@ def typed_words(req: HumanRequirement, reply: ActionReply) -> str:
     return "" if words.casefold() in pressed else words
 
 
+def _as_text(reply: ActionReply) -> ActionReply:
+    """The reply with an answer that is not text (a list, an object) written out, so that a Yes waits for
+    it too. An empty one says nothing."""
+    if reply.answer is None or isinstance(reply.answer, str) or reply.answer in ([], {}):
+        return reply
+    return dataclasses.replace(reply, answer=json.dumps(reply.answer, ensure_ascii=False, default=str))
+
+
 def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     """What the owner typed with a tap when nothing else reads it, else "". A card about a session is
     finished by that session's monitor, which reads the button only; a `turn_on_action` card or a
@@ -242,7 +250,8 @@ class HitlReplyHandler:
         words = owed_words(card, reply)
         pressed = next((a for a in card.actions if a.id == reply.action_id), None) if card is not None else None
         # A driver's action file carries the button only, so its card holds back whether or not it names a session.
-        waits = words or (typed_words(card, reply) if pressed is not None and pressed.kind == TUI_ACTION_KIND else "")
+        said = _as_text(reply)
+        waits = owed_words(card, said) or (typed_words(card, said) if pressed is not None and pressed.kind == TUI_ACTION_KIND else "")
         if waits and pressed is not None and held_taps.approves(card, pressed):
             if self._hold(card, reply, waits):
                 return claimed
