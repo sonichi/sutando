@@ -103,6 +103,14 @@ jobs:
             throw "workspace mismatch: bash=$bashWorkspace pwsh=$pwshWorkspace"
           }
 
+      - name: Verify bash, Python and PowerShell launch-route readers agree
+        shell: pwsh
+        run: |
+          python tests/launch-route.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'launch-route.test.py failed' }
+          pwsh -NoProfile -File tests/windows-launch-route.test.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'windows-launch-route.test.ps1 failed' }
+
       - name: Verify Windows Python launcher fallback
         shell: bash
         run: bash tests/python-binary-windows.test.sh
@@ -173,6 +181,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'windows-dispatcher-collaborator.test.ps1 failed' }
 
       - name: Run Windows process and lock regressions
+        id: regressions
         shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
@@ -316,6 +325,7 @@ jobs:
           if ($failures.Count) { throw ($failures -join "; ") }
 
       - name: Run Windows TypeScript integrations
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
         shell: pwsh
         run: |
           .\node_modules\.bin\tsx.cmd --test --test-force-exit tests\task-bridge-result-scan-error.test.ts
@@ -324,6 +334,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'voice-agent-crash-only.test.ts failed' }
 
       - name: Compile Windows Python entry points
+        if: ${{ !cancelled() && steps.regressions.outcome != 'skipped' }}
         run: >-
           python -m py_compile
           src/screen-capture-server.py

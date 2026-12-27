@@ -456,7 +456,9 @@ def room_question_call(ask_id: str, question: str, context: Optional[str], defau
                for aid, (label, what) in zip(marked_ids(default_action, options, mark), choices)]
     # No row link: a question never sends the owner to edit a row.
     prompt = _clip(card_message(question, context, default_action, reason, options), QUESTION_PROMPT_MAX)
-    args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets"}
+    # Left out, the server takes free text as wanted and the card offers a field for it.
+    args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets",
+            "allow_free_text": False}
     for key in ("reply_to", "thread_root"):
         if facts.get(key):
             args[key] = facts[key]
@@ -893,6 +895,16 @@ def ask_owner(question: str, context: Optional[str] = None, urgency: str = "live
     return out
 
 
+def answer_in_words_rule(question_id: str = "<its question_id>") -> str:
+    """What the agent does when the owner writes an answer instead of tapping: one command, run before the
+    work, says each next step, so a tap and the words never both count and neither is lost."""
+    return ("If the owner answers a room question in words instead of tapping, that is an ordinary message, a task "
+            "of its own, and that task does what the words ask. Before it acts on them it runs `python3 "
+            f"src/pending_questions_reader.py words --question-id {question_id} --task-file <that message's task "
+            "file>` (without --task-file for words typed in this session) and does what that says. The task that asked wakes when the card closes and does not repeat the "
+            "work. If the words fit more than one open question, ask the owner which one they meant")
+
+
 def report_lines(out: dict) -> list:
     """What happened, one line per step; a store's own lines follow these."""
     lines = []
@@ -923,6 +935,7 @@ def report_lines(out: dict) -> list:
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
                      "src/pending_questions_reader.py answered --task-file <that task>`, which reads the "
                      "answer from the platform's record, never from the task's text")
+        lines.append(answer_in_words_rule())
     elif out.get("card"):
         lines.append(f"stored, not yet shown: decision card {out['card']} for {out['where']} — the gateway "
                      "posts it; nothing here sees the DM. His click arrives as a `hitl_click` task: run "

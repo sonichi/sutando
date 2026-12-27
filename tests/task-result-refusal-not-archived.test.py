@@ -16,10 +16,10 @@ import json
 import os
 import sys
 import tempfile
-import threading
-import time
 import types
 from pathlib import Path
+
+from _helpers.watcher_passes import WatcherPasses
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -42,22 +42,6 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     else:
         FAILURES.append(f"{name}{(' — ' + detail) if detail else ''}")
         print(f"  FAIL {name} {detail}")
-
-
-def _settle(predicate, timeout=4.0, interval=0.1):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return predicate()
-
-
-def _swallow(fn):
-    try:
-        fn()
-    except Exception:
-        pass
 
 
 def _seed(mod, task_id: str, body: str, headers: str = "") -> tuple[Path, Path]:
@@ -145,13 +129,11 @@ def slack_phase() -> None:
         mod.pending_replies[tid] = {"channel": "C-TEST", "thread_ts": None,
                                     "access_tier": "owner"}
 
-    threading.Thread(target=lambda: _swallow(mod.result_watcher), daemon=True).start()
-
-    check("the refused send was attempted", _settle(lambda: attempts["n"] > 0),
+    # Whole passes: one that archives a refused reply has done so by now.
+    passes = WatcherPasses(mod)
+    check("the refused send was attempted", attempts["n"] > 0,
           "watcher never reached the send")
-
-    # Give the drain a chance to (wrongly) archive before asserting survival.
-    time.sleep(0.6)
+    passes.next()
     check("a refused reply is NOT archived", rf.exists(),
           "result file was archived despite the refusal — reply lost")
     check("its task file is NOT archived", tf.exists(),
@@ -171,7 +153,7 @@ def slack_phase() -> None:
 
     mod._send_reply = _delivers
     check("a delivered reply IS consumed",
-          _settle(lambda: not rf.exists() and delivered["n"] > 0),
+          passes.until(lambda: not rf.exists() and delivered["n"] > 0),
           "result survived a successful delivery — the gate is stuck closed")
 
 
@@ -211,12 +193,10 @@ def telegram_phase() -> None:
     rf, tf = _seed(mod, tid, "a reply telegram will refuse",
                    "source: telegram\nchat_id: 4242\n")
 
-    threading.Thread(target=lambda: _swallow(mod.main), daemon=True).start()
-
-    check("the refused send was attempted", _settle(lambda: attempts["n"] > 0),
+    passes = WatcherPasses(mod, mod.main)
+    check("the refused send was attempted", attempts["n"] > 0,
           "watcher never reached the send")
-
-    time.sleep(0.6)
+    passes.next()
     check("a refused reply is NOT archived", rf.exists(),
           "result file was archived despite ok=False — reply lost")
     check("its task file is NOT archived", tf.exists(),
@@ -232,7 +212,7 @@ def telegram_phase() -> None:
 
     mod.send_reply = _delivers
     check("a delivered reply IS consumed, proving routing survived",
-          _settle(lambda: not rf.exists() and delivered["n"] > 0),
+          passes.until(lambda: not rf.exists() and delivered["n"] > 0),
           "result survived a successful delivery — gate stuck closed or route lost")
 
 

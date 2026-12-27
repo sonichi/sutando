@@ -26,6 +26,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -71,7 +72,7 @@ class CoreContinue(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(td.name) / "claude"
         self.cfg.mkdir()
-        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         self.sign_in("A")
@@ -587,8 +588,8 @@ class CoreContinue(unittest.TestCase):
             self.assertEqual(pane_gate.send_verdict(code), "refused", "refused before anything was typed")
         for code in (1, 9, 75, 124, 125, 42, 137, -9, None):
             self.assertEqual(pane_gate.send_verdict(code), "unknown", f"exit {code} may have typed")
-        for code in (5, 7):
-            self.assertEqual(pane_gate.send_verdict(code, "codex"), "unknown", "Codex withholds Enter after the write")
+        for code, said in ((5, "refused"), (7, "refused"), (9, "unknown"), (10, "unknown")):
+            self.assertEqual(pane_gate.send_verdict(code, "codex"), said, "5 and 7 are before the typing for Codex too")
         self.assertEqual(pane_gate.EXIT_STATUS[9], "typed-not-sent")
 
     def test_the_post_write_reading(self):
