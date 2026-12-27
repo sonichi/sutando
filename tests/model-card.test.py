@@ -499,7 +499,7 @@ class Settle(Base):
     def test_every_documented_failure_posts_the_error_card_with_its_reason(self):
         self.using("opus")
         documented = sorted(mc.REASONS)
-        self.assertEqual(documented, list(range(1, 12)))
+        self.assertEqual(documented, [*range(1, 12), 19])
         switch = mc.SWITCH.read_text()
         for code in documented:
             self.assertTrue(f"exit {code}" in switch, f"switch-model.sh no longer exits {code}")

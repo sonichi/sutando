@@ -10,7 +10,7 @@ track moves" path the context-reconstruct skill prescribes; `append` is the per-
 A write that rotates says so on stderr. `append` rotates in its own lock when the entry crosses
 the read budget, and a silent rotation is how a later pass reads a head whose older entries moved
 without anyone deciding that; the pin-only `oversized` case is reported too, since nothing was cut.
-Exit 0 written; 1 empty stdin; 2 usage.
+Exit 0 written; 1 empty, closed or silent stdin (`result_publish.read_stdin`'s limit); 2 usage.
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from current_track import DEFAULT_KEEP, _size, append, replace  # noqa: E402
+from result_publish import NoStdin, read_stdin  # noqa: E402
 
 OPS = {"append": append, "replace": replace}
 
@@ -28,7 +29,11 @@ def main(argv=None) -> int:
     if len(argv) != 2 or argv[0] not in OPS:
         print("usage: current-track-write.py append|replace <current-track.md>  (text on stdin)", file=sys.stderr)
         return 2
-    text = sys.stdin.read()
+    try:
+        text = read_stdin()
+    except NoStdin as exc:
+        print(f"current-track-write: {exc}, nothing written ({argv[0]})", file=sys.stderr)
+        return 1
     if not text.strip():
         print(f"current-track-write: empty stdin, nothing written ({argv[0]})", file=sys.stderr)
         return 1

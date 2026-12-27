@@ -38,11 +38,13 @@ def box(*rows):
 
 
 class Pane:
-    """What the pane shows, and the keys sent to it; `react(keys, pane)` is the stand-in Claude Code."""
+    """What the pane shows, and the keys sent to it; `react(keys, pane)` is the stand-in Claude Code. A line typed into
+    it shows in its box, unless it is `deaf`, and goes to `react` with its Enter, as one entry of `sent`."""
+    deaf, busy = False, 0
 
     def __init__(self, react=None, session=True, rc=0):
         self.text, self.sent, self.react, self.session, self.rc = box(), [], react, session, rc
-        self.sock, self.tmux = "/s", "tmux"
+        self.sock, self.tmux, self.typed = "/s", "tmux", None
 
     def has_session(self, name=None):
         return self.session
@@ -54,10 +56,25 @@ class Pane:
         if isinstance(self.rc, Exception):
             raise self.rc
         keys = argv[argv.index("--") + 1:]
+        if self.rc == 0 and keys[0] == "/model" and keys[-1] != "Enter":
+            self.typed, self.before = keys, self.text
+            self.text = self.text if self.deaf else self.text + "\n" + box(" ".join([keys[0], *keys[2:]]))
+            return types.SimpleNamespace(returncode=0)
+        if keys[0] == "BSpace":
+            self.typed, self.text = None, self.before
+            return types.SimpleNamespace(returncode=0)
+        if keys == ["Enter"] and self.typed and self.busy:
+            self.busy -= 1
+            return types.SimpleNamespace(returncode=tmux_pane_keys.BUSY)
+        if keys == ["Enter"] and self.typed:
+            keys, self.typed, self.text = [*self.typed, "Enter"], None, self.before
         self.sent.append(keys)
+        return types.SimpleNamespace(returncode=self.answer(keys))
+
+    def answer(self, keys):
         if self.rc == 0 and self.react:
             self.react(keys, self)
-        return types.SimpleNamespace(returncode=self.rc)
+        return self.rc
 
 
 def lc_for(pane, root):
@@ -91,6 +108,36 @@ class SwitchModel(unittest.TestCase):
         for body in ("[", "[1]", json.dumps({"model": None})):
             record.write_text(body)
             self.assertEqual(launcher.switched_model(self.root), "", body)
+
+    def test_a_refused_enter_leaves_no_line_behind(self):
+        """What stayed in the box was our own, and every later switch was refused for it."""
+        pane = Pane(says)
+        pane.busy, lc = 1, lc_for(pane, self.root)
+        switched, line = lc.switch_model(REC, "opus")
+        self.assertEqual((switched, "may still stand" in line, pane.text), (False, False, box()), line)
+        self.assertEqual(lc.switch_model(REC, "opus"), (True, "switched to opus"))
+        # It can't be taken out again: that is said.
+        stuck = Pane(says)
+        stuck.busy, lc = 1, lc_for(stuck, self.root)
+        with mock.patch.object(lc, "send_keys", return_value=tmux_pane_keys.BUSY), mock.patch.object(launcher, "TAKE_BACK_S", 0.0):
+            switched, line = lc.switch_model(REC, "opus")
+        self.assertEqual((switched, line.endswith("; /model opus may still stand in its input box")), (False, True), line)
+
+    def test_a_line_drawn_late_is_waited_for(self):
+        pane = Pane(says)
+        lc, slept, look = lc_for(pane, self.root), [], pane.capture
+        lc.sleep = slept.append
+        pane.capture = lambda pane_id, styled=False: pane.before if pane.typed and len(slept) < 3 else look(pane_id, styled)
+        self.assertEqual((lc.switch_model(REC, "opus"), len(pane.sent)), ((True, "switched to opus"), 1))
+        self.assertGreaterEqual(len(slept), 3)
+
+    def test_a_line_the_screen_swallowed_gets_no_enter(self):
+        pane = Pane(says)
+        pane.deaf, lc = True, lc_for(pane, self.root)
+        with mock.patch.object(launcher, "TYPED_S", 0.0):
+            switched, line = lc.switch_model(REC, "opus")
+        self.assertEqual((switched, pane.sent, launcher.switched_model(self.root)), (False, [], ""))
+        self.assertIn("Enter was not pressed", line)
 
     def test_what_is_not_a_model_or_has_no_session_sends_nothing(self):
         pane = Pane(says)
@@ -418,13 +465,11 @@ class SwitchModel(unittest.TestCase):
 
     def test_a_confirmation_that_may_not_have_been_sent_is_tried_once_and_is_not_a_switch(self):
         class Asks(Pane):
-            def run(self, argv, **kw):
-                keys = argv[argv.index("--") + 1:]
-                self.sent.append(keys)
+            def answer(self, keys):
                 if keys[0] == "/model":
                     self.text += "\nYes, switch / No, go back"
-                    return types.SimpleNamespace(returncode=0)
-                return types.SimpleNamespace(returncode=tmux_pane_keys.UNCERTAIN)
+                    return 0
+                return tmux_pane_keys.UNCERTAIN
 
         pane = Asks()
         lc = lc_for(pane, self.root)
@@ -442,12 +487,10 @@ class SwitchModel(unittest.TestCase):
 
     def test_a_dialog_that_could_not_be_cancelled_is_said_to_be_still_on_screen_and_switches_take_turns(self):
         class Asks(Pane):
-            def run(self, argv, **kw):
-                keys = argv[argv.index("--") + 1:]
-                self.sent.append(keys)
+            def answer(self, keys):
                 if keys[0] == "/model":
                     self.text += "\nYes, switch / No, go back"
-                return types.SimpleNamespace(returncode=0 if keys[0] == "/model" else 1)
+                return 0 if keys[0] == "/model" else 1
 
         switched, line = lc_for(Asks(), self.root).switch_model(REC, "opus")
         self.assertEqual((switched, line.endswith("Its question may still be on the session's screen.")), (False, True), line)

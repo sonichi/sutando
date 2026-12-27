@@ -29,6 +29,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "flaky-to-author" / "scripts"))
 import flaky_key as fk  # noqa: E402
+from python_checks import python_check_extent  # noqa: E402
 
 
 def _generic_tests(n: int) -> str:
@@ -458,6 +459,31 @@ class PythonChecks(unittest.TestCase):
     def test_a_title_checked_in_two_places_is_listed_twice_so_nobody_is_named_for_it(self):
         self.assertEqual(self.titles(self.REPORTER, "check('keeps it', x)\ncheck('keeps it', y)\n"),
                          [("keeps it", 2), ("keeps it", 3)])
+
+    TABLE = "CASES = [\n    ('keeps it', 1),\n    # why\n    ('drops it',\n     2),\n]\n"
+    LOOP = "for name, n in CASES:\n    ok = run(n)\n    print(f\"  {'PASS' if ok else 'FAIL'} {name} (n={n})\")\n"
+
+    def test_the_rows_of_a_table_are_checks_titled_by_the_column_the_loop_prints(self):
+        status = "for name, n in CASES:\n    status = 'PASS' if run(n) else 'FAIL'\n    print(f'  {status} {name}')\n"
+        inside = "def main():\n" + "".join("    " + line + "\n" for line in self.LOOP.splitlines())
+        for loop in (self.LOOP, status, inside):
+            with self.subTest(loop=loop):
+                self.assertEqual(self.titles(self.TABLE, loop), [("keeps it", 1), ("drops it", 3)])
+                self.assertEqual(python_check_extent(self.TABLE + loop, "drops it"), (3, 5), "its own row and the comment")
+        second = "CASES = [(1, 'keeps it'), (2, 'drops it')]\n" + self.LOOP.replace("name, n in", "n, name in")
+        self.assertEqual([t for t, _ in self.titles(second, "")], ["keeps it", "drops it"])
+
+    def test_a_table_nothing_is_guessed_from(self):
+        for what, src in {
+                "no verdict before the name": self.TABLE + "for name, n in CASES:\n    print(name)\n",
+                "two names after a verdict": self.TABLE + "for a, b in CASES:\n    print('ok', a)\n    print('FAIL', b)\n",
+                "a verdict word among other text": self.TABLE + "for name, n in CASES:\n    s = 'ok ' + run(n)\n    print(s, name)\n",
+                "a table that is filled later": self.TABLE + "CASES = load()\n" + self.LOOP,
+                "a table from a call": "CASES = load()\n" + self.LOOP,
+                "rows of another length": "CASES = [('keeps it',)]\n" + self.LOOP,
+                "a title that is no text": "CASES = [(NAME, 1)]\n" + self.LOOP}.items():
+            with self.subTest(what=what):
+                self.assertEqual(self.titles(src, ""), [])
 
     def test_nothing_is_guessed(self):
         for what, src in {

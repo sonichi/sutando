@@ -24,6 +24,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.process_group import wait_exited  # noqa: E402
+
 # This suite drives the real `run()` tick, which emits cron telemetry via
 # `_emit_cron_telemetry` -> `task_processed(..., flush=True)`. The flush path is
 # a BLOCKING `urlopen` to the PostHog host, so without this every tick here
@@ -996,7 +999,6 @@ def _run_all():
 def test_shell_command_timeout_kills_the_whole_process_tree():
     """An unbounded command would stall the tick that holds the state lock, and
     killing only the shell leaves grandchildren holding the pipes."""
-    import os
     import tempfile
     import time as _t
     marker = Path(tempfile.mkdtemp()) / "grandchild.pid"
@@ -1006,14 +1008,8 @@ def test_shell_command_timeout_kills_the_whole_process_tree():
     elapsed = _t.monotonic() - started
     check(rc == 124, "timeout returns 124")
     check(elapsed < 20, "timeout is bounded")
-    _t.sleep(0.5)
     gpid = int(marker.read_text().strip())
-    try:
-        os.kill(gpid, 0)
-        alive = True
-    except OSError:
-        alive = False
-    check(not alive, "grandchild is killed, not just the shell")
+    check(wait_exited(gpid), "grandchild is killed, not just the shell")
 
 
 def test_shell_command_output_is_bounded():

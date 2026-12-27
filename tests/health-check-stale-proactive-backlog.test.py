@@ -98,6 +98,12 @@ class StaleProactiveBacklogTest(unittest.TestCase):
 
     # --- negative -------------------------------------------------------
 
+    def test_a_body_whose_time_is_over_is_left_alone_on_purpose(self) -> None:
+        self._write("results/proactive-expires-at-1700000000-x.to-ag2space.txt", TWO_HOURS)
+        self.assertEqual(hc.check_stale_proactive_backlog()["status"], "ok")
+        self._write("results/proactive-until-2026-review.txt", TWO_HOURS)
+        self.assertIn("proactive-until-2026-review.txt", hc.check_stale_proactive_backlog()["detail"])
+
     def test_fresh_body_is_not_reported(self) -> None:
         # Between the write and the consumer's claim the file legitimately sits.
         self._write("results/proactive-fresh.txt")
