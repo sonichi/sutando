@@ -44,7 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -67,7 +67,7 @@ from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as 
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
-                               signed_in_since)
+                               login_result_in, signed_in_since)
 
 REPO = _SRC.parent
 SEND_LINE = REPO / "scripts" / "tmux-send-line.sh"
@@ -609,6 +609,7 @@ def limit_banner(capture: str) -> Optional[FrameAbnormal]:
 class LimitBaseline:
     banner: Tuple[str, ...]   # the banner rows, reset time included
     seen: frozenset           # every completed turn on screen when that banner was first seen
+    outrun_at: Optional[float] = None  # when the screen last showed that the newest turn under it ran
 
 
 def limit_baseline(capture: str) -> LimitBaseline:
@@ -632,6 +633,9 @@ def spinner_elapsed(row: str) -> Optional[int]:
     return None
 #: A delivery the limit refuses ends within seconds; a turn running longer was served.
 FLIGHT_MIN_S = 10
+#: How long a banner stays outrun with no turn on screen to show it: past the start or end of a
+#: turn, short of hiding a refusal that no poll saw.
+OUTRUN_KEEP_S = 60.0
 # A turn waiting rather than working: a limit, a retry or a cancellable wait on its rows.
 _WAIT_TEXT = re.compile(r"\bretry(?:ing)?\b|\brate[ -]?limit|\boverloaded\b|\battempt \d+"
                         r"|esc to cancel|\b429\b", re.I)
@@ -688,7 +692,8 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
     """A quota-only banner is a line from before the reset, scrollback, not a hold, when
     the seat shows it is not held: a turn is in flight above the composer, the CLI signed in
     again after the limit (signed_in_after_limit), the newest turn
-    finished since `baseline` (limit_baseline of the first capture showing the banner) ran,
+    finished since `baseline` (limit_baseline of the first capture showing the banner) ran
+    and no refusal stands below it that a sign-in has not answered,
     or a FRESH proxy record says accepted for a seat ROUTED through that proxy. A newest
     turn that was refused holds whatever the record says. Anything else keeps the hold --
     another abnormal family, no newer turn, an unrouted or unobserved seat, or a record
@@ -705,7 +710,7 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
     if capture is not None and baseline is not None:
         new = [ran for key, ran in _turns(capture) if key not in baseline.seen]
         if new:
-            return new[-1]
+            return new[-1] and not _refusal_stands(capture)
     try:
         ws = workspace if workspace is not None else resolve_workspace()
         return provider_allows_now(ws, socket, session, probe=probe)
@@ -713,9 +718,36 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
         return False
 
 
-def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True):
+def _rows_below_refusal(capture: str) -> Optional[List[str]]:
+    """The rows under a refusal below the last completed turn, None without one: the turn
+    that hit it shows no finished row."""
+    below = None
+    for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]:
+        plain = _SGR.sub("", ln)
+        if TURN_DONE.match(plain):
+            below = None
+        elif refusal_line(plain.strip()):
+            below = []
+        elif below is not None:
+            below.append(plain)
+    return below
+
+
+def _refused_since_last_turn(capture: str) -> bool:
+    return _rows_below_refusal(capture) is not None
+
+
+def _refusal_stands(capture: str) -> bool:
+    """Such a refusal, and no sign-in under it: a new login answers it."""
+    below = _rows_below_refusal(capture)
+    return below is not None and not login_result_in("\n".join(below))
+
+
+def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True, now=None):
     """(stale, baseline) for this poll's limit banner. The baseline is taken when a banner
-    first shows, and again when its text changes; the newest turn since then decides.
+    first shows, and again when its text changes; the newest turn since then decides, and
+    is remembered for OUTRUN_KEEP_S once its row has scrolled away, or until a turn is refused.
+    `now` is a monotonic time in seconds.
     A banner holds nothing on a seat that owes no work (`owes_work` False). An unknown
     queue (None) holds like an owed one: a count that could not be read is not zero.
     The seat monitor and the pool sweep both judge staleness here."""
@@ -725,9 +757,21 @@ def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_w
     current = limit_baseline(pane)
     if baseline is None or baseline.banner != current.banner:
         baseline = current
+    now = time.monotonic() if now is None else now
+    new = [ran for key, ran in _turns(pane) if key not in baseline.seen]
+    at = baseline.outrun_at
+    if _refused_since_last_turn(pane) or (new and not new[-1]):
+        at = None
+    elif new or turn_in_flight(pane):
+        at = now
+    elif at is not None and now - at > OUTRUN_KEEP_S:
+        at = None
+    baseline = replace(baseline, outrun_at=at)
     if owes_work is False:
         return True, baseline
-    return limit_is_stale(abn, workspace, socket, session, capture=pane, baseline=baseline), baseline
+    only_limits = all(n in PROVIDER_LIMIT_PATTERNS for n in abn.names)
+    return (at is not None and only_limits) or limit_is_stale(
+        abn, workspace, socket, session, capture=pane, baseline=baseline), baseline
 
 
 def classify_pane(capture: Optional[str], adapter: RuntimeAdapter, workspace=None,

@@ -734,6 +734,7 @@ class PartialSave(AddBase):
                 mock.patch.object(signins, "_put_back", return_value=False):
             rc, out = self.submit()
         self.assertEqual((rc, out["say"]), (1, signins.UNCONFIRMED.format(label="carol@example.org · Carol Co")))
+        self.assertIn("couldn't confirm the new sign-in for carol@example.org · Carol Co", out["say"])
         self.assertNotIn("is saved", out["say"])
         self.assertTrue(self.ws.joinpath(*signins.PENDING).exists(), "the next card checks the Keychain")
         self.post()
@@ -754,7 +755,7 @@ class PartialSave(AddBase):
                 listed = self.key() in signins._index(self.ws)
                 self.assertEqual(listed, words is signins.LISTED_LATER)
                 if listed:
-                    signins.forget(self.ws, None, self.key())
+                    signins.forget(self.ws, self.ws / "no-sign-in", self.key())
         with mock.patch.object(signins, "_read", side_effect=signins.KeychainError("locked")):
             self.assertFalse(signins._holds_saved(self.key(), "0" * 16), "an unreadable Keychain is never 'saved'")
 

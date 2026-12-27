@@ -274,10 +274,10 @@ class PutInUse(suite.SelfRunBase):
     def test_a_write_that_fails_is_undone_or_never_made(self):
         real = signins._write
 
-        def refuse(service, account, secret):
+        def refuse(service, account, secret, **kw):
             if service == self.service:
                 raise signins.Unwritable("too large to write safely")
-            return real(service, account, secret)
+            return real(service, account, secret, **kw)
         with mock.patch.object(signins, "_write", refuse):
             ok, words = self.put()
         self.assertFalse(ok)
@@ -285,12 +285,12 @@ class PutInUse(suite.SelfRunBase):
         self.untouched()
         calls = []
 
-        def write(service, account, secret):
+        def write(service, account, secret, **kw):
             if service == self.service:
                 calls.append(service)
                 if len(calls) == 1:
                     raise signins.KeychainError("it did not read back")
-            return real(service, account, secret)
+            return real(service, account, secret, **kw)
         with mock.patch.object(signins, "_write", write):
             ok, words = self.put()
         self.assertFalse(ok)

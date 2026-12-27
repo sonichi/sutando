@@ -223,6 +223,50 @@ class StartupShGuard(unittest.TestCase):
             self.assertEqual((plain.returncode, plain.stdout), (0, "started\n"), plain.stderr)
 
 
+def _restart_sh_guard():
+    text = (REPO / "src" / "restart.sh").read_text(encoding="utf-8")
+    return text, re.findall(r'^if \[ "\$\{1:-\}" != "--stop-only" \]; then\n  case "\$\(uname -s\)" in MINGW.*?^fi\n',
+                            text, re.S | re.M)
+
+
+class RestartShGuard(unittest.TestCase):
+    def test_one_guard_and_it_runs_before_anything_is_stopped(self):
+        text, found = _restart_sh_guard()
+        self.assertEqual(len(found), 1)
+        for effect in ('_shutdown_state mark "', "voice-lock.py", "\npkill ", "deliberate-restart", "core_heartbeat.py"):
+            self.assertLess(text.index(found[0]), text.index(effect), effect)
+
+    def _run_guard(self, env, *args, uname="", repo=REPO):
+        script = 'REPO="$1"; shift\n' + (f"uname() {{ echo {uname}; }}\n" if uname else "") + \
+            _restart_sh_guard()[1][0] + "echo stopping\n"
+        return subprocess.run([_bash(), "-c", script, "guard", Path(repo).as_posix(), *args], env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+
+    def test_windows_without_the_opt_in_stops_nothing_and_every_other_host_goes_on(self):
+        with tempfile.TemporaryDirectory() as ws:
+            for args in ((), ("--rebuild-app",)):
+                plain = self._run_guard(_workspace_env(ws), *args)
+                if WINDOWS:
+                    self.assertEqual((plain.returncode, plain.stdout), (1, ""), plain.stderr)
+                    self.assertIn("nothing was stopped", plain.stderr)
+                    self.assertIn("pwsh -File src/restart.ps1", plain.stderr)
+                else:
+                    self.assertEqual((plain.returncode, plain.stdout, plain.stderr), (0, "stopping\n", ""))
+            opted = self._run_guard(_workspace_env(ws, "posix"))
+            self.assertEqual((opted.returncode, opted.stdout), (0, "stopping\n"), opted.stderr)
+
+    def test_a_stop_without_a_restart_is_never_refused(self):
+        with tempfile.TemporaryDirectory() as ws:
+            r = self._run_guard(_workspace_env(ws), "--stop-only")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "stopping\n", ""))
+
+    def test_macos_and_linux_never_read_the_route(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as empty:
+            for name in ("Darwin", "Linux"):
+                r = self._run_guard(_workspace_env(ws), uname=name, repo=empty)     # no reader there to ask
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "stopping\n", ""), name)
+
+
 class StartupPs1Guard(unittest.TestCase):
     def test_startup_ps1_asks_the_reader_before_it_resolves_the_workspace(self):
         text = (REPO / "src" / "startup.ps1").read_text(encoding="utf-8")
