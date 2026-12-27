@@ -97,6 +97,13 @@ def _slack():
     return send
 
 
+def _at_once(coroutine):
+    """Run it without its sleeps: Discord's "typing" is shown for half a second after each task is written."""
+    sleep = asyncio.sleep
+    with patch.object(asyncio, "sleep", lambda *_: sleep(0)):
+        return asyncio.run(coroutine)
+
+
 def _discord():
     stub = sys.modules["discord"] = types.ModuleType("discord")
     stub.Intents = type("Intents", (), {"default": staticmethod(lambda: types.SimpleNamespace(message_content=False))})
@@ -123,10 +130,10 @@ def _discord():
                 guild=None, message_snapshots=[], type=0, mentions=[], role_mentions=[],
                 created_at=datetime.datetime.now(datetime.timezone.utc))
         if m.edited:
-            return asyncio.run(bridge.on_message_edit(message("before", 5000 + n), message(m.text, 5000 + n)))
+            return _at_once(bridge.on_message_edit(message("before", 5000 + n), message(m.text, 5000 + n)))
         quoted = types.SimpleNamespace(message_id=4999, channel_id=777, guild_id=None,
                                        resolved=message(m.quoted, 4999)) if m.quoted else None
-        asyncio.run(bridge._handle_discord_message(message(m.text, 5000 + n, quoted)))
+        _at_once(bridge._handle_discord_message(message(m.text, 5000 + n, quoted)))
     return send
 
 

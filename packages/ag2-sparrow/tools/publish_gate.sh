@@ -13,6 +13,7 @@ WORKERS=$(( $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2) + 1 ))
 RECDIR="$(mktemp -d)"; trap 'rm -rf "$RECDIR"' EXIT
 ls packages/ag2-sparrow/tests/test_*.py \
   | bash scripts/shard-by-cost.sh "$SHARDS" "$SHARD" tests/sparrow-suite-costs.txt > "$RECDIR/files"
+python3 scripts/real_home_guard.py before "$RECDIR/home-names"
 bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" python3
 failed=()
 idx=0
@@ -27,6 +28,7 @@ while IFS= read -r t; do
   fi
 done < "$RECDIR/files"
 python3 "$DRIFT"
+python3 scripts/real_home_guard.py after "$RECDIR/home-names" || failed+=("scripts/real_home_guard.py")
 if [ "${#failed[@]}" -ne 0 ]; then
   printf 'publish gate: %s suite(s) failed:\n' "${#failed[@]}"
   printf '  %s\n' "${failed[@]}"

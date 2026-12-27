@@ -71,14 +71,14 @@ class _Claim(unittest.TestCase):
         self.assertEqual(gw._provision_base(), "https://chat.example/api")
 
     def test_claim_parks_once_and_surfaces_code_device_side(self):
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = self._serve(
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = self._serve(
             {"ok": True, "pending": True, "approval_code": "beef1234"})
         try:
             gw._reenroll_claim()
             gw._reenroll_claim()  # same episode: no second POST
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
         self.assertEqual(len(self.posted), 1)
         url, payload = self.posted[0]
         self.assertEqual(url, "https://chat.example/api/connect/reenroll")
@@ -89,7 +89,8 @@ class _Claim(unittest.TestCase):
 
     def test_kill_switch_and_missing_identity_never_claim(self):
         gw.REENROLL_ENABLED = False
-        gw.urllib.request.urlopen = lambda *a, **k: self.fail("claimed while disabled")
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = lambda *a, **k: self.fail("claimed while disabled")
         try:
             gw._reenroll_claim()
             self.assertIsNone(gw._reenroll_state["code"])
@@ -103,25 +104,25 @@ class _Claim(unittest.TestCase):
             gw._reenroll_claim()  # runs, but refuses without identity
             self.assertIsNone(gw._reenroll_state["code"])
         finally:
-            gw.urllib.request.urlopen = urllib.request.urlopen
+            gw.gateway_instance.urlopen = real
 
     def test_claim_refusal_is_swallowed(self):
-        real = gw.urllib.request.urlopen
+        real = gw.gateway_instance.urlopen
 
         def refuse(req, timeout=0):
             raise urllib.error.HTTPError(req.full_url, 409, "conflict", {},
                                          io.BytesIO(b'{"error":"already_registered"}'))
-        gw.urllib.request.urlopen = refuse
+        gw.gateway_instance.urlopen = refuse
         try:
             gw._reenroll_claim()  # must not raise
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
         self.assertIsNone(gw._reenroll_state["code"])
 
     def test_transient_claim_failure_retries_after_cadence(self):
         # Review P1: a failed POST must not burn the episode — it retries
         # once REENROLL_CLAIM_RETRY_S has passed, and stops once parked.
-        real = gw.urllib.request.urlopen
+        real = gw.gateway_instance.urlopen
         calls = {"n": 0}
 
         def flaky(req, timeout=0):
@@ -130,7 +131,7 @@ class _Claim(unittest.TestCase):
                 raise OSError("connection refused")  # recovery service deploying
             return self._serve({"ok": True, "pending": True,
                                 "approval_code": "beef1234"})(req, timeout)
-        gw.urllib.request.urlopen = flaky
+        gw.gateway_instance.urlopen = flaky
         try:
             gw._reenroll_claim()                       # fails, stamps cadence
             self.assertIsNone(gw._reenroll_state["code"])
@@ -143,7 +144,7 @@ class _Claim(unittest.TestCase):
             gw._reenroll_claim()                       # parked: one-claim invariant
             self.assertEqual(calls["n"], 2)
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
 
 
     def test_identity_falls_back_to_the_channel_env_file(self):
@@ -154,13 +155,13 @@ class _Claim(unittest.TestCase):
         saved = gw._config_from_channel_env
         gw._config_from_channel_env = (
             lambda k: "@file.agent:ag2.space" if k == "AG2SPACE_USER_ID" else "")
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = self._serve(
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = self._serve(
             {"ok": True, "pending": True, "approval_code": "beef1234"})
         try:
             gw._reenroll_claim()
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
             gw._config_from_channel_env = saved
         self.assertEqual(self.posted[-1][1]["agent_id"], "@file.agent:ag2.space")
         self.assertEqual(gw._reenroll_state["code"], "beef1234")
@@ -170,12 +171,13 @@ class _Claim(unittest.TestCase):
         gw.os.environ.pop("AGENT_ID", None)
         saved = gw._config_from_channel_env
         gw._config_from_channel_env = lambda k: "@file.agent:ag2.space"
-        gw.urllib.request.urlopen = lambda *a, **k: self.fail("claimed as a file's identity")
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = lambda *a, **k: self.fail("claimed as a file's identity")
         try:
             with mock.patch.dict(gw.os.environ, {gw.agent_identity.PINNED_KEY: "1"}):
                 gw._reenroll_claim()
         finally:
-            gw.urllib.request.urlopen = urllib.request.urlopen
+            gw.gateway_instance.urlopen = real
             gw._config_from_channel_env = saved
         self.assertIsNone(gw._reenroll_state["last_attempt_at"])
         self.assertTrue(any("launcher pinned no agent identity" in line for line in self.logs), self.logs)
@@ -190,13 +192,13 @@ class _Claim(unittest.TestCase):
         gw._reenroll_claim()   # no POST issued
         self.assertIsNone(gw._reenroll_state["last_attempt_at"])
         gw.os.environ["AGENT_MXID"] = "@probe.agent:ag2.space"
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = self._serve(
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = self._serve(
             {"ok": True, "pending": True, "approval_code": "beef1234"})
         try:
             gw._reenroll_claim()   # identity appeared -> claims immediately
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
         self.assertEqual(gw._reenroll_state["code"], "beef1234")
 
 
@@ -705,8 +707,8 @@ class _RecoverLoop(unittest.TestCase):
             resp.__enter__ = lambda *a: resp
             resp.__exit__ = lambda *a: False
             return resp
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = fake_urlopen
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = fake_urlopen
         # Probe succeeds only once a code is parked — else the now-unguarded
         # probe would resolve on cycle 1, before AGENT_MXID is ever written.
         gw._auth_probe = lambda: bool(gw._reenroll_state["code"])
@@ -715,7 +717,7 @@ class _RecoverLoop(unittest.TestCase):
             self.assertIn("recovered_at", gw._reenroll_state)
             self.assertTrue(any("without restart" in ln for ln in logs))
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
             self._restore(saved, env)
 
     def test_no_pointer_cohort_waits_stably_and_names_the_restart(self):
@@ -736,8 +738,8 @@ class _RecoverLoop(unittest.TestCase):
             probes["n"] += 1
             return False   # genuinely no fix available in this cohort
         gw._auth_probe = probe
-        real = gw.urllib.request.urlopen   # capture BEFORE mutating — the
-        gw.urllib.request.urlopen = lambda *a, **k: self.fail("no POST expected")
+        real = gw.gateway_instance.urlopen   # capture BEFORE mutating — the
+        gw.gateway_instance.urlopen = lambda *a, **k: self.fail("no POST expected")
         try:
             with self.assertRaises(SystemExit):   # singleton hard-stop, not FATAL-401
                 gw._recover_auth(401)
@@ -746,7 +748,7 @@ class _RecoverLoop(unittest.TestCase):
             self.assertGreater(probes["n"], 0)   # ran unguarded...
         finally:
             # module object is shared, so name-restoring reads the mock back
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
             self._restore(saved, env)
 
 
@@ -813,12 +815,12 @@ class _Refused(unittest.TestCase):
         def opener(req, timeout=0):
             raise urllib.error.HTTPError(req.full_url, status, "x", {},
                                          io.BytesIO(body))
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = opener
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = opener
         try:
             gw._reenroll_claim()
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
 
     def _block(self):
         gw._emit_gateway_status(False, error="auth rejected HTTP 401")
@@ -859,12 +861,12 @@ class _Refused(unittest.TestCase):
             resp.__enter__ = lambda *a: resp
             resp.__exit__ = lambda *a: False
             return resp
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = park
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = park
         try:
             gw._reenroll_claim()
         finally:
-            gw.urllib.request.urlopen = real
+            gw.gateway_instance.urlopen = real
         self.assertNotIn("refused", gw._reenroll_state)
         self.assertEqual(self._block(),
                          {"pending": True, "approval_code": "c0de",
@@ -975,9 +977,9 @@ class _Deleted(unittest.TestCase):
             if req.full_url.endswith("/connect/reenroll"):
                 self.claims.append(req.full_url)
             raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body))
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = opener
-        self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = opener
+        self.addCleanup(setattr, gw.gateway_instance, "urlopen", real)
 
     def _status(self):
         return json.loads(gw.GATEWAY_STATUS_FILE.read_text())
@@ -1473,9 +1475,9 @@ class _ReplacedKey(unittest.TestCase):
             resp.__enter__ = lambda *a: resp
             resp.__exit__ = lambda *a: False
             return resp
-        real = gw.urllib.request.urlopen
-        gw.urllib.request.urlopen = opener
-        self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+        real = gw.gateway_instance.urlopen
+        gw.gateway_instance.urlopen = opener
+        self.addCleanup(setattr, gw.gateway_instance, "urlopen", real)
 
     def _refused(self, code):
         return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(json.dumps({"code": code}).encode()))
@@ -1667,5 +1669,4 @@ class _ReplacedKey(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    import urllib.request  # noqa: F401 — used via gw.urllib in fixtures
     unittest.main(verbosity=1)

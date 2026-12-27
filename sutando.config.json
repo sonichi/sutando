@@ -44,6 +44,7 @@
     "down_bridge_action": "alert"
   },
   "bridges": {
-    "progress_stream": false
+    "progress_stream": false,
+    "agents_room": ""
   }
 }

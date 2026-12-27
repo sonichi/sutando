@@ -427,7 +427,7 @@ MENU_CLOSE_S = 3.0
 MENU_POLL_S = 0.3
 #: switch-model.sh's refusals made before /model is typed. Any other failure may follow a switch the
 #: CLI took (1: not recorded, 7: the send may have applied, 8: not confirmed, 15: the pane changed).
-SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14})
+SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14, 19})
 
 
 #: The banner of the CLI's own wait for the reset, the one Escape cancels.

@@ -9,6 +9,7 @@ Run: python3 tests/quota-account-reading.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.repo_files import repo_files
 
 isolate_os_environ()
 
@@ -347,12 +348,11 @@ class Reading(base.Served):
     def test_no_reader_in_the_repo_uses_it_to_hold_resume_or_switch(self):
         repo = HERE.parent
         users = []
-        for root in ("src", "skills", "packages"):
-            for path in (repo / root).rglob("*.py"):
-                if "test" in path.name or "__pycache__" in path.parts:
-                    continue
-                if "account_reading" in path.read_text(errors="replace"):
-                    users.append(str(path.relative_to(repo)))
+        for path in repo_files(repo, "src", "skills", "packages"):
+            if path.suffix != ".py" or "test" in path.name:
+                continue
+            if "account_reading" in path.read_text(errors="replace"):
+                users.append(str(path.relative_to(repo)))
         self.assertEqual(sorted(users), ["packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py", "src/quota_status.py"])
 
 

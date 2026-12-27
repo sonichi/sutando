@@ -22,6 +22,8 @@ import time
 import types
 from pathlib import Path
 
+from _helpers.watcher_passes import WatcherPasses
+
 os.environ.setdefault("SLACK_BOT_TOKEN", "xoxb-test-token-unhealthy")
 os.environ.setdefault("SLACK_APP_TOKEN", "xapp-test-token-unhealthy")
 os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="unhealthy-exit-ccd-")
@@ -200,7 +202,7 @@ if mod is not None:
 
     def _stalled_send(*a, **k):
         send_entered.set()
-        release_send.wait(60)
+        release_send.wait()
         return False
 
     mod._send_reply = _stalled_send
@@ -210,43 +212,56 @@ if mod is not None:
     (Path(mod.RESULTS_DIR) / f"{task_id}.txt").write_text("a reply Slack never acknowledges\n")
     watcher = threading.Thread(target=mod.result_watcher, daemon=True)
     watcher.start()
-    check("send-is-stalled", send_entered.wait(10), "result_watcher never reached the send")
+    check("send-is-stalled", send_entered.wait(60), "result_watcher never reached the send")
 
     # One probe that raises must be logged and survived, not end the health thread.
-    real_healthy, raised = mod._socket_healthy, []
+    real_healthy, raise_once = mod._socket_healthy, []
 
     def _flaky_healthy():
-        if not raised:
-            raised.append(1)
-            raise RuntimeError("probe failed")
+        if raise_once:
+            raise raise_once.pop()
         return real_healthy()
 
     mod._socket_healthy = _flaky_healthy
+    # The health loop goes one tick at a time, on a clock that only the ticks move.
+    now = [1000.0]
+
+    def _health_loop(**kw):
+        raise_once[:] = [RuntimeError("probe failed")]
+        client.connected = True
+        return WatcherPasses(mod, lambda: mod.socket_health_watchdog(tick=0.1, **kw), pause=0.1, now=lambda: now[0])
+
+    def _ticks(health, n):
+        """How many of n ticks it took until the loop exited, or n."""
+        for i in range(n):
+            if health.exited:
+                return i
+            now[0] += 0.1
+            health.next()
+        return n
+
     # A bare launch (startup.sh, no wrapper) has nothing to restart it: it must never exit.
     logged = []
     mod.print = lambda *a, **k: logged.append(" ".join(str(x) for x in a))
-    bare = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1}, daemon=True)
-    bare.start()
-    t = threading.Thread(target=mod.socket_health_watchdog, kwargs={"tick": 0.1, "armed": True}, daemon=True)
-    t.start()
-    time.sleep(2.5)
-    check("watchdog-healthy-no-exit", exits == [] and t.is_alive(), f"exits={exits}")
-    check("watchdog-survives-a-raising-probe", raised == [1] and t.is_alive())
+    bare = _health_loop()
+    check("bare-launch-logs-disarmed", sum("unhealthy-exit disarmed" in line for line in logged) == 1, f"{logged}")
+    _ticks(bare, 25)
+    client.connected = False
+    _ticks(bare, 20)
+    check("bare-launch-never-exits", not bare.exited and exits == [], f"exits={exits}")
+
+    armed = _health_loop(armed=True)
+    _ticks(armed, 25)
+    check("watchdog-healthy-no-exit", exits == [] and not armed.exited, f"exits={exits}")
+    check("watchdog-survives-a-raising-probe", raise_once == [] and not armed.exited)
 
     client.connected = False
-    dropped = time.time()
-    deadline = dropped + 5
-    while time.time() < deadline and not exits:
-        time.sleep(0.05)
-    took = time.time() - dropped
+    took = _ticks(armed, 20) * 0.1
     check("watchdog-exits-while-send-stalled",
           len(exits) == 1 and exits[0][0] == "slack" and not release_send.is_set() and watcher.is_alive(),
           f"exits={exits}")
-    check("watchdog-exits-on-time", 1.0 <= took < 2.0, f"took={took:.2f}s for a 1.0s window")
-    time.sleep(1.0)
-    check("watchdog-exactly-one-exit", len(exits) == 1 and not t.is_alive(), f"exits={exits}")
-    check("bare-launch-never-exits", bare.is_alive() and len(exits) == 1, f"exits={exits}")
-    check("bare-launch-logs-disarmed", sum("unhealthy-exit disarmed" in line for line in logged) == 1, f"{logged}")
+    check("watchdog-exits-on-time", 1.0 <= took < 1.25, f"took={took:.2f}s for a 1.0s window")
+    check("watchdog-exactly-one-exit", len(exits) == 1 and armed.exited, f"exits={exits}")
     del mod.print
     release_send.set()
 

@@ -14,7 +14,7 @@ anything else is refused before any write (exit 2).
 Order, under one lock per brain (`<workspace>/state/.model-switch.lock`, held across preflight, send,
 observation and record so overlapping switches linearize): (1) preflight through the shared sender
 (`scripts/tmux-send-line.sh --dry-run --refuse-if-pending`) — refuse on an unresolved runtime (exit 4) or
-when the core's input box carries text (exit 5), nothing written; exit 3 when no live pane exists;
+when the core's input box carries text (exit 5) or a question or a menu is open on its screen (exit 19), nothing written; exit 3 when no live pane exists;
 (2) count the `Set model to` lines already on screen (`scripts/pane-observe.sh --count`), so a stale
 acceptance from an earlier switch cannot pass as this one; (3) `/model <model>` + Enter through the
 shared sender; (4) **wait for the CLI to accept**: a NEW `Set model to` line is the switch. A `[1m]` switch the CLI answers without naming the context size (Claude Code 2.1.322: "Set model to Sonnet 5.5 and saved as your default for new sessions") counts only when that line is new and the runtime's `settings.json` was saved after the send and names exactly that model (`pane-observe.sh --settings`); a line stating another size never counts. A warm
