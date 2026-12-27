@@ -985,6 +985,7 @@
 0 tests/pending-questions-answer-on-row.test.py
 3 tests/pending-questions-ask-budget.test.py
 97 tests/pending-questions-card-clicks.test.py
+1 tests/pending-questions-close-without-row.test.py
 2 tests/pending-questions-compaction-carry.test.py
 1 tests/pending-questions-compat-ingest.test.py
 2 tests/pending-questions-core-readers-delegate.test.py

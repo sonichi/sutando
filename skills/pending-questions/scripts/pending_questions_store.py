@@ -498,6 +498,10 @@ class RoomDbStore:
     def writes_open(self) -> bool:
         return getattr(self.client, "writes_open", lambda: True)()
 
+    def saw_own_rows(self) -> bool:
+        """Whether this view showed a row of this host. An empty, stale or wrong store proves nothing about one row."""
+        return bool(self._keys)
+
     def fresh_rows(self) -> list:
         """Every row, read over a new connection: the connection that wrote holds its own copy of
         what it wrote, which proves nothing about the server."""
@@ -632,7 +636,7 @@ class Outbox(HeldRecords):
             try:
                 out.append({**e, "question": Question.from_dict(e["question"])})
             except (KeyError, TypeError, ValueError) as ex:
-                print(f"pending-questions outbox: {e['path'].name} unreadable ({ex}); left in place", file=sys.stderr)
+                self._held._skip(e["path"], f"unreadable ({ex})")
         return out
 
     def flush(self, store) -> tuple:
@@ -679,9 +683,10 @@ class Outbox(HeldRecords):
         """Apply each local close record to its row. The record goes only once the row is
         closed by this replay or seen closed already AND complete (its body landed), both read over a new connection after the writes: a row
         this store view does not show is ambiguous (empty, stale or the wrong store) and an
-        incomplete one is still being filed, so in both cases the record stays and is reported.
+        incomplete one is still being filed, so in both cases the record stays and is reported. One that no view ever
+        shows is given up after NO_ROW_TRIES (close_has_no_row).
         (closed ids, errors)."""
-        closed, errors, written = [], [], []
+        closed, errors, written, no_row = [], [], [], []
         held = {e["ask_id"] for e in self.entries()}
         for ask_id, rec in self.closes().items():
             if not store.writes_open():
@@ -692,6 +697,8 @@ class Outbox(HeldRecords):
                     store.close(ask_id, rec["status"], answer=rec.get("answer") or None)
                 except GuardFailed as g:
                     if not g.current:
+                        if ask_id not in held:
+                            no_row.append(ask_id)
                         raise StoreError("its held entry has no row yet" if ask_id in held else
                                          "no row for it in this store view; kept until one is seen") from None
                     if effective_status(g.current) not in TERMINAL:
@@ -702,6 +709,12 @@ class Outbox(HeldRecords):
                 break
             except Exception as ex:  # noqa: BLE001
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
+        if store.saw_own_rows():
+            for ask_id in no_row:
+                status = self.closes()[ask_id]["status"]
+                if self.close_has_no_row(ask_id):
+                    print(f"pending-questions: dropped the close of {ask_id} ({status}): the room never showed a row "
+                          "for it", file=sys.stderr)
         if not written:
             return closed, errors
         try:
@@ -778,4 +791,8 @@ def reconcile_pending(store, workspace, host: Optional[str]) -> dict:
                 mark_store_used(workspace, min(seen))
             except OSError as e:
                 errors.append(f"store history: {type(e).__name__}: {e}")
+        try:
+            ob.said_skipped()
+        except OSError as e:
+            errors.append(f"unreadable files: {type(e).__name__}: {e}")
         return {"flushed": flushed, "closed": closed, "moved": moved, "errors": errors + ingest_errors}
