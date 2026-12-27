@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -73,7 +74,7 @@ class Served(unittest.TestCase):
         self.folder = self.sign_in(root / "core", FIRST)
         self.elsewhere = self.sign_in(root / "elsewhere", SECOND)
         for patch in (mock.patch.object(ca, "core_config_dir", return_value=self.folder),
-                      mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.folder})):
+                      mock.patch.dict(os.environ, seat_env(self.folder))):
             patch.start()
             self.addCleanup(patch.stop)
         self.clock = T0
@@ -105,7 +106,7 @@ class Served(unittest.TestCase):
 
     def between(self):
         """Another session proved the second account and filed its numbers; this one has not."""
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+        with mock.patch.dict(os.environ, seat_env(self.elsewhere)):
             self.assertTrue(qr.record_statusline(self.ws, _reading("second", 0), now=self.clock,
                                                  config_dir=self.elsewhere, core_dir=self.folder))
         self.sign_in(self.folder, SECOND)

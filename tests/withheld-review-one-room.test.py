@@ -429,14 +429,19 @@ class OneRoom(unittest.TestCase):
         "asleep for hours": ("sleep", "PPPPUU"), "the bridge off for hours": ("off", "PPPPUU"),
         "the clock set back": ("back", "PPPPUU"), "the clock set forward": ("forward", "PPPPUU")}
 
-    def test_every_state_of_a_release_meets_whatever_comes_next(self):
+    def test_every_state_of_a_release_with_a_card_meets_whatever_comes_next(self):
+        self.every_release(card=True)
+
+    def test_every_state_of_a_release_without_a_card_meets_whatever_comes_next(self):
+        self.every_release(card=False)
+
+    def every_release(self, card):
         """At most one copy in the room, and the owner always learns how it ended."""
-        for card in (True, False):
-            for column, (state, (before, there)) in enumerate(self.RELEASES.items()):
-                for name, (event, ends) in self.NEXT_RELEASE.items():
-                    with self.subTest(card=card, state=state, next=name):
-                        self.setUp()
-                        self.release_meets(card, before, there, event, ends[column])
+        for column, (state, (before, there)) in enumerate(self.RELEASES.items()):
+            for name, (event, ends) in self.NEXT_RELEASE.items():
+                with self.subTest(card=card, state=state, next=name):
+                    self.setUp()
+                    self.release_meets(card, before, there, event, ends[column])
 
     def release_told(self):
         """A release without a card that got no answer, and whose owner has read the line about it."""
@@ -586,4 +591,5 @@ class OneRoom(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

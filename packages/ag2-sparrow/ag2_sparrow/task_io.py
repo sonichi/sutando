@@ -224,6 +224,9 @@ def user_home():
 
 
 def pid_alive(pid):
+    if os.name == "nt":
+        from .outbox import pid_alive as running
+        return running(pid) is not False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
