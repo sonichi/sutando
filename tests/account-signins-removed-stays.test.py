@@ -47,7 +47,11 @@ NEW, OLD = "removed", "removed by a version that kept the key alone"
 NO, REFUSED = "no answer", "refused"
 
 CASES = [  # removed by, the desktop's kept identity, the profile at each start, what becomes of the copy
-    (NEW, GONE, [NO, REFUSED], ["removed", "removed"]),
+    (NEW, GONE, [NO, GONE, NO], ["waits", "removed", "removed"]),
+    (NEW, GONE, [NO, OTHER_ORG], ["waits", "saved"]),               # the other organisation's, kept as the removed one
+    (NEW, GONE, [REFUSED, REFUSED], ["held", "held"]),
+    (OLD, GONE, [NO, OTHER_ORG], ["waits", "saved"]),
+    (OLD, GONE, [REFUSED], ["held"]),
     (NEW, email_of(GONE), [NO, NO, GONE], ["waits", "waits", "removed"]),
     (NEW, email_of(GONE), [NO, OTHER_ORG], ["waits", "saved"]),
     (NEW, email_of(GONE), [REFUSED, REFUSED], ["held", "held"]),
@@ -68,6 +72,9 @@ CASES = [  # removed by, the desktop's kept identity, the profile at each start,
     # Known limits: nothing here tells these from an account that was never removed.
     (NEW, email_of(EARLIER), [NO], ["saved"]),
     (OLD, OTHER_ORG, [NO], ["saved"]),
+    (OLD, EARLIER, [EARLIER], ["saved"]),                           # the same ids, even with the profile's word
+    (OLD, EARLIER, [REFUSED], ["saved"]),
+    (OLD, dict(GONE, emailAddress="Alice@Example.com"), [NO], ["saved"]),
 ]
 
 
@@ -181,6 +188,92 @@ class CardLine(suite.SelfRunBase):
                       "it is, and it may be an account you removed. Nothing was deleted. To use it here, tap \"Add "
                       "account\" and sign in to that account.", self.line())
         self.assertIn("Add account", [b["label"] for b in self.fake.cards()[-1]["buttons"]])
+
+    def test_the_line_shown_without_the_card_says_it_too(self):
+        self.post()
+        self.assertIn("A sign-in from the desktop app wasn't brought over; the card says why.", self.body())
+        self.post()
+        self.assertNotIn("brought over", self.body())
+        self.assertIn("2 sign-ins from the desktop app weren't", acc.held_words({"held": [{}, {}]}))
+
+    def body(self):
+        return self.fake.calls[-1][1]["body"]
+
+    def answer(self, op=""):
+        """A card that answers one message (`--reply-to`), or one with an operation id of its caller's (`op`)."""
+        if not op:
+            return self.run_(["post", "--room", suite.DM, "--reply-to", "$ask"])[1]
+        with mock.patch.object(suite.acc, "WORKER", ""):
+            return acc.fresh_card(self.ws, suite.DM, "Here it is.", op, core=suite.CORE, run=self.claude_run,
+                                  execute=lambda *a, **k: self.fake.execute(*a, **k),
+                                  codex_read=suite.codex_read_from(self))
+
+    def test_a_hundred_copies_fit_in_the_card_and_are_counted(self):
+        long = "x" * 230 + "@long.example"
+        gone.who_path(gone.path_of(self.ws, "claude")).write_text("{broken")  # its line stands there as well
+        held = [{"key": f"{i}", "fp": f"{i:016x}", "name": f"n{i}{long}"} for i in range(100)]
+        with mock.patch.object(acc, "import_desktop_claude", return_value=held):
+            out = self.run_(["post", "--room", suite.DM, "--lead", "L" * 1000])
+        self.assertEqual(out[1]["status"], "posted")
+        card = self.fake.cards()[-1]
+        self.assertIn("I didn't bring over 100 sign-ins", card["text"])
+        self.assertIn(" and 97 other addresses: I couldn't tell", card["text"])
+        self.assertIn("forgotten-who.json", card["text"])
+        self.assertIsNone(suite.ac.problem(card))
+        self.assertLess(len(card["text"]), 3000)
+        self.assertLess(len(card["note"]), 600)
+
+    def test_the_same_message_answered_twice_is_one_card(self):
+        self.fake.replay = True
+        for op in ("", "account-card:local:one-tap:card"):
+            with self.subTest(op):
+                self.ws.joinpath(*cs.DESKTOP_TOLD).unlink(missing_ok=True)
+                (self.ws / "state" / "claude-signins-imported.json").unlink(missing_ok=True)
+                first = self.answer(op)
+                self.assertTrue(self.line())
+                self.assertEqual(self.answer(op)["event_id"], first["event_id"], "the line is told, the card the same")
+                self.assertEqual(self.fake.calls[-1][2], self.fake.calls[-2][2])
+
+    def test_a_second_try_that_has_the_line_is_not_taken_for_a_first_one_that_did_not(self):
+        self.fake.replay = True
+        for i, op in enumerate(("", "account-card:local:one-tap:card")):
+            with self.subTest(op):
+                self.ws.joinpath(*cs.DESKTOP_TOLD).unlink(missing_ok=True)
+                (self.ws / "state" / "claude-signins-imported.json").unlink(missing_ok=True)
+                self.profile = None                                      # no answer: the copy waits, no line yet
+                first = self.answer(op)
+                self.assertFalse(self.line())
+                self.profile = lambda access: (401, b"{}")
+                second = self.answer(op)
+                self.assertTrue(self.line())
+                self.assertNotEqual(second["event_id"], first["event_id"], "a card of its own, so the line is seen")
+
+    def test_the_buttons_are_recorded_before_the_line_waits_for_the_store(self):
+        order = []
+        keys, told = acc.remember_keys, cs.mark_told
+        with mock.patch.object(acc, "remember_keys", side_effect=lambda *a, **k: (order.append("keys"), keys(*a, **k))), \
+                mock.patch.object(cs, "mark_told", side_effect=lambda *a: (order.append("told"), told(*a))):
+            self.post()
+        self.assertEqual(order, ["keys", "told"])
+
+    def test_the_card_names_the_file_that_cannot_be_read_each_time(self):
+        record = gone.path_of(self.ws, "claude")
+        whole, who = record.read_text(), gone.who_path(record).read_text()
+        gone.who_path(record).write_text("{broken")
+        for _ in range(2):
+            self.post()
+            self.assertIn("(state/claude-signins-forgotten-who.json in my workspace)", self.fake.cards()[-1]["text"])
+            self.assertFalse(self.done())
+        record.write_text("{broken")
+        self.post()
+        text = self.fake.cards()[-1]["text"]
+        self.assertIn("(state/claude-signins-forgotten.json in my workspace)", text)
+        self.assertIn("Please don't delete it.", text)
+        record.write_text(whole)
+        gone.who_path(record).write_text(who)
+        self.post()
+        self.assertNotIn("I can't read my", self.fake.cards()[-1]["text"])
+        self.assertTrue(self.line(), "repaired: the copy gets its line")
 
     def test_a_card_that_was_not_posted_does_not_count_as_shown(self):
         send = self.fake.execute

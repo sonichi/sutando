@@ -1511,11 +1511,10 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             if entry is None and removed is None:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.path_of(ws, "claude")), "retry": True})
                 continue
-            # Only a whole account is the removed one by its key; a part of one cannot say which it is.
-            if entry is None and key in removed and forgotten_signins.whole(acct):
+            # Only the profile's word makes it the removed one: the kept identity may be another organisation's.
+            if entry is None and key in removed and proven is not None:
                 forgotten += 1
-                if proven is not None:
-                    seen[dkey] = {"fp": fp, "key": key}
+                seen[dkey] = {"fp": fp, "key": key}
                 continue
             if entry is None and removed and who is None:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.who_path(

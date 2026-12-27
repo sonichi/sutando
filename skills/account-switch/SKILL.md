@@ -124,14 +124,15 @@ identity, as before, unless it may be an account that was removed (below).
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
 dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
-`import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
+`import-desktop` does not add a desktop copy of a recorded account again, once Anthropic's profile or a known sign-in
+says that it is that account's: it counts it in `forgotten` and leaves
 the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
 of a new sign-in) takes it off the record. If the record exists but is not, as a whole, what this version writes
 (invalid JSON, or valid JSON with any entry out of shape, another `v`, or an unknown field), it is never written over:
 `import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
 workspace (`state/claude-signins-forgotten.json`). Never delete it, and never advise that: it is the only record of
-the removals.
+the removals. While it cannot be read, each account card of the core says so and names it.
 
 A desktop copy that names only part of an account (an email alone, as an older desktop kept it) has another
 key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
@@ -139,7 +140,7 @@ therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read w
 record), a short hash each of the removed account's id, organisation id and email, and the fingerprints of its
 sign-ins that the saved list held (at most eight, the same hashes); it names no account. Saving the account again
 takes all of it off. When only this file cannot be read, `forget` still removes the account and names this file as
-the one to repair, and `import-desktop` holds back what it cannot tell.
+the one to repair, each account card of the core names it too, and `import-desktop` holds back what it cannot tell.
 A copy that holds one of those sign-ins is the removed account, whatever it names, and the profile is not asked.
 Otherwise `import-desktop` compares a copy by the parts when its key is not a removed whole account:
 
@@ -151,24 +152,31 @@ Otherwise `import-desktop` compares a copy by the parts when its key is not a re
 - A copy that cannot be told from a removed account is **held**: not added and not counted in `forgotten`. That is
   a part copy that agrees with a removed account on every part both name; any copy on a removed account's email
   while the profile has not confirmed it, since the desktop's kept identity can name another organisation there;
-  any copy on the email of an account that was removed while only its email was known; and a copy that an earlier
-  run found to be a removed account.
+  any copy on the email of an account that was removed while only its email was known; a copy whose kept identity
+  is the removed account itself, for the same reason; and one that an earlier run found to be a removed account.
 - With no answer from the profile, a held copy is reported with `retry: true` and tried again at the next start.
   Once the profile says whose it is, it is counted in `forgotten`, or added.
 - When asking again changes nothing (the profile refused the token, or named the owner and the removal names only
   part of an account), it is reported with `retry: false`, `held: true`, `fp` and `name`, and the import settles.
   The core's account card then says once for each such copy that it was not brought over, that nothing was
-  deleted, and that "Add account" brings it back. It counts as said only after a card with it was posted
-  (`state/claude-signins-desktop-told.json`); until then the import is not marked done.
+  deleted, and that "Add account" brings it back (three addresses at most, then how many more); the card's
+  fallback line says it in short. It counts as said only after a card with it was posted
+  (`state/claude-signins-desktop-told.json`); until then the import is not marked done. After a crash right after
+  the post, or from two cards built at the same moment, it can come twice.
 - A copy held against an account removed by its email alone is settled only by the owner signing in to that
   account again, which saves that one account. The removal stays on record (saving an account takes its own
   key off the record and no other), so other organisations on that email stay held.
 - A removal recorded before the parts were kept has none on record: while one exists, every part copy is held
   until the profile answers, an unrelated account's too, and a whole copy is held when one of its part forms is a
   removed key.
-- Two ways back remain, both only while the profile does not confirm the copy: one with a sign-in never saved here
-  that names only an earlier email of the removed account; and, after a removal recorded without parts, a whole
-  copy that names another organisation on that email. Never say that a removed account cannot come back.
+- Ways back that remain, each for a sign-in never saved here. While the profile does not confirm the copy: one that
+  names only an earlier email of the removed account; and, after a removal recorded without parts, a whole copy
+  that names another organisation on that email. After a removal recorded without parts, also when the profile
+  confirms it: the same account under another spelling of its email or a changed one, since that record is a digest
+  of the email as written. Never say that a removed account cannot come back.
+- What the owner is not told: a refused copy beside a working saved account of the name it was kept under settles
+  without a word (usually an older copy of that account, but it can be another organisation's); and a copy waits for
+  as long as the profile gives no usable answer.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}

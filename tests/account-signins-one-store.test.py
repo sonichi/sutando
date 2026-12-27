@@ -774,7 +774,7 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
         ok, words = cs.forget(self.ws, self.ws / "no-sign-in", self.KB)
         self.assertTrue(ok, words)
         got = cs.import_desktop(self.ws, self.store)
-        self.assertEqual((got["imported"], got["forgotten"]), ([], 1))
+        self.assertEqual((got["imported"], got["forgotten"], got["left"][0]["retry"]), ([], 0, True))
         self.assertEqual(self.seen(), {})
         self.answers[self.TOKEN] = self.ORG_A
         got = cs.import_desktop(self.ws, self.store)

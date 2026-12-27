@@ -48,6 +48,10 @@ NOT_REMOVED = ("I can't read my record of the accounts you removed before ({file
 WHO_UNREAD = (" I couldn't read my note of whose the removed accounts were ({who} in my workspace), so I can't bring "
               "over the desktop app's sign-ins until that file is repaired. {file} is fine: please leave it, it is my "
               "record of what you removed.")
+LIST_BROKEN = ("I can't read my list of the accounts you removed ({file} in my workspace). Until that file is repaired I "
+               "can't remove an account or bring over the desktop app's sign-ins. Please don't delete it.")
+WHO_BROKEN = ("I can't read my note of whose the removed accounts were ({who} in my workspace). Until that file is "
+              "repaired I can't bring over new sign-ins from the desktop app.")
 _KEY_RE = re.compile(r"[0-9a-f]{16}")
 
 
@@ -74,6 +78,15 @@ def not_removed(path: Path) -> str:
 
 def who_unread(path: Path) -> str:
     return WHO_UNREAD.format(who=named(who_path(path)), file=named(path))
+
+
+def card_words(ws: Path, store: str) -> str:
+    """What the core's card says while the list of removals, or the note beside it, cannot be read; "" else."""
+    path = path_of(ws, store)
+    keys = read(path)
+    if keys is None:
+        return LIST_BROKEN.format(file=named(path))
+    return WHO_BROKEN.format(who=named(who_path(path))) if keys and read_who(path) is None else ""
 
 
 def _whole(n: object) -> bool:

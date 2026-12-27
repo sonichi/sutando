@@ -377,12 +377,17 @@ def import_desktop_claude(ws: Path) -> list:
     return []
 
 
+HELD_NAMED = 3  # a card whose text is over its limit is not drawn, or not posted at all
+
+
 def not_brought(copies: list) -> str:
     """The line about desktop copies that were not brought over; "" for none."""
     if not copies:
         return ""
-    names = list(dict.fromkeys(ac.md_escape(masked(x["name"])) for x in copies))
-    under = " under " + ", ".join(n for n in names if n) if any(names) else ""
+    names = [n for n in dict.fromkeys(masked(x["name"]) for x in copies) if n]
+    more = len(names) - HELD_NAMED
+    under = " under " + ", ".join(ac.md_escape(n if len(n) <= 80 else n[:79] + "…") for n in names[:HELD_NAMED]) if names else ""
+    under += f" and {more} other address{'es' if more > 1 else ''}" if more > 0 else ""
     one = len(copies) == 1
     return (f"I didn't bring over {'a sign-in' if one else f'{len(copies)} sign-ins'} the desktop app kept{under}: I couldn't "
             f"tell whose {'it is, and it' if one else 'they are, and each'} may be an account you removed. Nothing was "
@@ -528,6 +533,13 @@ def codex_mode(ws: Path, cur: dict, store: Optional[Path]) -> tuple:
 def keys_here(cur: dict) -> bool:
     """Whether the card offers "Add API key…": a self-run Claude core, or a Codex core."""
     return bool(cur.get("local") or cur["runtime"] == "codex")
+
+
+def held_words(cur: dict) -> str:
+    """The fallback line's sentence about sign-ins not brought over: a client may show that line alone."""
+    n = len(cur.get("held") or [])
+    return "" if not n else ("A sign-in from the desktop app wasn't brought over" if n == 1 else
+                             f"{n} sign-ins from the desktop app weren't brought over") + "; the card says why."
 
 
 def in_use_words(cur: dict) -> str:
@@ -716,7 +728,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     body, card = ac.build(CARD_ID, "pending" if stuck else "info", title="Account", avatar_=ac.avatar(initial="A"),
                           text=words, groups=choice_rows(cur, others, names, signed_out, retry), buttons=buttons,
                           note=note, note_tone="dim",
-                          body=" ".join(w for w in (lead, using, 'Reply "switch account" for options.') if w))
+                          body=" ".join(w for w in (lead, using, held_words(cur), 'Reply "switch account" for options.') if w))
     # The marker by which the desktop app on the core's computer draws the core's own account controls;
     # `signed_out` makes it lead with "Sign in again" for this account, above the account dropdown.
     marker = {"runtime": cur["runtime"], "core": True, **({"signed_out": True} if signed_out else {}),
@@ -1086,6 +1098,26 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         write_whole(path, dict(_read_json(path), cards=dict(newest)))
 
 
+def send_id(ws: Path, base: str, held: list) -> str:
+    """The operation id of a card that carries the line about `held`: `base` and the copies it names. The same
+    send again reuses it once the line was told, and gets its own when it names a copy the first did not."""
+    from file_lock import locked_file
+    from local_record import write_whole
+    fps, path = sorted(x["fp"] for x in held), ws.joinpath(*ISSUED)
+    try:
+        with locked_file(path.with_name(path.name + ".lock")):
+            data = _read_json(path)
+            sends = data.get("sends") if isinstance(data.get("sends"), list) else []
+            was = next((s[1] for s in sends if isinstance(s, list) and len(s) == 2 and s[0] == base), [])
+            if set(fps) <= set(was):
+                fps = was
+            else:
+                write_whole(path, dict(data, sends=([s for s in sends if s[:1] != [base]] + [[base, fps]])[-ISSUED_KEPT:]))
+    except OSError:
+        pass  # the card still goes; a second try may post another
+    return f"{base}:{hashlib.sha256(','.join(fps).encode()).hexdigest()[:12]}" if fps else base
+
+
 def offered_seen(ws: Path, event_id: str) -> str:
     """The fingerprint of the sign-in the card posted as `event_id` offered Replace for, "" when none."""
     entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
@@ -1131,7 +1163,8 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
         kid = api_keys.active(cdir)
         every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir, got["current"])]
         every += api_keys.saved(ws, kid or "")
-        note = " ".join(w for w in (not_brought(held), got["note"], "" if pool_adopts() else POOL_RESTARTS,
+        broken = signins.forgotten_signins.card_words(ws, "claude")
+        note = " ".join(w for w in (not_brought(held), broken, got["note"], "" if pool_adopts() else POOL_RESTARTS,
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
                    replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir), held=held)
@@ -1143,6 +1176,7 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
     elif rt == "codex":
         api_keys.sweep(ws)
         cur, every = codex_mode(ws, cur, store)
+        cur = dict(cur, note=signins.forgotten_signins.card_words(ws, "codex"))
     else:
         every = saved(store, cur["key"])
     return cur, every
@@ -1182,17 +1216,13 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
                 return {"status": "failed", "why": f"an open confirmation could not be closed ({type(e).__name__})"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
-    tag = hashlib.sha256(",".join(shown + [x["fp"] for x in cur.get("held") or []]).encode()).hexdigest()[:12]
+    tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
     kind = "signed-out" if args.signed_out else "menu"
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
+    op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
     if out.get("event_id"):
-        try:
-            if cur.get("held") and not WORKER:  # a worker's card has no such line
-                signins.mark_told(ws, cur["held"])
-        except OSError:
-            pass  # shown again on the next card
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
             remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
@@ -1200,6 +1230,11 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
                           bool(cur.get("replace")))
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
+        try:
+            if cur.get("held") and not WORKER:  # after the keys: this waits while an import holds the store
+                signins.mark_told(ws, cur["held"])
+        except OSError:
+            pass  # shown again on the next card
     return out, 0 if out["status"] == "posted" else 1
 
 
