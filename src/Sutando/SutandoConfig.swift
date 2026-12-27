@@ -546,9 +546,8 @@ enum SutandoConfig {
     struct NotCleaned: Error {}
     static let dropNotChecked = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
 
-    /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
-    /// Throws when it cannot be cleaned. Not for the main thread: a text that names the command waits up to `patience` seconds.
-    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) throws -> String {
+    /// Never narrower than the grammar.
+    static func mayNameVaultSet(_ text: String) -> Bool {
         // One character at a time, as the grammar does: over the whole text a mark would join a letter.
         let plain = text.unicodeScalars.map { scalar -> String in
             let one = String(scalar).precomposedStringWithCompatibilityMapping
@@ -557,7 +556,36 @@ enum SutandoConfig {
         // Not String.range(of:): it finds nothing where the match ends inside a character, before a joiner.
         let names = try? NSRegularExpression(pattern: "vault[^a-z0-9]*set(?![a-z0-9])", options: .caseInsensitive)
         if let names = names,
-           names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return text }
+           names.firstMatch(in: plain, range: NSRange(location: 0, length: plain.utf16.count)) == nil { return false }
+        return true
+    }
+
+    /// A page's address as it may be written. Its encoding hides words from the cleaner, so one that names the command
+    /// once decoded is left out.
+    static func shownURL(_ url: String) -> String {
+        var plain = Array(url.utf8)
+        for _ in 0..<5 {  // encoded twice, inside another address
+            var next: [UInt8] = [], at = 0
+            while at < plain.count {
+                if plain[at] == UInt8(ascii: "%"), at + 2 < plain.count,
+                   let byte = UInt8(String(decoding: plain[at + 1...at + 2], as: UTF8.self), radix: 16) {
+                    next.append(byte)
+                    at += 3
+                } else {
+                    next.append(plain[at] == UInt8(ascii: "+") ? UInt8(ascii: " ") : plain[at])
+                    at += 1
+                }
+            }
+            if next == plain { break }
+            plain = next
+        }
+        return plain != Array(url.utf8) && mayNameVaultSet(String(decoding: plain, as: UTF8.self)) ? "[left out: it names the vault command]" : url
+    }
+
+    /// `text` without a vault command: src/task_body_guard.py's `clean-vault`, called rather than copied.
+    /// Throws when it cannot be cleaned. Not for the main thread: a text that names the command waits up to `patience` seconds.
+    static func cleanVaultSet(_ text: String, repoRoot: String, python: String?, patience: TimeInterval = 5) throws -> String {
+        guard mayNameVaultSet(text) else { return text }
         guard let python = python else { throw NotCleaned() }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: python)

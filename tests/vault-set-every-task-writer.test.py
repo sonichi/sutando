@@ -211,6 +211,12 @@ class DropScript(unittest.TestCase):
         self.assertIn("see this\nvault set KEY [vault: not stored here", drop)
         self.assertNotIn(MARK, drop + kept)
 
+    def test_paths_are_cleaned_before_they_are_encoded(self):
+        for blank in (" ", "\t", "\r", "\x0b", "\x1b", "\u00a0", "\u200b", "\u2028", "\ufeff"):
+            drop, kept = self.drop("", files=["a.txt", f"b vault{blank}set{blank}KEY{blank}zqone.txt"])
+            self.assertIn("vault set KEY [vault: ", drop, repr(blank))
+            self.assertNotIn(MARK, drop + kept, repr(blank))
+
     def test_what_cannot_be_checked_is_not_passed_on(self):
         for files in ((), ["vault set KEY zqone.txt"], ["vault set KEY/zqone"], ["notes.txt", "vault set KEY zqone.txt"]):
             with self.subTest(files=files):

@@ -1276,7 +1276,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var lines: [String] = []
         if let a = ctx.app { lines.append("top_app: \(a)") }
         if let w = ctx.windowTitle { lines.append("top_window_title: \(w)") }
-        if let u = ctx.chromeURL { lines.append("top_url: \(u)") }
+        if let u = ctx.chromeURL { lines.append("top_url: \(SutandoConfig.shownURL(u))") }
         return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 
@@ -1322,23 +1322,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             } else if finderFiles.count > 1 {
-                // Emit JSON-array on the `paths:` line for unambiguous parsing
-                // (handles paths with spaces, colons, etc. without YAML lib).
-                // Body trailer keeps a human-readable multi-line list.
-                let pathsJSON: String = {
-                    let data = try? JSONSerialization.data(withJSONObject: finderFiles, options: [])
-                    return data.flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-                }()
-                let humanList = finderFiles.map { "  - \($0)" }.joined(separator: "\n")
-                let content = """
-                timestamp: \(timestamp)
-                type: files
-                paths: \(pathsJSON)
-                \(ctxHeader)---
-                [Files selected in Finder: \(finderFiles.count) files]
-                \(humanList)
-                """
-                finishDrop(logFile, tasksDir, timestamp, content) { _ in ("[\(timestamp)] Dropped: \(finderFiles.count) files", "\(finderFiles.count) files dropped") }
+                // JSON-array on the `paths:` line for unambiguous parsing (spaces, colons), and a readable list. The list is
+                // what is cleaned, and the JSON is made from it: encoding first could hide a command from the cleaner.
+                let head = "\(ctxHeader)---\n[Files selected in Finder: \(finderFiles.count) files]\n"
+                let list = finderFiles.map { "  - \($0)" }.joined(separator: "\n")
+                finishDrop(logFile, tasksDir, timestamp, head + list, asTask: { cleaned in
+                    let shown = cleaned.hasPrefix(head) ? cleaned.dropFirst(head.count).unicodeScalars.split(separator: "\n").map { String($0.dropFirst(4)) } : []
+                    let data = try? JSONSerialization.data(withJSONObject: shown, options: [.withoutEscapingSlashes])
+                    let pathsJSON = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                    return "timestamp: \(timestamp)\ntype: files\npaths: \(pathsJSON)\n\(cleaned)"
+                }) { _ in ("[\(timestamp)] Dropped: \(finderFiles.count) files", "\(finderFiles.count) files dropped") }
                 return
             }
         }
@@ -1353,7 +1346,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             var meta: [String] = []
             if let a = app, !a.isEmpty { meta.append("app: \(a)") }
             if let w = windowTitle, !w.isEmpty { meta.append("window: \(w)") }
-            if let u = urlVal, !u.isEmpty { meta.append("url: \(u)") }
+            if let u = urlVal, !u.isEmpty { meta.append("url: \(SutandoConfig.shownURL(u))") }
             if let p = axPath, !p.isEmpty { meta.append("ax_path: \(p)") }
             let metaBlock = meta.isEmpty ? "" : meta.joined(separator: "\n") + "\n"
             let head = "timestamp: \(timestamp)\ntype: text\n\(metaBlock)\(ctxHeader)---\n"
@@ -1907,8 +1900,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The end of every drop, beside the main thread, since cleaning may take seconds, and one after the other.
-    /// `words` makes the log line and the notification from the cleaned content; what can't be cleaned is not passed on.
+    /// `asTask` and `words` see only the cleaned content, so encode there, never before. What can't be cleaned is not passed on.
     func finishDrop(_ logFile: String, _ tasksDir: String, _ timestamp: String, _ content: String,
+                    asTask: @escaping (_ cleaned: String) -> String = { $0 },
                     _ words: @escaping (_ cleaned: String) -> (log: String, notice: String)) {
         dropsLock.withLock { dropsLeft += 1 }
         dropQueue.async(group: dropsWaiting) { [self] in
@@ -1916,7 +1910,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 let cleaned = try withoutVaultCommand(content)
                 let (log, notice) = words(cleaned)
-                writeTask(tasksDir, timestamp: timestamp, content: cleaned)
+                writeTask(tasksDir, timestamp: timestamp, content: asTask(cleaned))
                 appendLog(logFile, log)
                 notify("Sutando", notice)
             } catch {

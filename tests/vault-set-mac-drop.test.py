@@ -8,6 +8,7 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import json
 import os
 import re
 import subprocess
@@ -29,12 +30,15 @@ NOT_CLEANED = "NOT CLEANED"  # what the probes print for the error
 NOT_CHECKED = "I couldn't check this for a vault command, so I didn't pass it on. Please drop it again."
 
 
+BLANKS = [" ", "\t", "\r", "\x0b", "\x0c", "\x1b", "\u0085", "\u00a0", "\u200b", "\u200d", "\u2028", "\u3000", "\ufeff"]
+
+
 class Wiring(unittest.TestCase):
     def test_every_drop_is_cleaned_once_before_anything_uses_it(self):
         source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"(?<!func )(?:withoutVaultCommand|writeTask|cleanVaultSet)\(.*", source),
                          ["cleanVaultSet(text, repoRoot: repoRoot, python: SutandoConfig.resolvePython(repoRoot: repoRoot))",
-                          "withoutVaultCommand(content)", "writeTask(tasksDir, timestamp: timestamp, content: cleaned)"])
+                          "withoutVaultCommand(content)", "writeTask(tasksDir, timestamp: timestamp, content: asTask(cleaned))"])
         emit = source[source.index("let emitText: "):]
         emit = emit[:emit.index("\n        }\n")]
         self.assertEqual(re.findall(r".*typed.*", emit)[1:], ["            finishDrop(logFile, tasksDir, timestamp, head + typed) { cleaned in"])
@@ -157,6 +161,11 @@ case "told":
     drops.files(["/tmp/a.txt", "/tmp/vault set KEY zqone"])
     drops.text("see\\nvault set KEY zqone", ""); drops.text("zqplain", "top_window_title: vault set KEY\\n"); drops.text("plain", "top_window_title: Notes\\n")
     drops.dropQueue.sync {}
+case "given":
+    let given = try! JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: box + "/given.json"))) as! [String: [[String]]]
+    given["files"]!.forEach { drops.files($0) }
+    given["urls"]!.forEach { drops.text("plain", drops.formatFrontmostContext((nil, nil, $0[0])), $0[0]) }
+    drops.dropQueue.sync {}
 default:
     print("nothing waiting", drops.dropsAreDone(within: 9, log: "") { print("never") })
     for _ in 0..<Int(CommandLine.arguments[4])! { drop("vault set KEY zqone") }
@@ -174,7 +183,7 @@ print(drops.notices.joined(separator: "|"))
     def setUpClass(cls):
         source = (REPO / "src" / "Sutando" / "main.swift").read_text(encoding="utf-8")
         taken = []
-        for start in ("    func appendLog(", "    func withoutVaultCommand(", "    func finishDrop(", "    func writeTask(", "    func dropsAreDone("):
+        for start in ("    func appendLog(", "    func withoutVaultCommand(", "    func finishDrop(", "    func writeTask(", "    func dropsAreDone(", "    private func formatFrontmostContext("):
             i = source.index(start)
             taken.append(source[i:source.index("\n    }\n", i) + 7])
         for line in ("    let dropQueue = ", "    let dropsWaiting = ", "    let dropsLock = ", "    var dropsLeft = ", "    var lastRefusal: ", "    var quitAsked = ", "    var lastTaskStamp = "):
@@ -190,22 +199,23 @@ print(drops.notices.joined(separator: "|"))
         taken.append("    func files(_ finderFiles: [String]) {\n        let ctxHeader = \"\"\n" + same
                      + between("else if finderFiles.count > 1 {\n", "                return\n") + "    }\n")
         emit = source.index("        let emitText: ")
-        taken.append("    func text(_ typed: String, _ ctxHeader: String) {\n" + same + source[emit:source.index("\n        }\n", emit)]
-                     + '\n        }\n        emitText(typed, nil, nil, nil, nil, "test")\n    }\n')
+        taken.append("    func text(_ typed: String, _ ctxHeader: String, _ url: String? = nil) {\n" + same + source[emit:source.index("\n        }\n", emit)]
+                     + '\n        }\n        emitText(typed, nil, nil, url, nil, "test")\n    }\n')
         cls.box = tempfile.TemporaryDirectory(prefix="vault-drop-end-")
         cls.addClassCleanup(cls.box.cleanup)
         box = Path(cls.box.name)
-        (box / "main.swift").write_text(cls.HEAD + "".join(taken) + cls.MAIN, encoding="utf-8")
+        (box / "main.swift").write_text(cls.HEAD + "".join(taken).replace("private func", "func") + cls.MAIN, encoding="utf-8")
         cls.probe = str(box / "probe")
         subprocess.run(["swiftc", "-Onone", str(CONFIG), str(box / "main.swift"), "-o", cls.probe], check=True,
                        env={**os.environ, "CLANG_MODULE_CACHE_PATH": str(box / "modules")})
 
-    def drops(self, python, *args):
+    def drops(self, python, *args, given=None):
         """(what it printed, the tasks it wrote, its log) with `python` as the cleaner's Python."""
         with tempfile.TemporaryDirectory(prefix="vault-drops-") as tmp:
             stand_in = Path(tmp) / "python"
             stand_in.write_text(f"#!/bin/bash\n{python}\n")
             stand_in.chmod(0o755)
+            (Path(tmp) / "given.json").write_text(json.dumps(given), encoding="utf-8")
             done = subprocess.run([self.probe, str(REPO), tmp, *args], env={**os.environ, "SUTANDO_PY": str(stand_in)},
                                   capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -227,6 +237,28 @@ print(drops.notices.joined(separator: "|"))
             (notices,), tasks, log = self.drops(python, "told")
             self.assertEqual(notices.split("|"), [NOT_CHECKED] * 2 + ["File dropped: my notes.txt"] + [NOT_CHECKED] * 3 + ["Dropped: plain"], python)
             self.assertEqual((len(tasks), log.count("not passed on")), (2, 5))
+
+    def test_paths_are_cleaned_before_they_are_encoded(self):
+        named = [["/tmp/a.txt", f"/tmp/b vault{blank}set{blank}KEY{blank}zqone.txt", "/tmp/zqc.txt"] for blank in BLANKS]
+        odd = ["/tmp/a \"b\" \\ c.txt", "/tmp/日本 e\u0301\t.txt", "/tmp/x: y, z.txt"]
+        _out, tasks, _log = self.drops(f'exec "{sys.executable}" "$@"', "given", given={"files": [*named, odd], "urls": []})
+        self.assertEqual(len(tasks), len(named) + 1)
+        for task in tasks[:-1]:
+            paths = json.loads(re.search(r"(?m)^paths: (.*)$", task).group(1))
+            self.assertEqual((paths[0], len(paths)), ("/tmp/a.txt", 2))
+            self.assertIn("vault set [name] [vault: ", paths[1].replace("KEY", "[name]"))
+            self.assertIn(f"\n  - /tmp/a.txt\n  - {paths[1]}", task)
+            self.assertEqual(task_body_guard.clean_vault(task), task, "and reads as cleaned everywhere else")
+        self.assertEqual(json.loads(re.search(r"(?m)^paths: (.*)$", tasks[-1]).group(1)), odd)
+
+    def test_an_address_that_holds_the_command_is_left_out(self):
+        held = ["https://example.org/?q=vault%20set%20KEY%20zqone", "https://example.org/?q=vault+set+KEY+zqone", "https://example.org/?u=%2Fvault%2520set%2520KEY%2520zqone",
+                "https://example.org/?q=vault%09set%0AKEY%3Dzqone%ZZ&x=%", "https://example.org/vault%E3%80%80set%C2%A0KEY zqone", "https://example.org/#%76ault%20set%20KEY%20zqone"]
+        other = ["https://example.org/a%20b+c?x=%E6%97%A5#y", "https://example.org/vault/settings", "https://example.org/docs/vault-set.html"]
+        _out, tasks, _log = self.drops(f'exec "{sys.executable}" "$@"', "given", given={"files": [], "urls": [[u] for u in held + other]})
+        shown = [re.findall(r"(?m)^(?:top_)?url: (.*)$", task) for task in tasks]
+        self.assertEqual(shown, [["[left out: it names the vault command]"] * 2] * len(held) + [[u] * 2 for u in other])
+        self.assertTrue(all(task.endswith("---\nplain") for task in tasks), "the text itself stays")
 
     def test_what_is_said_of_a_drop_that_was_cleaned(self):
         (notices,), tasks, log = self.drops(f'exec "{sys.executable}" "$@"', "told")
