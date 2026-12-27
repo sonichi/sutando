@@ -22,6 +22,15 @@ gw, _READS = isolate_then_import()
 PKG = Path(__file__).resolve().parent.parent / "packages" / "ag2-sparrow"
 TID = "task-LOGPAGE1"
 START = "import sys; sys.argv = ['bridge']; from ag2_sparrow import remote_gateway_bridge as b; b.run()"
+# An output that refuses everything, as one on a full disk does.
+BROKEN = """import io, sys
+class Full(io.StringIO):
+    errors = "strict"
+    def refuse(self, *a, **k):
+        raise OSError(28, "No space left on device")
+    write = flush = reconfigure = refuse
+sys.stdout = Full()
+""" + START
 
 
 class Relay(BaseHTTPRequestHandler):
@@ -68,7 +77,10 @@ class LogCodePage(unittest.TestCase):
     def test_the_bridge_serves_a_user_whose_name_the_code_page_lacks(self):
         self.assertIn("\\u4e2d\\u6587", self.said_after_one_delivery("\u4e2d\u6587"))
 
-    def said_after_one_delivery(self, user: str) -> str:
+    def test_a_bridge_whose_output_refuses_everything_still_takes_the_message(self):
+        self.assertNotIn("Traceback", self.said_after_one_delivery("home", BROKEN))
+
+    def said_after_one_delivery(self, user: str, start: str = START) -> str:
         server = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
         server.handle_error = lambda *a: None     # the bridge is ended while it polls
         server.base = f"http://127.0.0.1:{server.server_port}"
@@ -91,7 +103,7 @@ class LogCodePage(unittest.TestCase):
                    AGENT_CONNECT_RESULT_DIR=str(work / "results"), AGENT_CONNECT_STATE_DIR=str(work / "state"))
         out = home / "bridge.log"
         with open(out, "wb") as log:
-            child = subprocess.Popen([sys.executable, "-c", START], cwd=work, env=env, stdin=subprocess.DEVNULL,
+            child = subprocess.Popen([sys.executable, "-c", start], cwd=work, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT)
         try:
             end = time.monotonic() + 40
@@ -120,6 +132,14 @@ class LogCodePage(unittest.TestCase):
                 mock.patch.object(gw.gateway_instance, "install_scrubbing_excepthooks"):
             self.assertRaises(SystemExit, gw.main)
             self.assertEqual(sys.stdout.errors, "backslashreplace")
+
+    def test_an_output_that_cannot_be_changed_does_not_end_the_start(self):
+        closed = io.TextIOWrapper(io.BytesIO(), "cp1252")
+        closed.close()
+        full = mock.Mock(errors="strict", reconfigure=mock.Mock(side_effect=OSError(28, "No space left on device")))
+        for out in (closed, full):
+            with self.subTest(out), mock.patch.object(sys, "stdout", out):
+                gw._escape_unprintable_output()
 
     def test_a_line_that_cannot_be_written_stops_nothing(self):
         for broken in (OSError(28, "No space left on device"), ValueError("I/O operation on closed file")):

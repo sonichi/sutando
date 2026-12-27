@@ -4321,7 +4321,10 @@ sys.stderr = _NeverFatalStream(sys.stderr)
 def _escape_unprintable_output() -> None:
     """A log line may name what stdout's code page has no character for: write that escaped, never raise."""
     if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="backslashreplace")
+        try:
+            sys.stdout.reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            pass  # a full or closed output stays as it is: the bridge starts without it
 
 
 def _log(msg: str) -> None:
