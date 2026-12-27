@@ -166,6 +166,16 @@ def _read(text: str) -> "tuple[str, Optional[str]]":
 _SAID_AS_NOTHING = (*_SIGNS, "minus", "capital")
 
 
+def _names_a_key(tokens: "list[str]") -> bool:
+    return _names_a_secret(tokens) or any("_" in t and _a_name(t) for t in tokens)
+
+
+def _gives(tokens: "list[str]", n: int, names: bool) -> bool:
+    """Whether the odd word `tokens[n]` is what a sentence that `names` a key gives it: "the password is ..."."""
+    before = tokens[n - 1] if n else ""
+    return names and bool(before.lower() in ("is", "to", "as") or grammar._SECRET_EAST_ASIAN.search(before)) and _odd(tokens[n], " ".join(tokens))
+
+
 def _read_out(token: str) -> bool:
     return token.lower() in _DIGIT_OF or token.lower() in _SAID_AS_NOTHING
 
@@ -220,6 +230,15 @@ class _Removed:
             self.found.append((" ".join(tokens), worth and not unsure))
 
     def command(self, text: str) -> None:
+        """The commands in `text`: as typed, else as an address holds them, each part of one on its own."""
+        if grammar._COMMAND.search(grammar._seen(text)):
+            self._typed(text)
+        plain = [grammar._without_codes(part)[0] for part in text.split() if "%" in part or "+" in part]
+        held = [part for part in plain if grammar._COMMAND.search(grammar._seen(part))]
+        for part in held or ([] if grammar._COMMAND.search(grammar._seen(text)) else [grammar._without_codes(text)[0]]):
+            self._typed(re.split("[&#]", part)[0])
+
+    def _typed(self, text: str) -> None:
         self._parts = []
         formed: "list[str]" = []
         grammar.replace_commands(text, lambda c: formed.append(c.value) if c.value else None)
@@ -235,7 +254,7 @@ class _Removed:
     def turn(self, tokens: "list[str]", begins: bool = False, unsure: bool = False) -> None:
         """The words of a withheld turn, or those behind a command: `begins`, so the first may be the value. `unsure`: no
         value was waited for, so it may as well be an ordinary answer."""
-        core = _core(tokens)
+        core, names = _core(tokens), _names_a_key(tokens)
         if not core or _only_a_name(core) and not _spelled(core):
             return
         turn = " ".join(core)
@@ -245,7 +264,7 @@ class _Removed:
         if len(core) > 1:
             for n, token in enumerate(core):
                 if _odd(token, turn):
-                    self._add([token], unsure=unsure or talk and not (begins and n == 0))
+                    self._add([token], unsure=not _gives(core, n, names) and (unsure or talk and not (begins and n == 0)))
         self._parts = [] if talk else [*self._parts[-3:], core]
         for n in range(2, len(self._parts) + 1):
             self._add([t for part in self._parts[-n:] for t in part], unsure=unsure)
@@ -277,7 +296,7 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
             tokens = _tokens(seen)
             broken_off = tokens and not any(_ordinary(t, seen) for t in tokens)
             in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
-            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces)
+            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces or any(_gives(tokens, n, _names_a_key(tokens)) for n in range(len(tokens))))
             left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
             waiting, spelled = (REST if hide else LATER) if left else None, hide and _spelled(tokens)
         elif waiting:
@@ -297,7 +316,7 @@ def _clean_and_collect(turns: "list[tuple[str, str]]") -> "tuple[list[str], list
             by.command(text)
             removed.found += by.found if by is not removed else []
         elif hide:
-            removed.turn(tokens, unsure=waited_for not in (VALUE, REST))
+            removed.turn(tokens, unsure=waited_for not in (VALUE, REST) and not _names_a_key(tokens))
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
     return cleaned, withheld, waiting is not None and not ran_out, waiting is not None, removed.found

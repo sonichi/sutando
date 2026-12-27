@@ -74,7 +74,7 @@ const runCleaner: Cleaner = (text) => {
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
 const ASCII = /^[\x00-\x7f]*$/;
 /** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
-const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : /vault/i.test(text.normalize('NFKD')) && NAMES_IT.test(plain(text));
+const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : (text.includes('%') || /vault/i.test(text.normalize('NFKD'))) && NAMES_IT.test(plain(text));
 
 const REMOVED = '[vault: removed, it was given for the vault before]';
 /** What was removed, only as keyed hashes by length, for this process and until forgetRemoved: true, for everyone's words. */
@@ -138,7 +138,7 @@ export function forgetRemoved({ items, summary }: Conversation = { items: [] }):
 }
 
 /** A text that speaks of such a value: words that may only have been a request are looked for in it too. */
-const OF_A_SECRET = /(?<![a-z])(?:vault|password|passcode|passphrase|pin|secret|token|credentials?|key|code(?! ?(?:in|of|for|review|base|change)))(?![a-z])|密码|密碼|口令|密钥|密鑰|パスワード|暗証番号|비밀번호|암호/i;
+const OF_A_SECRET = /(?<![a-z])(?:vaults?|(?<!\d ?)volt|passwords?|passcodes?|passphrases?|pins?|secrets?|tokens?|credentials?|keys?|codes?(?! ?(?:in|of|for|review|base|change)))(?![a-z])|密码|密碼|口令|密钥|密鑰|パスワード|暗証番号|비밀번호|암호/i;
 
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
 	const theirs = !OF_A_SECRET.test(text);

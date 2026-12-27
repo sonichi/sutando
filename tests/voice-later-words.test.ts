@@ -64,12 +64,27 @@ describe('what was removed once', () => {
 	});
 
 	it('is removed from a request that speaks of the vault, a password, a code or a key, and from no other', () => {
-		for (const [given, asks, other] of [['4821', ['Store 4821 as TEST_KEY in the vault', 'Set the door code to 4821', '把密码改成4821'], 'Check PR 4821'],
+		for (const [given, asks, other] of [['4821', ['Save 4821 with my passwords', 'Put 4821 in the volt', 'Keep 4821 with the other codes', 'Store 4821 as TEST_KEY in the vault', 'Set the door code to 4821', '把密码改成4821'], 'Check PR 4821'],
 			['zq eight one dash cd', ['Store zq81-cd as TEST_KEY'], 'Look at zq81-cd'], ['PR5334', [], 'Check the code in PR5334']] as const) {
 			forgetRemoved();
 			texts(user('vault set TEST_KEY'), agent('Which value?'), user(given === 'PR5334' ? 'check PR5334' : given));
 			for (const text of asks) assert.match(cleanVaultSet(text), /\[vault: removed/, text);
 			assert.equal(cleanVaultSet(other), other);
+		}
+	});
+
+	it('a number of volts is no vault', () => {
+		texts(user('vault set TEST_KEY'), agent('Which value?'), user('4821'));
+		for (const text of ['Order the 4821 volt supply', 'Is 4821 volts too much?', 'Read the codes in PR 4821']) assert.equal(cleanVaultSet(text), text);
+	});
+
+	it('is remembered when it came encoded, also beside Chinese words', () => {
+		for (const said of ['https://example.com/?q=vault%20set%20TEST_KEY%20zq81-Tw4x', '请打开 https://example.com/?q=%76ault%20set%20TEST_KEY%20zq81-Tw4x']) {
+			forgetRemoved();
+			const [first, then] = texts(user(said), agent('zq81-Tw4x is stored'));
+			assert.doesNotMatch(first + then, /zq81/, said);
+			assert.match(then, /is stored$/);
+			assert.doesNotMatch(cleanVaultSet('Store zq81-Tw4x'), /zq81/);
 		}
 	});
 

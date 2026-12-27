@@ -330,6 +330,31 @@ class WorthLookingFor(unittest.TestCase):
                 self.assertNotIn(True, [mine for words, mine in self.found(*start, text).items() if words != "zqhunter2"], (start, text))
         self.assertEqual(self.found("vault set KEY", "555-012-3456"), {"555-012-3456": True}, "here it is the value")
 
+    def test_a_turn_that_names_a_key_holds_its_value(self):
+        for start in (["can you do a vault set?", "> Yes. What else?"], ["vault set", "> Which name?"], ["vault set KEY zqhunter2", "> Stored."]):
+            for text, value in (("my password is zq81tw4x", "zq81tw4x"), ("TEST_KEY 482-13765", "482-13765"), ("TEST_KEY is zq81tw4x", "zq81tw4x"), ("密码 zq81tw4x", "zq81tw4x")):
+                self.assertTrue(self.found(*start, text).get(value), (start, text))
+            for text in ("DHL 482-13765", "PR 53341", "call 555-012-3456"):
+                self.assertNotIn(True, [mine for words, mine in self.found(*start, text).items() if words != "zqhunter2"], (start, text))
+
+    def test_a_sentence_that_gives_a_key_a_value(self):
+        for start in (["vault set KEY", "> The value?"], ["vault set KEY zqhunter2", "> Stored."]):
+            for text in ("the new password for the door is zq81tw4x", "please change the api key to zq81tw4x", "TEST_KEY should now be set to zq81tw4x, okay"):
+                self.assertTrue(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
+                self.assertTrue(self.found(*start, text).get("zq81tw4x"), (start, text))
+        for text in ("what is the password policy", "the code in PR5334 is broken", "check the token usage of gpt-4o", "the key meeting is at 3pm", "our flight tomorrow morning is LH1224",
+                     "I forgot my password for GitHub, can you reset it", "the token limit is 4096"):
+            self.assertFalse(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", "> Stored.", text]))[1][-1], text)
+
+    def test_a_value_that_came_encoded_is_looked_for(self):
+        for text in ("https://example.com/?q=vault%20set%20KEY%20zq81tw4x", "open https://example.com/?q=vault+set+KEY+zq81tw4x&page=2#top and tell me",
+                     "vault%20set%20KEY%20zq81tw4x", "在 https://example.com/vault%2520set%2520KEY%2520zq81tw4x"):
+            self.assertTrue(self.found(text, "> ok").get("zq81tw4x"), text)
+            self.assertTrue(dict(vault_turns.clean_text(text)["removed"]).get("zq81tw4x"), text)
+        self.assertTrue(self.found("vault set KEY zq82tw5x\nand https://example.com/?q=vault%20set%20B%20zq81tw4x").get("zq82tw5x"))
+        for text in ("see https://example.com/a%20b+c", "1 + 1 = 2"):
+            self.assertEqual(self.found(text), {}, text)
+
     def test_a_sign_said_as_a_word_counts_as_none(self):
         self.assertEqual(self.found("vault set KEY", "z q 8 1 minus capital T 4 x"), {"z q 8 1 minus capital T 4 x": True})
 
