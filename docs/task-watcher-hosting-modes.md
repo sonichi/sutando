@@ -179,7 +179,11 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   that its task is still open. The same goes for a message named in the middle of such a turn. Every copy of a
   message that a turn was cut off on, by an error or by the person's Stop, says so until its task is closed: look at what is done, do nothing
   twice, and if all is done only write the result. At a usage limit it waits until that is gone from the screen, at most 3 hours, and uses up no try. After the
-  fourth try the owner is told once, and it is not sent again.
+  fourth try the owner is told once, and it is not sent again by the clock; it stays open, so the Stop hook hands it over after the next turn that ends well.
+- **A task that a background agent works on is not sent.** Before every submit, whatever brings it about, `task_disposition.py --held` says
+  `held` while the task has a live delegation marker (`task_delegation.agent_may_be_at_work`) from this session's own process: an older one is a dead agent's. The Mod
+  asks each minute, and sends the task with the warning once the marker is over and there is no result. An unreadable marker holds
+  for half an hour; when nothing answers at all, a task that may be half done waits ten minutes.
 - The engine keeps every open submit and lets it in later, even for a task that is finished by then. After
   one is given up with no turn since, the next copy goes only once a turn has run, or after two hours.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and

@@ -1096,6 +1096,7 @@ class OwnStop(BridgeStop):
         def send(line, session, runtime, **k):
             if k.get("clear_own"):
                 self.cleared.append(line)               # 5, not our own line: left as it is
+                self.assertIs(k.get("runner"), asked[-1][3]["runner"], "the same look before each key as for our line")
                 return si_outcome(clears[min(len(self.cleared), len(clears)) - 1])
             asked.append((line, session, runtime, k))
             return si_outcome(codes[min(len(asked), len(codes)) - 1])
@@ -1310,6 +1311,22 @@ class RealPane(BridgeStop):
         subprocess.run(["tmux", "-S", self.sock, "send-keys", "-t", "=sutando-core:", "Escape"], check=True)
         self.until(lambda: (d / "stopped").exists())
         return d
+
+    def test_right_before_each_key_a_newer_turn_or_another_pane_is_looked_for(self):
+        self.pane()
+        tmux = lambda *a: subprocess.run(["tmux", "-S", self.sock, *a], check=True, capture_output=True, text=True).stdout.strip()
+        where = si._where(self.sock, "=sutando-core:0", si._run)
+        with mock.patch.object(si.subprocess, "run") as run:
+            si._careful(self.sock, where, "P1")(["sender"])
+        (argv,), _ = run.call_args
+        self.assertEqual(argv[:2], ["sender", "--only-while"])
+        holds = lambda: subprocess.run(["bash", "-c", argv[2]], capture_output=True).returncode == 0
+        for turn, ours in (("P1", True), ("", True), ("P2", False), ("P1", True)):
+            with self.subTest(turn):
+                tmux("set-option", "-p", "-t", where[1], si.turns.PANE_OPTION, turn)
+                self.assertEqual(holds(), ours)
+        tmux("new-window", "-t", "=sutando-core:")
+        self.assertFalse(holds(), "another window is in front")
 
     def test_while_our_line_waits_no_other_window_and_no_session_started_anew_gets_it(self):
         for new_session in (False, True, "in the same pane"):

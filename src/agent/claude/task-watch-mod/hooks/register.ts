@@ -28,7 +28,10 @@ const OPEN_SUBMIT_MAX_MS = 600_000
 // task_disposition.py is asked about each held task right before a submit: this long per answer, this many at once.
 const DISPOSITION_TIMEOUT_MS = 10_000
 const DISPOSITION_AT_ONCE = 4
-const DISPOSITIONS = ['pending', 'claimed', 'answered', 'archived', 'missing']
+const DISPOSITIONS = ['pending', 'held', 'claimed', 'answered', 'archived', 'missing']
+/** A task that a background agent works on is looked at again so often, and one it can't be told of so many times at most. */
+const HELD_LOOK_MS = 60_000
+const UNSURE_LOOKS = 10
 // The engine's own refusal after the person pressed Stop, as a `{ drop }` reason. Claude Code 2.1.322 words
 // it "the session was stopped and nobody has sent input since"; its types say "a Stop stands".
 const STOP_DROP_RE = /\bstop/i
@@ -193,9 +196,9 @@ export function cutOffLine(names: readonly string[]): string {
 }
 
 /** The owner's one message about a message whose turns are always cut off. */
-export function cutOffNotice(times: number, since: number, worker: string): string {
-  return `I couldn't finish a message I was working on at ${clockTime(since)}: ${sessionName(worker)} was cut off by an error in the middle of it ${times} times. `
-    + 'Part of it may be done. I\'m not trying it again by myself; if you still need it, please look at what is there and ask me again.'
+export function cutOffNotice(times: number, since: number, worker: string, which: string): string {
+  return `I couldn't finish ${which || 'a message'}, which I was working on at ${clockTime(since)}: ${sessionName(worker)} was cut off by an error in the middle of it ${times} times. `
+    + 'Part of it may be done. It stays open, and I take it up again when I next finish something else, so there is no need to ask again.'
 }
 
 /** One owner notice: its result name, fixed at the first try. */
@@ -250,8 +253,7 @@ export function stuckNotice(n: number, since: number, worker: string, account: b
  *  `which` is task_watch_owner.py's: "your message from 9:05 AM in ..." for one the owner sent, else "a message ...". */
 export function unansweredNotice(times: number, worker: string, which: string, goesOn = false): string {
   return `I gave no answer to ${which || 'a message'}: ${sessionName(worker)} took it up ${times} times and wrote none. `
-    + (goesOn ? 'I go on trying a few times a day.' : "I'm not trying it again by myself.")
-    + (!goesOn && which.startsWith('your ') ? ' If you still need the answer, please ask me again.' : '')
+    + (goesOn ? 'I go on trying a few times a day.' : 'It stays open, and I take it up again when I next finish something else, so there is no need to ask again.')
 }
 
 /** The one line after a stuckNotice, once the session works again. */
@@ -275,7 +277,6 @@ interface Again {
   words: number
   cut: boolean
   turn: number
-  told: boolean
 }
 
 /** One run of failed starts: since when, how long the computer was awake in it, its tasks, and the owner's notices. */
@@ -450,6 +451,11 @@ export class TaskWatch {
   private worker: string | null = null
   // Messages with work that may be half done, until their tasks are closed: every copy of one says so (warned).
   private half = new Set<string>()
+  // Messages the owner was told of, until their tasks are closed: not told again.
+  private toldOf = new Set<string>()
+  // Open tasks not sent now, each looked at again by itself (lookAgain); and those it never got an answer for.
+  private looking = new Set<string>()
+  private asked = new Set<string>()
   // What midTurn named in the running turn.
   private named: string[] = []
   private warnedTurn = 0
@@ -527,7 +533,7 @@ export class TaskWatch {
    * submit, as for any other (drain). At a usage limit it waits for the end of that, and no death is counted.
    */
   private async comeBack(n: string, how: 'cut' | 'dead' | 'words'): Promise<void> {
-    const c = this.again.get(n) ?? { since: 0, deaths: 0, own: 0, cuts: 0, worked: -1, words: 0, cut: false, turn: 0, told: false }
+    const c = this.again.get(n) ?? { since: 0, deaths: 0, own: 0, cuts: 0, worked: -1, words: 0, cut: false, turn: 0 }
     const turn = c.turn = this.mainTurns
     this.again.set(n, c)
     c.cut = how === 'cut'
@@ -554,10 +560,7 @@ export class TaskWatch {
     } else if (c.cut && c.cuts > waits.length) {
       return over() ? undefined : this.tellCutOff(n, c)
     } else {
-      if (how === 'dead' && c.deaths >= DEATHS_TOLD && !c.told && !this.toldStuck) {
-        c.told = true
-        detach(this.tellUnanswered(n, c.deaths, true))
-      }
+      if (how === 'dead' && c.deaths >= DEATHS_TOLD && !this.toldStuck) detach(this.tellUnanswered(n, c.deaths, true))
       await this.host.sleep(waits[Math.min(how === 'words' ? c.words : c.cut ? c.cuts : c.deaths, waits.length) - 1] - waits[0])
     }
     if (over() || this.turnRunning && this.turnText.includes(`TASK_FILE: ${n}`)) return
@@ -571,14 +574,59 @@ export class TaskWatch {
 
   /** It is given up: the owner hears of it once, if its task still waits. */
   private async tellCutOff(n: string, c: Again): Promise<void> {
+    if (this.toldOf.has(n)) return
     const worker = await this.workerId()
+    const path = n.startsWith('/') ? n : `${this.inbox}/${n}`
+    const which = this.py && this.ws
+      ? (await this.host.run([this.py, `${this.repo}/src/task_watch_owner.py`, '--workspace', this.ws, '--which', '--', path]))?.trim() ?? '' : ''
     const notice: Notice = { name: null }
     while (!this.stopped && this.again.get(n) === c) {
-      if ((await this.stillPending(`TASK_FILE: ${n}`, true)) === null) return
-      const { end } = await this.publish(notice, () => (this.stopped || this.again.get(n) !== c ? null : cutOffNotice(c.cuts, c.since, worker)))
+      if (!(await this.openStill(n))) return
+      const { end } = await this.publish(notice, () => (this.stopped || this.again.get(n) !== c ? null : cutOffNotice(c.cuts, c.since, worker, which)))
+      if (end === 'sent' || end === 'unknown') this.toldOf.add(n)
       this.note(`${n} was cut off ${c.cuts} times and is not sent again; the owner notice: ${end}`)
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
+    }
+  }
+
+  /** What task_disposition.py says of `n`: one of DISPOSITIONS, or '' when it gives no answer. */
+  private async disposition(n: string): Promise<string> {
+    try {
+      const word = ((await this.host.run([this.py!, `${this.repo}/src/task_disposition.py`, '--held', '--workspace', this.ws!, '--', n], DISPOSITION_TIMEOUT_MS)) ?? '').trim()
+      return DISPOSITIONS.includes(word) ? word : ''
+    } catch {
+      return ''
+    }
+  }
+
+  /** `n` is not sent now, since a background agent may be at work on it: asked again each minute. It goes out, with the
+   *  warning, once the agent is through without a result. No try is used up meanwhile. */
+  private async lookAgain(n: string, word: string): Promise<void> {
+    if (this.looking.has(n)) return
+    this.looking.add(n)
+    this.half.add(n)
+    this.note(`not sent now: ${n} ${word ? 'is with a background agent' : 'may be half done, and nothing says whether it is being worked on'}`)
+    for (let silent = word ? 0 : 1; !this.stopped && (word === 'held' || !word && silent <= UNSURE_LOOKS); silent += word ? 0 : 1) {
+      await this.host.sleep(HELD_LOOK_MS)
+      word = await this.disposition(n)
+    }
+    this.looking.delete(n)
+    if (this.stopped) return
+    if (!word) this.asked.add(n)
+    this.note(`no longer waiting for an agent on ${n}: ${word || 'no answer'}`)
+    this.noticed.push(n)
+    if (this.turnRunning) return
+    this.requeueNoticed()
+    await this.deliver()
+  }
+
+  /** Whether `n` still waits, so its owner may hear of it: not while an agent works on it. No answer counts as open. */
+  private async openStill(n: string): Promise<boolean> {
+    for (;;) {
+      const word = await this.disposition(n)
+      if (word !== 'held' || this.stopped) return !word || word === 'pending'
+      await this.host.sleep(HELD_LOOK_MS)
     }
   }
 
@@ -923,7 +971,7 @@ export class TaskWatch {
     this.noticed.push(...[...this.takenInVain].filter(other))
     this.takenInVain.clear()
     for (const [n, c] of this.again) {
-      if (!c.turn || c.cut || c.own > DEATHS_PASSING || !other(n)) continue
+      if (!c.turn || c.cut || c.own > DEATHS_PASSING || c.words > 1 || !other(n)) continue
       c.turn = 0
       this.noticed.push(n)
     }
@@ -943,13 +991,15 @@ export class TaskWatch {
 
   /** Once for each message given up; a definite failure is tried again, an unknown outcome is not. */
   private async tellUnanswered(name: string, times: number, goesOn = false): Promise<void> {
+    if (this.toldOf.has(name)) return
+    this.toldOf.add(name)
     const worker = await this.workerId()
     const path = name.startsWith('/') ? name : `${this.inbox}/${name}`
     const which = this.py && this.ws
       ? (await this.host.run([this.py, `${this.repo}/src/task_watch_owner.py`, '--workspace', this.ws, '--which', '--', path]))?.trim() ?? '' : ''
     const notice: Notice = { name: null }
     while (!this.stopped) {
-      if ((await this.stillPending(`TASK_FILE: ${name}`, true)) === null) return
+      if (!(await this.openStill(name))) return
       const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker, which, goesOn)))
       this.note(`the owner notice about a message without an answer: ${end}`)
       if (end === 'sent' || end === 'unknown') return
@@ -1013,8 +1063,8 @@ export class TaskWatch {
    * submit, not when the watcher announces: a task that arrives mid-turn is pending then, and the Stop hook
    * has usually handed it to the model, which answered it, before the turn ends. src/task_disposition.py owns
    * the answer; this never looks for a result itself. Any word but `pending` (answered, archived, claimed,
-   * missing) means there is nothing to announce. A check that fails, times out or prints anything else keeps
-   * its task, which is announced as before; once a whole round of checks fails the rest are not asked.
+   * missing) means there is nothing to announce; `held`, not yet (lookAgain). A check that fails, times out or prints anything else keeps
+   * its task, which is announced as before, but one that may be half done is asked about again first; once a whole round of checks fails the rest are not asked.
    */
   private async stillPending(text: string, quiet = false): Promise<string | null> {
     const py = this.py
@@ -1025,21 +1075,22 @@ export class TaskWatch {
     let failed = 0
     for (let i = 0; i < names.length; i += DISPOSITION_AT_ONCE) {
       const round = names.slice(i, i + DISPOSITION_AT_ONCE)
-      const words = await Promise.all(round.map(async (name) => {
-        try {
-          return ((await this.host.run([py, `${this.repo}/src/task_disposition.py`, '--workspace', ws, '--', name], DISPOSITION_TIMEOUT_MS)) ?? '').trim()
-        } catch {
-          return ''
-        }
-      }))
+      const words = await Promise.all(round.map((name) => this.disposition(name)))
       let roundFailed = 0
       words.forEach((word, at) => {
-        if (!DISPOSITIONS.includes(word)) {
+        const n = round[at]
+        if (word === 'held' || !word && !quiet && this.half.has(n) && !this.asked.delete(n)) {
+          handled.add(n)
+          if (!quiet) detach(this.lookAgain(n, word))
+          return
+        }
+        if (!word) {
           roundFailed++
           if (!quiet) this.note(`task_disposition gave no answer for ${round[at]}; announced anyway`)
         } else if (word !== 'pending') {
           handled.add(round[at])
           this.half.delete(round[at])
+          this.toldOf.delete(round[at])
           if (!quiet) this.note(`not announced: ${round[at]} is ${word}`)
         }
       })
