@@ -581,21 +581,7 @@ _RESOLVE_CCD = 'source "$1/src/claude_config_dir.sh" && resolve_claude_config_di
 
 # A stuck helper must not stall a reading: past this the seat is unknown.
 _RESOLVE_TIMEOUT_S = 3.0
-_seat_memo: Optional[dict] = None
-
-
-@contextlib.contextmanager
-def seat_read():
-    """Within one reading, resolve the launch seat once: the answer is kept until the block ends."""
-    global _seat_memo
-    outer = _seat_memo
-    if outer is None:
-        _seat_memo = {}
-    try:
-        yield
-    finally:
-        if outer is None:
-            _seat_memo = None
+_seat_cache: dict = {}
 
 
 def _launch_config_dir() -> Optional[str]:
@@ -607,17 +593,41 @@ def _launch_config_dir() -> Optional[str]:
     repo = _find_repo_root()
     if repo is None:
         return None
-    key = (str(repo), tuple(sorted(os.environ.items())))  # the resolver reads the environment
-    memo = _seat_memo
-    if memo is not None and key in memo:
-        return memo[key]
-    seat = _resolve_seat(repo)
-    if memo is not None:
-        memo[key] = seat
+    key = _seat_inputs(repo)
+    if key is not None and key in _seat_cache:
+        return _seat_cache[key]
+    seat, answered = _resolve_seat(repo)
+    if key is not None and answered:
+        if len(_seat_cache) >= 32:
+            _seat_cache.clear()
+        _seat_cache[key] = seat
     return seat
 
 
-def _resolve_seat(repo) -> Optional[str]:
+def _seat_inputs(repo) -> Optional[tuple]:
+    """Everything the resolver's answer depends on: the environment, and the files it reads as
+    they stand now. None when they cannot be named, so the answer is not kept."""
+    import sutando_config as sc
+    root = Path(repo)
+    files = [root / "sutando.config.json", root / "sutando.config.local.json",
+             root / "scripts" / "sutando-config.sh", root / "src" / "claude_config_dir.sh"]
+    try:
+        repo_cfg = sc._expand_vars(sc._deep_merge(sc._load_json(files[0]), sc._load_json(files[1])), root)
+        files.append(sc._workspace_layer_path(repo_cfg, root))
+    except Exception:  # noqa: BLE001 - an unreadable config is resolved afresh each time
+        return None
+
+    def stamp(path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (str(root), tuple(sorted(os.environ.items())), tuple((str(f), stamp(f)) for f in files))
+
+
+def _resolve_seat(repo) -> tuple:
+    """(seat, whether the resolver answered): a resolver that could not run or timed out did not."""
     import signal
     import subprocess
     try:
@@ -625,7 +635,7 @@ def _resolve_seat(repo) -> Optional[str]:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, start_new_session=True)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, False
     try:
         out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
@@ -633,15 +643,15 @@ def _resolve_seat(repo) -> Optional[str]:
             os.killpg(proc.pid, signal.SIGKILL)
         with contextlib.suppress(Exception):
             proc.communicate(timeout=1)
-        return None
+        return None, False
     except (OSError, subprocess.SubprocessError):
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
-        return None
+        return None, False
     # Command substitution drops trailing newlines only; a seat name may end in spaces.
     seat = (out or "").rstrip("\n")
     # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success.
-    return seat if proc.returncode in (0, 2) and seat else None
+    return (seat if proc.returncode in (0, 2) and seat else None), True
 
 
 def launch_config_dir() -> Optional[str]:

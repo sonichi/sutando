@@ -44,7 +44,6 @@ report is not filed beside that window, and a status line write does not carry o
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
@@ -669,25 +668,10 @@ def _core_running(workspace) -> Optional[str]:
         return None
 
 
-def seat_read():
-    """One resolution of the core's launch seat for a whole reading or write (core_limit_hold.seat_read)."""
-    try:
-        from core_limit_hold import seat_read as held
-        return held()
-    except Exception:  # noqa: BLE001 -- each call then resolves on its own
-        return contextlib.nullcontext()
-
-
 def record_statusline(workspace, status: Any, now: Optional[float] = None,
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one status line observation under the session's account; True when written.
     `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's."""
-    with seat_read():
-        return _record_statusline(workspace, status, now, config_dir, core_dir)
-
-
-def _record_statusline(workspace, status: Any, now: Optional[float], config_dir: Optional[str],
-                       core_dir: Optional[str]) -> bool:
     change = _account_change(workspace)
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False

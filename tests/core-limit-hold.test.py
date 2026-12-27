@@ -1473,6 +1473,7 @@ class ModelSwitchWayOut(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
             with mock.patch.object(sutando_config, "_find_repo_root", return_value=None):
                 self.assertIsNone(clh._launch_config_dir())
+            clh._seat_cache.clear()
             with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("bash")):
                 self.assertIsNone(clh._launch_config_dir())
 
@@ -1506,7 +1507,7 @@ class ModelSwitchWayOut(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual([p for p in left if self._alive(p)], [], "no helper process is left behind")
 
-    def test_one_reading_resolves_the_seat_once(self):
+    def test_the_seat_is_resolved_again_only_when_its_inputs_change(self):
         from unittest import mock
         import sutando_config
         repo = self.fake_repo(None)
@@ -1515,15 +1516,25 @@ class ModelSwitchWayOut(unittest.TestCase):
         with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
                 mock.patch.object(clh, "_resolve_seat", side_effect=lambda r: calls.append(r) or real(r)), \
                 mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
-            with clh.seat_read():
-                with clh.seat_read():
-                    self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
-                self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
-                os.environ["CLAUDE_CONFIG_DIR"] = str(self.ws / "seat-b")
-                self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-b"), "other inputs, other answer")
+            self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
+            self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
+            self.assertEqual(len(calls), 1, "the same inputs, the answer kept")
+            os.environ["CLAUDE_CONFIG_DIR"] = str(self.ws / "seat-b")
+            self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-b"), "another environment, asked again")
             self.assertEqual(len(calls), 2)
+            (repo / "sutando.config.local.json").write_text("{}")
             clh._launch_config_dir()
-            self.assertEqual(len(calls), 3, "outside a reading every call resolves")
+            self.assertEqual(len(calls), 3, "a config file changed, asked again")
+
+    def test_an_unanswered_resolution_is_not_kept(self):
+        from unittest import mock
+        import sutando_config
+        repo = self.fake_repo(None)
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            with mock.patch("subprocess.Popen", side_effect=FileNotFoundError("bash")):
+                self.assertIsNone(clh._launch_config_dir())
+            self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"), "not cached as unknown")
 
     def test_health_check_revives_a_core_switched_away_from_the_hold(self):
         from unittest import mock

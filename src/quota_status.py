@@ -344,13 +344,12 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
          own_folder: Optional[Callable[[str], Optional[bool]]] = None, scoped: bool = False) -> Optional[dict]:
     """The block for the core's current login, or for pool worker `worker` (`read_worker`): a worker
     on the core's Claude folder the core's, one on its own folder its own; None when unknown or Codex."""
-    if runtime == "codex" and worker is None:
+    if worker is not None:
+        return read_worker(workspace, worker, own_folder, now, scoped)[1]
+    if runtime == "codex":
         return None
-    with quota_record.seat_read():
-        if worker is not None:
-            return read_worker(workspace, worker, own_folder, now, scoped)[1]
-        record, since = _core_record(workspace)
-        return project(record, now, scoped, since, shown=True)
+    record, since = _core_record(workspace)
+    return project(record, now, scoped, since, shown=True)
 
 
 def _core_record(workspace: Path) -> tuple:
