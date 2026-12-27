@@ -90,6 +90,7 @@ import unsent_message as um  # noqa: E402
 
 sb, tb, db = load("slack-bridge"), load("telegram-bridge"), load("discord-bridge")
 import slack_result_delivery as srd  # noqa: E402
+from policy.egress import account_identity  # noqa: E402
 
 BACKEND = srd.DesignAClaimBackend
 PARTLY, UNSURE = um.SAID[um.Fate.PARTLY], um.SAID[um.Fate.UNCONFIRMED]
@@ -137,6 +138,13 @@ def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
 
+REAL_FSYNC = os.fsync
+
+
+def no_flush(_fd):
+    """One function for every set-up, so that a case which sets up again can still tell that its own patch is gone."""
+
+
 class Stop(BaseException):
     """Ends a loop; not an Exception, so no handler takes it for a failure."""
 
@@ -158,6 +166,13 @@ class Base(unittest.TestCase):
         um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear(), pr._MINE.clear(), pr._TO_GO.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
+        nobody = account_identity.Known((), ())     # what a hermetic run reads anyway, but it looks on every send
+        patches = [mock.patch.object(account_identity, "known", lambda *a, **k: nobody)]
+        if os.fsync is REAL_FSYNC:      # not over a case's own fault: several set up again while one is on
+            patches.append(mock.patch.object(os, "fsync", no_flush))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
             p = mock.patch("time." + name, fn)
             p.start()

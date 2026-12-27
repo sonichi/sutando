@@ -1618,9 +1618,12 @@
 0 tests/unanswered-tasks-json.test.py
 1 tests/unanswered-tasks.test.py
 1 tests/unreadable-tier-never-substitutes-the-notice.test.py
-100 tests/unsent-message-part2.test.py
-89 tests/unsent-message-part3.test.py
-74 tests/unsent-message.test.py
+33 tests/unsent-message-part2.test.py
+66 tests/unsent-message-part3.test.py
+61 tests/unsent-message-part4.test.py
+21 tests/unsent-message-part5.test.py
+26 tests/unsent-message-part6.test.py
+19 tests/unsent-message.test.py
 1 tests/util-paths-ccd-banner.test.py
 1 tests/util-paths-hosts-resolution.test.py
 0 tests/util-paths-memory-dir.test.py
