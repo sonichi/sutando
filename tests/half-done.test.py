@@ -82,6 +82,17 @@ class HalfDone(unittest.TestCase):
         self.assertEqual(self.which(T, "task-2.txt", seat="w2"), [T], "w2 still works on its own")
         self.assertEqual(self.which(T, seat=""), [T])
 
+    def test_a_task_that_a_background_agent_goes_on_with_stays_on_record_when_the_turn_ends(self):
+        self.do("begin", "--", T)
+        hd.is_delegated.__globals__["mark"](self.ws, "task-1", 600)
+        self.do("end", "--", T)
+        self.assertEqual((self.files(), self.which()), (["task-1.json"], []), "this session knows of its agent")
+        self.do("started")                              # the session died, and its agent with it
+        self.assertEqual(self.which(), [T])
+        self.answer()
+        self.do("end", "--", T)
+        self.assertEqual(self.files(), [])
+
     def test_no_session_clears_what_another_left(self):
         self.do("begin", "--", T, seat="w1")
         self.do("end", "--", T, seat="w2")
