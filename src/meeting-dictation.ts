@@ -37,7 +37,7 @@ export const MEETING_OVER_CONTEXT = framedSystem('Meeting mode is over: you are 
 const MAX_CARRIED_CHARS = 30_000;
 
 /** The meeting's transcript, framed as data, for the agent once the meeting ends. */
-export function meetingEndedContext(path: string, transcript: string[], opts: { unsaved?: number; request?: string } = {}): string {
+export function meetingEndedContext(path: string, transcript: string[], opts: { unsaved?: number; leftOut?: number; request?: string } = {}): string {
 	let payload = transcript.join('\n');
 	const cut = payload.length > MAX_CARRIED_CHARS;
 	if (cut) payload = payload.slice(payload.length - MAX_CARRIED_CHARS).replace(/^[^\n]*\n/, '');
@@ -48,6 +48,7 @@ export function meetingEndedContext(path: string, transcript: string[], opts: { 
 		(opts.unsaved
 			? `${opts.unsaved} of these lines could not be written to the note; tell the user in one short sentence that the notes are incomplete.`
 			: 'Tell the user in one short sentence that the notes are saved.') +
+		(opts.leftOut ? ` ${opts.leftOut === 1 ? '1 line was' : `${opts.leftOut} lines were`} left out of the note, whole or in part, because they may hold a value for the vault; tell the user so in one short sentence.` : '') +
 		(opts.request ? ` When ending the meeting the user also said: "${opts.request}". Do that next.` : ''),
 		{ marker: 'MEETING_TRANSCRIPT', payload },
 	);
@@ -185,6 +186,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	let notePath: string | null = null;
 	let lines: string[] = [];
 	let unsaved = 0;
+	let leftOut = 0;
 	let clean = lineCleaner();
 	// The meeting-ended context until the model has finished a turn after it: a provider connection
 	// replaced before that took it with it, so the fresh one gets it again.
@@ -218,6 +220,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 	function record(said: string): void {
 		if (!notePath) return;
 		const text = clean(said);
+		if (text !== said) leftOut++;
 		lines.push(text);
 		try {
 			writeHeader();
@@ -243,6 +246,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		lines = [];
 		clean = lineCleaner();
 		unsaved = 0;
+		leftOut = 0;
 		deps.session.clearDictationBuffer();
 		try {
 			await deps.session.setTranscriptionMode('transcription');
@@ -271,7 +275,7 @@ export function attachMeetingDictation(deps: MeetingDictationDeps) {
 		if (opts.byVoice) deps.onExitByVoice();
 		meetingEnded = true;
 		if (path) {
-			const context = meetingEndedContext(path, transcript, { unsaved, request: opts.request || undefined });
+			const context = meetingEndedContext(path, transcript, { unsaved, leftOut, request: opts.request || undefined });
 			unacknowledged = context;
 			const delivered = await deps.session.injectText(context, { mode: 'live' });
 			if (!delivered) deps.log(`[MeetingDictation] transcript not delivered to the session; the note is in ${path}`);

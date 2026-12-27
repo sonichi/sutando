@@ -166,7 +166,28 @@ describe('meeting dictation', () => {
 		}
 		assert.match(t.injected[0], /the user also said: "run vault set TEST_KEY/);
 		assert.ok(logs.some((l) => /exit phrase heard/.test(l)));
+		assert.match(t.injected[0], /4 lines were left out of the note/);
 		assert.doesNotMatch(logs.join('\n'), /come back/, 'the log does not say the words');
+	});
+
+	it('tells the agent how many lines were left out, also ordinary ones, and says nothing when none was', async () => {
+		const t = setup();
+		await t.md.enter();
+		t.provider.say('vault set TEST_KEY');
+		t.provider.say('We ship on Friday.');
+		t.provider.say('Sutando, come back');
+		await tick();
+		assert.match(t.injected[0], /2 lines were left out of the note, whole or in part, because they may hold a value for the vault; tell the user so in one short sentence\./);
+		await t.md.enter();
+		t.provider.say('vault set TEST_KEY zq81-Tw4');
+		t.provider.say('Sutando, come back');
+		await tick();
+		assert.match(t.injected[1], /1 line was left out of the note/, 'counted anew for each meeting');
+		await t.md.enter();
+		t.provider.say('We ship on Friday.');
+		t.provider.say('Sutando, come back');
+		await tick();
+		assert.doesNotMatch(t.injected[2], /left out/);
 	});
 
 	it('takes finals from the dictation subscription and ignores partials', async () => {
