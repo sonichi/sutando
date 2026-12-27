@@ -70,6 +70,38 @@ class Encoded(unittest.TestCase):
             self.assertEqual(out, f"see {grammar.LEFT_OUT_TO_THE_END}", text)
             self.assertTrue(grammar.names_the_command(text.replace("\n", " ")))
 
+    LONG = "https://a.example/some/long/path/that/fills/the/line/of/a/mail/search?q="  # past 60 signs, where lines are broken
+
+    def test_an_address_broken_over_lines_goes_whole(self):
+        for text, rest in ((self.LONG + "vault%20set%20KEY%20zqab\nzqcd and this\nthe end", " and this\nthe end"), (self.LONG + "vault%20set%20KEY%20zqab\ncdefgzq\nthe end", "\nthe end"),
+                           (self.LONG + "vau\nlt%20set%20KEY%20zqab there", " there"), (self.LONG + "vault%2\n0set%20KEY%20zqab there", " there"), (self.LONG + "vault%\n20set%20KEY%20zqab\nthe end", "\nthe end"),
+                           ("https://a.example/?q=vault%20s\net%20KEY%20zqab\n\nthe end", "\n\nthe end"), ("https://a.example/?q=vault%20set%20KEY%20zqa\nzq-9_x&hl=en there", " there"),
+                           ("https://a.example/?q=vault%20set%20KEY%20zqa\nb7zq there", " there"),
+                           ("https://a.example/?q=vault%20set%20KEY%20zqa\nzq-ab there", " there"), ("https://a.example/?q=vault%20set%20KEY%20zq%4\n1 there", " there"), (self.LONG + "vault%20set%20KEY%20" + "zqa1" * 20 + "\n" + "zqb2" * 20 + "\n" + "zqc3" * 5 + " there", " there"),
+                           (self.LONG + "vault%20set%20KEY%20zqab\r\nzqcd and", " and"), (self.LONG + "vault:s\net:KEY:zqab there", " there")):
+            for before in ("see ", "one line\n", "> "):
+                quoted = text.replace("\n", "\n> ") if before == "> " else text
+                self.assertEqual(clean_vault(before + quoted), before + grammar.LEFT_OUT + (rest.replace("\n", "\n> ") if before == "> " else rest), quoted)
+            self.assertTrue(grammar.names_the_command(text))
+
+    def test_the_next_line_stays_where_no_address_goes_on_in_it(self):
+        gone = "https://a.example/?q=vault%20set%20KEY%20zq"
+        for after in ("\nthe end", "\n4821 is the invoice", "\nhttps://a.example/z", "\n\nzq-1x", "\n- a b", "\n> a quoted line"):
+            self.assertEqual(clean_vault(gone + after), grammar.LEFT_OUT + after)
+        for after in ("\nhttps://a.example/z", "\n> a quoted line"):
+            self.assertEqual(clean_vault(self.LONG + "vault%20set%20KEY%20zq" + after), grammar.LEFT_OUT + after)
+        another = self.LONG + "a%20b\nc%20d and\n"
+        self.assertEqual(clean_vault(another + gone + "\n" + another), another + grammar.LEFT_OUT + "\n" + another, "another broken address keeps its lines")
+        for text in (self.LONG + "nothing\nto see here", self.LONG + "a%20b\nc%20d vault", "- https://a.example/a%20b\n- https://a.example/c%20d\n", "a%20b\r\nc", "https://a.example/the%20va\nult is open, set it"):
+            self.assertEqual(clean_vault(text), text)
+
+    def test_read_as_one_a_broken_address_only_takes_more(self):
+        """A letter that comes to stand before the command, and a command that takes all the rest as it stands."""
+        self.assertEqual(clean_vault("https://a.example/a%20zq\nvault%20set%20KEY%20zqone there"), f"https://a.example/a%20zq\n{grammar.LEFT_OUT} there")
+        self.assertEqual(clean_vault("https://a.example/?q=vault+set+mykey\nzq-9_x\nmore"), grammar.LEFT_OUT_TO_THE_END)
+        self.assertEqual(clean_vault("vault+set+[File attached: /tmp/zq.png]"), grammar.LEFT_OUT_TO_THE_END)
+        self.assertNotIn("zq", clean_vault("[File attached: vault+set+https://a.example/?q=\nvault%20set%20%22]zqone/tmp/"))
+
     def test_a_quote_that_does_not_close_in_its_piece_takes_everything_after_it(self):
         for quoted in ("%22zqmy pass%22", "%27zqmy pass%27", "%E2%80%9Czqmy pass%E2%80%9D"):
             for before in ("vault+set+KEY+", "https://a.example/?q=vault%20set%20KEY%20"):
@@ -127,6 +159,7 @@ class Encoded(unittest.TestCase):
         shell = subprocess.run([sys.executable, str(REPO / "src/task_body_guard.py"), "clean-vault"], input=piece, capture_output=True, text=True, check=True)
         self.assertEqual(shell.stdout, grammar.LEFT_OUT)
         cases = [place.format(encode(typed)) for typed in TYPED for encode in WAYS.values() for place in PLACES]
+        cases += [self.LONG + cut for cut in ("vau\nlt%20set%20KEY%20zqab", "vault%2\n0set%20KEY%20zqab", "vault%20s\r\net%20KEY%20zqab", "vault%20s\n> et%20KEY", "va\nult:set:KEY:zq")]
         code = ("import {cleanVaultSet} from './src/vault-set-clean.ts'; import {readFileSync} from 'node:fs';"
                 "process.stdout.write(JSON.stringify(JSON.parse(readFileSync(0,'utf8')).map((t) => cleanVaultSet(t, () => 'looked'))));")
         node = subprocess.run(["npx", "tsx", "--input-type=module", "-e", code], input=json.dumps([*cases, "https://a.example/vault%20settings"]), cwd=REPO, capture_output=True, text=True)
@@ -136,7 +169,8 @@ class Encoded(unittest.TestCase):
 
     def test_a_long_text_is_read_fast(self):
         """Four to 100 thousand signs that make a pattern start again; each is read in well under a second."""
-        for text in ("vault%20set%20KEY%20" + "a1" * 50_000, "a" * 200_000 + "/vault%20set%20KEY%20zq", "[File attached: " * 40_000 + "vault%20set%20x", "vault" + "* " * 50_000 + "x", "the vault+set command " * 3_000, "%2525252520" * 10_000 + "vault%20set",
+        for text in ("https://x/%20" + "a" * 200_000 + " b\nc", "b%20c\n" + "a" * 200_000 + "\nx", ("x" * 70 + "%20y\n") * 4_000, (self.LONG + "vault%20set%20KEY%20zq\n") * 2_000,
+                     "vault%20set%20KEY%20" + "a1" * 50_000, "a" * 200_000 + "/vault%20set%20KEY%20zq", "[File attached: " * 40_000 + "vault%20set%20x", "vault" + "* " * 50_000 + "x", "the vault+set command " * 3_000, "%2525252520" * 10_000 + "vault%20set",
                      "vault%20" * 20_000, "%25" * 50_000 + "vault", "vault+" * 20_000 + "set", "https://a.example/?q=vault+set+up+it " * 2_000, "see a/vault+set for it " * 2_000):
             began = time.time()
             clean_vault(text)

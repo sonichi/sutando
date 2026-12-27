@@ -203,6 +203,45 @@ _SCHEME = re.compile(r"(?<![A-Za-z0-9.-])[A-Za-z][A-Za-z0-9.-]*://")
 _CODES = re.compile(r"(?:%[0-9A-Fa-f]{2})+|(?<=\S)\+|\+(?=\S)")
 
 
+# What shows that a piece is an address or encoded, also with a code cut in two at its end.
+_ADDRESS_LIKE = re.compile(r"://|%[0-9A-Fa-f]{2}|%[0-9A-Fa-f]?$|\S\+\S")
+# As long as mail programs and terminals leave a line before they break it.
+_WRAPPED = 60
+_LINE_END = re.compile(r"\r?\n(?P<quote>(?:> ?)*)")  # with the marks of a quoted mail
+_LAST_PIECE = re.compile(r"(?<![^\s\"<>])[^\s\"<>]+$")
+
+
+def _looks_like_more(piece: str) -> bool:
+    """Whether `piece` may go on with an address: a sign of one in it, or letters and digits. A lone word or number doesn't."""
+    return bool(re.search(r"\w[%=&+/?#_~-]|[%=&+/?#_~-]\w", piece) or re.search(r"[^\W\d_]", piece) and re.search(r"\d", piece))
+
+
+def _unbroken(text: str) -> "tuple[str, Sequence[int]]":
+    """`text` without the line ends that broke an address, where the next line goes on with it; and for each character the
+    place in `text` it came from. A line end counts when the line is long, when it cuts a code, or when what follows
+    looks like part of an address."""
+    if "\n" not in text:
+        return text, range(len(text))
+    out, came, at, inside, quoted = [], [], 0, False, False
+    for m in [*_LINE_END.finditer(text), None]:
+        line, end = text[at:m.start() if m else len(text)], m.end() if m else len(text)
+        out.append(line)
+        came += range(at, at + len(line))
+        last = _LAST_PIECE.search(line)
+        inside = bool(last) and (bool(_ADDRESS_LIKE.search(last[0])) or inside and last[0] == line)
+        if m:
+            quoted = bool(m["quote"]) and (quoted or line.startswith(">"))
+            end = end if quoted else m.start("quote")
+            following = _PIECE.match(text, end)
+            inside = inside and bool(following) and not _SCHEME.match(following[0]) and (
+                len(line) >= _WRAPPED or bool(re.search(r"%[0-9A-Fa-f]?$", last[0])) or _looks_like_more(following[0]))
+            if not inside:
+                out.append(text[m.start():end])
+                came += range(m.start(), end)
+        at = end
+    return "".join(out), came
+
+
 def _without_codes(text: str) -> "tuple[str, Sequence[int]]":
     """`text` with its `%` codes and joining `+` read, those of an address inside another address too; and for each
     character the place in `text` it came from, that of the first code for a row of them."""
@@ -220,11 +259,25 @@ def _without_codes(text: str) -> "tuple[str, Sequence[int]]":
     return text, at
 
 
-def _encoded_commands(text: str, view: str, at: "Sequence[int]") -> "Iterator[re.Match]":
-    """Every command in `view`, which is `text` without its codes, that is not there as typed."""
-    if view != text:
-        for m in _COMMAND.finditer(_seen(view)):
-            if view[m.start():m.end("set")] != text[at[m.start()]:at[m.end("set") - 1] + 1]:
+class _Read(NamedTuple):
+    """A text read through: `base`, without the line ends that broke an address, `place`, where in the text each character
+    of it came from; `view`, `base` without its codes, and `at`, where in `base` each character of that came from."""
+    base: str
+    place: "Sequence[int]"
+    view: str
+    at: "Sequence[int]"
+
+
+def _read_through(text: str, joined: bool = True) -> _Read:
+    base, place = _unbroken(text) if joined else (text, range(len(text)))
+    return _Read(base, place, *_without_codes(base))
+
+
+def _encoded_commands(text: str, r: _Read) -> "Iterator[re.Match]":
+    """Every command in `r.view` that is not there in `text` as typed."""
+    if r.view != text:
+        for m in _COMMAND.finditer(_seen(r.view)):
+            if r.view[m.start():m.end("set")] != text[r.place[r.at[m.start()]]:r.place[r.at[m.end("set") - 1]] + 1]:
                 yield m
 
 
@@ -257,14 +310,30 @@ def _goes_on(tail: str, after: str) -> bool:
 def _leave_out_encoded(text: str) -> str:
     """`text` with each address or file name that names the command in encoded form left out whole, and with all that
     follows it where the value may stand there. An attached file stays when at most one plain word follows the command in it."""
-    if "%" not in text and "+" not in text:
+    if "%" not in text and "+" not in text and "://" not in text:
         return text
-    view, at = _without_codes(text)
-    found = list(_encoded_commands(text, view, at))
+    # Read as it stands, too: a broken address read as one may only take more, never less.
+    cut = _left_out(text, _read_through(text, joined=False))[1]
+    kept = text[:cut[0]] if cut else text
+    out, joined = _left_out(kept, _read_through(kept))
+    out = _left_out(out, _read_through(out, joined=False))[0]  # joined, a letter may stand before the command and hide it
+    cut = joined or cut
+    return out + " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[cut[1]:])]) if cut else out
+
+
+def _left_out(text: str, read: _Read) -> "tuple[str, Optional[tuple[int, int]]]":
+    """`text` without those addresses, up to one with which all the rest goes; and where that one starts and ends."""
+    found = list(_encoded_commands(text, read))
     if not found:
-        return text
+        return text, None
+    whole, place, (text, _, view, at) = text, read.place, read
+
+    def original(start: int, end: int) -> str:
+        """What stood from `start` to `end` before the lines were joined."""
+        return whole[place[start]:place[end] if end < len(text) else None] if start < end else ""
+
     pieces = [p.span() for p in _PIECE.finditer(text)]
-    attached = [a.span() for a in _ATTACHED.finditer(text)]
+    attached = [a.span() for a in _ATTACHED.finditer(text) if "\n" not in original(*a.span())]
 
     def piece(place: int) -> "tuple[int, int]":
         return pieces[bisect_right(pieces, (place, len(text))) - 1]
@@ -296,10 +365,10 @@ def _leave_out_encoded(text: str) -> str:
         else:
             rest = value is None or not value and _goes_on(_seen(view[m.end("set"):stop]), view[stop:stop + 4000])
         if rest:
-            return "".join([*out, text[done:start], " ".join([LEFT_OUT_TO_THE_END, *_ATTACHED.findall(text[end:])])])
-        out += (text[done:start], LEFT_OUT)
+            return "".join([*out, original(done, start)]), (place[start], place[end - 1] + 1)
+        out += (original(done, start), LEFT_OUT)
         done = end
-    return "".join(out) + text[done:]
+    return "".join(out) + original(done, len(text)), None
 
 
 def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") -> str:
@@ -324,7 +393,7 @@ def replace_commands(text: str, handle: "Callable[[Command], Optional[str]]") ->
 
 def names_the_command(line: str) -> bool:
     """Whether `line` holds the command in any form, a mention included: for a copy that drops whole lines."""
-    return bool(_COMMAND.search(_seen(line)) or any(_encoded_commands(line, *_without_codes(line))))
+    return bool(_COMMAND.search(_seen(line)) or any(_encoded_commands(line, _read_through(line))))
 
 
 def redact_vault_commands(text: str, *, placeholder: str = NOT_OWNER) -> str:
