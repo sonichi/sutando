@@ -20,12 +20,14 @@ part of it. (A later format changes `v`; this version then holds back rather tha
 It stays so until the file is put right by hand: both answers name it by its path in the workspace
 (`state/<store>-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
-Beside it, `<store>-signins-forgotten-who.json` (0600): {"v": 1, "who": {<store key>: [a, o, e]}}, a short
-hash each of the removed account's id, organisation id and email ("" for a part it did not have). A desktop
-copy that names only part of an account (an email alone) gets another key than the whole account does, so
-the key cannot tell it is the one removed; `could_be` compares the parts, and what cannot be told apart is
-held, never added and never counted as removed. It names no account either. It is written before the key is
-recorded, and read whole or not at all, as the record is. Saving an account again takes its own key off both
+Beside it, `<store>-signins-forgotten-who.json` (0600): {"v": 1, "who": {<store key>: [a, o, e, f…]}}, a short
+hash each of the removed account's id, organisation id and email ("" for a part it did not have), then the
+fingerprints of its sign-ins this store had seen. A desktop copy that names only part of an account (an email
+alone) gets another key than the whole account does, so the key cannot tell it is the one removed; `could_be`
+compares the parts, and what cannot be told apart is held, never added and never counted as removed. A copy
+that holds one of those sign-ins is the removed account whatever it names (`was_removed`). It names no account
+either. It is written before the key is recorded, and read whole or not at all, as the record is; when it
+cannot be read the removal goes on without it, as one by a version that kept no parts, and it is left as it is. Saving an account again takes its own key off both
 files and no other: an account removed while only its email was known stays on record.
 
 Call under the store's lock. Stdlib and src/local_record.py only.
@@ -41,7 +43,11 @@ from typing import Optional
 
 UNREAD = "my list of removed accounts ({file}) could not be read"
 NOT_REMOVED = ("I can't read my record of the accounts you removed before ({file} in my workspace), so I didn't "
-               "remove this one: writing a new record could bring those accounts back. It is still saved.")
+               "remove this one: writing a new record could bring those accounts back. Please don't delete "
+               "that file: it is my only record of what you removed. It is still saved.")
+WHO_UNREAD = (" I couldn't read my note of whose the removed accounts were ({who} in my workspace), so I can't bring "
+              "over the desktop app's sign-ins until that file is repaired. {file} is fine: please leave it, it is my "
+              "record of what you removed.")
 _KEY_RE = re.compile(r"[0-9a-f]{16}")
 
 
@@ -64,6 +70,10 @@ def unread(path: Path) -> str:
 
 def not_removed(path: Path) -> str:
     return NOT_REMOVED.format(file=named(path))
+
+
+def who_unread(path: Path) -> str:
+    return WHO_UNREAD.format(who=named(who_path(path)), file=named(path))
 
 
 def _whole(n: object) -> bool:
@@ -132,7 +142,7 @@ def who_of(acct: object) -> list:
 
 
 def read_who(path: Path) -> Optional[dict]:
-    """{key: [a, o, e]}; {} when there is no file; None unless the whole document is as this version writes it."""
+    """{key: [a, o, e, f…]}; {} when there is no file; None unless the whole document is as this version writes it."""
     try:
         data = json.loads(who_path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -143,8 +153,8 @@ def read_who(path: Path) -> Optional[dict]:
             and isinstance(data["who"], dict)):
         return None
     part = lambda x: isinstance(x, str) and (x == "" or _KEY_RE.fullmatch(x) is not None)  # noqa: E731
-    if not all(isinstance(k, str) and _KEY_RE.fullmatch(k) and isinstance(v, list) and len(v) == 3
-               and all(part(x) for x in v) for k, v in data["who"].items()):
+    if not all(isinstance(k, str) and _KEY_RE.fullmatch(k) and isinstance(v, list) and len(v) >= 3
+               and all(part(x) for x in v) and all(v[3:]) for k, v in data["who"].items()):
         return None
     return dict(data["who"])
 
@@ -155,13 +165,22 @@ def _write_who(path: Path, who: dict) -> None:
     who_path(path).chmod(0o600)
 
 
-def note_who(path: Path, key: str, acct: object) -> None:
-    """Keep whose account `key` is, before it is recorded as removed. OSError when it cannot be written;
-    Unreadable, the file untouched, when what is there cannot be read."""
+def note_who(path: Path, key: str, acct: object, fps: tuple = ()) -> bool:
+    """Keep whose account `key` is and the fingerprints of its sign-ins, before it is recorded as removed.
+    False, the file untouched, when what is there cannot be read. OSError when it cannot be written;
+    Unreadable when the record itself cannot be read."""
     who = read_who(path)
-    if who is None or read(path) is None:
-        raise Unreadable(str(who_path(path)))
-    _write_who(path, {**who, key: who_of(acct)})
+    if read(path) is None:
+        raise Unreadable(str(path))
+    if who is None:
+        return False
+    _write_who(path, {**who, key: who_of(acct) + [f for f in fps if _KEY_RE.fullmatch(str(f))]})
+    return True
+
+
+def was_removed(who: Optional[dict], removed: Optional[dict], fp: str) -> bool:
+    """Whether `fp` is a sign-in this store had for an account that is removed now."""
+    return any(fp in who[key][3:] for key in removed or {} if key in (who or {}))
 
 
 def whole(acct: object) -> bool:
@@ -171,13 +190,13 @@ def whole(acct: object) -> bool:
 
 def removed_whole(who: Optional[dict], key: str) -> bool:
     """Whether the removed account `key` was recorded as a whole account."""
-    return bool(who) and all(who.get(key) or [""])
+    return bool(who) and all((who.get(key) or [""])[:3])
 
 
 SAME, HELD = "same", "held"
 
 
-def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> str:
+def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = (), sure: bool = True) -> str:
     """What a copy naming `acct`, whose own key is not a removed whole account, is to the removed ones.
     SAME: its account id and organisation id are both those of a removed account, whatever its email says
     (another spelling, a changed address). HELD: it cannot be told from one, so it is neither added nor
@@ -185,7 +204,9 @@ def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> s
     differ are two accounts, on the same email too. The email is compared only when a side names part.
     HELD: a copy and a removed account that agree on every part both name, when either names only part;
     a part copy while a removed key has no parts on record (one from before they were kept); a whole copy
-    one of whose part forms (`part_keys`) is a removed key."""
+    one of whose part forms (`part_keys`) is a removed key. Not `sure`: nobody confirmed `acct`, and the
+    desktop's kept identity can name another organisation or person on the same email, so on a removed
+    account's email the ids do not clear it."""
     mine = who_of(acct)
     held = (not all(mine) and any(key not in who for key in removed)) or \
         (all(mine) and any(key in removed for key in part_keys))
@@ -193,6 +214,7 @@ def could_be(who: dict, removed: dict, acct: object, part_keys: tuple = ()) -> s
         theirs = who.get(key)
         if not theirs:
             continue
+        held = held or (not sure and bool(mine[2]) and mine[2] == theirs[2])
         if mine[0] and mine[1] and theirs[0] and theirs[1]:
             if mine[:2] == theirs[:2]:
                 return SAME

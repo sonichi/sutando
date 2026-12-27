@@ -1311,7 +1311,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
             if other:
                 return False, f"{entry['label']} is in use by {_named(other)}, so I kept it."
             # Recorded before anything is removed, so a copy the desktop app still keeps does not bring it back.
-            forgotten_signins.note_who(forgotten_signins.path_of(ws, "claude"), key, entry.get("account"))
+            noted = forgotten_signins.note_who(forgotten_signins.path_of(ws, "claude"), key, entry.get("account"),
+                                               tuple(entry.get("fps") or ()))
             forgotten_signins.add(forgotten_signins.path_of(ws, "claude"), key)
             _delete(SAVED_SERVICE, key)
             accounts.pop(key)
@@ -1324,7 +1325,8 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
         return False, forgotten_signins.not_removed(forgotten_signins.path_of(ws, "claude"))
     except (KeychainError, OSError) as e:
         return False, f"Couldn't forget that account ({type(e).__name__}). It is still saved."
-    return True, f"Forgot {entry['label']}. It is no longer saved on this computer."
+    return True, f"Forgot {entry['label']}. It is no longer saved on this computer." + \
+        ("" if noted else forgotten_signins.who_unread(forgotten_signins.path_of(ws, "claude")))
 
 
 # ── one-time move of the desktop app's copies ────────────────────────────────────────────────────
@@ -1333,6 +1335,7 @@ def forget(ws: Path, cdir: Optional[Path], key: str) -> tuple:
 IMPORT_UNCONFIRMED = "whose sign-in it is has not been confirmed yet, so it was left for the next start"
 IMPORT_REFUSED = "Anthropic didn't accept it, so whose it is can't be confirmed and it was left as it is"
 UNRESOLVED = "it may be an account you removed, and whose sign-in it is could not be confirmed yet"
+UNPLACED = "it may be an account you removed, and nothing here can tell, so it was left as it is"
 
 
 def _part_keys(acct: Optional[dict]) -> tuple:
@@ -1347,6 +1350,7 @@ DESKTOP_PREFIX = "space.ag2.app.sutando-claude-account."
 DESKTOP_INDEX, DESKTOP_RETIRED = "index.json", "index.migrated.json"
 # {desktop key: {fp, key}}: the account a desktop copy was found to be, so it is not asked about again while unchanged.
 DESKTOP_SEEN = ("state", "claude-signins-desktop-seen.json")
+DESKTOP_TOLD = ("state", "claude-signins-desktop-told.json")
 
 
 def _profile_account(oauth: dict) -> Optional[dict]:
@@ -1395,6 +1399,29 @@ def _read_seen(ws: Path) -> dict:
     return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
+def _read_told(ws: Path) -> dict:
+    """{desktop key: fingerprint} of the held copies the owner was shown a line about."""
+    try:
+        data = json.loads(ws.joinpath(*DESKTOP_TOLD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    told = data.get("told") if isinstance(data, dict) else None
+    return {k: v for k, v in told.items() if isinstance(v, str)} if isinstance(told, dict) else {}
+
+
+def untold(ws: Path, left: list) -> list:
+    """The copies in `left` that were held for good and that the owner was not shown a line about yet."""
+    told = _read_told(ws)
+    return [x for x in left if x.get("held") and told.get(x["key"]) != x["fp"]]
+
+
+def mark_told(ws: Path, copies: list) -> None:
+    """The owner was shown the line about `copies`. OSError when it cannot be kept: it is then shown again."""
+    from local_record import write_whole
+    with _locked(ws):
+        write_whole(ws.joinpath(*DESKTOP_TOLD), {"v": 1, "told": {**_read_told(ws), **{x["key"]: x["fp"] for x in copies}}})
+
+
 def _read_desktop_index(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1418,11 +1445,14 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     as it does an expired one) is never remembered: that identity may be another organisation's on the same
     email. Beside an account saved here, working or marked expired, such a copy is left and changes
     nothing: with `retry` after no answer, so the next run asks the profile again; without `retry` after a
-    refusal, which asking again will not change (an older, expired copy of a saved account), so the import
-    can settle. It is still not remembered, so each run asks once.
-    A copy that cannot be told from a removed account (either names only part of one, an email alone) is
-    neither added nor counted: it is left with `retry` until the profile says whose it is, or, when what was
-    removed named only part, until the owner signs in to that account again.
+    refusal beside a working one (an older, expired copy of a saved account), so the import can settle. Beside
+    one marked expired a refusal keeps `retry`: only the copy's access token was refused, and it may be the
+    sign-in that still works. It is still not remembered, so each run asks once.
+    A copy that cannot be told from a removed account is neither added nor counted. With no answer it is left
+    with `retry` until the profile says whose it is. When asking again will not change it (the token refused, or
+    the owner named and what was removed on record only in part) it is left without `retry` and with `held`,
+    `fp` and `name`, for the one line the owner is shown about it (`untold`, `mark_told`); signing in to that
+    account brings it back.
 
     With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
     that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
@@ -1452,7 +1482,8 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 duplicates += 1
                 moved.append((dkey, owner, ""))
                 continue
-            if removed and owner in removed and forgotten_signins.removed_whole(who, owner):
+            if removed and (owner in removed and forgotten_signins.removed_whole(who, owner)
+                            or forgotten_signins.was_removed(who, removed, fp)):
                 forgotten += 1
                 continue
             meta, (proven, refused) = _desktop_meta(store, dkey), _profile_asked(oauth)
@@ -1460,15 +1491,17 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             acct = meta if meta and (proven is None or account_digest(meta) == account_digest(proven)) else proven
             key = account_digest(acct) if acct else None
             if not key:
-                left.append({"key": dkey, "why": "whose sign-in it is could not be told", "retry": True})
+                left.append({"key": dkey, "why": UNPLACED, "retry": False, "held": True, "fp": fp, "name": ""}
+                            if refused and removed else
+                            {"key": dkey, "why": "whose sign-in it is could not be told", "retry": True})
                 continue
             entry = accounts.get(key)
             # Whose it is by the desktop's kept identity alone (no answer, or the token refused) may be wrong,
             # one email in two organisations: beside a saved account it is left for the next run, unremembered.
             if entry is not None and proven is None:
-                # A refused token stays refused: the copy is left as it is, and not asked about for good.
+                # Refused beside a working account: settled. Beside an expired one the copy may be what still works.
                 left.append({"key": dkey, "why": IMPORT_REFUSED if refused else IMPORT_UNCONFIRMED,
-                             "retry": not refused})
+                             "retry": not refused or entry.get("dead") is True})
                 continue
             if entry is not None and entry.get("dead") is not True:
                 duplicates += 1
@@ -1488,14 +1521,20 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
                 left.append({"key": dkey, "why": forgotten_signins.unread(forgotten_signins.who_path(
                     forgotten_signins.path_of(ws, "claude"))), "retry": True})
                 continue
-            what = "" if entry is not None or not removed else forgotten_signins.HELD if key in removed \
-                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct))
+            # Unconfirmed now, but an earlier run knew it: a removed account with no parts on record, or one held.
+            known = proven is None and (owner in (removed or ()) or (cached.get("fp") == fp and cached.get("held")))
+            what = "" if entry is not None or not removed else forgotten_signins.HELD if key in removed or known \
+                else forgotten_signins.could_be(who, removed, acct, _part_keys(acct), proven is not None)
             # The removed account under another spelling of its email: so only when the profile says so.
+            if what and proven is not None:
+                seen[dkey] = {"fp": fp, "key": key, "held": True}
             if what == forgotten_signins.SAME and proven is not None:
                 forgotten += 1
                 continue
             if what:
-                left.append({"key": dkey, "why": UNRESOLVED, "retry": True})
+                left.append({"key": dkey, "why": UNRESOLVED, "retry": True} if proven is None and not refused else
+                            {"key": dkey, "why": UNPLACED, "retry": False, "held": True, "fp": fp,
+                             "name": acct.get("emailAddress") or ""})
                 continue
             try:
                 _keep(ws, accounts, key, acct, oauth)

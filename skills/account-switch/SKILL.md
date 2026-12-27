@@ -116,8 +116,10 @@ expired sign-in, nothing is remembered about it, and `--retire` leaves its deskt
 start"): the next run asks the profile again and files it under its own organisation. After a refusal (401
 or 403), with `retry: false` ("Anthropic didn't accept it, so whose it is can't be confirmed …"): asking again will not change it, the
 usual case being an older, expired copy of an account that is saved and working, so the import can settle.
+Beside a saved account marked expired a refusal keeps `retry: true`: only the copy's access token was refused, and
+it may be the sign-in that still works. The import never tries its renewal token, since a renewal uses it up.
 With no account of that name saved here, a copy the profile has not confirmed is still added under the kept
-identity, as before.
+identity, as before, unless it may be an account that was removed (below).
 
 **Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
 `<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
@@ -128,30 +130,45 @@ of a new sign-in) takes it off the record. If the record exists but is not, as a
 (invalid JSON, or valid JSON with any entry out of shape, another `v`, or an unknown field), it is never written over:
 `import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
-workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
+workspace (`state/claude-signins-forgotten.json`). Never delete it, and never advise that: it is the only record of
+the removals.
 
 A desktop copy that names only part of an account (an email alone, as an older desktop kept it) has another
 key than the whole account, so the key alone cannot tell it is the one removed. For a Claude sign-in `forget`
 therefore also keeps, in `state/claude-signins-forgotten-who.json` (0600, read whole or not at all like the
-record), a short hash each of the removed account's id, organisation id and email; it names no account.
-`import-desktop` compares a copy by those parts when its key is not a removed whole account:
+record), a short hash each of the removed account's id, organisation id and email, and the fingerprints of its
+sign-ins that the saved list held (at most eight, the same hashes); it names no account. Saving the account again
+takes all of it off. When only this file cannot be read, `forget` still removes the account and names this file as
+the one to repair, and `import-desktop` holds back what it cannot tell.
+A copy that holds one of those sign-ins is the removed account, whatever it names, and the profile is not asked.
+Otherwise `import-desktop` compares a copy by the parts when its key is not a removed whole account:
 
 - When both name an account id and an organisation id, those decide and the email does not. The same two ids
   under another email (another spelling, a changed address) are the removed account: counted in `forgotten`
   when Anthropic's profile names them, held when only the desktop's kept identity does. Ids that differ (the
-  same email in another organisation) are two accounts: the other one is added, and a saved one is never
-  touched. The store key itself is unchanged.
-- A copy that cannot be told from a removed account is **held**: not added, not counted in `forgotten`, and
-  reported in `left` with `retry: true`, so the import is not settled. That is a part copy that agrees with a
-  removed account on every part both name, and any copy, whole ones included, on the email of an account that
-  was removed while only its email was known.
-- A part copy held against a removed whole account is settled once Anthropic's profile says whose it is:
-  counted in `forgotten`, or added.
+  same email in another organisation) are two accounts once the profile has named the copy's: the other one is
+  added, and a saved one is never touched. The store key itself is unchanged.
+- A copy that cannot be told from a removed account is **held**: not added and not counted in `forgotten`. That is
+  a part copy that agrees with a removed account on every part both name; any copy on a removed account's email
+  while the profile has not confirmed it, since the desktop's kept identity can name another organisation there;
+  any copy on the email of an account that was removed while only its email was known; and a copy that an earlier
+  run found to be a removed account.
+- With no answer from the profile, a held copy is reported with `retry: true` and tried again at the next start.
+  Once the profile says whose it is, it is counted in `forgotten`, or added.
+- When asking again changes nothing (the profile refused the token, or named the owner and the removal names only
+  part of an account), it is reported with `retry: false`, `held: true`, `fp` and `name`, and the import settles.
+  The core's account card then says once for each such copy that it was not brought over, that nothing was
+  deleted, and that "Add account" brings it back. It counts as said only after a card with it was posted
+  (`state/claude-signins-desktop-told.json`); until then the import is not marked done.
 - A copy held against an account removed by its email alone is settled only by the owner signing in to that
   account again, which saves that one account. The removal stays on record (saving an account takes its own
   key off the record and no other), so other organisations on that email stay held.
 - A removal recorded before the parts were kept has none on record: while one exists, every part copy is held
-  until the profile answers, and a whole copy is held when one of its part forms is a removed key.
+  until the profile answers, an unrelated account's too, and a whole copy is held when one of its part forms is a
+  removed key.
+- Two ways back remain, both only while the profile does not confirm the copy: one with a sign-in never saved here
+  that names only an earlier email of the removed account; and, after a removal recorded without parts, a whole
+  copy that names another organisation on that email. Never say that a removed account cannot come back.
 
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":2,...}

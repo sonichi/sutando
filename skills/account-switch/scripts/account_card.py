@@ -313,22 +313,26 @@ def _desktop_data() -> Optional[Path]:
     return Path(app) if app else None
 
 
-def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
+def _import_once(ws: Path, mark_name: str, stores: list, importer, untold=None) -> list:
     """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly. A
-    folder is marked done only when nothing it left could be taken on a later try."""
+    folder is marked done only when nothing it left could be taken on a later try, and the owner was shown the
+    line about each copy that `untold(left)` names: those are returned."""
     mark = ws / "state" / mark_name
     seen = _read_json(mark).get("stores") or []
     todo = [d for d in stores if d.is_dir() and str(d) not in seen]
     if not todo:
-        return
+        return []
+    waiting = []
     try:
         got = importer(todo)
-        if any(x.get("retry") for x in got["left"]):
-            return  # a copy left over a passing error (an unreadable item, a failed save) is tried again
+        waiting = untold(got["left"]) if untold else []
+        if waiting or any(x.get("retry") for x in got["left"]):
+            return waiting  # a copy left over a passing error (an unreadable item, a failed save) is tried again
         from local_record import write_whole
         write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):
         pass  # tried again on the next card
+    return waiting
 
 
 def import_desktop_codex(ws: Path) -> None:
@@ -363,13 +367,26 @@ def held_elsewhere(core_home: Path, key: str, homes=None) -> bool:
     return codex_signins.held_elsewhere(core_home, key, local_codex_homes() if homes is None else homes)
 
 
-def import_desktop_claude(ws: Path) -> None:
+def import_desktop_claude(ws: Path) -> list:
     """The desktop app's earlier copies of the core's Claude sign-ins, added to claude_signins once per data
-    folder."""
+    folder. The copies held for good that the owner is still to be shown a line about (`not_brought`)."""
     app = _desktop_data()
     if app is not None and (app.joinpath(*CLAUDE_DESKTOP_SUB) / signins.DESKTOP_INDEX).is_file():
-        _import_once(ws, "claude-signins-imported.json", [app.joinpath(*CLAUDE_DESKTOP_SUB)],
-                     lambda todo: signins.import_desktop(ws, todo[0]))
+        return _import_once(ws, "claude-signins-imported.json", [app.joinpath(*CLAUDE_DESKTOP_SUB)],
+                            lambda todo: signins.import_desktop(ws, todo[0]), lambda left: signins.untold(ws, left))
+    return []
+
+
+def not_brought(copies: list) -> str:
+    """The line about desktop copies that were not brought over; "" for none."""
+    if not copies:
+        return ""
+    names = list(dict.fromkeys(ac.md_escape(masked(x["name"])) for x in copies))
+    under = " under " + ", ".join(n for n in names if n) if any(names) else ""
+    one = len(copies) == 1
+    return (f"I didn't bring over {'a sign-in' if one else f'{len(copies)} sign-ins'} the desktop app kept{under}: I couldn't "
+            f"tell whose {'it is, and it' if one else 'they are, and each'} may be an account you removed. Nothing was "
+            f"deleted. To use {'it' if one else 'one'} here, tap \"{ADD_WORDS}\" and sign in to that account.")
 
 
 def _saved_auth(ws: Path, key: str) -> Optional[str]:
@@ -1107,17 +1124,17 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
     cdir = claude_core_dir() if rt == "claude" else None
     if cdir is not None:
         # The core's own sign-ins, saved in this computer's Keychain, on every install.
-        import_desktop_claude(ws)
+        held = import_desktop_claude(ws)
         claude_add.sweep(ws, cdir, _log(ws))
         api_keys.sweep(ws)
         got = signins.save_current(ws, cdir)
         kid = api_keys.active(cdir)
         every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir, got["current"])]
         every += api_keys.saved(ws, kid or "")
-        note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS,
+        note = " ".join(w for w in (not_brought(held), got["note"], "" if pool_adopts() else POOL_RESTARTS,
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
-                   replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir))
+                   replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir), held=held)
         mine = next((s["label"] for s in every if s["current"]), "")
         if cur.get("email") and mine.lower().startswith(cur["email"].lower()):
             cur = dict(cur, shown=mine)  # the saved label names the organisation when two share the email
@@ -1165,12 +1182,17 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
                 return {"status": "failed", "why": f"an open confirmation could not be closed ({type(e).__name__})"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
-    tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
+    tag = hashlib.sha256(",".join(shown + [x["fp"] for x in cur.get("held") or []]).encode()).hexdigest()[:12]
     kind = "signed-out" if args.signed_out else "menu"
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
     if out.get("event_id"):
+        try:
+            if cur.get("held") and not WORKER:  # a worker's card has no such line
+                signins.mark_told(ws, cur["held"])
+        except OSError:
+            pass  # shown again on the next card
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
             remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown

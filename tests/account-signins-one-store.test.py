@@ -504,18 +504,18 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.removed(self.PART, "gone")
         record = cs.forgotten_signins.path_of(self.ws, "claude")
         B = "b" * 16
-        # The same part again, the profile naming a whole account for it, and the other organisation whole:
-        # what was removed named an email only, so none of them is told from it. Held, not counted, not settled.
+        # All three may be what was removed, an email alone: held, never counted, and settled once the profile
+        # has answered, since asking again changes nothing.
         self.desktop(self.D, "alice@example.com", oauth("a1"), meta=self.PART)
         self.assertEqual(self.moved(), (False, 0, [(self.D, True)]))
         self.answer("a1", ACCT_A)
         self.desktop(B, "alice@example.com", oauth("a2"), meta=ACCT_A2)
         for _ in range(2):
-            self.assertEqual(self.moved(), (False, 0, [(self.D, True), (B, True)]))
+            self.assertEqual(self.moved(), (False, 0, [(self.D, False), (B, True)]))
             self.assertEqual(cs._index(self.ws), {})
         # Another email is another account.
         self.desktop("c" * 16, "bob@work.io", oauth("b1"), meta=ACCT_B)
-        self.assertEqual(self.moved(), (True, 0, [(self.D, True), (B, True)]))
+        self.assertEqual(self.moved(), (True, 0, [(self.D, False), (B, True)]))
         kb = cs.account_digest(ACCT_B)
         self.assertEqual(set(cs._index(self.ws)), {kb})
         # The owner signs in to one of them again: that one is saved, and only that one. What was removed
@@ -609,9 +609,11 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual(self.moved(), (False, 1, []))
         self.assertEqual(kept(), ({self.KA2}, oauth("kept-a2")))
 
-    def test_a_whole_copy_of_another_organisation_is_added_with_no_profile_answer(self):
+    def test_a_whole_copy_of_another_organisation_waits_for_the_profile_then_is_added(self):
         self.removed(ACCT_A, "gone")
         self.desktop(self.D, "alice@example.com", oauth("a2"), meta=ACCT_A2)
+        self.assertEqual(self.moved(), (False, 0, [(self.D, True)]), "the desktop's word alone may be the removed one's")
+        self.answer("a2", ACCT_A2)
         self.assertEqual(self.moved(), (True, 0, []))
         self.assertEqual(set(cs._index(self.ws)), {self.KA2})
 
@@ -624,10 +626,11 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual(who.stat().st_mode & 0o777, 0o600)
         for part in (ACCT_A["emailAddress"], ACCT_A["accountUuid"], ACCT_A["organizationUuid"], "Acme"):
             self.assertNotIn(part, who.read_text())
-        self.assertEqual(gone.read_who(record), {self.KA: gone.who_of(ACCT_A)})
+        self.assertEqual(gone.read_who(record), {self.KA: gone.who_of(ACCT_A) + [cs._fp(oauth("gone"))]})
         self.assertEqual(gone.who_of(self.PART)[:2], ["", ""])
         self.assertEqual(gone.who_of({"emailAddress": " Alice@Example.com "}), gone.who_of(self.PART))
-        # Unreadable: a copy that is not the removed key is left to be tried again, and nothing is removed.
+        # Unreadable: a copy that is not the removed key is left to be tried again. A removal goes on without it:
+        # the answer names this file as the one to repair, and the record as the one to leave.
         who.write_text('{"v": 1, "who": {"zz": []}}')
         self.assertIsNone(gone.read_who(record))
         self.desktop(self.D, "alice@example.com", oauth("a2"), meta=ACCT_A2)
@@ -635,14 +638,18 @@ class ClaudeRemovedByParts(ClaudeBase):
         self.assertEqual((got["imported"], [(x["key"], x["retry"]) for x in got["left"]]), ([], [(self.D, True)]))
         self.assertIn("state/claude-signins-forgotten-who.json", got["left"][0]["why"])
         cs._keep(self.ws, cs._index(self.ws), cs.account_digest(ACCT_B), cs._identity(ACCT_B), oauth("b"))
-        ok, _ = cs.forget(self.ws, self.ws / "no-sign-in", cs.account_digest(ACCT_B))
-        self.assertFalse(ok)
-        self.assertIn(cs.account_digest(ACCT_B), cs._index(self.ws))
+        ok, words = cs.forget(self.ws, self.ws / "no-sign-in", cs.account_digest(ACCT_B))
+        self.assertTrue(ok)
+        self.assertNotIn(cs.account_digest(ACCT_B), cs._index(self.ws))
+        self.assertIn("(state/claude-signins-forgotten-who.json in my workspace)", words)
+        self.assertIn("state/claude-signins-forgotten.json is fine: please leave it", words)
+        self.assertEqual(set(gone.read(record)), {self.KA, cs.account_digest(ACCT_B)})
+        self.assertEqual(who.read_text(), '{"v": 1, "who": {"zz": []}}', "left as it is")
         # Saved again on purpose: off both records.
         who.unlink()
         self.removed(ACCT_A, "again")
         cs._keep(self.ws, cs._index(self.ws), self.KA, cs._identity(ACCT_A), oauth("back"))
-        self.assertEqual((gone.read(record), gone.read_who(record)), ({}, {}))
+        self.assertEqual((set(gone.read(record)), gone.read_who(record)), ({cs.account_digest(ACCT_B)}, {}))
 
 
 class ClaudeUnconfirmedOwner(ClaudeBase):
@@ -677,7 +684,8 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
 
     def left_for_the_next_start(self, expired, retire=False):
         """Two starts with the owner not confirmed: the copy is left and said so, and nothing changes. After
-        no answer it is to be tried again; after a refusal it is not, so the import can settle."""
+        no answer it is to be tried again; after a refusal it is not, so the import can settle, unless the
+        account saved here has expired: the copy may be the sign-in that still works."""
         refused = self.TOKEN in self.refused
         for _ in range(2):
             self.asked.clear()
@@ -685,7 +693,7 @@ class ClaudeUnconfirmedOwner(ClaudeBase):
             self.assertEqual(self.asked, [self.TOKEN], "asked each time: nothing was remembered")
             self.assertEqual((got["imported"], got["duplicates"], got["forgotten"], got["retired"]), ([], 0, 0, 0))
             self.assertEqual(got["left"], [{"key": self.D, "why": cs.IMPORT_REFUSED if refused else cs.IMPORT_UNCONFIRMED,
-                                            "retry": not refused}])
+                                            "retry": not refused or expired}])
             self.assertIn("left for the next start", cs.IMPORT_UNCONFIRMED)
             self.assertIn("left as it is", cs.IMPORT_REFUSED)
             self.assertIn("couldn't confirm the new sign-in", cs.UNCONFIRMED, "the add flow keeps its own")
