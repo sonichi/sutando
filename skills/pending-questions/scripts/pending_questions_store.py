@@ -684,7 +684,7 @@ class Outbox(HeldRecords):
         closed by this replay or seen closed already AND complete (its body landed), both read over a new connection after the writes: a row
         this store view does not show is ambiguous (empty, stale or the wrong store) and an
         incomplete one is still being filed, so in both cases the record stays and is reported. One that no view ever
-        shows is given up after NO_ROW_TRIES (close_has_no_row).
+        shows is put aside after NO_ROW_TRIES (close_has_no_row).
         (closed ids, errors)."""
         closed, errors, written, no_row = [], [], [], []
         held = {e["ask_id"] for e in self.entries()}
@@ -698,7 +698,7 @@ class Outbox(HeldRecords):
                 except GuardFailed as g:
                     if not g.current:
                         if ask_id not in held:
-                            no_row.append(ask_id)
+                            no_row.append(rec)
                         raise StoreError("its held entry has no row yet" if ask_id in held else
                                          "no row for it in this store view; kept until one is seen") from None
                     if effective_status(g.current) not in TERMINAL:
@@ -710,11 +710,15 @@ class Outbox(HeldRecords):
             except Exception as ex:  # noqa: BLE001
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
         if store.saw_own_rows():
-            for ask_id in no_row:
-                status = self.closes()[ask_id]["status"]
-                if self.close_has_no_row(ask_id):
-                    print(f"pending-questions: dropped the close of {ask_id} ({status}): the room never showed a row "
-                          "for it", file=sys.stderr)
+            for rec in no_row:
+                try:
+                    aside = self.close_has_no_row(rec)
+                except OSError as ex:
+                    errors.append(f"close {rec['ask_id']}: not counted: {type(ex).__name__}: {ex}")
+                    continue
+                if aside:
+                    print(f"pending-questions: dropped the close of {rec['ask_id']} ({rec['status']}): the room showed "
+                          f"no row of this host for it; kept as closed/dropped/{aside.name}", file=sys.stderr)
         if not written:
             return closed, errors
         try:

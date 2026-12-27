@@ -45,9 +45,10 @@ ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 TERMINAL = ("Answered", "Resolved")
-# A close whose row the store has not shown this many times, an hour or more apart, is dropped.
+# A close whose row the store has not shown this many times, an hour or more apart, is put aside.
 NO_ROW_TRIES = 24
 NO_ROW_EVERY_SEC = 3600
+DROPPED_DIR = "dropped"
 
 
 class BadAskId(ValueError):
@@ -175,9 +176,14 @@ class Outbox:
         if status not in TERMINAL:
             raise ValueError(f"a close is Answered or Resolved, not {status!r}")
         at = datetime.now(timezone.utc).timestamp() if now is None else now
-        return self._closed.write(safe_ask_id(ask_id),
-                                  {"ask_id": ask_id, "status": status, "at": _iso(at), "note": note,
-                                   **({"answer": answer} if answer else {})})
+        record = {"ask_id": safe_ask_id(ask_id), "status": status, "at": _iso(at), "note": note,
+                  **({"answer": answer} if answer else {})}
+        with self._closes_lock():
+            return self._closed.write(ask_id, record)
+
+    def _closes_lock(self):
+        """Held for a write of a close record, and from the read to the write of one that is counted."""
+        return locked_file(self.closed_dir / ".lock", create_mode=0o600, timeout=10)
 
     def closes(self) -> dict:
         """ask id -> close record, for every local close not yet applied to a row."""
@@ -187,25 +193,36 @@ class Outbox:
                 out[name] = {**d, "path": p}
         return out
 
-    def close_has_no_row(self, ask_id: str, now: Optional[float] = None) -> bool:
-        """The store showed rows of this host and none for this close. Counted on its record, at most once an hour, so a few
-        quick runs on an old copy of the room can't use the count up. True when that was the last time: it is dropped."""
-        rec = self.closes().get(ask_id)
-        if rec is None:
-            return False
-        now = datetime.now(timezone.utc).timestamp() if now is None else now
-        rec.pop("path")
-        if _iso(now - NO_ROW_EVERY_SEC) < str(rec.get("no_row_at") or "") <= _iso(now):
-            return False
-        try:
-            rec.update(no_row=int(rec.get("no_row") or 0) + 1, no_row_at=_iso(now))
-        except (TypeError, ValueError):
-            rec.update(no_row=1, no_row_at=_iso(now))
-        if rec["no_row"] >= NO_ROW_TRIES:
-            self.delete_close(ask_id)
-            return True
-        self._closed.write(safe_ask_id(ask_id), rec)
-        return False
+    def close_has_no_row(self, tried: dict, now: Optional[float] = None) -> Optional[Path]:
+        """The store showed rows of this host and none for the close `tried` (from `closes`). Counted on its record, at
+        most once an hour, so a few quick runs on an old copy of the room can't use the count up. Nothing is done when
+        the record is gone or another by now. The last time it is moved to closed/dropped/, and that path returned."""
+        ask_id = tried["ask_id"]
+        with self._closes_lock():
+            if self.closes().get(ask_id) != tried:
+                return None
+            rec = {k: v for k, v in tried.items() if k != "path"}
+            now = datetime.now(timezone.utc).timestamp() if now is None else now
+            if _iso(now - NO_ROW_EVERY_SEC) < str(rec.get("no_row_at") or "") <= _iso(now):
+                return None
+            try:
+                rec.update(no_row=int(rec.get("no_row") or 0) + 1, no_row_at=_iso(now))
+            except (TypeError, ValueError):
+                rec.update(no_row=1, no_row_at=_iso(now))
+            if rec["no_row"] < NO_ROW_TRIES:
+                self._closed.write(ask_id, rec)
+                return None
+            return self._put_aside(tried["path"])
+
+    def _put_aside(self, path: Path) -> Path:
+        """Under the lock, so a free name stays free."""
+        aside, n = self.closed_dir / DROPPED_DIR / path.name, 1
+        aside.parent.mkdir(exist_ok=True)
+        while aside.exists():
+            n += 1
+            aside = aside.with_name(f"{path.stem}.{n}.json")
+        path.rename(aside)
+        return aside
 
     def said_skipped(self) -> None:
         """The files this object could not read were named by now; see _Records."""

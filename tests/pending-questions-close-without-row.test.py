@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""A local close whose row the room never shows is given up after a number of tries, and a file no record can be
+"""A local close whose row the room never shows is put aside after a number of tries, and a file no record can be
 read from is named once, not on every run. No real room."""
 import contextlib
 import importlib
 import importlib.util
 import io
+import json
 import os
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -46,8 +48,10 @@ class CloseWithoutRow(rdb._Ws):
         self.assertEqual(sorted(self.ob.closes()), [])
         lines = "".join(said).splitlines()
         self.assertEqual(lines, [
-            "pending-questions: dropped the close of ask- (Answered): the room never showed a row for it",
-            "pending-questions: dropped the close of ask (Resolved): the room never showed a row for it"])
+            "pending-questions: dropped the close of ask- (Answered): the room showed no row of this host "
+            "for it; kept as closed/dropped/ask-.json",
+            "pending-questions: dropped the close of ask (Resolved): the room showed no row of this host "
+            "for it; kept as closed/dropped/ask.json"])
         self.assertEqual([n for n, text in enumerate(said, 1) if text], [pqo.NO_ROW_TRIES])
         self.assertEqual(self.store().status_of("ask-1"), "Resolved", "the one that has a row is applied")
         self.assertEqual(self.run_once()[0]["errors"], [])
@@ -58,6 +62,72 @@ class CloseWithoutRow(rdb._Ws):
         for _ in range(pqo.NO_ROW_TRIES + 2):
             self.run_once()
         self.assertEqual(self.ob.closes()["ask-gone"]["no_row"], 1)
+
+    def answer_while_counting(self, ask_id):
+        """One run, during whose count the owner's answer is saved by somebody else: once the record was read."""
+        real, saved = pqo._iso, []
+
+        def iso(now=None):
+            if not saved and threading.current_thread() is threading.main_thread():
+                saved.append(threading.Thread(target=pqs.Outbox(self.ws).close, args=(ask_id, "Answered"),
+                                              kwargs={"answer": "Yes, on Friday"}))
+                saved[0].start()
+                saved[0].join(0.5)
+            return real(now)
+        with mock.patch.object(pqo, "_iso", iso):
+            self.run_once()
+        self.assertTrue(saved, "the answer came while the close was counted")
+        saved[0].join(20)
+
+    def test_an_answer_saved_while_an_old_close_is_counted_stays(self):
+        self.an_hour_a_run()
+        self.store().insert(self.q("ask-1"), SENT)
+        for name, runs in (("ask-first", 0), ("ask-last", pqo.NO_ROW_TRIES - 1)):
+            with self.subTest(name):
+                self.ob.close(name, "Resolved")
+                for _ in range(runs):
+                    self.run_once()
+                self.answer_while_counting(name)
+                kept = self.ob.closes().get(name) or {}
+                self.assertEqual((kept.get("status"), kept.get("answer")), ("Answered", "Yes, on Friday"))
+
+    def before_the_count(self, change):
+        """One run in which `change` happens after the closes were tried and before any is counted."""
+        store = self.store()
+        with mock.patch.object(store, "saw_own_rows", lambda: change() or True):
+            return self.run_once(store)
+
+    def test_only_the_close_that_was_tried_is_counted(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.ob.close("ask-gone", "Resolved")
+        self.before_the_count(lambda: self.ob.close("ask-gone", "Answered", answer="Yes") and None)
+        self.assertNotIn("no_row", self.ob.closes()["ask-gone"])
+
+    def test_a_close_another_pass_has_just_removed_is_skipped(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        for ask_id in ("ask-gone", "ask-here"):
+            self.ob.close(ask_id, "Resolved")
+        self.before_the_count(lambda: self.ob.delete_close("ask-gone"))
+        self.assertEqual({i: r.get("no_row") for i, r in self.ob.closes().items()}, {"ask-here": 1})
+
+    def test_a_dropped_close_is_put_aside_with_its_answer(self):
+        """A second one of the same question doesn't take the place of the first."""
+        self.an_hour_a_run()
+        self.store().insert(self.q("ask-1"), SENT)
+        for answer in ("Yes", "No"):
+            self.ob.close("ask-gone", "Answered", answer=answer)
+            for _ in range(pqo.NO_ROW_TRIES):
+                self.run_once()
+        self.assertEqual(self.ob.closes(), {})
+        aside = sorted((self.ob.closed_dir / "dropped").iterdir())
+        self.assertEqual(sorted(json.loads(p.read_text())["answer"] for p in aside), ["No", "Yes"])
+
+    def test_a_close_that_cannot_be_counted_is_an_error_and_the_run_goes_on(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.ob.close("ask-gone", "Resolved")
+        with mock.patch.object(pqo._Records, "write", side_effect=OSError("disk full")):
+            did, _said = self.run_once()
+        self.assertIn("close ask-gone: not counted: OSError: disk full", did["errors"])
 
     def test_a_row_that_shows_up_late_still_takes_its_close(self):
         self.an_hour_a_run()
@@ -110,7 +180,7 @@ class CloseWithoutRow(rdb._Ws):
         path.write_text(path.read_text().replace('"note"', '"no_row": "x", "note"'))
         self.run_once()
         self.assertEqual(self.ob.closes()["ask-gone"]["no_row"], 1)
-        self.assertFalse(self.ob.close_has_no_row("ask-never-closed"), "nothing to count")
+        self.assertIsNone(self.ob.close_has_no_row({"ask_id": "ask-never-closed"}), "nothing to count")
 
     def test_a_file_that_vanishes_while_it_is_read_is_named_once(self):
         """It was listed, and another process put it away before it was read."""
