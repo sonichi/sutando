@@ -178,14 +178,21 @@ class OutageTest(unittest.TestCase):
         while self.now < end:
             gw._post_ready_results(inflight)
             self.now += step
-            # While every reply waits out a longer pause, cross to the first due one: fifteen minutes at most.
-            due = [] if every_pass else [at for at in map(self.next_try, inflight) if at]
+            # A longer pause is crossed only when every watched reply that is not finished (delivered, given up or gone
+            # from the outbox) has a time for its next try, all of them later: to the first, fifteen minutes at most.
+            due = [] if every_pass else [self.next_try(tid) for tid in inflight if not self.finished(tid)]
             if due and min(due) > self.now:
                 self.now = max(self.now, min(min(due), end, self.now - step + 15 * MINUTE))
 
-    def next_try(self, tid):
+    def finished(self, tid):
         item = outbox.read_item(self.results / ".outbox", tid)
-        return item["retry"]["next_attempt_at"] if item and item.get("status") == "READY" and "retry" in item else 0
+        if item:
+            return item.get("status") in ("DELIVERED", "PARKED")
+        return not (self.results / f"{tid}.txt").exists()      # not one that is written and not yet taken up
+
+    def next_try(self, tid):
+        item = outbox.read_item(self.results / ".outbox", tid) or {}
+        return item.get("retry", {}).get("next_attempt_at", 0)
 
     def polled(self):
         gw.GATEWAY_STATUS_FILE.write_text(json.dumps({"last_ok_ts": self.now}))
@@ -258,6 +265,25 @@ class OutageTest(unittest.TestCase):
                     self.now = retry["next_attempt_at"]
             waits.append(retry["next_attempt_at"] - self.now)
         self.assertEqual(waits, [2, 4, 8, 16, 32, 64, 128, 256, 512, 900, 900, 900, 900, 900])
+
+    def test_a_reply_written_during_another_one_s_pause_is_tried_at_once(self):
+        self.reply()
+        self.server.down = 503
+        self.run_for(HOUR)                      # the first one now waits out pauses of fifteen minutes
+        later, written, sent, one_pass = "task-2", [], [], gw._post_ready_results
+        self.reply("", tid=later)               # its file is there, its text not yet
+
+        def writing(inflight):
+            one_pass(inflight)
+            if not written:
+                self.reply("The plan is B.", tid=later)
+                written.append(self.now)
+                self.server.down = None
+            elif not sent and later in self.server.accepted:
+                sent.append(self.now)
+        with patch.object(gw, "_post_ready_results", writing):
+            self.run_for(HOUR, [TID, later])
+        self.assertEqual(sent[0] - written[0], 30.0)
 
     def test_only_a_late_reply_says_when_it_was_written(self):
         for age, redirect, want in (
