@@ -28,7 +28,25 @@ _ABOUT = frozenset("""command commands docs documentation feature grammar page t
     can't will should stores takes keeps means fails failed breaks and or""".split())
 _ASKED_ABOUT = re.compile(r"\b(?:what|how|why|who|when)(?:['’]s| is| are| was)?(?: the| a| an)?\s*[\"“'‘`]*$", re.IGNORECASE)
 _QUESTION = re.compile(r"\s*(?:what|which|why|how|who|when|where)\b(?!.*[,;:]|.*\b(?:about|if|its|it['’]s|like|say)\b).*[?？]\s*", re.IGNORECASE)
+_SIGNS = ("underscore", "dash", "hyphen", "dot", "slash")
 _QUOTED = re.compile(rf"[^\s=:]+[\s=:]+[{grammar._DOUBLE}{grammar._SINGLE}`]")
+# Digits said in Chinese or Japanese, four or more in a row, as a number read out is; fewer stand in ordinary words.
+_DIGITS_READ_OUT = re.compile("[零〇幺一二两兩三四五六七八九]{4,}")
+_NUMERALS = "零〇幺一二两兩三四五六七八九十百千"
+_DIGITS = re.compile(r"\d+(?:[-.,/]\d+)*")
+# A number of three digits with its unit, as in 100元. Speech recognition drops commas, so a word that only begins
+# like a unit (元気, 本来, 分开, 원래) is none, and any other word after a number may follow a value.
+_WITH_UNIT = re.compile(r"\d{3}(?=[块塊円圆圓枚册冊頁页箱杯瓶盒張张]|元(?![気气氣来來旦素々])|人(?![家们們間间生])|[个個](?![人别別性])"
+                        r"|本(?![来來人身当當日物])|分(?![か开開别別享成为為给給])|名(?![字前])|美元|美金|[欧歐]元"
+                        r"|원(?![래하인])|명(?![령함])|장(?![소난])|개(?![인발]))")
+# A turn that speaks of a code, of a part of one or of noting it down: no number in it is taken for an ordinary one.
+_OF_A_CODE = re.compile(r"[码碼位桁段密]|数字|數字|(?<!\d)[号號]|[验驗][证證]|認[証證]|认证|暗[証号號]|授[权權]|コード|ナンバー|ピン(?![クチト])"
+                        r"|번호|자리|숫자|코드|비번|비밀|인증|핀(?!란드)|(?<![a-z])(?:pin|code|cvv|cvc|otp)(?![a-z])"
+                        r"|[前后後背反正]面|裏|뒷면|앞면|刚才|剛才|さっき|방금|再[说說]|もう一度|다시|剩下|[最末][后後尾]|结尾|結尾|[开開][头頭]|接下[来來]|[记記](?:一下|下|住|录|錄)"
+                        r"|最初|残り|続き|次[はに]|つぎは|メモ|覚え|나머지|마지막|다음은|앞은|뒤는|메모|기억|적어", re.IGNORECASE)
+# What stands before a number that may be an answer: "is" or what marks a topic, or fewer than four letters since the
+# last comma or full stop. A request has said more by then.
+_ANSWERS = re.compile(r"(?:(?:^|[^\w\s])\s*(?:\w\s*){0,3}|[是为為成叫はがも]|から|[은는이가건게요고도])\s*$")
 _LETTERS = re.compile(r"[^\W\d_]{1,20}(?:['’\-][^\W\d_]{1,20})*")
 
 
@@ -47,11 +65,44 @@ def _only_talk(text: str, tokens: "list[str]") -> bool:
             or bool(_QUESTION.fullmatch(text)) and all(map(_plain, tokens)))
 
 
-def _on_its_own(tokens: "list[str]") -> bool:
-    """A turn that is little but one word no sentence has: letters with digits or signs in it, no time of day."""
+def _too_long_a_number(word: str, turn: str) -> bool:
+    """A number of three digits or more in `word`: no year, and not one such as 100元 when the whole turn is a long
+    sentence with no other such number that speaks of no secret and no code, and the number is no answer."""
+    word, text = (re.sub(r"\d{4}[年년]", "年", t) for t in (word, turn))
+    if not re.search(r"\d{3}", word):
+        return False
+    numbers = [n for n in _DIGITS.finditer(text) if re.search(r"\d{3}", n[0])]
+    letters = sum(c.isalpha() and c not in _NUMERALS for c in grammar._EAST_ASIAN.findall(text))
+    return not (len(numbers) == 1 and _WITH_UNIT.match(text, numbers[0].start())
+                and letters >= 10 and not _ANSWERS.search(text[:numbers[0].start()]) and not grammar._SECRET_EAST_ASIAN.search(text) and not _OF_A_CODE.search(text))
+
+
+def _odd(word: str, said: str = "") -> bool:
+    """A word no sentence has: letters with digits or signs in it, no time of day. Chinese and Japanese have no spaces,
+    so there what stands between their letters counts, a longer number too. `said`: the whole turn, if it is more."""
+    if not grammar._EAST_ASIAN.search(word):
+        return bool(re.search(r"[^\W\d_]", word) and not _LETTERS.fullmatch(word)
+                    and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", word, re.IGNORECASE))
+    between = [t for part in grammar._EAST_ASIAN.split(word) for t in _tokens(part)]
+    return bool(_DIGITS_READ_OUT.search(word) or _too_long_a_number(word, said or word) or any(map(_odd, between)))
+
+
+def _ordinary(word: str, said: str = "") -> bool:
+    """A word of a sentence: not one letter, not a number. `said` as for _odd."""
+    if grammar._EAST_ASIAN.search(word):
+        return not _odd(word, said) and not re.fullmatch(f"[{_NUMERALS}]+", word)
+    return bool(_LETTERS.fullmatch(word)) and _plain(word) and len(word) > 1
+
+
+def _on_its_own(tokens: "list[str]", turn: str) -> bool:
+    """A turn that is little but one odd word; Chinese or Japanese words beside it don't count."""
     said = [t for t in tokens if t.lower() not in _FILLERS]
-    return len(said) <= 2 and any(re.search(r"[^\W\d_]", t) and not _LETTERS.fullmatch(t)
-                                  and not re.fullmatch(r"\d{1,2}(?::?\d\d)?[ap]m", t, re.IGNORECASE) for t in said)
+    return sum(not grammar._EAST_ASIAN.search(t) for t in said) <= 2 and any(_odd(t, turn) for t in said)
+
+
+def _spelled(tokens: "list[str]") -> bool:
+    """Letters said one by one, or digits, one by one or in groups, with a sign in between or not."""
+    return bool(tokens) and all(_DIGITS.fullmatch(t) or t.lower() in _SIGNS or len(t) == 1 and not _ordinary(t) for t in tokens)
 
 
 def _a_name(token: str) -> bool:
@@ -61,7 +112,7 @@ def _a_name(token: str) -> bool:
 def _only_a_name(tokens: "list[str]") -> bool:
     """One name as it is typed, or one spelled out."""
     return len(tokens) == 1 and _a_name(tokens[0]) or all(
-        len(t) == 1 and t.isalnum() or _a_name(t) and "_" not in t or t.lower() in ("underscore", "dash", "hyphen") for t in tokens)
+        len(t) == 1 and t.isalnum() or _a_name(t) and "_" not in t or t.lower() in _SIGNS for t in tokens)
 
 
 def _after(waiting: str, tokens: "list[str]") -> str:
@@ -114,36 +165,44 @@ def clean_turns(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool],
     """(each turn cleaned, which of them were withheld whole, whether the command must still be known: a name or
     a value may follow, or one just given may be corrected). `turns` are (role, text); only a `user` turn can
     hold the command's parts."""
-    cleaned, withheld, waiting, waited, passed, left, ran_out = [], [], None, 0, 0, 0, False
+    return _clean(turns)[:3]
+
+
+def _clean(turns: "list[tuple[str, str]]") -> "tuple[list[str], list[bool], bool, bool]":
+    """clean_turns, and whether any later turn may still be withheld, after the end of a wait too."""
+    cleaned, withheld, waiting, waited, passed, left, ran_out, spelled = [], [], None, 0, 0, 0, False, False
     for role, text in turns:
         clean, then = _read(text) if grammar.names_the_command(text) else (text, None)
         hide = False
         if role != "user":
             waiting = LATER if waiting == REST else waiting  # a pause inside a value has no answer in it
         elif waiting in (REST, LATER):
-            tokens = _tokens(grammar._seen(text))
-            broken_off = tokens and not any(_LETTERS.fullmatch(t) and _plain(t) and len(t) > 1 for t in tokens)
-            hide = bool(waiting == REST and broken_off or _on_its_own(tokens))
-            left -= 1
-            waiting = (REST if hide else LATER) if left else None
+            seen = grammar._seen(text)
+            tokens = _tokens(seen)
+            broken_off = tokens and not any(_ordinary(t, seen) for t in tokens)
+            in_pieces = _spelled(tokens) and (spelled or len(tokens) > 2)
+            hide = bool(waiting == REST and broken_off or _on_its_own(tokens, seen) or in_pieces)
+            left = LATER_TURNS if hide else left - 1  # each more turn of it looks like a value, so talk ends this
+            waiting, spelled = (REST if hide else LATER) if left else None, hide and _spelled(tokens)
         elif waiting:
             tokens = _tokens(grammar._seen(text))
             hide = then is not None or not _only_talk(text, tokens)
             still = _after(waiting, tokens) if hide else waiting
             if hide and all(map(_plain, tokens)):  # talk, or a value of plain words; a question back is neither
                 still = waiting if text.rstrip()[-1:] in tuple("?？") else LATER if still == REST else still
-            waited, passed = waited + hide, passed + (not hide)
-            ran_out = still in (NAME, VALUE) and (waited == WAIT_TURNS or waited + passed == 2 * WAIT_TURNS)
-            waiting, left = LATER if ran_out else still, LATER_TURNS
+            waited, passed, spelled = waited + hide, passed + (not hide), hide and _spelled(tokens)
+            ended = still in (NAME, VALUE) and (waited == WAIT_TURNS or waited + passed == 2 * WAIT_TURNS)
+            waiting, left, ran_out = LATER if ended else still, LATER_TURNS, ended and not spelled
         if then and role == "user":
             waiting, waited, passed, left, ran_out = then, 0, 0, LATER_TURNS, False
+            spelled = then == REST and _spelled(_tokens(grammar._seen(text))[-1:])
         cleaned.append(WITHHELD if hide else clean)
         withheld.append(hide)
-    return cleaned, withheld, waiting is not None and not ran_out
+    return cleaned, withheld, waiting is not None and not ran_out, waiting is not None
 
 
-if __name__ == "__main__":  # a JSON list of [role, text] in; what clean_turns answers out
+if __name__ == "__main__":  # a JSON list of [role, text] in; what _clean answers out
     import json
     import sys
-    done, hidden, more = clean_turns([(role, text) for role, text in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))])
-    print(json.dumps({"texts": done, "withheld": hidden, "open": more}))
+    done, hidden, more, watch = _clean([(role, text) for role, text in json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))])
+    print(json.dumps({"texts": done, "withheld": hidden, "open": more, "waiting": watch}))

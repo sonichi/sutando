@@ -68,7 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { createVoiceTurnLog } from './voice-turn-log.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -1053,11 +1053,17 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	});
 	setVoiceTaskEndedListener((taskId, why) => { relayAgent.endCall(taskId, why); });
 
+	let logTurns: ReturnType<typeof createVoiceTurnLog> | null = null;
 	// When the user hangs up, the core gets a task about that call.
 	const callEnd = createCallEndReporter({
 		sessionId: SESSION_ID,
 		items: () => sessionRef?.conversationContext.items ?? [],
 		origin: snapshotVoiceSessionOrigin,
+		onCallOver: () => {
+			const goesOn = sessionRef?.conversationContext ?? { items: [] };
+			conversationLogStore.callOver(goesOn);
+			logTurns?.callOver(goesOn);
+		},
 		onEnded: async (ended) => {
 			const { summary, transcript } = sessionEndTask(ended, callEndInstruction());
 			await submitVoiceSessionEndTask(summary, transcript, ended.origin ?? null);
@@ -1542,6 +1548,25 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));
+	logTurns = createVoiceTurnLog({
+		items: () => session.conversationContext.items,
+		cursor: itemsClear.cursor,
+		line: (role, said) => {
+			console.log(`${ts()}   [${role}] ${said}`);
+			// utterance event push removed per #1052 — canonical record is
+			// the voice-table row ConversationLogStore writes
+			// (kind='user'/'agent', ts_unix). session_events keeps only
+			// lifecycle entries to stop triple-encoding the same atom.
+			recorder.transcript.push({ role: role === 'user' ? 'user' : 'sutando', text: said });
+			const label = role === 'user' ? 'User' : 'Sutando';
+			try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
+		},
+		onUserTurn: (said) => {
+			userTurnCount++; // for the end_session gate
+			// The relay agent looks at every request, not only the ones the voice model sent with work.
+			relayAgent.onUserTurn(said);
+		},
+	});
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
@@ -1553,32 +1578,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			itemsClear.clear('session-ending-turn-end');
 			return;
 		}
-		const cleaned = cleanVaultTurns(items).texts;
-		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
-			if (item.role === 'user' || item.role === 'assistant') {
-				const said = cleaned[n];
-				console.log(`${ts()}   [${item.role}] ${said}`);
-				const evtRole = item.role === 'user' ? 'user' : 'sutando';
-				// utterance event push removed per #1052 — canonical record is
-				// the voice-table row ConversationLogStore writes
-				// (kind='user'/'agent', ts_unix). session_events keeps only
-				// lifecycle entries to stop triple-encoding the same atom.
-				recorder.transcript.push({ role: evtRole, text: said });
-				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
-				// Track real user turns for the end_session gate.
-				// Skip items that are injected system prompts: they get
-				// role='user' from bodhi's sendContent/transport but their
-				// content starts with '[System:' — those are not real
-				// speech and shouldn't unlock end_session.
-				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
-					userTurnCount++;
-					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(said);
-				}
-			}
-		}
-		itemsClear.cursor.index = items.length;
+		logTurns?.();
 	});
 	// After the logger: a summary moves items, and the cursor moves with them (onEvicted).
 	session.eventBus.subscribe('turn.end', () => { if (!sessionEnding) void conversationSummary.onTurnEnd(); });

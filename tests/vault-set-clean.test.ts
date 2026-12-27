@@ -18,7 +18,7 @@ process.env.SUTANDO_TELEMETRY = '0';
 delete process.env.SUTANDO_CONVERSATION_DB;
 for (const d of ['tasks', 'results', 'logs', 'data', 'state']) mkdirSync(join(TMP, d), { recursive: true });
 
-const { cleanVaultSet, cleanVaultTurns } = await import('../src/vault-set-clean.js');
+const { cleanVaultSet, cleanVaultTurns, turnCleaner } = await import('../src/vault-set-clean.js');
 const bridge = await import('../src/task-bridge.js');
 const { renderItems, createConversationSummarizer } = await import('../src/voice-conversation-summary.js');
 const { sessionEndTask, SESSION_END_MAX_CHARS } = await import('../src/voice-session-end.js');
@@ -32,11 +32,15 @@ const COMMAND = 'secret-vault.py set KEY';
 const LINES = ['vault set KEY zqhunter2', 'vault set KEY zqtwo zqwords', 'Vault  Set KEY “zqmy pass”', 'vault set KEY "zqnever\nzqclosed',
 	'请vault set KEY zqone', 'ＶＡＵＬＴ　ＳＥＴ KEY zqone', '/vault-set KEY zqone'];
 
-function everything(dir: string): string {
-	return readdirSync(dir).map((name) => {
+/** Where a made-up value stands under `dir`. Whole words: the database's checksums and the task key are random
+ *  bytes, in which two letters alone turn up by chance. */
+function leftIn(dir: string): string[] {
+	return readdirSync(dir).flatMap((name) => {
 		const path = join(dir, name);
-		return statSync(path).isDirectory() ? everything(path) : readFileSync(path, 'latin1');
-	}).join('\n');
+		if (statSync(path).isDirectory()) return leftIn(path);
+		const text = readFileSync(path, 'latin1');
+		return [...text.matchAll(/zq(?:[a-z]{2,}|[a-f][0-9])/g)].map((m) => `${path.slice(TMP.length)}: ${JSON.stringify(text.slice(Math.max(0, m.index - 30), m.index + 30))}`);
+	});
 }
 
 async function quietly<T>(run: () => Promise<T> | T): Promise<{ result: T; printed: string }> {
@@ -86,7 +90,7 @@ describe('every copy the voice session keeps', () => {
 			assert.ok(task.includes('please do this') && task.includes(COMMAND), task);
 			assert.ok(!printed.includes('zq'), printed);
 		}
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 
 	it('is cleaned: a chat task and the conversation log with its mirror', async () => {
@@ -97,7 +101,7 @@ describe('every copy the voice session keeps', () => {
 		}
 		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
 		assert.equal(log.split(COMMAND).length - 1, LINES.length * 2);
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 });
 
@@ -132,11 +136,11 @@ describe('turns that are joined or cut', () => {
 		const { texts } = cleanVaultTurns(items, (turns) => {
 			runs++;
 			assert.deepEqual(turns.map(([role]) => role), ['user', 'other', 'user', 'other']);
-			return { texts: turns.map(([, text]) => text.toUpperCase()), withheld: turns.map(() => false), open: false };
+			return { texts: turns.map(([, text]) => text.toUpperCase()), withheld: turns.map(() => false), open: false, waiting: false };
 		});
 		assert.deepEqual([texts[0], texts[3], runs], ['HELLO', 'DONE.', 1]);
 		const plain = [turn('user', 'hello'), turn('user', 'open the vault settings')];
-		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false });
+		assert.deepEqual(cleanVaultTurns(plain, () => { throw new Error('called'); }), { texts: plain.map((i) => i.content), open: false, waiting: false, ran: true });
 	});
 
 	it('are withheld from the first command on when they cannot be cleaned, the agent\'s words kept', () => {
@@ -156,7 +160,7 @@ describe('turns that are joined or cut', () => {
 			const now = await workTask(parts()[name]);
 			assert.ok(!now.includes('zq'), `spoken words, ${name}: ${now}`);
 		}
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 
 	it('hold no value when a cut or a limit falls between its parts', async () => {
@@ -230,6 +234,71 @@ describe('turns that are joined or cut', () => {
 	});
 });
 
+describe('turns that come one after the other', () => {
+	const turn = (role: string, content: string) => ({ role, content });
+	const CALL = [turn('user', 'vault set API key'), turn('assistant', 'What is the value?'), turn('user', 'zqcorrect zqhorse'), turn('assistant', 'Done.'), turn('user', 'Please book the dentist')];
+
+	it('are cleaned with those before them, also when the conversation they came from is gone', () => {
+		const clean = turnCleaner();
+		const out = CALL.flatMap((t) => clean([{ ...t }]));
+		assert.ok(out.length === 5 && !out.join().includes('zq') && out[4] === 'Please book the dentist', out.join());
+		assert.deepEqual(clean([]), []);
+	});
+
+	it('are remembered only while a value may still come', () => {
+		const seen: number[] = [];
+		const clean = turnCleaner((turns) => { seen.push(turns.length); return { texts: turns.map(([, text]) => text), withheld: turns.map(() => false), open: false, waiting: turns.length < 3 }; });
+		clean([turn('user', LINES[0])]);
+		clean([turn('user', 'one')]);
+		clean([turn('user', 'two')]);
+		clean([turn('user', 'three')]);
+		assert.deepEqual(seen, [1, 2, 3], 'the fourth no longer starts a program');
+	});
+
+	it('are not kept without end when the cleaning cannot be run', () => {
+		let most = 0;
+		const clean = turnCleaner((turns) => { most = Math.max(most, turns.length); throw new Error('zq'); });
+		clean([turn('user', LINES[0])]);
+		for (let i = 0; i < 300; i++) clean([turn('assistant', `line ${i}`)]);
+		assert.equal(most, 201);
+		assert.ok(clean([turn('user', 'zqone')])[0].startsWith('[vault: '), 'the command is still known');
+	});
+
+	it('hold no value in the conversation log and its database copy', async () => {
+		const { ConversationLogStore } = await import('../src/conversation-log-store.js');
+		const { ConversationContext, ConversationHistoryWriter, EventBus } = await import('bodhi-realtime-agent');
+		let goodbye = false;
+		const store = new ConversationLogStore({ log: (role, text, id, at) => bridge.logConversationAsync(role, text, id, at), boundary: async () => {}, suppress: () => goodbye });
+		const bus = new EventBus();
+		const ctx = new ConversationContext();
+		new ConversationHistoryWriter('s2', 'user', 'main', bus, ctx, store);
+		const say = async (role: string, text: string) => {
+			if (role === 'user') ctx.addUserMessage(text); else ctx.addAssistantMessage(text);
+			bus.publish('turn.end', { sessionId: 's2', turnId: 't' } as never);
+			await new Promise((r) => setTimeout(r, 20));
+			await store.drain();
+		};
+		for (const t of CALL) await say(t.role, t.content);
+		for (let i = 0; i < 4; i++) await say('user', 'and call my sister');  // the watch for the first value ends
+		goodbye = true;  // lines that are not logged still count for the wait
+		await say('user', 'vault set');
+		await say('user', 'DB password');
+		await say('assistant', 'And the value?');
+		goodbye = false;
+		for (const piece of ['zqa1', 'zqb2', 'zqc3', 'zqd4', 'zqe5', 'zqf6']) await say('user', piece);
+		await say('user', 'and the car wash');
+		const talk = ['好的，谢谢。', '明天天气怎么样？', '帮我订一下牙医，谢谢。', '另外，明天3点提醒我开会。', '行。', 'わかりました、ありがとう。'];
+		await say('user', '请vault set KEY zqhunter2');
+		for (let i = 0; i < 24; i++) { await say('assistant', '好的。'); await say('user', `${talk[i % talk.length]}${'！'.repeat(Math.floor(i / talk.length))}`); }
+		const log = readFileSync(join(TMP, 'logs', 'conversation.log'), 'utf8');
+		for (let i = 0; i < 24; i++) assert.ok(log.includes(`|user|${talk[i % talk.length]}${'！'.repeat(Math.floor(i / talk.length))}\n`), talk[i % talk.length]);
+		assert.ok(log.includes('|user|Please book the dentist') && log.includes('|user|and the car wash'), log);
+		assert.ok(!log.includes('And the value?'));
+		assert.deepEqual(leftIn(TMP), []);
+		assert.ok(!bridge.getRecentConversation(8).includes('zq'));
+	});
+});
+
 describe('a dropped context', () => {
 	it('is cleaned before it is logged, written as a task or handed to the voice session', async () => {
 		const handed: string[] = [];
@@ -241,7 +310,7 @@ describe('a dropped context', () => {
 		assert.equal(handed.length, 1);
 		assert.ok(handed[0].startsWith('see this\nvault set KEY [vault: not stored here'), handed[0]);
 		assert.ok(printed.includes('Context drop detected: see this') && !(printed + handed[0]).includes('zq'), printed);
-		assert.ok(!everything(TMP).includes('zq'));
+		assert.deepEqual(leftIn(TMP), []);
 	});
 });
 
@@ -249,10 +318,10 @@ describe('the live transcripts', () => {
 	it('keep only the cleaned words', () => {
 		const voice = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf8');
 		const phone = readFileSync(new URL('../skills/phone-conversation/scripts/conversation-server.ts', import.meta.url), 'utf8');
-		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', 'recorder.transcript.push({ role: evtRole, text: said })', '${label}: ${said}\\n', '[${item.role}] ${said}']) {
+		for (const kept of ['createVoiceTurnLog({', "recorder.transcript.push({ role: role === 'user' ? 'user' : 'sutando', text: said })", '${label}: ${said}\\n', '[${role}] ${said}']) {
 			assert.ok(voice.includes(kept), kept);
 		}
-		for (const kept of ['const cleaned = cleanVaultTurns(items).texts;', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
+		for (const kept of ['const cleaned = cleanTurns(fresh);', 'const said = cleaned[n];', "{ role: 'caller', text: said }", "'phone-caller', said,", 'Caller: ${said}\\n', "{ role: 'sutando', text: said }",
 			"'phone-agent', said,", 'Sutando: ${said}\\n', 'const taskDescription = cleanVaultSet(said);']) {
 			assert.ok(phone.includes(kept), kept);
 		}

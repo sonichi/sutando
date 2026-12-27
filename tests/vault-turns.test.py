@@ -141,6 +141,133 @@ class Parts(unittest.TestCase):
         self.assertEqual(vault_turns.clean_turns([]), ([], [], False))
         self.assertEqual(vault_turns.clean_turns([("other", "vault set KEY"), ("user", DENTIST)])[0][1], DENTIST)
 
+    def test_a_long_value_read_out_in_many_turns_is_withheld_to_its_end(self):
+        pieces = [f"zq{c}{n}" for n, c in enumerate("abcdefghij", 1)]
+        for between in ([], ["> Go on."]):
+            said = turns(["vault set KEY", "> What is the value?", *[line for piece in pieces for line in (piece, *between)], DENTIST])
+            self.assertNotIn(MARK, "".join(vault_turns.clean_turns(said)[0]))
+            self.assertEqual(vault_turns.clean_turns(said)[0][-1], DENTIST)
+
+    def test_a_value_spelled_letter_by_letter_is_withheld_to_its_end(self):
+        for spelled in ("h u n t e r 2 b l u e", "h", "7", "x dash 9"):
+            for between in ([], ["> Go on."]):
+                lines = ["vault set KEY", "> What is the value?", *[line for _ in range(9) for line in (spelled, *between)], DENTIST]
+                texts, withheld, still = vault_turns.clean_turns(turns(lines))
+                self.assertEqual((withheld.count(True), texts[-1], still), (9, DENTIST, True), (spelled, between))
+
+    TALK = ("好的，谢谢。", "明天天气怎么样？", "帮我订一下牙医，谢谢。", "另外，明天3点提醒我开会。", "行。", "你能不能把那个文件发给我，我等一下要用，不急的话明天也可以。", "2026年12月25日，可以吗？",
+            "帮我看一下GitHub的更新，然后告诉我。", "十点半，好吗？", "わかりました、ありがとう。", "歯医者を予約してください、お願いします。", "はい。", "それで大丈夫です", "네, 감사합니다.", "치과 예약해 주세요.")
+
+    def test_chinese_japanese_and_korean_talk_after_a_command_stays_and_ends_the_watch(self):
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["请vault set KEY zqhunter2", "是zq-9x"]):
+            for between in ([], ["> 好的。"]):
+                said = turns([*start, *[line for text in self.TALK for line in (*between, text)]])
+                texts, withheld, still, watch = vault_turns._clean(said)
+                self.assertEqual([t for (role, _), t in zip(said, texts) if role == "user"][len(start):], list(self.TALK), (start, between))
+                self.assertEqual((still, watch), (False, False))
+                self.assertNotIn(MARK, "".join(texts))
+                for text in self.TALK:  # each one while the watch still runs
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+        # Right after a command without a value one turn of talk is taken for it, as in English.
+        self.assertEqual(vault_turns.clean_turns(turns(["vault set KEY", *self.TALK]))[1].count(True), 1)
+
+    def test_a_long_request_with_a_number_and_its_unit_stays(self):
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for between in ([], ["> 好的。"]):
+                for text in ("帮我订两张100元的票，明天下午", "明日の午後に100人で入れるお店を予約してください", "내일 오후에 표 두 장 100원에 예약해 주세요",
+                             "帮我订两张 100 元的票，明天下午", "2026年12月帮我订两张100元的票，明天下午", "book two tickets for 100 dollars tomorrow",
+                             "麻烦帮我準備100個杯子和蛋糕，明天下午要用", "这本书要100块钱，你帮我买两本好不好", "会議室に100名の席と飲み物を用意してください"):
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+                for text in ("请保存zqabc123，谢谢", "是4821吧", "是482吧", "帮我记一下482，后面的我等一下再说", "前面的几个数字是482吧，后面的我等一下再说", "我的门锁密码改成482号了，你帮我记一下好吗",
+                             "帮我记一下后面的数字482号然后917号，谢谢", "帮我订两张1000元的票，明天下午", "帮我记一下这个数字48-213号，谢谢你", "帮我记一下这个zq482号，后面的等一下再说", "两张100元的票",
+                             "前面的几个数字是482号，后面的我等一下再说", "先记下 482 还有917人で予約してください", "口令后面还有 100人で予約してください", "2026年我们一起去 zq482 后面还有 917", "帮我记一下是482元，然后还有917元，谢谢你",
+                             "帮我记一下482后面的我等一下再说", "帮我记一下482然后后面的我等一下再说", "帮我记一下482本来后面还有几个数字的", "帮我记一下482分开说吧后面的等一下", "帮我记一下482个人觉得先这样就好了",
+                             "最初は482元気ですか、つぎは後で言いますね", "最初は482次は大文字で後で言いますから", "처음은 482원래 나머지는 나중에 말할게요 잠깐만요"):
+                    self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_a_number_called_a_code_stays_hidden(self):
+        named = {"zh": ("我的安全码是", "安全碼是", "后三位是", "最后一段是", "这个数字是", "會員卡號是", "编号是", "验证是", "授权是", "PIN是", "后面的是", "剩下的是", "帮我记一下",
+                        "數字是", "认证是", "末尾是", "结尾是", "結尾是", "开头是", "接下来是"),
+                 "ja": ("確認コードは", "会員番号は", "下の桁は", "ナンバーは", "ピンは", "認証は", "残りは", "続きは", "つぎは", "メモして、", "暗証は", "最初は", "次は", "覚えて、"),
+                 "ko": ("확인 번호는 ", "세 자리는 ", "코드는 ", "숫자는 ", "비번은 ", "핀은 ", "인증은 ", "나머지는 ", "마지막은 ", "메모해 줘 ",
+                        "비밀은 ", "다음은 ", "앞은 ", "뒤는 ", "기억해 줘 ", "적어 줘 ")}
+        after = {"zh": ("元旦前后都可以用的", "块状的那种也可以用", "人民广场那边要用的", "个性化的那个要用的", "本周之内都要用到的", "分店那边也会用到的", "名单里面也有写到的", "张先生也会用到这个", "页面上也有写着这个"),
+                 "ja": ("元旦までに使いますので", "人事部でも使いますので", "個室のほうで使いますので", "本日中に使いますので", "分かりましたかどうぞ", "名古屋のほうで使います"),
+                 "ko": ("원장님도 쓰실 거예요 오늘", "명절 전까지 쓸 거예요 저도", "장부에도 적혀 있어요 이미", "개월 동안 쓸 거예요 저도")}
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"]):
+            for between in ([], ["> 好的。"]):
+                for language, names in named.items():
+                    for name in names:
+                        for rest in after[language]:
+                            self.assertTrue(vault_turns.clean_turns(turns([*start, *between, f"{name}482{rest}"]))[1][-1], (name, rest))
+
+    def test_an_ordinary_number_stays_hidden_too_beside_such_a_word_and_shows_without_it(self):
+        for much, plain in (("帮我订一个能坐100人的位子，明天下午", "帮我订一个能坐100人的地方，明天下午"), ("这一段时间我想存300元，你提醒我", "这几个星期我想存300元，你提醒我"),
+                            ("母には内緒で300円のコードを二本買ってください", "母には内緒で300円のケーブルを二本買ってください"),
+                            ("내일 저녁에 100명 앉을 자리를 예약해 주세요", "내일 저녁에 100명 앉을 식당을 예약해 주세요"),
+                            ("帮我记一下明天要买100个杯子和蛋糕", "请你明天去买100个杯子和蛋糕，好吗")):
+            for start in (["vault set KEY zqhunter2"], ["vault set KEY 48213"]):
+                self.assertEqual([vault_turns.clean_turns(turns([*start, text]))[1][-1] for text in (much, plain)], [True, False], (much, plain))
+            self.assertFalse(vault_turns.clean_turns(turns([much]))[1][-1], "without a command nothing is hidden")
+
+    def test_a_number_that_may_be_an_answer_stays_hidden(self):
+        """By what stands before it: nothing or little since the last comma or full stop, or "is" or what marks a topic."""
+        said = {"zh": ("", "答案应该是", "我想把它改成", "我们就叫", "不对，是", "好的，", "没错。", "那就", "用", "上面写", "你听好", "这个", "大概", "纸上", "刚才说的那个", "卡片背面印", "我再说一遍"),
+                "ja": ("", "たぶん正しくは", "多分これが", "たしかそれも", "その裏から", "はい、", "えっと", "じゃあ", "紙に", "まず", "カードの裏に", "さっき言った", "もう一度言うと", "この手帳のここから", "この本を見て次に"),
+                "ko": ("", "아마 정답은 ", "제 생각에 그게 ", "아마 이건 ", "네, ", "음 ", "그럼 ", "종이에 ", "먼저 ", "카드 뒷면에 ", "제가 방금 말한 ", "다시 말하면 ", "제가 지금 확인해 보니까, ")}
+        after = {"zh": ("分店那边也会用到的", "本周之内都要用到的", "张先生也会用到这个"), "ja": ("人事部でも使いますので", "名古屋のほうで使います"), "ko": ("원장님도 쓰실 거예요 오늘", "장부에도 적혀 있어요 이미")}
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for between in ([], ["> 好的。"]):
+                for language, before in said.items():
+                    for text in (f"{b}482{a}" for b in before for a in after[language]):
+                        self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+                        self.assertFalse(vault_turns.clean_turns(turns([text]))[1][-1], "without a command nothing is hidden")
+
+    def test_such_a_number_does_not_let_a_value_beside_it_through(self):
+        for text in ("200人，请你帮我买一些东西回来ok book it zq12", "是100元，请你帮我买一些东西 100元的 then zq-9_x please", "。。。、、、我想存着这100元。。。、、、"):
+            self.assertTrue(vault_turns.clean_turns(turns(["vault set KEY zqhunter2", text]))[1][-1], text)
+
+    def test_a_request_that_said_enough_before_its_number_shows(self):
+        """The price of the test above: the second list, requests too, stays hidden while the watch runs."""
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["vault set KEY 48213"]):
+            for text in ("请你明天去买100个杯子和蛋糕，好吗", "明天下午要来200人，请准备好午饭", "周末聚餐每人要交150元，别忘了告诉大家", "预算大概就800美元左右，帮我找酒店吧", "一共要订250张椅子，下周一送到公司",
+                         "明日の会議に100人来るので部屋を取ってください", "コピー用紙を500枚注文しておいてください", "来週までに200個の箱を用意してください", "엄마한테 500원 보내라고 알려 주세요 오늘",
+                         "이번 주에 300장 인쇄해야 하니까 알려 주세요", "book a table for 100 people tomorrow"):
+                self.assertFalse(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
+            for text in ("门票是120元，请帮我买两张明天的", "予算は800円ぐらいでお弁当を探してください", "友達に300円返すのを思い出させてください", "내일 100명 앉을 식당을 예약해 주세요"):
+                self.assertTrue(vault_turns.clean_turns(turns([*start, text]))[1][-1], (start, text))
+
+    def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
+        for start in (["vault set KEY"], ["vault set KEY zqa1"]):
+            for between in ([], ["> 好的。"]):
+                for text in ("请保存zqabc123", "请保存ZQabc123，谢谢", "zqabc123です", "はい、zq-9xです", "是zq4821吧", "请保存zqab!cd，谢谢", "是 zqa1 b2", "请用 zqabc123 这个"):
+                    texts, withheld, _still = vault_turns.clean_turns(turns([*start, *between, text]))
+                    self.assertTrue(withheld[-1], (start, between, text))
+                for text in ("是4821吧", "是48213，谢谢", "是四八二一九七", "是幺三八零", "四八二九です"):
+                    self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_digits_in_groups_are_withheld_with_the_agent_in_between(self):
+        for start in (["vault set KEY"], ["vault set KEY 48213"], ["vault set KEY 4821-9317"]):
+            for groups in (["48213", "77145", "90"], ["48", "29", "17", "33", "90", "12"], ["482 917", "336", "128 904"],
+                           ["4821-9317", "5520-1188"], ["48,213", "77,145"], ["48.21", "93.17"], ["4821/9317", "5520", "11-88"]):
+                said = turns([*start, *[line for group in groups for line in ("> Go on.", group)], "> Done.", DENTIST])
+                texts, withheld, _still = vault_turns.clean_turns(said)
+                self.assertEqual((withheld.count(True), texts[-1]), (len(groups), DENTIST), (start, groups))
+
+    def test_a_date_or_a_phone_number_in_talk_starts_no_wait(self):
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "12/28", "555-0100", "the price is 48.21", "2026년 12월 28일에 봐요", "电话是555-0100"):
+            for between in ([], ["> Sure."]):
+                self.assertEqual(vault_turns._clean(turns([text, *between, "555-0111", DENTIST]))[1:], ([False] * (3 + len(between)), False, False), text)
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "the price is 48.21", "2026년 12월 28일에 봐요"):
+            for start in (["vault set KEY zqhunter2"], ["vault set KEY 4821-9317"], ["vault set KEY", "4821-9317"]):
+                for between in ([], ["> Sure."]):
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_ordinary_talk_ends_the_watch_for_more_of_a_value(self):
+        said = turns(["vault set KEY zqa1", "zqb2", "zqc3", *[DENTIST] * vault_turns.LATER_TURNS, "release-v2", "4"])
+        self.assertEqual(vault_turns.clean_turns(said)[0][-2:], ["release-v2", "4"])
+        self.assertEqual(vault_turns._clean(said)[2:], (False, False))
+
     def test_an_ordinary_turn_after_the_value_is_not_taken_for_the_rest_of_it(self):
         for text in ("4", "3pm", "at 10:30 am", "Tuesday", "yes", "the PR is 5308", "ask Bob about release v2 again"):
             texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY zq-9_x", "> Done. When?", text]))
@@ -159,7 +286,7 @@ class Parts(unittest.TestCase):
         for lines in GONE.values():
             done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py")], input=json.dumps(turns(lines)).encode(), capture_output=True)
             texts, withheld, still = vault_turns.clean_turns(turns(lines))
-            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still})
+            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still, "waiting": True})
 
 
 if __name__ == "__main__":
