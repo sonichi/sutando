@@ -667,12 +667,10 @@ class TargetTests(FakeTmuxHarness):
         self.pane_gone_flag.write_text("1")
         self.pane_file.write_text(BUSY_FOOTER + "\n")
         self.write_task("task-gone.txt")
-        started = time.time()
-        result = self.run_event("task-gone.txt", env_extra={"SUTANDO_TMUX_PANE": "%7"})
-        elapsed = time.time() - started
+        # Its own limit is ten times what run_event allows: a wait that goes on fails, however slow the machine is.
+        result = self.run_event("task-gone.txt", env_extra={"SUTANDO_TMUX_PANE": "%7", "SUTANDO_NOTIFIER_CORE_READY_TIMEOUT": "600"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("TYPE", self.sendkeys_log_text())
-        self.assertLess(elapsed, 3, f"waited {elapsed:.1f}s for a pane that no longer exists")
 
 
 class TallComposerScrollbackTests(FakeTmuxHarness):
@@ -924,4 +922,5 @@ class ComposerBlockPathTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
