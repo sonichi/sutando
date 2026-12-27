@@ -586,8 +586,9 @@ ISOLATED = "from _helpers.hermetic_env import isolate_os_environ\nisolate_os_env
 GATEWAY_IMPORT = "from ag2_sparrow import remote_gateway_bridge\n"
 HEAD = 'BRIDGE = "remote_gateway_bridge"\nimport os, sys\nfrom unittest import mock\nfrom subprocess import run\n'
 CLEAR = "mock.patch.dict(os.environ, {}, clear=True)"
-# The bridge's import asks for a home, which Windows finds only in the environment.
-CLEAR_BUT_HOME = CLEAR.replace("{}", repr({"USERPROFILE": str(REPO)}), 1) if sys.platform == "win32" else CLEAR
+# On Windows the bridge's import needs a home and the system folder, both only in the environment.
+CLEAR_BUT_HOME = (CLEAR.replace("{}", f"{{'USERPROFILE': {str(REPO)!r}, 'SYSTEMROOT': os.environ['SYSTEMROOT']}}", 1)
+                  if sys.platform == "win32" else CLEAR)
 PRINT = "run([sys.executable, '-c', 'import os; print(os.environ.get(\"GATEWAY_TOKEN\", \"\"))'])\n"
 TESTCLASS = f"@{CLEAR}\nclass T:\n    def test_x(self):\n        pass\n"
 # Each runs a child that prints the parent's GATEWAY_TOKEN although a clearing patch appears in the file.
