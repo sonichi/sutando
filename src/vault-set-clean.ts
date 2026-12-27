@@ -79,8 +79,8 @@ const pieces = (text: string) => [...text.matchAll(PIECES)].map((m) => {
 	const said = plain(m[0]).toLowerCase();
 	return { from: m.index, to: m.index + m[0].length, said: READ_OUT.get(said) ?? said };
 });
-/** Four or five digits are found only when they stand together, or all apart by one space or dash: 12:24 is a time. */
-const apart = (said: string, between: Set<string>) => said.length < 6 && /^\d+$/.test(said) && (between.size > 1 || !/^[ -]?$/.test([...between][0] ?? ''));
+/** Four or five digits are found only when they stand together, one by one, or all apart by one space or dash: 12:24 is a time. */
+const apart = (said: string, parts: number, between: Set<string>) => said.length < 6 && /^\d+$/.test(said) && parts < said.length && (between.size > 1 || !/^[ -]?$/.test([...between][0] ?? ''));
 function remember(words: string, everyone: boolean): void {
 	const said = pieces(plain(words)).map((p) => p.said).join('');
 	if (!said) return;
@@ -101,14 +101,16 @@ function withoutRemoved(text: string, theirs: boolean): string {
 		let said = '';
 		let end = -1;
 		let last = n;
+		let parts = 0;
 		const between = new Set<string>();
 		for (let k = n; k < all.length && said.length < longest; k++) {
 			if (!all[k].said) { if (k === n) break; continue; }
 			if (k > n) between.add(text.slice(all[last].to, all[k].from));
 			last = k;
+			parts++;
 			said += all[k].said;
 			const everyone = removed.get(said.length)?.get(mark(said));
-			if ((everyone || (everyone === false && !theirs)) && !apart(said, between)) end = k;
+			if ((everyone || (everyone === false && !theirs)) && !apart(said, parts, between)) end = k;
 		}
 		if (end < 0) continue;
 		out += text.slice(done, all[n].from) + REMOVED;
@@ -122,10 +124,14 @@ export function forgetRemoved({ items, summary }: Conversation = { items: [] }):
 	if (!summary && !items.some((i) => typeof i?.content === 'string' && namesIt(i.content))) removed.clear();
 }
 
+/** A text that speaks of such a value: words that may only have been a request are looked for in it too. */
+const OF_A_SECRET = /(?<![a-z])(?:vault|password|passcode|passphrase|pin|secret|token|credentials?|key|code(?! ?(?:in|of|for|review|base|change)))(?![a-z])|密码|密碼|口令|密钥|密鑰|パスワード|暗証番号|비밀번호|암호/i;
+
 export function cleanVaultSet(text: string, clean: Cleaner = runCleaner): string {
-	if (!namesIt(text)) return withoutRemoved(text, true);
+	const theirs = !OF_A_SECRET.test(text);
+	if (!namesIt(text)) return withoutRemoved(text, theirs);
 	try {
-		return withoutRemoved(clean(text), true);
+		return withoutRemoved(clean(text), theirs);
 	} catch {
 		return WITHHELD;
 	}

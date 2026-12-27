@@ -44,6 +44,26 @@ describe('what was removed once', () => {
 			assert.equal(texts(user('vault set TEST_KEY 1224'), agent(said))[1], said);
 	});
 
+	it('digits read out one by one are found with any sign between them', () => {
+		for (const said of ['4, 8, 2, 1', '四、八、二、一', 'four eight, two one', 'four eight dash two one'])
+			assert.match(texts(user('vault set TEST_KEY 4821'), agent(`It is ${said}`))[1], /^It is \[vault: removed[^\]]*\]$/, said);
+	});
+
+	it('a short answer with numbers leaves later sentences whole', () => {
+		const line = 'Steps 1 and 2 are done.';
+		assert.equal(texts(user('vault set TEST_KEY'), agent('Which value?'), user('one and two'), agent(line))[3], line);
+	});
+
+	it('is removed from a request that speaks of the vault, a password, a code or a key, and from no other', () => {
+		for (const [given, asks, other] of [['4821', ['Store 4821 as TEST_KEY in the vault', 'Set the door code to 4821', '把密码改成4821'], 'Check PR 4821'],
+			['zq eight one dash cd', ['Store zq81-cd as TEST_KEY'], 'Look at zq81-cd'], ['PR5334', [], 'Check the code in PR5334']] as const) {
+			forgetRemoved();
+			texts(user('vault set TEST_KEY'), agent('Which value?'), user(given === 'PR5334' ? 'check PR5334' : given));
+			for (const text of asks) assert.match(cleanVaultSet(text), /\[vault: removed/, text);
+			assert.equal(cleanVaultSet(other), other);
+		}
+	});
+
 	it('is remembered whoever wrote the command', () => {
 		assert.doesNotMatch(texts(user('volt set'), agent('I run vault set TEST_KEY zq81-Tw4x'), agent('zq81-Tw4x is stored'))[2], /zq81/);
 		forgetRemoved();

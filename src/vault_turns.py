@@ -183,9 +183,9 @@ def _worth(tokens: "list[str]", formed: bool) -> "Optional[bool]":
         return None if len(said) < 4 or re.fullmatch(r"(?:19|20)\d\d", said) else formed or len(said) > 5
     if not _talk(tokens, turn) and (formed or any(_odd(t, turn) or t.isdigit() or _read_out(t) for t in tokens)):
         return True if len(said) > 4 else None
-    # Mostly digits and signs read out, and nothing longer than a piece of a value: "ab eight one dash cd".
+    # Mostly digits and signs read out, three or more of them, and nothing longer than a piece of a value: "ab eight one dash cd".
     apart = sum(_read_out(t) or _odd(t, turn) for t in tokens)
-    if len(said) > 4 and 2 * apart >= len(tokens) > 2 and all(len(t) < 4 or _read_out(t) or _odd(t, turn) for t in tokens):
+    if len(said) > 4 and apart > 2 and 2 * apart >= len(tokens) and all(len(t) < 4 or _read_out(t) or _odd(t, turn) for t in tokens):
         return False
     return formed if len(said) >= (6 if grammar._EAST_ASIAN.search(said) else 12) else None
 

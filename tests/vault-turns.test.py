@@ -324,6 +324,11 @@ class WorthLookingFor(unittest.TestCase):
         self.assertEqual(self.found("vault set KEY", "四八二一三七"), {"四八二一三七": True})
         self.assertEqual(self.found("vault set KEY", "four eight two one"), {"four eight two one": False})
 
+    def test_a_short_answer_with_numbers_is_not_looked_for(self):
+        for text in ("one and two", "two of the six", "at five to six"):
+            self.assertEqual(self.found("vault set KEY", text), {}, text)
+        self.assertIn("zq eight one dash Tw4x", self.found("vault set KEY", "zq eight one dash Tw4x"))
+
     def test_a_command_is_read_whoever_wrote_it(self):
         self.assertEqual(self.found("volt set KEY zq81tw4x", "> I run vault set KEY zq81tw4x"), {"zq81tw4x": True})
         self.assertEqual(vault_turns.clean_text("run vault set KEY zq81tw4x")["removed"], [("zq81tw4x", True)])
