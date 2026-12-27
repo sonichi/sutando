@@ -95,17 +95,20 @@ def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     return typed_words(req, reply)
 
 
-def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool, held: bool = False) -> str:
+def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool, check: int = 0,
+                  earlier: tuple = ()) -> str:
     """The owner's words as the message an agent reads, naming the card, the button and the session it is about."""
     subject = req.subject or {}
     seat = subject.get("seat") or (subject.get("worker_id") and (req.device or {}).get("name"))
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
     taken = next((a.label for a in req.actions if a.id == req.chosen_action), "")
+    also = " These were typed on it before and have no answer yet, so check them too: %s." % "; ".join(
+        f'"{w}"' for w in earlier) if earlier else ""
     ran = ("Because of these words that button was not pressed: nothing went ahead, and the owner decides, not you. "
-           "Check what the words ask. Then put what you found on the card, in one or two plain sentences, with "
-           f"`python3 scripts/card-finding.py {req.id}` and the sentences on stdin, and answer here in one line. "
-           "If that command fails, say here what you found." if held else
+           f"Check what the words ask.{also} Then put what you found on the card, in one or two plain sentences, with "
+           f"`python3 scripts/card-finding.py {req.id} {check}` and the sentences on stdin, and answer here in one line. "
+           "If that command fails, say here what you found." if check else
            "That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
            f'The owner had already chosen "{taken}" on it, so these words came too late and that '
            "button did nothing." if taken and subject.get("session") else
@@ -329,7 +332,8 @@ class HitlReplyHandler:
             except (StaleRequirementError, MalformedActionError):
                 return False
         self.last_outcome = "held"
-        self.last_words = words_message(card, reply.action_id, words, applied=False, held=True)
+        check, earlier = held_taps.asked(self._manager.get(card.id) or card, reply.event_id)
+        self.last_words = words_message(card, reply.action_id, words, applied=False, check=check, earlier=tuple(earlier))
         self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} held back, words came with it"
                   + (" (redelivered)" if again else ""))
         return True

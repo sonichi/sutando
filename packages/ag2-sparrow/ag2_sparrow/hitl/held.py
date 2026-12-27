@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict
 
-KEY = "held"                 # on a requirement's subject: {taps: {event id: words}, label, at, finding, late, labels, after}
+KEY = "held"      # on a requirement's subject: {taps: {event id: {words, check}}, check, answered, label, at, finding, ...}
 TAPS_KEPT = 8
 FINDING_MAX = 600
 UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
@@ -67,7 +67,7 @@ def note(req: Any, finding: str = "", late: bool = False) -> None:
     _own_labels(req)
     held = {k: v for k, v in state(req).items() if k not in ("finding", "late", "labels")}
     if finding:
-        held["finding"] = finding
+        held.update(finding=finding, answered=held.get("check"))
     elif late:
         yes = [a for a in req.actions if approves(req, a)]
         held.update(late=True, labels={a.id: a.label for a in yes})
@@ -80,8 +80,19 @@ def take(req: Any, event_id: str, words: str, action_id: str, now: float) -> Non
     """Record a held-back tap; its words are new, so an earlier finding no longer answers them."""
     _own_labels(req)
     label = next(a.label for a in req.actions if a.id == action_id)
-    taps = {**(state(req).get("taps") or {}), event_id: words}
-    req.subject = {**(req.subject or {}), KEY: {"taps": dict(list(taps.items())[-TAPS_KEPT:]), "label": label, "at": now}}
+    was = state(req)
+    check = int(was.get("check") or 0) + 1
+    taps = {**(was.get("taps") or {}), event_id: {"words": words, "check": check}}
+    req.subject = {**(req.subject or {}), KEY: {"taps": dict(list(taps.items())[-TAPS_KEPT:]), "check": check,
+                                                "answered": was.get("answered") or 0, "label": label, "at": now}}
+
+
+def asked(req: Any, event_id: str) -> tuple:
+    """(the number of the check this tap's words began, earlier words on the card still without an answer)."""
+    held = state(req)
+    taps = held.get("taps") or {}
+    check = (taps.get(event_id) or {}).get("check") or 0
+    return check, [t["words"] for t in taps.values() if (held.get("answered") or 0) < t["check"] < check]
 
 
 def unread(req: Any, now: float) -> bool:
@@ -102,6 +113,9 @@ def line(req: Any) -> str:
     if held.get("after") and req.chosen_action:
         chosen = next((a.label for a in req.actions if a.id == req.chosen_action), req.chosen_action)
         return f"Your words came too late: “{chosen}” had already been taken."
+    if held and any(a.id == req.chosen_action and a.kind == "open_terminal" for a in req.actions):
+        dropped = "" if held.get("finding") else ", so the check of your words was dropped on this card"
+        return f"You opened the terminal{dropped}. No “{held.get('label') or 'Yes'}” was sent from here."
     if not held or req.chosen_action:
         return ""
     label = held.get("label") or "Yes"

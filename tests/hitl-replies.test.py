@@ -666,12 +666,14 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         texts = card.to_wire()["message"], fallback_body(card)
         return "\n====\n".join(texts)
 
-    def _finding(self, text, req_id=None):
+    def _finding(self, text, req_id=None, check=None):
         import importlib.util
         spec = importlib.util.spec_from_file_location("card_finding", REPO / "scripts" / "card-finding.py")
         script = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(script)
-        return script.main([req_id or self.req.id], text, roots=[self.mgr.store.root])
+        from hitl import held
+        check = check or held.state(self.mgr.get(self.req.id)).get("check") or 1
+        return script.main([req_id or self.req.id, str(check)], text, roots=[self.mgr.store.root])
 
     def test_the_card_says_it_was_not_run_until_it_is_answered(self):
         self.assertNotIn("Not run yet", self._shown())
@@ -701,7 +703,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
 
     def test_the_agent_puts_its_finding_on_the_card_and_only_a_plain_yes_runs_it(self):
         self._tap(answer="if safe")
-        self.assertIn(f"scripts/card-finding.py {self.req.id}", self.h.last_words)
+        self.assertIn(f"scripts/card-finding.py {self.req.id} 1`", self.h.last_words)
         self.assertIn("the owner decides, not you", self.h.last_words)
         seen = self.mgr.get(self.req.id).revision
         self.assertEqual(self._finding("It only runs tests.\nIt deletes nothing."), 0)
@@ -713,6 +715,39 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertNotIn("What I found", self._shown(), "new words are not answered by the old finding")
         self._finding("Yes, only in the copy.")
         self.assertEqual((self._tap(eid="$t4"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_a_finding_for_replaced_words_does_not_open_the_yes(self):
+        self._tap(answer="if it stays in the copy")
+        first = self.h.last_words
+        self._tap(answer="and only once", eid="$t2")
+        self.assertIn("card-finding.py %s 2`" % self.req.id, self.h.last_words)
+        self.assertIn('check them too: "if it stays in the copy".', self.h.last_words, "the first words still count")
+        revision = self.mgr.get(self.req.id).revision
+        self.assertEqual(self._finding("It stays in the copy.", check=1), 1, "the check of the first words")
+        self.assertEqual(self.mgr.get(self.req.id).revision, revision)
+        self.assertNotIn("What I found", self._shown())
+        self.assertEqual((self._tap(eid="$t3"), self._pressed()), ("rejected", []))
+        self.assertEqual(self._tap(answer="if it stays in the copy"), "held", "the first tap, served again")
+        self.assertEqual(self.h.last_words, first, "it keeps its own check")
+        self.assertEqual(self._finding("Both hold.", check=2), 0)
+        self.assertEqual((self._tap(eid="$t4"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_after_a_finding_new_words_are_a_new_check_without_the_answered_ones(self):
+        self._tap(answer="if safe")
+        self._finding("It is safe.")
+        self._tap(answer="and only once", eid="$t2")
+        self.assertNotIn("check them too", self.h.last_words)
+        self.assertEqual(self._finding("It is safe.", check=1), 1)
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual(self._finding("It is safe.", check=1), 1, "nor after the time limit")
+        self.assertEqual(self._labels(), ["No", "Run it without the check"])
+
+    def test_opening_the_terminal_says_the_check_was_dropped_and_nothing_was_sent(self):
+        self._tap(answer="if safe")
+        self.assertEqual((self._tap("open_terminal", eid="$t2"), self._pressed()), ("applied", []))
+        self.assertEqual(self._shown().count("You opened the terminal, so the check of your words was dropped on this "
+                                             "card. No “Yes” was sent from here."), 2)
+        self.assertEqual(self._finding("It is safe."), 1)
 
     def test_a_finding_is_refused_where_no_tap_waits_and_never_shows_a_secret(self):
         self.assertEqual(self._finding("fine"), 1, "nobody typed words on it")
@@ -786,7 +821,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertIn("being checked first", self._shown())
 
     def test_a_no_goes_through_at_every_stage(self):
-        for stage, note in (("checking", None), ("found", {"finding": "It is safe."}), ("late", {"late": True})):
+        for stage, note in (("checking", None), ("found", {"finding": "It is safe.", "check": 1}), ("late", {"late": True})):
             with self.subTest(stage):
                 self.setUp()
                 self._tap(answer="if safe")
@@ -950,7 +985,7 @@ class WordsWithAYesOnADesktopCard(unittest.TestCase):
                 self.assertTrue(self.h.last_words.startswith("if safe ["), "a held tap's words go to an agent")
                 self.assertIn("Not run yet.", self.mgr.get(card.id).to_wire()["message"])
                 self.assertEqual(self._tap(card, action, eid="$t2"), ("rejected", False), "not answered yet")
-                self.mgr.note_held(card.id, "It is safe.")
+                self.mgr.note_held(card.id, "It is safe.", 1)
                 self.assertEqual(self._tap(card, action, eid="$t3"), ("applied", True), "a Yes alone goes ahead")
 
     def test_a_no_with_words_still_goes_through(self):

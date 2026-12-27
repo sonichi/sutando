@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Put what you found on a card the owner answered with words.
 
-Usage: printf '%s' "<one or two plain sentences>" | python3 scripts/card-finding.py <hitl id>
+Usage: printf '%s' "<one or two plain sentences>" | python3 scripts/card-finding.py <hitl id> <check>
 
 A Yes that came with words was not pressed (src/hitl/held.py). This shows the finding on that card,
 with its buttons open again; the owner decides. It presses nothing. Secrets are redacted.
-Exit: 0 shown on the card at its next update; 1 the card no longer waits (say it in chat); 2 usage."""
+<check> is the number in the message with the owner's words: newer words begin a new check, and a
+finding for the older one is refused.
+Exit: 0 shown on the card at its next update; 1 the card does not wait for this one (say it in chat); 2 usage."""
 
 import sys
 from pathlib import Path
@@ -20,17 +22,17 @@ from hitl.manager import HitlManager, HitlStore, store_roots  # noqa: E402
 
 def main(argv, text, roots=None) -> int:
     finding = " ".join(redact_chat_body(text).split())
-    if len(argv) != 1 or not HitlStore.valid_id(argv[0]) or not finding:
-        print("usage: printf '%s' \"<finding>\" | card-finding.py <hitl id>", file=sys.stderr)
+    if len(argv) != 2 or not HitlStore.valid_id(argv[0]) or not argv[1].isdecimal() or not finding:
+        print("usage: printf '%s' \"<finding>\" | card-finding.py <hitl id> <check>", file=sys.stderr)
         return 2
     if len(finding) > held.FINDING_MAX:
         print(f"too long: {len(finding)} characters, at most {held.FINDING_MAX}", file=sys.stderr)
         return 2
     for root in roots if roots is not None else store_roots():
-        if root.is_dir() and HitlManager(HitlStore(root)).note_held(argv[0], finding=finding):
+        if root.is_dir() and HitlManager(HitlStore(root)).note_held(argv[0], finding, int(argv[1])):
             print("on the card")
             return 0
-    print("this card no longer waits for an answer; say what you found in chat", file=sys.stderr)
+    print("not on the card: it is closed or answered, or newer words were typed on it. Say what you found in chat", file=sys.stderr)
     return 1
 
 
