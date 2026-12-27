@@ -89,6 +89,7 @@ import select
 import threading
 import datetime
 import email.utils
+import errno
 import time
 import urllib.error
 import urllib.parse
@@ -548,6 +549,8 @@ ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
 # Messages the server closed before the agent took them up; this bridge's own alone.
 CLOSED_UNREAD_FILE = _STATE / f"closed-unread{_INST_SUFFIX}.json"
+# Broker id -> the failed tries at storing a message here, until one works or a day has passed.
+FAILED_TAKES_FILE = _STATE / f"remote-failed-takes{_INST_SUFFIX}.json"
 # Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
 BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
@@ -820,6 +823,11 @@ def _atomic_private_json(path: Path, payload: dict) -> None:
             pass
 
 
+# `storing`: the last error a durable write hid from its caller. `tasks`: broker id -> why this round could not
+# store it, a kind from _take_fault_kind.
+_TAKE_FAULTS: dict = {"storing": None, "tasks": {}, "acks_unread": False}
+
+
 def _stage_durable(path: Path, text: str) -> "Path | None":
     """Stage `text` beside `path` through the shared publisher; None when nothing
     reached the disk. Staging is separate from publishing because a sidecar the
@@ -827,6 +835,7 @@ def _stage_durable(path: Path, text: str) -> "Path | None":
     try:
         return _stage_text(path, text)
     except Exception as exc:  # noqa: BLE001
+        _TAKE_FAULTS["storing"] = exc
         _log(f"durable stage failed for {path.name} ({diagnostics.describe(exc)})")
         return None
 
@@ -837,6 +846,7 @@ def _publish_staged(tmp: Path, path: Path) -> bool:
         _publish_staged_whole(tmp, path)
         return True
     except Exception as exc:  # noqa: BLE001
+        _TAKE_FAULTS["storing"] = exc
         _log(f"durable publish failed for {path.name} ({diagnostics.describe(exc)})")
         return False
 
@@ -4968,6 +4978,7 @@ def _read_ack_json(path: Path):
     except FileNotFoundError:
         return {}
     except Exception as e:  # noqa: BLE001
+        _TAKE_FAULTS["acks_unread"] = True      # an ack it held may be overwritten: from here on no message is rejected
         if _ATTEMPTS is None:
             _log_backoff((path.name, "unreadable"), f"pending-ack file {path.name} unreadable "
                          f"({diagnostics.describe(e)}) — read as empty")
@@ -10279,8 +10290,16 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
 
 
 def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "dict | None") -> bool:
-    written = _write_task(task)
+    _TAKE_FAULTS["storing"] = None
+    try:
+        written = _write_task(task)
+    except _IntakeDeferred:
+        raise
+    except Exception as exc:
+        _note_take_fault(task, exc)
+        raise
     if not written:
+        _note_take_fault(task, _TAKE_FAULTS["storing"] or OSError("not recorded"))
         _set_fate(fates, task, "dropped")       # _write_task logged why
         return False
     tid, durable = written
@@ -10336,6 +10355,130 @@ def _needs_media(task: dict) -> bool:
     return _has_media_marker(str(task.get("task") or ""))
 
 
+REJECT_AFTER_TRIES = 4
+REJECT_AFTER_S = 120.0
+# The broker takes an unacked serve back after about 15 s; a rejection between two serves tells the sender nothing.
+REJECT_WITHIN_S = 10.0
+REJECT_SEND_S = 4.0
+FAILED_TAKES_KEEP_S = 86400.0
+_FAILED_TAKES: dict = {"file": None, "tries": {}}
+
+
+def _take_fault_kind(exc: Exception) -> str:
+    """The error code a rejection carries: one of five fixed words, never the error's own text."""
+    if isinstance(exc, UnicodeError):
+        return "agent_text_error"
+    if not isinstance(exc, OSError) or isinstance(exc, _NETWORK_ERRORS):
+        return "agent_intake_error"
+    if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+        return "agent_storage_full"
+    return "agent_access_denied" if isinstance(exc, PermissionError) else "agent_storage_error"
+
+
+def _note_take_fault(task: dict, exc: Exception) -> None:
+    """A message this round could not store, unless it is a later turn of a task that ran before."""
+    key = str(task.get("id") or "").strip()
+    generation = task.get("execution_generation")
+    if _valid_tid(key) and task.get("wake") is None and not (type(generation) is int and generation > 1):
+        copies = _TAKE_FAULTS["tasks"].get(key, (None, None, 0))[2]
+        _TAKE_FAULTS["tasks"][key] = (_take_fault_kind(exc), time.monotonic(), copies + 1)
+
+
+def _failed_takes() -> dict:
+    """Broker id -> [first try, last try, tries], times by the monotonic clock: it is shared by every process and
+    never shows more time than has passed, a restart of the computer included."""
+    if _FAILED_TAKES["file"] != FAILED_TAKES_FILE:
+        try:
+            kept = json.loads(FAILED_TAKES_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            kept = {}
+        _FAILED_TAKES.update(file=FAILED_TAKES_FILE, tries={
+            k: v for k, v in kept.items() if isinstance(v, list) and len(v) == 3 and type(v[2]) is int
+            and all(type(n) in (int, float) and 0 <= n < 1e12 for n in v) and v[0] <= v[1] and v[2] >= 1}
+            if isinstance(kept, dict) else {})
+    return _FAILED_TAKES["tries"]
+
+
+def _count_failed_takes(tasks: list) -> dict:
+    """Count once each message of which this round failed to store every copy, and forget the others and those a day
+    old. A file that cannot be written leaves the count in memory: a rejection may then come late or never, not early."""
+    tries, now = _failed_takes(), time.monotonic()
+    before = json.dumps(tries, sort_keys=True)
+    for key, (first, last, _n) in list(tries.items()):
+        if not 0 <= now - last <= FAILED_TAKES_KEEP_S or now < first:
+            del tries[key]
+    served = [str(t.get("id") or "").strip() for t in tasks]
+    for key in set(served):
+        _kind, failed, copies = _TAKE_FAULTS["tasks"].get(key, (None, None, 0))
+        if copies == served.count(key):
+            first, _last, count = tries.get(key, (failed, failed, 0))
+            tries[key] = [first, failed, count + 1]
+        else:
+            tries.pop(key, None)
+            _TAKE_FAULTS["tasks"].pop(key, None)
+    if json.dumps(tries, sort_keys=True) != before:
+        _durable_write(FAILED_TAKES_FILE, json.dumps(tries))
+    return tries
+
+
+def _named_in(folder: Path, tid: str, deeper: bool = True) -> bool:
+    """Whether any name in `folder`, or in a folder in it, holds `tid`. OSError when one cannot be read, which the
+    readers that look for one file take for an empty folder; one that is not there has none."""
+    try:
+        with os.scandir(folder) as entries:
+            found = [(entry.name, deeper and entry.is_dir()) for entry in entries]
+    except FileNotFoundError:
+        return False
+    return any(tid in name or is_dir and _named_in(folder / name, tid, False) for name, is_dir in found)
+
+
+def _maybe_stored_here(broker_id: str, inflight: "set[str]") -> bool:
+    """Whether any store here has this message, or cannot tell: then it is never rejected."""
+    try:
+        first = _local_tid(broker_id)
+        folders = (TASKS_DIR, TASKS_DIR / "archive", RESULTS_DIR, ARCHIVE_RESULTS_DIR, _held_dir())
+        if any(_named_in(folder, first) for folder in folders):
+            return True
+        runs, held, acks, leases = {first}, _load_held(), _load_pending_acks(), _load_pending_leases()
+        if held is None or task_attempts.UNKNOWN in (acks, leases) or _TAKE_FAULTS["acks_unread"] or _INFLIGHT_DEGRADED:
+            return True
+        if _ATTEMPTS is not None:
+            with _ATTEMPTS.transition(broker_id) as t:
+                last = t.last_run(first)
+                if task_attempts.UNKNOWN in (t.rec, last):
+                    return True
+                rec = t.rec or {}
+                runs |= {run for run in (last, rec.get("run")) if run}
+                # A record alone is only a try: the run is saved before its task file is written.
+                if (rec.get("execution_generation") or rec.get("finished") or rec.get("pending_serve")
+                        or t.claims() or any(t.run_published(run) is not False for run in runs)):
+                    return True
+        return any(run in inflight or run in held or run in acks or _task_held(run) for run in runs)
+    except Exception as exc:  # noqa: BLE001 - a store that cannot be read may hold it
+        _log(f"whether {broker_id} is stored here cannot be read ({diagnostics.describe(exc)})")
+        return True
+
+
+def _reject_failed_takes(tasks: list, inflight: "set[str]", answered_at: float) -> None:
+    """Tell the broker about a message this agent keeps failing to store, so its sender hears of it. Called once per
+    poll answer, received at `answered_at`, after every ack of it: sent in that serve or not at all."""
+    tries = _count_failed_takes(tasks)
+    for key, (kind, _failed, _copies) in _TAKE_FAULTS["tasks"].items():
+        first, last, count = tries[key]
+        if count < REJECT_AFTER_TRIES or last - first < REJECT_AFTER_S or _maybe_stored_here(key, inflight):
+            continue
+        now = time.monotonic()
+        if now - answered_at > REJECT_WITHIN_S:
+            _log(f"task {key}: {count} failed tries; this one took too long to reject it — left for the next serve")
+            continue
+        try:
+            _req("POST", "/v1/results", {"id": key, "status": "rejected", "error_code": kind},
+                 deadline=now + REJECT_SEND_S)
+            _log(f"task {key} rejected after {count} failed tries ({kind}); its sender is told to try again")
+        except Exception as exc:  # noqa: BLE001 - never sent later: the next serve tries again
+            _log(f"task {key}: its rejection was not sent ({diagnostics.describe(exc)}) — left for the next serve")
+
+
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
                        dropped: list, received_at: "float | None" = None) -> bool:
     """Take every non-`ack_first` task. Those with no media and no media task ahead of them in
@@ -10345,7 +10488,9 @@ def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fat
     wait on another lane is taken after every sibling's ack."""
     added = False
     deferred: list = []
-    round_end = (time.monotonic() if received_at is None else received_at) + ACK_RETRY_BUDGET_S
+    received_at = time.monotonic() if received_at is None else received_at
+    round_end = received_at + ACK_RETRY_BUDGET_S
+    _TAKE_FAULTS["tasks"].clear()
     refused: list = []
     quick: list = []
     rest: list = []
@@ -15414,6 +15559,7 @@ def _serve_once(budget_s: float) -> int:
                 _log("hook pass: the poll was closed with no answer — read as an empty poll")
                 _note_cut_poll(cut=False)
                 resp, answered = {"tasks": []}, False
+            answered_at = time.monotonic()
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
             dropped: list = []
             # The round's ack budget ends with the intake; what it cannot cover stays on the ledger.
@@ -15423,6 +15569,7 @@ def _serve_once(budget_s: float) -> int:
                     _isolated(task, _take_ack_first, task, inflight, fates, dropped, fates=fates)
             _take_served_round(tasks, inflight, [], fates, dropped, received_at)
             _retry_dropped_acks(dropped, received_at, fates)
+            _reject_failed_takes(tasks, inflight, answered_at)
             _settle_round(fates)
             polled = "answered" if answered else "unanswered"
     except urllib.error.HTTPError as e:
@@ -15687,6 +15834,7 @@ def main() -> int | None:
             _settle_round(fates)
             if added:
                 wake_outbound()          # a fresh task often precedes its ack round-trip
+            _reject_failed_takes(tasks, inflight, received_at)
             abandoned_suspects = _reconcile_abandoned(inflight, abandoned_suspects)
             if _keep_relay_results_in_flight(inflight):
                 wake_outbound()
