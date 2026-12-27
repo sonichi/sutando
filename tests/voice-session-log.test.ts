@@ -2,6 +2,7 @@
 // Run: npx tsx --test --test-force-exit tests/voice-session-log.test.ts
 import { it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { VoiceSession } from 'bodhi-realtime-agent';
@@ -38,10 +39,26 @@ it('what was said is left out of the lines, and the rest of them stays', () => {
 	assert.ok(lines.some((l) => /\[ShadowSTT\] DIVERGENCE turn=1 live="…"$/.test(l)));
 });
 
-it('a line without words is written as it is', () => {
+/** `line` as sessionLog writes it. */
+function written(line: string): string {
 	const spy = mock.method(console, 'log', () => {});
-	try { sessionLog('12:00:00.000 [VoiceSession] Turn complete: turn_7 (path="x)'); } finally { spy.mock.restore(); }
-	assert.equal(spy.mock.calls[0].arguments[0], '12:00:00.000 [VoiceSession] Turn complete: turn_7 (path="x)');
+	try { sessionLog(line); } finally { spy.mock.restore(); }
+	return String(spy.mock.calls[0].arguments[0]);
+}
+
+it('why a connection closed stays, and the health check reads it', () => {
+	const read = 'import importlib.util, json, sys; sys.path.insert(0, "src"); s = importlib.util.spec_from_file_location("hc", "src/health-check.py"); '
+		+ 'hc = importlib.util.module_from_spec(s); s.loader.exec_module(hc); print(json.dumps([[hc._extract_close_code(l), hc._extract_close_reason(l)] for l in json.load(sys.stdin)]))';
+	const reasons = [['1007', 'User location is not supported for the API use.'], ['1011', 'You exceeded your current quota']];
+	const lines = reasons.map(([code, reason]) => `12:00:00.000 [VoiceSession] Transport closed (state=ACTIVE code=${code} reason="${reason}")`);
+	assert.deepEqual(lines.map(written), lines);
+	const got = execFileSync('python3', ['-c', read], { cwd: join(import.meta.dirname ?? '.', '..'), input: JSON.stringify(lines.map(written)), encoding: 'utf8' });
+	assert.deepEqual(JSON.parse(got.trim().split('\n').at(-1)!), reasons);
+});
+
+it('a line without words is written as it is', () => {
+	const line = '12:00:00.000 [VoiceSession] Turn complete: turn_7 (context="x" path="y")';
+	assert.equal(written(line), line);
 });
 
 it('the voice agent and the phone both give it to the library', () => {

@@ -17,9 +17,9 @@ export interface VoiceTurnLogOptions {
 	clean?: TurnCleaner;
 }
 
-/** For the voice library's `log`: its lines without what was said, which it quotes as name="…". */
+/** For the voice library's `log`: its lines without what was said, which it quotes as text="…" and live="…" shadow="…". */
 export function sessionLog(line: string): void {
-	console.log(line.replace(/="[\s\S]*"/, '="…"'));
+	console.log(line.replace(/\b(text|live)="[\s\S]*"/, '$1="…"'));
 }
 
 /** Two transcriptions of one user turn, for the console: neither is shown when either holds something to clean. */
