@@ -70,6 +70,7 @@ import { inlineTools, anyCallerTools, ownerOnlyTools, configurableTools } from '
 import { buildPhoneInstructions, buildCallGreeting } from './phone-agent-config.js';
 import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
+import { sessionLog } from '../../../src/voice-turn-log.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
 import { cleanVaultSet, turnCleaner } from '../../../src/vault-set-clean.js';
@@ -758,6 +759,7 @@ async function createCallSession(params: {
 	const agent = buildAgent(callSession);
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: `phone_${params.callSid}`,
 		userId: 'phone_user',
 		apiKey: GEMINI_API_KEY,

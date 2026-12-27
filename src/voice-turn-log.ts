@@ -17,6 +17,11 @@ export interface VoiceTurnLogOptions {
 	clean?: TurnCleaner;
 }
 
+/** For the voice library's `log`: its lines without what was said, which it quotes as name="…". */
+export function sessionLog(line: string): void {
+	console.log(line.replace(/="[\s\S]*"/, '="…"'));
+}
+
 /** Two transcriptions of one user turn, for the console: neither is shown when either holds something to clean. */
 export function heardOtherwise(items: Conversation['items'], live: string, shadow: string): string {
 	const at = items.findLastIndex((i) => i?.role === 'user' && i.content?.trim() === live.trim());

@@ -68,7 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { createVoiceTurnLog, heardOtherwise } from './voice-turn-log.js';
+import { createVoiceTurnLog, heardOtherwise, sessionLog } from './voice-turn-log.js';
 import { cleanVaultSet } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
@@ -1084,6 +1084,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
