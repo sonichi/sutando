@@ -8,6 +8,7 @@ kind that raises a card gets the same reading.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Optional, Tuple
 
 _OPTION = re.compile(r"^\s*(?:❯\s*)?\d+\.\s+\S")
@@ -136,6 +137,63 @@ def _cut_chars(text: str, focus) -> str:
             f"… {len(text) - third - hi} characters left out …\n{text[-third:]}")
 
 
+# A client shows a card's first line and folds the rest behind "Details"; past this length (in the
+# UTF-16 units a client counts) it also folds what follows the line's first sentence end.
+FIRST_LINE_MAX = 120
+# Characters with no ink that Unicode files under letters, marks or symbols.
+_BLANK = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0") | {chr(c) for c in range(0xFE00, 0xFE10)}
+# A client draws such a link as "owner/repo#12" and drops the rest of its path.
+_GITHUB_ITEM = re.compile(r"https://github\.com(?=/[^/\s]+/[^/\s]+/(?:pull|issues)/\d)")
+
+
+def _one_line(lines: list) -> str:
+    """The command on one line: a line end shows as "⏎", a character nobody could see as its code."""
+    def seen(ch):
+        if ch in " \t":
+            return " "
+        hidden = ch in _BLANK or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zs", "Zl", "Zp")
+        return f"\\u{{{ord(ch):x}}}" if hidden else ch
+    shown = (" ".join("".join(map(seen, ln)).split()) for ln in lines)
+    return _GITHUB_ITEM.sub("https://GitHub.com", " ⏎ ".join(ln for ln in shown if ln))
+
+
+def _clipped(text: str, room: int, focus) -> str:
+    """`text` cut to about `room` characters: its start, its end and the first `focus` word."""
+    half = room // 2
+    hit = next((m for w in focus for m in [re.search(rf"(?<![\w-]){re.escape(w)}(?![\w-])", text, re.I)] if m), None)
+    if hit is None or hit.end() <= half or hit.start() >= len(text) - half:
+        return f"{text[:half].rstrip()} … {text[len(text) - half:].lstrip()}"
+    third = room // 3
+    lo = max(third, hit.start() - third // 4)
+    return " … ".join(part.strip() for part in (text[:third], text[lo:lo + third], text[len(text) - third:]))
+
+
+def first_line(lines: list, focus, redact, start_hidden: bool, below_whole: bool, from_record: bool) -> str:
+    """The card's first line, all a reader sees before opening "Details": it names what will run, and
+    says so when that is cut or its start is not known, and where the whole command is."""
+    text = redact(_one_line(lines))
+
+    def line(shown, cut):
+        said = ["cut"] if cut else []
+        said += ["start hidden"] if start_hidden else []
+        said = [", ".join(said)] if said else []
+        if said:
+            said.append("all below in Details" if below_whole and not start_hidden else "all in the terminal")
+        said += ["from the session's record"] if from_record else []
+        note = f" ({'; '.join(said)})" if said else ""
+        return redact(f"Wants to run{note}: “{'… ' if start_hidden else ''}{shown}”")
+
+    def fits(got):
+        return len(got.encode("utf-16-le", "surrogatepass")) // 2 <= FIRST_LINE_MAX
+    whole = line(text, False)
+    if fits(whole):
+        return whole
+    room = min(len(text) - 1, FIRST_LINE_MAX)
+    while room > 6 and not fits(line(_clipped(text, room, focus), True)):
+        room -= 1
+    return line(_clipped(text, room, focus), True)
+
+
 def _squash(text: str) -> str:
     return "".join((text or "").split())
 
@@ -227,9 +285,9 @@ def scrub_lines(lines: list, redact, screen: bool, hidden: bool) -> list:
 
 
 def card_text(screen: Optional[str], history=None, redact=None, command=None) -> Optional[str]:
-    """The card body for a command dialog: the command in a code block, the reason, the question;
-    None when `screen` is no command dialog. When the dialog's top is cut, the full command comes
-    from `command` (a callable returning candidates, see `_the_one`) only when exactly one
+    """The card body for a command dialog: one line naming the command (`first_line`), the command
+    in a code block, the reason, the question; None when `screen` is no command dialog. When the
+    dialog's top is cut, the full command comes from `command` (a callable returning candidates, see `_the_one`) only when exactly one
     candidate ENDS with the visible text, and the card says when that came from a transcript;
     else from `history` (a longer capture) when it shows the top; else the screen text with a
     warning. Secrets are blotted out of every line before any cutting; `redact` is also applied
@@ -249,12 +307,12 @@ def card_text(screen: Optional[str], history=None, redact=None, command=None) ->
         if longer is not None and not longer["missing"] and _squash("".join(longer["command"])).endswith(_squash("".join(lines))):
             lines, got["missing"] = longer["command"], ""
     lines = scrub_lines(lines, redact, screen_lines, bool(got["missing"]))
-    text, _ = shorten(lines, focus_words(got["reason"], lines))
+    focus = focus_words(got["reason"], lines)
+    text, _ = shorten(lines, focus)
     fence = _fence(text)
-    parts = [f"{fence}\n{text}\n{fence}"]
-    for line in (got["missing"], note):
-        if line:
-            parts.insert(0, line)
+    parts = [first_line(lines, focus, redact, bool(got["missing"]), text == "\n".join(lines), bool(note))]
+    parts += [line for line in (note, got["missing"]) if line]
+    parts.append(f"{fence}\n{text}\n{fence}")
     if got["reason"]:
         parts.append(got["reason"])
     parts.append(got["question"])
