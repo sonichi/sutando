@@ -292,8 +292,7 @@ def _tail_lines(capture: str) -> List[str]:
     return [ln for ln in self_contained(capture).splitlines() if _SGR.sub("", ln).strip()][-TAIL_LINES:]
 
 
-# One row of the composer's slash-command completion list ("❯ /model   Set the AI model…").
-_SLASH_MENU_ROW = re.compile(r"^\s*(?:[❯›]\s*)?/[\w:@.-]+\s{2,}(?=\S)")
+_SLASH_MENU_ROW = pane_composer.COMMAND_ROW     # one row of the composer's slash-command completion list
 
 
 def _slash_menu_rows(rows: List[str]) -> set:
@@ -317,11 +316,11 @@ def _slash_menu(tail: str, styled_tail: Optional[str], adapter: RuntimeAdapter):
     """(rows, prompt line, composer index, completion-list row indexes) of `tail`."""
     rows = tail.splitlines()
     line = prompt_line(styled_tail if styled_tail is not None else tail, adapter)
-    composer_i = next((i for i in range(len(rows) - 1, -1, -1)
-                       if _prompt_glyph(rows[i], adapter) is not None), None)
-    menu = (_slash_menu_rows(rows[:composer_i])
-            if composer_i is not None and line is not None and line.text.lstrip().startswith("/")
-            else set())
+    composer_i = pane_composer.prompt_index(rows, adapter)
+    menu = set()
+    if composer_i is not None and line is not None and line.text.lstrip().startswith("/"):
+        below = composer_i + 1      # the list stands above the box in the full-screen mode, below it in the other
+        menu = _slash_menu_rows(rows[:composer_i]) | {below + i for i in _slash_menu_rows(rows[below:])}
     return rows, line, composer_i, menu
 
 
@@ -393,10 +392,29 @@ def _newer_gate(newer: str, adapter: RuntimeAdapter) -> Optional[str]:
 _DIALOG_SHAPE = re.compile(r"^\s*(?:[❯›»>]\s*)?\d{1,2}[.)]\s+\S|^\s*[╭╰┌└│┃]|[(\[]y/n[)\]]", re.I | re.M)
 
 
+def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
+    """`capture` with the command list below its input box left blank, when a command is typed there: the list is that
+    line's own. A description that reads like a dialog stays (slash_menu_gate_rows)."""
+    rows = capture.split("\n")
+    at, line = pane_composer.prompt_index(rows, adapter), prompt_line(capture, adapter)
+    if at is None or line is None or not line.text.startswith("/"):
+        return capture
+    below = rows[at + 1:]
+    end = next((i for i, raw in enumerate(below) if BORDER_LINE.match(_SGR.sub("", raw))), None)
+    if end is None:
+        return capture
+    shown = below[end + 1:]
+    asks = slash_menu_gate_rows("\n".join([rows[at], below[end], *shown]), adapter=adapter)
+    listed = _slash_menu_rows(shown)
+    kept = [raw if raw in asks or i not in listed and not pane_composer.NO_COMMAND.match(_SGR.sub("", raw)) else "" for i, raw in enumerate(shown)]
+    return "\n".join([*rows[:at + 1], *below[:end + 1], *kept])
+
+
 def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optional[str]:
     """Why keys may not go to the composer although it is the last prompt line: the dialog or picker drawn
     below it, or that its frame is not on screen. None when only the runtime's own chrome stands there,
     whose clocks, counters and list of helpers change all the time and say nothing."""
+    capture = _without_command_list(capture, adapter)
     if not composer_frame_visible(frame_plain(capture, adapter), adapter):       # a coloured rule is read as one too
         return "its frame is not on the screen"
     # The banner of a limit it waits out by itself carries a key hint of its own, and is no dialog.
@@ -430,6 +448,7 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
     """Why no key may be typed into, or sent from, the composer: a dialog below it (dialog_below), or the first row there
     that is not one Claude Code draws with its composer in use. A picker nobody has seen yet is thus never answered.
     `staged`: the line a sender typed there, whose wrapped rows are its own."""
+    capture = _without_command_list(capture, adapter)
     capture = (_unstaged(capture, adapter, staged, width) if staged else None) or capture
     why = dialog_below(capture, adapter, width)
     if why:
@@ -803,7 +822,7 @@ def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, widt
     if line is None or line.text != staged:
         return None
     rows = capture.splitlines()
-    i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
+    i = pane_composer.prompt_index(rows, adapter)
     glyph = _prompt_glyph(rows[i], adapter)
     rows[i] = rows[i][:rows[i].find(glyph) + len(glyph)] + " "
     # A line longer than the pane wraps onto rows of its own, which go with it.
@@ -867,10 +886,9 @@ REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8, 11}), "codex"
 
 
 def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
-    """Row of the current prompt line in a visible-pane capture (the last row with the runtime's glyph),
-    the row tmux's cursor_y counts; None when there is none."""
-    rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
-    return rows[-1] if rows else None
+    """Row of the current prompt line in a visible-pane capture (pane_composer.prompt_index), the row tmux's cursor_y
+    counts; None when there is none."""
+    return pane_composer.prompt_index((capture or "").splitlines(), adapter)
 
 
 def text_is_in_box(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
