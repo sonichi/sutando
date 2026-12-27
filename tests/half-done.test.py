@@ -105,7 +105,8 @@ class HalfDone(unittest.TestCase):
         self.assertEqual(self.do("begin", "--"), [])
 
     def test_what_a_subagent_had_stays_until_the_task_is_closed(self):
-        self.do("begin", "--agent", "--", T)
+        self.do("--agent", "begin", "--", T)
+        self.assertEqual(self.rc, 0)
         self.do("begin", "--", T)
         self.do("end", "--")
         self.assertEqual(self.which(), [T], "it may have gone on after the turn, and nothing tells how far")

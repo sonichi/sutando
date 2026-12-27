@@ -535,7 +535,7 @@ export class TaskWatch {
   private keep(what: 'begin' | 'cut' | 'end', names: readonly string[] = [], ...how: string[]): void {
     const py = this.py
     const ws = this.ws
-    if (py && ws) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, what, ...how, '--', ...names])).catch(() => null)
+    if (py && ws) this.kept = this.kept.then(() => this.host.run([py, `${this.repo}/src/half_done.py`, '--workspace', ws, ...how, what, '--', ...names])).catch(() => null)
   }
 
   /** Once for each process, until it has worked: what this session's last process had under way was cut off. */
