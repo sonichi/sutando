@@ -7025,8 +7025,8 @@ _limit_seen_loaded = False
 
 
 def _load_limit_seen() -> "float | None":
-    """The time an earlier run of this lane saved, or None. One in the future is not believed: it
-    would stop the clocks until it came."""
+    """The time an earlier run of this lane saved, or None. One in the future counts as now: the clock
+    was set back, and taking it as written would stop the task clocks until it came."""
     try:
         at = json.loads(_LIMIT_SEEN_FILE.read_text(encoding="utf-8")).get("at")
     except FileNotFoundError:
@@ -7034,8 +7034,8 @@ def _load_limit_seen() -> "float | None":
     except (OSError, ValueError, AttributeError) as e:
         _log(f"{_LIMIT_SEEN_FILE.name} unreadable, ignored: {diagnostics.describe(e)}")
         return None
-    known = isinstance(at, (int, float)) and not isinstance(at, bool) and at <= _ATTEMPTS.now()
-    return float(at) if known else None
+    known = isinstance(at, (int, float)) and not isinstance(at, bool)
+    return min(float(at), _ATTEMPTS.now()) if known else None
 
 
 def _limit_held_until() -> "float | None":

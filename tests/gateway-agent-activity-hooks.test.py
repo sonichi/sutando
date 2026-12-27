@@ -2142,11 +2142,45 @@ class Hooks(unittest.TestCase):
 
     def test_a_saved_time_that_cannot_be_true_is_ignored(self):
         mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: None).start()
-        for text in (json.dumps({"at": gw.time.time() + 3600}), json.dumps({"at": True}), '{"at": "soon"}', "[]", "{", ""):
+        for text in (json.dumps({"at": True}), '{"at": "soon"}', "[]", "{", ""):
             with self.subTest(text=text):
                 gw._LIMIT_SEEN_FILE.write_text(text)
                 self.bridge_restarts()
                 self.assertIsNone(gw._limit_held_until())
+
+    def test_a_clock_set_back_across_the_restart_costs_one_window_at_most(self):
+        for back in (1, 5, 3600):
+            with self.subTest(back=back):
+                gw._LIMIT_SEEN_FILE.unlink(missing_ok=True)
+                self.bridge_restarts()
+                tid = f"task-clock-set-back-{back}"
+                _, clock = self.held_in_queue(tid)
+                self.row(tid, clock[0] + 5, "working")
+                clock[0] += 4 * 3600
+                switch = clock[0]
+                mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] == switch else None).start()
+                self.assertTrue(self.beat(tid))
+                self.bridge_restarts()
+                clock[0] = started = switch - back
+                self.assertTrue(self.beat(tid), "a saved time just ahead still counts")
+                clock[0] = started + gw.task_attempts.STALLED_S - 1
+                self.assertTrue(self.beat(tid))
+                clock[0] += 1
+                self.assertFalse(self.beat(tid), "and it never stops the clock until it comes")
+
+    def test_a_task_out_of_the_queue_keeps_its_window_across_a_restart(self):
+        tid = "task-archived-at-the-restart"
+        _, clock = self.held_then_archived(tid)
+        self.beat(tid)
+        switch = clock[0] + 4 * 3600
+        mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: clock[0] if clock[0] <= switch else None).start()
+        clock[0] = switch
+        self.assertTrue(self.beat(tid))
+        self.bridge_restarts()
+        clock[0] = switch + gw.task_attempts.DISPATCH_LOST_S - 1
+        self.assertTrue(self.beat(tid))
+        clock[0] += 1
+        self.assertFalse(self.beat(tid))
 
     def test_a_time_that_cannot_be_saved_still_counts(self):
         mock.patch.object(gw, "_LIMIT_HELD_READER", lambda: 1_000_000.0).start()
