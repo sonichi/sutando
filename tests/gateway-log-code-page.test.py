@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from _helpers.hermetic_env import hermetic_env  # noqa: E402
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 gw, _READS = isolate_then_import()
 
@@ -95,12 +95,12 @@ class LogCodePage(unittest.TestCase):
         work.mkdir(parents=True)
         for done in (".notes-migrated", ".build_log-migrated"):
             (work / done).touch()
-        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(PKG), PYTHONIOENCODING="cp1252",
-                   PYTHONUTF8="0", SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(work), SUTANDO_SUPERVISED="1",
-                   REMOTE_TASK_URL=server.base, REMOTE_TASK_TOKEN="made-up", REMOTE_TASK_PROVIDER="remote-gateway",
-                   REMOTE_TASK_TIER="owner", SUTANDO_TELEMETRY="0",
-                   CLAUDE_CONFIG_DIR=str(home / "claude"), AGENT_CONNECT_TASK_DIR=str(work / "tasks"),
-                   AGENT_CONNECT_RESULT_DIR=str(work / "results"), AGENT_CONNECT_STATE_DIR=str(work / "state"))
+        env = hermetic_env(home, PYTHONPATH=str(PKG), PYTHONIOENCODING="cp1252", PYTHONUTF8="0",
+                           SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(work), SUTANDO_SUPERVISED="1",
+                           REMOTE_TASK_URL=server.base, REMOTE_TASK_TOKEN="made-up",
+                           REMOTE_TASK_PROVIDER="remote-gateway", REMOTE_TASK_TIER="owner",
+                           CLAUDE_CONFIG_DIR=str(home / "claude"), AGENT_CONNECT_TASK_DIR=str(work / "tasks"),
+                           AGENT_CONNECT_RESULT_DIR=str(work / "results"), AGENT_CONNECT_STATE_DIR=str(work / "state"))
         out = home / "bridge.log"
         with open(out, "wb") as log:
             child = subprocess.Popen([sys.executable, "-c", start], cwd=work, env=env, stdin=subprocess.DEVNULL,
