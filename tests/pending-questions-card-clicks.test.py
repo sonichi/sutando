@@ -1341,11 +1341,13 @@ class PassIsBounded(_Room):
         click(self.m, self.card, "option-1")
         real = cards._take
 
+        later, now = [0.0], time.monotonic
+
         def slow(*a):
             got = real(*a)
-            time.sleep(1.5)
+            later[0] = cards.PASS_DEADLINE_SEC      # only now, however long the first click took
             return got
-        with mock.patch.object(cards, "_take", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.5):
+        with mock.patch.object(cards, "_take", slow), mock.patch.object(cards.time, "monotonic", lambda: now() + later[0]):
             out = self.run_clicks()
         self.assertEqual([(c["ask_id"], c["actionable"]) for c in out], [(self.ask_id, True)])
         self.assertNotIn("claim", self.m.get(card).subject)
@@ -1483,13 +1485,30 @@ class PassIsBounded(_Room):
     def test_a_close_given_up_on_does_not_leave_the_stores_write_lock_behind(self):
         click(self.m, self.card, "option-1")
         real, held = pq_store.ScriptDbClient._call, []
+        asked, waited_for, gave_up = threading.Event(), threading.Event(), []
+        self.addCleanup(waited_for.set)
 
         def slow(client, req):
             if req["op"] == "guarded":
                 held.append(self.store.lock.is_dir())
-                time.sleep(2)
+                asked.set()
+                waited_for.wait(BOUNDED_SEC)
             return real(client, req)
-        with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.0):
+
+        class Call(threading.Thread):
+            """The pass's time is up once its close was asked for, not after some seconds; that call goes on, lock in
+            hand, only when somebody waits for it afterwards."""
+
+            def join(self, timeout=None):
+                while self.is_alive() and not asked.is_set():
+                    super().join(0.02)
+                if self.is_alive() and not gave_up:
+                    gave_up.append(True)
+                    return
+                if gave_up:
+                    waited_for.set()
+                super().join(timeout)
+        with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards.threading, "Thread", Call):
             [c] = self.run_clicks()
         self.assertEqual((held, c["deferred"]), ([True], True))
         self.assertFalse(self.store.lock.exists(), "a later write would wait on it until it was removed by hand")
