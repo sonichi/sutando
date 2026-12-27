@@ -301,10 +301,15 @@ def _look_first(rec: dict) -> str:
         over = "add a new row with the new --holder, then drop this one"
     text = (f"Look at its real state first. Done already, or no longer needed: close it ({close}). To take it over "
             f"or reassign it: {over}. Only if the owner has to decide, propose it: {_propose_command(rec, _can_propose(rec))}.")
-    if not rec.get("summary"):
-        text += (f" It has no summary, and needs one first: {CLI_PATH} summary {rec.get('id')} "
-                 "--summary '<one line, nothing private>'.")
+    if not store.has_summary(rec):
+        text += f" It has no summary, and needs one first: {_add_summary(rec)}."
     return text
+
+
+def _add_summary(rec: dict) -> str:
+    if rec.get("room_row"):
+        return "fill in the row's Action text"
+    return f"{CLI_PATH} summary {rec.get('id')} --summary '<one line, nothing private>'"
 
 
 def _reply_words(rec: dict) -> str:
@@ -364,7 +369,7 @@ def owner_question(rec: dict) -> tuple:
 
 
 _CONTEXT_ID = re.compile(r"\bCommitment (cm-[0-9a-f]{8})\b")
-_CONTEXT_PROPOSED = re.compile(r"; proposed: (Drop it|Keep waiting|Escalate)\.")
+_CONTEXT_PROPOSED = re.compile(r"; proposed: (Drop it|Keep waiting|Escalate)\.\s*$")
 _CONTEXT_ROW = re.compile(r"\bCommitments table row ([A-Za-z0-9][A-Za-z0-9_.~-]{0,159});")
 
 
@@ -595,7 +600,7 @@ def due(ws: Path, hooks: Hooks) -> dict:
         return store.owner_stage(r, now, grace, hooks.escalation_wait())
 
     def ready(r):
-        return bool(r.get("summary") and store.proposed(r))
+        return bool(store.proposed(r))
     lead = hooks.lead_agent()
     if not pilot and (pending or any(int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)
                                      or (lead and stage(r) and not ready(r)) for r in store.read(ws))):
@@ -704,9 +709,8 @@ def propose(ws: Path, hooks: Hooks, option: str, because: str, cid: Optional[str
         raise ValueError(f"{name} is {rec.get('status')}; nothing to propose")
     if not store.overdue(rec, hooks.env.now()):
         raise ValueError(f"{name} is not past its deadline; the owner is not asked about it")
-    if not rec.get("summary"):
-        raise ValueError(f"{name} has no summary the owner may read; add one first: "
-                         f"{CLI_PATH} summary {name} --summary '<one line, nothing private>'")
+    if not store.has_summary(rec):
+        raise ValueError(f"{name} has no summary the owner may read; add one first: {_add_summary(rec)}")
     if rec.get("escalated_at") and option == "escalate":
         raise ValueError(f"{name} is escalated already; propose drop or wait")
     if rec.get("escalation_surfaced_at" if rec.get("escalated_at") else "surfaced_at"):

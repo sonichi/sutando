@@ -251,6 +251,26 @@ class Shared(_Base):
         self.due()
         self.assertEqual([(r["room_row"], r["lead"], r["proposal"]["because"]) for r in asked], [("late", lead, "It is done.")])
 
+    def test_a_row_whose_action_text_is_emptied_after_the_proposal_is_listed_and_not_asked_about(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        self.assertEqual(self.propose(), 0)
+        clock[0] = NOW + timedelta(hours=1)
+        for name in ("", " ", None):
+            self.table.data["late"]["cells"]["name"] = name
+            [row] = self.due()["unproposed"]
+            self.assertEqual(self.overdue, [])
+            self.assertIn("fill in the row's Action text", cli.unproposed_line(row))
+            self.assertNotIn("commitments.py summary", cli.unproposed_line(row))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(cli.main(["propose", "--room-row", "late", "--option", "drop", "--because", "x"], self.ws, self.h), 2)
+        self.assertIn("fill in the row's Action text", err.getvalue())
+        self.table.data["late"]["cells"]["name"] = "public summary"
+        self.due()
+        self.assertEqual(self.overdue, ["late"], "and with the text back, asked once")
+
     def test_a_holder_who_is_the_lead_is_the_cores_to_look_into(self):
         self.h.lead_agent = lambda: HOLDER
         self.h.notify_lead = mock.Mock()
@@ -625,14 +645,14 @@ class SharedBranches(_Base):
         calls, found = [], {"option": "drop", "because": "It is done.", "at": NOW.isoformat()}
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
             self.assertEqual(cli._notify_holder({"room_row": "r1", "holder": HOLDER}, ROOM), cli.SENT)
-            self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d", "proposal": found}, ROOM), cli.SENT)
+            self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d", "summary": "s", "proposal": found}, ROOM), cli.SENT)
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
         self.assertIn("The holder's commitment in the shared Commitments table is past due", calls[1][2])
         self.assertNotIn("r1", calls[1][2])
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
             cli._surface_owner({"room_row": "r1", "holder": HOLDER, "deadline": "d", "notified_at": "t",
-                                "notified_at_uncertain": True, "proposal": found}, ROOM)
+                                "notified_at_uncertain": True, "summary": "s", "proposal": found}, ROOM)
         self.assertIn("I tried to remind Pro Dev at t, but it may not have reached them",
                       calls[2][2])
         self.assertNotIn(HOLDER, calls[2][2])

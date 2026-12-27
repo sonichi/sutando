@@ -296,13 +296,19 @@ def set_proposal(records: List[dict], ident: str, option: str, because: str, by:
     raise StoreError(f"no commitment {ident}")
 
 
+def has_summary(rec: dict) -> bool:
+    """Whether the row has words the owner and a room may read."""
+    return bool(str(rec.get("summary") or "").strip())
+
+
 def proposed(rec: dict) -> Optional[dict]:
-    """The row's proposal, unless it is from before the owner's Escalate: that one was answered."""
+    """What the owner may be asked about the row: its proposal, never without a summary to name the row by, and
+    not one from before his Escalate, which answered it."""
     got = rec.get("proposal")
-    if not isinstance(got, dict) or not got.get("because"):
+    if not has_summary(rec) or not isinstance(got, dict) or not got.get("because"):
         return None
     at, escalated = _when(got, "at"), _when(rec, "escalated_at")
-    return got if at and (escalated is None or at >= escalated) else None
+    return got if at and (escalated is None or at > escalated) else None
 
 
 def left_open(rec: dict, now: datetime) -> bool:

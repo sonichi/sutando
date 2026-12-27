@@ -863,6 +863,13 @@ class LeadFirst(_Clocked):
         self.assertEqual(len(self.asked), 2)
         self.assertIn("Team Lead was asked to find a solution", self.asked[1])
 
+    def test_a_proposal_of_the_very_second_of_the_escalation_is_the_one_it_answered(self):
+        at = T0.isoformat()
+        rec = {"summary": "s", "escalated_at": at, "proposal": {"option": "drop", "because": "x", "at": at}}
+        self.assertIsNone(store.proposed(rec))
+        rec["proposal"]["at"] = (T0 + timedelta(seconds=1)).isoformat()
+        self.assertTrue(store.proposed(rec))
+
     def test_a_proposal_that_cannot_be_put_to_the_owner_is_refused(self):
         early = self.add(HOLD, "--deadline", (T0 + timedelta(hours=9)).isoformat())
         none = self.add(HOLD)
@@ -926,6 +933,7 @@ class LeadFirst(_Clocked):
         out = self.due_at(210)
         self.assertIn(f"{a}: an earlier escalation may or may not have gone out; not repeated", out["errors"])
         self.assertEqual((self.rec(a)["escalated_to"], self.rec(a)["escalated_at_uncertain"]), (self.LEAD, True))
+        self.clock[0] += timedelta(seconds=1)
         self.assertEqual(self.propose(a), 0)
         self.due_at(239)
         self.assertEqual(len(self.asked), 1)
@@ -979,6 +987,7 @@ class LeadFirst(_Clocked):
         self.clock[0] = T0 + timedelta(minutes=10)
         self.assertEqual(self.escalate(a)[0], 0)
         self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], [])])
+        self.clock[0] += timedelta(seconds=1)
         self.propose(a)
         self.assertEqual(self.due_at(39)["surfaced"], [])
         self.assertEqual(self.due_at(40)["surfaced"], [a])
@@ -1023,6 +1032,11 @@ class OwnerQuestion(_Ws):
             with mock.patch.object(triggers, "_run", side_effect=AssertionError):
                 self.assertEqual(commitments._surface_owner({**self.REC, "proposal": proposal}, None), commitments.NOT_SENT)
 
+    def test_no_summary_is_no_question_even_with_a_proposal(self):
+        for summary in (None, "", "  "):
+            with mock.patch.object(triggers, "_run", side_effect=AssertionError):
+                self.assertEqual(commitments._surface_owner({**self.REC, "summary": summary}, None), commitments.NOT_SENT)
+
     @staticmethod
     def options(argv):
         return [argv[i + 1] for i, a in enumerate(argv) if a == "--option"]
@@ -1057,9 +1071,7 @@ class OwnerQuestion(_Ws):
         self.assertEqual(commitments.holder_name(None), "the holder")
 
     def test_summary_and_time_fallbacks(self):
-        argv = self.ask({**self.REC, "summary": None})
-        self.assertIn("a promise recorded without a shareable summary", argv[2])
-        self.assertNotIn("commitments.py", argv[2])
+        self.assertEqual(commitments._plain({}), "a promise recorded without a shareable summary")
         long = self.ask({**self.REC, "summary": "word " * 100})[2]
         self.assertIn("…", long)
         self.assertEqual(commitments.local_when("garbled"), "garbled")
@@ -1092,6 +1104,7 @@ class Escalate(_Clocked):
         sent = len(self.runs)
         self.assertEqual(self.escalate(a)[0], 1)
         self.assertEqual(len(self.runs), sent)
+        self.clock[0] += timedelta(seconds=1)
         self.propose(a)
         self.due_at(89)
         self.assertEqual(len(self.asked), 1)
@@ -1176,6 +1189,9 @@ class OnClick(_Clocked):
         a = self.late_row()
         self.assertEqual(self.click("Drop it", "no id here")[0], 2)
         self.assertEqual(self.click("Approve", self.context_of(a))[0], 2, "nothing was proposed there")
+        odd = f"Commitment {a}; holder x; proposed: Drop it.; proposed: Keep waiting."
+        self.assertEqual(self.click("Approve", odd), (0, f"{a}: left open; nothing sent\n"), "only the end of the line counts")
+        self.assertEqual(self.click("Approve", f"Commitment {a}; holder x; proposed: Drop it.; y")[0], 2)
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.click("Yes", self.context_of(a))
         with self.assertRaises(ValueError):

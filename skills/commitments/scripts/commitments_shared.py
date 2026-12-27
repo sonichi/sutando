@@ -208,7 +208,7 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                 return store.owner_stage({**m, **row_now}, now, grace, wait)
 
             def unproposed(m):
-                return bool(stage(m)) and not store.proposed(m)
+                return bool(stage(m)) and not store.proposed({**m, **row_now})
 
             def tell_lead(rec=rec):
                 return hooks.notify_lead({**rec, **known}, pilot.room, lead) if _fresh(client, row) else not_sent
