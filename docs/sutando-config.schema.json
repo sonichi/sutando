@@ -218,6 +218,19 @@
         }
       }
     },
+    "launch": {
+      "type": "object",
+      "description": "Which launchers start Sutando on this host. See docs/workspace-config.md.",
+      "additionalProperties": false,
+      "properties": {
+        "windows_route": {
+          "type": "string",
+          "enum": ["powershell", "posix"],
+          "default": "powershell",
+          "description": "Windows only. powershell starts through src/startup.ps1 (the default). posix starts through src/startup.sh under Git for Windows, for a host application that embeds the engine. macOS and Linux ignore this key."
+        }
+      }
+    },
     "bridges": {
       "type": "object",
       "description": "Bridge-wide toggles shared by the Discord/Telegram/Slack bridges.",
