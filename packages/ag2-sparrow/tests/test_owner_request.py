@@ -89,7 +89,8 @@ def refused_by_the_real_server(name, a):
     tools = {"ag2.whoami": {}, "agent.setup.steps": {}, "room.list": {"limit": number(1, 50), "cursor": some}, "room.inspect": {"room_id": some},
              "room.actions.describe": {"action": some, "room_id": some},
              "operation.inspect": {"operation_id": some}, "room.action.read": call,
-             **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {**call, "operation_id": text(1, 256, r"[!-~]+")})}
+             **dict.fromkeys(("room.action.execute", "room.action.execute_safe"), {
+                 **call, "operation_id": text(1, 256, r"[!-~]+"), "expected_action_revision": text(1, 200, r"sha256:\w+")})}
     options = [{"id": text(1, 64, r"[A-Za-z0-9][A-Za-z0-9_.-]*"), "label": text(1, 120)}]
     actions = {"room.members.list": {}, "room.member_access.read": {}, "room.commons.pages.list": {},
                "room.commons.pages.read": {"kind": text(1, 20, kind), "max_bytes": number(1024, 262144)},
@@ -130,6 +131,7 @@ class World(Base):
         self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
         self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
         self.no_pages, self.knows_plain = False, True
+        self.promises, self.revision, self.revision_there = True, "sha256:one", ""       # `_there`: of the server that gets the call
         self.old, self.space.tool = self.space.tool, self.tool
         self.waiting, self.wrong_calls = [], wrong = [], []
         self.addCleanup(lambda: self.assertEqual(wrong, []))
@@ -193,8 +195,9 @@ class World(Base):
             return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
         action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
         if name == "room.actions.describe":
-            known = {"body": {"type": "string"}, **({"plain": PLAIN} if self.knows_plain else {})}
-            return True, {"action": action, "input_schema": {"type": "object", "properties": known, "additionalProperties": False}}
+            plain = PLAIN if self.promises else {**PLAIN, "description": "True shows it exactly as written."}
+            known = {"body": {"type": "string"}, **({"plain": plain} if self.knows_plain else {})}
+            return True, {"action": action, "action_revision": self.revision, "input_schema": {"type": "object", "properties": known, "additionalProperties": False}}
         if self.no_pages and action == "room.commons.pages.list":
             return False, {"code": "FORBIDDEN"}
         if name == "room.action.read" and action != "room.question.inspect":
@@ -203,6 +206,10 @@ class World(Base):
                 return False, {"code": "NOT_FOUND"}
             return self.read(action, room, v, args)
         if action in act.ACTIONS.values():
+            self.assertEqual("expected_action_revision" in a, action == "room.message.send")
+            if a.get("expected_action_revision", self.revision) != (self.revision_there or self.revision):
+                self.sent_calls.append((action, room, args, a["operation_id"]))
+                return False, {"code": "CONFLICT", "message": "Action schema changed after discovery"}
             return self.write(action, room, args, a["operation_id"])
         return self.old(name, a)
 
@@ -339,6 +346,9 @@ CARDS = {"remove": [ASKS, "Remove the page “Weekly notes” in “Design”.",
 BUTTONS = {"remove": "Remove “Weekly notes”", "rename": "Rename it to “Notes 2026”", "send": "Send it to “Team”"}
 SAID = {"remove": "My owner said yes. The page “Weekly notes” is no longer in “Design”.",
         "rename": "My owner said yes. The page is now called “Notes 2026”.", "send": "My owner said yes. I've sent the message."}
+
+
+UNSURE_LINE = act.UNSURE
 
 
 class AfterAStop(World):
@@ -1407,8 +1417,64 @@ class TheCard(World):
         self.yes()
         self.knows_plain = False
         self.passes(3)
+        self.assertEqual((self.done, self.sent_calls), ([], []))
+        self.to_lin(act.NOT_AS_WRITTEN)
+
+    def test_a_promise_that_is_gone_after_the_yes_sends_nothing(self):
+        self.ask(block("send"))
+        self.yes()
+        self.pass_time(3 * DAY)
+        self.promises = False
+        self.passes(3)
+        self.assertEqual(self.sent_calls, [])
+        self.to_lin("My owner said yes, but this server might show the message in the room differently from the card, so I haven't sent it. "
+                    "Please ask them directly.")
+
+    def test_a_promise_that_is_gone_after_a_lost_call_makes_no_second_one(self):
+        for lost, sent in (("before", UNSURE_LINE), ("after", SAID["send"])):
+            with self.subTest(lost):
+                self.ask(block("send"))
+                self.yes()
+                self.lose = lost
+                self.passes()
+                self.lose, self.promises = "", False
+                self.later(130)
+                self.passes(2)
+                self.assertEqual(len(self.sent_calls), 1)
+                self.to_lin(sent)
+            self.doCleanups()
+            self.setUp()
+
+    def test_another_version_of_the_server_gets_the_call_and_refuses_it_once(self):
+        self.ask(block("send"))
+        self.yes()
+        self.revision_there = "sha256:two"
+        self.passes(4)
         self.assertEqual((self.done, len(self.sent_calls)), ([], 1))
         self.to_lin(act.REFUSED)
+        self.doCleanups()
+        self.setUp()
+        self.ask(block("send"))
+        self.yes()
+        self.lose = "before"
+        self.passes()
+        self.lose, self.revision_there = "", "sha256:two"
+        self.later(130)
+        self.passes(3)
+        self.assertEqual((self.done, len(self.sent_calls)), ([], 2))
+        self.to_lin(UNSURE_LINE)
+
+    def test_the_promise_is_asked_for_again_when_the_server_does_not_answer(self):
+        self.ask(block("send"))
+        self.yes()
+        real = self.space.tool
+        self.space.tool = lambda n, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}) if n == "room.actions.describe" else real(n, a)
+        self.passes(2)
+        self.assertEqual((self.sent_calls, self.own.lines, self.record()["state"]), ([], [], "approved"))
+        self.space.tool, self.revision = real, "sha256:new"
+        self.passes(2)
+        self.one("send")
+        self.to_lin(SAID["send"])
 
     def test_no_card_when_the_server_does_not_say_what_it_takes(self):
         old, self.space.tool = self.space.tool, lambda name, a: (True, {"action": "x"}) if name == "room.actions.describe" else old(name, a)
@@ -1418,13 +1484,15 @@ class TheCard(World):
 
     def test_no_card_on_an_answer_that_only_mentions_the_option(self):
         real = self.space.tool
-        right = {"action": "room.message.send", "input_schema": {
+        right = {"action": "room.message.send", "action_revision": "sha256:one", "input_schema": {
             "type": "object", "properties": {"plain": PLAIN}, "additionalProperties": False}}
         schema = right["input_schema"]
         odd = {f"plain is {p!r}": {**right, "input_schema": {**schema, "properties": {"plain": p}}}
                for p in (False, True, None, "boolean", {}, [], {**PLAIN, "type": "string"}, {**PLAIN, "type": ["boolean", "null"]},
                          {"type": "boolean"}, {**PLAIN, "description": None}, {**PLAIN, "description": [NOTIFIES_NOBODY]},
                          {**PLAIN, "description": "True shows it exactly as written."}, {**PLAIN, "description": NOTIFIES_NOBODY.replace("nobody", "everybody")})}
+        odd["no revision"] = {k: v for k, v in right.items() if k != "action_revision"}
+        odd["a revision that is none"] = {**right, "action_revision": 7}
         odd["another action"] = {**right, "action": "room.message.edit"}
         odd["no action"] = {"input_schema": schema}
         odd["unknown options allowed"] = {**right, "input_schema": {**schema, "additionalProperties": True}}

@@ -160,9 +160,9 @@ def _read(call: agent_actions.Client, action: str, room: str, arguments: "dict |
 SAYS_WHO_IS_NOTIFIED = "A name that only stands in the text notifies nobody."
 
 
-def sends_as_written(call: agent_actions.Client, room: str) -> bool:
-    """Whether this server can send a message exactly as it is written (`plain`): shown so, and notifying nobody that the
-    text doesn't mention. One that can't formats it, and the room may then say something else than the card."""
+def sends_as_written(call: agent_actions.Client, room: str) -> str:
+    """The revision of the Action by which this server sends a message exactly as it is written (`plain`): shown so, and
+    notifying nobody that the text doesn't mention. "" when it can't: it may format it, and say something else than the card."""
     try:
         got = call.tool("room.actions.describe", {"action": "room.message.send", "room_id": room})
     except agent_actions.ActionError as e:
@@ -173,9 +173,10 @@ def sends_as_written(call: agent_actions.Client, room: str) -> bool:
     options = known.get("properties") if isinstance(known.get("properties"), dict) else {}
     plain = options.get("plain") if isinstance(options.get("plain"), dict) else {}
     # A server that ignores unknown options would format the text and still say that it was sent.
-    return (got.get("action") == "room.message.send" and plain.get("type") == "boolean"
+    can = (got.get("action") == "room.message.send" and plain.get("type") == "boolean"
             and isinstance(plain.get("description"), str) and SAYS_WHO_IS_NOTIFIED in plain["description"]
             and known.get("additionalProperties") is False)
+    return got["action_revision"] if can and isinstance(got.get("action_revision"), str) else ""
 
 
 def _rooms(call: agent_actions.Client) -> dict:

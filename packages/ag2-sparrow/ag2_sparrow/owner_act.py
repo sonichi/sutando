@@ -37,6 +37,7 @@ CHANGED_END = "It changed after I asked my owner, so I haven't done it. Please a
 CHANGED_END_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. Please ask them directly."
 OTHER_ACT = "What I would do has changed since my owner said yes, so I haven't done it. I'm asking them again."
 OTHER_WORDS = f"{YES}, but I can't match that to what the card showed, so I haven't done it. Ask again if you still need it."
+NOT_AS_WRITTEN = f"{YES}, but {owner_request.FORMATS}, so I haven't sent it. Please ask them directly."
 HELD = f"{YES}. It now waits for the platform's approval."
 REFUSED = f"{YES}, but the server didn't allow it, so it isn't done."
 NOT_HELD = {"declined": "The platform's approval was declined, so it isn't done.",
@@ -244,23 +245,29 @@ class _Pass:
                 and time.time() - record["answered_at"] < owner_question.EXPIRES_S)
 
     def _do(self) -> dict:
-        """The one place that calls. After a stop only `_after_stop` leads here, once it saw that nothing was done."""
+        """The one place that calls. After a stop only `_after_stop` leads here, once it saw that nothing was done. The yes
+        may be days old: whether a message still goes out as the card showed it is asked right before each call."""
+        sends = self.act["do"] == "send"
+        revision = owner_target.sends_as_written(self.call, self.record["bound"]["room"]) if sends else ""
+        if sends and not revision:
+            return self._end("unconfirmed", UNSURE) if self.stopped else self._end("not_done", NOT_AS_WRITTEN)
         if not self.stopped:
-            arguments = {"body": self.act["text"], "plain": True} if self.act["do"] == "send" else {
+            arguments = {"body": self.act["text"], "plain": True} if sends else {
                 "kind": self.act["page"], **({"title": self.act["new_name"]} if self.act["do"] == "rename" else {})}
             self._write(state="doing", first={
                 "operation_id": f"{self.record['operation_id']}-act", "arguments": arguments, "room": self.record["bound"]["room"],
                 "local": time.time(), "server": self.call.server_time})
         first = self.record["first"]
         try:
-            self.call.execute(ACTIONS[self.act["do"]], first["arguments"], first["room"], first["operation_id"])
+            self.call.execute(ACTIONS[self.act["do"]], first["arguments"], first["room"], first["operation_id"], revision)
         except agent_actions.ActionError as e:
             if e.code == agent_actions.HELD:
                 return self._now_held(e.details)
-            if e.transient and (self.stopped or e.code not in CONFLICT):
+            # With a revision a conflict may be another version of the server, which would refuse each pass the same.
+            if e.transient and (e.code not in CONFLICT or self.stopped and not revision):
                 raise
             return self._end("unconfirmed", UNSURE) if self.stopped else self._end("not_done", REFUSED)
-        if not self.stopped or self.act["do"] == "send":
+        if not self.stopped or sends:
             return self._done()
         # The server may repeat its first answer although somebody undid it since.
         return self._done() if self._carried_out() is True else self._end("unconfirmed", UNSURE)
