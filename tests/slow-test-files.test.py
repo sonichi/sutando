@@ -120,25 +120,32 @@ class Slow(unittest.TestCase):
         self.leg({"tests/a.test.py": 200})
         self.assertEqual(self.again({}), (0, [], []), "a push")
 
-    def test_only_a_file_that_runs_a_changed_one_counts_as_changed(self):
+    def test_only_a_file_that_provably_runs_a_changed_one_counts_as_changed(self):
         owner = "packages/p/tests/test_owner.py"
-        head = "import os, runpy, sys\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
+        head = "import os, runpy, sys, unittest\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\n"
         target = head + 'TARGET = ROOT / "packages" / "p" / "tests" / "test_owner.py"\n'
-        loads = "import importlib.util\n" + target + 'spec = importlib.util.spec_from_file_location("x", TARGET)\n'
-        for text, brought in (
-                (target + 'runpy.run_path(str(TARGET), run_name="__main__")\n', True),
-                (loads, True),
-                (head + 'sys.path.insert(0, str(ROOT / "packages/p" / "tests"))\nfrom test_owner import Case\n', True),
-                ("# as in packages/p/tests/test_owner.py\nprint(1)\n", False),
-                ('"""Like test_owner.py."""\nNAME = "packages/p/tests/test_owner.py"\nprint(NAME)\n', False),
-                (target + "print(TARGET.name)\n", False),
-                (target + 'runpy.run_path(str(TARGET), run_name="helpers")\n', False),
-                (head + 'runpy.run_path(str(ROOT / "packages/q/tests/test_owner.py"), run_name="__main__")\n', False),
-                (head + "from test_owner import Case\n", False),
-                (loads + "def test_mine():\n    pass\n", False),
-                (loads + "x = 1\n" * stf.WRAPPER_LINES, False),
-                ("this is no Python (test_owner.py)\n", False)):
-            with self.subTest(text[-70:]):
+        run = 'runpy.run_path(str(TARGET), run_name="__main__")\n'
+        spec = target + 'import importlib.util\nspec = importlib.util.spec_from_file_location("x", TARGET)\n'
+        load = spec + "suite = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(suite)\n"
+        for what, text, brought in (
+                ("run as the main program", target + run, True),
+                ("the same in a try", target + "try:\n    " + run + "except SystemExit as exc:\n    raise\n", True),
+                ("only a spec", spec, False),
+                ("loaded, not run", load, False),
+                ("loaded and run: a file alone doesn't show it", load + "unittest.main(module=suite)\n", False),
+                ("only imported", head + 'sys.path.insert(0, str(ROOT / "packages/p/tests"))\nfrom test_owner import Case\n', False),
+                ("named in a comment", "# as in packages/p/tests/test_owner.py\nprint(1)\n", False),
+                ("named in a string", '"""Like test_owner.py."""\nNAME = "packages/p/tests/test_owner.py"\nprint(NAME)\n', False),
+                ("not as the main program", target + 'runpy.run_path(str(TARGET), run_name="helpers")\n', False),
+                ("no name for the run", target + "runpy.run_path(str(TARGET))\n", False),
+                ("in a function nobody may call", target + "def go():\n    " + run, False),
+                ("another file of that name", target.replace('"p"', '"q"') + run, False),
+                ("a path with an unknown piece", target.replace('"p"', "os.sep") + run, False),
+                ("a path that is set twice", target + 'TARGET = ROOT / "other.py"\n' + run, False),
+                ("a path from above the repository", target.replace("parents[1]", "parents[2]") + run, False),
+                ("another run_path", target + "class runpy2: run_path = print\n" + run.replace("runpy.", "runpy2."), False),
+                ("no Python", "this is no Python (test_owner.py)\n", False)):
+            with self.subTest(what):
                 Path("tests/wrap.test.py").write_text(text)
                 self.leg({"tests/wrap.test.py": 200}, owner)
                 code, said, ran = self.again({"tests/wrap.test.py": (91, 124)})
@@ -146,9 +153,13 @@ class Slow(unittest.TestCase):
                 self.assertEqual("adds or changes it" in self.call(".", "costs.txt")[1][0], brought)
 
     def test_the_part_of_a_changed_suite_counts_as_changed(self):
-        for name, brought in (("tests/big-part2.test.py", True), ("tests/big-part10.test.py", True), ("tests/big-partial.test.py", False),
-                              ("tests/big-too.test.py", False), ("tests/skills/big-part2.test.py", False)):
+        part = "from _helpers import suite_parts\nif __name__ == '__main__':\n    suite_parts.main(__file__)\n"
+        Path("tests/skills").mkdir()
+        for name, text, brought in (("tests/big-part2.test.py", part, True), ("tests/big-part10.test.py", part, True),
+                                    ("tests/big-part3.test.py", "print('a suite of its own')\n", False),
+                                    ("tests/big-partial.test.py", part, False), ("tests/skills/big-part2.test.py", part, False)):
             with self.subTest(name):
+                Path(name).write_text(text)
                 self.assertEqual(stf.is_changed(name, ["tests/big.test.py"]), brought)
 
     def test_a_round_begins_only_with_time_for_it(self):
@@ -233,18 +244,27 @@ class Workflow(unittest.TestCase):
     def test_the_wrappers_and_parts_there_are_count_with_what_they_run_and_other_suites_do_not(self):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(REPO)
-        for path, runs in (("tests/ag2-sparrow-owner-request.test.py", "packages/ag2-sparrow/tests/test_owner_request.py"),
-                           ("tests/gateway-poll-stall-exit.test.py", "packages/ag2-sparrow/tests/test_poll_stall_exit.py"),
-                           ("tests/room-ops-media.test.py", "skills/agent-room-ops/test_room_ops.py"),
-                           ("tests/unsent-message-part2.test.py", "tests/unsent-message.test.py"),
-                           ("tests/ag2-sparrow-claude-code-connect-part2.test.py", "packages/ag2-sparrow/tests/test_claude_code_connect.py")):
+        for path, target in (("tests/ag2-sparrow-owner-request.test.py", "packages/ag2-sparrow/tests/test_owner_request.py"),
+                             ("tests/unsent-message-part2.test.py", "tests/unsent-message.test.py"),
+                             ("tests/ag2-sparrow-claude-code-connect-part2.test.py", "packages/ag2-sparrow/tests/test_claude_code_connect.py")):
             with self.subTest(path):
-                self.assertTrue(stf.is_changed(path, [runs]) and (REPO / runs).is_file())
+                self.assertTrue(stf.is_changed(path, [target]) and Path(target).is_file())
         for path, borrows in (("tests/claude-task-notifier-submit.test.py", "tests/claude-task-notifier.test.py"),
                               ("tests/hermetic-env-sentinels-hatch-adapter.test.py", "tests/hermetic-env-sentinels.test.py"),
                               ("tests/slow-test-files.test.py", "packages/ag2-sparrow/tests/test_owner_request.py")):
             with self.subTest(path):
                 self.assertFalse(stf.is_changed(path, [borrows]))
+
+    def test_each_listed_file_still_runs_what_the_list_says(self):
+        self.assertEqual(sorted(stf.LISTED), list(stf.LISTED), "in order")
+        for path, target in stf.LISTED.items():
+            with self.subTest(path):
+                self.assertTrue((REPO / path).is_file() and (REPO / target).is_file(), "gone: take it off the list")
+                text = (REPO / path).read_text(encoding="utf-8")
+                self.assertNotIn("runpy.run_path", text, "proven by its text: take it off the list")
+                self.assertRegex(text, rf"{re.escape(Path(target).stem.removesuffix('.test'))}\b")
+                self.assertNotRegex(text, r"(?m)^ *def test", "it has tests of its own")
+                self.assertRegex(text, r"unittest\.main\(\)|suite_parts\.main\(__file__\)|TextTestRunner\(|getattr\(mod, name\)\(\)", "it runs none")
 
     def test_the_step_lists_the_test_files_a_pull_request_adds_or_changes(self):
         start = CI.index("      - name: Which Python test files does the diff touch?\n")

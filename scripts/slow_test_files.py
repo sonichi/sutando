@@ -33,8 +33,18 @@ LANE = ["bash", "scripts/parallel-suite-lane.sh"]
 # As the leg's first run, except for the limit.
 COMMAND = ["env", "SUTANDO_TEST_SUBPROCESS_COVERAGE=1", "PYTHONFAULTHANDLER=1", "timeout", "-k", "5", "-s", "ABRT",
            str(WARN_S + 1), "python3", "-m", "coverage", "run", "--rcfile=.coveragerc"]
-# A longer file is a suite of its own, whatever it borrows from another one.
-WRAPPER_LINES = 60
+# Files that run another test file in a way their text alone doesn't prove: they import or load it, then run its tests.
+LISTED = {
+    "tests/ag2-sparrow-claude-code-connect.test.py": "packages/ag2-sparrow/tests/test_claude_code_connect.py",
+    "tests/ag2-sparrow-codex-local-connect.test.py": "packages/ag2-sparrow/tests/test_codex_local_connect.py",
+    "tests/claude-local-exit-copy-mode.test.py": "packages/ag2-sparrow/tests/test_claude_code_adapter.py",
+    "tests/gateway-poll-stall-exit.test.py": "packages/ag2-sparrow/tests/test_poll_stall_exit.py",
+    "tests/pr-decision-mutations.test.py": "tests/pr-decision-evidence.test.py",
+    "tests/room-history-window-mutations.test.py": "tests/room-history-window.test.py",
+    "tests/room-ops-media.test.py": "skills/agent-room-ops/test_room_ops.py",
+    "tests/room-ops-mention-body.test.py": "skills/agent-room-ops/test_room_ops.py",
+    "tests/room-ops-refusal-skill-tests.test.py": "skills/agent-room-ops/test_room_ops.py",
+}
 
 
 def costs(table: Path) -> dict:
@@ -42,51 +52,62 @@ def costs(table: Path) -> dict:
     return {row[1]: int(row[0]) for row in rows if len(row) == 2 and row[0].isdigit()}
 
 
-def spelled(node, names: dict) -> list:
-    """The text parts of a path expression, left to right: ROOT / "tests" / "test_a.py" is ["tests", "test_a.py"]."""
-    if isinstance(node, ast.Constant):
-        return [node.value] if isinstance(node.value, str) else []
+def place(node, names: dict, here: str) -> "str | None":
+    """The path an expression stands for, from the repository's root: Path(__file__).resolve().parents[1] / "tests" / "a.py".
+    None as soon as a piece of it is anything else."""
     if isinstance(node, ast.Name):
-        return spelled(names[node.id], {k: v for k, v in names.items() if k != node.id}) if node.id in names else []
-    if isinstance(node, ast.BinOp):
-        return spelled(node.left, names) + spelled(node.right, names)
-    if isinstance(node, ast.Call):
-        method = spelled(node.func.value, names) if isinstance(node.func, ast.Attribute) else []
-        return method + [part for arg in node.args for part in spelled(arg, names)]
-    return spelled(node.value, names) if isinstance(node, (ast.Attribute, ast.Subscript)) else []
+        return here if node.id == "__file__" else place(names[node.id], {**names, node.id: ast.Constant(None)}, here) if node.id in names else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+        folder = place(node.left, names, here)
+        return None if folder is None else os.path.normpath(os.path.join(folder, node.right.value))
+    if isinstance(node, ast.Call) and ast.unparse(node.func) in ("Path", "str") and len(node.args) == 1:
+        return place(node.args[0], names, here)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
+        return place(node.func.value, names, here)
+    up = 1 if isinstance(node, ast.Attribute) and node.attr == "parent" else 0
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents" \
+            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
+        node, up = node.value, node.slice.value + 1
+    folder = place(node.value, names, here) if up else None
+    for _ in range(up):
+        folder = None if folder in (None, "", ".") else os.path.dirname(folder)     # None: above the root
+    return folder
+
+
+def at_import(tree) -> list:
+    """The nodes that running the file runs: not the inside of a function, a class or a lambda."""
+    found, todo = [], [tree]
+    while todo:
+        node = todo.pop()
+        found.append(node)
+        todo += [n for n in ast.iter_child_nodes(node)
+                 if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))]
+    return found
 
 
 def runs(path: str) -> set:
-    """The test files that `path` runs instead of tests of its own: a part's suite (tests/_helpers/suite_parts.py), or
-    what a short file without a test of its own gives to run_path or to an import. A mere mention is none."""
-    base = re.sub(r"-part[1-9][0-9]*(?=\.test\.py$)", "", path)
-    if base != path:
-        return {base} | runs(base)
+    """The test files that `path` provably runs: what it gives to runpy.run_path as "__main__", the suite it is a part of
+    (tests/_helpers/suite_parts.py), or what LISTED says. Naming, importing or loading one doesn't show that it runs."""
+    found = {LISTED[path]} if path in LISTED else set()
     try:
-        text = Path(path).read_text(encoding="utf-8")
-        nodes = list(ast.walk(ast.parse(text)))
+        nodes = at_import(ast.parse(Path(path).read_text(encoding="utf-8")))
     except (OSError, ValueError, SyntaxError):
-        return set()
-    if text.count("\n") >= WRAPPER_LINES or any(isinstance(n, ast.FunctionDef) and n.name.startswith("test") for n in nodes):
-        return set()
-    names = {n.targets[0].id: n.value for n in nodes
-             if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)}
-    folders, modules, found = [[]], [], []
+        return found
+    names: dict = {}
     for n in nodes:
-        if isinstance(n, ast.Import):
-            modules += [a.name for a in n.names]
-        elif isinstance(n, ast.ImportFrom):
-            modules.append(n.module or "")
-        elif isinstance(n, ast.Call):
-            called = ast.unparse(n.func)
-            if called.endswith("run_path") and n.args and "'__main__'" in map(ast.unparse, [k.value for k in n.keywords]):
-                found.append(spelled(n.args[0], names))
-            elif called.endswith("spec_from_file_location") and len(n.args) > 1:
-                found.append(spelled(n.args[1], names))
-            elif called == "sys.path.insert" and len(n.args) > 1:
-                folders.append(spelled(n.args[1], names))
-    found += [[*folder, f"{module}.py"] for module in modules for folder in folders]
-    return {os.path.normpath(os.path.join(start, *parts)) for parts in found if parts for start in ("", os.path.dirname(path))}
+        if isinstance(n, ast.Assign):
+            for target in n.targets:
+                if isinstance(target, ast.Name):     # a second value: which one counts isn't shown
+                    names[target.id] = ast.Constant(None) if target.id in names else n.value
+    for call in (n for n in nodes if isinstance(n, ast.Call)):
+        said = ast.unparse(call.func)
+        if said == "runpy.run_path" and len(call.args) == 1 and [ast.unparse(k) for k in call.keywords] == ["run_name='__main__'"]:
+            found.add(place(call.args[0], names, path))
+        elif said == "suite_parts.main" and [ast.unparse(a) for a in call.args] == ["__file__"]:
+            base = re.sub(r"-part[1-9][0-9]*(?=\.test\.py$)", "", path)
+            if base != path:
+                found |= {base} | runs(base)
+    return found - {None}
 
 
 def is_changed(path: str, changed: list) -> bool:
