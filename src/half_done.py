@@ -6,7 +6,7 @@ was cut off (`cut`) or is only under way, and whether a subagent had it (`agent`
 file is named in a tool call or its text is shown to the session, not when the session is only told of it. This file is the only reader and writer; the
 task-watch Mod and the Stop hook (check-pending-tasks.sh) call it.
 
-    half_done.py [--workspace DIR] begin [--agent] <task>...   this session, or a subagent of it, has begun with them
+    half_done.py [--workspace DIR] [--agent] begin <task>...   this session, or a subagent of it, has begun with them
     half_done.py [--workspace DIR] cut [<task>...]   an error or a person's Stop ended the turn: these, or all it had under way
     half_done.py [--workspace DIR] end [<task>...]   it ended by itself: these, or all it had under way; a cut stays until the task
                                                      is closed, and so does what a subagent had or goes on with (task_delegation)
@@ -134,6 +134,7 @@ def which(workspace: Path, names, by: str) -> list:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # Before the word: older Pythons (3.9 up to early 3.12s) take no option between it and the names.
     ap.add_argument("--workspace")
     ap.add_argument("do", choices=("begin", "cut", "end", "started", "which", "line"))
     ap.add_argument("tasks", nargs="*")

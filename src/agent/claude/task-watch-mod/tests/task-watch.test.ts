@@ -141,7 +141,7 @@ function setup(opts: { held?: string[]; rejectSubmits?: number; rejectReason?: s
         return outcomes.length ? outcomes.shift()! : 'rc=0\n'
       }
       if (argv[1] === '/repo/src/half_done.py') {       // as src/half_done.py keeps it, for one session after the other
-        const what = argv[4]
+        const what = argv.slice(4).find((a) => a !== '--agent')
         const of = argv.includes('--') ? argv.slice(argv.indexOf('--') + 1) : []
         if (opts.keeperFails === true || opts.keeperFails && argv[4] === 'started' && opts.keeperFails-- > 0) return null
         const kept = opts.kept ?? new Map<string, boolean>()
@@ -1156,6 +1156,9 @@ test('only a task the turn has begun with counts as half done, not the others it
       void h.w.flush()
     }
     await h.clock.advance(1_000)
+    if (how === 'a subagent reads it') {    // the option before the word, or an older Python refuses it
+      expect(h.runs.filter((r) => r.includes('--agent')).map((r) => r.slice(2))).toEqual([['--workspace', '/ws', '--agent', 'begin', '--', 'task-3.txt']])
+    }
     expect([how, end, [...kept.keys()]]).toEqual([how, end, how === 'nothing' ? [] : ['task-3.txt']])
     h.w.end('exit')
     const next = setup({ silent: true, kept })
