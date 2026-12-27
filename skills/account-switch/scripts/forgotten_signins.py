@@ -41,17 +41,17 @@ import time
 from pathlib import Path
 from typing import Optional
 
-UNREAD = "my list of removed accounts ({file}) could not be read"
+UNREAD = "my list of removed accounts ({file}) could not be read; please don't delete it"
 NOT_REMOVED = ("I can't read my record of the accounts you removed before ({file} in my workspace), so I didn't "
                "remove this one: writing a new record could bring those accounts back. Please don't delete "
                "that file: it is my only record of what you removed. It is still saved.")
 WHO_UNREAD = (" I couldn't read my note of whose the removed accounts were ({who} in my workspace), so I can't bring "
-              "over the desktop app's sign-ins until that file is repaired. {file} is fine: please leave it, it is my "
+              "over the desktop app's sign-ins until that file is repaired. Please don't delete it. {file} is fine: please leave it, it is my "
               "record of what you removed.")
 LIST_BROKEN = ("I can't read my list of the accounts you removed ({file} in my workspace). Until that file is repaired I "
                "can't remove an account or bring over the desktop app's sign-ins. Please don't delete it.")
 WHO_BROKEN = ("I can't read my note of whose the removed accounts were ({who} in my workspace). Until that file is "
-              "repaired I can't bring over new sign-ins from the desktop app.")
+              "repaired I can't bring over new sign-ins from the desktop app. Please don't delete it.")
 _KEY_RE = re.compile(r"[0-9a-f]{16}")
 
 

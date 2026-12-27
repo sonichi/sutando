@@ -275,6 +275,17 @@ class CardLine(suite.SelfRunBase):
         self.assertNotIn("I can't read my", self.fake.cards()[-1]["text"])
         self.assertTrue(self.line(), "repaired: the copy gets its line")
 
+    def test_every_message_that_names_one_of_the_two_files_asks_to_keep_it(self):
+        record = gone.path_of(self.ws, "claude")
+        said = [gone.unread(record), gone.unread(gone.who_path(record)), gone.not_removed(record), gone.who_unread(record)]
+        gone.who_path(record).write_text("{broken")
+        said.append(gone.card_words(self.ws, "claude"))
+        record.write_text("{broken")
+        said.append(gone.card_words(self.ws, "claude"))
+        for words in said:
+            self.assertRegex(words, r"state/claude-signins-forgotten(-who)?\.json")
+            self.assertRegex(words, r"(?i)please don't\s+delete (it|that file)")
+
     def test_a_card_that_was_not_posted_does_not_count_as_shown(self):
         send = self.fake.execute
         with mock.patch.object(self.fake, "execute", side_effect=OSError("cut off")):

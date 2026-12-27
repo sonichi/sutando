@@ -141,6 +141,7 @@ record), a short hash each of the removed account's id, organisation id and emai
 sign-ins that the saved list held (at most eight, the same hashes); it names no account. Saving the account again
 takes all of it off. When only this file cannot be read, `forget` still removes the account and names this file as
 the one to repair, each account card of the core names it too, and `import-desktop` holds back what it cannot tell.
+Never delete it either: every earlier removal would then count as one recorded without parts (the last points here).
 A copy that holds one of those sign-ins is the removed account, whatever it names, and the profile is not asked.
 Otherwise `import-desktop` compares a copy by the parts when its key is not a removed whole account:
 
