@@ -408,7 +408,7 @@ class HitlManager:
             patch(req)
             self.store.save(req)
 
-    def note_held(self, req_id: str, finding: str = "", check: int = 0, late: bool = False) -> Optional[HumanRequirement]:
+    def note_held(self, req_id: str, finding: str = "", code: str = "", late: bool = False) -> Optional[HumanRequirement]:
         """Put on a card with a held-back tap what the agent found, or that nobody checked, as a
         new revision, so a tap made before the note is stale. None when the card no longer waits on it,
         or when the finding is for an earlier check than that of the newest words."""
@@ -416,7 +416,7 @@ class HitlManager:
             req = self.store.load(req_id)
             if req is None or req.status != STATUS_PENDING or not held.state(req):
                 return None
-            if check != held.state(req).get("check") if finding else held.state(req).get("finding"):
+            if code != held.state(req).get("code") if finding else held.state(req).get("finding"):
                 return None
             req.reopen()
             held.note(req, finding, late)

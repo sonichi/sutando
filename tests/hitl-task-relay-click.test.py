@@ -705,6 +705,27 @@ class TaskRelayClickTests(unittest.TestCase):
                          "Still checking your words. “No” is open.", "the owner reads why, not that the card had moved")
         self.assertEqual(self.mgr.get(req.id).status, "pending")
 
+    def test_twelve_long_sets_of_words_are_in_the_task_file_whole(self):
+        req = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="Do you want to proceed?", title="Agent needs your confirmation",
+            guard=f"tui:{os.urandom(4).hex()}", device={"id": f"{self.SEAT_SESSION}-{os.urandom(3).hex()}"},
+            actions=[Action(id="deny", kind="reject_once", label="No"), Action(id="allow", kind="allow_once", label="Yes")],
+            subject={"session": self.SEAT_SESSION, "source": "tui", "option_for_action": {"deny": 1, "allow": 0}}))
+        self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
+        sets = [f"set {n}: “é” " + "only  if it stays; " * 110 for n in range(1, 13)]
+        sets = [s[:1990] + f"end {n:02d}" for n, s in enumerate(sets, 1)]
+        for n, words in enumerate(sets):
+            now = self.mgr.get(req.id)
+            tap = self._task(task="Yes", source_message_id=f"$set{n}", hitl_action={
+                "hitl_id": req.id, "expected_revision": now.revision, "action_id": "allow", "guard": req.guard,
+                "answer": words})
+            self.assertTrue(rgb._take_served_task(tap, set(), []))
+        data = next((TMP / "tasks").glob(f"*{tap['id']}*.txt")).read_bytes()
+        whole = " ".join(f"{n} of 12: “{w}”" for n, w in enumerate(sets, 1))
+        self.assertIn(b"one card. " + whole.encode() + b" [The owner typed set 12 of 12", data)
+        code = self.mgr.get(req.id).subject["held"]["code"]
+        self.assertIn(f"Code for the finding: {code}\n".encode(), data + b"\n")
+
     def test_words_survive_a_stop_between_the_tap_and_its_task(self):
         """A typed `<label>: <words>` reply names no revision, so a second serve would press the button again."""
         req = self._session_card()

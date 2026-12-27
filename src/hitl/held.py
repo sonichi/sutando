@@ -9,9 +9,10 @@ words goes ahead. Everything here is in the card's stored record, so a restart c
 from __future__ import annotations
 
 import re
+import secrets
 from typing import Any, Dict
 
-KEY = "held"      # on a requirement's subject: {taps: {event id: {words, check}}, check, answered, label, at, finding, ...}
+KEY = "held"   # on a requirement's subject: {taps: {event id: {words, check, code}}, check, code, answered, label, at, ...}
 TAPS_KEPT = 8
 FINDING_MAX = 600
 UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
@@ -81,20 +82,21 @@ def take(req: Any, event_id: str, words: str, action_id: str, now: float) -> Non
     _own_labels(req)
     label = next(a.label for a in req.actions if a.id == action_id)
     was = state(req)
-    check = int(was.get("check") or 0) + 1
+    check, code = int(was.get("check") or 0) + 1, secrets.token_hex(4)
     answered = was.get("answered") or 0
-    taps = {**(was.get("taps") or {}), event_id: {"words": words, "check": check}}
+    taps = {**(was.get("taps") or {}), event_id: {"words": words, "check": check, "code": code}}
     spent = [e for e, t in taps.items() if t["check"] <= answered][:-TAPS_KEPT]
-    req.subject = {**(req.subject or {}), KEY: {"taps": {e: t for e, t in taps.items() if e not in spent}, "check": check,
+    req.subject = {**(req.subject or {}), KEY: {"taps": {e: t for e, t in taps.items() if e not in spent}, "check": check, "code": code,
                                                 "answered": answered, "label": label, "at": now}}
 
 
 def asked(req: Any, event_id: str) -> tuple:
-    """(the number of the check this tap's words began, earlier words on the card still without an answer)."""
+    """(the code of the check this tap's words began, earlier words on the card still without an answer)."""
     held = state(req)
     taps = held.get("taps") or {}
-    check = (taps.get(event_id) or {}).get("check") or 0
-    return check, [t["words"] for t in taps.values() if (held.get("answered") or 0) < t["check"] < check]
+    tap = taps.get(event_id) or {"check": 0, "code": ""}
+    check = tap["check"]
+    return tap["code"], [t["words"] for t in taps.values() if (held.get("answered") or 0) < t["check"] < check]
 
 
 def unread(req: Any, now: float) -> bool:

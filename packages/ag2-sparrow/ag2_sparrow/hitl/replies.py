@@ -95,7 +95,7 @@ def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     return typed_words(req, reply)
 
 
-def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool, check: int = 0,
+def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool, code: str = "",
                   earlier: tuple = ()) -> str:
     """The owner's words as the message an agent reads, naming the card, the button and the session it is about."""
     subject = req.subject or {}
@@ -103,20 +103,27 @@ def words_message(req: HumanRequirement, action_id: str, words: str, applied: bo
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
     taken = next((a.label for a in req.actions if a.id == req.chosen_action), "")
-    also = " These were typed on it before and have no answer yet, so check them too: %s." % "; ".join(
-        f'"{w}"' for w in earlier) if earlier else ""
+    n = len(earlier) + 1
+    said = words if n == 1 else f"{n} sets of words from the owner, typed one after the other on one card. " + " ".join(
+        f"{i} of {n}: “{w}”" for i, w in enumerate((*earlier, words), 1))
+    which = f"set {n} of {n}, the last," if n > 1 else "this"
+    whole = f"all {n} sets" if n > 1 else "all of the words"
     ran = ("Because of these words that button was not pressed: nothing went ahead, and the owner decides, not you. "
-           f"Check what the words ask.{also} Then put what you found on the card, in one or two plain sentences, with "
-           f"`python3 scripts/card-finding.py {req.id} {check}` and the sentences on stdin, and answer here in one line. "
-           "If that command fails, say here what you found." if check else
+           f"Check what {whole} ask. Then put what you found on the card, in plain sentences, with "
+           f"`python3 scripts/card-finding.py {req.id} <code>` and the sentences on stdin, and answer here in one line. "
+           "The code comes after the closing bracket below; if you can't see one, the message was cut off: read the "
+           f"rest first. The finding must cover {whole}. If it doesn't fit in {held_taps.FINDING_MAX} characters, put the "
+           "main point on the card and the rest here. If you can't cover them, put no finding on the card and ask the "
+           "owner here to say it again more briefly. If the command fails, say here what you found." if code else
            "That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
            f'The owner had already chosen "{taken}" on it, so these words came too late and that '
            "button did nothing." if taken and subject.get("session") else
            "The card had changed by then, so that button did nothing." if subject.get("session") else
            "The card had already been answered, closed or changed, so this tap did nothing more.")
     about = f" about {seat or 'the core'}, tmux session {subject['session']}" if subject.get("session") else ""
-    return (f'{words} [The owner typed this with {button} on the card "{req.title}" ({req.id}){about}. {ran} '
-            "Act on the words above as the owner's message, and answer them.]")
+    return (f'{said} [The owner typed {which} with {button} on the card "{req.title}" ({req.id}){about}. {ran} '
+            "Act on the words above as the owner's message, and answer them.]"
+            + (f" Code for the finding: {code}" if code else ""))
 
 
 def write_driver_action(workspace: Path, req: HumanRequirement, action: Action) -> Path:
@@ -332,8 +339,8 @@ class HitlReplyHandler:
             except (StaleRequirementError, MalformedActionError):
                 return False
         self.last_outcome = "held"
-        check, earlier = held_taps.asked(self._manager.get(card.id) or card, reply.event_id)
-        self.last_words = words_message(card, reply.action_id, words, applied=False, check=check, earlier=tuple(earlier))
+        code, earlier = held_taps.asked(self._manager.get(card.id) or card, reply.event_id)
+        self.last_words = words_message(card, reply.action_id, words, applied=False, code=code, earlier=tuple(earlier))
         self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} held back, words came with it"
                   + (" (redelivered)" if again else ""))
         return True
