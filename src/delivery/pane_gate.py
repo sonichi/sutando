@@ -67,7 +67,7 @@ from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as 
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
-                               signed_in_since)
+                               login_result_in, signed_in_since)
 
 REPO = _SRC.parent
 SEND_LINE = REPO / "scripts" / "tmux-send-line.sh"
@@ -673,7 +673,8 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
     """A quota-only banner is a line from before the reset, scrollback, not a hold, when
     the seat shows it is not held: a turn is in flight above the composer, the CLI signed in
     again after the limit (signed_in_after_limit), the newest turn
-    finished since `baseline` (limit_baseline of the first capture showing the banner) ran,
+    finished since `baseline` (limit_baseline of the first capture showing the banner) ran
+    and no refusal stands below it that a sign-in has not answered,
     or a FRESH proxy record says accepted for a seat ROUTED through that proxy. A newest
     turn that was refused holds whatever the record says. Anything else keeps the hold --
     another abnormal family, no newer turn, an unrouted or unobserved seat, or a record
@@ -690,7 +691,7 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
     if capture is not None and baseline is not None:
         new = [ran for key, ran in _turns(capture) if key not in baseline.seen]
         if new:
-            return new[-1]
+            return new[-1] and not _refusal_stands(capture)
     try:
         ws = workspace if workspace is not None else resolve_workspace()
         return provider_allows_now(ws, socket, session, probe=probe)
@@ -698,13 +699,29 @@ def limit_is_stale(abn, workspace, socket, session, probe=False, capture=None, b
         return False
 
 
-def _refused_since_last_turn(capture: str) -> bool:
-    """A refusal stands below the last completed turn: the turn that hit it shows no finished row."""
-    refused = False
+def _rows_below_refusal(capture: str) -> Optional[List[str]]:
+    """The rows under a refusal below the last completed turn, None without one: the turn
+    that hit it shows no finished row."""
+    below = None
     for ln in capture.splitlines()[:-len(_below_composer(capture)) or None]:
         plain = _SGR.sub("", ln)
-        refused = not TURN_DONE.match(plain) and (refused or refusal_line(plain.strip()))
-    return refused
+        if TURN_DONE.match(plain):
+            below = None
+        elif refusal_line(plain.strip()):
+            below = []
+        elif below is not None:
+            below.append(plain)
+    return below
+
+
+def _refused_since_last_turn(capture: str) -> bool:
+    return _rows_below_refusal(capture) is not None
+
+
+def _refusal_stands(capture: str) -> bool:
+    """Such a refusal, and no sign-in under it: a new login answers it."""
+    below = _rows_below_refusal(capture)
+    return below is not None and not login_result_in("\n".join(below))
 
 
 def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True, now=None):

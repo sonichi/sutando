@@ -2282,6 +2282,29 @@ class TestStaleLimitBanner(unittest.TestCase):
             # Its rows gone too, the banner stands until a turn runs again.
             self.assertFalse(_mod.limit_step(self._TAIL, baseline, "/nonexistent-ws")[0], done)
 
+    def test_a_refusal_with_no_finished_row_below_the_finished_turn_is_blocked(self):
+        """The finished turn is still on screen; the refused one below it never shows a row."""
+        above, refusal = _EARLIER_TURN + _LATER_TURN, "❯ task-b\n  ⎿  You've hit your usage limit\n"
+        blocked, ready = ("blocked-human", "usage-limit"), ("idle-ready", None)
+        for below, want in ((refusal, blocked),
+                            (refusal + "❯ /login\n  ⎿  Login successful\n", ready),
+                            (refusal + "❯ task-c\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n", ready)):
+            panes = [_LIVE_BEFORE, _LIVE_PANE] + [above + below + self._TAIL] * 40
+            self.assertEqual(self._polls(panes)[2:], [want] * 40, below)
+        for quoted in ("❯ check the auth log\n⏺ Bash(tail -1 auth.log)\n  ⎿  Login successful\n",
+                       "❯ the worker printed:\n  ⎿  Login successful\n", "❯ /show-log\n  ⎿  Login successful\n",
+                       "● The CLI printed this line:\n  ⎿  Login successful\n", "  ⎿  Login successful\n"):
+            pane = above + refusal + quoted + self._TAIL
+            self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, pane])[-1], blocked, quoted)
+
+    def test_a_refusal_that_stood_when_the_banner_showed_yields_to_an_accepted_record(self):
+        pane = _EARLIER_TURN + "❯ task-b\n  ⎿  You've hit your usage limit\n" + self._TAIL
+        gate = sys.modules[_mod.limit_step.__module__]
+        for accepted in (True, False):
+            with unittest.mock.patch.object(gate, "provider_allows_now", return_value=accepted):
+                _, baseline = _mod.limit_step(pane, None, "/nonexistent-ws")
+                self.assertEqual(_mod.limit_step(pane, baseline, "/nonexistent-ws")[0], accepted)
+
     def test_a_new_banner_after_the_finished_turn_scrolled_away_is_blocked(self):
         self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE, self._JUST_STARTED,
                                       self._TAIL.replace("Oct 13", "Oct 20")])[-1],
