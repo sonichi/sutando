@@ -2,7 +2,7 @@
 // Run: npx tsx --test --test-force-exit tests/voice-later-words.test.ts
 import { describe, it, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -117,5 +117,33 @@ describe('what was removed once', () => {
 		const at = join(import.meta.dirname ?? '.', '..');
 		assert.ok(/conversationLogStore\.drain\(\)\.then\(\(\) => forgetRemoved\(goesOn\)\)/.test(readFileSync(join(at, 'src/voice-agent.ts'), 'utf-8')));
 		assert.ok(/\.finally\(\(\) => \{ if \(!activeCalls\.size\) forgetRemoved\(\); \}\)/.test(readFileSync(join(at, 'skills/phone-conversation/scripts/conversation-server.ts'), 'utf-8')));
+	});
+});
+
+describe('a request the model words itself', () => {
+	it('is clean in the task file, the log and the state, when the command came in one turn and the rest in the next', async () => {
+		const bridge = await import('../src/task-bridge.js');
+		const { RelayAgent } = await import('../src/relay-agent.js');
+		forgetRemoved();
+		const items = [user('vault set TEST_KEY'), agent('Which value?'), user('zq81-Tw4x')];
+		bridge.setVoiceTurnsProvider(() => ({ items }));
+		const relay = new RelayAgent({ submit: bridge.submitWorkTask, captureOrigin: bridge.captureWorkOrigin, store: bridge.voiceTaskStore });
+		const lines: string[] = [];
+		const real = { log: console.log, error: console.error };
+		console.log = console.error = (...said: unknown[]) => { lines.push(said.join(' ')); };
+		const stop = new AbortController();
+		try {
+			const call = relay.invoke('', { task: 'Store zq81-Tw4x as TEST_KEY' }, stop.signal);
+			for (let n = 0; n < 100 && !readdirSync(join(TMP, 'tasks')).length; n++) await new Promise((r) => setTimeout(r, 50));
+			await new Promise((r) => setTimeout(r, 100));
+			stop.abort();
+			await call;
+		} finally { Object.assign(console, real); bridge.setVoiceTurnsProvider(null); }
+		const files = readdirSync(TMP, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => join(f.parentPath, f.name));
+		assert.equal(files.filter((f) => f.startsWith(join(TMP, 'tasks'))).length, 1);
+		assert.ok(files.some((f) => f.startsWith(join(TMP, 'state'))), files.join('\n'));
+		for (const file of files) assert.ok(!readFileSync(file).includes('zq81'), file);
+		assert.match(lines.join('\n'), /Task task-\d+.*Store \[vault: removed/);
+		assert.doesNotMatch(lines.join('\n') + JSON.stringify(bridge.voiceTaskStore.list()), /zq81/);
 	});
 });
