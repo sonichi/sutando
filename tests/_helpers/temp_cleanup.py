@@ -67,10 +67,19 @@ def folder_without(mark: str, prefix: str) -> str:
     program prints. tempfile draws its names, this process's own folder's too, from letters that can spell it."""
     if not mark.isalnum() or mark.isdigit() or mark in prefix:
         raise ValueError(f"{mark!r}: a mark needs a letter that {prefix!r} and digits do not make")
-    parent = tempfile.gettempdir()
-    path = os.path.join("/tmp" if mark in parent else parent, f"{prefix}{uuid.uuid4().int % 10 ** 12:012}")
-    os.mkdir(path, 0o700)
-    return _keep_track(path)
+    tried = []
+    for parent in dict.fromkeys((tempfile.gettempdir(), "/tmp", CALLER_TEMP, "/var/tmp")):
+        path = os.path.join(parent, f"{prefix}{uuid.uuid4().int % 10 ** 12:012}")
+        if mark in path:
+            tried.append(f"{parent}: its path holds {mark!r}")
+            continue
+        try:
+            os.mkdir(path, 0o700)
+        except OSError as e:    # missing, or a sandbox that allows only its own temp folder
+            tried.append(f"{parent}: {e.strerror}")
+            continue
+        return _keep_track(path)
+    raise RuntimeError(f"no temp folder whose path is free of {mark!r}: set TMPDIR to one. Tried " + "; ".join(tried))
 
 
 def _new_root(mkdtemp) -> str:

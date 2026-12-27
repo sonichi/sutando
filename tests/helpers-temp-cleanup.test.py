@@ -111,6 +111,40 @@ class TempCleanup(unittest.TestCase):
             with self.assertRaises(ValueError):
                 temp_cleanup.folder_without(mark, "box-")
 
+    def without(self, mkdir: str, temp: str = "", say: str = "print(d)") -> "tuple[int, str, str]":
+        """`folder_without('zq', …)` in a process whose own folder spells the mark and whose os.mkdir runs `mkdir` first."""
+        with tempfile.TemporaryDirectory(dir=SHORT) as d:
+            home = os.path.join(d, temp) if temp else d
+            os.makedirs(home, exist_ok=True)
+            source = (f"import errno, os, sys, tempfile\nd = {d!r}\n"
+                      "tempfile._RandomNameSequence.__next__ = lambda self: 'ab_zq_ab'\n"
+                      f"sys.path.insert(0, {str(TESTS)!r})\nimport _helpers\n"
+                      "from _helpers.temp_cleanup import folder_without\nassert 'zq' in tempfile.gettempdir()\nreal = os.mkdir\n"
+                      f"def mkdir(path, *a, **k):\n    top = os.path.dirname(path)\n{mkdir}\n    return real(path, *a, **k)\n"
+                      f"os.mkdir = mkdir\nd = folder_without('zq', 'box-')\nassert os.path.isdir(d) and 'zq' not in d, d\n{say}")
+            r = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=60,
+                               env={**os.environ, "TMPDIR": home, "TEMP": home, "TMP": home})
+            return r.returncode, r.stdout.strip().replace(d, "D"), r.stderr.strip().replace(d, "D")
+
+    @unittest.skipUnless(SHORT, "needs /tmp")
+    def test_without_a_usable_tmp_the_folder_is_made_where_the_caller_keeps_its_own(self):
+        for why, error in (("missing", "FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)"),
+                           ("read-only", "OSError(errno.EROFS, os.strerror(errno.EROFS), path)"),
+                           ("not allowed", "PermissionError(errno.EPERM, os.strerror(errno.EPERM), path)")):
+            with self.subTest(why):
+                code, out, err = self.without(f"    if top == '/tmp': raise {error}")
+                self.assertEqual((code, err), (0, ""))
+                self.assertRegex(out, r"^D/box-\d{12}$")
+
+    @unittest.skipUnless(SHORT, "needs /tmp")
+    def test_with_no_folder_free_of_the_mark_it_says_so_and_what_it_tried(self):
+        code, _, err = self.without("    if top in ('/tmp', '/var/tmp'): raise OSError(errno.EROFS, os.strerror(errno.EROFS), path)",
+                                    temp="a_zq_b")
+        last = err.splitlines()[-1]
+        self.assertEqual(code, 1)
+        self.assertIn("RuntimeError: no temp folder whose path is free of 'zq': set TMPDIR to one. Tried ", last)
+        self.assertIn("/tmp: Read-only file system; D/a_zq_b: its path holds 'zq'; /var/tmp: Read-only file system", last)
+
     def test_they_can_be_kept_for_a_look(self):
         self.assertEqual(len(self.left("tempfile.mkdtemp()", SUTANDO_TEST_KEEP_TEMP="1")), 1)
 
