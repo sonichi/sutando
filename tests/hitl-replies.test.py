@@ -683,7 +683,8 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         before = self.req.revision
         self._tap(answer="if safe")
         self.assertGreater(self.mgr.get(self.req.id).revision, before, "the card is sent again")
-        self.assertEqual(self._shown().count("Not run yet. Your words are being checked first,"), 2)
+        self.assertEqual(self._shown().count("Not run yet, checking your words: "), 2)
+        self.assertEqual(self._shown().count("Your words are being checked first,"), 2)
         self.assertNotIn("To run it", self._shown(), "no second Yes is asked for before the finding")
         self.assertEqual(self._shown().count("the answer will appear here. “No” is open."), 2)
         self._tap(answer="and only once", eid="$t2")
@@ -691,6 +692,72 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._finding("It is safe.")
         self.assertEqual(self._tap(eid="$t3"), "applied")
         self.assertNotIn("Not run yet", self._shown())
+
+    def _wire(self):
+        return HitlManager(self.mgr.store).get(self.req.id).to_wire()
+
+    def _above_the_buttons(self):
+        """What the web client shows without opening Details: the first line, and each listed button's effect."""
+        wire = self._wire()
+        listed = {a["id"] for a in wire["actions"]}
+        effects = [v for k, v in wire.get("subject", {}).get("effects", {}).items() if k in listed]
+        self.assertTrue(all(len(v.encode("utf-16-le")) // 2 <= 200 for v in effects), effects)
+        return wire["message"].split("\n")[0], effects
+
+    def test_where_the_words_stand_shows_above_the_buttons_at_every_stage(self):
+        line, effects = self._above_the_buttons()
+        self.assertEqual((line, effects), (self.req.message, []))
+        self._tap(answer="if safe")
+        checking = ["Your words are being checked first, and the answer will appear here. “No” is open."]
+        self.assertEqual(self._above_the_buttons(), (f"Not run yet, checking your words: {self.req.message}", checking))
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual(self._above_the_buttons(), (f"Not run yet, nobody checked your words: {self.req.message}",
+                                                     ["Nobody checked your words. Nothing was run."]))
+        for finding in ("x" * 186, "🙂" * 93):
+            self.assertEqual(self._finding(finding), 0)
+            self.assertEqual(self._above_the_buttons(), (f"Not run yet, words checked: {self.req.message}",
+                                                         [f"What I found: {finding}"]))
+            self.assertEqual(self._finding(finding + "x"), 2, "a finding that would be cut is refused")
+        self._tap(eid="$t2")
+        self.assertEqual(self._above_the_buttons(), (self.req.message, []))
+
+    def test_a_long_no_label_never_makes_the_line_above_the_buttons_disappear(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        next(a for a in card.actions if a.id == "deny").label = "No, " + "🙂" * 80
+        self.assertLess(len(held.line(card)), 200, "short in characters, too long as the clients count")
+        self.assertIn(held.units(held.effects(card)["allow"]), (199, 200))
+        self.assertTrue(held.effects(card)["allow"].endswith("🙂…"))
+
+    def test_the_standing_goes_before_the_question_and_leaves_a_command_block_whole(self):
+        from hitl import held
+        self._tap(answer="if safe")
+        card = self.mgr.get(self.req.id)
+        block = "```\nrm -rf ./build\n```"
+        for message, first in (
+                ("Go on?", "Not run yet, checking your words: Go on?"),
+                ("Mars (tmux session s-1)\n\nGo on?", "Mars (tmux session s-1)\n\nNot run yet, checking your words: Go on?"),
+                ("Heads up:\nGo on?", "Heads up:\nNot run yet, checking your words: Go on?"),
+                (f"{block}\n\nGo on?", f"Not run yet, checking your words: Go on?\n\n{block}"),
+                (block, f"Not run yet, checking your words.\n\n{block}"),
+                (f"Mars (tmux session s-1)\n\n{block}\n\nGo on?",
+                 f"Mars (tmux session s-1)\n\nNot run yet, checking your words: Go on?\n\n{block}")):
+            with self.subTest(message):
+                card.message = message
+                self.assertTrue(held.shown(card).startswith(first + "\n"), held.shown(card))
+
+    def test_a_yes_from_an_old_card_is_not_held_and_a_late_note_never_replaces_a_finding(self):
+        shown = self.req.revision
+        self._tap(answer="if safe")
+        now = self.mgr.get(self.req.id).revision
+        self.assertEqual(self._tap(answer="and only once", eid="$old", revision=shown), "rejected")
+        card = self.mgr.get(self.req.id)
+        self.assertEqual((card.revision, list(card.subject["held"]["taps"])), (now, ["$t1"]))
+        self._finding("It is safe.")
+        self.assertIsNone(self.mgr.note_held(self.req.id, late=True))
+        self.assertIn("What I found: It is safe.", self._shown())
+        self.assertEqual(self._labels(), ["No", "Yes"])
 
     def test_a_plain_yes_is_refused_until_the_words_are_answered_and_a_no_is_not(self):
         self._tap(answer="if safe")
@@ -881,6 +948,9 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap(answer="if safe")
         self.assertEqual(self.monitor.resolve_escalations(self.mgr, "s"), [self.req.id])
         self.assertEqual(self._shown().count("Closed without a second “Yes”."), 2)
+        self.assertEqual(self._wire()["outcome"], {
+            "state": "closed", "text": "Closed without a second “Yes”. The one you typed words with was never "
+                                       "pressed, so Sutando did not run this for you."})
         self.assertNotIn("Sutando has continued its work", self._shown())
 
     def test_a_card_answered_or_never_held_closes_as_before(self):
@@ -888,6 +958,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap("deny", eid="$t2")
         self.monitor.resolve_escalations(self.mgr, "s")
         self.assertNotIn("Closed without", self._shown())
+        self.assertNotIn("Closed without", str(self._wire().get("outcome")))
         self.assertIn("Resolved", self._shown())
 
     def test_a_yes_alone_presses_it_also_after_a_held_one(self):
@@ -910,6 +981,23 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         first, revision = self.h.last_words, self.mgr.get(self.req.id).revision
         self.assertEqual(self._tap(answer="if safe"), "held")
         self.assertEqual((self.h.last_words, self.mgr.get(self.req.id).revision), (first, revision))
+
+    def test_a_held_tap_served_again_owes_no_words_once_they_have_a_finding(self):
+        self._tap(answer="if safe")
+        self.assertIsNotNone(self.mgr.note_held(self.req.id, "It is safe.", self.mgr.get(self.req.id).subject["held"]["code"]))
+        revision = self.mgr.get(self.req.id).revision
+        self.assertEqual((self._tap(answer="if safe"), self.h.last_words or ""), ("held", ""))
+        self.assertEqual(self.mgr.get(self.req.id).revision, revision)
+        # Newer words without a finding are still owed; the answered ones are not, also once a Yes ran.
+        self._tap(answer="and only once", eid="$t2")
+        self._tap(answer="and only once", eid="$t2")
+        self.assertTrue(self.h.last_words.startswith("and only once ["))
+        self._tap(answer="if safe")
+        self.assertFalse(self.h.last_words)
+        self.mgr.note_held(self.req.id, "Once.", self.mgr.get(self.req.id).subject["held"]["code"])
+        self.assertEqual(self._tap(eid="$t3"), "applied")
+        for eid, words in (("$t1", "if safe"), ("$t2", "and only once")):
+            self.assertEqual((self._tap(answer=words, eid=eid), self.h.last_words or ""), ("held", ""), eid)
 
     def test_a_yes_from_before_the_words_does_not_go_through_afterwards(self):
         shown = self.req.revision
@@ -1031,7 +1119,7 @@ class WordsWithAYesOnADesktopCard(unittest.TestCase):
                 card = self._card()
                 self.assertEqual(self._tap(card, action, "if safe"), ("held", False))
                 self.assertTrue(self.h.last_words.startswith("if safe ["), "a held tap's words go to an agent")
-                self.assertIn("Not run yet.", self.mgr.get(card.id).to_wire()["message"])
+                self.assertIn("Not run yet, checking your words: Run it?", self.mgr.get(card.id).to_wire()["message"])
                 self.assertEqual(self._tap(card, action, eid="$t2"), ("rejected", False), "not answered yet")
                 self.mgr.note_held(card.id, "It is safe.", self.mgr.get(card.id).subject["held"]["code"])
                 self.assertEqual(self._tap(card, action, eid="$t3"), ("applied", True), "a Yes alone goes ahead")

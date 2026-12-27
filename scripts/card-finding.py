@@ -25,8 +25,8 @@ def main(argv, text, roots=None) -> int:
     if len(argv) != 2 or not HitlStore.valid_id(argv[0]) or not argv[1].strip() or not finding:
         print("usage: printf '%s' \"<finding>\" | card-finding.py <hitl id> <code>", file=sys.stderr)
         return 2
-    if len(finding) > held.FINDING_MAX:
-        print(f"too long: {len(finding)} characters, at most {held.FINDING_MAX}", file=sys.stderr)
+    if held.units(finding) > held.FINDING_MAX:
+        print(f"too long: {held.units(finding)} characters, at most {held.FINDING_MAX}", file=sys.stderr)
         return 2
     for root in roots if roots is not None else store_roots():
         if root.is_dir() and HitlManager(HitlStore(root)).note_held(argv[0], finding, argv[1]):

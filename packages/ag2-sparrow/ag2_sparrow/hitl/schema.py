@@ -179,8 +179,7 @@ class HumanRequirement:
 
     def shown_message(self) -> str:
         """The message a reader sees, with where a held-back tap stands (hitl.held)."""
-        line = held.line(self)
-        return f"{self.message}\n\n{line}" if line else self.message
+        return held.shown(self)
 
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
@@ -205,7 +204,11 @@ class HumanRequirement:
         `failed` when a driver gave it up, with the driver's own words (`subject.driver_note`, never
         `answer`, which holds what the human submitted); `closed` when a driver sent the answer
         (`subject.driven_at`) and the card closed with no such evidence, which is never read as success.
-        None for a card nobody answered, and for a closed card no driver handled: its status says it."""
+        None for a card nobody answered, and for a closed card no driver handled: its status says it.
+        A card whose Yes was held back (hitl.held) says that it closed without one."""
+        unpressed = held.closed(self)
+        if unpressed:
+            return dict(state="closed", text=unpressed)
         if not self.chosen_action or self.decided_by == "policy":
             return None
         subject = self.subject or {}
@@ -247,6 +250,9 @@ class HumanRequirement:
                                      and 0 <= at <= WIRE_INT_MAX else {})}
         if (self.subject or {}).get("superseded") is True:
             subject["superseded"] = True  # closed for a fresh card: a done receipt here is not success
+        effects = held.effects(self)
+        if effects:
+            subject["effects"] = effects
         if subject:
             wire["subject"] = subject
         outcome = self.wire_outcome()

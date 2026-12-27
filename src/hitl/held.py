@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import re
 import secrets
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 KEY = "held"   # on a requirement's subject: {taps: {event id: {words, check, code}}, check, code, answered, label, at, ...}
 TAPS_KEPT = 8
-FINDING_MAX = 600
+CLIENT_LINE_MAX = 200        # UTF-16 units: the clients drop a longer effect line and cut a longer outcome
+FOUND = "What I found: "
+FINDING_MAX = CLIENT_LINE_MAX - len(FOUND)      # the whole finding shows with the buttons
 UNREAD_AFTER_S = 600.0       # no finding for this long: the card says nobody has checked
 UNCHECKED = "Run it without the check"
 
@@ -87,7 +89,7 @@ def take(req: Any, event_id: str, words: str, action_id: str, now: float) -> Non
     taps = {**(was.get("taps") or {}), event_id: {"words": words, "check": check, "code": code}}
     spent = [e for e, t in taps.items() if t["check"] <= answered][:-TAPS_KEPT]
     req.subject = {**(req.subject or {}), KEY: {"taps": {e: t for e, t in taps.items() if e not in spent}, "check": check, "code": code,
-                                                "answered": answered, "label": label, "at": now}}
+                                                "answered": answered, "label": label, "action": action_id, "at": now}}
 
 
 def asked(req: Any, event_id: str) -> tuple:
@@ -97,6 +99,13 @@ def asked(req: Any, event_id: str) -> tuple:
     tap = taps.get(event_id) or {"check": 0, "code": ""}
     check = tap["check"]
     return tap["code"], [t["words"] for t in taps.values() if (held.get("answered") or 0) < t["check"] < check]
+
+
+def read(req: Any, event_id: str) -> bool:
+    """An agent has read this tap's words: only the message that carries them has the code its finding needed."""
+    held = state(req)
+    tap = (held.get("taps") or {}).get(event_id)
+    return bool(tap) and tap["check"] <= (held.get("answered") or 0)
 
 
 def unread(req: Any, now: float) -> bool:
@@ -111,13 +120,26 @@ def checking(req: Any) -> bool:
     return bool(held) and req.status == "pending" and not held.get("finding") and not held.get("late")
 
 
+def units(text: str) -> int:
+    """A text's length as the clients count it, where an emoji is two."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit(text: str) -> str:
+    """`text` as one line no longer than the clients show."""
+    text = " ".join(text.split())
+    if units(text) <= CLIENT_LINE_MAX:
+        return text
+    return text.encode("utf-16-le")[:2 * (CLIENT_LINE_MAX - 1)].decode("utf-16-le", "ignore").rstrip() + "…"
+
+
 def line(req: Any) -> str:
     """What the card says below its message, else ""."""
     held = state(req)
     if held.get("after") and req.chosen_action:
         chosen = next((a.label for a in req.actions if a.id == req.chosen_action), req.chosen_action)
         return f"Your words came too late: “{chosen}” had already been taken."
-    if held and any(a.id == req.chosen_action and a.kind == "open_terminal" for a in req.actions):
+    if held and _terminal_opened(req):
         dropped = "" if held.get("finding") else ", so the check of your words was dropped on this card"
         return f"You opened the terminal{dropped}. No “{held.get('label') or 'Yes'}” was sent from here."
     if not held or req.chosen_action:
@@ -128,10 +150,60 @@ def line(req: Any) -> str:
                 "so Sutando did not run this for you.")
     if req.status != "pending":
         return ""
-    again = f"press “{label}” without typing anything"
     if held.get("finding"):
-        return f"Not run yet. What I found: {held['finding']}\n\nTo run it, {again}."
+        return f"{FOUND}{held['finding']}\n\nTo run it, press “{label}” without typing anything."
     if held.get("late"):
         return "Nobody checked your words. Nothing was run."
-    return ("Not run yet. Your words are being checked first, and the answer will appear here. "
-            f"{_open_now(req)}")
+    return f"Your words are being checked first, and the answer will appear here. {_open_now(req)}"
+
+
+def _terminal_opened(req: Any) -> bool:
+    return any(a.id == req.chosen_action and a.kind == "open_terminal" for a in req.actions)
+
+
+def _standing(req: Any) -> str:
+    """Where the words stand, in the few words that go before the card's question, else ""."""
+    held = state(req)
+    if held.get("after") and req.chosen_action:
+        return "Your words came too late"
+    if not held or req.status != "pending":
+        return ""
+    return "Not run yet, " + ("words checked" if held.get("finding") else
+                              "nobody checked your words" if held.get("late") else "checking your words")
+
+
+# A first line that only names a seat or labels what follows: the web client shows the next one instead.
+_LEAD_ONLY = re.compile(r"\(tmux session [^)\s]+\)\s*$|^(?:[^\W_]| ){1,24}[:：]$")
+
+
+def shown(req: Any) -> str:
+    """The card's message with where the words stand. The clients fold all but the question's line, so the
+    standing goes before the question, in its sentence: a long line is cut at the first sentence's end."""
+    text, standing = req.message, _standing(req)
+    if standing:
+        lines = text.split("\n")
+        filled = [i for i, said in enumerate(lines) if said.strip()] or [0]
+        at = filled[1] if len(filled) > 1 and _LEAD_ONLY.search(lines[filled[0]].strip()) else filled[0]
+        if lines[at].lstrip().startswith("```"):     # a command comes first: its code block stays whole
+            asked = lines[filled[-1]].strip()
+            lines.insert(at, f"{standing}: {asked}\n" if asked.endswith("?") else f"{standing}.\n")
+        else:
+            lines[at] = f"{standing}: {lines[at].strip()}"
+        text = "\n".join(lines)
+    said = line(req)
+    return f"{text}\n\n{said}" if said else text
+
+
+def effects(req: Any) -> Dict[str, str]:
+    """{action id: line} the clients show above the buttons of a card that waits on words, else {}."""
+    if not state(req) or req.status != "pending":
+        return {}
+    action = state(req).get("action") or next((a.id for a in req.actions if approves(req, a)), "")
+    return {action: _fit(line(req).split("\n")[0])}
+
+
+def closed(req: Any) -> Optional[str]:
+    """How a card closed without the Yes that came with words, for its result line, else None."""
+    if not state(req) or not req.terminal or (req.chosen_action and not _terminal_opened(req)):
+        return None
+    return _fit(line(req))

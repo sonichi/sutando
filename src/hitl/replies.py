@@ -339,6 +339,9 @@ class HitlReplyHandler:
             except (StaleRequirementError, MalformedActionError):
                 return False
         self.last_outcome = "held"
+        if again and held_taps.read(card, reply.event_id):
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} redelivered, its words already have a finding")
+            return True
         code, earlier = held_taps.asked(self._manager.get(card.id) or card, reply.event_id)
         self.last_words = words_message(card, reply.action_id, words, applied=False, code=code, earlier=tuple(earlier))
         self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} held back, words came with it"
