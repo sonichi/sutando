@@ -32,6 +32,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -70,7 +71,7 @@ class Switch(unittest.TestCase):
         self.ws, self.folder = Path(td.name) / "ws", Path(td.name) / "claude"
         (self.ws / "results").mkdir(parents=True)
         self.folder.mkdir()
-        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.folder)})
+        env = mock.patch.dict(os.environ, seat_env(self.folder))
         env.start()
         self.addCleanup(env.stop)
         self.switch(self.dest)
