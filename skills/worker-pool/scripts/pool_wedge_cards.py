@@ -21,6 +21,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -51,6 +52,7 @@ PROXY_REMEDY = f"launchctl kickstart -k gui/$(id -u)/{PROXY_LABEL}"
 _PROXY_CAUSES = ("api-error", "network-error")
 # A restart's word that it changed nothing and may be tried again, and how many failed tries the owner isn't told of.
 NOT_NOW, RESTART_TRIES = "not-now", 3
+WAIT_TOLD_AFTER_S = 1800                        # a pressed restart that waits so long says on its card for what
 REFUSED_NOTE = "The turn is no longer frozen on the frame this card was raised for; nothing was typed."
 
 
@@ -224,7 +226,7 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
         req = choice_request(
             (f"{seat} (tmux session {session}) has hit its usage limit and owes work, and I can't wake it when the limit "
              "lifts: its session was started before it got its own folders, so it doesn't see its new inbox. "
-             "A restart fixes that. The work it owes is kept and delivered again. After your press it restarts within five minutes, or, while it is working, once that turn has ended."),
+             "A restart fixes that. The work it owes is kept and delivered again. After your press it restarts within five minutes, or, while it is working or has background work, once that has ended."),
             [Action(id=RESTART_ACTION, kind="confirmation", label="Restart this worker"), _jump(session)],
             f"{SOURCE}:{session}:restart", subject, runtime=runtime, title=f"{seat} · needs a restart",
             device=device, kind="confirmation", turn_on_action=False)
@@ -347,18 +349,36 @@ def drive_escapes(workspace, *, runner=subprocess.run, manager=None) -> dict:
 
 
 def not_at_rest(workspace, worker_id, runner=None) -> "str | None":
-    """Why this session must not be ended now, None when it stands at its usage limit, or idle, with no background work."""
+    """What a restart of this session has to wait for, in words, None when it stands at its usage limit, or idle, with no background work."""
     if older_than_its_folders(workspace, worker_id, runner) is not True:
-        return "its session has the right inbox by now, or it can't be told"
+        return "tmux, which does not say which folders the session has"
     socket, session = sup._open_tmux(workspace, worker_id)
     run = runner or subprocess.run
     text = capture(socket, session, run, colours=True) or ""
     pam = _sibling("pool_account_move")
     if worker_runtime(workspace, worker_id) == "claude":
-        return pam.unsafe(text, workspace=workspace, socket=socket, session=session,
-                          watcher=lambda: pam.watcher_is_monitor(workspace, worker_id, socket, session, run))[0] or None
+        why, what = pam.unsafe(text, workspace=workspace, socket=socket, session=session,
+                               watcher=lambda: pam.watcher_is_monitor(workspace, worker_id, socket, session, run))
+        return {pam.BUSY: "the end of its turn", pam.DIALOG: "an answer to what its screen asks",
+                pam.UNREAD: "its screen, which can't be read now", pam.BACKGROUND: f"its background work ({what})"}.get(why)
     kind = sup.classify_pane_text(text, worker_runtime(workspace, worker_id), workspace=workspace, socket=socket, session=session)
-    return None if kind in (ps.PANE_IDLE, ps.PANE_LIMIT) and not pam.background_work(sup.plain_text(text)) else pam.BUSY
+    return None if kind in (ps.PANE_IDLE, ps.PANE_LIMIT) and not pam.background_work(sup.plain_text(text)) else "the end of its work"
+
+
+def _waits(manager, req, what) -> str:
+    """A pressed restart waits for `what` (None: no longer). After WAIT_TOLD_AFTER_S its card says so, as a new revision."""
+    with manager.store.locked():
+        cur = manager.get(req.id)
+        subj = cur.subject
+        text = subj.setdefault("restart_text", cur.message)
+        since = subj.setdefault("restart_waits_since", time.time())
+        if what and time.time() - since >= WAIT_TOLD_AFTER_S:
+            text += f"\n\nIt still waits for {what}. If that doesn't end by itself, please look at its terminal."
+        if cur.message != text:
+            cur.message = text
+            cur.refresh_guard(cur.guard)
+        manager.store.save(cur)
+    return "waiting"
 
 
 def _not_restarted(workspace, manager, req, note, runner) -> str:
@@ -394,10 +414,11 @@ def _drive_restart(workspace, repo, manager, req, dispatch, runner) -> str:
     if w not in sup.supervised_workers(workspace) or sup.is_paused(workspace, w):
         return _not_restarted(workspace, manager, req, "Not restarted: the worker was stopped or retired before the restart began. "
                               "Once you enable it, it starts with its own folders.", runner)
-    if old is None:
-        return "waiting"                        # tmux does not answer now: the next sweep decides
-    if not_at_rest(workspace, w, runner):
-        return "waiting"
+    what = not_at_rest(workspace, w, runner)    # also while tmux does not answer: the next sweep decides
+    if what:
+        return _waits(manager, req, what)
+    if req.subject.get("restart_text"):
+        _waits(manager, req, None)
     da.begin(ws, key)                           # before the start: a sweep that stops here can't start a second one
     try:
         out = dispatch(workspace, repo, w, key=key, at_rest=True)
@@ -425,6 +446,8 @@ def drive_restarts(workspace, repo, *, runner=None, dispatch=None, manager=None)
         try:
             dispatch = dispatch or _sibling("pool_manage").dispatch_retry
             out[r.id] = _drive_restart(workspace, repo, manager, r, dispatch, runner)
+            if subj.get("restart_errors") and out[r.id] in ("waiting", "started"):
+                _note(manager, r.id, restart_errors=0)      # only tries that fail in a row count
         except Exception as e:  # noqa: BLE001 - one card of the sweep: the rest still runs, and it is tried again
             out[r.id] = f"error: {type(e).__name__}"
             try:

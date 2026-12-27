@@ -475,11 +475,44 @@ class RecoveryLine(OnTmux):
                     self.assertEqual((self.drive(), self.asked), ({self.card.id: "waiting"}, []))
         self.assertEqual(self.drive(), {self.card.id: "started"}, "the real pane stands at its limit")
         with patch.object(self.wc, "session_inbox", return_value=None):
-            self.assertIn("can't be told", self.wc.not_at_rest(self.ws, self.wid))
+            self.assertIn("tmux", self.wc.not_at_rest(self.ws, self.wid))
         for screen, goes in (("◦ Working (2m • esc to interrupt)\n› \n", False), ("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n⏵⏵ bypass permissions on\n", True)):
             with self.subTest(codex=screen), patch.object(self.wc, "worker_runtime", return_value="codex"), \
                     patch.object(self.wc, "capture", return_value=screen):
                 self.assertIs(self.wc.not_at_rest(self.ws, self.wid) is None, goes)
+
+    def test_a_press_that_waits_long_says_on_the_card_for_what_until_it_starts(self):
+        self.pressed()
+        self.assertIn("or has background work, once that has ended", self.card.message)
+        now, foot = time.time(), "Done.\n❯ \n⏵⏵ bypass permissions on (shift+tab to cycle)"
+        text = lambda: self.cards.get(self.card.id).message
+        def sweep(after, screen):
+            with patch.object(self.wc.time, "time", return_value=now + after), patch.object(self.wc, "capture", return_value=screen):
+                self.assertEqual(self.drive(), {self.card.id: "waiting"})
+        sweep(0, foot + " · 2 shells")
+        sweep(1500, foot + " · 2 shells")
+        self.assertEqual(text(), self.card.message, "not before half an hour")
+        at = self.cards.get(self.card.id).revision
+        sweep(1860, foot + " · 2 shells")
+        self.assertIn("It still waits for its background work (2 shells).", text())
+        sweep(2160, foot + " · 2 shells")
+        self.assertEqual(self.cards.get(self.card.id).revision, at + 1, "shown once, not anew at each sweep")
+        sweep(2460, "✻ Thinking… (12s · esc to interrupt)\n" + foot)
+        self.assertIn("It still waits for the end of its turn.", text())
+        self.assertNotIn("2 shells", text())
+        self.assertEqual((self.drive(), text()), ({self.card.id: "started"}, self.card.message))
+
+    def test_only_failed_tries_in_a_row_count(self):
+        import pool_manage as manage
+        self.pressed()
+        self.answer = manage.Refused("no readable roster")
+        for _ in range(2):
+            self.assertEqual(self.drive(), {self.card.id: "error: Refused"})
+        with patch.object(self.wc, "capture", return_value="✻ Thinking… (12s · esc to interrupt)\n❯ \n⏵⏵ bypass permissions on"):
+            for _ in range(10):
+                self.assertEqual(self.drive(), {self.card.id: "waiting"})
+        self.assertEqual(self.drive(), {self.card.id: "error: Refused"})
+        self.assertEqual(self.cards.get(self.card.id).status, "in_progress")
 
     def test_the_restart_itself_looks_again_before_it_ends_the_session(self):
         import pool_manage as manage
@@ -570,8 +603,10 @@ class RecoveryLine(OnTmux):
         import pool_manage as manage
         ws, wid = self.worker()
         started = []
-        out = manage.dispatch_retry(ws, REPO, wid, key="k1", at_rest=True, popen=lambda argv, **kw: started.append((argv, kw)))
+        with patch.dict(os.environ, {"SUTANDO_RECOVERY_GATE": "an old claim"}):
+            out = manage.dispatch_retry(ws, REPO, wid, key="k1", at_rest=True, popen=lambda argv, **kw: started.append((argv, kw)))
         (argv, kw), = started
+        self.assertNotIn("SUTANDO_RECOVERY_GATE", kw["env"], "another restart's claim would end this one")
         self.assertEqual((out["result"], kw["env"]["SUTANDO_DETACHED_KEY"], kw["env"]["PATH"]), ("dispatched", "k1", os.environ["PATH"]))
         with patch.object(manage, "retry", return_value={"result": "restarted"}) as retry, patch("time.sleep"), \
                 contextlib.redirect_stdout(io.StringIO()):

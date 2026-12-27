@@ -741,7 +741,8 @@ def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen, parked_on
         + (["--account-to", account_to] if account_move and account_to else []) \
         + (["--account-ref", account_ref] if account_move and account_ref else []) \
         + (["--at-rest"] if at_rest else [])
-    env = {"env": {**os.environ, _DETACHED_KEY_ENV: key}} if key else {}
+    # The key is this restart's own: a gate claim left in the environment belongs to another one and would end it.
+    env = {"env": {**{k: v for k, v in os.environ.items() if k != _GATE_ENV}, _DETACHED_KEY_ENV: key}} if key else {}
     with open(log, "ab") as out:
         popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True, **env)
     return {**base, "result": "dispatched", "log": str(log)}
