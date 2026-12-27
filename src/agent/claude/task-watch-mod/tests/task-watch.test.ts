@@ -1381,6 +1381,54 @@ test('one bad message holds no good one: after a turn both died in, each goes al
   expect(h.submitted.slice(before).map((t) => taskNames(t).join())).toEqual(['task-3.txt'])
 })
 
+test('cuts are counted on their own: after six deaths before any tool call, a message cut off goes out again after a minute and is given up after the fifth cut', async () => {
+  const given: Parameters<typeof setup>[0] = { deadTurns: true, reason: 'error', answer: '' }
+  const h = setup(given)
+  await holdOne(h)
+  while (h.submitted.length < 6) await h.clock.advance(MINUTE)
+  h.engine.dead = false                     // from now on each turn is cut off after a tool call
+  while (h.submitted.length < 7) await h.clock.advance(1_000)
+  await h.clock.advance(58_000)
+  expect(h.submitted.length).toBe(7)
+  await h.clock.advance(4_000)
+  expect(h.submitted.length).toBe(8)
+  await h.clock.advance(48 * HOURS)
+  expect(h.submitted.length).toBe(11)
+  expect(bodies(h).filter((b) => b.startsWith("I couldn't finish")).map((b) => /of it (\d+) times/.exec(b)?.[1])).toEqual(['5'])
+})
+
+test('five deaths on the owner\'s own message: it says that it goes on, and does not ask them to ask again; answered within that minute, nothing is said', async () => {
+  for (const late of [false, true]) {
+    const h = setup({ deadTurns: true, reason: 'error', answer: '', which: 'your message from 9:05 AM in "Kitchen"' })
+    await holdOne(h)
+    while (h.submitted.length < 5) {
+      await turn(h, 'scheduled', true, 'scheduled-trigger')
+      await h.clock.advance(MINUTE / 2)
+    }
+    expect(bodies(h)).toEqual([])
+    if (late) h.dispositions['task-1.txt'] = 'answered'
+    await turn(h, 'scheduled', true, 'scheduled-trigger')
+    await h.clock.advance(2 * MINUTE)
+    expect(bodies(h)).toEqual(late ? [] : ['I gave no answer to your message from 9:05 AM in "Kitchen": my core session took it up 5 times and wrote none. I go on trying a few times a day.'])
+  }
+})
+
+test('a line typed for the person has no room for the warning: the turn\'s first tool result brings it, once', async () => {
+  const h = setup({ silent: true })
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  h.w.toolBegan(); h.w.toolEnded()
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn('sub')).toBe(null)
+  expect(h.w.midTurn()).toBe(CUT)
+  expect(h.w.midTurn()).toBe(null)
+  h.w.turnIdle(undefined, { reason: 'aborted', answer: '' })
+  h.w.turnStart(undefined, `TASK_FILE: task-1.txt\n${CUT}`)
+  expect(h.w.midTurn()).toBe(null)
+})
+
 test('answered in words only in an idle session: three more tries by the clock, then the owner hears of it', async () => {
   const h = setup({ deadTurns: true, reason: 'completed', answer: 'Later.' })
   await holdOne(h)
@@ -1449,7 +1497,7 @@ test('not sent again: at a usage limit, while another turn runs until it ends, o
   expect([done.submitted.length, done.publishes]).toEqual([1, []])
 })
 
-const CUT = 'Your last turn on task-1.txt was cut off by an error: look at what is already done before you go on, and send or post nothing a second time.'
+const CUT = 'A turn on task-1.txt was cut off in the middle: look at what is already done before you go on, and send or post nothing a second time. If all of it is done, only write its result.'
 
 test('a turn cut off by an error in the middle of its work: the message goes out again after a minute, with the warning, once', async () => {
   const h = setup({ reason: 'error', answer: '' })
@@ -1466,6 +1514,66 @@ test('a turn cut off by an error in the middle of its work: the message goes out
   void h.w.flush()
   await h.clock.advance(24 * HOURS)
   expect([h.submitted.length, h.publishes]).toEqual([2, []])
+})
+
+// A turn on something else in which task-1 is named after a tool call; it ends as `reason`.
+async function namedIn(h: ReturnType<typeof setup>, reason: string, text = 'a job') {
+  await h.clock.advance(0)
+  h.w.turnStart(undefined, text)
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(5_000)
+  h.w.toolBegan(); h.w.toolEnded()
+  expect(h.w.midTurn()).toBe(midTurnNotice(['task-1.txt']))
+  h.w.toolBegan(); h.w.toolEnded()
+  h.w.turnIdle(undefined, { reason, answer: '' })
+  void h.w.flush()
+  await h.clock.advance(0)
+}
+
+test('a message named in a turn that an error then cuts off has the same clock and the same warning as the turn\'s own', async () => {
+  for (const text of ['a job', 'TASK_FILE: task-2.txt']) {
+    const h = setup({ owner: true })          // each message goes out by itself, so the engine has to take them
+    await namedIn(h, 'error', text)
+    await h.clock.advance(58_000)
+    expect(h.submitted).toEqual([])
+    await h.clock.advance(MINUTE)
+    const went = h.submitted.filter((t) => t.includes('TASK_FILE: task-1.txt'))
+    expect(went.length).toBeGreaterThan(0)
+    expect(went.every((t) => /A turn on .*task-1\.txt was cut off in the middle/.test(t))).toBe(true)
+  }
+  // Ended well, it is only checked again; stopped by the person, it goes out with the warning after their next input.
+  const well = setup({ owner: true, silent: true })
+  await namedIn(well, 'completed')
+  expect(well.submitted).toEqual(['TASK_FILE: task-1.txt'])
+  const stopped = setup({ owner: true, dropSubmits: 1 })
+  await namedIn(stopped, 'aborted')
+  expect(stopped.submitted).toEqual([])
+  personResumes(stopped)
+  await stopped.clock.advance(1_000)
+  expect(stopped.submitted).toEqual([`TASK_FILE: task-1.txt\n${CUT}`])
+})
+
+test('once cut off, every later copy has the warning until the task is closed; then it is forgotten', async () => {
+  const h = setup({ silent: true })
+  await h.clock.advance(0)
+  const say = async (reason: string, tool: boolean, answer = '') => {
+    h.w.turnStart(undefined, 'TASK_FILE: task-1.txt')
+    if (tool) { h.w.toolBegan(); h.w.toolEnded() }
+    h.w.turnIdle(undefined, { reason, answer })
+    void h.w.flush()
+    await h.clock.advance(1_000)
+  }
+  await say('error', true)
+  await say('completed', false, 'All of it is done already.')
+  await turn(h, 'go on', true, 'composer')      // brings back what was answered in words only
+  expect(h.submitted).toEqual([`TASK_FILE: task-1.txt\n${CUT}`])
+  h.dispositions['task-1.txt'] = 'answered'
+  await say('completed', true, 'Done.')
+  h.dispositions['task-1.txt'] = 'pending'      // the same task asks for another turn later
+  h.children[0].out('TASK_FILE: task-1.txt\nQUEUE: 0 pending after this\n')
+  await h.clock.advance(HOURS)
+  expect(h.submitted.length).toBeGreaterThan(1)
+  expect(h.submitted.slice(1).some((t) => t.includes(CUT))).toBe(false)
 })
 
 test('nothing goes out again when the task was answered or claimed meanwhile, the person stopped the turn, or it ended well', async () => {

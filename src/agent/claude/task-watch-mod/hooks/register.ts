@@ -187,9 +187,9 @@ export function midTurnNotice(names: readonly string[]): string {
   ].join('\n')
 }
 
-/** What goes with a message whose last turn was cut off: part of its work may be done, and must not be done twice. */
+/** What goes with a message that a turn was cut off on: part of its work may be done, and must not be done twice. */
 export function cutOffLine(names: readonly string[]): string {
-  return `Your last turn on ${names.join(', ')} was cut off by an error: look at what is already done before you go on, and send or post nothing a second time.`
+  return `A turn on ${names.join(', ')} was cut off in the middle: look at what is already done before you go on, and send or post nothing a second time. If all of it is done, only write its result.`
 }
 
 /** The owner's one message about a message whose turns are always cut off. */
@@ -251,7 +251,7 @@ export function stuckNotice(n: number, since: number, worker: string, account: b
 export function unansweredNotice(times: number, worker: string, which: string, goesOn = false): string {
   return `I gave no answer to ${which || 'a message'}: ${sessionName(worker)} took it up ${times} times and wrote none. `
     + (goesOn ? 'I go on trying a few times a day.' : "I'm not trying it again by myself.")
-    + (which.startsWith('your ') ? ' If you still need the answer, please ask me again.' : '')
+    + (!goesOn && which.startsWith('your ') ? ' If you still need the answer, please ask me again.' : '')
 }
 
 /** The one line after a stuckNotice, once the session works again. */
@@ -263,13 +263,14 @@ export function runningAgainNotice(worker: string): string {
 /** How a start failed: refused by the engine (with its words), or taken, open or begun without anything coming of it. */
 type Failure = 'refused' | 'no turn' | 'still open' | 'a turn without a tool call'
 
-/** A message that a turn of ours took and left open: since when, how many turns died on it, how many of them with other work
- *  going well since the one before (`own`, by `worked`), how many had only words, whether the last one was cut off in the
- *  middle of its work, and the turn whose wait counts (0: none waits). */
+/** A message that a turn of ours took and left open: since when, how many turns died on it before a tool call, how many of
+ *  them with other work going well since the one before (`own`, by `worked`), how many cut it off in the middle of its work,
+ *  how many had only words, whether the last one was a cut, and the turn whose wait counts (0: none waits). */
 interface Again {
   since: number
   deaths: number
   own: number
+  cuts: number
   worked: number
   words: number
   cut: boolean
@@ -447,6 +448,11 @@ export class TaskWatch {
   private turnBy: string | undefined
   private givenUp = false
   private worker: string | null = null
+  // Messages with work that may be half done, until their tasks are closed: every copy of one says so (warned).
+  private half = new Set<string>()
+  // What midTurn named in the running turn.
+  private named: string[] = []
+  private warnedTurn = 0
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -468,6 +474,7 @@ export class TaskWatch {
     this.origin = undefined
     this.turnRunning = true
     this.turnTools = 0
+    this.named = []
     this.turnText = text
     this.mainTurns++
     this.starts.push(text)
@@ -483,11 +490,17 @@ export class TaskWatch {
     // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
+    const took = [...new Set([...ours, ...this.named])]
     // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
     const died = how.reason === 'error' || !this.turnTools && !answered && how.reason !== 'aborted'
-    for (const n of ours) {
-      if (died) detach(this.comeBack(n, how.reason === 'error' && (this.turnTools > 0 || this.again.get(n)?.cut === true) ? 'cut' : 'dead'))
+    for (const n of took) {
+      const broken = how.reason === 'error' && (this.turnTools > 0 || this.again.get(n)?.cut === true)
+      if (broken || how.reason === 'aborted' && this.turnTools) this.half.add(n)
+      else if (this.half.has(n)) detach(this.stillPending(`TASK_FILE: ${n}`, true))     // forgets it once closed
+      if (broken) this.noticed = this.noticed.filter((m) => m !== n)
+      if (!broken && !ours.includes(n)) continue       // only named in it: checked again below, as ever
+      if (died) detach(this.comeBack(n, broken ? 'cut' : 'dead'))
       else if (answered && !this.turnTools) detach(this.comeBack(n, 'words'))
       else {
         this.again.delete(n)
@@ -514,11 +527,12 @@ export class TaskWatch {
    * submit, as for any other (drain). At a usage limit it waits for the end of that, and no death is counted.
    */
   private async comeBack(n: string, how: 'cut' | 'dead' | 'words'): Promise<void> {
-    const c = this.again.get(n) ?? { since: 0, deaths: 0, own: 0, worked: -1, words: 0, cut: false, turn: 0, told: false }
+    const c = this.again.get(n) ?? { since: 0, deaths: 0, own: 0, cuts: 0, worked: -1, words: 0, cut: false, turn: 0, told: false }
     const turn = c.turn = this.mainTurns
     this.again.set(n, c)
     c.cut = how === 'cut'
-    if (how !== 'words') {
+    if (how === 'cut') c.cuts++
+    else if (how === 'dead') {
       c.deaths++
       if (c.worked !== this.worked) c.own++
       c.worked = this.worked
@@ -534,20 +548,21 @@ export class TaskWatch {
     await this.host.sleep(waits[0])
     if (over()) return
     if (await atLimit()) {
-      if (how !== 'words' && !over()) c.deaths--
+      if (how === 'cut') c.cuts--
+      else if (how === 'dead') c.deaths--
       for (let waited = 0; !over() && waited < CUT_OFF_AT_LIMIT_MS && await atLimit(); waited += STUCK_TICK_MS) await this.host.sleep(STUCK_TICK_MS)
-    } else if (c.cut && c.deaths > waits.length) {
+    } else if (c.cut && c.cuts > waits.length) {
       return over() ? undefined : this.tellCutOff(n, c)
     } else {
       if (how === 'dead' && c.deaths >= DEATHS_TOLD && !c.told && !this.toldStuck) {
         c.told = true
         detach(this.tellUnanswered(n, c.deaths, true))
       }
-      await this.host.sleep(waits[Math.min(how === 'words' ? c.words : c.deaths, waits.length) - 1] - waits[0])
+      await this.host.sleep(waits[Math.min(how === 'words' ? c.words : c.cut ? c.cuts : c.deaths, waits.length) - 1] - waits[0])
     }
     if (over() || this.turnRunning && this.turnText.includes(`TASK_FILE: ${n}`)) return
     c.turn = 0
-    this.note(`sending again what a turn left open (${c.deaths} died on it, ${c.words} had only words): ${n}`)
+    this.note(`sending again what a turn left open (${c.deaths} died on it, ${c.cuts} were cut off, ${c.words} had only words): ${n}`)
     this.noticed.push(n)
     if (this.turnRunning) return        // checked and sent when that turn ends
     this.requeueNoticed()
@@ -560,8 +575,8 @@ export class TaskWatch {
     const notice: Notice = { name: null }
     while (!this.stopped && this.again.get(n) === c) {
       if ((await this.stillPending(`TASK_FILE: ${n}`, true)) === null) return
-      const { end } = await this.publish(notice, () => (this.stopped || this.again.get(n) !== c ? null : cutOffNotice(c.deaths, c.since, worker)))
-      this.note(`${n} was cut off ${c.deaths} times and is not sent again; the owner notice: ${end}`)
+      const { end } = await this.publish(notice, () => (this.stopped || this.again.get(n) !== c ? null : cutOffNotice(c.cuts, c.since, worker)))
+      this.note(`${n} was cut off ${c.cuts} times and is not sent again; the owner notice: ${end}`)
       if (end === 'sent' || end === 'unknown') return
       await this.host.sleep(HOLD_RECHECK_MS)
     }
@@ -580,9 +595,9 @@ export class TaskWatch {
     return withoutHandled(text, new Set(names.filter((n) => !now.includes(n)))) ?? text
   }
 
-  /** `text` with the warning for those of its messages whose last turn was cut off. */
+  /** `text` with the warning for those of its messages that a turn was cut off on. */
   private warned(text: string): string {
-    const cut = taskNames(text).filter((n) => this.again.get(n)?.cut)
+    const cut = taskNames(text).filter((n) => this.half.has(n))
     return cut.length ? `${text}\n${cutOffLine(cut)}` : text
   }
 
@@ -934,6 +949,7 @@ export class TaskWatch {
       ? (await this.host.run([this.py, `${this.repo}/src/task_watch_owner.py`, '--workspace', this.ws, '--which', '--', path]))?.trim() ?? '' : ''
     const notice: Notice = { name: null }
     while (!this.stopped) {
+      if ((await this.stillPending(`TASK_FILE: ${name}`, true)) === null) return
       const { end } = await this.publish(notice, () => (this.stopped ? null : unansweredNotice(times, worker, which, goesOn)))
       this.note(`the owner notice about a message without an answer: ${end}`)
       if (end === 'sent' || end === 'unknown') return
@@ -1023,6 +1039,7 @@ export class TaskWatch {
           if (!quiet) this.note(`task_disposition gave no answer for ${round[at]}; announced anyway`)
         } else if (word !== 'pending') {
           handled.add(round[at])
+          this.half.delete(round[at])
           if (!quiet) this.note(`not announced: ${round[at]} is ${word}`)
         }
       })
@@ -1076,7 +1093,16 @@ export class TaskWatch {
    * resend waits, for an interrupted call (`signal`), or for the task the turn was submitted for.
    */
   midTurn(agentId?: string, signal?: AbortSignal): string | null {
-    if (agentId !== undefined || this.stopped || !this.ann.count()) return null
+    if (agentId !== undefined || this.stopped) return null
+    // A line typed for a person (goOnForPerson) has no room for the warning: it goes with the turn's first tool result.
+    const bare = this.warnedTurn === this.mainTurns || !this.turnRunning || signal?.aborted ? []
+      : taskNames(this.turnText).filter((n) => this.half.has(n) && !this.turnText.includes(cutOffLine([n]).slice(-60)))
+    if (bare.length) {
+      this.warnedTurn = this.mainTurns
+      this.note(`said with the first tool result that a turn on it was cut off: ${bare.join(' ')}`)
+      return cutOffLine(bare)
+    }
+    if (!this.ann.count()) return null
     const skip = !this.turnRunning ? 'no main turn runs' : this.paused ? 'a Stop stands' : this.resendWait ? 'a resend is waiting'
       : signal?.aborted ? 'the tool call was interrupted' : null
     if (skip) return this.midNote(`mid-turn: nothing named (${skip}); held: ${this.ann.names().join(' ')}`)
@@ -1091,6 +1117,7 @@ export class TaskWatch {
     if (!named.length) return this.midNote(`mid-turn: nothing named; put back: ${names.map((n) => `${n} (${why(n)})`).join(' ')}`)
     for (const n of named) this.verdicts.delete(n)
     this.noticed.push(...named)
+    this.named.push(...named)
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
