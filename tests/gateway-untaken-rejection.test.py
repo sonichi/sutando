@@ -195,6 +195,7 @@ class Rejection(unittest.TestCase):
             "answered and archived": lambda: move(month / f"{TID}.txt"),
             "moved to a dated folder by the clean-up": lambda: move(gw.RESULTS_DIR / "archive-2026-12-20" / f"{TID}.txt"),
             "archived where it cannot be read": lambda: (move(month / "other.txt"), gw.PENDING_ACK_FILE.unlink()),
+            "gone with the drive it was on": lambda: [shutil.rmtree(d) for d in (gw.TASKS_DIR, gw.RESULTS_DIR, gw._STATE)],
             "only its owed ack is left": lambda: move(gw._STATE / "elsewhere.txt"),
             "and that cannot be read": lambda: (move(gw._STATE / "elsewhere.txt"),
                                                 gw.PENDING_ACK_FILE.write_text("{")),

@@ -10441,7 +10441,8 @@ def _maybe_stored_here(broker_id: str, inflight: "set[str]") -> bool:
     try:
         first = _local_tid(broker_id)
         folders = (TASKS_DIR, TASKS_DIR / "archive", RESULTS_DIR, ARCHIVE_RESULTS_DIR, _held_dir())
-        if any(_named_in(folder, first) for folder in folders):
+        # Without its tasks folder, on an ejected drive for one, nothing here shows what was stored.
+        if not TASKS_DIR.is_dir() or any(_named_in(folder, first) for folder in folders):
             return True
         runs, held, acks, leases = {first}, _load_held(), _load_pending_acks(), _load_pending_leases()
         if held is None or task_attempts.UNKNOWN in (acks, leases) or _TAKE_FAULTS["acks_unread"] or _INFLIGHT_DEGRADED:
