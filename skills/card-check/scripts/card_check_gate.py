@@ -46,6 +46,7 @@ _PR_LINK = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", re.I
 _PR_SHORT = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)#(\d+)\b")
 _PR_BARE = re.compile(r"(?<![\w/])#(\d+)\b")
 _LINK = re.compile(r"^https?://\S+$", re.I)
+_NO_ANSWER = re.compile(r"\b(?:did\s+not|didn['’]t|has\s+not|hasn['’]t|never|no)\s+(?:answer|repl|respon)", re.I)
 END = "Nothing was sent."
 
 
@@ -308,12 +309,12 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
     Only a lead's card that was read says the lead did not answer; the sender's word never does."""
     ref, named = said.get("question-ref", ""), said.get("lead-card", "")
     stated_at = parse_time(said.get("lead-asked", ""))
-    if not ref or (not named and stated_at is None):
+    if not ref or not named:
         return _held("R5", "M1", f"this is a plain question ({kind}), so the lead answers first. Ask the lead "
                      f"({cfg('CARD_CHECK_LEAD').strip()}) in a direct chat with the lead only. Then send this card "
                      "again with the context lines `question-ref: <id>` and `lead-card: <the lead's card id>`. "
                      "Ask the owner only if the lead sends it up or does not answer.")
-    card = io.lead_card(named) if named else None
+    card = io.lead_card(named)
     state, words = (card or {}).get("state"), ""
     if card is not None and card.get("question_ref") != ref:
         return _held("R9", "M6", "the lead's answer belongs to another card, not to this question. Ask the lead "
@@ -328,7 +329,10 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
     if state == "words":
         words = " ".join(str(card.get("text") or "").split())
     read_at = parse_time(str((card or {}).get("asked_at") or ""))
-    asked = read_at or stated_at
+    if read_at is None and _NO_ANSWER.search(str(context or "")):
+        return _held("R16", "M14", "the context says the lead did not answer, but the lead's card was not read, "
+                     "so nothing shows that. Remove that line.")
+    asked = max(read_at, stated_at) if read_at and stated_at else read_at or stated_at
     urgent = said.get("urgent", "").lower() in ("1", "true", "yes", "on")
     wait = int(cfg("CARD_CHECK_URGENT_WAIT_MINUTES" if urgent else "CARD_CHECK_WAIT_MINUTES"))
     here = _local(now, cfg)
@@ -343,14 +347,15 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
         left = -(-int((ready - here).total_seconds()) // 60)
         return _held("R6", "M2", f"the lead has {left} minutes left to answer.", outcome="waiting")
     if read_at is None:
-        return _with_lines(context, [], [("L8", "Lead's card not checked.")], sent._replace(rule="R7"))
-    last = [("L2", f"The lead was asked at {shown_time(asked_local)} and did not answer.")]
+        last = [("L8", "Lead's card not checked.")]
+    else:
+        last = [("L2", f"The lead was asked at {shown_time(_local(read_at, cfg))} and did not answer.")]
     if words:
         last.append(("L3", f"The lead's advice, not an answer: {words}"))
     if overnight:
         waited = int((ready - asked_local).total_seconds()) // 60
         last.append(("L7", f"It waited {waited // 60} h {waited % 60:02d} min overnight for the lead."))
-    return _with_lines(context, [], last, sent._replace(rule="R7"))
+    return _with_lines(context, [], last, sent._replace(rule="R16" if read_at is None else "R7"))
 
 
 def decide(question, context, card, *, now: datetime, cfg: Callable[[str], str], io: Readers,

@@ -20,7 +20,7 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
 | `card-kind: <kind>` | The question's kind. Plain kinds: `design-choice`, `who-reviews`, `wording`, `order-of-work`. |
 | `question-ref: <id>` | One id per question, the same on every card for it. |
 | `lead-card: <card id>` | The lead's card for this question; an answer counts for that card only. |
-| `lead-asked: <time with zone>` | When the lead was asked. Used for the wait only, never as proof. |
+| `lead-asked: <time with zone>` | When the lead was asked. It can only lengthen the wait; it proves nothing. |
 | `urgent: yes` | The lead gets the short wait, also at night. |
 | `tried-by: <link>` | Merge cards: the message in which someone else says what they tried. |
 | `Not tried: <reason>` | Merge cards: nothing could be tried. The owner reads this line. |

@@ -168,7 +168,7 @@ class Cases(unittest.TestCase):
         self.cfg["CARD_CHECK_LEAD"] = ""
         self.assertEqual(self.to_owner(self.decide("card-kind: wording")).rule, "R4")
 
-    def _no_lead_state_is_read(self):
+    def _the_wait_decides_on_the_lead_card_that_was_read(self):
         self.assertEqual({n for n in vars(gate.Readers) if not n.startswith("_")},
                          {"pr_info", "lead_card", "try_message"})
         self.io = Stub(lead="open")
@@ -178,10 +178,10 @@ class Cases(unittest.TestCase):
         self.assertEqual(set(self.io.calls), {"lead_card"})
 
     def test_case_07_a_stopped_lead_is_not_looked_at_and_the_wait_decides(self):
-        self._no_lead_state_is_read()
+        self._the_wait_decides_on_the_lead_card_that_was_read()
 
     def test_case_08_a_lead_that_stops_during_the_wait_changes_nothing(self):
-        self._no_lead_state_is_read()
+        self._the_wait_decides_on_the_lead_card_that_was_read()
 
     def test_case_09_the_lead_chose_on_the_card_so_no_owner_card(self):
         self.io = Stub(lead={"question_ref": "q1", "state": "chosen", "text": ""})
@@ -229,7 +229,7 @@ class Cases(unittest.TestCase):
 
     def test_case_16_another_computer_follows_the_same_rules(self):
         self.ws = self.ws / "another-computer"
-        self._no_lead_state_is_read()
+        self._the_wait_decides_on_the_lead_card_that_was_read()
 
     def test_case_17_a_try_by_someone_else_at_this_commit_is_sent(self):
         self.io = Stub(tried={"sender": "agent-b", "text": f"I ran it at {HEAD[:7]} and it works"})
@@ -365,30 +365,58 @@ class Cases(unittest.TestCase):
         self.io = Stub(lead={"question_ref": "q0", "state": "chosen", "text": ""})
         self.held("M6", self.decide(f"card-kind: wording\n{ASKED}", minutes=3))
 
-    def test_a_backdated_asked_time_never_says_the_lead_did_not_answer(self):
+    def test_a_backdated_asked_time_alone_is_refused(self):
         context = "card-kind: wording\nquestion-ref: q1\nlead-asked: 2026-03-02T17:00:00Z"
         claimed = "The lead was asked at 5:00 PM UTC and did not answer."
         for io_ in (self.io, gate.Readers()):
             self.io = io_
-            for text in (context, f"{context}\n{claimed}"):
-                d = self.decide(text)
-                self.needs_line(d, UNCHECKED)
-                self.assertNotIn("did not answer", d.text)
-                self.assertNotIn("L2", d.lines)
-        self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
-        self.held("M2", self.decide(context.replace("17:00", "17:50")))
+            for text in (context, f"{context}\n{claimed}", f"{context}\n{UNCHECKED}"):
+                d = self.held("M1", self.decide(text))
+                self.assertEqual((d.outcome, d.would_go), ("refused", "lead"))
+        self.held("M1", self.decide("card-kind: wording\nlead-card: c1"))
+
+    def test_a_stated_asked_time_only_makes_the_wait_longer(self):
+        context = f"card-kind: wording\n{ASKED}"
+        self.io = Stub(lead="open")
+        self.held("M2", self.decide(f"{context}\nlead-asked: 2026-03-02T17:00:00Z\n{L2}", minutes=14))
+        self.to_owner(self.decide(f"{context}\nlead-asked: 2026-03-02T17:00:00Z\n{L2}", minutes=15), ["L2"])
+        self.held("M2", self.decide(f"{context}\nlead-asked: 2026-03-02T18:10:00Z\n{L2}", minutes=24))
+        self.to_owner(self.decide(f"{context}\nlead-asked: 2026-03-02T18:10:00Z\n{L2}", minutes=25), ["L2"])
 
     def test_a_named_lead_card_that_cannot_be_read_is_not_no_answer(self):
         context = f"card-kind: wording\n{ASKED}"
         for io_ in (Stub(lead=None), gate.Readers()):
             self.io = io_
-            for text in (context, f"{context}\nlead-asked: 2026-03-02T17:00:00Z", f"{context}\n{L2}"):
+            for text in (context, f"{context}\nlead-asked: 2026-03-02T17:00:00Z"):
                 d = self.decide(text)
                 self.needs_line(d, UNCHECKED)
-                self.assertNotIn("did not answer", d.text)
-            self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
+                self.assertNotIn("did not answer", d.text.split("Add exactly")[1])
+            d = self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
+            self.assertEqual(d.rule, "R16")
         night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
-        self.held("M3", self.decide(f"{context}\n{UNCHECKED}", now=night))
+        self.assertEqual(self.held("M3", self.decide(f"{context}\n{UNCHECKED}", now=night)).rule, "R7")
+
+    def test_a_typed_did_not_answer_line_is_refused_when_no_lead_card_was_read(self):
+        context = f"card-kind: wording\n{ASKED}\n{UNCHECKED}"
+        for io_ in (Stub(lead=None), gate.Readers(),
+                    Stub(lead={"question_ref": "q1", "state": "open", "text": ""})):
+            self.io = io_
+            for typed in (L2, "the lead didn't answer", "The lead has not answered yet.", "No answer from the lead."):
+                d = self.held("M14", self.decide(f"{context}\n{typed}", minutes=30))
+                self.assertEqual((d.rule, d.outcome), ("R16", "refused"))
+        self.io = Stub(lead="open")
+        self.to_owner(self.decide(f"card-kind: wording\n{ASKED}\n{L2}", minutes=30), ["L2"])
+
+    def test_an_unchecked_card_that_waited_overnight_still_says_so(self):
+        context = f"card-kind: wording\n{ASKED}\nlead-asked: 2026-03-02T23:00:00Z"
+        night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
+        waited = "It waited 9 h 00 min overnight for the lead."
+        self.io = Stub(lead=None)
+        self.held("M3", self.decide(f"{context}\n{UNCHECKED}", now=night, minutes=60))
+        self.needs_line(self.decide(context, now=night, minutes=9 * 60), UNCHECKED, waited)
+        self.needs_line(self.decide(f"{context}\n{UNCHECKED}", now=night, minutes=9 * 60), waited)
+        d = self.to_owner(self.decide(f"{context}\n{UNCHECKED}\n{waited}", now=night, minutes=9 * 60), ["L8", "L7"])
+        self.assertEqual(d.rule, "R16")
 
     def test_not_tried_is_read_in_any_letter_case(self):
         for line in ("Not tried: no test site", "not tried: no test site", "NOT TRIED: no test site"):
