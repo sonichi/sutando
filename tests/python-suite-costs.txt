@@ -601,7 +601,7 @@
 68 tests/gateway-relay-result-no-ceiling-part3.test.py
 60 tests/gateway-relay-result-no-ceiling.test.py
 10 tests/gateway-repeated-tasks.test.py
-155 tests/gateway-reply-outlasts-outage.test.py
+23 tests/gateway-reply-outlasts-outage.test.py
 46 tests/gateway-result-files-sent-once.test.py
 6 tests/gateway-result-worker-attribution.test.py
 1 tests/gateway-results-archive-month-folders.test.py
@@ -1680,7 +1680,8 @@
 12 tests/withheld-review-decision-final.test.py
 6 tests/withheld-review-dm.test.py
 1 tests/withheld-review-intake-owner-bounded.test.py
-101 tests/withheld-review-one-room.test.py
+48 tests/withheld-review-one-room-part2.test.py
+90 tests/withheld-review-one-room.test.py
 1 tests/withheld-review-owner-bound.test.py
 5 tests/withheld-review-room-refusal.test.py
 4 tests/withheld-review-room-upgraded.test.py
