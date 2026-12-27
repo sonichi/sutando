@@ -106,10 +106,15 @@ def _windows_move(path: Path, seen: os.stat_result, target: Path) -> "str | None
         if exc.winerror in (2, 3):
             return "gone since the listing"
         raise
-    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        win.CloseHandle(handle)
+        raise
     try:
         now = os.fstat(fd)
-        if (now.st_size, now.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+        same_file = os.path.samestat(now, seen)
+        if not same_file or (now.st_size, now.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
             return "changed since the listing"
         name = _windows_name(target)
         size = len(name.encode("utf-16-le"))

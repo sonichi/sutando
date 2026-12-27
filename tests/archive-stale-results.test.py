@@ -163,7 +163,8 @@ def _windows_checks(arch, results: Path, old: float) -> None:
 def _windows_move_calls(arch, results: Path, refusal) -> None:
     """The Windows calls themselves, with stand-ins, so every system checks them."""
     path, target = results / "from.txt", results / "to.txt"
-    seen = Mock(st_size=4, st_mtime_ns=7)
+    listed = {"st_dev": 1, "st_ino": 2, "st_size": 4, "st_mtime_ns": 7}
+    seen = Mock(**listed)
     win, crt, api = Mock(GENERIC_READ=0x80000000), Mock(), Mock()
     crt.open_osfhandle.return_value = 99
     rename = api.return_value.SetFileInformationByHandle
@@ -181,9 +182,17 @@ def _windows_move_calls(arch, results: Path, refusal) -> None:
         check("the handle may rename and shares nothing", win.CreateFile.call_args.args[1:] ==
               (0x80010000, 0, 0, win.OPEN_EXISTING, 0, 0))
         rename.reset_mock()
-        check("a changed size or time keeps the file",
-              move(Mock(st_size=5, st_mtime_ns=7)) == move(Mock(st_size=4, st_mtime_ns=8))
-              == "changed since the listing" and not rename.called and close.called)
+        for key in listed:
+            check(f"another {key} keeps the file", move(Mock(**{**listed, key: 9})) == "changed since the listing"
+                  and not rename.called and close.called)
+        crt.open_osfhandle.side_effect = OSError("no descriptor left")
+        try:
+            raised = move()
+        except OSError as exc:
+            raised = str(exc)
+        check("a handle that gets no descriptor is closed", raised == "no descriptor left"
+              and win.CloseHandle.call_args.args == (17,) and not close.called and not rename.called, str(raised))
+        crt.open_osfhandle.side_effect = None
         rename.return_value = 0
         for name, setup, code in (("a refused rename", None, 183), ("an unclear refusal", refusal(5), 5)):
             win.CreateFile.side_effect = setup
@@ -240,11 +249,13 @@ def _windows_races(arch, old: float) -> None:
     check("write, delete and rename are refused between check and move", rc == 0 and len(refused) == 3
           and archived("raced.txt") == ["complete"], f"{rc} {refused} {archived('raced.txt')}")
 
-    changed, busy, gone, free = (stale(n) for n in ("changed.txt", "busy.txt", "gone.txt", "zfree.txt"))
+    changed, swapped, busy, gone, free = (
+        stale(n) for n in ("changed.txt", "swapped.txt", "busy.txt", "gone.txt", "zfree.txt"))
     handles = []
 
     def after_listing(paths):
         changed.write_text("complete, and more")
+        os.replace(stale("other.tmp", "COMPLETE"), swapped)  # same size and time, another file
         gone.unlink()
         handles.append(_winapi.CreateFile(str(busy), _winapi.GENERIC_WRITE, 7, 0, _winapi.OPEN_EXISTING, 0, 0))
         return set()
@@ -252,7 +263,8 @@ def _windows_races(arch, old: float) -> None:
     with patch.object(arch, "paths_held_open", after_listing):
         rc = arch.sweep(queue)
     _winapi.CloseHandle(handles[0])
-    check("changed, open and missing files stay and the rest moves", rc == 0
+    check("changed, replaced, open and missing files stay and the rest moves", rc == 0
+          and swapped.read_text() == "COMPLETE" and not archived("swapped.txt")
           and changed.read_text() == "complete, and more" and busy.exists() and archived("zfree.txt") == ["complete"]
           and not archived("changed.txt") and not archived("gone.txt"))
 
