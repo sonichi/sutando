@@ -32,6 +32,7 @@ import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
 import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
+import { textSize } from './text-size.js';
 import {
 	emitTaskProcessed,
 	selectBackend,
@@ -165,7 +166,7 @@ export function writeChatTask(taskDescription: string): string {
 	if (submitted instanceof Promise) {
 		submitted.catch(e => console.error(`${ts()} [TaskBridge] chat-task relay submit failed: ${e}`));
 	}
-	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${taskDescription.slice(0, 100)}`);
+	console.log(`${ts()} [TaskBridge] Chat task: ${taskId}: ${textSize(taskDescription)}`);
 	return taskId;
 }
 
@@ -1355,7 +1356,7 @@ export const workTool: ToolDefinition = {
 		voiceTaskStore.add(taskId, task, undefined, lane);
 		// Record owner activity for status-aware-pivot in proactive loop
 		writeOwnerActivity('voice', task, origin);
-		console.log(`${ts()} [TaskBridge] Task ${taskId}${lane ? ` (${lane})` : ''}: ${task.slice(0, 100)}`);
+		console.log(`${ts()} [TaskBridge] Task ${taskId}${lane ? ` (${lane})` : ''}: ${textSize(task)}`);
 		_sendTaskStatus?.(taskId, 'working', task.slice(0, 60));
 		// The user's own voice tasks still open ahead of this one, from the relay agent's table.
 		const queuedAhead = voiceTasksAhead(taskId);
@@ -1498,7 +1499,7 @@ export function startContextDropWatcher(onContextDrop: (content: string) => void
 			try {
 				const content = cleanVaultSet(readFileSync(CONTEXT_DROP_FILE, 'utf-8').trim());
 				if (content) {
-					console.log(`${ts()} [TaskBridge] Context drop detected: ${content.slice(0, 100)}`);
+					console.log(`${ts()} [TaskBridge] Context drop detected: ${textSize(content)}`);
 					// Always write a task for sutando-core (reliable path)
 					mkdirSync(TASK_DIR, { recursive: true });
 					const taskId = `task-${Date.now()}`;
@@ -1697,7 +1698,7 @@ export function _sweepTimeouts(onResult: (msg: string) => void, now: number = Da
 				_pendingTasks.delete(taskId);
 				const waited = Math.floor((now - submittedAt) / 60000);
 				const snippet = _taskSnippet(taskId);
-				console.error(`${ts()} [TaskBridge] Task ${taskId} (${snippet || '?'}) was never picked up after ${waited}m; left in tasks/`);
+				console.error(`${ts()} [TaskBridge] Task ${taskId} was never picked up after ${waited}m; left in tasks/`);
 				_sendTaskStatus?.(taskId, 'timeout', snippet
 					? `Task '${snippet}' has not been picked up after ${waited} minutes — the processing engine may be down`
 					: `Task has not been picked up after ${waited} minutes — the processing engine may be down`);
@@ -1716,7 +1717,7 @@ export function _sweepTimeouts(onResult: (msg: string) => void, now: number = Da
 			// narration short.
 			const taskFile = join(TASK_DIR, `${taskId}.txt`);
 			const taskSnippet = _taskSnippet(taskId);
-			console.error(`${ts()} [TaskBridge] Task ${taskId} (${taskSnippet || '?'}) timed out after ${timeoutMs / 1000}s`);
+			console.error(`${ts()} [TaskBridge] Task ${taskId} timed out after ${timeoutMs / 1000}s`);
 			const statusMsg = taskSnippet
 				? `Task '${taskSnippet}' timed out — core agent may be unresponsive`
 				: 'Task timed out — core agent may be unresponsive';
@@ -1823,7 +1824,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 						// Hold in queue; don't archive. Next poll will try again.
 						continue;
 					}
-					console.log(`${ts()} [TaskBridge] Voice-only result: ${file} (${result.slice(0, 80)})`);
+					console.log(`${ts()} [TaskBridge] Voice-only result: ${file} (${textSize(result)})`);
 					onResult(result);
 					_deliveredResults.add(file);
 					setTimeout(() => archiveFile(path, 'results', `voice-${Date.now()}`), 10_000);
@@ -1964,7 +1965,7 @@ export function startResultWatcher(onResult: ResultListener, isClientConnected: 
 				// allowlisted prefixes.
 				if (!_shouldFallthrough(file)) continue;
 				if (result) {
-					console.log(`${ts()} [TaskBridge] Result ${file}: ${result.slice(0, 100)}`);
+					console.log(`${ts()} [TaskBridge] Result ${file}: ${textSize(result)}`);
 					// Delivery affinity (owner-hit 2026-07-09 05:04): a task that
 					// arrived via a REMOTE bridge (gateway/discord/telegram/slack —
 					// anything not voice-origin) has its result delivered BY that
