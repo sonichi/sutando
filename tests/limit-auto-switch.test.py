@@ -318,6 +318,43 @@ class Free(Base):
         self.assertEqual(las.card_order(), ["claude-opus-5-6", "sonnet", "sonnet", "haiku", "fable"])
         self.assertIsNone(las.choose(rows, "claude-opus-5-6", None, ("claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"), order))
 
+    FAST = MENUS / "2.1.353-fast-mode"
+    HINT = "  Use /fast to turn on fast mode (Opus 5.5).\n"
+
+    def test_the_hint_about_fast_mode_is_known_and_nothing_to_pick(self):
+        """As the real 2.1.353 draws it under every row, for an account that may use fast mode."""
+        for name in ("200", "120", "80", "max-effort-120"):
+            menu = (self.FAST / f"hint-{name}-columns.txt").read_text()
+            self.assertIn(self.HINT, menu)
+            self.assertEqual(runtime_models.unknown_in_menu(menu), "", name)
+            for rows in (runtime_models.free_models(menu), runtime_models.parse_picker(menu, "claude")):
+                self.assertEqual([r["label"] for r in rows if not r.get("unclear")], ["Default (Opus 5.5)", "Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"], name)
+            self.assertIsNotNone(runtime_models.menu_fence(menu))
+            self.picker, self.keys, run = menu, [], Runner()
+            self.assertEqual(self.step({}, run), las.SWITCHED)
+            self.assertEqual((run.switches[0][2], set(self.keys)), ("claude-opus-5-5", {"Down", "Escape"}))
+            las._write(self.ws, "sutando-core", None, 1000.0)
+        live = menu.replace("(Opus 5.5).", "(Fable 5.2).")      # the words of a menu that was not read
+        self.assertEqual(runtime_models.unknown_in_menu(live), "")
+        for width in (44, 60):
+            self.assertIsNone(runtime_models.free_models((self.FAST / f"hint-{width}-columns.txt").read_text()))
+
+    def test_only_that_hint_is_known_and_a_menu_with_fast_mode_on_is_not(self):
+        menu = (self.FAST / "hint-120-columns.txt").read_text()
+        said = self.HINT.strip()
+        for other in (said + " It is billed as extra usage.", "Use /fast to turn off fast mode (Opus 5.5).", said.replace("Opus 5.5", "Opus 5.5 · $8/$40 per Mtok"),
+                      said.replace("(Opus 5.5)", ""), "Fast mode is on (/fast). Switching models can turn it off.", said + " " + said):
+            self.nothing(menu.replace(said, other), las.UNREAD, las.quoted(other))
+        self.nothing(menu.replace(self.HINT, self.HINT + "\n" + self.HINT), las.UNREAD)
+        effort = "  ◐ Medium effort (default) ←/→ to adjust\n"
+        self.assertIn(effort, menu)
+        self.nothing(menu.replace(self.HINT, "").replace(effort, self.HINT + "\n" + effort), las.UNREAD)
+        on = (self.FAST / "on-120-columns.txt").read_text()
+        self.assertIn("Fast mode is on", on)
+        self.nothing(on, las.UNREAD)
+        self.assertIn("per Mtok", self.lines()[-1].read_text(), "the price is what it stops at")
+        self.nothing(on.replace(" · (↯) $8/$40 per Mtok", ""), las.UNREAD, "Fast mode is on (/fast). Switching models can turn it off.")
+
     def test_the_model_in_use_under_its_bare_id_is_known_and_never_a_target(self):
         """"claude-opus-5-6 ✔  Custom model": as Claude Code draws it for a session started with that id."""
         menu = (MENUS / "2.1.353-by-id" / "120-columns.txt").read_text()
@@ -789,6 +826,30 @@ class Scrolled(Base):
         k["look"] = k.get("look", self.look) if memo.get("asked_at") else lambda: IDLE
         return las.step(memo, self.ws, "/s.sock", "sutando-core", "claude", REFUSED, seat=None, current="fable", menu=False,
                         send_key=self.keys.append, press=press or self.press, env={}, now=1000.0, run=runner, **k)
+
+    def test_more_models_marked_with_the_longer_key_line_is_known_and_never_entered(self):
+        """The captured looks, with the key line as a live session showed it, and with the hint about fast mode."""
+        short, hint = "  Enter to expand · Esc to cancel", self.HINT_LINE
+        self.assertIn(short, self.frames["more"])
+        real = dict(self.frames)
+        for foot in ("  ↑/↓ to navigate · Enter to expand · Esc to cancel", "  ↑/↓ to navigate · enter to expand · esc to cancel",
+                     hint + "\n\n" + short, hint + "\n\n  ↑/↓ to navigate · Enter to expand · Esc to cancel"):
+            self.frames, self.at, self.open, self.keys = {**real, "more": real["more"].replace(short, foot)}, 1, True, []
+            self.assertIsNotNone(runtime_models.menu_fence(self.frames["more"]), foot)
+            got = self.read()
+            self.assertEqual((len(got["rows"] or {}), got["why"], got["closed"], set(self.keys)), (6, "", True, {"Down", "Escape"}), foot)
+            self.assertFalse([t for t in got["rows"].values() if "More models" in t])
+        for foot in ("  ↑/↓ to navigate · Enter to buy · Esc to cancel", "  ↑/↓ to navigate · Enter to expand", "  Paid models\n" + short,
+                     "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel"):
+            self.frames, self.at, self.open, self.keys = {**real, "more": real["more"].replace(short, foot)}, 1, True, []
+            self.assertIsNone(self.read()["rows"], foot)
+        for n in range(1, 7):       # a model's row under the foot of "More models" is no menu we know
+            menu = re.sub(r"  (?:↑/↓ to navigate · )?s to use this session only · Enter to save · Esc to cancel", "  ↑/↓ to navigate · Enter to expand · Esc to cancel", real[n])
+            self.assertNotEqual(menu, real[n])
+            for menu in (menu, re.sub(r"\n  [○◐●◉◈] .*\n", "\n", menu)):
+                self.assertNotEqual(runtime_models.unknown_in_menu(menu), "", n)
+
+    HINT_LINE = "  Use /fast to turn on fast mode (Fable 5.2)."
 
     def test_a_tall_window_put_together_from_the_seven_rows(self):
         """Not captured: built from the captured rows, all in view at once."""
