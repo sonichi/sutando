@@ -158,6 +158,74 @@ class CloseWithoutRow(rdb._Ws):
         self.assertEqual(sorted(self.ob.closes()), ["ask-held"])
         self.assertNotIn("no_row", self.ob.closes()["ask-held"])
 
+    def while_confirming(self, do):
+        """A store that has closed the rows; `do` runs once they are read back, before their records go."""
+        store = self.store()
+        real = store.fresh_rows
+        store.fresh_rows = lambda: (real(), do())[0]
+        return store
+
+    def dropped(self):
+        return [json.loads(p.read_text())["answer"] for p in sorted((self.ob.closed_dir / "dropped").glob("*"))]
+
+    def test_an_answer_saved_while_an_older_close_is_applied_is_kept(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.ob.close("ask-1", "Resolved")
+        did, said = self.run_once(self.while_confirming(
+            lambda: pqs.Outbox(self.ws).close("ask-1", "Answered", answer="Yes, on Friday")))
+        self.assertEqual((did["closed"], did["errors"], said), (["ask-1"], [], ""))
+        self.assertEqual(self.ob.closes()["ask-1"]["answer"], "Yes, on Friday")
+        did, said = self.run_once()
+        self.assertEqual((did["closed"], did["errors"], self.ob.closes(), self.dropped()),
+                         (["ask-1"], [], {}, ["Yes, on Friday"]))
+        self.assertEqual(said, "pending-questions: the row of ask-1 was closed without the answer saved here; "
+                               "kept as closed/dropped/ask-1.json\n")
+        self.assertEqual(self.store().status_of("ask-1"), "Resolved", "the closed row stays as it is")
+        self.assertEqual(self.run_once()[1], "")
+
+    def test_an_answer_saved_while_the_older_record_is_removed_is_kept(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.ob.close("ask-1", "Resolved")
+        real, saved = pqo.Outbox.delete_close, []
+
+        def delete_close(ob, ask_id):
+            saved.append(threading.Thread(target=pqs.Outbox(self.ws).close, args=(ask_id, "Answered"),
+                                          kwargs={"answer": "Yes, on Friday"}))
+            saved[0].start()
+            saved[0].join(0.5)
+            real(ob, ask_id)
+        with mock.patch.object(pqo.Outbox, "delete_close", delete_close):
+            self.run_once()
+        saved[0].join(20)
+        self.assertEqual(self.ob.closes()["ask-1"]["answer"], "Yes, on Friday")
+
+    def test_a_close_whose_answer_the_row_shows_or_that_has_none_goes(self):
+        """The first run closed the row and could not remove the record; the second finds it closed."""
+        for ask_id, status, answer in (("ask-1", "Answered", "Yes,\n on  Friday"), ("ask-2", "Answered", ""),
+                                       ("ask-3", "Resolved", "superseded, no answer given")):
+            self.store().insert(self.q(ask_id), SENT)
+            self.store().close(ask_id, "Answered", answer=answer if ask_id == "ask-1" else "No")
+            self.ob.close(ask_id, status, answer=answer)
+        did, said = self.run_once()
+        self.assertEqual((sorted(did["closed"]), did["errors"], said), (["ask-1", "ask-2", "ask-3"], [], ""))
+        self.assertEqual((self.ob.closes(), self.dropped()), ({}, []))
+
+    def test_the_answer_on_another_computers_row_does_not_count(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.store().close("ask-1", "Resolved")
+        other = self.db(rdb.InProcClient(self.room), host="other-host")
+        other.insert(self.q("ask-1"), SENT)
+        other.close("ask-1", "Answered", answer="Yes")
+        self.ob.close("ask-1", "Answered", answer="Yes")
+        self.run_once()
+        self.assertEqual((self.ob.closes(), self.dropped()), ({}, ["Yes"]))
+
+    def test_a_record_removed_meanwhile_is_no_error(self):
+        self.store().insert(self.q("ask-1"), SENT)
+        self.ob.close("ask-1", "Resolved")
+        did, _said = self.run_once(self.while_confirming(lambda: self.ob.delete_close("ask-1")))
+        self.assertEqual((did["closed"], did["errors"]), (["ask-1"], []))
+
     def test_an_unreadable_file_is_named_once_and_again_when_it_changed(self):
         self.ob.closed_dir.mkdir(parents=True)
         held, closed = self.ob.dir / "ask-bad.json", self.ob.closed_dir / "ask-shut.json"

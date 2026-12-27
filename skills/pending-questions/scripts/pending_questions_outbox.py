@@ -182,7 +182,7 @@ class Outbox:
             return self._closed.write(ask_id, record)
 
     def _closes_lock(self):
-        """Held for a write of a close record, and from the read to the write of one that is counted."""
+        """Held for a write of a close record, and from the read of one to its count or removal."""
         return locked_file(self.closed_dir / ".lock", create_mode=0o600, timeout=10)
 
     def closes(self) -> dict:
@@ -213,6 +213,17 @@ class Outbox:
                 self._closed.write(ask_id, rec)
                 return None
             return self._put_aside(tried["path"])
+
+    def close_applied(self, applied: dict, keep: bool = False) -> Optional[Path]:
+        """The row of the close `applied` (from `closes`) is closed, so its record goes. One saved since it was read
+        stays for the next run. `keep`: it is moved to closed/dropped/ instead, and that path returned."""
+        with self._closes_lock():
+            if self.closes().get(applied["ask_id"]) != applied:
+                return None
+            if keep:
+                return self._put_aside(applied["path"])
+            self.delete_close(applied["ask_id"])
+            return None
 
     def _put_aside(self, path: Path) -> Path:
         """Under the lock, so a free name stays free."""

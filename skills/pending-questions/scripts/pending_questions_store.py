@@ -428,6 +428,10 @@ def stale_marks(cells: dict) -> list:
     return [k for k in ("closed", "recovery") if cells.get(k) and (owner_status(cells) or not _mark(cells, k))]
 
 
+def answer_cell(answer: str) -> str:
+    return " ".join(neutralize(answer).split())[:ANSWER_MAX]
+
+
 class RoomDbStore:
     """`lock` is a host-local mkdir lock every status transition of this database
     takes. `host` is this host's label: rows carry their origin host, and a host
@@ -525,6 +529,11 @@ class RoomDbStore:
             return None
         return "no row for it on a new connection; kept until one is seen"
 
+    def shows_answer(self, rows: list, ask_id: str, answer: str) -> bool:
+        """Whether this host's row among `rows` (from `fresh_rows`) has `answer` in its Answer cell."""
+        return any(c.get("ask_id") == ask_id and self.owns(c) and c.get("answer") == answer_cell(answer)
+                   for c in (r.get("cells") or {} for r in rows))
+
     def _locked(self, fn):
         remaining = getattr(self.client, "remaining_timeout", None)
         if remaining is not None:
@@ -562,7 +571,7 @@ class RoomDbStore:
         expect = {"closed": [None], **({"status": OPEN_RAW} if require_open else {})}
         cells = {"closed": self._tag(to), **({"recovery": self._tag(CLICK_MARK + token)} if token else {})}
         if answer and answer.strip():
-            cells["answer"] = " ".join(neutralize(answer).split())[:ANSWER_MAX]
+            cells["answer"] = answer_cell(answer)
         self._guarded(ask_id, cells, expect)
 
     def click_token_of(self, ask_id: str) -> Optional[str]:
@@ -684,9 +693,10 @@ class Outbox(HeldRecords):
         closed by this replay or seen closed already AND complete (its body landed), both read over a new connection after the writes: a row
         this store view does not show is ambiguous (empty, stale or the wrong store) and an
         incomplete one is still being filed, so in both cases the record stays and is reported. One that no view ever
-        shows is put aside after NO_ROW_TRIES (close_has_no_row).
+        shows is put aside after NO_ROW_TRIES (close_has_no_row). So is an answer for a row that was closed already
+        without it: the row stays as it is.
         (closed ids, errors)."""
-        closed, errors, written, no_row = [], [], [], []
+        closed, errors, written, no_row, shut = [], [], [], [], set()
         held = {e["ask_id"] for e in self.entries()}
         for ask_id, rec in self.closes().items():
             if not store.writes_open():
@@ -703,7 +713,8 @@ class Outbox(HeldRecords):
                                          "no row for it in this store view; kept until one is seen") from None
                     if effective_status(g.current) not in TERMINAL:
                         raise StoreError(f"its row is not closed ({g})") from None
-                written.append(ask_id)
+                    shut.add(ask_id)
+                written.append(rec)
             except RateLimited as ex:  # the rest keep their records; the next pass waits
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}; the remaining closes are kept")
                 break
@@ -724,14 +735,19 @@ class Outbox(HeldRecords):
         try:
             rows = store.fresh_rows()
         except Exception as ex:  # noqa: BLE001 — nothing is confirmed, so every record stays
-            return closed, errors + [f"close {i}: {type(ex).__name__}: {ex}" for i in written]
-        for ask_id in written:
+            return closed, errors + [f"close {i}: {type(ex).__name__}: {ex}" for i in (r["ask_id"] for r in written)]
+        for rec in written:
+            ask_id, answer = rec["ask_id"], str(rec.get("answer") or "").strip()
             try:
                 why = store.unconfirmed(rows, ask_id, closed=True)
                 if why:
                     raise StoreError(why)
                 self.commit_history(ask_id)
-                self.delete_close(ask_id)
+                aside = self.close_applied(rec, keep=bool(
+                    ask_id in shut and rec["status"] == "Answered" and answer and not store.shows_answer(rows, ask_id, answer)))
+                if aside:
+                    print(f"pending-questions: the row of {ask_id} was closed without the answer saved here; "
+                          f"kept as closed/dropped/{aside.name}", file=sys.stderr)
                 closed.append(ask_id)
             except Exception as ex:  # noqa: BLE001
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
