@@ -1,0 +1,25 @@
+8 20
+
+\x1b[38;5;174m ▐\x1b[48;5;16m▛███▛█\x1b[39m\x1b[49m   \x1b[1mClaude Code\x1b[0m \x1b[38;5;248mv2.1.353\x1b[39m
+\x1b[38;5;174m▝▜\x1b[48;5;16m█████\x1b[49m█▀\x1b[39m  \x1b[38;5;248mOpus 5.5 · Claude Max\x1b[39m
+\x1b[38;5;174m ▝▝   ▝▝ \x1b[39m  \x1b[38;5;248m/…/demo\x1b[39m
+
+\x1b[2m▎\x1b[0m \x1b[38;5;248mDebug mode enabled · logging to \x1b[39m
+\x1b[2m▎\x1b[0m \x1b[38;5;248m/…/demo\x1b[39m
+
+\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231mhello\x1b[39m
+
+\x1b[38;5;220m\x1b[49m∷\x1b[39m \x1b[3m\x1b[38;5;248mStreaming response ended before any complete data was received. \x1b[0m
+  \x1b[3m\x1b[38;5;248mRetrying without streaming. If this keeps happening, check any proxy \x1b[0m
+  \x1b[3m\x1b[38;5;248mor gateway between Claude Code and your model provider.\x1b[0m
+
+  \x1b[38;5;153m❯ /\x1b[1mmodel\x1b[0m\x1b[38;5;153m                      Switch \x1b[1mmodel\x1b[0m\x1b[38;5;153m (currently Opus 5.5)\x1b[39m
+  \x1b[38;5;248m  /effort                     Set the \x1b[1m\x1b[39mmodel\x1b[0m\x1b[38;5;248m's effort level\x1b[39m
+  \x1b[38;5;248m  /update-config              Change settings: hooks, permissions,\x1b[39m
+                                \x1b[38;5;248menvironment variables\x1b[39m
+  \x1b[38;5;248m  /code-review                Review the current diff or a PR for bugs\x1b[39m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ \x1b[38;5;153m/model\x1b[7m\x1b[39m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;248m5h 42% · week 17% · stand-in status\x1b[39m
+  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;248m (shift+tab to cycle)\x1b[39m

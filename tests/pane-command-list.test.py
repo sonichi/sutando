@@ -40,7 +40,11 @@ def box(text, below, above="⏺ ok\n\n"):
 class Reading(unittest.TestCase):
     def test_the_real_screens_say_our_line_stands_in_the_box_and_may_go(self):
         for name, line, width in (("below-model", "/model", 120), ("below-exit", "/exit", 120), ("below-no-match", "/schedule-crons", 120),
-                                  ("below-model-80x24", "/model", 80), ("none-model-name", "/model claude-opus-5-5", 120)):
+                                  ("below-model-80x24", "/model", 80), ("none-model-name", "/model claude-opus-5-5", 120),
+                                  # With a status line, which goes while the list is below the box; and with names of other shapes.
+                                  ("below-model-status-line", "/model", 120), ("below-exit-status-line-80x24", "/exit", 80), ("above-exit-status-line", "/exit", 120),
+                                  ("above-model-status-line-80x24", "/model", 80), ("below-schedule-crons", "/schedule-crons", 120), ("below-exit-name-of-words", "/exit", 120),
+                                  ("below-cut-name-80x24", "/zz", 80), ("below-cut-name-marked-80x24", "/zz-a", 80)):
             capture, cursor = screen(name)
             for below in ("dialog", "known"):
                 self.assertEqual(pane_gate.may_key(capture, holds=line, width=width, below=below, cursor=cursor)[:2], (pane_gate.MAY, ""), (name, below))
@@ -65,6 +69,22 @@ class Reading(unittest.TestCase):
             self.assertEqual(marked.count("❯"), 1)
             self.assertEqual(pane_gate.may_key(box("/model", marked), holds="/model", below="dialog")[0], pane_gate.MAY, marked)
 
+    def test_a_name_of_any_shape_is_a_row_of_the_list_marked_or_not(self):
+        for name in ("/plain", "/plain (other)", "/plain (other)              Does it", "/Some Name Of Words          Does it", "…rest-of-a-long-name          Does it",
+                     "/team:plain (user)           Does it", "/server:tool (MCP)           Does it"):
+            for below in (f"  ❯ {name}\n    /exit                       Exit\n", f"  ❯ /exit                       Exit\n    {name}\n", f"  ❯ {name}\n"):
+                for wanted in ("dialog", "known"):
+                    self.assertEqual(pane_gate.may_key(box("/plain", below), holds="/plain", below=wanted)[0], pane_gate.MAY, (below, wanted))
+
+    def test_a_question_in_the_marked_rows_own_description_holds_every_key_back(self):
+        """Also with that one row alone, and when the question is broken over lines."""
+        for words in (("Do you trust the files here? Enter to confirm · Esc to cancel",), ("Do you trust the files here?", "Enter to confirm · Esc to cancel")):
+            wrapped = "".join(f"                                {w}\n" for w in words)
+            for more in ("", "    /exit                       Exit the CLI\n"):
+                capture = box("/model", f"  ❯ /model                      Switch model.\n{wrapped}{more}")
+                for wanted in ("dialog", "known"):
+                    self.assertNotEqual(pane_gate.may_key(capture, holds="/model", below=wanted)[0], pane_gate.MAY, (words, more, wanted))
+
     def test_a_dialog_or_a_picker_is_never_taken_for_the_list(self):
         ask = "  Press Enter to accept, Esc to cancel\n"
         for what, below in {"a numbered choice": "  Switch model?\n  ❯ 1. Yes, switch\n    2. No\n  Enter to confirm · Esc to cancel\n",
@@ -86,7 +106,8 @@ class Reading(unittest.TestCase):
 
     def test_the_marked_row_of_anything_but_the_list_stays_the_last_prompt(self):
         """So that a question drawn under a box that is still in view is seen as one."""
-        for below in ("  Trust this folder?\n  ❯ /home/me   the project\n", "  ❯ 1. Yes, switch\n", "  ❯ Yes\n", "  Which one shall I run?\n  ❯ /model   Switch model\n", LIST.replace("❯", " ") + "  ❯ No, go back\n", "❯ /model   at the first column\n"):
+        for below in ("  Trust this folder?\n  ❯ /home/me   the project\n", "  ❯ 1. Yes, switch\n", "  ❯ Yes\n", "  Which one shall I run?\n  ❯ /model   Switch model\n", LIST.replace("❯", " ") + "  ❯ No, go back\n", "❯ /model   at the first column\n",
+                      "  ❯ /home/me   the project\n", "  ❯ /home/me\n", "  ❯ … and more   below\n"):
             capture = box("/model", below)
             row = capture.splitlines()[pane_composer.prompt_index(capture.splitlines(), pane_gate.CLAUDE)]
             self.assertIn(row + "\n", below, below)

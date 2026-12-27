@@ -404,7 +404,7 @@ def _without_command_list(capture: str, adapter: RuntimeAdapter) -> str:
     if end is None:
         return capture
     shown = below[end + 1:]
-    asks = slash_menu_gate_rows("\n".join([rows[at], *shown]), adapter=adapter)
+    asks = slash_menu_gate_rows("\n".join([rows[at], below[end], *shown]), adapter=adapter)
     listed = _slash_menu_rows(shown)
     kept = [raw if raw in asks or i not in listed and not pane_composer.NO_COMMAND.match(_SGR.sub("", raw)) else "" for i, raw in enumerate(shown)]
     return "\n".join([*rows[:at + 1], *below[:end + 1], *kept])

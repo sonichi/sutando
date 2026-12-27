@@ -180,9 +180,10 @@ def _prompt_glyph(raw: str, adapter, allow_indent: bool = True) -> Optional[str]
                  if plain.startswith(glyph)), None)
 
 
-#: One row of the list of commands Claude Code opens for a typed "/", its first one marked with the prompt's own glyph
-#: ("  ❯ /model   Switch model"), and the row that stands there when nothing matches.
-COMMAND_ROW = re.compile(r"^\s*(?:[❯›]\s*)?/[\w:@.-]+\s{2,}(?=\S)")
+#: A row of the list Claude Code opens for a typed "/", its first one marked with the prompt's own glyph; a name may have
+#: words, or another name in brackets, stand without a description, or be cut at its start ("…rest-of-name").
+COMMAND_ROW = re.compile(r"^\s*(?:[❯›]\s*)?(?:[/…][\w:@.-][^\s/]*(?: \S+)*?\s{2,}(?=\S)|/[\w:@.-]+(?: \([^)]*\))?\s*$)")
+#: What stands there when nothing matches.
 NO_COMMAND = re.compile(r'^\s+No commands match "/[^"]*"\s*$')
 
 
