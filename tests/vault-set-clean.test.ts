@@ -66,6 +66,15 @@ describe('cleanVaultSet', () => {
 		assert.equal(cleanVaultSet('the vault set command works fine, thanks'), 'the vault set command works fine, thanks');
 	});
 
+	it('looks at an address whose letters are encoded too, whatever stands beside it', () => {
+		const address = 'https://a.example/?q=%76ault%20set%20KEY%20zqone';
+		for (const text of [address, `请看 ${address}`, `これです ${address} 。`, 'été %56%41ULT%2520set%2520KEY%2520zqone']) {
+			assert.equal(cleanVaultSet(text, () => 'looked'), 'looked', text);
+			assert.ok(!cleanVaultSet(text).includes('zq'), text);
+		}
+		assert.equal(cleanVaultSet('请看 100% 的内容', () => 'looked'), '请看 100% 的内容');
+	});
+
 	it('cleans every shape of the Python tests, and looks at every line the grammar finds', () => {
 		const helper = fileURLToPath(new URL('./_helpers/vault_shapes.py', import.meta.url));
 		const { shapes, lines } = JSON.parse(execFileSync(requirePython(), [helper], { encoding: 'utf8', maxBuffer: 1 << 26 }));

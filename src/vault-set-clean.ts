@@ -74,7 +74,8 @@ const runCleaner: Cleaner = (text) => {
 const runTurns: TurnsCleaner = (turns) => JSON.parse(run(['vault_turns.py'], JSON.stringify(turns)));
 const ASCII = /^[\x00-\x7f]*$/;
 /** The two looks before `plain` are native and never narrower: it is the slow part, and runs on the voice loop. */
-const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text) : /vault/i.test(text.normalize('NFKD')) && NAMES_IT.test(plain(text));
+const namesIt = (text: string) => ASCII.test(text) ? NAMES_IT.test(text)
+	: (text.includes('%') || /vault/i.test(text.normalize('NFKD'))) && NAMES_IT.test(plain(text));
 
 const REMOVED = '[vault: removed, it was given for the vault before]';
 /** What was removed, only as keyed hashes by length, for this process and until forgetRemoved: true, for everyone's words. */
