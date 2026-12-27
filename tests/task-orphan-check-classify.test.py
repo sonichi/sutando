@@ -901,9 +901,9 @@ class TestInboxAge(ClassifyBase):
 class TestHalfDone(unittest.TestCase):
     """A task whose turn was cut off carries the warning; its verdict is what it was."""
 
-    def rows(self, ws: Path) -> dict:
+    def rows(self, ws: Path, mod: str = "") -> dict:
         done = subprocess.run([sys.executable, str(SCRIPT), "--workspace", str(ws), "--now", str(NOW)],
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=60, env={**os.environ, "SUTANDO_TASK_WATCH_MOD": mod})
         self.assertEqual(done.returncode, 0, done.stderr)
         return {r["id"]: r for r in json.loads(done.stdout)["tasks"]}
 
@@ -925,7 +925,9 @@ class TestHalfDone(unittest.TestCase):
             subprocess.run([*keep, "cut", "--", "task-cut.txt", "task-old.txt"], check=True)
             for name in ("task-broken", "task-answered"):
                 (ws / "state" / half_done.FOLDER / f"{name}.json").write_text("{half a rec")
-            rows = self.rows(ws)
+            rows, beside_the_mod = self.rows(ws), self.rows(ws, mod="1")
+        self.assertEqual({t for t, r in beside_the_mod.items() if "half_done" in r}, {"task-cut", "task-broken", "task-old"},
+                         "what is under way is this very turn's: the Mod marked the last process's as cut")
         self.assertEqual({t: (r["verdict"], r["reason"]) for t, r in rows.items()}, before)
         self.assertEqual({t: r["half_done"] for t, r in rows.items() if "half_done" in r},
                          {t: half_done.line([f"{t}.txt"]) for t in ("task-cut", "task-running", "task-broken", "task-old")})

@@ -116,6 +116,7 @@ import core_limit_hold  # noqa: E402
 import half_done  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 from result_markers import neutralize_markers  # noqa: E402
+from seat_guard import session_seat  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
@@ -397,11 +398,12 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
 
 
 def half_done_line(path: Path, workspace: Path) -> str:
-    """The warning for a task that may be half done, or ''. A turn on record as under way counts too: whoever ran it is
-    gone when this pass runs. That is right only at a session's start: later, the running turn's own task would read
-    "(may be partly done)" about itself. When it can't be told, the warning."""
+    """The warning for a task that may be half done, or ''. Where the task-watch Mod runs, it has marked what the last process
+    had under way as cut off, and what is under way now is this very session's: asked as that. Without it, whoever ran a turn
+    on record is gone at a session's start, so that counts too. When it can't be told, the warning."""
     try:
-        cut = bool(half_done.which(workspace, [path.name], by=None))
+        by = session_seat() if os.environ.get("SUTANDO_TASK_WATCH_MOD") == "1" else None
+        cut = bool(half_done.which(workspace, [path.name], by=by))
     except Exception:  # noqa: BLE001 - rather a warning too many than work done twice
         cut = True
     return half_done.line([path.name]) if cut else ""

@@ -360,6 +360,9 @@ elif [ -n "$UNPROCESSED" ]; then
   [ -z "$HALF_DONE" ] || UNPROCESSED="$HALF_DONE
 
 $UNPROCESSED"
+  # The session is shown their text now and goes on in this turn; the Mod ends the records with it.
+  # shellcheck disable=SC2086
+  [ "${SUTANDO_TASK_WATCH_MOD:-}" != 1 ] || "$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" begin -- $UNPROCESSED_NAMES >/dev/null 2>&1 || true
   # `reason` is what a blocking Stop delivers to the model, so the task names and
   # bodies ride it (a top-level additionalContext is not read on this event; it is
   # kept for the wire-shape pin). A real JSON encoder: hand-rolled escaping put a raw
