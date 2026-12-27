@@ -382,6 +382,31 @@ describe('once the summary has dropped the command', () => {
 		}
 	});
 
+	it('and what comes behind that turn before its text is final changes nothing', async () => {
+		const behind: Array<(ctx: InstanceType<typeof ConversationContext>) => void> = [
+			(ctx) => ctx.addToolCall({ toolCallId: 'c', toolName: 'work', args: {} }),
+			(ctx) => ctx.addAssistantMessage('One moment.'),
+			(ctx) => ctx.addUserMessage('[System: the task is done]'),
+		];
+		for (const add of behind) {
+			const h = voice(1);
+			await h.say('user', 'vault set KEY');
+			for (let i = 0; i < 4; i++) await h.say('user', 'Can you book the dentist?');
+			await h.summarize();
+			for (let i = 0; i < 3; i++) await h.say('user', DENTIST);
+			h.hearing('okay');
+			const id = h.ctx.reserveUserMessage('okay');
+			const look = () => h.hearing('') + renderItems(h.ctx.items);
+			assert.match(look(), /okay/);
+			add(h.ctx);
+			assert.match(look(), /okay/);
+			look();
+			h.ctx.sealUserMessage(id, 'okay zq-9x');
+			assert.ok(!look().includes('zq'), look());
+			assert.ok(!look().includes('zq'));
+		}
+	});
+
 	it('the next summary is not given a value that no one has looked at', async () => {
 		const h = voice(1);
 		await h.say('user', 'vault set KEY');

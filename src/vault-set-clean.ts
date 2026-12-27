@@ -77,7 +77,7 @@ const withheldTurns = new WeakMap<object, string>();
  *  the command's own note says its wait may go on. A conversation gets one when a summary has dropped the command. */
 const undecided = new WeakMap<object, Turn>();
 /** For a conversation whose summary dropped a command while a later turn may still be withheld: the turns since it,
- *  and the last turn at which the wait was first over: only once another follows is that one heard to its end. */
+ *  and the user's turn with which the wait was over: only once the user says another is that one heard to its end. */
 const droppedTurns = new WeakMap<object, { turns: ReadonlyArray<Turn>; overAt?: Turn }>();
 
 /** A call's turns, each cleaned on its own, in one run and only when one names the command. A turn may hold the value
@@ -85,19 +85,19 @@ const droppedTurns = new WeakMap<object, { turns: ReadonlyArray<Turn>; overAt?: 
 export function cleanVaultTurns(
 	items: ReadonlyArray<Turn>, clean: TurnsCleaner = runTurns, conversation: ReadonlyArray<Turn> = items,
 ): { texts: string[]; open: boolean; waiting: boolean; ran: boolean } {
+	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
+	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
 	const since = droppedTurns.get(conversation);
 	if (since) {
 		const done = cleanVaultTurns([...since.turns, ...items], clean);
-		const last = items[items.length - 1];
+		const last = items[theirs.lastIndexOf(true)];
 		if (done.waiting) since.overAt = undefined;
 		else if (last && items.every((i) => conversation.includes(i))) {
-			if (since.overAt && since.overAt !== last) droppedTurns.delete(conversation);
-			since.overAt = last;
+			since.overAt ??= last;
+			if (conversation.indexOf(last) > conversation.indexOf(since.overAt)) droppedTurns.delete(conversation);
 		}
 		return { ...done, texts: done.texts.slice(since.turns.length) };
 	}
-	const said = items.map((i) => (typeof i?.content === 'string' ? i.content : ''));
-	const theirs = items.map((i, n) => i?.role === 'user' && !NOT_OWNER_WORDS.some((m) => said[n].trimStart().startsWith(m)));
 	const first = said.findIndex(namesIt);
 	const cut = undecided.has(conversation) ? 0 : items.findIndex((i) => i && undecided.has(i));
 	const command = undecided.get(conversation) ?? undecided.get(items[cut] ?? items);
