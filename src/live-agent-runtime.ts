@@ -486,6 +486,7 @@ export function wireDurableChannels(session: VoiceSession, opts: DurableChannelO
 
 import { recordSession } from './conversation-store.js';
 import { startVoiceTicker, type TickerControl } from './observability/realtime.js';
+import { createWholeSecondCarry } from './observability/ticker.js';
 
 export interface SessionRecorder {
 	events: Array<{ event: string; timestamp: string }>;
@@ -500,9 +501,12 @@ export interface SessionRecorder {
 	 * sessionId — see conversation-server finalize). Voice calls flush() with no
 	 * args, so its payload is unchanged. */
 	flush(extra?: Record<string, unknown>): void;
-	/** Start (or restart) the realtime usage ticker for a fresh logical
-	 * session. Stops any lingering ticker first. */
+	/** Start (or restart) the usage ticker for a session metered from start to flush (phone; voice uses
+	 * setMetering). Stops any lingering ticker first. */
 	startTicker(model: string): void;
+	/** Run the usage ticker exactly while `live`. Idempotent: a repeat neither
+	 * restarts the ticker nor splits a bucket. */
+	setMetering(live: boolean, model: string): void;
 	/** True once flush() has recorded this logical session — the reconnect
 	 * path uses it to decide whether a fresh reset is needed. */
 	readonly wasFlushed: boolean;
@@ -531,12 +535,14 @@ export function createSessionRecorder(
 	let sessionStart = Date.now();
 	let metricsWritten = false;
 	let ticker: TickerControl | null = null;
-	// Default (voice) ticker: verbatim to the pre-extraction startVoiceTicker
-	// call. Phone overrides this with a startPhoneTicker factory.
+	// One carry for every voice ticker this recorder starts: a reconnect's partial bucket is not rounded alone.
+	const billMs = createWholeSecondCarry();
+	// Phone overrides this with a startPhoneTicker factory.
 	const makeTicker = opts.tickerFactory ?? ((model: string) => startVoiceTicker({
 		sessionId,
 		model,
 		toolCallsGetter: () => toolCalls.length,
+		billMs,
 	}));
 
 	return {
@@ -581,5 +587,31 @@ export function createSessionRecorder(
 			ticker?.stop();
 			ticker = makeTicker(model);
 		},
+		setMetering(live: boolean, model: string) {
+			if (live && !ticker) ticker = makeTicker(model);
+			else if (!live && ticker) {
+				try { ticker.stop(); } catch {}
+				ticker = null;
+			}
+		},
 	};
+}
+
+/** The parts of a bodhi VoiceSession the voice usage gate reads. */
+export interface MeteredVoiceSession {
+	readonly clientConnected: boolean;
+	readonly sessionManager: { readonly state: string };
+	readonly eventBus: { subscribe(event: 'session.stateChange', handler: () => void): unknown };
+}
+
+/** Voice is billed by the second: meter only while a real client is attached and the upstream is ACTIVE.
+ *  bodhi publishes no event for client attach or detach, so its handlers are wrapped to sync after they run. */
+export function bindVoiceUsageMeter(recorder: SessionRecorder, model: string, session: MeteredVoiceSession): void {
+	const sync = (): void => recorder.setMetering(session.clientConnected && session.sessionManager.state === 'ACTIVE', model);
+	session.eventBus.subscribe('session.stateChange', sync);
+	const handlers = session as unknown as Record<'handleClientConnected' | 'handleClientDisconnected', (() => void) | undefined>;
+	for (const name of ['handleClientConnected', 'handleClientDisconnected'] as const) {
+		const run = handlers[name]?.bind(session);
+		if (run) handlers[name] = () => { run(); sync(); };
+	}
 }

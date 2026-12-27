@@ -21,7 +21,10 @@ isolate_os_environ()
 import importlib.util
 import json
 import os
+import re
+import sys
 import unittest
+import unittest.mock
 from pathlib import Path as _Path
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +88,13 @@ _FABLE_REFUSED_MONITOR = (
 _FABLE_AGENT_ERROR = ("⏺ Agent \"...\" failed: Agent terminated early due to an API error: You've reached your Fable\n"
                       "limit. Run /usage-credits to continue or switch models with /model. "
                       "(error type rate_limit, HTTP 429, ...)\n")
+
+
+def _own(pane):
+    """`pane` with its Fable refusal drawn as Claude Code draws its own errors: the words in the error colour."""
+    return re.sub(r"(?m)^(\s*[⏺⎿]\s+)(You've reached your Fable[^\n]*(?:\n  [^\n]+)?)", "\\1\x1b[38;5;211m\\2\x1b[39m", pane)
+
+
 _FABLE_REFUSAL_LINE = "  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\n"
 _FABLE_REFUSED_20261019 = (
     _FABLE_AGENT_ERROR + _FABLE_REFUSAL_LINE + "\n"
@@ -269,25 +279,25 @@ class TestClassify(unittest.TestCase):
     def test_a_monitor_started_turn_refused_at_the_fable_limit_is_switched(self):
         # A worker's turn opens on a Monitor event, not a `❯` line, and the CLI refuses it
         # with one plain line and no dialog (worker seat 2026-09-28).
-        st, _d, prompt, kind = compose_state(_FABLE_REFUSED_MONITOR, "idle", True)
+        st, _d, prompt, kind = compose_state(_FABLE_REFUSED_MONITOR, "idle", True, styled_pane=_own(_FABLE_REFUSED_MONITOR))
         self.assertEqual((st, kind), ("blocked-known", "fable-limit-refused"))
         self.assertIn("reached your Fable limit", prompt)
-        self.assertEqual(auto_answer("fable-limit-refused"), ("/model opus", "Enter"))
+        self.assertIsNone(auto_answer("fable-limit-refused"), "nothing is typed for it unseen: limit_auto_switch reads the menu first")
 
     def test_the_2026_10_19_worker_pane_is_switched(self):
-        st, _d, prompt, kind = compose_state(_FABLE_REFUSED_20261019, "idle", True)
+        st, _d, prompt, kind = compose_state(_FABLE_REFUSED_20261019, "idle", True, styled_pane=_own(_FABLE_REFUSED_20261019))
         self.assertEqual((st, kind), ("blocked-known", "fable-limit-refused"))
         self.assertTrue(prompt.startswith("You've reached your Fable limit"), prompt)
         # The first refused turn alone, its own ⎿ line under the subagent's error, fires too.
         first = _FABLE_AGENT_ERROR + _FABLE_REFUSAL_LINE + "\n✻ Worked for 1s · done 4:32 PM\n\n" + _IDLE
-        self.assertEqual(compose_state(first, "idle", True)[3], "fable-limit-refused")
+        self.assertEqual(compose_state(first, "idle", True, styled_pane=_own(first))[3], "fable-limit-refused")
 
     def test_a_subagent_error_quoting_the_refusal_is_not_the_session_refused(self):
         # The quote mid-line, whether its line goes on past `/model.` or stops there.
         for agent in (_FABLE_AGENT_ERROR, _FABLE_AGENT_ERROR.replace(" (error type rate_limit, HTTP 429, ...)", "")):
             pane = agent + "\n✻ Worked for 1s · done 4:32 PM\n\n" + _IDLE
-            self.assertIsNone(_mod.fable_refusal(pane), agent)
-            self.assertNotEqual(compose_state(pane, "idle", True)[3], "fable-limit-refused")
+            self.assertIsNone(_mod.fable_refusal(pane, _own(pane)), agent)
+            self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
     def test_continue_waits_for_the_switch_to_settle(self):
         pending = {"key": ("continue", "Enter"), "at": 100.0}
@@ -319,41 +329,47 @@ class TestClassify(unittest.TestCase):
 
     def test_the_refusal_wrapped_over_two_lines_is_still_seen(self):
         pane = _FABLE_REFUSED_MONITOR.replace(" or switch models", "\n  or switch models")
-        self.assertEqual(compose_state(pane, "idle", True)[3], "fable-limit-refused")
+        self.assertEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
     def test_a_tool_output_quoting_the_refusal_is_not_a_refusal(self):
         pane = _FABLE_REFUSED_MONITOR.replace(
             "⏺ You've reached", "⏺ Bash(grep -r Fable limit src/)\n  ⎿  You've reached")
-        self.assertNotEqual(compose_state(pane, "idle", True)[3], "fable-limit-refused")
+        self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
     def test_the_refusal_followed_by_later_output_is_not_current(self):
         pane = _FABLE_REFUSED_MONITOR.replace(
             "✻ Worked for 0s", "⏺ Done — PR opened.\n\n✻ Worked for 4m 12s")
-        self.assertNotEqual(compose_state(pane, "idle", True)[3], "fable-limit-refused")
+        self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
     def test_a_typed_draft_blocks_the_switch(self):
         pane = _FABLE_REFUSED_MONITOR.replace("❯ \n", "❯ half-typed reply\n")
-        self.assertNotEqual(compose_state(pane, "idle", True)[3], "fable-limit-refused")
+        self.assertNotEqual(compose_state(pane, "idle", True, styled_pane=_own(pane))[3], "fable-limit-refused")
 
-    def test_send_keys_types_a_tuple_literally_and_enter_as_a_key(self):
+    def test_send_keys_gives_a_line_to_the_guarded_sender_and_presses_a_key_itself(self):
         from unittest.mock import patch
         calls = []
 
         class _R:
-            returncode = 0
+            returncode, stdout, stderr = 0, "", ""
         orig_run, orig_sleep = _mod.subprocess.run, _mod.time.sleep
         _mod.subprocess.run = lambda argv, **kw: calls.append(argv) or _R()
         _mod.time.sleep = lambda s: None
         try:
             with patch.object(_mod.cli_wedge, "core_target", return_value="=seat:0"):
-                self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter", "continue", "Enter")))
                 self.assertTrue(_mod.send_keys("/s", "seat", "Enter"))
+                with patch.object(_mod, "session_runtime", return_value=None):
+                    self.assertTrue(_mod.send_keys("/s", "seat", ("/model opus", "Enter")))
+                for bad in (("/model opus",), ("/model opus", "Enter", "continue", "Enter")):
+                    with self.assertRaises(ValueError):
+                        _mod.send_keys("/s", "seat", bad)
         finally:
             _mod.subprocess.run, _mod.time.sleep = orig_run, orig_sleep
         argv = __import__("tmux_pane_keys").argv
-        self.assertEqual(calls, [argv("/s", "=seat:0", "-l", "/model opus"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "-l", "continue"), argv("/s", "=seat:0", "Enter"),
-                                 argv("/s", "=seat:0", "Enter")])
+        self.assertEqual(calls[0], argv("/s", "=seat:0", "Enter"))
+        self.assertEqual([c[2:4] for c in calls[1:]], [["seat", "/model opus"]])
+        for call in calls[1:]:
+            self.assertTrue(call[1].endswith("scripts/tmux-send-line.sh"))
+            self.assertEqual(call[4:], ["--runtime", "claude", "--socket", "/s", "--refuse-if-pending", "--only-while", "true"])
 
     def test_fable_limit_and_session_limit_stay_distinct(self):
         # One is a switch the monitor may take; the other is a wait/spend decision.
@@ -555,6 +571,58 @@ class TestTheBusyFooterIsNotTheTurnRow(unittest.TestCase):
         self.assertEqual(self.verdicts(pane), (None, "running", "busy:working"))
 
 
+# A finished turn whose verb is not ASCII, under the agent's own reply quoting a key hint.
+_ACCENTED_DONE = "  ✻ Sautéed for 1m 4s · done 9:32 AM · 1 shell still running"
+_QUOTED_HINT_TAIL = (
+    '  Enter to accept the change", indented under a menu row. It checks that this line still raises'
+    " no alert today, so a\n"
+    "  later change in that behaviour will show up as a test failure.\n"
+    "  The fix itself is unchanged. All 10 tests in that file pass and the repo's review checks pass.\n"
+    + _ACCENTED_DONE + "\n")
+
+
+class TestNonAsciiTurnVerb(unittest.TestCase):
+    """The CLI's turn verb may carry any letter ("Sautéed", "Élucidating"): its row still
+    cuts the transcript above it off from the live region."""
+
+    def test_finished_turn_with_an_accented_verb_quoting_a_hint_is_idle(self):
+        pane = (_QUOTED_HINT_TAIL + _IDLE_FOOTER
+                + "\n  Sutando: idle                                                     [-]")
+        self.assertIsNone(classify(pane))
+
+    def test_accented_completion_row_is_a_finished_turn(self):
+        for row in (_ACCENTED_DONE, _ACCENTED_DONE.split(" · 1 shell")[0]):
+            with self.subTest(row=row):
+                m = _mod.TURN_DONE.search(row)
+                self.assertIsNotNone(m)
+                self.assertEqual(m.group("dur"), "1m 4s")
+
+    def test_accented_spinner_is_a_spinner_not_a_finished_turn(self):
+        pg = sys.modules["delivery.pane_gate"]
+        row = "✳ Élucidating… (5s · ↓ 237 tokens)"
+        self.assertTrue(pg._SPINNER_ROW.search(row))
+        self.assertFalse(_mod.TURN_DONE.search(row))
+        self.assertIsNotNone(pg.turn_status([row, "  ⏵⏵ bypass permissions on"]))
+
+    def test_decomposed_accents_and_combining_marks_read_as_letters(self):
+        # "Saute\u0301ed" composes under NFC; Cyrillic stress (U+0301) has no precomposed form.
+        for verb in ("Saute\u0301ed", "Ва\u0301рил"):
+            with self.subTest(verb=verb):
+                done = f"  ✻ {verb} for 1m 4s · done 9:32 AM · 1 shell still running"
+                pane = (_QUOTED_HINT_TAIL.replace(_ACCENTED_DONE, done) + _IDLE_FOOTER
+                        + "\n  Sutando: idle                                                     [-]")
+                self.assertIsNone(classify(pane))
+                self.assertEqual(_mod.TURN_DONE.match(done).group("dur"), "1m 4s")
+
+    def test_a_decomposed_spinner_is_still_the_live_turn(self):
+        pg = sys.modules["delivery.pane_gate"]
+        for verb in ("E\u0301lucidating", "Ва\u0301рю"):
+            row = f"✳ {verb}… (5s · ↓ 237 tokens)"
+            with self.subTest(verb=verb):
+                self.assertFalse(_mod.TURN_DONE.search(row))
+                self.assertIsNotNone(pg.turn_status(["✻ Worked for 2s", row, "  ⏵⏵ bypass permissions on"]))
+
+
 class TestUnobservedProbeIsNotHung(unittest.TestCase):
     """An unobserved process probe (tmux refused the client, binary missing) must
     hold, never become the RECOVER-facing `hung`; only a SEEN session with stale
@@ -707,6 +775,13 @@ class TestMovingTurnIsNotHung(unittest.TestCase):
         st, *_ = compose_state(_TURN_A, "unknown", True, prev_pane=_TURN_A)
         self.assertEqual(st, "hung")
 
+    def test_a_turn_drawn_as_its_spinner_alone_is_in_flight(self):
+        # Claude Code 2.1.322 prints no "esc to interrupt" while a turn runs.
+        a, b = (t.replace(" · esc to interrupt", "") for t in (_TURN_A, _TURN_B))
+        self.assertFalse(_mod.cli_wedge.frame_working(b))
+        self.assertEqual(compose_state(b, "unknown", True, prev_pane=a)[0], "running")
+        self.assertEqual(compose_state(a, "unknown", True, prev_pane=a)[0], "hung")
+
     def test_the_first_poll_has_no_motion_to_see(self):
         st, *_ = compose_state(_TURN_A, "unknown", True)
         self.assertEqual(st, "hung")
@@ -805,10 +880,59 @@ class TestMovingTurnIsNotHung(unittest.TestCase):
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
                 patch.object(_mod.time, "monotonic", lambda: now[0]), \
                 patch.object(_mod.time, "time", lambda: wall_now[0]), \
-                patch.object(_mod.time, "sleep", _sleep), \
+                patch.object(_mod, "_sleep", _sleep), \
                 patch.object(sys, "argv", argv), self.assertRaises(_Stop):
             main()
         return states
+
+
+# The CLI's refusal when its 5-hour window runs out, as a refused turn printed it.
+_HOUR_LIMIT_LINE = "You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)"
+
+
+class TestHourWindowLimitWording(unittest.TestCase):
+    """The CLI names its 5-hour window by its length; any "N-hour limit" is a limit like
+    "session limit", so a turn it refuses is turn-rejected and its menu is session-limit."""
+
+    def _turn(self, line=_HOUR_LIMIT_LINE, done="✻ Worked for 0s\n", below=""):
+        return f"❯ TASK_FILE: task-1.txt\n  ⎿  {line}\n{done}" + _IDLE_FOOTER.replace(
+            "  ⏵⏵", below + "  ⏵⏵", 1)
+
+    def test_a_refused_turn_without_a_banner_is_turn_rejected(self):
+        for line in (_HOUR_LIMIT_LINE, "You've hit your 24-hour limit · resets Dec 14 at 9am",
+                     "You've hit your 5-hour limit"):
+            for done in ("✻ Worked for 0s\n", "✻ Cooked for 1s · done 7:12 PM\n"):
+                with self.subTest(line=line, done=done):
+                    st, _d, prompt, kind = compose_state(self._turn(line, done), "idle", True)
+                    self.assertEqual((st, kind, prompt), ("blocked-human", "turn-rejected", line))
+                    self.assertTrue(_mod.is_usage_limit(kind, prompt))
+
+    def test_a_one_row_banner_under_the_refused_turn_keeps_the_turn_rejected_reading(self):
+        # The refusal is the evidence: a lone "Usage limit reached" row carries no wait to read.
+        pane = self._turn(below="  ⚠ Usage limit reached · limit resets 8:50pm\n")
+        self.assertEqual(compose_state(pane, "idle", True)[3], "turn-rejected")
+
+    def test_the_two_row_banner_is_the_usage_limit_wait(self):
+        pane = self._turn(below="  ⚠ Usage limit reached · limit resets 8:50pm\n"
+                                "  Continuing automatically at 8:50pm · Esc to cancel\n")
+        st, *_rest, kind = compose_state(pane, "idle", True, styled_pane=pane)
+        self.assertEqual((st, kind), ("blocked-human", "usage-limit"))
+
+    def test_the_limit_menu_naming_the_hour_window_reads_as_the_session_window_does(self):
+        def menu(line):
+            return (f"  ⎿  {line}\n  What do you want to do?\n"
+                    "  ❯ 1. Stop and wait for limit to reset\n    2. Switch to extra usage\n"
+                    "  Enter to confirm · Esc to cancel\n")
+        hour = compose_state(menu(_HOUR_LIMIT_LINE), "idle", True)
+        session = compose_state(menu(_HOUR_LIMIT_LINE.replace("5-hour", "session")), "idle", True)
+        self.assertEqual((hour[0], hour[3]), (session[0], session[3]))
+        self.assertTrue(_mod.is_usage_limit(hour[3], hour[2]))
+
+    def test_hours_in_other_text_are_not_a_limit(self):
+        for line in ("Booked a 5-hour slot; the limit is fine.", "Ran the 5-hour test suite."):
+            with self.subTest(line=line):
+                st, *_rest, kind = compose_state(self._turn(line), "idle", True)
+                self.assertEqual((st, kind), ("idle-ready", None))
 
 
 class TestRefusedTurn(unittest.TestCase):
@@ -1192,10 +1316,10 @@ class TestComposerText(unittest.TestCase):
 class TestAutoAnswer(unittest.TestCase):
     """M4 decision safety: only strictly-safe gates auto-answer; all else escalates."""
 
-    def test_allowlist_is_exactly_press_enter_and_the_fable_switches(self):
+    def test_allowlist_is_exactly_press_enter_and_the_fable_switch_row(self):
         self.assertEqual(auto_answer("press-enter"), "Enter")
         self.assertEqual(auto_answer("fable-limit"), "Enter")
-        self.assertEqual(set(_mod._AUTO_ANSWER), {"press-enter", "fable-limit", "fable-limit-refused"})
+        self.assertEqual(set(_mod._AUTO_ANSWER), {"press-enter", "fable-limit"})
 
     def test_login_never_auto_answered(self):
         self.assertIsNone(auto_answer("login"))
@@ -1360,6 +1484,19 @@ class TestCodexIdleIsNotHung(unittest.TestCase):
             self.assertEqual(json.load(f)["state"], "idle-ready")
 
 
+_SWITCH = "the automatic switch"
+
+
+def _switches(sent):
+    """auto_switch_step standing in for the whole switch: it answers the CLI's own Fable refusal once an episode."""
+    def step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now, enabled=True, own=False, **k):
+        if not (own and enabled and state == "blocked-human") or memo.get("settled"):
+            return None, memo
+        sent.append((socket, session, _SWITCH))
+        return "switched", {"settled": True}
+    return step
+
+
 class TestMainAutoAnswerWiring(unittest.TestCase):
     """One --once tick against a Fable-limit pane: the key is typed through send_keys
     and the signal file records it; --no-auto-answer only reports."""
@@ -1383,6 +1520,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
                 patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
                 patch.object(_mod, "gateway_alive", lambda *a: True), \
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "auto_switch_step", _switches(sent)), \
                 patch.object(_mod, "send_keys", lambda s, sess, k: sent.append((s, sess, k)) or True), \
                 patch.object(sys, "argv", argv):
             main()
@@ -1395,6 +1533,17 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         self.assertEqual(payload["kind"], "fable-limit")
         self.assertEqual(payload["auto_answered"]["kind"], "fable-limit")
         self.assertEqual(payload["auto_answered"]["key"], "Enter")
+
+    def test_a_menu_sutando_is_reading_asks_nobody_and_one_left_open_does(self):
+        from unittest.mock import patch
+        import time as _time
+        menu = ("  Select model\n  ❯ 1. Opus  Opus 5.5 · For complex work\n    2. Haiku  Haiku 5.5 · Fastest\n\n"
+                "  s to use this session only · Enter to save · Esc to cancel\n")
+        rec = {"session": "sutando-core", "opened_at": _time.time(), "claim_window_s": 45.0, "dismiss_after_s": 5.0, "attended_s": 45.0}
+        for kept, state in ((rec, "running"), ({**rec, "opened_at": _time.time() - 60}, "blocked-human"), (None, "blocked-human")):
+            with patch.object(_mod.self_opened_gate, "load", lambda *a: kept):
+                sent, payload = self._tick([], pane=menu)
+            self.assertEqual((sent, payload["state"]), ([], state))
 
     def test_caret_on_the_paying_option_is_escalated_never_typed(self):
         sent, payload = self._tick([], pane=_FABLE_LIMIT_UNFOCUSED)
@@ -1411,10 +1560,10 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         self.assertNotIn("auto_answered", payload)
 
     def test_a_refused_turn_types_only_the_switch_on_its_tick(self):
-        sent, payload = self._tick([], pane=_FABLE_REFUSED_MONITOR)
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model opus", "Enter"))])
-        self.assertEqual(payload["auto_answered"]["kind"], "fable-limit-refused")
-        self.assertEqual(payload["auto_answered"]["episode"], payload["auto_answered"]["at"])
+        sent, payload = self._tick([], pane=_own(_FABLE_REFUSED_MONITOR))
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", _SWITCH)])
+        self.assertEqual((payload["state"], payload["kind"]), ("blocked-human", "turn-rejected"), "a refused turn like any other")
+        self.assertNotIn("auto_answered", payload)
 
     def test_no_auto_answer_flag_reports_only(self):
         sent, payload = self._tick(["--no-auto-answer"])
@@ -1422,7 +1571,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         self.assertEqual(payload["kind"], "fable-limit")
         self.assertNotIn("auto_answered", payload)
 
-    def _ticks(self, panes, extra_args=()):
+    def _ticks(self, panes, extra_args=(), fail_keys=(), send=None):
         """Run main() across len(panes) real loop iterations (no --once): one
         capture() result per tick, time.sleep stubbed to stop once every pane
         has been consumed."""
@@ -1459,8 +1608,10 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
                 patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
                 patch.object(_mod, "gateway_alive", lambda *a: True), \
                 patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
-                patch.object(_mod, "send_keys", lambda s, sess, k: sent.append((s, sess, k)) or True), \
-                patch.object(_mod.time, "sleep", fake_sleep), \
+                patch.object(_mod, "auto_switch_step", _switches(sent)), \
+                patch.object(_mod, "send_keys",
+                             send or (lambda s, sess, k: sent.append((s, sess, k)) or k not in fail_keys)), \
+                patch.object(_mod, "_sleep", fake_sleep), \
                 patch.object(sys, "argv", argv):
             try:
                 main()
@@ -1471,25 +1622,204 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
     def test_a_pending_follow_up_fires_once_idle_clears(self):
         # Tick 1 types the refused-turn switch and arms the follow-up; tick 2's
         # plain idle pane (no refusal line) fires it instead of re-typing.
-        sent = self._ticks([_FABLE_REFUSED_MONITOR, _IDLE])
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model opus", "Enter")),
+            ("/tmp/x.sock", "sutando-core", _SWITCH),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
 
     def test_a_draft_at_idle_ready_holds_the_follow_up_in_the_loop(self):
         draft = _IDLE.replace("❯ ", "❯ half-typed reply")
-        sent = self._ticks([_FABLE_REFUSED_MONITOR, draft, draft])
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model opus", "Enter"))])
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), draft, draft])
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", _SWITCH)])
 
     def test_a_second_refusal_within_the_cooldown_is_not_retyped(self):
         # tick2 (idle) resets answered_prompt; tick3's recurring refusal must
         # not be retyped inside TYPED_ANSWER_COOLDOWN_S.
-        sent = self._ticks([_FABLE_REFUSED_MONITOR, _IDLE, _FABLE_REFUSED_MONITOR])
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE, _own(_FABLE_REFUSED_MONITOR)])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model opus", "Enter")),
+            ("/tmp/x.sock", "sutando-core", _SWITCH),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
+
+
+class TestResumeAfterSignIn(unittest.TestCase):
+    """A /login on the core pane leaves the CLI idle with the refused /startup never re-run, so
+    nothing re-arms its watcher or crons; the monitor types the boot prompt once."""
+    _ticks = TestMainAutoAnswerWiring._ticks
+    SIGNED_IN = _REFUSED_TURNS + "❯ /login\n  ⎿  Login successful\n" + _IDLE_FOOTER
+    BOOT = ("/tmp/x.sock", "sutando-core", ("/startup", "Enter"))
+
+    def test_the_boot_prompt_is_typed_once_after_a_sign_in(self):
+        self.assertEqual(self._ticks([self.SIGNED_IN, self.SIGNED_IN]), [self.BOOT])
+
+    def test_a_turn_after_the_sign_in_is_not_re_prompted(self):
+        ran = self.SIGNED_IN.replace(_IDLE_FOOTER, _STARTUP_OK_TURN + _IDLE_FOOTER)
+        self.assertEqual(self._ticks([ran]), [])
+
+    def test_a_draft_a_seat_or_no_auto_answer_is_never_typed_into(self):
+        draft = self.SIGNED_IN.replace("❯ \n", "❯ half-typed reply\n")
+        self.assertEqual(self._ticks([draft]), [])
+        self.assertEqual(self._ticks([self.SIGNED_IN], ["--seat", "worker-1"]), [])
+        self.assertEqual(self._ticks([self.SIGNED_IN], ["--no-auto-answer"]), [])
+
+    def test_a_refused_boot_prompt_is_not_retyped_within_the_cooldown(self):
+        again = self.SIGNED_IN.replace(_IDLE_FOOTER, _REFUSED_TURNS + _IDLE_FOOTER)
+        self.assertEqual(self._ticks([self.SIGNED_IN, again, self.SIGNED_IN]), [self.BOOT])
+
+    def test_the_live_v2_1_275_idle_frame_after_a_sign_in_is_resumed(self):
+        live = "Login successful\n" + TestComposerText.LIVE_PLACEHOLDER_PANE
+        self.assertEqual(self._ticks([live]), [self.BOOT])
+
+    def test_the_words_quoted_outside_a_login_result_are_not_resumed(self):
+        for quoted in ("❯ check the auth log\n⏺ Bash(tail -1 auth.log)\n  ⎿  Login successful\n",
+                       "❯ did it work?\n● The CLI printed this line:\n  Login successful\n",
+                       "❯ the worker said:\n  Login successful\n  is that enough?\n",
+                       "❯ the worker printed:\n  ⎿ Login successful\n  was that enough?\n"):
+            with self.subTest(quoted):
+                self.assertEqual(self._ticks([_REFUSED_TURNS + quoted + _IDLE_FOOTER]), [])
+
+    def test_one_capture_drives_one_actor_and_resume_waits_for_a_fresh_one(self):
+        # A pending model-switch follow-up and a sign-in on the same frame: the follow-up
+        # goes first; the boot prompt is judged again on the next capture.
+        both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both, both])
+        self.assertEqual([k for _s, _x, k in sent],
+                         [_SWITCH, ("continue", "Enter"), ("/startup", "Enter")])
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both])
+        self.assertEqual([k for _s, _x, k in sent], [_SWITCH, ("continue", "Enter")])
+
+    def test_a_failed_follow_up_send_still_spends_the_capture(self):
+        # The follow-up's Enter failed: "continue" may sit staged in the composer, so the
+        # boot prompt must wait for a fresh capture instead of submitting "continue/startup".
+        both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both], fail_keys=(("continue", "Enter"),))
+        self.assertEqual([k for _s, _x, k in sent], [_SWITCH, ("continue", "Enter")])
+
+    def test_resume_step_skips_codex_and_honours_the_cooldown(self):
+        rs = _mod.resume_step
+        self.assertEqual(rs("idle-ready", self.SIGNED_IN, None, "", None, 0.0), ("/startup", "Enter"))
+        self.assertIsNone(rs("idle-ready", self.SIGNED_IN, "codex", "", None, 0.0))
+        self.assertIsNone(rs("blocked-known", self.SIGNED_IN, None, "", None, 0.0))
+        self.assertIsNone(rs("idle-ready", self.SIGNED_IN, None, "", 0.0, 1.0))
+        self.assertEqual(rs("idle-ready", self.SIGNED_IN, None, "", 0.0, _mod.TYPED_ANSWER_COOLDOWN_S + 1),
+                         ("/startup", "Enter"))
+
+
+def _outcome(code):
+    from delivery.pane_gate import Outcome
+    return Outcome("x", code, "as the test says")
+
+
+class TestARefusedLine(unittest.TestCase):
+    """What the monitor does with a line that the sender refused, through its own loop and its own send."""
+
+    def asked(self, codes, *panes, answers=None):
+        """The lines the sender was asked for, one exit code for each; `answers` stands in for the allowlist."""
+        asked, codes, real = [], iter(codes), _mod.send_keys
+
+        def deliver(line, *a, **kw):
+            asked.append(line)
+            return _outcome(next(codes))
+        patch = unittest.mock.patch.object
+        ticks = TestMainAutoAnswerWiring._ticks
+        with patch(_mod, "_pg_deliver", deliver), patch(_mod, "_refused_at", {}), \
+                patch(_mod, "_AUTO_ANSWER", {**_mod._AUTO_ANSWER, **(answers or {})}):
+            ticks(self, list(panes), send=real)
+        return asked
+
+    def test_it_is_not_typed_again_at_every_tick(self):
+        gate = "Press Enter to continue\n"
+        self.assertEqual(self.asked([11] * 10, *[gate] * 10, answers={"press-enter": ("/model opus", "Enter")}), ["/model opus"])
+        signed_in = TestResumeAfterSignIn.SIGNED_IN
+        self.assertEqual(self.asked([11] * 10, *[signed_in] * 10), ["/startup"])
+
+    def test_a_follow_up_stays_owed_only_when_nothing_went(self):
+        refused = _own(_FABLE_REFUSED_MONITOR)
+        for code, lines in ((0, 1), (5, 2), (7, 2), (8, 2), (10, 2), (11, 2), (12, 2), (9, 1), (125, 1), (1, 1)):
+            with self.subTest(code), unittest.mock.patch.object(_mod, "SEND_RETRY_S", 0.0):
+                self.assertEqual(self.asked([code, 0, 0], refused, _IDLE, _IDLE, _IDLE), ["continue"] * lines)
+
+    def test_every_asker_waits_and_another_line_does_not(self):
+        with unittest.mock.patch.object(_mod, "_refused_at", {}), unittest.mock.patch.object(_mod, "session_runtime", lambda *a: "claude"), \
+                unittest.mock.patch.object(_mod.time, "monotonic") as clock:
+            codes, asked = [11, 0, 0, 0], []
+            with unittest.mock.patch.object(_mod, "_pg_deliver", lambda line, *a, **kw: asked.append(line) or _outcome(codes[len(asked) - 1])):
+                for now, line, want in ((100, "/model", None), (129, "/model", None), (129, "continue", True), (130, "/model", True), (131, "/model", True)):
+                    clock.return_value = float(now)
+                    self.assertIs(_mod.send_keys("/s", "seat", (line, "Enter")), want, (now, line))
+            self.assertEqual(asked, ["/model", "continue", "/model", "/model"])
+
+
+class TestGreySuggestionIsNoDraft(unittest.TestCase):
+    """Claude Code can show a grey suggested reply in an empty composer. Only its colour tells it from a typed draft."""
+    _ticks = TestMainAutoAnswerWiring._ticks
+    GREY = "\x1b[38;5;246m❯\xa0\x1b[39m\x1b[38;5;246mrun the tests\x1b[39m\n"
+    TYPED = "\x1b[39m❯\xa0run the tests\x1b[39m\n"
+
+    def sent(self, *panes):
+        return [k for _socket, _session, k in self._ticks(list(panes))]
+
+    def both(self, pane):
+        """`pane` with the grey suggestion in its composer, and with the same words typed."""
+        head, _, tail = pane.rpartition("❯ \n")
+        return head + self.GREY + tail, head + self.TYPED + tail
+
+    def test_the_boot_prompt_after_a_sign_in(self):
+        grey, typed = self.both(TestResumeAfterSignIn.SIGNED_IN)
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [("/startup", "Enter")])
+
+    def test_the_continue_after_a_model_switch(self):
+        grey, typed = self.both(_IDLE)
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), typed), [_SWITCH])
+        self.assertEqual(self.sent(_own(_FABLE_REFUSED_MONITOR), grey), [_SWITCH, ("continue", "Enter")])
+
+    def test_a_turn_refused_at_the_fable_limit(self):
+        grey, typed = self.both(_own(_FABLE_REFUSED_MONITOR))
+        self.assertEqual(self.sent(typed), [])
+        self.assertEqual(self.sent(grey), [_SWITCH])
+
+    def test_a_turn_refused_at_any_other_limit(self):
+        refused = _REFUSED_TURNS + _IDLE_FOOTER
+        own = "❯ go on\n  ⎿ \xa0\x1b[38;5;211mYou've hit your usage limit · resets 3am\x1b[39m\n" + _IDLE_FOOTER    # no completion line
+        for pane in (refused, own):
+            for shown, kind in zip((pane, *self.both(pane)), ("turn-rejected", "turn-rejected", None)):
+                with self.subTest(shown):
+                    kinds, real = [], _mod.compose_state
+
+                    def spy(*args, **kw):
+                        said = real(*args, **kw)
+                        kinds.append(said[3])
+                        return said
+                    with unittest.mock.patch.object(_mod, "compose_state", spy):
+                        self.sent(shown)
+                    self.assertEqual(kinds, [kind])
+
+    def test_the_plain_screen_has_the_same_rows(self):
+        for shown in (*_KEPT.values(), "", "a", "\n", self.GREY):
+            plain, bare = _mod._plain(shown), _mod._ANSI_SGR.sub("", shown)
+            self.assertEqual(plain.count("\n"), bare.count("\n"), shown)
+            changed = [row for row, was in zip(plain.split("\n"), bare.split("\n")) if row != was]
+            self.assertIn(changed, ([], ["❯ "]), shown)
+
+    def test_what_a_person_typed_is_a_draft_in_any_colour_and_on_any_row(self):
+        rule = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m\n"
+        foot = rule + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+        # The first two as Claude Code 2.1.353 drew them.
+        for box, empty in (("\x1b[39m❯\xa0\x1b[7m \x1b[0m\n", True), ("\x1b[39m❯\xa0\x1b[38;5;153m/compact\x1b[7m\x1b[39m \x1b[0m\n", False),
+                           ("\x1b[38;5;246m❯\xa0\x1b[38;5;153m/compact\x1b[39m\n", False), ("\x1b[39m❯\xa0\n  a second row\n", False),
+                           (self.GREY, True), (self.TYPED, False), ("\x1b[39m❯\xa0run\x1b[38;5;246m the tests\x1b[39m\n", False)):
+            with self.subTest(box):
+                self.assertEqual(_mod._composer_is_empty(rule + box + foot), empty)
+                self.assertEqual(_mod._composer_is_empty(_mod._plain(rule + box + foot)), empty)
+
+
+# The same cases with the suggestion as tmux shows it, which is not as it is written above.
+_KEPT = json.loads((_Path(__file__).parent / "fixtures/composer-captures.json").read_text(encoding="utf-8"))
+for _case in ("a grey mark, a dim suggestion", "a grey mark, a grey suggestion", "a hint of the program"):
+    _name = "TestGreySuggestionAsTmuxShows_" + _case.replace(",", "").replace(" ", "_")
+    globals()[_name] = type(_name, (TestGreySuggestionIsNoDraft,), {"GREY": _KEPT[f"claude: {_case}"].split("\n")[1] + "\x1b[0m\n"})
 
 
 class TestSendKeys(unittest.TestCase):
@@ -1575,6 +1905,34 @@ class TestStyledPermissionCaretRow(unittest.TestCase):
         self.assertEqual(tui_gate.keys_for(req, prompt, state), ["Down", "Down", "Enter"])
 
 
+class TestStyledWriteFileDialog(unittest.TestCase):
+    """#5544 verification: a Write dialog asks "Do you want to create", which no permission
+    signature names, so only its caret row makes it a gate; lose it and the card is Open terminal."""
+
+    STYLED = (
+        " Create file\n"
+        "\x1b[38;5;246m" + "╌" * 60 + "\x1b[39m\n"
+        " notes/plan.md\n"
+        "   1 # Plan\n"
+        "\x1b[38;5;246m" + "╌" * 60 + "\x1b[39m\n"
+        " Do you want to create plan.md?\n"
+        " \x1b[38;5;153m❯\x1b[39m \x1b[38;5;246m1. \x1b[38;5;153mYes\x1b[39m\n"
+        "   \x1b[38;5;246m2. \x1b[39mYes, allow all edits during this session (shift+tab)\n"
+        "   \x1b[38;5;246m3. \x1b[39mNo\n"
+        "\n"
+        " \x1b[38;5;246mEsc to cancel · Tab to amend\x1b[39m\n")
+
+    def test_the_write_card_offers_yes_that_types_into_the_dialog(self):
+        from hitl import tui_gate
+        plain = _mod._ANSI_SGR.sub("", self.STYLED)
+        state, detail, prompt, kind = compose_state(plain, "idle", True, styled_pane=self.STYLED)
+        req = tui_gate.requirement_for(state, kind, prompt, "s", detail, "fallback")
+        self.assertEqual(req.kind, "permission")
+        self.assertEqual([a.label for a in req.actions], ["No", "Yes", "Open terminal"])
+        req.chosen_action = "allow"
+        self.assertEqual(tui_gate.keys_for(req, prompt, state), ["Enter"])
+
+
 class TestEnsureTmuxOnPath(unittest.TestCase):
     """Mini-verified 2026-07-14: a detached spawn without Homebrew on PATH made bare
     `tmux` fail → healthy core mis-read as crashed. The monitor must self-heal PATH."""
@@ -1605,6 +1963,31 @@ class TestEnsureTmuxOnPath(unittest.TestCase):
             self.assertEqual(os.environ["PATH"], "/usr/bin")  # untouched
         finally:
             _mod.shutil.which = orig_which
+            os.environ["PATH"] = orig_path
+
+
+    def test_prepends_the_shared_resolvers_dir(self):
+        from unittest.mock import patch
+        orig_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = "/usr/bin"
+            with patch.object(_mod.shutil, "which", return_value=None), \
+                    patch.object(_mod.tmux_probe, "tmux_binary", return_value="/fake/dir/tmux"):
+                _mod._ensure_tmux_on_path()
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], "/fake/dir")
+        finally:
+            os.environ["PATH"] = orig_path
+
+    def test_bare_fallback_leaves_path_alone(self):
+        from unittest.mock import patch
+        orig_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = "/usr/bin"
+            with patch.object(_mod.shutil, "which", return_value=None), \
+                    patch.object(_mod.tmux_probe, "tmux_binary", return_value="tmux"):
+                _mod._ensure_tmux_on_path()
+            self.assertEqual(os.environ["PATH"], "/usr/bin")
+        finally:
             os.environ["PATH"] = orig_path
 
 
@@ -1903,6 +2286,14 @@ _ALERT_DONE = ("● room-destination change that's already shipped.\n"
                + _STALE_BANNER + _SEAT_FOOTER)
 _REFUSED_LIMIT_TURN = ("❯ check the inbox\n  ⎿  You've hit your session limit · resets 2am\n"
                        "✻ Worked for 0s\n" + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER)
+# A worker seat stopped at its limit with a delivered task refused under the CLI's live banner.
+_REFUSED_UNDER_BANNER = ("❯ TASK_FILE: task-1.txt\n  ⎿  You've hit your 5-hour limit\n"
+                         "✻ Worked for 0s\n" + _RULE + "❯ \n" + _RULE
+                         + "  ⚠ Usage limit reached · limit resets 8:50pm\n"
+                           "  Continuing automatically at 8:50pm · Esc to cancel\n" + _SEAT_FOOTER)
+# The same banner over a turn that ran: only the pool's answer says whether it holds anything.
+_BANNER_OVER_WORK = ("❯ TASK_FILE: task-1.txt\n● Logged the result.\n✻ Worked for 2m 27s · done 6:12 PM\n"
+                     + _REFUSED_UNDER_BANNER.split(_RULE, 1)[1])
 _LIMIT_MENU = ("  ⎿  You've hit your weekly limit · resets Sep 27 at 2am\n"
                "  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n"
                "    2. Switch to extra usage\n  Enter to confirm · Esc to cancel\n")
@@ -1911,8 +2302,8 @@ _PERMISSION = ("● I need to run a command.\n  Bash command\n    rm -rf build\n
 
 
 class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
-    """A seat watcher pages a gate only on a prompt on screen; a limit banner holding a
-    worker's queued work is the pool supervisor's to page, since only it reads that queue."""
+    """A seat watcher that owes no work pages a gate only on a prompt on screen; whether a
+    worker owes work is its pool's answer, read through the pool's `--owes-work-cmd`."""
 
     def _seat(self, panes, owes=False):
         baseline, out = None, []
@@ -1963,7 +2354,7 @@ class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
             with self.subTest(spinner=name):
                 self.assertNotIn("blocked-human", self._seat([pane] * 3, owes=True))
 
-    def test_owes_work_is_the_cores_queue_and_never_a_worker_seats(self):
+    def test_owes_work_is_the_cores_queue_and_a_seat_without_its_pools_check_owes_none(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             ws = _Path(td)
@@ -1973,6 +2364,121 @@ class TestStaleBannerOnASeatDoesNotPage(unittest.TestCase):
             (ws / "tasks" / "task-1.txt").write_text("task: x\n")
             self.assertIs(_mod.owes_work("", ws), True)
             self.assertIs(_mod.owes_work("worker-seat", ws), False)
+            # The core's own queue never answers for a seat, even with the pool's check given.
+            self.assertIs(_mod.owes_work("worker-seat", ws, _owes_cmd("false")), False)
+
+
+def _owes_cmd(out, code=0):
+    """A stand-in for the pool's injected check: prints `out`, exits `code`."""
+    return [sys.executable, "-c", f"import sys; print({out!r}); sys.exit({code})"]
+
+
+class TestMonitorLoopRecapturesAfterTheOwesQuery(unittest.TestCase):
+    """The seat monitor's own loop: a pool query that ran this tick (a cache miss) may have taken
+    seconds, so the frame captured before it is never classified or acted on; the next capture is."""
+
+    def _run(self, frames, answer=True, on_query=None):
+        import tempfile
+        from unittest.mock import patch
+        frames = list(frames)
+        captured, seen, replied = [], [], []
+        out = os.path.join(tempfile.mkdtemp(), "core-supervisor.worker-1.json")
+
+        class _RH:
+            TMUX_SOCKET = SESSION = None
+
+            def derive(self):
+                return {"health": "idle", "signals": {"process": True}}
+
+        def capture(sock, sess):
+            pane = frames.pop(0) if len(frames) > 1 else frames[0]
+            captured.append(pane)
+            return pane
+
+        def query(cmd):
+            if on_query:
+                on_query(frames)
+            return answer
+
+        def switch(memo, ws, sock, sess, runtime, seat, state, kind, prompt, now, enabled=True, **k):
+            seen.append((state, kind))
+            return None, memo
+        argv = ["core-input-watch.py", "--socket", "/tmp/x.sock", "--session", "sutando-worker-1",
+                "--out", out, "--once", "--stable", "1", "--no-chat-escalation", "--seat", "worker 1",
+                "--quota-card-script", "", "--owes-work-cmd", "pool-owes worker-1"]
+        with patch.object(_mod, "capture_styled", capture), \
+                patch.object(_mod, "_load_runtime_health", lambda: _RH()), \
+                patch.object(_mod, "gateway_alive", lambda *a: True), \
+                patch.object(_mod, "_ensure_tmux_on_path", lambda: None), \
+                patch.object(_mod, "session_runtime", lambda *a: "claude"), \
+                patch.object(_mod, "run_owes_cmd", query), \
+                patch.object(_mod, "auto_switch_step", switch), \
+                patch.object(_mod, "limit_reply_step", lambda ws, cur, *a, **k: replied.append(cur[:2])), \
+                patch.object(_mod, "send_keys", lambda *a: self.fail("no key may be sent")), \
+                patch.object(sys, "argv", argv):
+            main()
+        with open(out) as f:
+            return captured, seen, replied, json.load(f)
+
+    def test_a_banner_that_resolves_while_the_query_runs_is_never_acted_on(self):
+        # The seat moved on: a turn ran after the refusal and the banner is gone.
+        idle = (_REFUSED_UNDER_BANNER.split(_RULE, 1)[0] + "❯ TASK_FILE: task-1.txt\n● Picked it up.\n"
+                "✻ Worked for 1m 2s\n" + _RULE + "❯ \n" + _RULE + _SEAT_FOOTER)
+
+        def resolves(frames):
+            frames[:] = [idle]
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER], on_query=resolves)
+        self.assertEqual(captured, [_REFUSED_UNDER_BANNER, idle])
+        self.assertEqual(seen, [("idle-ready", None)])
+        self.assertEqual(replied, [("idle-ready", None)])
+        self.assertEqual(payload["state"], "idle-ready")
+
+    def test_control_a_banner_still_standing_is_acted_on_from_the_fresh_frame(self):
+        captured, seen, replied, payload = self._run([_REFUSED_UNDER_BANNER])
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(seen, [("blocked-human", "usage-limit")])
+        self.assertEqual((payload["state"], payload["kind"]), ("blocked-human", "usage-limit"))
+
+
+class TestWorkerSeatOwesWorkThroughItsPool(unittest.TestCase):
+    """A worker seat refused a task under a limit owes it: the banner holds as a usage limit,
+    so auto-switch and the limit hold run. Nothing owed still reads idle; unknown holds."""
+
+    def _state(self, cmd, pane=_REFUSED_UNDER_BANNER):
+        owes = _mod.owes_work("worker-seat", _Path("/nonexistent-ws"), cmd)
+        stale, _ = _mod.limit_step(pane, None, "/nonexistent-ws", owes_work=owes)
+        st = compose_state(pane, "idle", True, limit_stale=stale, styled_pane=pane)
+        return owes, stale, (st[0], st[3])
+
+    def test_a_seat_refused_a_task_is_held_at_the_usage_limit(self):
+        self.assertEqual(self._state(_owes_cmd("true")), (True, False, ("blocked-human", "usage-limit")))
+
+    def test_a_seat_that_owes_nothing_still_outruns_the_banner(self):
+        self.assertEqual(self._state(_owes_cmd("false"), _BANNER_OVER_WORK), (False, True, ("idle-ready", None)))
+        self.assertEqual(self._state(_owes_cmd("true"), _BANNER_OVER_WORK),
+                         (True, False, ("blocked-human", "usage-limit")))
+
+    def test_a_refused_turn_at_the_footer_pages_whatever_the_pool_answers(self):
+        # The banner goes stale, but the refused turn is its own evidence (pane_gate's refusal grammar).
+        self.assertEqual(self._state(_owes_cmd("false")), (False, True, ("blocked-human", "turn-rejected")))
+
+    def test_an_unreadable_answer_holds_like_owed(self):
+        for name, cmd in (("unknown", _owes_cmd("unknown")), ("failed run", _owes_cmd("true", 1)),
+                          ("garbage", _owes_cmd("maybe")), ("missing", ["/nonexistent/owes-cmd"])):
+            with self.subTest(answer=name):
+                self.assertEqual(self._state(cmd), (None, False, ("blocked-human", "usage-limit")))
+
+    def test_the_answer_is_reused_within_its_ttl_and_asked_again_after(self):
+        from unittest.mock import patch
+        calls = []
+        with patch.object(_mod, "run_owes_cmd", lambda c: calls.append(c) or True):
+            memo = {}
+            self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0), True)
+            self.assertEqual(memo["asked"], 1)
+            self.assertIs(_mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S - 1), True)
+            self.assertEqual(len(calls), 1)
+            _mod.owes_work("s", None, ["x"], memo, now=100.0 + _mod.OWES_CMD_TTL_S)
+            self.assertEqual(len(calls), 2)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 directory")
     def test_an_unreadable_queue_keeps_the_limit_block_and_an_empty_one_strips_it(self):
@@ -2041,6 +2547,58 @@ class TestLiveIdleSeatUnderAPinnedBanner(unittest.TestCase):
         self.assertFalse(stale)
         st = compose_state(_LIVE_IDLE_SEAT, "idle", True, limit_stale=stale, styled_pane=_LIVE_IDLE_SEAT)
         self.assertEqual((st[0], st[3]), ("blocked-human", "usage-limit"))
+
+
+class TestUsageLimitContinuingShortly(unittest.TestCase):
+    """Near the reset the CLI's usage-limit footer reads "Usage limit reached · limit resets <t>" over
+    "Continuing shortly · Esc to cancel". The captured tail often holds only the second row, which
+    read as an unknown prompt: a held seat was carded as "awaiting user: unknown" instead of as its
+    usage limit. The panes are synthetic, reduced from a real capture."""
+
+    FULL = "  Usage limit reached · limit resets 3pm\n  Continuing shortly · Esc to cancel\n"
+    ROW_ONLY = {
+        "status line, empty composer":
+            "  Agent: request failed\n  ❯\n  Continuing shortly · Esc to cancel\n",
+        "status line, no composer":
+            "  Agent: request failed\n  Continuing shortly · Esc to cancel\n",
+    }
+
+    def test_the_full_footer_is_the_usage_limit(self):
+        self.assertEqual(classify(self.FULL)[0], "usage-limit")
+        self.assertEqual(compose_state(self.FULL, "idle", True)[:2],
+                         ("blocked-human", "awaiting user: usage-limit"))
+
+    def test_the_continuing_row_alone_is_the_usage_limit_not_an_unknown_prompt(self):
+        for name, pane in self.ROW_ONLY.items():
+            with self.subTest(name):
+                self.assertEqual(classify(pane)[0], "usage-limit")
+                self.assertEqual(compose_state(pane, "idle", True)[1], "awaiting user: usage-limit")
+
+    def test_a_lowercase_cancel_hint_reads_the_same(self):
+        for name, pane in dict(self.ROW_ONLY, full=self.FULL).items():
+            with self.subTest(name):
+                pane = pane.replace("Esc to cancel", "esc to cancel")
+                self.assertEqual(classify(pane)[0], "usage-limit")
+                self.assertEqual(compose_state(pane, "idle", True)[:2],
+                                 ("blocked-human", "awaiting user: usage-limit"))
+
+    def test_the_footer_under_a_session_limit_stays_that_screen(self):
+        pane = "  You've hit your session limit · resets 3pm\n  Continuing shortly · Esc to cancel\n"
+        self.assertEqual(classify(pane)[0], "session-limit")
+
+    def test_the_earlier_phase_of_the_same_footer_reads_the_same(self):
+        for row in ("Continuing automatically at 3pm · Esc to cancel",
+                    "Continuing automatically shortly · Esc to cancel"):
+            with self.subTest(row):
+                self.assertEqual(classify(f"  Agent: idle\n  {row}\n")[0], "usage-limit")
+
+    def test_only_the_cancellable_row_is_the_limit(self):
+        """A "Continuing shortly" row that asks for Enter is not the footer and keeps its own reading."""
+        pane = "  Something new\n  Continuing shortly · Press Enter to retry now\n"
+        self.assertNotEqual(classify(pane)[0], "usage-limit")
+
+    def test_a_real_dialog_under_the_footer_is_that_dialog(self):
+        self.assertEqual(classify(self.FULL + _LOGIN_MENU)[0], "login")
 
 
 if __name__ == "__main__":

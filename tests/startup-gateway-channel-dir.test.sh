@@ -73,20 +73,20 @@ run_loop() {  # $1 = extra env assignments (string), evaluated before the block;
 
 # Case 1: default convention — instance "dev" gets channels/dev-ag2space/.
 OUT="$(run_loop 'export AG2_REMOTE_TOKEN_DEV=tok-dev')"
-echo "$OUT" | grep -q '^REMOTE_TASK_CHANNEL_DIR=dev-ag2space$' \
+grep -q <<<"$OUT" '^REMOTE_TASK_CHANNEL_DIR=dev-ag2space$' \
   || { echo "FAIL: dev instance did not get REMOTE_TASK_CHANNEL_DIR=dev-ag2space"; echo "$OUT"; cat "$TMP/loop-out"; exit 1; }
-echo "$OUT" | grep -q '^GATEWAY_INSTANCE=dev$' \
+grep -q <<<"$OUT" '^GATEWAY_INSTANCE=dev$' \
   || { echo "FAIL: dev instance did not get GATEWAY_INSTANCE=dev"; echo "$OUT"; exit 1; }
 echo "  ok  dev instance defaults to dev-ag2space"
-echo "$OUT" | grep -q '^REMOTE_PROACTIVE_ROOM=$' \
+grep -q <<<"$OUT" '^REMOTE_PROACTIVE_ROOM=$' \
   || { echo "FAIL: dev instance inherited the parent's proactive room"; echo "$OUT"; exit 1; }
 echo "  ok  a named instance never inherits the parent's proactive room"
 grep -q 'tok-dev' "$TMP/loop-out" && { echo "FAIL: the token reached the launcher's output"; exit 1; }
 echo "  ok  the token never reaches the launcher's output"
-echo "$OUT" | grep -q '^AGENT_MXID=@me:dev.example$' \
+grep -q <<<"$OUT" '^AGENT_MXID=@me:dev.example$' \
   || { echo "FAIL: dev instance did not run as its own row's agent"; echo "$OUT"; exit 1; }
 for _k in AGENT_ID AG2_DEVICE_ENV; do
-  echo "$OUT" | grep -q "^$_k=<unset>\$" \
+  grep -q <<<"$OUT" "^$_k=<unset>\$" \
     || { echo "FAIL: dev instance inherited the legacy $_k"; echo "$OUT"; exit 1; }
 done
 echo "  ok  a named instance runs as its row's agent, not the legacy channel's"
@@ -102,25 +102,25 @@ echo "  ok  a lane with no recorded agent is refused and named"
 
 # Case 2: operator override wins.
 OUT="$(run_loop 'export AG2_REMOTE_TOKEN_DEV=tok-dev REMOTE_TASK_CHANNEL_DIR_DEV=dev.ag2.space')"
-echo "$OUT" | grep -q '^REMOTE_TASK_CHANNEL_DIR=dev.ag2.space$' \
+grep -q <<<"$OUT" '^REMOTE_TASK_CHANNEL_DIR=dev.ag2.space$' \
   || { echo "FAIL: override REMOTE_TASK_CHANNEL_DIR_DEV not honored"; echo "$OUT"; exit 1; }
 echo "  ok  per-instance override honored"
 
 # Case 3: the instance never runs with prod's dir.
-echo "$OUT" | grep -q '^REMOTE_TASK_CHANNEL_DIR=ag2space$' \
+grep -q <<<"$OUT" '^REMOTE_TASK_CHANNEL_DIR=ag2space$' \
   && { echo "FAIL: instance leaked prod channel dir"; exit 1; }
 echo "  ok  prod channel dir never inherited"
 
 # Case 4: named gateways must not inherit the primary gateway URL, token file or proactive room.
 : > "$TMP/dev.env"
 OUT="$(run_loop 'export AG2_REMOTE_TOKEN_DEV=https://dev.example/relay\|tok-dev REMOTE_TASK_URL=https://prod.example/relay REMOTE_TASK_TOKEN_FILE=/tmp/prod.env REMOTE_TASK_TOKEN_FILE_DEV="$TMP/dev.env" REMOTE_PROACTIVE_ROOM="!owner:prod.example"')"
-echo "$OUT" | grep -q '^REMOTE_TASK_URL=$' \
+grep -q <<<"$OUT" '^REMOTE_TASK_URL=$' \
   || { echo "FAIL: dev instance inherited primary REMOTE_TASK_URL"; echo "$OUT"; exit 1; }
-echo "$OUT" | grep -q "^REMOTE_TASK_TOKEN_FILE=$TMP/dev.env$" \
+grep -q <<<"$OUT" "^REMOTE_TASK_TOKEN_FILE=$TMP/dev.env$" \
   || { echo "FAIL: dev instance did not get its own token file"; echo "$OUT"; exit 1; }
-echo "$OUT" | grep -q '^REMOTE_PROACTIVE_ROOM=$' \
+grep -q <<<"$OUT" '^REMOTE_PROACTIVE_ROOM=$' \
   || { echo "FAIL: dev instance inherited the primary's proactive room"; echo "$OUT"; exit 1; }
-echo "$OUT" | grep -q '^REMOTE_TASK_TOKEN=https://dev.example/relay|tok-dev$' \
+grep -q <<<"$OUT" '^REMOTE_TASK_TOKEN=https://dev.example/relay|tok-dev$' \
   || { echo "FAIL: dev instance did not get its own token"; echo "$OUT"; exit 1; }
 echo "  ok  primary URL, token file and proactive room never inherited"
 

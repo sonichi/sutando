@@ -19,6 +19,18 @@
 /** Default interval between usage ticks (30 seconds). */
 export const USAGE_TICK_MS = 30_000;
 
+/** Bills the nearest whole second of (carry + elapsed) and carries the signed remainder. Shared by a
+ *  session's tickers, its billed total stays within 500 ms of the time metered, however it is split. */
+export function createWholeSecondCarry(): (elapsedMs: number) => number {
+	let carryMs = 0;
+	return (elapsedMs) => {
+		const totalMs = carryMs + elapsedMs;
+		const billedMs = Math.round(totalMs / 1000) * 1000;
+		carryMs = totalMs - billedMs;
+		return billedMs;
+	};
+}
+
 export interface TickerHandle<T> {
 	/**
 	 * Emit the final partial bucket and cancel the interval.

@@ -121,6 +121,31 @@ def limit_holds(workspace, req, worker_id, runner=None, owes_work=None) -> bool:
     return tui_gate.limit_card_holds(req, text, worker_runtime(workspace, worker_id), outrun)
 
 
+BACKGROUND_AGENT_ROW = sup.BACKGROUND_AGENT_ROW
+
+
+def footer(plain: str) -> str:
+    """The rows below the last prompt row, where Claude Code lists work running beside the turn: from its
+    mode row on when that row is on screen; else every row below the prompt, a draft's too, so an account
+    move waits rather than restart a busy seat. Rows above the prompt are transcript, which can quote a
+    finished one; with no prompt row, all of it. Raw pane text is read as plain."""
+    lines = sup.plain_text(plain).splitlines()
+    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    foot = sup.footer_row(lines, last) if last >= 0 else None
+    return "\n".join(lines[foot if foot is not None else last + 1:])
+
+
+def live_owed_tasks(workspace, worker_id) -> list[str]:
+    """Owed task ids (no ready result) whose task file is still live in tasks/: the ones a
+    delivery could still type in. A sentinel left over for an archived or vanished task is not."""
+    from delivery import task_dispatch as td
+    from task_archive import find_task_file
+    owned = td.owned_task_ids(sup.pd.deliveries_dir(workspace, worker_id).parent, worker_id)
+    ready = td.ready_result_filenames(sup.pd.results_dir(workspace), [f"{t}.txt" for t in owned])
+    tasks = Path(workspace) / "tasks"
+    return [t for t in owned if f"{t}.txt" not in ready and find_task_file(tasks, t) is not None]
+
+
 def _jump(session):
     from hitl.schema import Action
     return Action(id="open_terminal", kind="open_terminal", label=f"Open terminal ({session})")
@@ -168,6 +193,36 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)
+    elif which in (ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+        background = which == ps.CARD_BACKGROUND
+        if pane != ps.PANE_IDLE and not (background and pane == ps.PANE_BACKGROUND):
+            return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
+        if not live_owed_tasks(workspace, worker_id):
+            # Owed only by sentinels whose task is archived or gone: nothing to deliver.
+            return {"worker_id": worker_id, "outcome": "cleared", "pane": "no-live-task"}
+        cause = sup.delivery_block(socket)
+        body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
+                f"has read idle at the prompt for over {int(ps.UNDELIVERED_AFTER_S // 60)} minutes: "
+                "its task appears not to have been delivered."]
+        if background:
+            body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
+                    "has listed background work (a shell or an agent) that has not moved, beside an empty prompt, for over "
+                    f"{int(ps.BACKGROUND_UNDELIVERED_AFTER_S // 60)} minutes: its task may not have been "
+                    "delivered, or that work may never end."]
+        if cause == "pane-key-fence":
+            body += ["", f"Cause: automated sends on {socket} are blocked by the pane-keys fence "
+                     "(docs/codex-core.md). Once no send can still be in flight, clear it with:",
+                     f"  python3 src/tmux_pane_keys.py recover {socket}",
+                     "The retained tasks are typed in on the notifier's next wake."]
+        else:
+            body += ["", f"Cause: not identified. The {session}-watcher session logs each delivery "
+                     "attempt and why it was refused."]
+        subject.update(cause=[cause] if cause else [])
+        req = choice_request(
+            "\n".join(body), [_jump(session)],
+            f"{SOURCE}:{session}:{'background' if background else 'undelivered'}:{cause or 'unknown'}",
+            subject, runtime=runtime, title=f"{seat} · tasks not delivered", device=device,
+            kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_FROZEN:
         if pane != ps.PANE_WORKING:
             return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
@@ -281,7 +336,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
         # The HITL guard can deduplicate a login request onto its older cause card.
         legacy_login = (wedges.get(w) == ps.CARD_LOGIN and subj.get("wedge") == ps.CARD_CAUSE
                         and isinstance(subj.get("cause"), list) and "needs-login" in subj["cause"])
-        stale = w in worker_ids or (w in wedges and subj.get("wedge") != wedges[w]
+        stale = w in worker_ids or (w in wedges and not ps.same_episode(subj.get("wedge"), wedges[w])
                                    and not legacy_login)
         cleared_proxy = (w in worker_ids and w in recovered
                          and subj.get("wedge") == ps.CARD_CAUSE

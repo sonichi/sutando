@@ -1,0 +1,5 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m1 shell, 1 monitor\x1b[38;5;246m · esc to interrupt · ↓ to man…\x1b[39m
+
+\x1b[1m  ⏺ main\x1b[0m
+\x1b[38;5;246m  ◯ general-purpose\x1b[39m  \x1b[38;5;246mWrite the summary of the repo…\x1b[39m \x1b[38;5;246m7m 12s · ↓ 858.5k tokens\x1b[39m

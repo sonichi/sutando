@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`review-pr.sh <N>` resolves a bare number against the cwd repo.
+"""`review-pr.sh <N>` reads the repo it was asked for: a bare number is this checkout's own repo.
 
 Measured 2026-09-04: a peer asked for a review of sutando-skills#657 and
 sonichi/sutando#657 is a real MERGED PR with an unrelated title, so running the
@@ -15,12 +15,12 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "skills" / "claude-codex" / "scripts" / "review-pr.sh"
+SCRIPT = ROOT / "src" / "sandbox" / "review-pr.sh"
 
-# A `gh` stand-in that records argv and emits an empty diff, so the script exits
-# early at its own empty-diff guard and never reaches codex.
+# A `gh` stand-in that records argv and gives no PR, so the script exits before codex.
 FAKE_GH = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GH_ARGV_LOG"
+[ "$1" = repo ] && echo '{"url": "https://github.com/own/checkout"}'
 exit 0
 """
 
@@ -44,31 +44,22 @@ def run(args):
 class CrossRepo(unittest.TestCase):
     def test_qualified_ref_passes_the_repo_to_gh(self):
         _, argv = run(["sonichi/sutando-skills#657"])
-        self.assertIn("-R sonichi/sutando-skills 657", argv)
+        self.assertIn("-R github.com/sonichi/sutando-skills 657", argv)
 
     def test_repo_flag_passes_the_repo_to_gh(self):
         _, argv = run(["657", "--repo", "sonichi/sutando-skills"])
-        self.assertIn("-R sonichi/sutando-skills 657", argv)
+        self.assertIn("-R github.com/sonichi/sutando-skills 657", argv)
 
-    def test_bare_number_still_defers_to_cwd(self):
-        # The back-compatible path: no -R, so gh resolves the cwd remote as before.
+    def test_bare_number_is_this_checkouts_repo(self):
+        # run() starts the script in an unrelated folder.
         _, argv = run(["1754"])
-        self.assertIn("pr diff 1754", argv)
-        self.assertNotIn("-R", argv)
+        self.assertIn("pr view -R github.com/own/checkout 1754", argv)
 
     def test_a_non_numeric_pr_is_refused_rather_than_passed_through(self):
         p, argv = run(["sonichi/sutando-skills#not-a-number"])
         self.assertEqual(p.returncode, 2)
         self.assertIn("is not a PR number", p.stderr)
         self.assertEqual(argv, "")
-
-    def test_the_subject_is_requested_so_the_verdict_can_name_it(self):
-        # Without this the caller's assumption is the only record of which PR
-        # was read, which is exactly what failed.
-        _, argv = run(["sonichi/sutando-skills#657"])
-        self.assertIn("pr view", argv)
-        self.assertIn("-R sonichi/sutando-skills", argv.split("pr view")[1])
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

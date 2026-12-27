@@ -78,9 +78,10 @@ class PersonOnlyGates(unittest.TestCase):
 class GateEvidence(unittest.TestCase):
     def test_completed_recap_requires_completion_context(self):
         recap = "※ recap: if you typed X, press Enter there to send it."
-        pane = recap + "\nNothing needs you this round.\n❯ \n" + FOOTER
-        self.assertNotRegex(pg.gate_evidence(pane), pg.AWAIT_HINT)
-        self.assertEqual(state(pane, "claude"), "idle-ready")
+        for composer in ("❯ ", "  ❯ "):
+            pane = recap + "\nNothing needs you this round.\n" + composer + "\n" + FOOTER
+            self.assertNotRegex(pg.gate_evidence(pane), pg.AWAIT_HINT)
+            self.assertEqual(state(pane, "claude"), "idle-ready")
         self.assertIn(recap, pg.gate_evidence(recap + "\n❯ "))
 
     def test_unknown_dialog_evidence_survives_idle_chrome(self):
@@ -230,6 +231,102 @@ class ClaudeClassification(unittest.TestCase):
         self.assertEqual(state(f"❯ \n{FOOTER}\n", "claude"), "idle-ready")
 
 
+class CodexSingleLineComposer(unittest.TestCase):
+    PROMPT = "Reply exactly READY. Do not use tools."
+    FOOTER = ("  \x1b[38;5;223mgpt-test default\x1b[39m · "
+              "\x1b[38;5;151m/tmp/test…\x1b[39m  ⚠ "
+              "\x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view")
+
+    def test_colored_footer_with_one_structural_gap_preserves_exact_input(self):
+        capture = f"\x1b[1m›\x1b[0m {self.PROMPT}\n\n{self.FOOTER}\n\n"
+        self.assertEqual(pg.composer_text(capture, pg.CODEX), self.PROMPT)
+        with mock.patch.object(sys, "stdin", io.StringIO(capture)), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pg.main(["composer-text", "--runtime", "codex"]), 0)
+        self.assertEqual(output.getvalue(), self.PROMPT + "\n")
+
+    def test_wrapped_old_probe_extra_rows_and_unknown_frame_are_not_exact_input(self):
+        old_wrapped = ("Sutando managed liveness check. Reply exactly READY. Do not use tools, read\n"
+                       "  or write files, or send messages.")
+        cases = [old_wrapped, self.PROMPT + "\n  user draft", self.PROMPT + "\n\n",
+                 self.PROMPT + "\n" + self.FOOTER,
+                 self.PROMPT + "\n  ⚠ 2 warnings · f2 to view"]
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertIsNone(pg.composer_text(f"› {text}\n\n{self.FOOTER}\n", pg.CODEX))
+        for capture in [f"› {self.PROMPT}", f"› {self.PROMPT}\n  unknown status",
+                        f"› {self.PROMPT}\n\n{self.FOOTER}\n  unexpected row"]:
+            self.assertIsNone(pg.composer_text(capture, pg.CODEX))
+
+    def test_indented_glyph_is_a_continuation_not_a_new_empty_or_exact_composer(self):
+        for prefix in ["unknown draft", self.PROMPT]:
+            for glyph in ["›", "»"]:
+                capture = f"› {prefix}\n  {glyph} {self.PROMPT}\n\n{self.FOOTER}\n"
+                self.assertIsNone(pg.composer_text(capture, pg.CODEX))
+        self.assertIsNone(pg.composer_text(f"  › {self.PROMPT}\n{self.FOOTER}\n", pg.CODEX))
+
+    def test_visible_spaces_and_control_bytes_are_never_folded_into_a_match(self):
+        for suffix in [" ", " extra", "\t", "\r", "\v", "\x1f", "\x1b[2J", "\x1b[2m extra\x1b[0m"]:
+            with self.subTest(suffix=repr(suffix)):
+                self.assertNotEqual(pg.composer_text(f"› {self.PROMPT}{suffix}\n{self.FOOTER}\n",
+                                                    pg.CODEX), self.PROMPT)
+        text = self.PROMPT.replace("exactly READY", "exactly  READY")
+        self.assertEqual(pg.composer_text(f"› {text}\n{self.FOOTER}\n", pg.CODEX), text)
+
+
+class CodexBoxedComposer(unittest.TestCase):
+    """Codex 0.179 draws its composer between two rules, with the model footer and a hint row
+    under the lower one. Rows are the CLI's own, with the path shortened."""
+    PROMPT = "Reply exactly READY. Do not use tools."
+    RULE = "\x1b[38;5;244m" + "─" * 80
+    FOOTER = "\x1b[39m  \x1b[38;5;223mGPT-6.3-Astra default\x1b[39m · \x1b[38;5;151m/tmp/wd\x1b[39m"
+    WARNING = "\x1b[39m" + " " * 55 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    FULL_FOOTER = FOOTER.replace("/tmp/wd", "/" + "d" * 51 + "/")
+    HINTS = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+
+    def pane(self, *body, below=(FOOTER, WARNING), top=RULE):
+        return "\n".join(["• Done.", "", top, "\x1b[1m\x1b[39m›\x1b[0m " + body[0], *body[1:],
+                          self.RULE, *below]) + "\n\n"
+
+    def test_an_empty_box_is_empty(self):
+        for below in ((self.FOOTER, self.HINTS), (self.FOOTER, self.WARNING), (self.FOOTER,)):
+            with self.subTest(below=below):
+                pane = self.pane("\x1b[2mAsk Codex to do anything\x1b[0m", below=below)
+                self.assertEqual(pg.composer_text(pane, pg.CODEX), "")
+                self.assertEqual(state(pane, "codex"), "idle-ready")
+
+    def test_a_typed_line_is_read_exactly(self):
+        for below in ((self.FOOTER, self.WARNING), (self.FOOTER,), (self.FOOTER, "  \x1b[1mtab\x1b[0m to queue message"),
+                      (self.FOOTER, "  \x1b[1m←\x1b[0m for agents ⚠ \x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view"),
+                      (self.FULL_FOOTER, "  \x1b[38;5;151mwd\x1b[39m · \x1b[38;5;111msay hi\x1b[39m")):
+            for text in (self.PROMPT, "/startup", "half typed"):
+                with self.subTest(text=text, below=below):
+                    self.assertEqual(pg.composer_text(self.pane(text, below=below), pg.CODEX), text)
+
+    def test_a_draft_of_more_than_one_row_is_never_its_first_row(self):
+        for rows in (("  my own words",), ("  " + "─" * 20, "  my own words"),
+                     ("  " + "─" * 77, "  ───", "  my own words"), ("",), ("", "")):
+            with self.subTest(rows=rows):
+                pane = self.pane("/startup", *rows)
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
+
+    def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
+        cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
+                 "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
+                 "no footer": self.pane(self.PROMPT, below=()),
+                 "another row first": self.pane(self.PROMPT, below=("  Trust this folder?", self.FOOTER)),
+                 "an unknown second row": self.pane(self.PROMPT, below=(self.FOOTER, "  Continue? y/n")),
+                 "a hint with more after it": self.pane(self.PROMPT, below=(self.FOOTER, self.HINTS + "  Continue?")),
+                 "a coloured row the footer had room for": self.pane(
+                     self.PROMPT, below=(self.FOOTER, "  \x1b[38;5;151mContinue?\x1b[39m")),
+                 "a plain row under a full footer": self.pane(self.PROMPT, below=(self.FULL_FOOTER, "  Continue?")),
+                 "a third row": self.pane(self.PROMPT, below=(self.FOOTER, self.WARNING, "  more"))}
+        for name, pane in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+
+
 class CodexClassification(unittest.TestCase):
     def test_model_footer_without_a_composer_is_not_permission_to_type(self):
         self.assertEqual(pg.classify_pane(CODEX_157_FOOTER, pg.CODEX).state, "unknown")
@@ -251,7 +348,7 @@ class CodexClassification(unittest.TestCase):
     def test_both_codex_glyphs_are_recognized_when_the_prompt_changes(self):
         capture = "› stale draft\n\x1b[1m»\x1b[0m current draft\n"
         self.assertEqual(pg.pending_text(capture, pg.CODEX), "current draft")
-        self.assertEqual(pg.composer_text(capture, pg.CODEX), "current draft")
+        self.assertEqual(pg.composer_text(capture + CODEX_157_FOOTER, pg.CODEX), "current draft")
         self.assertEqual(pg.after_prompt(capture, pg.CODEX), "")
 
     def test_current_codex_picker_row_is_busy(self):
@@ -333,6 +430,83 @@ class QuotedDialogAboveTheTurnIsTranscript(unittest.TestCase):
         self.assertEqual(pg.live_tail(["a", "b"]), ["a", "b"])
 
 
+class ASpinnerRowAloneIsATurnRunning(unittest.TestCase):
+    """Claude Code 2.1.322 draws a running turn as its spinner row alone, with no "esc to
+    interrupt" anywhere on the pane. A live -e capture (tool rows made generic): 19m into a turn.
+    The fixture spells ESC as the text \\x1b, since `gh pr diff` refuses raw escape bytes."""
+
+    REAL = (Path(__file__).resolve().parent / "fixtures" / "pane-claude-turn-in-flight-spinner-only.txt"
+            ).read_text(encoding="utf-8").replace("\\x1b", "\x1b")
+    SPINNER = next(ln for ln in REAL.splitlines() if "Shimmying" in ln)
+    TIP = next(ln for ln in REAL.splitlines() if "Tip:" in ln)
+    PERMISSION = "⏺ Bash(rm -rf build)\n  Do you want to proceed?\n  Allow this action\n  Esc to cancel\n"
+
+    def verdict(self, pane, adapter=pg.CLAUDE):
+        v = pg.classify_pane(pane, adapter)
+        return v.state, v.reason
+
+    def test_a_live_turn_without_the_busy_marker_is_working(self):
+        self.assertFalse(wedge.frame_working(self.REAL))
+        self.assertEqual(self.verdict(self.REAL), ("busy", "working"))
+        self.assertTrue(pg.accepts_input(pg.classify_pane(self.REAL, pg.CLAUDE)))
+
+    def test_a_turn_seconds_old_is_working_from_its_first_second(self):
+        fresh = self.REAL.replace("19m 30s", "2s")
+        self.assertNotEqual(fresh, self.REAL)
+        self.assertFalse(pg.turn_in_flight(fresh))  # the limit-outrun threshold is unchanged
+        self.assertEqual(self.verdict(fresh), ("busy", "working"))
+
+    def test_a_turn_retrying_with_no_limit_on_screen_is_still_working(self):
+        retry = self.REAL.replace("(19m 30s", "(retrying in 30s · attempt 3/10 · 19m 30s")
+        self.assertNotEqual(retry, self.REAL)
+        self.assertEqual(self.verdict(retry), ("busy", "working"))
+
+    def test_control_a_finished_turn_is_idle_ready(self):
+        done = self.REAL.replace(f"{self.SPINNER}\n{self.TIP}\n", "✻ Cooked for 2m 3s\n")
+        self.assertNotIn("Shimmying", done)
+        self.assertEqual(self.verdict(done), ("idle-ready", "idle footer or empty composer"))
+
+    def test_control_a_spinner_under_a_later_finished_turn_is_history(self):
+        later = self.REAL.replace(f"{self.TIP}\n", f"{self.TIP}\n⏺ Done.\n✻ Cooked for 2m 3s\n")
+        self.assertEqual(self.verdict(later), ("idle-ready", "idle footer or empty composer"))
+
+    def idle_after(self, reply):
+        """The capture's frame after a short turn whose reply is `reply`, with no completion row."""
+        return self.REAL.replace(f"{self.SPINNER}\n{self.TIP}\n", reply)
+
+    def test_a_spinner_quoted_in_a_finished_reply_is_not_a_turn(self):
+        # Reply and tool text are indented; the CLI draws its live spinner at column 0.
+        quoted = "⏺ The worker pane reads:\n  ✳ Moonwalking… ({}s · ↓ 12 tokens)\n  so it was busy then.\n"
+        fenced = ("⏺ The worker pane reads:\n  ```\n  ✳ Moonwalking… ({}s · ↓ 12 tokens)\n"
+                  "  ```\n")
+        for name, reply in (("indented", quoted), ("fenced", fenced)):
+            with self.subTest(quote=name):
+                pane = self.idle_after(reply.format(3))
+                self.assertIsNotNone(pg.turn_status(pane.splitlines()))  # the row reads as a spinner
+                self.assertEqual(self.verdict(pane), ("idle-ready", "idle footer or empty composer"))
+                self.assertFalse(pg.turn_in_flight(self.idle_after(reply.format(30))))
+
+    def test_control_a_reply_whose_bullet_row_quotes_a_spinner_is_idle(self):
+        pane = self.idle_after("⏺ ✳ Moonwalking… (3s · ↓ 12 tokens) was the worker pane.\n")
+        self.assertEqual(self.verdict(pane), ("idle-ready", "idle footer or empty composer"))
+
+    def test_control_a_dialog_under_the_spinner_still_holds_its_gate(self):
+        rows = self.REAL.splitlines()
+        at = rows.index(self.TIP) + 1
+        pane = "\n".join(rows[:at]) + "\n" + self.PERMISSION + rows[-1] + "\n"
+        self.assertEqual(self.verdict(pane), ("busy", "permission"))
+
+    def test_control_a_codex_pane_quoting_a_claude_spinner_stays_idle(self):
+        # Column 0 too: Codex draws no such row, so the adapter, not the indent, is what refuses it.
+        row = pg.SGR_STRIP.sub("", self.SPINNER)
+        for indent in ("    ", ""):
+            with self.subTest(indent=len(indent)):
+                quoted = (f"• Ran tmux capture-pane -p -t worker\n  └ ⏺ Waiting for CI\n"
+                          f"{indent}{row}\n\n{CODEX_IDLE}")
+                self.assertIsNotNone(pg.turn_status(quoted.splitlines()))  # the row reads as a spinner
+                self.assertEqual(self.verdict(quoted, pg.CODEX)[0], "idle-ready")
+
+
 class GateSignaturesNeedACurrentAffordance(unittest.TestCase):
     """A finished turn's prose above the runtime's empty composer is history; only a dialog that
     shows how to answer it (caret on a numbered row, an Enter/Esc hint) holds the pane."""
@@ -349,6 +523,15 @@ class GateSignaturesNeedACurrentAffordance(unittest.TestCase):
         approval = ("Would you like to run the following command?\n  $ rm -rf build\n"
                     "› 1. Yes, proceed\n  2. No, and tell Codex what to do differently (esc)\n")
         self.assertEqual(pg.classify_pane(approval, pg.CODEX).state, "busy")
+
+    def test_a_codex_picker_quoting_a_limit_still_asks_for_a_selection(self):
+        dialog = ("The export says you hit your usage limit. What should it do?\n"
+                  "› 1. Retry\n  2. Exit\n  Press enter to confirm or esc to go back\n")
+        v = pg.classify_pane(dialog, pg.CODEX)
+        self.assertEqual((v.state, v.reason), ("busy", "selection"))
+        self.assertFalse(pg.is_usage_limit(v.reason, dialog))
+        banner = "You've hit your weekly limit · resets at 3pm\n" + dialog
+        self.assertEqual(pg.classify_pane(banner, pg.CODEX).reason, "session-limit")
 
     def test_select_prose_above_the_claude_composer_is_idle_ready_and_a_row_picker_is_busy(self):
         self.assertEqual(state(f"● Select the best file for the user.\n{CLAUDE_IDLE}", "claude"), "idle-ready")
@@ -998,7 +1181,7 @@ class EndToEndThroughTheRealScript(unittest.TestCase):
 
     def test_picker_row_refuses(self):
         out = self._run(CODEX_PICKER.replace("\n", "\\n"))
-        self.assertEqual((out.status, out.code), ("pending", 5), out.message)
+        self.assertEqual((out.status, out.code), ("not-clear-below", 11), out.message)
 
 
 # Codex rejects /startup and leaves it in the composer above an idle footer.
@@ -1152,12 +1335,12 @@ class CliInProcess(unittest.TestCase):
     def test_unknown_runtime_is_rejected_by_the_parser(self):
         rc, out, err = self._main(["classify", "--runtime", "agy"], "")
         self.assertEqual((rc, out), (2, ""))
-        # argparse quotes the choices on some Pythons and not on others: assert the
-        # rejection, the rejected value and the offered choices, never the punctuation.
-        rejection = [ln for ln in err.splitlines() if "invalid choice" in ln]
+        # The offered choices, never the rejected value: what was typed is not printed back (quiet_args).
+        rejection = [ln for ln in err.splitlines() if "can't be used" in ln]
         self.assertEqual(len(rejection), 1, err)
-        for word in ("agy", "claude", "codex"):
+        for word in ("--runtime", "claude", "codex"):
             self.assertIn(word, rejection[0])
+        self.assertNotIn("agy", err)
 
     def _deliver_via_main(self, args, returncode, stdout="", stderr=""):
         """main() has no runner seam: deliver's default runner is bound at definition, so stub
@@ -1582,6 +1765,349 @@ class SpinnerAboveComposerOutrunsTheBanner(unittest.TestCase):
         pane = self.STANDING.replace(self.BANNER, self.BANNER + row)
         self.assertFalse(pg.turn_in_flight(pane))
         self.assertFalse(self.outrun(pane))
+
+
+class ALoginAfterTheLimitReleasesThePane(unittest.TestCase):
+    """#6322: after /login to a seat with headroom the refusal above it is the old account's,
+    so the pane takes input again; the same refusal with no login after it still holds."""
+
+    RULE = "\u2500" * 40 + "\n"
+    REFUSED = ("\u276f Process task-123\n"
+               "  \u23bf  You've hit your weekly limit \u00b7 resets Nov 12, 5pm (America/Los_Angeles)\n"
+               "\u273b Worked for 0s\n\n")
+    LOGIN = "\u276f /login\n  \u23bf  Login successful\n\n"
+    IDLE = RULE + "\u276f \n" + RULE + "  " + FOOTER + "\n"
+
+    def classify(self, pane):
+        return pg.classify_pane(pane, pg.CLAUDE, "/nonexistent-ws", None, "sutando-core")
+
+    def test_a_login_after_the_refusal_accepts_input(self):
+        v = self.classify(self.REFUSED + self.LOGIN + self.IDLE)
+        self.assertEqual(v.state, "idle-ready")
+        self.assertTrue(pg.accepts_input(v))
+
+    def test_the_notifiers_healthy_check_passes(self):
+        pane = self.REFUSED + self.LOGIN + self.IDLE
+        with mock.patch.object(sys, "stdin", io.StringIO(pane)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(pg.main(["healthy", "--runtime", "claude", "--workspace", "/nonexistent-ws",
+                                      "--session", "sutando-core"]), 0)
+
+    def test_control_no_login_still_holds(self):
+        v = self.classify(self.REFUSED + self.IDLE)
+        self.assertEqual((v.state, v.reason), ("abnormal", "quota-limit"))
+
+    def test_the_words_in_a_quoted_prompt_do_not_release_the_limit(self):
+        quoted = "\u276f the worker said:\n  Login successful\n  is that enough?\n"
+        self.assertFalse(pg.signed_in_after_limit(self.REFUSED + quoted + self.IDLE))
+        v = self.classify(self.REFUSED + quoted + self.IDLE)
+        self.assertEqual((v.state, v.reason), ("abnormal", "quota-limit"))
+
+    def test_control_a_refusal_after_the_login_still_holds(self):
+        v = self.classify(self.LOGIN + self.REFUSED + self.IDLE)
+        self.assertEqual((v.state, v.reason), ("abnormal", "quota-limit"))
+
+
+class LimitHolds(unittest.TestCase):
+    """The recovery sender's under-lock predicate: a limit alone, nothing running or asking."""
+
+    GATE = ("──────── seat-1 ─\n❯ \n────────\n"
+            "  ⚠ Usage limit reached · limit resets Oct 13 at 11pm\n"
+            "    Continuing automatically at Oct 13 at 11pm · esc to cancel\n")
+
+    def holds(self, capture):
+        return pg.limit_holds(capture, pg.CLAUDE)
+
+    def test_a_limit_alone_holds(self):
+        self.assertTrue(self.holds("  ⎿  You've hit your weekly limit · resets 2pm (UTC)\n❯ \n"))
+        self.assertTrue(self.holds(self.GATE))
+
+    def test_anything_else_refuses(self):
+        for capture in ("", "   \n", "❯ \n",
+                        "You've hit your weekly limit\n✳ Moonwalking… (3s · esc to interrupt)\n❯ \n",
+                        "  ⎿  You've hit your weekly limit\n❯ draft\n",
+                        "  ⎿  You've hit your weekly limit\n",
+                        "❯ \n Do you want to make this edit?\n Enter to confirm · Esc to cancel\n",
+                        "──────── seat-1 ─\n❯ \n────────\n  ⚠ Usage limit reached · limit resets Oct 13 at 11pm\n"):
+            with self.subTest(capture=capture):
+                self.assertFalse(self.holds(capture))
+
+    REFUSED = "  ⎿  You've hit your weekly limit · resets 2pm (UTC)\n"
+
+    def test_a_turn_seconds_old_refuses_without_the_busy_marker(self):
+        # A recovery line's own turn shows a spinner before any refusal: a second send doubles it.
+        self.assertFalse(self.holds(self.REFUSED + "✳ Moonwalking… (3s · ↓ 12 tokens)\n❯ \n"))
+
+    def test_control_a_spinner_waiting_on_a_retry_still_holds(self):
+        self.assertTrue(self.holds(self.REFUSED + "✳ Moonwalking… (retrying in 30s · attempt 3/10 · 2m 37s)\n❯ \n"))
+
+    def test_cli_exit_codes(self):
+        for capture, code in ((self.GATE, 0), ("❯ \n", pg.EXIT_UNSAFE)):
+            with mock.patch.object(sys, "stdin", io.StringIO(capture)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pg.main(["limit-holds", "--runtime", "claude"]), code)
+
+
+class WeeklyLimit(unittest.TestCase):
+    """The weekly limit's screen and its /rate-limit-options menu are a usage limit, not a plain
+    selection, so the core's quota card is posted for it."""
+
+    MENU = ("  ⎿  You've used your weekly limit · resets Nov 28 at 1pm (UTC)\n"
+            "❯ /rate-limit-options\n"
+            "What do you want to do?\n"
+            "❯ 1. Stop and wait for the weekly limit to reset\n"
+            "  2. Add funds to continue with usage credits\n"
+            "Enter to confirm · Esc to cancel\n")
+
+    def test_the_weekly_menu_and_its_title_are_a_usage_limit(self):
+        self.assertTrue(pg.is_usage_limit("selection", self.MENU))
+        self.assertTrue(pg.limit_line("Weekly limit · resets Nov 28 at 1pm"))
+        self.assertTrue(pg.limit_line("You've reached your weekly limit."))
+        self.assertTrue(pg.is_usage_limit("turn-rejected", "⎿  You've used your weekly limit · resets Nov 28"))
+
+    def test_the_vms_own_weekly_screen_is_a_usage_limit(self):
+        vm = ("  ⎿  You've hit your weekly limit · resets Nov 28 at 1pm (UTC)\n❯ /rate-limit-options\n"
+              "What do you want to do?\n❯ 1. Stop and wait for limit to reset\n"
+              "  2. Wait here, then continue automatically at Nov 28 at 1pm\n  3. Switch to usage credits\n"
+              "Enter to confirm · Esc to cancel\n")
+        self.assertTrue(pg.is_usage_limit("selection", vm))
+
+    def test_an_ordinary_menu_or_reply_is_not(self):
+        menu = "Pick one\n❯ 1. Keep the weekly report\n  2. Drop it\nEnter to confirm · Esc to cancel\n"
+        self.assertFalse(pg.is_usage_limit("selection", menu))
+        self.assertFalse(pg.limit_line("The weekly report resets the counters."))
+
+    def test_an_option_naming_a_limit_and_a_reset_is_not(self):
+        option = "your weekly limit for uploads resets on Monday"
+        menu = f"Pick one\n❯ 1. Upload now\n  2. {option}\nEnter to confirm · Esc to cancel\n"
+        self.assertFalse(pg.limit_line(option))
+        self.assertFalse(pg.is_usage_limit("selection", menu))
+        kind = next((k for k, rx in pg.CLAUDE_GATE_SIGNATURES if rx.search(menu)), None)
+        self.assertEqual(kind, "selection")
+        self.assertTrue(pg.limit_line("  ⎿  Weekly limit · resets Nov 28 at 1pm"))
+
+    def test_an_ordinary_dialog_that_names_a_limit_is_not_the_limit(self):
+        question = ("Pick one\nDo you want to retry the upload now that the team reached your usage limit.\n"
+                    "❯ 1. Retry\n  2. Cancel\nEnter to confirm · Esc to cancel\n")
+        option = ("Pick one\nThe export is paused.\n❯ 1. Wait for the limit to reset\n  2. Cancel the export\n"
+                  "Enter to confirm · Esc to cancel\n")
+        for dialog in (question, option):
+            with self.subTest(dialog=dialog):
+                self.assertFalse(pg.is_usage_limit("selection", dialog))
+                self.assertFalse(pg.is_usage_limit("unknown", dialog))
+                self.assertFalse(any(pg.limit_line(ln) for ln in dialog.splitlines()))
+        self.assertTrue(pg.is_usage_limit("selection", self.MENU), "the CLI's own menu still is")
+
+    def test_a_line_that_used_a_limit_on_something_else_is_no_refusal(self):
+        line = "  ⎿  You've used your weekly limit for uploads; it resets on Monday"
+        self.assertFalse(pg.limit_line(line))
+        self.assertFalse(pg.is_usage_limit("turn-rejected", line))
+        self.assertTrue(pg.is_usage_limit("turn-rejected", "  ⎿  You've used your weekly limit\n❯ "))
+
+
+
+class HourWindowLimitWording(unittest.TestCase):
+    """The limit grammar reads "N-hour limit" as it reads "session limit", and nothing more."""
+
+    def test_the_hour_window_reads_as_a_limit_everywhere_a_window_does(self):
+        for line in ("You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)",
+                     "  ⎿  You've hit your 5-hour limit", "You've used your 24-hour limit · resets 9am"):
+            with self.subTest(line=line):
+                self.assertTrue(pg.refusal_line(line))
+                self.assertTrue(pg.limit_line(line))
+        self.assertTrue(pg.LIMIT_WAIT.search("  ⚠ 5-hour limit reached · resets 8:50pm"))
+        self.assertTrue(pg.LIMIT_WAIT.search("5-hour limit · resets 8:50pm"))
+        self.assertTrue(pg.is_usage_limit("turn-rejected", "You've hit your 5-hour limit · resets 8:50pm"))
+
+    def test_hours_that_name_no_limit_are_not_one(self):
+        for line in ("Booked a 5-hour slot; the limit is fine.", "hit your 5-hour target",
+                     "You've hit your hour limit"):
+            with self.subTest(line=line):
+                self.assertFalse(pg.refusal_line(line))
+                self.assertFalse(pg.limit_line(line))
+
+
+class MayKey(unittest.TestCase):
+    """The one question a sender asks of one screen right before every key: each answer, and which comes first."""
+
+    RULE = "─" * 60 + "\n"
+    STOPPED = ("● done.\n✻ Worked for 27s · done 6:54 PM\n  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n")
+    LIMIT = "❯ task-9\n  ⎿  You've hit your usage limit · resets 3pm\n✻ Cooked for 1s\n"
+    MODE = "  ⏵⏵ bypass permissions on\n"
+
+    def screen(self, box="", above=None, below=None):
+        """(the screen, the row of its input box)."""
+        above = self.STOPPED if above is None else above
+        return above + self.RULE + f"❯ {box}\n" + self.RULE + (self.MODE if below is None else below), above.count("\n") + 1
+
+    def ask(self, holds="", at=None, limit=True, stop=True, below="known", **screen):
+        text, row = self.screen(**screen)
+        state, why, got, held = pg.may_key(text, pg.CLAUDE, holds, 60, limit, stop, below, (2, row) if at is None else at)
+        self.assertEqual(bool(why), state != pg.MAY, "a no always says why")
+        return state, held
+
+    def test_yes_for_the_empty_box_and_for_exactly_the_line(self):
+        self.assertEqual(self.ask(), ("may", ""))
+        self.assertEqual(self.ask("continue", box="continue"), ("may", "continue"))
+        self.assertEqual(self.ask(above=self.LIMIT, stop=False), ("may", ""))
+        self.assertEqual(self.ask("continue", box="continue", above=self.LIMIT, stop=False), ("may", "continue"))
+
+    def test_the_box_must_hold_exactly_that(self):
+        for holds, box, want in (("", "and stop", "other"), ("continue", "", "empty"), ("continue", "co", "part"), ("continue", "continue with the", "more"),
+                                 ("continue", "and stopcontinue", "other"), ("continue", "Continue", "other")):
+            self.assertEqual(self.ask(holds, box=box), (want, box))
+        self.assertEqual(pg.may_key("no box at all\n", pg.CLAUDE)[0], "unread")
+
+    def test_the_session_must_still_wait_and_only_where_that_is_asked(self):
+        works = "● Working.\n✳ Thinking… (2s · esc to interrupt)\n"
+        for holds in ("", "continue"):
+            self.assertEqual(self.ask(holds, box=holds, above=works), ("ended", holds))
+            self.assertEqual(self.ask(holds, box=holds, stop=False), ("ended", holds), "stopped by a sign-in is no limit unless it is said to do")
+            self.assertEqual(self.ask(holds, box=holds, above="● done.\n", limit=False), ("may", holds))
+
+    def test_below_it_only_what_is_asked_for(self):
+        row, dialog = self.MODE + "  Password for keychain:\n", self.MODE + "  Pick one\n  1. Opus\n  Enter to confirm\n"
+        for text, known, no_dialog in ((row, "below", "may"), (dialog, "below", "below")):
+            screen, at = self.screen(box="continue", below=text)
+            for below, want in (("known", known), ("dialog", no_dialog)):
+                self.assertEqual(pg.may_key(screen, pg.CLAUDE, "continue", 60, False, False, below, (10, at))[0], want, (text, below))
+
+    def test_the_cursor_must_be_in_the_box(self):
+        self.assertEqual(self.ask("continue", box="continue", at=(10, 0)), ("away", "continue"))
+        text, _ = self.screen()
+        self.assertEqual(pg.may_key(text, pg.CLAUDE, cursor=None)[0], "may", "not asked for")
+
+    def test_the_command_reads_the_cursor_off_its_first_line(self):
+        text, row = self.screen(box="continue")
+        flags = ["may-key", "--runtime", "claude", "--width", "60", "--holds", "continue", "--limit", "--or-sign-in-stop"]
+        for first, code, said in ((f"%1 42 10 {row} 0", 0, "may 8"), ("%1 42 10 0 0", pg.EXIT_UNSAFE, "away 8 the cursor is not in the input box"),
+                                  ("%1 42 x y 0", pg.EXIT_UNSAFE, "unread 0 the pane did not answer"), ("%1", pg.EXIT_UNSAFE, "unread 0 the pane did not answer")):
+            with mock.patch.object(pg, "_read_stdin", return_value=first + "\n" + text), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(flags), code)
+            self.assertEqual(out.getvalue().strip(), said)
+
+
+class DialogBelow(unittest.TestCase):
+    """What stands under the input box: its own chrome may change as it likes, a dialog may not be there."""
+
+    BOX = "─" * 60 + "\n❯ continue\n" + "─" * 60 + "\n"
+    CHROME = ("  Opus 5.6 · 5h 18%% · 7d 38%%\n  ⏵⏵ bypass permissions on · %d background tasks · ↓ to manage\n\n"
+              "  ⏺ main\n  ◯ general-purpose  waiting on %d shells · Rebase 2. a branch   4m %ds · ↓ %d.5k tokens\n  ↓ %d more\n")
+
+    def test_the_chrome_whatever_its_numbers_is_no_dialog(self):
+        for n in (1, 2, 30, 59):
+            for chrome in (self.CHROME % (n, n, n, n, n), "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n",
+                           "  ⚠ Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n  ⏵⏵ bypass permissions on\n"):
+                self.assertIsNone(pg.dialog_below(self.BOX + chrome, pg.CLAUDE, 100), chrome)
+
+    def test_a_dialog_below_it_is_one_with_or_without_a_key_hint(self):
+        for dialog in (" Pick one\n   1. Opus\n   2. Haiku\n Enter to confirm · Esc to cancel\n", "  ╭ Select a model ╮\n  › 1. Opus\n",
+                       "  Delete it? (y/n)\n", "  │ Really? │\n",
+                       "  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n  2. Add funds\n  Enter to confirm · Esc to cancel\n"):
+            for chrome in ("", self.CHROME % (1, 1, 1, 1, 1)):
+                why = pg.dialog_below(self.BOX + chrome + dialog, pg.CLAUDE, 100)
+                self.assertIsNotNone(why, dialog)
+                if "❯" not in dialog:       # its marked row is read as the prompt: no frame below that one
+                    self.assertIn("a dialog stands below it", why)
+
+    def test_only_rows_claude_code_is_known_to_draw_there_let_a_key_through(self):
+        bypass = "  ⏵⏵ bypass permissions on"
+        known = [self.CHROME % (1, 1, 1, 1, 1), "", bypass + " · 1 shell, 1 monitor · esc to interrupt · ↓ to man…\n",
+                 bypass + " (shift+tab to cycle) · esc to interrupt · ← for ag…\n", bypass + " · 3 shells, 2 moni…\n",
+                 bypass + " · 3 shells, 2 monitors · 1 feedback draft\n  ⧉  a-page\n", "  ⏵⏵ auto mode on · esc to interrupt · ← 2 agents\n",
+                 "  ⏵⏵ accept edits on (shift+tab to cycle)\n",
+                 # the hint after the tasks changes by itself, and a window cuts the row anywhere
+                 bypass + " · 27 background tasks · /tasks to s…\n", bypass + " · 57 background tasks · /tasks to see them   ✔ Update installed\n",
+                 bypass + " (shift+tab to…\n", bypass + " …\n", "  ⏵⏵ bypass permis…\n", "  ? for shortcuts · ← for agents\n",
+                 "  ✔ Update installed · Restart to update\n" + bypass + "\n",
+                 # right after a change of the account
+                 *(f"  {status}\n{bypass} · 57 background tasks · ↓ to manage\n" for status in (
+                     "Opus 5.6 · 5h 41% · 7d 42% · me@example.com · Example · next request uses me@example.org · Example", "Sonnet 5.6 · next request us…",
+                     "Opus 5.6 · previous account · restart to switch", "Opus 5.6 · 5h 4…", "Opus 5.6…", "Opus …", "previous account · next request uses me@example.com",
+                     "me@example.com · Example · restart to switch", "5h 41% · 7d 42% · me@example.com")),
+                 bypass + "\n\n  ⏺ main\n  ◯ general-purpose  Polling CI checks on PR #1 1m 2s · ↓ 2k tokens\n  ◯ general-purpose  waiting on 2 shells\n  ◯ general-p…\n  ↑ 3 more · ↓ 12 more\n",
+                 bypass + "\n\n  ↑ 3 more\n  ◯ general-purpose  waiting on 2 shells\n  ↓ 2 more\n", "  Other 9 · 5h 12.5% · 7d 3%\n" + bypass + "\n",
+                 "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n" + bypass + "\n",
+                 "  ⚠ Usage limit reached · Continuing shortly · esc to cancel\n" + bypass + "\n",
+                 *(p.read_text().replace("\\x1b", "\x1b") for p in sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt")))]
+        for below in known:
+            self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
+        for row in ("Delete it? (yes/no)", "◉ Opus", "Opus", "Opus Sonnet Haiku", "Sonnet · Opus · Haiku", "Really? · 7d 3%", "◯ general-purpose  a helper with no list above it",
+                    "⏵⏵ Yes", "⏵⏵ Pick on…", "Yes, and bypass permissions on",
+                    "⚠ Usage limit reached · Continuing automatically at 8pm · stop it?", "› main"):
+            for below in (f"  {row}\n", f"{bypass}\n  {row}\n", f"  {row}\n{bypass}\n"):
+                why = pg.unknown_below(self.BOX + below, pg.CLAUDE, 100)
+                self.assertTrue(why and (row.split(" · ")[0][:40] in why or "status line" in why or "a dialog" in why or "frame" in why), (row, why))
+        self.assertIn("'Sonnet 5.6'", pg.unknown_below(self.BOX + f"  Opus 5.6\n  Sonnet 5.6\n{bypass}\n", pg.CLAUDE, 100), "one status line, not a list of models")
+        for head in ("↑ 3 more", "⏺ main", "⏺ main menu"):
+            for below in (f"  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"{bypass}\n\n  {head}\n  ◯ Delete all\n  ◯ Keep them\n", f"  {head}\n  ◯ Delete\n{bypass}\n"):
+                self.assertIn("'◯ Delete", pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), "choices, not helpers: no two spaces before a description")
+
+    # Notes and hints Claude Code 2.1.353 has in its own text for the rows below its box.
+    NOTES = (REPO / "tests/fixtures/claude-below-box-notes.txt").read_text().splitlines()
+
+    def test_the_mode_and_status_rows_are_known_with_any_note_on_them_but_a_question(self):
+        for row in ("⏵⏵ bypass permissions on", "⏵⏵ bypass permissions on (shift+tab to cycle)", "? for shortcuts", "Opus 5.6 · 7d 3%"):
+            for gap in (" · ", " " * 12):
+                for note in self.NOTES:
+                    self.assertIsNone(pg.unknown_below(self.BOX + f"  {row}{gap}{note}\n", pg.CLAUDE, 100), (row, note))
+                for asks in ("Delete it? (yes/no)", "Delete it? [Y/n]", "Really?", "❯ Yes", "◉ Opus", "[x] Opus", "1. Yes", "1: Yes", "a) once  2) always",
+                             "Press any key to continue", "Password for keychain:"):
+                    self.assertIsNotNone(pg.unknown_below(self.BOX + f"  {row}{gap}{asks}\n", pg.CLAUDE, 100), (row, asks))
+        for note in self.NOTES[5:13]:
+            self.assertIsNone(pg.unknown_below(self.BOX + f"{' ' * 40}{note}\n  ⏵⏵ bypass permissions on\n", pg.CLAUDE, 100), note)
+
+    def test_the_reason_never_shows_an_account_or_a_usage_figure(self):
+        for row in ("Sam Sample <sam@example.com> 41% of the week", "[me@example.com] main", "week 41 % · Example Org"):
+            self.assertEqual(pg.unknown_below(self.BOX + f"  {row}\n", pg.CLAUDE, 100), "an unknown status line stands below its input box")
+        self.assertEqual(pg.unknown_below(self.BOX + "  my-branch · Example Org\n", pg.CLAUDE, 100), "an unknown line stands below its input box: 'my-branch'")
+
+    def test_the_rows_a_long_line_of_ours_wraps_onto_are_its_own(self):
+        line = "Read " + "x" * 115
+        pane = "─" * 60 + "\n❯ " + line[:58] + "\n" + line[58:118] + "\n" + line[118:] + "\n" + "─" * 60 + "\n"
+        self.assertEqual(pg.prompt_line(pane, pg.CLAUDE, 60).text, line)
+        self.assertIsNone(pg.unknown_below(pane, pg.CLAUDE, 60, line))
+        self.assertIsNotNone(pg.unknown_below(pane + "  Delete it? (yes/no)\n", pg.CLAUDE, 60, line))
+
+    def test_a_window_too_low_for_the_mode_row_still_shows_the_box_by_its_coloured_rule(self):
+        rule = "\x1b[38;5;244m" + "─" * 60 + "\x1b[39m\n"
+        for below in ("", "  \x1b[38;5;246mOpus 5.6 · 7d 3%\x1b[39m\n"):
+            self.assertIsNone(pg.unknown_below(rule + "❯ continue\n" + rule + below, pg.CLAUDE, 60))
+        self.assertIsNotNone(pg.unknown_below(rule + "❯ continue\n", pg.CLAUDE, 60), "its lower rule is cut off")
+
+    def test_a_box_cut_off_by_the_screen_is_not_read(self):
+        for capture in ("❯ continue\n", "no prompt at all\n"):
+            self.assertEqual(pg.dialog_below(capture, pg.CLAUDE, 100), "its frame is not on the screen")
+
+    def test_the_command_says_why_and_exits_by_it(self):
+        for below, code, said in (("", 0, ""), ("  Delete it? (y/n)\n", pg.EXIT_UNSAFE, "a dialog stands below it (unlisted)\n")):
+            with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + below), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pg.main(["dialog-below", "--runtime", "claude", "--width", "100"]), code)
+            self.assertEqual(out.getvalue(), said)
+        with mock.patch.object(pg, "_read_stdin", return_value=self.BOX + "  Password:\n"), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pg.main(["unknown-below", "--runtime", "claude", "--staged", "continue"]), pg.EXIT_UNSAFE)
+        self.assertEqual(out.getvalue(), "an unknown line stands below its input box: 'Password:'\n")
+        self.assertEqual((pg.EXIT_STATUS[11], pg.send_verdict(11), pg.send_verdict(11, "codex")), ("not-clear-below", "refused", "refused"))
+
+
+class WhatStands(unittest.TestCase):
+    """What a line would meet: only text in the box is somebody's, a dialog in its place only reads like text."""
+
+    def test_the_command_names_it(self):
+        rule = "─" * 60
+        permission = (REPO / "tests/fixtures/permission_card/claude-rm-prompt-start-scrolled-off.txt").read_text()
+        trust = (REPO / "tests/fixtures/pane-claude-trust-question.txt").read_text()
+        for what, runtime, screen, said, in_box in (
+                ("an empty box", "claude", f"{rule}\n❯ \n{rule}\n", "empty", True), ("one row", "claude", f"{rule}\n❯ half a line\n{rule}\n", "text", True),
+                ("a numbered list typed", "claude", f"{rule} a-name ─\n❯ 1. one\n  2. two\n{rule}\n", "text", True),
+                ("a permission question", "claude", permission, "dialog", False), ("a question without numbers", "claude", trust, "dialog", False),
+                ("a box cut by the screen", "claude", f"❯ half a line\n{rule}\n", "unseen", False), ("no box", "claude", "Loading\n", "unseen", False),
+                ("Codex, a line", "codex", "› half a line\n", "text", True), ("Codex, a picker", "codex", CODEX_PICKER, "dialog", True), ("Codex, nothing", "codex", "Loading\n", "unseen", True)):
+            with self.subTest(what), mock.patch.object(pg, "_read_stdin", return_value=screen):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(pg.main(["what-stands", "--runtime", runtime]), 0)
+                self.assertEqual(out.getvalue(), said + "\n")
+                self.assertEqual(pg.main(["in-box", "--runtime", runtime]), 0 if in_box else pg.EXIT_UNSAFE)
 
 
 if __name__ == "__main__":

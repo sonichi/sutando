@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Step 2 of /task-orphan-check, as a script: classify every live task in
-`<workspace>/tasks/` as done / worker-held / fresh / orphan / import-resume, read-only.
+`<workspace>/tasks/` as done / held / worker-held / fresh / orphan / import-resume, read-only.
 
 The skill was prose-only ("marker-or-not + age-vs-5min"); its own note said to
 promote the classification to a script once the rules grew past that. They
@@ -20,6 +20,11 @@ Verdicts (first match wins):
                   (`done`, `staged`, `discarded`, `forgot`) — the run this
                   task started reached its end; a staged digest waits on an
                   owner reply, which arrives as a new task.
+  held            the core-limit hold took it in: it arrived while the core
+                  was paused for a provider limit (`held_tasks` in
+                  state/core-limit-hold.json, read through core_limit_hold).
+                  The owner was told it waits: left in tasks/ for the
+                  watcher's sweep, never archived, never DM'd.
   worker-held     a worker seat holds a router sentinel for it
                   (deliveries/<recipient>/<id>{.txt,.accepted,.claimed},
                   skills/worker-pool/scripts/worker_delivery.py): the task is that worker's to
@@ -45,7 +50,8 @@ Verdicts (first match wins):
                   Fail toward recovery: a spurious DM line is cheap, a wrong
                   archive loses the owner's import.
   fresh           younger than the age line — 300 s for any task, 1800 s for
-                  an import task whose run has not started.
+                  an import task whose run has not started. Also the message
+                  bridge's own note on closed messages, at any age.
   orphan          no marker and past the age line: step 3 applies.
 
 Identity rule (review of #4177, qingyun-wu + john-the-dev): status.json is one
@@ -101,14 +107,16 @@ REPO = SCRIPT_DIR.parents[2]  # skills/task-orphan-check/scripts -> repo root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+import core_limit_hold  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
+from result_markers import neutralize_markers  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
 _POOL_SCRIPTS = REPO / "skills" / "worker-pool" / "scripts"
 
 
-def _holder_of(workspace: Path, task_id: str) -> str | None:
+def _pool_holder(workspace: Path, task_id: str) -> str | None:
     try:
         os.stat(_POOL_SCRIPTS / "worker_delivery.py")
     except FileNotFoundError:
@@ -117,6 +125,13 @@ def _holder_of(workspace: Path, task_id: str) -> str | None:
         sys.path.insert(0, str(_POOL_SCRIPTS))
     import worker_delivery  # noqa: E402
     return worker_delivery.holder_of(workspace, task_id)
+
+
+def _holder_of(workspace: Path, task_id: str) -> str | None:
+    # A background-agent marker is not honored: that agent died with the session
+    # this pass recovers from.
+    import task_delegation
+    return task_delegation.holder(workspace, task_id, worker_holder=_pool_holder, include_background=False)
 
 FRESH_AGE_S = 300
 IMPORT_FRESH_AGE_S = 1800
@@ -237,7 +252,22 @@ def channel_label(headers: dict) -> str:
     return f"{name} ({cid})" if name else (cid or "DM")
 
 
-def classify_task(path: Path, workspace: Path, now: float) -> dict:
+def request_preview(text: str, limit: int = 100) -> str:
+    """The first line of what the person asked (the `task:` value, past any quoted reply and bridge
+    block), with file/skip/redirect markers made inert before the cut."""
+    words = ltp.split_reply_context(ltp.sender_words(ltp.parse_task_headers(text)))[1]
+    first = next((ln.strip() for ln in words.splitlines() if ln.strip()), "")
+    return neutralize_markers(first)[:limit]
+
+
+def is_bridge_note(headers, task_id: str) -> bool:
+    """The bridge's own note naming the messages the server closed (ag2-sparrow closed_unread.py). It is written for the
+    session that starts after a long outage, so its age says nothing about it."""
+    return (task_id.startswith("task-closed-") and (headers.get("source") or "").strip() == "relay-control"
+            and (headers.get("interaction_type") or "").strip() == "system_event")
+
+
+def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
     text = path.read_text(errors="replace")
     # Shape-union parser: this pass classifies files from every writer and
     # era (the desktop's import writer is task-mid, the bridges' are task-last).
@@ -256,6 +286,7 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
         "access_tier": tier,
         "channel_id": headers.get("channel_id") or headers.get("chat_id") or "",
         "label": channel_label(headers),
+        "preview": request_preview(text),
         "age_s": age_s,
         "age_from": age_from,
         "import": False,
@@ -263,6 +294,12 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
     marker = completion_marker(workspace / "results", task_id)
     if marker:
         row.update(verdict="done", reason=f"completion marker found at {marker}")
+        return row
+    if held is not None and (task_id in held or path.stem in held):
+        row.update(verdict="held",
+                   reason="arrived while the core was paused for a provider limit (state/"
+                          "core-limit-hold.json); waits for the core — left in tasks/ for the "
+                          "watcher's sweep, never archived, never listed in the recovery DM")
         return row
 
     # holder_of raises on any stat failure but ENOENT; an unreadable deliveries/
@@ -280,6 +317,11 @@ def classify_task(path: Path, workspace: Path, now: float) -> dict:
                    reason=f"router sentinel held by worker {holder} (deliveries/{holder}/); the "
                           "task is that worker's to answer — left in tasks/, never archived, "
                           "never listed in the recovery DM")
+        return row
+
+    if is_bridge_note(headers, task_id):
+        row.update(verdict="fresh",
+                   reason="the message bridge's note on closed messages: it waits for the core to run again, whatever its age")
         return row
 
     intent = import_intent(headers, parsed.body)
@@ -360,9 +402,10 @@ def classify_workspace(workspace: Path, now: float | None = None) -> dict:
         return out
     # The watcher's glob is `*.txt` at the top level; whatever it would emit is
     # in scope here, and its `.deferred` suffix (skill step 3) falls outside.
+    held = core_limit_hold.held_task_ids(workspace)
     for path in sorted(p for p in tasks_dir.glob("*.txt") if p.is_file()):
         try:
-            row = classify_task(path, workspace, now)
+            row = classify_task(path, workspace, now, held)
         except OSError as exc:  # unreadable file: conservative, surface it
             row = {"file": path.name, "id": path.stem, "verdict": "orphan",
                    "reason": f"unreadable task file ({exc}); treated as orphan"}

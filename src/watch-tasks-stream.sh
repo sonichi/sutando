@@ -47,6 +47,8 @@ source "$__SCRIPT_DIR/watcher_sentinel.sh"
 source "$__SCRIPT_DIR/task-emit.sh"
 # shellcheck source=bounded-wait.sh
 source "$__SCRIPT_DIR/bounded-wait.sh"
+# shellcheck source=./stop-child.sh
+source "$__SCRIPT_DIR/stop-child.sh"
 # shellcheck source=inbox-resolve.sh
 source "$__SCRIPT_DIR/inbox-resolve.sh"
 # shellcheck source=agent/task-event-handler-lookup.sh
@@ -130,6 +132,8 @@ fi
 # A watcher on <ws>/deliveries/<id> must not infer the workspace from its
 # inbox; whoever named that inbox names the workspace too (tasks-dir-resolve.sh).
 WORKSPACE_DIR="$(workspace_dir_for_inbox "$TASKS_DIR")"
+# Each start is also on disk: stderr belongs to whoever hosts this watcher, and is gone with it.
+{ mkdir -p "$WORKSPACE_DIR/logs" && printf '%s watch-tasks-stream: started role=%s inbox=%s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$WATCHER_ROLE" "$TASKS_DIR_ABS" "$$" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null || true
 RESULTS_DIR="${SUTANDO_RESULTS_DIR:-$WORKSPACE_DIR/results}"
 
 # An inherited worker identity (instance id + its routing vars) is cleared, not trusted,
@@ -315,7 +319,12 @@ case "$__holders" in
         0) kill -TERM "$__hpid" 2>/dev/null || true; __signaled=1 ;;
         2) __holder_live "$__hpid" && __abort_blind "$__hpid" ;;
       esac
-      for _ in $(seq 1 100); do __holder_live "$__hpid" || break; sleep 0.1; done
+      for __try in $(seq 1 100); do
+        __holder_live "$__hpid" || break
+        # Asked again every 2 s: bash can drop a trapped TERM (see src/stop-child.sh).
+        [ "$((__try % 20))" -ne 0 ] || { __still_holder "$__hpid" && kill -TERM "$__hpid" 2>/dev/null; } || true
+        sleep 0.1
+      done
       if __holder_live "$__hpid"; then
         __still_holder "$__hpid"; __sh=$?
         case "$__sh" in
@@ -344,7 +353,7 @@ case "$__holders" in
     done <<< "$__holders"
     ;;
 esac
-unset __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
+unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
 unset -f __holder_live __still_holder __abort_blind 2>/dev/null || true
 # Optional task handlers run synchronously, inline -- see run_handler_now().
 HANDLER_STATE_READY=""
@@ -389,15 +398,38 @@ fi
 # config exists but could not be copied or parsed; nothing routes on it.
 HANDLER_STATE="absent"
 HELD_NAMES=""
+ANSWERED_NAMES=""
 HELD_RETRY_AT=0
+# Tasks whose dead handler claim this watcher retired: their replay is the core's, held or not.
+RETIRED_CLAIMS=""
 DISPATCHED_IDS=""
 DECISION_IDENTITY=""
+# What generation_line (task-emit.sh) announces: the file this decision read, and whose it is.
+DECISION_GENERATION=""
+DECISION_GENERATION_NAME=""
+ADMITTED_INBOX_NAMES=""
+DECISION_INBOX_NAME=""
+record_inbox_admission() {
+  [ -n "$DECISION_INBOX_NAME" ] || return 0
+  printf '%s' "$ADMITTED_INBOX_NAMES" | grep -qxF -- "$DECISION_INBOX_NAME" && return 0
+  ADMITTED_INBOX_NAMES="$ADMITTED_INBOX_NAMES$DECISION_INBOX_NAME
+"
+}
 # Called only where a task is actually admitted: announced to the core, or
 # handed to the handler with the claim held. A decision that admits nothing
 # records nothing.
 record_admission() {
+  record_inbox_admission
   [ -z "$DECISION_IDENTITY" ] || DISPATCHED_IDS="$DISPATCHED_IDS$DECISION_IDENTITY
 "
+}
+# GNU first: on GNU, `stat -f` answers a different question and succeeds, so
+# the result is validated as numeric rather than trusted by exit status.
+file_mtime_s() {
+  local m
+  m="$(stat -c %Y -- "$1" 2>/dev/null || true)"
+  case "$m" in ''|*[!0-9]*) m="$(stat -f %m -- "$1" 2>/dev/null || true)" ;; esac
+  case "$m" in ''|*[!0-9]*) printf '' ;; *) printf '%s' "$m" ;; esac
 }
 # `ls -di` is one line on every POSIX ls; GNU `stat -f` prints a filesystem dump.
 task_file_identity() {
@@ -631,9 +663,12 @@ reconcile_dead_claims() {
     claim_is_live "$claim" && continue
     task_path="$(sed -n '3p' "$claim" 2>/dev/null)"
     retire_stale_claim "$claim" || continue
-    [ "${1:-}" = "hold" ] || continue
     fn="$(basename "$task_path")"
+    RETIRED_CLAIMS="$RETIRED_CLAIMS$fn
+"
+    [ "${1:-}" = "hold" ] || continue
     [ -f "$TASKS_DIR/$fn" ] || continue
+    dispatch_note "$fn" "held for an immediate retry: a dead watcher's claim on it was retired"
     hold_task "$fn" now
   done
   shopt -u nullglob
@@ -641,6 +676,21 @@ reconcile_dead_claims() {
 
 # A task decided later: held names are replayed by redispatch_held_tasks once the
 # deadline passes ("now" makes the next event the deadline).
+# One stderr line per dispatch decision, so a task neither announced nor run always names why.
+dispatch_note() {
+  echo "watch-tasks-stream: dispatch $1: $2" >&2
+}
+# Why a claim was not acquired: a live owner (named), or none (our own start unreadable, or a lost race).
+claim_hold_reason() {
+  local claim="$CLAIMS_DIR/$1" owner
+  owner="$(sed -n '1p' "$claim" 2>/dev/null)"
+  if [ -n "$owner" ] && claim_is_live "$claim"; then
+    printf 'claimed by live watcher pid %s' "$owner"
+  else
+    printf 'claim not acquired (no live owner: own start time unreadable or a lost race)'
+  fi
+}
+
 hold_task() {
   local fn="$1"
   printf '%s' "$HELD_NAMES" | grep -qxF -- "$fn" && return 0
@@ -721,7 +771,9 @@ run_handler_now() {
     0) ;;
     # Not ours now: another watcher's live claim, or our own identity unreadable.
     # Either may clear with nobody to tell us, so the timer re-asks.
-    *) hold_task "$filename"; return 0 ;;
+    *)
+      dispatch_note "$filename" "held: $(claim_hold_reason "$filename"); retried in ${HELD_RETRY_INTERVAL}s"
+      hold_task "$filename"; return 0 ;;
   esac
   record_admission
   activity_transition RUNNING "$task_path"
@@ -756,6 +808,10 @@ run_handler_now() {
       record_worker_done "$filename" done "$WORKSPACE_DIR" || handler_rc=1
       transition after-done "$filename"
     fi
+  fi
+  [ "$handler_rc" -ne 0 ] || dispatch_note "$filename" "handled by the task handler (exit 0)"
+  if [ "$handler_rc" -ne 0 ] && ! claim_is_ours "$filename"; then
+    dispatch_note "$filename" "handler exit $handler_rc, and the claim is no longer this watcher's; its owner settles it"
   fi
 
   if [ "$handler_rc" -ne 0 ] && claim_is_ours "$filename"; then
@@ -864,12 +920,9 @@ dispatch_task() {
   # Only a fresh sentinel can be racing its payload, and only the resolver's
   # typed "no payload" verdict (rc 4) is about the entry rather than the run.
   local max_attempts=3 mtime now age=0
-  # GNU first: on GNU, `stat -f` answers a different question and succeeds, so
-  # the result is validated as numeric rather than trusted by exit status.
-  mtime="$(stat -c %Y -- "$task_path" 2>/dev/null || true)"
-  case "$mtime" in ''|*[!0-9]*) mtime="$(stat -f %m -- "$task_path" 2>/dev/null || true)" ;; esac
+  mtime="$(file_mtime_s "$task_path")"
   now="$(date +%s)"
-  case "$mtime" in ''|*[!0-9]*) ;; *) age=$((now - mtime)) ;; esac
+  [ -z "$mtime" ] || age=$((now - mtime))
   attempt=0
   while :; do
     rc=5
@@ -901,9 +954,21 @@ dispatch_task() {
   # A sentinel nothing retires is re-swept after every restart, and resolution
   # turns that from re-reading an empty file into RE-RUNNING the real task.
   if handler_result_is_answer "$filename"; then
+    ANSWERED_NAMES="$ANSWERED_NAMES$(basename "$1")
+"
     printf 'already answered, not dispatching again: %s\n' "$announce" >&2
     return 0
   fi
+  # The core never routes or announces a task a worker's delivery committed (a worker's lane does so
+  # before publishing it), unless this core's own handler claim on it, live or retired, is unfinished.
+  if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ -d "$WORKSPACE_DIR/deliveries" ] && [ ! -e "$CLAIMS_DIR/$filename" ] \
+     && ! printf '%s' "$RETIRED_CLAIMS" | grep -qxF -- "$filename" \
+     && "$SUTANDO_PY_BIN" "$__REPO_ROOT/src/delivery/task_dispatch.py" worker-committed "$WORKSPACE_DIR" "$filename" 2>/dev/null; then
+    printf 'held by a worker, not routing it: %s\n' "$announce" >&2
+    return 0
+  fi
+  [ -z "$RETIRED_CLAIMS" ] || RETIRED_CLAIMS="$(printf '%s' "$RETIRED_CLAIMS" | grep -vxF -- "$filename")
+"
   # By announce, not filename: a resolved entry's activity row must key on
   # the real payload, never the sentinel that basename alone would resolve.
   queued_activity_row "$announce"
@@ -913,19 +978,64 @@ dispatch_task() {
   # structurally too, not just by this early return.
   # One admission per file identity per watcher lifetime: a later event for the
   # same bytes in the same inode is not a new task; a replaced file is.
+  # Read first, before the identity and before any handler sees the file: a file put under this name
+  # after this line is not the one this decision is about, and the announcement says which one was.
+  DECISION_GENERATION_NAME="$filename"
+  DECISION_GENERATION="$(task_file_generation "$task_path")"
   identity="$filename|$(task_file_identity "$task_path")"
-  # A malformed identity never dedupes: a duplicate is recoverable, a silently
-  # dropped task is not.
+  # Without a checksum, inode plus mtime still names these bytes well enough to
+  # dedupe a re-examination; no identity at all never dedupes (a duplicate is recoverable).
   case "$identity" in
     *"|"[0-9]*:[0-9]*-[0-9]*) ;;
-    *) echo "watch-tasks-stream: no usable file identity for $filename; dispatching without dedupe" >&2; identity="" ;;
+    *)
+      identity="$filename|$(ls -di -- "$task_path" 2>/dev/null | awk 'NR==1 {print $1}'):m$(file_mtime_s "$task_path")"
+      case "$identity" in
+        *"|"[0-9]*:m[0-9]*) echo "watch-tasks-stream: no usable checksum for $filename; deduping on inode and mtime" >&2 ;;
+        *) echo "watch-tasks-stream: no usable file identity for $filename; dispatching without dedupe" >&2; identity="" ;;
+      esac
+      ;;
   esac
+  # For a reader that runs only the announced generation: one this decision could not read, or one that
+  # changed while the identity was being read, is not announced and not admitted. Held, so the same
+  # watcher decides again on its next event; an identity recorded now would suppress that decision.
+  if [ "${SUTANDO_ANNOUNCE_GENERATION:-}" = 1 ] \
+     && { [ -z "$DECISION_GENERATION" ] || [ "$(task_file_generation "$task_path")" != "$DECISION_GENERATION" ]; }; then
+    hold_task "$filename" now
+    echo "watch-tasks-stream: holding $filename: its generation could not be read, or changed while it was being identified; decided again on the next event" >&2
+    return 0
+  fi
+  DECISION_INBOX_NAME="$(basename "$1")"
   if [ -n "$identity" ] && [ -n "$DISPATCHED_IDS" ] && printf '%s' "$DISPATCHED_IDS" | grep -qxF -- "$identity"; then
+    record_inbox_admission
     return 0
   fi
   # This decision is its own read: a fresh snapshot, parsed here, used here.
   [ -z "$HELD_NAMES" ] || HELD_NAMES="$(printf '%s' "$HELD_NAMES" | grep -vxF -- "$filename")
 "
+  # The owner's bare "switch account / model / core" gets its card in code, not from the core
+  # (src/switch_card_intercept.py): the core missed it in words and cannot answer at its limit.
+  # Anything it does not post, or any failure, falls through to the core unchanged.
+  local card_verdict=""
+  if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ ! -e "$CLAIMS_DIR/$filename" ]; then
+    card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
+          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT")" || true
+  elif [ ! -e "$CLAIMS_DIR/$filename" ]; then
+    # A pool worker: only its own model card, so the owner can switch it while it is busy or limited.
+    card_verdict="$("$SUTANDO_PY_BIN" "$__REPO_ROOT/src/switch_card_intercept.py" "$task_path" \
+          --workspace "$WORKSPACE_DIR" --results-dir "$RESULTS_DIR" --repo "$__REPO_ROOT" --worker)" || true
+  fi
+  if [ "$card_verdict" = switch-card-answered ]; then
+    DECISION_IDENTITY="$identity"
+    dispatch_note "$filename" "the owner's switch request got its card in code; not announced"
+    record_admission
+    return 0
+  fi
+  if [ "$card_verdict" = switch-card-held ]; then
+    # Recognised, its line not written: held, never announced or admitted; the held retry asks again.
+    hold_task "$filename"
+    dispatch_note "$filename" "a card line could not be written; held for the retry, not announced"
+    return 0
+  fi
   read_handler_config_now
   reconcile_dead_claims hold
   if [ -z "${SUTANDO_INSTANCE_ID:-}" ] && [ "$HANDLER_STATE" = "broken" ]; then
@@ -954,18 +1064,24 @@ dispatch_task() {
     --repo "$__REPO_ROOT" \
     --probe >/dev/null
   rc=$?
+  # Every decision after the probe says which way it went: a task that is neither announced nor run is
+  # otherwise invisible (one was, in a live core's inbox, with nothing on stderr).
   if [ "$rc" -eq 0 ]; then
     if [ -f "$FALLBACKS_DIR/$filename" ]; then
+      dispatch_note "$filename" "probe rc=0: announced to the live core (an earlier run left a fallback receipt)"
       emit_dispatch_task_file "$announce" && record_admission
       return
     fi
+    dispatch_note "$filename" "probe rc=0: running the task handler"
     run_handler_now "$task_path" "fallback"
   elif [ "$rc" -eq 4 ]; then
     # A required handler is a security boundary. Remove any legacy fallback
     # receipt and never make this task visible to the unrestricted live core.
     rm -f "$FALLBACKS_DIR/$filename"
+    dispatch_note "$filename" "probe rc=4: running the required task handler"
     run_handler_now "$task_path" "must-handle"
   elif [ "$rc" -eq 3 ]; then
+    dispatch_note "$filename" "probe rc=3: the handler declined it; announced to the live core"
     emit_dispatch_task_file "$announce" && record_admission
   else
     echo "watch-tasks-stream: optional task handler probe failed for $filename (exit $rc); falling back to live core" >&2
@@ -990,38 +1106,6 @@ PID_FILE="$(sentinel_path_for "$STATE_DIR")"
 # file may still name a live standby that this watcher must not displace.
 WATCHER_BEAT_PID=""
 OWNER_WATCH_PID=""
-
-# tmux socket for the wakeup signal. Sutando.app creates the CLI session via
-# this socket. If the socket doesn't exist (different setup), wakeup is a
-# silent no-op thanks to 2>/dev/null || true.
-# Honors SUTANDO_TMUX_SOCKET (the name start-cli.sh + the desktop private-socket
-# runtime use) so the wakeup ping targets the SAME tmux server as the core when
-# a caller overrides the default socket; the legacy SUTANDO_TMUX_SOCK is kept as
-# a one-release fallback so any straggler setter still works.
-TMUX_SOCK="${SUTANDO_TMUX_SOCKET:-${SUTANDO_TMUX_SOCK:-/tmp/sutando-tmux.sock}}"
-TMUX_SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
-
-# Wake helper, kept but NOT called on the task paths below. Under the only
-# launch path that exists — Claude Code's `Monitor` tool (CLAUDE.md, the
-# schedule-crons / proactive-loop / startup skills, and the menu-app restart) —
-# Monitor re-invokes the session on each stdout line, which wakes an IDLE
-# session on its own (controlled test 2026-06-13: synthetic task processed in
-# ~30s with no poke — see reference_monitor_notification_wakes_idle_session).
-# So calling this per task only duplicated the wake and spammed the CLI input
-# line on a restart sweep (Chi saw 7-in-a-row, 2026-06-13). The calls were
-# removed in #1679. The helper stays for a future setup that runs this watcher
-# WITHOUT a Monitor consuming stdout (a bare background process in a tmux
-# session) — wire it back into the loops below if you build that path.
-# shellcheck disable=SC2317  # defined-but-unreferenced is intentional
-_tmux_wake() {
-  # Poke the idle CLI session so it processes the new task without waiting
-  # for the next 5-min proactive-loop cron tick (sutando-skills#27 / #1289).
-  # The core's lowest window, exactly: a bare name prefix-matches `<session>-watcher`.
-  local idx
-  idx="$(tmux -S "$TMUX_SOCK" list-windows -t "=$TMUX_SESSION" -F '#{window_index}' 2>/dev/null | sort -n | head -1)"
-  [ -n "$idx" ] || return 0
-  bash "$__SCRIPT_DIR/tmux-pane-keys.sh" --python "$SUTANDO_PY_BIN" -S "$TMUX_SOCK" -t "=$TMUX_SESSION:$idx" -- '[watcher-ping]' Enter 2>/dev/null || true
-}
 
 # Clean up on exit:
 # - rm PID file (so the next session's PID-gate check sees "absent" rather
@@ -1079,7 +1163,7 @@ cleanup() {
   settle_own_claims_on_shutdown
   if [ -n "${WATCH_RUNTIME_DIR:-}" ]; then
     [ -z "${PRIORITY_RESOLUTION_CACHE:-}" ] || rm -rf "$PRIORITY_RESOLUTION_CACHE"
-    rm -f "$WATCH_RUNTIME_DIR/events"
+    rm -f "$WATCH_RUNTIME_DIR/events" "$WATCH_RUNTIME_DIR/catchup-mark" "$WATCH_RUNTIME_DIR/catchup-mark.cut"
     rmdir "$WATCH_RUNTIME_DIR" 2>/dev/null || true
   fi
   # A group this process does not lead is its launcher's (a wrapper shell waiting
@@ -1105,12 +1189,23 @@ trap cleanup EXIT
 # already-terminating group are both safe no-ops).
 trap 'cleanup; exit 0' HUP INT TERM
 
+# A worker's finished deliveries leave its inbox before the sweep resolves each entry.
+# The injected pool writer decides what is finished; a failure only costs a slower sweep.
+archive_finished_deliveries() {
+  local rc=0
+  [ -n "${SUTANDO_INSTANCE_ID:-}" ] && [ -f "${SUTANDO_POOL_DELIVERY_SCRIPT:-}" ] || return 0
+  run_bounded 120 -- "$SUTANDO_PY_BIN" "$SUTANDO_POOL_DELIVERY_SCRIPT" --workspace "$WORKSPACE_DIR" \
+    --recipient "$SUTANDO_INSTANCE_ID" archive-finished >/dev/null || rc=$?
+  [ "$rc" -eq 0 ] || echo "watch-tasks-stream: could not archive finished deliveries (rc $rc); sweeping every entry" >&2
+}
+
 # Initial sweep — surface any pre-existing tasks that arrived during a
 # restart gap, in priority order. Install cleanup first so an immediately
 # exiting fswatch cannot kill a just-started provider before its durable
 # fallback receipt is emitted.
 startup_sweep() {
   local fn
+  archive_finished_deliveries
   reconcile_dead_claims
   PRIORITY_RESOLUTION_CACHE="$WATCH_RUNTIME_DIR/priority-resolution"
   mkdir -p "$PRIORITY_RESOLUTION_CACHE"
@@ -1119,6 +1214,53 @@ startup_sweep() {
   done < <(priority_sorted_tasks)
   rm -rf "$PRIORITY_RESOLUTION_CACHE"
   PRIORITY_RESOLUTION_CACHE=""
+}
+# Every CATCHUP_INTERVAL seconds, events or not, the inbox is listed for what the event
+# stream never reported. The mark predates the startup sweep's listing; the dedupe absorbs the overlap.
+CATCHUP_INTERVAL="${SUTANDO_WATCHER_CATCHUP_SECONDS:-30}"
+case "$CATCHUP_INTERVAL" in ''|*[!0-9]*) CATCHUP_INTERVAL=30 ;; esac
+CATCHUP_INTERVAL=$((10#$CATCHUP_INTERVAL))
+[ "$CATCHUP_INTERVAL" -gt 0 ] || CATCHUP_INTERVAL=30
+CATCHUP_MARK="$WATCH_RUNTIME_DIR/catchup-mark"
+: > "$CATCHUP_MARK"
+# Entries whose ctime (a rename keeps the mtime; ctime is reset) falls after the previous pass
+# and before the last second meet one pass each. BSD and GNU -cnewer compare to the mark's mtime.
+catchup_sweep() {
+  local cut="$CATCHUP_MARK.cut" at stamp f
+  at=$(( $(date +%s) - 1 ))
+  stamp="$(date -r "$at" +%Y%m%d%H%M.%S 2>/dev/null)" || stamp="$(date -d "@$at" +%Y%m%d%H%M.%S 2>/dev/null)" || return 0
+  touch -t "$stamp" "$cut" 2>/dev/null || return 0
+  if [ ! "$cut" -nt "$CATCHUP_MARK" ]; then
+    rm -f "$cut"
+    return 0
+  fi
+  while IFS= read -r f; do
+    [ -n "$f" ] && handle_event "$f"
+  done < <(find "$TASKS_DIR_ABS" -maxdepth 1 -name '*.txt' -cnewer "$CATCHUP_MARK" ! -cnewer "$cut" 2>/dev/null | sort)
+  redispatch_stranded
+  mv -f "$cut" "$CATCHUP_MARK"
+}
+# Still in the inbox a pass later, never admitted by this watcher, neither held nor answered: dropped on the
+# way for a reason nobody logged. Dispatched again each pass, so an unexplained drop heals within two passes.
+redispatch_stranded() {
+  local f fn
+  [ ! -f "$STATE_DIR/shutdown.sentinel" ] || return 0
+  while IFS= read -r f; do
+    [ -n "$f" ] && [ -f "$f" ] || continue
+    fn="$(basename "$f")"
+    printf '%s' "$HELD_NAMES" | grep -qxF -- "$fn" && continue
+    # Answered once is answered for good: each costs a resolver run, and a long-lived inbox holds many.
+    printf '%s' "$ANSWERED_NAMES" | grep -qxF -- "$fn" && continue
+    # Catch-up heals only entries never admitted; payload changes belong to the event path.
+    printf '%s' "$ADMITTED_INBOX_NAMES" | grep -qxF -- "$fn" && continue
+    if handler_result_is_answer "$fn"; then
+      ANSWERED_NAMES="$ANSWERED_NAMES$fn
+"
+      continue
+    fi
+    dispatch_note "$fn" "re-dispatching: still in the inbox a catch-up pass later and never admitted by this watcher"
+    handle_event "$f"
+  done < <(find "$TASKS_DIR_ABS" -maxdepth 1 -name '*.txt' ! -cnewer "$CATCHUP_MARK" 2>/dev/null | sort)
 }
 # A session watcher sweeps only once the standby has stopped (below); any other
 # role has no peer on its inbox and sweeps before it subscribes, as always.
@@ -1158,23 +1300,27 @@ if [ -n "$HANDLER_CONFIG_DIR" ]; then
   mkdir -p "$HANDLER_CONFIG_DIR"
   fswatch_paths+=("$HANDLER_CONFIG_DIR")
 fi
-# fswatch's open of the FIFO blocks until fd 3's reader exists, opened once and kept for
-# life (a relaunch writes at once). 0: still up half a second later; 1: it was not.
+# The watcher opens both ends of the FIFO itself and hands fswatch the write end: waiting for fswatch to open
+# it would never end if fswatch died first. fd 3, the reader, is opened once and kept for life; no write end
+# is kept, so fswatch's death still reads as EOF. 0: still up half a second later; 1: it was not.
 FSWATCH_READER_OPEN=""
 FSWATCH_STARTED_AT=0
 launch_fswatch() {
+  if [ -z "$FSWATCH_READER_OPEN" ]; then
+    exec 4<> "$WATCH_RUNTIME_DIR/events"  # read-write never waits, and lets the next open through
+    exec 3< "$WATCH_RUNTIME_DIR/events"
+    FSWATCH_READER_OPEN=1
+  fi
+  exec 4> "$WATCH_RUNTIME_DIR/events"
   fswatch \
     -l 0.5 \
     --event Created \
     --event Renamed \
     --event Updated \
-    "${fswatch_paths[@]}" > "$WATCH_RUNTIME_DIR/events" 2>/dev/null &
+    "${fswatch_paths[@]}" >&4 2>/dev/null 3<&- 4>&- &
   FSWATCH_PID=$!
+  exec 4>&-
   FSWATCH_STARTED_AT="$(date +%s)"
-  if [ -z "$FSWATCH_READER_OPEN" ]; then
-    exec 3< "$WATCH_RUNTIME_DIR/events"
-    FSWATCH_READER_OPEN=1
-  fi
   local _
   for _ in 1 2 3 4 5; do
     kill -0 "$FSWATCH_PID" 2>/dev/null || return 1
@@ -1278,6 +1424,10 @@ fi
 # sentinel_pid_wrote_file reads mtime as "when this watcher stamped".
 if [ "$WATCHER_ROLE" = "standby" ] && sentinel_held_by_other_watcher "$PID_FILE" "$$" "$SUTANDO_PY_BIN"; then
   echo "watch-tasks-stream: standby not stamping $PID_FILE: it names live watcher pid $(cat "$PID_FILE" 2>/dev/null)" >&2
+elif ! inbox_in_workspace "$TASKS_DIR_ABS" "$WORKSPACE_DIR" \
+     && sentinel_held_by_other_inbox "$PID_FILE" "$$" "$TASKS_DIR_ABS" "$SUTANDO_PY_BIN"; then
+  # A foreign inbox resolved to this workspace (an inherited SUTANDO_WORKSPACE_DIR): never unready its own watcher.
+  echo "watch-tasks-stream: not stamping $PID_FILE: inbox $TASKS_DIR_ABS is outside $WORKSPACE_DIR and the sentinel names live watcher pid $(cat "$PID_FILE" 2>/dev/null)" >&2
 else
   echo "$$" > "$PID_FILE"
 fi
@@ -1294,21 +1444,31 @@ if [ -n "${SUTANDO_WATCHER_BEAT:-}" ] && [ -f "${SUTANDO_WATCHER_BEAT}" ]; then
 fi
 # A session watcher lives only as long as the core that owns it: a SIGKILLed core
 # runs no Stop hook, and its orphan would hold the inbox until its next write.
-if [ -n "$WATCHER_OWNER_PID" ]; then
+# Without its own mark the check could not tell this watcher from a process that reused its pid.
+WATCHER_MARK="$(process_mark "$WATCHER_PID")"
+if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_MARK" ]; then
   (
+    # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
+    say() {
+      echo "watch-tasks-stream: $*" >&2
+      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s watch-tasks-stream: %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
+    }
     # The owner was the only reader of stderr: once it is gone a log write raises SIGPIPE.
     trap '' PIPE
     while sleep 3; do
-      kill -0 "$WATCHER_PID" 2>/dev/null || exit 0
+      now="$(process_mark "$WATCHER_PID")"
+      if [ "$now" != "$WATCHER_MARK" ]; then
+        # Gone, ended or replaced; an empty answer about a pid that still exists is ps failing.
+        [ -z "$now" ] && kill -0 "$WATCHER_PID" 2>/dev/null && continue
+        exit 0
+      fi
       read -r stat start <<< "$(ps -o stat=,lstart= -p "$WATCHER_OWNER_PID" 2>/dev/null)"
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
-      msg="watch-tasks-stream: the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
-      echo "$msg" >&2
-      # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
-      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
-      kill -TERM "$WATCHER_PID" 2>/dev/null
+      say "the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
+      # A minute of asking, then it is left alone: --force-restart clears a holder that will not go.
+      term_until_gone "$WATCHER_PID" "$WATCHER_MARK" 20 3 || say "the watcher did not exit after 20 TERMs; NOT stopped"
       exit 0
     done
   ) 3<&- > /dev/null &
@@ -1345,18 +1505,30 @@ held_read_timeout() {
   left=$(( HELD_RETRY_AT - $(date +%s) ))
   [ "$left" -gt 0 ] && echo "$left" || echo 1
 }
+CATCHUP_NEXT=$(( SECONDS + CATCHUP_INTERVAL ))
 # fd 3 is the one reader: a second open of the FIFO would race it for bytes.
 while :; do
   # A due deadline is served BEFORE the read, so `-t` is never 0 and the held
   # set and deadline are current when the timeout is computed.
   retry_held_tasks_if_due
+  if [ "$SECONDS" -ge "$CATCHUP_NEXT" ]; then
+    catchup_sweep
+    CATCHUP_NEXT=$(( SECONDS + CATCHUP_INTERVAL ))
+  fi
   path=""
   t="$(held_read_timeout)"
+  catchup_left=$(( CATCHUP_NEXT - SECONDS ))
+  [ "$catchup_left" -gt 0 ] || catchup_left=1
+  if [ "$t" -eq 0 ] || [ "$t" -gt "$catchup_left" ]; then
+    t="$catchup_left"
+  fi
   if [ "$t" -gt 0 ]; then
     IFS= read -r -t "$t" path <&3; rc=$?
   else
     IFS= read -r path <&3; rc=$?
   fi
+  # bash 3.2's `read -t` alarm can cut a TERM trap's cleanup short and resume here.
+  [ "${CLEANING_UP:-0}" -eq 0 ] || { CLEANING_UP=0; cleanup; exit 0; }
   if [ "$rc" -eq 0 ]; then
     handle_event "$path"
   elif [ "$rc" -gt 128 ]; then

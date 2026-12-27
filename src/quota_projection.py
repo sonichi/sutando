@@ -18,6 +18,7 @@ import threading
 from pathlib import Path
 
 from file_lock import lock_fd, unlock_fd
+from quota_availability import window_lags
 
 # Window spans are fixed by the rate limiter, not configurable here.
 WINDOW_SPANS = {"5h": 5 * 3600, "7d": 7 * 24 * 3600}
@@ -76,7 +77,10 @@ def _sample_from_state(state: dict, now: float) -> dict | None:
     if ts is None or not (0 < ts <= now + MAX_FUTURE_SKEW_S):
         return None
     sample: dict = {"ts": ts}
+    kept = window_lags(state)  # read before `ts`: no observation at it
     for w, (uk, rk) in _WINDOW_KEYS.items():
+        if w in kept:
+            continue
         u = _finite(headers.get(_HDR.format(w=w, f="utilization")))
         r = _finite(headers.get(_HDR.format(w=w, f="reset")))
         if u is None or u < 0 or r is None or r != int(r):

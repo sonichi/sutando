@@ -23,6 +23,10 @@ try:
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import task_priority as _tp  # noqa: E402
+try:
+    from .agent_triggers import read_only_message
+except ImportError:
+    from agent_triggers import read_only_message  # noqa: E402
 
 #: Seconds from intake to the first ack, per task priority. A skill's manifest config overrides these.
 DEFAULT_FIRST_ACK_DEADLINE_S: Mapping[str, float] = {"urgent": 30.0, "normal": 120.0, "low": 600.0}
@@ -199,6 +203,8 @@ def decide(obs: TaskObservation, now: float, deadlines: Optional[Mapping[str, fl
         return no("a cancel instruction is not a request")
     if obs.cancel_requested:
         return no("cancelled")
+    if read_only_message(obs.headers):
+        return no("a message that is only read gets no word in its room")
     if obs.result not in RESULT_STATES:
         return no(f"unrecognised result state {obs.result!r}")
     if obs.result != "none":

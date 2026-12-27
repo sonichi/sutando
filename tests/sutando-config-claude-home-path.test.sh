@@ -50,7 +50,7 @@ echo "[3] CCD + CLAUDE_HOME unset → banner fires, falls back to ~/.claude/"
 out3="$(env -u CLAUDE_CONFIG_DIR -u CLAUDE_HOME -u SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER bash "$SCRIPT" claude-home-path channels discord access.json 2>/dev/null)"
 err3="$(env -u CLAUDE_CONFIG_DIR -u CLAUDE_HOME -u SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER bash "$SCRIPT" claude-home-path channels discord access.json 2>&1 >/dev/null)"
 [ "$out3" = "$HOME/.claude/channels/discord/access.json" ]; report "$?" "resolves under ~/.claude/ default"
-echo "$err3" | grep -q "CLAUDE_CONFIG_DIR not set"; report "$?" "fallback banner present on stderr"
+grep -q <<<"$err3" "CLAUDE_CONFIG_DIR not set"; report "$?" "fallback banner present on stderr"
 
 # -- Test 4: SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER=1 → silenced --------------
 echo "[4] SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER=1 → no banner, still falls back"

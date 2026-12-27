@@ -72,6 +72,7 @@ mkdir -p "$NOPY_REPO/src/agent/claude/cli" "$NOPY_REPO/src/agent" "$NOPY_REPO/sc
         "$NOPY_REPO/skills/worker-pool/scripts"
 cp "$REPO/src/agent/claude/cli/session-launch.sh" "$NOPY_REPO/src/agent/claude/cli/"
 cp "$WORKERCLI" "$NOPY_REPO/skills/worker-pool/scripts/launch-worker-session.sh"
+cp "$REPO/skills/worker-pool/scripts/worker-mcp-credential.sh" "$NOPY_REPO/skills/worker-pool/scripts/"
 cp "$REPO/scripts/python-binary.sh" "$NOPY_REPO/scripts/" 2>/dev/null
 for _dep in "$REPO/src/agent"/*.sh; do [ -f "$_dep" ] && cp "$_dep" "$NOPY_REPO/src/agent/"; done
 [ -d "$TMP/norepo/runtime/python" ] && { echo "  fixture invalid: a runtime/ sibling exists"; exit 1; }
@@ -124,7 +125,7 @@ check $? "--print-env leaves the checkout's .claude/settings.json untouched"
 # its own code, so no core invocation could ever emit them.
 core_env="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_PY="$INJECTED_PY" \
     bash "$STARTCLI" --print-core-env 2>/dev/null)"
-if ! printf '%s\n' "$core_env" | grep -qE '^SUTANDO_(WATCHER_CMD|PY)='; then
+if ! grep -qE '^SUTANDO_(WATCHER_CMD|PY)=' <<<"$core_env"; then
   check 0 "core launch forwards neither — env invariance holds"
 else
   echo "    core env leaked: $(printf '%s\n' "$core_env" | grep -E '^SUTANDO_(WATCHER_CMD|PY)=')"

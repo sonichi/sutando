@@ -136,6 +136,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.work = Path(self.tmp.name)
+        self.drop_lock_dir()        # of another root that had this inode, and was removed without its lock directory
         self.addCleanup(self.drop_lock_dir)
         self.clock = Clock()
 
@@ -322,6 +323,14 @@ class LockTest(Base):
         self.assertEqual(rc, 3)
         self.assertIn("refusing to start: %s is held by a process whose record is unreadable" % self.work, err)
 
+    def test_a_fresh_root_inherits_no_lock_directory_from_an_older_one_with_its_inode(self):
+        left = Path(holder_lock.lock_dir(str(self.work)))
+        (left / "holder").mkdir(parents=True)
+        fresh = type(self)("test_other_lock_failures_are_exit_2")
+        with mock.patch.object(tempfile, "TemporaryDirectory", return_value=self.tmp):
+            fresh.setUp()
+        self.assertFalse(left.exists())
+
     def test_other_lock_failures_are_exit_2(self):
         d = Path(holder_lock.lock_dir(str(self.work)))
         d.mkdir(parents=True)
@@ -417,6 +426,66 @@ class FreshDirTest(Base):
         self.assertEqual(sorted(os.listdir(self.work / "state")), ["claims", "format", "rate.jsonl", "settled-ids"])
         self.assertIn("task-a", (self.work / "state" / "settled-ids").read_text())
         self.assertEqual(self.main()[0], 0, "this binary's own state restarts")
+
+    def test_a_temp_under_an_allowed_name_is_a_plain_file_and_the_released_fixed_temp_is_removed(self):
+        self.assertEqual(self.main()[0], 0)
+        state = self.work / "state"
+        # The fixed-name temp 0.11's model switch could leave: removed at a start, whatever its age.
+        (state / "model-switch.json.tmp").write_text('{"model": "ha')
+        self.assertEqual(self.main()[0], 0)
+        self.assertFalse((state / "model-switch.json.tmp").exists())
+        # A link under that name is refused, and what it points at is left alone.
+        target = self.work / "kept.txt"
+        target.write_text("kept")
+        (state / "model-switch.json.tmp").symlink_to(target)
+        rc, err = self.main()
+        self.assertEqual((rc == 0, "state/model-switch.json.tmp in" in err, target.read_text()), (False, True, "kept"), err)
+        (state / "model-switch.json.tmp").unlink()
+        # A directory under a fresh temp's name is refused at once, not accepted until the sweep trips on it.
+        (state / ".rate.jsonl.9.abcd.tmp").mkdir()
+        rc, err = self.main()
+        self.assertEqual((rc == 0, "state/.rate.jsonl.9.abcd.tmp in" in err and "not a plain file" in err), (False, True), err)
+        (state / ".rate.jsonl.9.abcd.tmp").rmdir()
+        self.assertEqual(self.main()[0], 0)
+        # A writer that renames its temp into place between the listing and the look is finishing, not
+        # breaking the layout: listed, then gone, is accepted in a check and in a start, fresh or not.
+        for copy in filter(None, (src_copy(), vendored)):
+            real_listdir = os.listdir
+            for gone in (".rate.jsonl.7.abcd.tmp", "model-switch.json.tmp", "model.json.tmp", "account.json.tmp"):
+                def listing(path, gone=gone):
+                    names = real_listdir(path)
+                    return names + [gone] if os.path.basename(str(path)) == "state" else names
+                with mock.patch.object(copy.os, "listdir", side_effect=listing):
+                    for check_only in (True, False):
+                        self.assertIsNone(copy.prepare_work_dir(str(self.work), check_only=check_only), gone)
+            # Removed by someone else between the look and the sweep: still not an error.
+            old = state / ".rate.jsonl.8.abcd.tmp"
+            old.write_text("")
+            os.utime(old, (1, 1))
+            with mock.patch.object(copy.os, "unlink", side_effect=FileNotFoundError()):
+                self.assertIsNone(copy.prepare_work_dir(str(self.work)))
+            old.unlink()
+            # The same for a card record's own temp, swept by another start between the look and the unlink.
+            card_temp = state / "model.json.tmp"
+            card_temp.write_text("")
+            os.utime(card_temp, (1, 1))
+            with mock.patch.object(copy.os, "unlink", side_effect=FileNotFoundError()):
+                self.assertIsNone(copy.prepare_work_dir(str(self.work)))
+            card_temp.unlink()
+        # The canonical copy answers the same, read by read (the package's is its copy).
+        for copy in filter(None, (src_copy(), vendored)):
+            (state / "model-switch.json.tmp").write_text("x")
+            self.assertIsNone(copy.prepare_work_dir(str(self.work), check_only=True))
+            self.assertTrue((state / "model-switch.json.tmp").exists(), "a check removes nothing")
+            self.assertIsNone(copy.prepare_work_dir(str(self.work)))
+            self.assertFalse((state / "model-switch.json.tmp").exists())
+            (state / "model-switch.json.tmp").mkdir()
+            (state / ".rate.jsonl.9.abcd.tmp").mkdir()
+            for check_only in (True, False):
+                self.assertIn("state/.rate.jsonl.9.abcd.tmp in", copy.prepare_work_dir(str(self.work), check_only=check_only))
+            (state / ".rate.jsonl.9.abcd.tmp").rmdir()
+            self.assertIn("state/model-switch.json.tmp in", copy.prepare_work_dir(str(self.work), check_only=True))
+            (state / "model-switch.json.tmp").rmdir()
 
     def test_with_the_marker_only_the_allowlist_is_accepted(self):
         self.assertEqual(self.main()[0], 0)
@@ -2102,8 +2171,27 @@ class BoundaryGuardTest(SpyMixin, unittest.TestCase):
         self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
                          {"state", "results", "tasks", "results/<task>.txt",
                           "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
-                          "state/threads/<key>", "state/threads/.<key>.<tmp>", "state/metrics.jsonl",
-                          "state/app-server-stub.stderr"})
+                          "state/thread", "state/.thread.<tmp>", "state/metrics.jsonl",
+                          "state/app-server-stub.stderr", "state/live-view.log",
+                          # The per-turn room-tools grant (mcp_stdio.GRANT_NAME), retired at start and each turn's end.
+                          "state/ag2-mcp-grant.json"})
+
+    def test_the_codex_owner_dm_writes_its_owner_only_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d) / "work"
+            self.write_task(work, "task-a")
+            dm = work / "tasks" / "task-a.txt"
+            dm.write_text(dm.read_text().replace("priority:", "channel_kind: dm\npriority:"))
+            argv = ["--server", "stub", "--work", str(work), "--once", "1", "--poll", "0.01", "--resume-thread", "o1"]
+            with self.write_spy(work) as seen, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cc.main(argv), 0)
+        self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
+                         {"state", "results", "tasks", "results/<task>.txt",
+                          "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
+                          "state/owner-thread", "state/.owner-thread.<tmp>", "state/resume-thread-taken",
+                          "state/.resume-thread-taken.<tmp>", "state/metrics.jsonl", "state/quota-room.json",
+                          "state/quota-room.json.tmp", "state/ag2-mcp-grant.json",
+                          "state/app-server-stub.stderr", "state/live-view.log"})
 
     def strings(self, tree):
         doc = tree.body[0].value if tree.body and isinstance(tree.body[0], ast.Expr) else None
@@ -3204,6 +3292,143 @@ class LocalClaimTest(Base):
         (self.work / "state" / "claims.lock").mkdir()
         self.assertIn("not a plain file", self.lc.prepare_work_dir(str(self.work)))
 
+    # A name each two-step writer in state/ uses there: the marker's upgrade, and the startup rename probe.
+    KILLED = (".format.123.abcdef12.tmp", ".probe-123-abcdef12", ".probe-123-abcdef12.link",
+              ".probe-123-abcdef12.moved", ".probe-123-abcdef12.final")
+
+    def killed_at_every_step(self, write):
+        """What `write(work)` leaves in a prepared state/ when it is killed before or after each file-system call."""
+        left, step = set(), 0
+        while True:
+            work = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            self.assertIsNone(self.lc.prepare_work_dir(str(work)))
+            pid = os.fork()
+            if pid == 0:    # pragma: no cover - the child ends by SIGKILL or _exit, so nothing is recorded
+                calls = [0]
+
+                def killing(real):
+                    def call(*a, **kw):
+                        for part in (None, real):
+                            if part is not None:
+                                got = part(*a, **kw)
+                            if calls[0] == step:
+                                os.kill(os.getpid(), signal.SIGKILL)
+                            calls[0] += 1
+                        return got
+                    return call
+                for name in ("replace", "rename", "link", "unlink", "fsync"):
+                    setattr(os, name, killing(getattr(os, name)))
+                try:
+                    write(str(work))
+                finally:
+                    os._exit(0)
+            if not os.WIFSIGNALED(os.waitpid(pid, 0)[1]):
+                return left, step
+            names = [n for n in os.listdir(work / "state") if n.startswith(".")]
+            left.update(re.sub(r"[0-9]+([.-])[0-9a-f]{8}", r"N\1HEX", n) for n in names)
+            with self.subTest(killed_at=step, left=names):
+                self.assertIsNone(self.lc.prepare_work_dir(str(work)), "it starts again at once")
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], names,
+                                 "a fresh one may be a live writer's")
+                old = time.time() - self.lc.TEMP_SWEEP_AFTER - 5
+                for n in names:
+                    os.utime(work / "state" / n, (old, old))
+                self.assertIsNone(self.lc.prepare_work_dir(str(work), check_only=True))
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], names, "check_only writes nothing")
+                self.assertIsNone(self.lc.prepare_work_dir(str(work)))
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], [])
+            step += 1
+
+    def test_a_kill_while_the_marker_is_upgraded_never_blocks_the_next_start(self):
+        left, steps = self.killed_at_every_step(self.lc.enable_local_format)
+        self.assertEqual(left, {".format.N.HEX.tmp"}, "the kill between the write and the rename was reached")
+        self.assertGreater(steps, 4)
+
+    def test_a_kill_during_the_startup_probe_never_blocks_the_next_start(self):
+        left, _ = self.killed_at_every_step(lambda work: self.lc.probe_moves(os.path.join(work, "state")))
+        self.assertLessEqual({".probe-N-HEX", ".probe-N-HEX.final"}, left)
+
+    def test_a_killed_writers_leftover_is_a_plain_file_of_exactly_its_name_and_never_read(self):
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        state, advice = self.work / "state", "move it out of that folder, then start again"
+        old = time.time() - self.lc.TEMP_SWEEP_AFTER - 5
+        for name in self.KILLED:
+            p = state / name
+            with self.subTest(name=name):
+                for make in (p.mkdir, lambda p=p: os.symlink(state / "settled-ids", p)):
+                    make()
+                    line = self.lc.prepare_work_dir(str(self.work))
+                    self.assertIn("state/%s in %s is not a plain file" % (name, state), line)
+                    self.assertIn(advice, line)
+                    self.assertTrue(os.path.lexists(p))
+                    (p.unlink if p.is_symlink() else p.rmdir)()
+                os.mkfifo(p)
+                self.assertIn("not a plain file", self.lc.prepare_work_dir(str(self.work)))
+                p.unlink()
+                p.write_text("not a marker")
+                p.chmod(0)
+                os.utime(p, (old, old))
+                opened, real = [], open
+                with mock.patch("builtins.open", lambda f, *a, **k: (opened.append(str(f)), real(f, *a, **k))[1]):
+                    self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+                self.assertEqual(opened, [str(state / "format")], "only the marker is opened")
+                self.assertFalse(p.exists())
+        for name in (".format.123.abcdef.tmp", ".format.123.abcdef123.tmp", ".format.123.ABCDEF12.tmp", ".format.x.abcdef12.tmp",
+                     ".format.123.abcdef12.tmp.bak", "format.123.abcdef12.tmp", ".format.tmp", "format.tmp",
+                     ".probe-123-abcdef", ".probe-123-abcdef12.other", ".probe-", "probe-123-abcdef12"):
+            with self.subTest(refused=name):
+                (state / name).write_text("x")
+                os.utime(state / name, (old, old))
+                line = self.lc.prepare_work_dir(str(self.work))
+                self.assertIn("state/%s is not this adapter's state (in %s)" % (name, self.work), line)
+                self.assertIn(advice, line)
+                (state / name).unlink()
+
+    def test_a_wrong_marker_refuses_before_any_leftover_is_looked_at(self):
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        leftover = self.work / "state" / self.KILLED[0]
+        leftover.write_text("claude-local/1\n")
+        os.utime(leftover, (1, 1))
+        (self.work / "state" / "format").write_text("somebody-else/9\n")
+        self.assertIn("says 'somebody-else/9'", self.lc.prepare_work_dir(str(self.work)))
+        self.assertTrue(leftover.exists())
+
+    def test_a_work_dir_that_used_model_or_a_card_restarts(self):
+        # Live 2026-11-22: a claude-local root that had used `model` and the cards refused to start
+        # ("state/agent-cards is not this adapter's state").
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        state = self.work / "state"
+        for name in ("isolated-turns.json", "model-switch.json", "model-switch.lock", "model.json", "account.json",
+                     "model-apply.log", "model-apply.lock"):
+            (state / name).write_text("{}")
+        for name in ("agent-cards", "card-marks", "room-tools"):     # room-tools: hold.ROOM_TOOLS_DIR
+            (state / name).mkdir()
+            (state / name / "anything.json").write_text("{}")
+        (state / "model.json.tmp").write_text("{}")             # a record's own temp, mid-replace
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        self.assertTrue((state / "model.json.tmp").exists(), "a fresh temp is a live writer's")
+        old = time.time() - self.lc.TEMP_SWEEP_AFTER - 10
+        os.utime(state / "model.json.tmp", (old, old))
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        self.assertFalse((state / "model.json.tmp").exists(), "a stale one is swept")
+        (state / "model.json.tmp").mkdir()
+        self.assertIn("state/model.json.tmp", self.lc.prepare_work_dir(str(self.work)) or "", "a temp is a plain file")
+        (state / "model.json.tmp").rmdir()
+        (state / "model.json").unlink()
+        (state / "model.json").mkdir()
+        self.assertIn("not a plain file", self.lc.prepare_work_dir(str(self.work)))
+        (state / "model.json").rmdir()
+        shutil.rmtree(state / "card-marks")
+        (state / "card-marks").write_text("")
+        self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
+        (state / "card-marks").unlink()
+        shutil.rmtree(state / "room-tools")
+        (state / "room-tools").write_text("")
+        self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
+        (state / "room-tools").unlink()
+        (state / "somebody-elses.json").write_text("{}")
+        self.assertIn("not this adapter's state", self.lc.prepare_work_dir(str(self.work)))
+
     def test_unmodified_main_refuses_the_fenced_work_dir_at_startup_with_everything_unchanged(self):
         old = main_lifecycle()
         self.assertEqual(old.FORMAT, "cloud-session/1")
@@ -3303,7 +3528,7 @@ class BridgeEntryTest(Base):
         src = (PKG_ROOT / "ag2_sparrow" / "remote_gateway_bridge.py").read_text()
         for pin in ('_LOG_DIR = _STATE.parent / "logs"', '_LOG_FILE = _LOG_DIR / "gateway-bridge.log"',
                     '_LOCK_ROLE = f"gateway-bridge{_INST_SUFFIX}"', "_LOCK_WS = _STATE.parent",
-                    "manager = HitlManager(HitlStore(default_store(workspace)))", '_LOG_FILE.with_suffix(".log.1")'):
+                    "store = HitlStore(default_store(workspace))", '_LOG_FILE.with_suffix(".log.1")'):
             self.assertIn(pin, src, "the bridge's layout moved: update task_lifecycle's BRIDGE_* names")
         self.assertEqual(workspace_lock.acquire("gateway-bridge", Path(work)).status, "acquired")
         workspace_lock.acquire("gateway-bridge.second", Path(work))

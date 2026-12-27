@@ -304,6 +304,11 @@ actor, executor map) — no injection framework. Note the executor map must be *
 from the instance, not from the module global, or the argument is decorative and a
 caller injecting fakes silently gets the real executors.
 
+`RequestStore.create()` owns its insert transaction: an insert or commit failure
+rolls back before propagating the error. A caller may catch a duplicate key and
+only read the winning request to replay it; independent writers must still be
+able to settle other requests while that caller's connection remains open.
+
 ## Skill-internal boundaries
 
 The core/adapter/skill split is not the only boundary that matters. A large skill

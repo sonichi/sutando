@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -56,6 +57,24 @@ _MXID = re.compile(r"@[a-z0-9._=/+-]+:[a-z0-9.-]+(?::\d{1,5})?")
 # Parsing has one owner, so the identity tiers cannot disagree with the credential tiers.
 unquote_env = _sources.unquote
 file_value = _sources.config_from_files
+
+# Matrix user id: @localpart:server_name (DNS name, IPv4 or [IPv6], optional :port).
+# fullmatch only: `$` would also match before a trailing newline.
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+MXID_RE = re.compile(r"@[A-Za-z0-9._=+/-]+:(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|"
+                     rf"{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?")
+
+
+def valid_mxid(value: str) -> bool:
+    m = MXID_RE.fullmatch(value or "")
+    if m is None:
+        return False
+    if m["ipv6"] is not None:
+        try:
+            ipaddress.IPv6Address(m["ipv6"])
+        except ValueError:
+            return False
+    return m["port"] is None or 0 < int(m["port"]) <= 65535
 
 
 def env_files(paths) -> list:
@@ -249,18 +268,20 @@ def _well_formed(rec: dict, instance: str) -> "tuple[dict, float] | None":
     return {**rec, "agent_id": agent.strip()}, ts
 
 
-def publish_lane(state_dir, instance: str, agent_id: str, send_lock: "int | None" = None) -> dict:
+def publish_lane(state_dir, instance: str, agent_id: str, send_lock: "int | None" = None,
+                 lifecycle: "int | None" = None) -> dict:
     """Record, under the lane lock, the identity the live drain of `instance` resolved, so a reader
     that must not open the credential env sees that drain's lane; returns the record written.
     It holds the id, instance, pid, the process's start time (which binds it to that process, not
     to a reused pid), a timestamp and, when given, the proactive `send_lock` protocol the drain
-    honours. On a failed write the record is emptied in the same locked step, so it reads invalid,
-    and OSError is raised either way."""
+    honours, and the task `lifecycle` it runs when not the default. On a failed write the record is
+    emptied in the same locked step, so it reads invalid, and OSError is raised either way."""
     if valid_pid(os.getpid()) is None:
         raise OSError(f"pid {os.getpid()} is outside the pid domain readers accept")
     record = {"agent_id": (agent_id or "").strip(), "instance": instance or "",
               "pid": os.getpid(), "start": own_start(), "ts": time.time(),
-              **({"send_lock": send_lock} if send_lock is not None else {})}
+              **({"send_lock": send_lock} if send_lock is not None else {}),
+              **({"lifecycle": lifecycle} if lifecycle is not None else {})}
     dfd = _auth_dir(state_dir, create=True)
     try:
         with _lane_locked(dfd, instance):
@@ -459,3 +480,12 @@ def root_segment(agent_id: str) -> str:
     readable = _UNSAFE.sub("-", raw.lower().lstrip("@").replace(":", "_")).lstrip("._-")
     readable = readable[:SEGMENT_MAX - DIGEST_HEX - 2].rstrip("._-") or "agent"
     return f"{readable}__{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:DIGEST_HEX]}"
+
+
+def owns_segment(agent_id, segment: str) -> bool:
+    """Whether `agent_id` is exactly the agent the root segment `segment` names: the one identity rule for a
+    bridge declared or recovered at `<agents>/<segment>` (an id with surrounding whitespace is not exact)."""
+    try:
+        return isinstance(agent_id, str) and agent_id == agent_id.strip() and root_segment(agent_id) == segment
+    except ValueError:
+        return False

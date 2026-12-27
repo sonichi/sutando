@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys as src_keys  # noqa: E402
 sys.path.remove(str(REPO / "src"))
 
-VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "tmux-pane-keys.sh", "bounded-wait.sh")
+VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "pane_key_policy.py", "tmux-pane-keys.sh", "bounded-wait.sh")
 NONCE = "0123456789abcdef0123456789abcdef"
 
 
@@ -36,7 +36,8 @@ class Packaging(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn('"src/%s": "%s"' % (name, name), sync)
                 self.assertEqual((REPO / "src" / name).read_bytes(), (PKG / "ag2_sparrow" / name).read_bytes())
-        self.assertIn('"ag2_sparrow" = ["*.sh"]', (PKG / "pyproject.toml").read_text(), "the scripts ship in the wheel")
+        self.assertRegex((PKG / "pyproject.toml").read_text(), r'(?m)^"ag2_sparrow" = \[[^\]\n]*"\*\.sh"',
+                         "the scripts ship in the wheel")
 
     def test_the_packaged_scripts_reference_no_repo_helper(self):
         for name in ("tmux-pane-keys.sh", "bounded-wait.sh"):
@@ -235,7 +236,9 @@ class ScratchServer(unittest.TestCase):
             r = real(args, **k)
             work = Path(args[3])
             seen["cmd"] = (work / "cmd").read_text().rstrip("\n")
-            seen["orphan"] = "mv %s %s" % (vk.tmux_quote(work / "ticket.claimed"), vk.tmux_quote(work / "ticket.orphaned"))
+            seen["orphan"] = 'PATH="$PATH":%s; export PATH; mv %s %s' % (
+                vk.tmux_quote(os.environ["PATH"]), vk.tmux_quote(work / "ticket.claimed"),
+                vk.tmux_quote(work / "ticket.orphaned"))
             return r
         with mock.patch.object(vk.subprocess, "run", spy):
             rc, _ = self.run_fenced("display-message -p fenced")

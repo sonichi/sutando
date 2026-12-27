@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research Desk</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfbfd; --card: #fff; --ink: #16161a; --dim: #5d5d6b;
+    --line: #e3e3ea; --accent: #2f5bea; --warn: #8a5a00; --bad: #b3261e;
+    --todo: #B7B2AD; --doing: #8A5911; --done: #06813D;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111115; --card: #1a1a20; --ink: #f2f2f5; --dim: #a6a6b4;
+      --line: #2c2c36; --accent: #7d9bff; --warn: #ffcf70; --bad: #ff8a80;
+      --todo: #B7B2AD; --doing: #F0E345; --done: #9EE2BF;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 12px; background: var(--bg); color: var(--ink);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 19px; margin: 0 0 2px; }
+  h2 { font-size: 16px; margin: 14px 0 6px; overflow-wrap: anywhere; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 12px; overflow-wrap: anywhere; }
+  .note { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); margin-bottom: 10px; font-size: 14px; overflow-wrap: anywhere; }
+  .note.bad { border-color: var(--bad); color: var(--bad); }
+  .note.warn { border-color: var(--warn); color: var(--warn); }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tabs button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .add { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 14px; }
+  .add > * { min-width: 0; max-width: 100%; }
+  input, select, textarea, button {
+    font: inherit; color: inherit; min-height: 44px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--card); padding: 0 12px;
+  }
+  textarea { padding: 10px 12px; min-height: 60px; }
+  button { min-height: 44px; min-width: 44px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button[disabled] { opacity: .55; cursor: not-allowed; }
+  .items { display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }
+  .item { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
+  .top { flex-wrap: wrap; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
+  .name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+  .chip { max-width: 100%; min-width: 0; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink); white-space: normal; }
+  .chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot, var(--todo)); }
+  .chip.todo { --dot: var(--todo); } .chip.done { --dot: var(--done); } .chip.doing { --dot: var(--doing); }
+  /* Source, basis and agent-written text are other people's: long tokens wrap, never widen. */
+  .meta { color: var(--dim); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; min-width: 0; }
+  .meta a { color: var(--accent); overflow-wrap: anywhere; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .row > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+  .ask { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 14px; padding: 10px; border: 1px dashed var(--line); border-radius: 12px; }
+  .ask > * { min-width: 0; max-width: 100%; }
+  .small { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }
+  @media (min-width: 720px) {
+    .add { grid-template-columns: 2fr 1fr 1fr; align-items: start; }
+    .add textarea { grid-column: span 3; }
+    .ask { grid-template-columns: 2fr 1fr auto; align-items: start; }
+    .ask .small { grid-column: span 3; }
+  }
+</style>
+</head>
+<body>
+<h1>Research Desk</h1>
+<div class="sub" id="sub">Loading…</div>
+<div id="notes"></div>
+<div class="tabs" role="group" aria-label="View">
+  <button type="button" id="tab-findings" aria-pressed="true">Findings</button>
+  <button type="button" id="tab-report" aria-pressed="false">Report</button>
+</div>
+<section id="findings-view">
+  <div class="ask">
+    <input id="ask-topic" placeholder="A topic for your agent to research" aria-label="Topic for your agent" autocomplete="off">
+    <select id="agent" aria-label="Your agent"></select>
+    <button type="button" id="ask-topic-go" disabled>Ask my agent</button>
+    <div class="small" id="ask-help">Asking your agent sends the request to your own agent's private DM with you, after you confirm the exact text. Its answer arrives there, and its progress does not come back to this page yet. What it finds shows up here only as new proposed findings, if it adds them.</div>
+  </div>
+  <div class="add">
+    <input id="claim" placeholder="The finding, in one sentence" aria-label="Finding" autocomplete="off">
+    <input id="topic" placeholder="Topic" aria-label="Topic" autocomplete="off">
+    <input id="source" type="url" placeholder="Source link (required)" aria-label="Source" autocomplete="off">
+    <textarea id="basis" placeholder="On what basis: the evidence or passage it rests on" aria-label="Basis"></textarea>
+    <textarea id="change" placeholder="What it adds to or changes in the report" aria-label="What it changes"></textarea>
+    <button class="primary" id="add" disabled>Propose finding</button>
+  </div>
+  <div id="failed" role="alert"></div>
+  <ul class="items" id="list"></ul>
+</section>
+<section id="report-view" hidden>
+  <div class="small">Only findings a person accepted. Each line carries its source.</div>
+  <div id="report"></div>
+</section>
+<script>
+(async () => {
+  const art = window.artifact;
+  const db = art && art.db;
+  const $ = (id) => document.getElementById(id);
+  const notes = $('notes');
+  const show = (cls, text) => {
+    const el = document.createElement('div');
+    el.className = 'note ' + cls;
+    el.textContent = text;
+    notes.appendChild(el);
+    return el;
+  };
+  const clearNotes = () => { notes.textContent = ''; };
+  let hintShown = false;
+  const hint = (text) => { if (!hintShown) { hintShown = true; show('warn', text); } };
+
+  const view = (name) => {
+    $('findings-view').hidden = name !== 'findings';
+    $('report-view').hidden = name !== 'report';
+    $('tab-findings').setAttribute('aria-pressed', String(name === 'findings'));
+    $('tab-report').setAttribute('aria-pressed', String(name === 'report'));
+    location.hash = name === 'report' ? 'report' : '';
+  };
+  $('tab-findings').onclick = () => view('findings');
+  $('tab-report').onclick = () => view('report');
+  if (location.hash === '#report') view('report');
+
+  if (!db) {
+    $('sub').textContent = 'Preview';
+    show('warn', 'Open this page in s.space to use it: this is a preview with no data.');
+    $('add').disabled = true;
+    return;
+  }
+  await art.ready;
+
+  // GUIDE step 3: never hard-code a database id.
+  const byName = (list, name) => (list.find((d) => d.name === name) || {}).id;
+  let dbs = [];
+  try { dbs = await db.list(); } catch (e) { show('bad', e.message); return; }
+  const id = (art.app && art.app.database) || byName(dbs, 'Research Desk — Findings');
+  const reviewsId = byName(dbs, 'Research Desk — Reviews');
+  if (!id) { $('sub').textContent = ''; show('bad', 'The "Research Desk — Findings" database is missing from this room.'); $('add').disabled = true; return; }
+
+  const save = async (call) => {
+    const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
+    for (;;) {
+      const r = await (opt ? call(opt) : call());
+      // agent.list() answers [] when the page is not allowed. The question usually comes as the page
+      // opens; if it did not, a landed write means the page is allowed now: read the agents again.
+      if (r.ok && !agents.length) refreshAgents();
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
+      await new Promise((ok) => setTimeout(ok, 1500));
+    }
+  };
+
+  // ---- people: created_by cells hold account ids; members() names them once the viewer allows.
+  // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
+  // host may hold the call until the person answers, so drawing and saving never wait for it.
+  // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
+  let allowed = false, asking = false, stopped = '', round = 0, attempt = 0, pending = null, opened = false;
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // The answer, or `none` when it takes longer: a host may ask again after an earlier yes.
+  const within = (ms, call, none) => new Promise((ok) => {
+    const late = setTimeout(() => ok(none), ms);
+    call.then((v) => { clearTimeout(late); ok(v); }, () => { clearTimeout(late); ok(none); });
+  });
+  // Names already looked up, kept only while the permission holds. epoch: a lookup begun before
+  // `forget` neither fills them again nor counts.
+  const ids = new Map(), asked = new Map();
+  let epoch = 0;
+  const forget = () => { epoch += 1; ids.clear(); asked.clear(); };
+  // Asked too fast, wait and go on; anything else that is not about permission concerns that one
+  // row, which is nobody's for this draw. undefined: no answer, which is not the same as null.
+  const lookUp = async (cell, key, mine) => {
+    for (let left = 30; mine === epoch; left -= 1) {
+      try {
+        const who = (await art.personId(cell)) || null;       // null: they left the room
+        if (mine === epoch) ids.set(key, who);
+        return who;
+      } catch (e) {
+        const why = String((e && e.message) || e);
+        if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
+        if (!left || !/too many|rate limit/i.test(why)) return undefined;
+        await pause(1000);
+      }
+    }
+    return undefined;
+  };
+  // One call per person at a time, whoever asks. fresh: ask the host even if the name is known.
+  const identify = (cell, fresh) => {
+    const key = String(cell);
+    if (!fresh && ids.has(key)) return Promise.resolve(ids.get(key));
+    if (!asked.has(key)) {
+      const call = lookUp(cell, key, epoch);
+      const done = () => { if (asked.get(key) === call) asked.delete(key); };
+      asked.set(key, call);
+      call.then(done, done);
+    }
+    return asked.get(key);
+  };
+  // Waits a second for a scan, and on for at most `more` seconds while names keep coming in.
+  const scan = async (run, more) => {
+    for (let n = 0; ; n += 1) {
+      const had = ids.size;
+      const who = await within(1000, run(), null);
+      if (who || ids.size === had || n >= more) return who;
+    }
+  };
+  const redraw = () => { if (snapshot && !busy) render(snapshot); };
+  const isNo = (e) => /not allowed/i.test(String((e && e.message) || e));
+  // Now that the page is allowed, a picker filled before that is read again.
+  const agentsAgain = async () => {
+    if (agents.length) return;
+    await fillAgents();                              // one asked before the yes may answer []
+    if (!agents.length) { agentsShown = false; await fillAgents(); }
+    redraw();
+  };
+  // One call at a time: everyone who needs the answer shares the call in flight.
+  let listing = null;
+  const listed = () => {
+    if (listing) return listing;
+    const call = (async () => art.members())();
+    const done = () => { if (listing === call) listing = null; };
+    listing = call;
+    call.then(done, done);
+    return call;
+  };
+  const probe = () => {
+    if (pending) return pending;
+    const mine = ++attempt;
+    const call = (async () => {
+      let answer = 'yes';
+      try { await listed(); } catch (e) { answer = isNo(e) ? 'no' : ''; }
+      if (mine !== attempt) return '';               // the button asked again: only that answer counts
+      if (answer === 'yes') { allowed = true; stopped = ''; }
+      return answer;
+    })();
+    pending = call;
+    call.then((a) => {
+      if (pending === call) pending = null;
+      if (a !== 'yes') return;
+      if (failure && failure.no) { failure.text = failure.text.replace(SAID_NO, 'you said no. You can try it again'); failure.no = false; place(); }
+      if (watch && snapshot) watch.fn(watch.db === id ? snapshot : reviews);
+      if (!asking) redraw();
+      agentsAgain();
+    });
+    return call;
+  };
+  const ask = async (wait) => {
+    if (allowed || asking || stopped) return;
+    asking = true;
+    const mine = ++round;
+    const finish = (how) => {
+      if (mine !== round || !asking) return;
+      clearTimeout(end);
+      asking = false;
+      stopped = how === 'yes' ? '' : how;
+      if (how) redraw();
+    };
+    const end = setTimeout(() => finish('late'), 120000);
+    if (wait) await pause(1500);
+    while (asking && mine === round) {
+      if (!allowed && !snapshot) return finish('');  // the database is gone
+      const a = allowed ? 'yes' : await probe();
+      if (a) return finish(a);
+      await pause(1500);
+    }
+  };
+  // A pressed button starts new calls: the held ones may be lost.
+  const askAgain = () => { stopped = ''; pending = null; filling = null; attempt += 1; asking = false; listing = null; forget(); ask(); redraw(); };
+  // Allowed before, and now it is not, or not at once: draw without names and ask again.
+  const askLater = (no) => { allowed = false; forget(); stopped = no ? 'no' : ''; ask(true); };
+  let inRoom = '';
+  // Who is in the room, by id. null while the page may not see it.
+  const people = async () => {
+    if (!allowed && !stopped) {
+      ask();
+      // An answer already given comes at once: wait a moment so names do not flash as "?".
+      if (!opened) await Promise.race([probe(), pause(400)]);
+    }
+    opened = true;
+    if (!allowed) return null;
+    let no = false;
+    const list = await within(1000, listed().catch((e) => { no = isNo(e); return null; }), null);
+    if (!list) { askLater(no); return null; }
+    const now = list.map((m) => m.id).sort().join();
+    if (now !== inRoom) { inRoom = now; forget(); }      // someone came or left
+    return new Map(list.map((m) => [m.id, m]));
+  };
+  // What a save could not do, beside the control that was pressed. It stays through redraws until
+  // the next press. Allowed later, only its advice changes: what was refused is still not saved.
+  let failure = null;
+  const rowEls = new Map();                          // row id -> its element, for a failure on that row
+  const place = () => {
+    $('failed').textContent = '';
+    if (!failure) return;
+    const el = document.createElement('div');
+    el.className = 'note ' + failure.cls;
+    el.textContent = failure.text;
+    (rowEls.get(failure.row) || $('failed')).appendChild(el);
+  };
+  const fail = (cls, text, row) => { failure = { cls, text, row, no: text.includes(SAID_NO) }; place(); };
+  const SAID_NO = 'you said no. To be asked again, press Allow above the app, then try again';
+  // The host's words for a refusal the person gave, in plain ones.
+  const whyNot = (r, other) => (/not allowed by the viewer/i.test(r.reason || '') ? SAID_NO : r.reason || other);
+  const failText = (r, other) => (whyNot(r) === SAID_NO ? 'Not saved: ' + SAID_NO + '.' : r.reason || other);
+  const showWho = (fills) => {
+    const note = show('warn', stopped === 'no'
+      ? "You said no, so this page can't show who is who. To change that, press Allow above the app, then \"Show names\"."
+      : allowed ? 'Finding out who is who…'
+      : stopped ? 'Allow the page to see who is who, then press "Show names".' : 'Allow the page to see who is who, and ' + fills);
+    if (!stopped) return;
+    const again = document.createElement('button');
+    again.type = 'button';
+    again.textContent = 'Show names';
+    again.onclick = askAgain;
+    note.appendChild(document.createElement('br'));
+    note.appendChild(again);
+  };
+  const UNSEEN = { id: '', name: '?', kind: 'unseen' };       // could not be looked up
+  const personOf = async (cell, members) => {
+    if (!members) return null;
+    try {
+      const pid = await identify(cell);
+      if (pid === undefined) return UNSEEN;
+      // Someone no longer in the room cannot be shown to be a person: their review is not counted.
+      return pid ? (members.get(pid) || { id: pid, name: 'A former member', kind: 'unknown' }) : null;
+    } catch (e) { return UNSEEN; }
+  };
+
+  // ---- your agents: artifact.agent.list answers [] until the viewer allows the page.
+  let agents = [], agentsShown = false, unread = false;     // unread: the last read of the list failed
+  let agentsAs = '';                 // what the list was last drawn for
+  const ASK_HELP = $('ask-help').textContent;
+  const pendingKeys = new Map();     // what -> key: a retry after an unknown outcome reuses its key
+  const maybeSent = new Set();       // what: 'send outcome unknown', so this page does not ask it again
+  const MAYBE_SENT = 'Your request may already have been sent. Look for it in your private DM with your agent, and do not send it again from here.';
+  // One read at a time: the host may hold agent.list() until the viewer answers.
+  let filling = null;
+  const fillAgents = () => {
+    if (filling) return filling;
+    const run = readAgents();
+    filling = run;
+    const done = () => { if (filling === run) filling = null; };
+    run.then(done, done);
+    return run;
+  };
+  const readAgents = async () => {
+    // While the access question is open, agent.list() waits for its answer: say so meanwhile.
+    if (!agentsShown) {
+      agentsAs = '';
+      const sel = $('agent');
+      sel.textContent = '';
+      const wait = document.createElement('option');
+      wait.value = ''; wait.disabled = true; wait.textContent = 'Waiting for you to allow this page…';
+      sel.appendChild(wait);
+      wait.selected = true;                            // a disabled only option is not picked by itself
+      $('ask-help').textContent = 'Waiting for you to allow this page… Your own agents are listed once you do.';
+    }
+    // agent.list() answers an array, or {ok: false, reason} when it cannot: never assume an array.
+    let got = null;
+    try { got = art.agent ? await art.agent.list() : []; } catch (e) { got = null; }
+    const next = Array.isArray(got) ? got : [];
+    agents = next;
+    unread = !Array.isArray(got);
+    agentsShown = true;
+    return showAgents();
+  };
+  // Drawn again only when the list, or what the page can say about it, has changed.
+  const showAgents = () => {
+    const state = JSON.stringify([agents.map((a) => a.id), unread, allowed || stopped]);
+    if (state === agentsAs) return false;
+    agentsAs = state;
+    const sel = $('agent');
+    const want = sel.value;
+    sel.textContent = '';
+    agents.forEach((a) => {
+      const opt = document.createElement('option');
+      opt.value = a.id; opt.textContent = a.name;
+      sel.appendChild(opt);
+    });
+    sel.value = agents.some((a) => a.id === want) ? want : (agents[0] ? agents[0].id : '');
+    $('ask-topic-go').disabled = !agents.length || !art.agent;
+    if (agents.length) $('ask-help').textContent = ASK_HELP;
+    else {
+      const none = document.createElement('option');
+      none.value = ''; none.disabled = true;
+      none.textContent = !allowed ? (stopped ? 'Not allowed yet' : 'Waiting for you to allow this page…') : unread ? 'Your agents could not be listed' : 'You have no agent of your own here';
+      sel.appendChild(none);
+      none.selected = true;
+      $('ask-help').textContent = allowed
+        ? (unread ? 'Your agents could not be listed. Asking an agent may not be available here yet; open the list to try again.' : 'You have no agent of your own in this room yet. ' + ASK_HELP)
+        : !stopped ? 'Waiting for you to allow this page… Your own agents are listed once you do.'
+        : 'This page was not allowed to see this room, so it cannot list your agents. To change that, press Allow above the app, then "Show names".';
+    }
+    return true;
+  };
+  // Re-read on demand: after the first allowed write, and whenever the picker is opened.
+  const refreshAgents = async () => { if (await fillAgents() && snapshot) await render(snapshot); };
+  const askAgent = async (what, text, row) => {
+    failure = null;
+    place();
+    const agentId = $('agent').value;
+    if (!agentId || !art.agent) { fail('warn', 'Choose one of your own agents first.', row); return; }
+    if (maybeSent.has(what)) { fail('warn', MAYBE_SENT, row); return; }
+    const key = pendingKeys.get(what) || ('ask-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1e6).toString(36));
+    pendingKeys.set(what, key);
+    const request = { agentId, text, key, actionId: 'research' };
+    if (row && /^d[a-z0-9]{1,24}$/.test(id)) request.row = { database: id, rowId: row };
+    let r;
+    try { r = await art.agent.sendTask(request); } catch (e) { r = { ok: false, reason: e.message }; }
+    if (r && r.ok) {
+      pendingKeys.delete(what);
+      fail('warn', 'Sent to your agent. Its answer arrives in your private DM with it; this page cannot show its progress or result yet.', row);
+      return;
+    }
+    const reason = (r && r.reason) || 'The request was not sent.';
+    // 'send outcome unknown' may have been sent: this request is not asked again from this view.
+    if (/send outcome unknown/i.test(reason)) {
+      maybeSent.add(what);
+      fail('warn', MAYBE_SENT, row);
+      return;
+    }
+    if (!/outcome unknown|timed out/i.test(reason)) pendingKeys.delete(what);
+    fail('bad', 'Not sent: ' + whyNot({ reason }) + (/outcome unknown|timed out/i.test(reason) ? ' Press again to retry the same request.' : ''), row);
+  };
+
+  let titleProp = null, reviewTitle = null, busy = false, snapshot = null, reviews = null, generation = 0;
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  // settled: that row did show up after the wait, so the save's error text is out of date.
+  let unsure = false, watch = null, settled = false;
+  const UNSURE = "We couldn't confirm your last change was saved. Reload to check.";
+  // Decisions this page saved, by finding: both buttons stay off until the review row is drawn
+  // (found by its id when createRow gave one, else by the viewer's verdict showing).
+  const sentVerdicts = new Map();
+
+  // Per finding: the latest decision by a PERSON (it alone sets the state) and the latest review
+  // of any kind (shown). A later agent review is displayed but never replaces a person's decision.
+  const verdicts = async (members) => {
+    const out = new Map();
+    if (!reviews) return out;
+    for (const r of reviews.rows) {
+      const f = r.cells.Finding;
+      if (!f || !r.cells.Verdict) continue;
+      const who = await personOf(r.cells['Created by'], members);
+      const review = { verdict: r.cells.Verdict, who, note: r.cells.Note || '' };
+      const entry = out.get(f) || { human: null, last: null, unsure: false };
+      entry.last = review;
+      if (who && who.kind === 'human') { entry.human = review; entry.unsure = false; }
+      if (who && who.kind === 'unseen') entry.unsure = true;
+      out.set(f, entry);
+    }
+    return out;
+  };
+
+  const link = (href) => {
+    const a = document.createElement('a');
+    a.textContent = href;
+    if (/^https?:\/\//i.test(href)) a.setAttribute('href', href);
+    return a;
+  };
+
+  const draw = (snap, members, decided) => {
+    clearNotes();
+    hintShown = false;
+    if (agentsShown) showAgents();                 // the answer to the question may have come
+    titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
+    $('add').disabled = !titleProp || busy || unsure;
+    if (unsure) show('bad', UNSURE);
+    sentVerdicts.forEach((sent, rowId) => {
+      const d = decided.get(rowId);
+      // With an id only that row opens it: someone else's same verdict is not this decision.
+      const shown = sent.review
+        ? !!reviews && reviews.rows.some((rv) => rv.id === sent.review)
+        : !!(d && d.human && d.human.verdict === sent.verdict);
+      if (shown) sentVerdicts.delete(rowId);
+    });
+    if (sentVerdicts.size) show('warn', 'Your decision is saved. Accept and Reject come back for that finding when it shows here.');
+    if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');
+    if (!reviewsId) show('warn', 'The "Research Desk — Reviews" database is missing: findings can be proposed, but nobody can accept them.');
+    if (!members) showWho('authors and reviewers will fill in.');
+    stateWarnings.forEach((text, rowId) => {
+      const el = document.createElement('div');
+      el.className = 'note warn';
+      el.textContent = text + ' ';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'Dismiss';
+      b.onclick = () => { stateWarnings.delete(rowId); if (snapshot) render(snapshot); };
+      el.appendChild(b);
+      notes.appendChild(el);
+    });
+    // Without names a person's review and an agent's look the same: say so, and claim neither.
+    // The same for one review whose writer cannot be looked up.
+    const hidden = (row) => decided.has(row.id) && (!members || decided.get(row.id).unsure);
+    const state = (row) => {
+      if (hidden(row)) return 'Decision not shown yet';
+      const d = decided.get(row.id);
+      return d && d.human ? d.human.verdict : 'Proposed';
+    };
+    const accepted = snap.rows.filter((r) => state(r) === 'Accepted');
+    $('sub').textContent = snap.rows.length + (snap.rows.length === 1 ? ' finding' : ' findings')
+      + (members ? ', ' + accepted.length + ' accepted' : '');
+
+    const list = $('list');
+    list.textContent = '';
+    rowEls.clear();
+    if (!snap.rows.length) {
+      const li = document.createElement('li');
+      li.className = 'item';
+      li.textContent = 'No findings yet. Propose the first one above, with its source.';
+      list.appendChild(li);
+    }
+    snap.rows.forEach((row) => {
+      const li = document.createElement('li');
+      li.className = 'item';
+      rowEls.set(row.id, li);
+      const top = document.createElement('div');
+      top.className = 'top';
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = (titleProp && row.cells[titleProp]) || 'Untitled finding';
+      const st = state(row);
+      const chip = document.createElement('span');
+      chip.className = 'chip ' + (st === 'Proposed' || hidden(row) ? 'todo' : 'done');
+      chip.textContent = st;
+      top.appendChild(name); top.appendChild(chip);
+      li.appendChild(top);
+
+      const meta = (label, value) => {
+        if (!value) return;
+        const m = document.createElement('div');
+        m.className = 'meta';
+        m.textContent = label;
+        li.appendChild(m);
+        return m;
+      };
+      if (row.cells.Topic) meta('Topic: ' + row.cells.Topic, true);
+      const src = meta('Source: ', true);
+      if (row.cells.Source) src.appendChild(link(row.cells.Source)); else src.textContent = 'Source: none given';
+      meta('Basis: ' + (row.cells.Basis || ''), row.cells.Basis);
+      meta('What it changes: ' + (row.cells.Change || ''), row.cells.Change);
+      const by = row.author;
+      meta('Proposed by ' + (by ? by.name + (by.kind === 'agent' ? ' (agent)' : '') : '?'), true);
+      const d = decided.get(row.id);
+      const said = (v) => (v.verdict === 'Accepted' ? 'Accepted' : 'Rejected') + ' by '
+        + (v.who ? v.who.name : '?') + (v.note ? ' — ' + v.note : '');
+      if (d && d.human) meta(said(d.human), true);
+      if (hidden(row)) meta(said(d.last), true);
+      else if (d && d.last && d.last !== d.human) meta('Later review, not counted: ' + said(d.last)
+        + (d.last.who && d.last.who.kind === 'agent' ? ' (agent)' : '')
+        + (d.human ? '' : '. A person has not decided yet.'), true);
+
+      const actions = document.createElement('div');
+      actions.className = 'row';
+      if (reviewsId && art.me && art.me.kind !== 'agent') {
+        ['Accepted', 'Rejected'].filter((v) => v !== st).forEach((v) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = v === 'Accepted' ? 'Accept' : 'Reject';
+          b.disabled = busy || unsure || (!members && hidden(row)) || sentVerdicts.has(row.id);
+          b.onclick = () => decide(row, v);
+          actions.appendChild(b);
+        });
+      }
+      const ask = document.createElement('button');
+      ask.type = 'button';
+      ask.textContent = 'Ask my agent about this';
+      ask.disabled = !agents.length || busy;
+      ask.onclick = () => askAgent('row:' + row.id,
+        'Research request from the Research Desk app.\nFinding: ' + String(name.textContent).slice(0, 300)
+        + '\nTopic: ' + String(row.cells.Topic || '').slice(0, 120)
+        + '\nSource: ' + String(row.cells.Source || 'none').slice(0, 300)
+        + '\nCheck it against its source and add what you find as new findings in the Findings table, each with its source. They stay proposed until a person accepts them.',
+        row.id);
+      actions.appendChild(ask);
+      li.appendChild(actions);
+      list.appendChild(li);
+    });
+
+    // The report: accepted findings by topic, each with its source.
+    const report = $('report');
+    report.textContent = '';
+    if (!accepted.length) {
+      const p = document.createElement('div');
+      p.className = 'note';
+      p.textContent = !members && snap.rows.some(hidden) ? 'Allow the page to see who is who, and the accepted findings show here.'
+        : snap.rows.some(hidden) ? 'Some decisions cannot be shown yet: the room did not say who made them.'
+        : 'Nothing accepted yet: the report assembles findings once a person accepts them.';
+      report.appendChild(p);
+      return;
+    }
+    const topics = new Map();
+    accepted.forEach((r) => {
+      const t = r.cells.Topic || 'Other';
+      topics.set(t, (topics.get(t) || []).concat([r]));
+    });
+    [...topics.keys()].sort().forEach((t) => {
+      const h = document.createElement('h2');
+      h.textContent = t;
+      report.appendChild(h);
+      const ul = document.createElement('ul');
+      ul.className = 'items';
+      topics.get(t).forEach((r) => {
+        const li = document.createElement('li');
+        li.className = 'item';
+        const n = document.createElement('div');
+        n.className = 'name';
+        n.textContent = (titleProp && r.cells[titleProp]) || 'Untitled finding';
+        li.appendChild(n);
+        const s = document.createElement('div');
+        s.className = 'meta';
+        s.textContent = 'Source: ';
+        if (r.cells.Source) s.appendChild(link(r.cells.Source));
+        li.appendChild(s);
+        const d = decided.get(r.id);
+        const w = document.createElement('div');
+        w.className = 'meta';
+        w.textContent = 'Accepted by ' + (d && d.human && d.human.who ? d.human.who.name : '?');
+        li.appendChild(w);
+        ul.appendChild(li);
+      });
+      report.appendChild(ul);
+    });
+    if (snap.rows.some(hidden)) {
+      const p = document.createElement('div');
+      p.className = 'note';
+      p.textContent = 'Some decisions cannot be shown yet, so this may not be every accepted finding.';
+      report.appendChild(p);
+    }
+  };
+
+  const render = async (snap) => {
+    const gen = ++generation;                      // a newer render supersedes this one
+    snapshot = snap;
+    if (watch && watch.db === id) watch.fn(snap);
+    if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Research Desk database was removed from this room.'); $('add').disabled = true; return; }
+    let members = await people();
+    if (gen !== generation) return;                // superseded while resolving people
+    const name = async (who) => {
+      const decided = await verdicts(who);
+      const rows = [];
+      for (const r of snap.rows) rows.push(Object.assign({}, r, { author: await personOf(r.cells['Created by'], who) }));
+      return { decided, rows };
+    };
+    const had = ids.size;
+    let named = members && await scan(() => name(members), 0);
+    if (gen !== generation) return;
+    if (members && !named) {
+      members = null;
+      if (ids.size > had) pause(500).then(() => { if (gen === generation) redraw(); });   // many people: more to come
+      else askLater();
+    }
+    if (!named) named = await name(null);
+    if (gen !== generation) return;
+    draw(Object.assign({}, snap, { rows: named.rows }), members, named.decided);
+    place();
+  };
+
+  // A refused State write, per finding: shown on every render until that finding's State write
+  // succeeds or the viewer dismisses it (a re-render must not erase it).
+  const stateWarnings = new Map();
+  // Keep the table's State column in step for the board view. The page itself trusts Reviews.
+  const syncState = async (row, verdict) => {
+    const st = await save((...opt) => db.write(id, row.id, 'State', verdict, ...opt));
+    if (st.ok) stateWarnings.delete(row.id);
+    else stateWarnings.set(row.id, 'Your decision on "' + String((titleProp && row.cells[titleProp]) || 'a finding').slice(0, 80)
+      + '" is saved, but the State column the table and board views show was not updated: '
+      + whyNot(st, 'the write was refused') + '. The table may still say Proposed.');
+  };
+  const decide = async (row, verdict) => {
+    if (busy || unsure || !reviewsId || !reviewTitle) return;
+    const before = new Set(reviews ? reviews.rows.map((rv) => rv.id) : []);
+    busy = true;
+    failure = null;
+    place();
+    settled = false;
+    let r = { ok: false, reason: '' };
+    try {
+      const values = { Finding: row.id, Verdict: verdict };
+      values[reviewTitle] = String((titleProp && row.cells[titleProp]) || row.id).slice(0, 200);
+      r = await save((...opt) => db.createRow(reviewsId, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict,
+          () => { syncState(row, verdict).then(() => { if (snapshot) render(snapshot); }, () => {}); });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      if (r.ok) sentVerdicts.set(row.id, { verdict, review: r.rowId || null });
+      if (r.ok) await syncState(row, verdict);
+    } catch (e) {
+      r = { ok: false, reason: e.message || 'The decision was not saved.' };
+    } finally {
+      busy = false;
+      if (snapshot) await render(snapshot);
+    }
+    if (!r.ok && !unsure && !settled) fail('bad', failText(r, 'The decision was not saved.'), row.id);
+  };
+
+  if (reviewsId) {
+    db.onChange(reviewsId, (s) => { reviews = s; if (watch && watch.db === reviewsId) watch.fn(s); if (s) reviewTitle = (s.props.find((p) => p.type === 'title') || {}).name; if (snapshot) render(snapshot); });
+    try {
+      const first = await db.read(reviewsId);
+      reviews = reviews || first;
+      reviewTitle = (reviews.props.find((p) => p.type === 'title') || {}).name;
+    } catch (e) { show('bad', e.message); }
+  }
+  db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
+  // A change that came while the read was on its way is newer than what the read brings.
+  try { const first = await db.read(id); if (!generation) await render(first); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+  refreshAgents();                         // not awaited: Add below must work while the question is open
+
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(dbId, before, same, late) {
+    return new Promise((done) => {
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        settled = true;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await identify(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = { db: dbId, fn: look };
+      db.read(dbId).then(look, () => {});
+    });
+  }
+  $('agent').addEventListener('focus', refreshAgents);
+  $('agent').addEventListener('pointerdown', refreshAgents);
+
+  $('ask-topic-go').onclick = async () => {
+    const topic = $('ask-topic').value.trim();
+    if (!topic) { fail('warn', 'Write a topic for your agent first.'); return; }
+    await askAgent('topic:' + topic, 'Research request from the Research Desk app.\nTopic: ' + topic.slice(0, 300)
+      + '\nFind sources on it and add each finding as a new row in the Findings table, with its source and basis. They stay proposed until a person accepts them.');
+  };
+
+  $('add').onclick = async () => {
+    if (busy || unsure) return;
+    const claim = $('claim').value.trim();
+    const source = $('source').value.trim();
+    if (!claim || !titleProp) return;
+    if (!/^https?:\/\/\S+$/i.test(source)) { fail('bad', 'Every finding needs a source link (https://…).'); return; }
+    const values = { Source: source, State: 'Proposed' };
+    values[titleProp] = claim;
+    const topic = $('topic').value.trim(), basis = $('basis').value.trim(), change = $('change').value.trim();
+    if (topic) values.Topic = topic;
+    if (basis) values.Basis = basis;
+    if (change) values.Change = change;
+    const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
+    busy = true;
+    failure = null;
+    place();
+    settled = false;
+    $('add').disabled = true;
+    let r = { ok: false, reason: '' };
+    try {
+      r = await save((...opt) => db.createRow(id, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(id, before, (x) => x.cells[titleProp] === claim && x.cells.Source === source,
+          () => { if ($('claim').value.trim() === claim) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; }); });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      // Cleared before Add comes back.
+      if (r.ok) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; });
+    } catch (e) {
+      r = { ok: false, reason: e.message || 'The finding was not saved.' };
+    } finally {
+      busy = false;
+      if (snapshot) await render(snapshot);
+    }
+    if (!r.ok && !unsure && !settled) fail('bad', failText(r, 'The finding was not saved.'));
+  };
+  $('claim').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
+})();
+</script>
+</body>
+</html>

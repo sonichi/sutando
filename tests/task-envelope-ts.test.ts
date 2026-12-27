@@ -7,11 +7,11 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stampText, tryStampText, keyPath } from '../src/task_envelope.js';
+import { stampText, tryStampText, keyPath, setKeyCreatorForTests } from '../src/task_envelope.js';
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)));
 const WS = mkdtempSync(join(tmpdir(), 'envelope-ts-ws-'));
@@ -96,5 +96,64 @@ describe('task_envelope.ts', () => {
 			chmodSync(join(lockedWs, 'state'), 0o755);
 			rmSync(lockedWs, { recursive: true, force: true });
 		}
+	});
+});
+
+/** Runs `body` as a Windows process would see itself, in a workspace with no key yet. */
+const HOST_IS_WINDOWS = process.platform === 'win32';
+
+/** How many accounts besides the owner, SYSTEM and Administrators can open the file (Windows). */
+function othersWithAccess(path: string): string {
+	const py = ['import sys', `sys.path.insert(0, ${JSON.stringify(join(REPO, 'src'))})`, 'import private_file as p', 'layer = p._windows()', 'with layer.open_existing(sys.argv[1]) as handle:', '    print(len(p.others_with_access(layer.facts(handle))))'].join('\n');
+	return execFileSync('python3', ['-c', py, path], { encoding: 'utf-8' }).trim();
+}
+
+function onWindows(body: (ws: string) => void): void {
+	const ws = mkdtempSync(join(tmpdir(), 'envelope-ts-win-'));
+	const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
+	Object.defineProperty(process, 'platform', { ...real, value: 'win32' });
+	try {
+		body(ws);
+	} finally {
+		Object.defineProperty(process, 'platform', real);
+		setKeyCreatorForTests();
+		rmSync(ws, { recursive: true, force: true });
+	}
+}
+
+describe('task_envelope.ts on Windows, where a file mode protects nothing', () => {
+	it('a missing key is made by the Python writer, never by this module', () => {
+		onWindows((ws) => {
+			const asked: string[] = [];
+			setKeyCreatorForTests((workspace) => {
+				asked.push(workspace);
+				assert.deepEqual(readdirSync(dirname(keyPath(ws))), [], 'nothing written before the creator ran');
+				writeFileSync(keyPath(ws), 'ab'.repeat(32));
+			});
+			const stamped = stampText(BODY, ws);
+			assert.deepEqual(asked, [ws]);
+			assert.match(stamped.split('\n')[1], /^envelope_hmac: v1:[0-9a-f]{64}$/);
+			assert.deepEqual(readdirSync(dirname(keyPath(ws))), ['task-hmac.key']);
+		});
+	});
+
+	it('when a private key cannot be made, no key is written and the task goes unstamped', () => {
+		onWindows((ws) => {
+			setKeyCreatorForTests(() => { throw new Error('a private file could not be created'); });
+			assert.throws(() => stampText(BODY, ws));
+			assert.equal(tryStampText(BODY, ws), BODY);
+			assert.deepEqual(readdirSync(dirname(keyPath(ws))), []);
+		});
+	});
+
+	it('the real creator runs task_envelope.py ensure-key: one key, owner-only, and its stamp verifies', () => {
+		onWindows((ws) => {
+			const stamped = stampText(BODY, ws);
+			assert.ok(existsSync(keyPath(ws)));
+			if (HOST_IS_WINDOWS) assert.equal(othersWithAccess(keyPath(ws)), '0');
+			else assert.equal(statSync(keyPath(ws)).mode & 0o777, 0o600);
+			const py = ['import sys', `sys.path.insert(0, ${JSON.stringify(join(REPO, 'src'))})`, 'from pathlib import Path', 'from task_envelope import verify_text', 'print(verify_text(sys.stdin.read(), Path(sys.argv[1]))["verdict"])'].join('\n');
+			assert.equal(execFileSync('python3', ['-c', py, ws], { input: stamped, encoding: 'utf-8' }).trim(), 'verified');
+		});
 	});
 });

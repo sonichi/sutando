@@ -249,8 +249,11 @@ class CliTests(unittest.TestCase):
         (repo / "src").mkdir(parents=True)
         (repo / "src" / "remote-gateway-bridge.py").write_text(
             "import os, pathlib\n"
-            "pathlib.Path(os.environ['FAKE_OUT']).write_text(os.environ['GATEWAY_INSTANCE'] + ' ' "
-            "+ os.environ['REMOTE_TASK_CHANNEL_DIR'] + ' ' + repr(os.environ['REMOTE_PROACTIVE_ROOM']))\n")
+            "out = pathlib.Path(os.environ['FAKE_OUT'])\n"
+            "part = out.with_name(out.name + '.part')\n"  # out appears only once it is whole
+            "part.write_text(os.environ['GATEWAY_INSTANCE'] + ' ' "
+            "+ os.environ['REMOTE_TASK_CHANNEL_DIR'] + ' ' + repr(os.environ['REMOTE_PROACTIVE_ROOM']))\n"
+            "os.replace(part, out)\n")
         # reconnect asks the checkout what it resolves before stopping anything: this one answers this
         # test's workspace and, through the real util_paths, this host.
         (repo / "src" / "workspace_default.py").write_text(

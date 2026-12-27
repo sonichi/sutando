@@ -42,6 +42,7 @@ isolate_os_environ()
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -394,6 +395,38 @@ class CodexDelegationConsumer(unittest.TestCase):
                 patch.dict(sys.modules, {"local_task_protocol": None}):
             self.assertIsNone(hc._codex_delegation_consumer(tasks_dir=tasks,
                                                             channels_dir=channels))
+
+
+class ConfinedCodex(unittest.TestCase):
+    """`check_confined_codex` tells the owner before a sender is refused."""
+
+    def check(self, run, codex="/x/codex", consumer=lambda: "a guest wrote"):
+        return hc.check_confined_codex(which=lambda _: codex, consumer=consumer, run=run)
+
+    def test_it_asks_the_runner_and_warns_with_its_reason(self):
+        asked = []
+
+        def run(argv, **kw):
+            asked.append(argv)
+            return subprocess.CompletedProcess(argv, 3, "", "WARNING\nnon-owner codex refused: update it\n")
+        r = self.check(run)
+        self.assertEqual(r["status"], "warn")
+        self.assertIn("non-owner codex refused: update it", r["detail"])
+        self.assertEqual(asked, [[*hc.CONFINED_CODEX_ARGV, "--check"]])
+
+    def test_the_other_answers(self):
+        done = lambda code: lambda argv, **kw: subprocess.CompletedProcess(argv, code, "", "")  # noqa: E731
+
+        def slow(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, 60)
+
+        def never(*a, **kw):
+            self.fail("nothing to check here")
+        self.assertEqual(self.check(done(0))["status"], "ok")
+        self.assertIn("exit 9", self.check(done(9))["detail"])
+        self.assertIn("TimeoutExpired", self.check(slow)["detail"])
+        self.assertEqual(self.check(never, codex=None)["status"], "ok")
+        self.assertEqual(self.check(never, consumer=lambda: None)["status"], "ok")
 
 
 if __name__ == "__main__":

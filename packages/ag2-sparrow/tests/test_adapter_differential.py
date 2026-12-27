@@ -26,7 +26,8 @@ RECORDED = json.loads((Path(__file__).resolve().parent / "adapter_differential_r
 class DifferentialTest(unittest.TestCase):
     def run_driver(self, adapter):
         with tempfile.TemporaryDirectory() as base:
-            env = dict(os.environ, PYTHONPATH=str(PKG_ROOT), TMPDIR="/tmp")  # a stable gettempdir() on every host
+            # A stable gettempdir(), and no signed-in Codex account, on every host.
+            env = dict(os.environ, PYTHONPATH=str(PKG_ROOT), TMPDIR="/tmp", CODEX_HOME=os.path.join(base, "no-codex"))
             out = subprocess.run([sys.executable, str(DRIVER), adapter, base], env=env, capture_output=True,
                                  text=True, timeout=180)
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -155,7 +156,7 @@ class DifferentialTest(unittest.TestCase):
         self.assertEqual(len(routine["429 then ok"]["provider"]), 2, "the 429 is retried once")
         self.assertEqual(len(routine["pre-existing result"]["provider"]), 1, "an answered task is not fired")
         methods = [c["method"] for c in RECORDED["codex"]["restart"]["provider"]]
-        self.assertIn("thread/resume", methods, "a restart resumes the channel's thread")
+        self.assertIn("thread/resume", methods, "a restart resumes the shared thread")
 
 
 if __name__ == "__main__":

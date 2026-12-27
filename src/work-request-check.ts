@@ -33,7 +33,7 @@ export interface WorkCheckInput {
 
 export type WorkRequestCheck = (input: WorkCheckInput, signal?: AbortSignal) => Promise<WorkCheck>;
 
-/** The default model of the relay checks; voice-agent.json `relayCheck.model` overrides it. */
+/** The model of the opt-in Gemini relay checks (voice-agent.json `relayCheck.judge: "gemini"`); `relayCheck.model` overrides it. */
 export const WORK_CHECK_MODEL = 'gemini-3-flash-preview';
 export const WORK_CHECK_TIMEOUT_MS = 4_000;
 
@@ -191,7 +191,7 @@ async function geminiJson(opts: { apiKey: string; model: string; timeoutMs: numb
 				...checkRequestBody(opts.prompt),
 				// A thinking model spends the output budget on thinking and returns a cut-off "{"action":" (seen 2026-10-12):
 				// thinking off, JSON out.
-				generationConfig: { maxOutputTokens: 300, temperature: 0, responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } },
+				generationConfig: { maxOutputTokens: 300, responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } },
 			}),
 			signal: ctl.signal,
 		});

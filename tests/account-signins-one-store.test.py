@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+"""One store of saved sign-ins per runtime, the engine's, on every install (skills/account-switch).
+
+- codex_signins: a Codex `auth.json` is kept in the Keychain in parts (larger than one `security -i` line),
+  read back whole before the index names it; save, list, read, forget; a failed write keeps the old copy.
+- codex_signins.import_desktop: the desktop's `<key>.json` files are added (a file under an earlier
+  workspace-only key adds an alias), a file that names no account is left and reported, a copy this store
+  already holds is not written again, and `retire` moves only files whose sign-in reads back here.
+- claude_signins.import_desktop: each desktop Keychain copy goes under the account its token is (the profile
+  answer, else the desktop's kept identity); one email in two organisations keeps two copies; a copy already
+  saved (by fingerprint) or a working saved copy of that account is not replaced, a dead one is; a copy with
+  no sign-in or no identity is left; `retire` leaves the desktop's index with only what was left.
+- Both command lines print JSON with no secret in it.
+
+Fakes: `security` on PATH (account-card.test.py's), the profile endpoint. No network, no real Keychain.
+
+Run: python3 tests/account-signins-one-store.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("account_card_suite", ROOT / "tests" / "account-card.test.py")
+suite = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(suite)
+
+import claude_signins as cs  # noqa: E402 - on the path through the suite's account_card import
+import codex_signins as xs  # noqa: E402
+
+BIG = json.loads(suite.A)
+BIG["tokens"]["access_token"] = "tok-SECRET-" + "x" * 5000  # a real auth.json is several kB
+BIG = json.dumps(BIG, indent=2) + "\n"
+API_KEY_AUTH = json.dumps({"OPENAI_API_KEY": "sk-not-a-chatgpt-sign-in"})
+
+
+class Keychain(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.ws, self.app = root / "ws", root / "app"
+        self.ws.mkdir()
+        self.app.mkdir()
+        self.keychain, self.log = root / "keychain.json", root / "security.log"
+        (root / "bin").mkdir()
+        fake = root / "bin" / "security"
+        fake.write_text(suite.FAKE_SECURITY % (str(self.keychain), str(self.log)))
+        fake.chmod(0o700)
+        env = mock.patch.dict(os.environ, {"PATH": f"{root / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def items(self):
+        return json.loads(self.keychain.read_text()) if self.keychain.exists() else []
+
+    def put_item(self, service, secret, account="me"):
+        items = [i for i in self.items() if i["s"] != service] + [{"s": service, "a": account, "p": secret}]
+        self.keychain.write_text(json.dumps(items))
+
+    def no_secret_in_files(self, *secrets):
+        for path in self.ws.rglob("*"):
+            if path.is_file():
+                text = path.read_text(errors="replace")
+                for s in secrets:
+                    self.assertNotIn(s, text, f"{path.name} holds a secret")
+        argv = self.log.read_text() if self.log.exists() else ""
+        for s in secrets:
+            self.assertNotIn(s, argv, "a secret on an argv")
+
+
+class CodexStore(Keychain):
+    def test_a_large_sign_in_is_kept_in_parts_and_read_back_whole(self):
+        self.assertTrue(xs.save_current(self.ws, BIG))
+        key, label = xs.identity(BIG)
+        entry = xs._index(self.ws)[key]
+        self.assertGreater(entry["parts"], 1)
+        self.assertEqual(xs.auth_of(self.ws, key), BIG)
+        self.assertEqual(xs.saved(self.ws, key), [{"key": key, "label": label, "current": True}])
+        self.assertFalse(xs.save_current(self.ws, BIG), "the same sign-in is not written again")
+        self.no_secret_in_files("tok-SECRET-")
+
+    def test_a_new_copy_replaces_the_old_parts_and_a_failed_write_keeps_the_old_copy(self):
+        xs.save_current(self.ws, suite.A)
+        key = xs.identity(suite.A)[0]
+        first = xs._index(self.ws)[key]["gen"]
+        newer = suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-newer")
+        self.assertTrue(xs.save_current(self.ws, newer))
+        self.assertEqual(xs.auth_of(self.ws, key), newer)
+        self.assertFalse([i for i in self.items() if i["a"].startswith(f"{key}.{first}.")], "old parts removed")
+        (self.keychain.parent / "keychain.json.frozen").write_text("\n".join([xs.SAVED_SERVICE]))
+        with self.assertRaises(xs.NotSaved):
+            xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-third"))
+        self.assertEqual(xs.auth_of(self.ws, key), newer, "the copy it was replacing is kept")
+
+    def test_an_api_key_is_not_a_saved_account_and_forget_keeps_the_one_in_use(self):
+        self.assertFalse(xs.save_current(self.ws, API_KEY_AUTH))
+        xs.save_current(self.ws, suite.A)
+        xs.save_current(self.ws, suite.B)
+        a, b = xs.identity(suite.A)[0], xs.identity(suite.B)[0]
+        self.assertEqual(xs.forget(self.ws, a, current_key=a)[0], False)
+        self.assertEqual(xs.forget(self.ws, b, current_key=a)[0], True)
+        self.assertIsNone(xs.auth_of(self.ws, b))
+        self.assertFalse([i for i in self.items() if i["a"].startswith(b)])
+
+    def test_use_saves_the_sign_in_there_first_and_refuses_what_it_cannot_put_back(self):
+        home, other = self.ws / "codex-home", self.ws / "other-home"
+        home.mkdir()
+        other.mkdir()
+        xs.save_current(self.ws, suite.B)
+        (home / "auth.json").write_text(suite.A)
+        b = xs.identity(suite.B)[0]
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[])[0], True)
+        self.assertEqual((home / "auth.json").read_text(), suite.B)
+        self.assertEqual(xs.auth_of(self.ws, xs.identity(suite.A)[0]), suite.A, "the account left is saved")
+        (other / "auth.json").write_text(suite.A)
+        ok, words = xs.use_saved(self.ws, xs.identity(suite.A)[0], home, homes=[other])
+        self.assertFalse(ok)
+        self.assertIn("Nothing changed.", words)
+        (home / "auth.json").write_text(API_KEY_AUTH)
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[])[0], False)
+        self.assertEqual((home / "auth.json").read_text(), API_KEY_AUTH, "an API key in use is left in place")
+
+    def desktop_file(self, store, key, auth_text, label="x"):
+        store.mkdir(parents=True, exist_ok=True)
+        (store / f"{key}.json").write_text(json.dumps({"label": label, "auth": auth_text}))
+
+    def test_import_adds_desktop_copies_aliases_earlier_keys_and_reports_what_it_left(self):
+        own, ext = self.app / "accounts" / "codex", self.app / "accounts" / "codex-external" / "abc"
+        self.desktop_file(own, xs.identity(suite.A)[0], suite.A, "alice@example.com")
+        self.desktop_file(ext, xs.legacy_key(suite.B), suite.B, "bob@work.io")  # an earlier engine's key
+        self.desktop_file(own, "0" * 16, API_KEY_AUTH)
+        got = xs.import_desktop(self.ws, [own, ext])
+        self.assertEqual(sorted(got["imported"]), ["alice@example.com", "bob@work.io"])
+        self.assertEqual([x["file"] for x in got["left"]], ["0" * 16 + ".json"])
+        self.assertEqual(xs.auth_of(self.ws, xs.identity(suite.B)[0]), suite.B)
+        self.assertTrue(xs.known_alias(self.ws, xs.legacy_key(suite.B)))
+        self.assertEqual(got["retired"], 0)
+        self.assertTrue((own / f"{xs.identity(suite.A)[0]}.json").exists(), "nothing moved without retire")
+        again = xs.import_desktop(self.ws, [own, ext], retire=True)
+        self.assertEqual((again["imported"], again["duplicates"], again["retired"]), ([], 2, 2))
+        self.assertTrue((own / "migrated" / f"{xs.identity(suite.A)[0]}.json").exists())
+        self.assertTrue((own / ("0" * 16 + ".json")).exists(), "a file it could not take stays")
+
+    def test_a_desktop_copy_never_replaces_the_one_this_store_keeps(self):
+        xs.save_current(self.ws, suite.A)
+        older = suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-older")
+        own = self.app / "accounts" / "codex"
+        self.desktop_file(own, xs.identity(older)[0], older)
+        got = xs.import_desktop(self.ws, [own])
+        self.assertEqual((got["imported"], got["duplicates"]), ([], 1))
+        self.assertEqual(xs.auth_of(self.ws, xs.identity(suite.A)[0]), suite.A)
+
+    def test_the_cli_prints_json_without_a_secret(self):
+        auth_file = self.ws / "auth.json"
+        auth_file.write_text(suite.A)
+        for argv in (["version"], ["--workspace", str(self.ws), "save-current", "--auth-file", str(auth_file)],
+                     ["--workspace", str(self.ws), "list", "--auth-file", str(auth_file)]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(xs.main(argv), 0)
+            self.assertNotIn("tok-SECRET", out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["ok"])
+        self.assertTrue(json.loads(out.getvalue())["saved"][0]["current"])
+
+
+    def test_the_cli_switches_forgets_and_imports(self):
+        home = self.ws / "codex-home"
+        home.mkdir()
+        (home / "auth.json").write_text(suite.A)
+        xs.save_current(self.ws, suite.B)
+        b = xs.identity(suite.B)[0]
+        own = self.app / "accounts" / "codex"
+        self.desktop_file(own, xs.identity(suite.C)[0], suite.C)
+        ws = ["--workspace", str(self.ws)]
+        runs = ((ws + ["use", b, "--codex-home", str(home)], 0, True),
+                (ws + ["forget", b, "--auth-file", str(home / "auth.json")], 1, False),
+                (ws + ["forget", xs.identity(suite.A)[0]], 0, True),
+                (ws + ["import-desktop", str(own), "--retire"], 0, True),
+                (["list"], 2, False))
+        for argv, rc, ok in runs:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(xs, "local_codex_homes", return_value=[]):
+                self.assertEqual(xs.main(argv), rc, argv)
+            self.assertEqual(json.loads(out.getvalue())["ok"], ok, argv)
+            self.assertNotIn("tok-SECRET", out.getvalue())
+        self.assertEqual((home / "auth.json").read_text(), suite.B)
+        self.assertEqual(xs.auth_of(self.ws, xs.identity(suite.C)[0]), suite.C)
+
+
+class CodexEdges(Keychain):
+    """What goes wrong in the Codex store: each answer keeps the copy it had and names no secret."""
+
+    def test_reads_that_cannot_be_trusted_are_none(self):
+        self.assertIsNone(xs.identity(json.dumps({"tokens": {"access_token": "tok-SECRET-x"}})), "no account named")
+        (self.ws / "state").mkdir()
+        (self.ws / "state" / "codex-signins.json").write_text(json.dumps({"accounts": []}))
+        self.assertEqual(xs._index(self.ws), {})
+        xs.save_current(self.ws, suite.A)
+        key = xs.identity(suite.A)[0]
+        entry = xs._index(self.ws)[key]
+        self.put_item(xs.SAVED_SERVICE, "%%%not-base64", account=f"{key}.{entry['gen']}.0")
+        self.assertIsNone(xs.auth_of(self.ws, key), "a damaged part is no sign-in")
+        with mock.patch.object(xs.kc, "_read", side_effect=xs.kc.KeychainError("security exited 51")):
+            self.assertIsNone(xs.auth_of(self.ws, key))
+        self.assertIsNone(xs._auth_file(str(self.ws)), "a folder is not a sign-in file")
+
+    def test_a_write_that_fails_keeps_what_was_there(self):
+        xs.save_current(self.ws, suite.A)
+        key = xs.identity(suite.A)[0]
+        with mock.patch.object(xs, "PARTS_MAX", 0), self.assertRaises(xs.NotSaved):
+            xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-new"))
+        with mock.patch.object(xs, "_write_index", side_effect=OSError("ro")):
+            with self.assertRaises(xs.NotSaved):
+                xs.save_current(self.ws, suite.auth("alice@example.com", "plus", "acct-a", "tok-SECRET-new"))
+            with self.assertRaises(xs.NotSaved):
+                xs.save_current(self.ws, suite.B)
+            self.assertEqual(xs.forget(self.ws, key)[0], False)
+        self.assertEqual(xs.auth_of(self.ws, key), suite.A)
+        self.assertEqual(set(xs._index(self.ws)), {key}, "an account that could not be listed is not half-saved")
+        with mock.patch.object(xs.kc, "_delete", side_effect=xs.kc.KeychainError("busy")):
+            self.assertTrue(xs.forget(self.ws, key)[0], "a part left behind names no account")
+        self.assertEqual(xs.forget(self.ws, key)[0], False, "already gone")
+
+    def test_use_refuses_what_it_cannot_read_or_save_and_puts_the_old_one_back(self):
+        home = self.ws / "home"
+        home.mkdir()
+        xs.save_current(self.ws, suite.B)
+        b = xs.identity(suite.B)[0]
+        self.assertFalse(xs.use_saved(self.ws, "0" * 16, home, homes=[])[0])
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[]), (True, "Switched to bob@work.io."), "no sign-in there yet")
+        self.assertEqual(xs.use_saved(self.ws, b, home, homes=[])[1], "Already using bob@work.io.")
+        (home / "auth.json").unlink()
+        (home / "auth.json").mkdir()
+        self.assertIn("could not be read", xs.use_saved(self.ws, b, home, homes=[])[1])
+        (home / "auth.json").rmdir()
+        (home / "auth.json").write_text(suite.A)
+        with mock.patch.object(xs, "auth_of", side_effect=lambda ws, key: suite.B if key == b else None):
+            self.assertIn("could not be saved", xs.use_saved(self.ws, b, home, homes=[])[1])
+        import local_record
+        with mock.patch.object(local_record, "write_text_whole", side_effect=OSError("ro")):
+            self.assertIn("could not be put back", xs.use_saved(self.ws, b, home, homes=[])[1])
+        real = local_record.write_text_whole
+        calls = []
+
+        def first_fails(path, text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return real(path, text)
+        with mock.patch.object(local_record, "write_text_whole", side_effect=first_fails):
+            ok, words = xs.use_saved(self.ws, b, home, homes=[])
+        self.assertEqual((ok, (home / "auth.json").read_text()), (False, suite.A), words)
+        self.assertIn("Nothing changed.", words)
+        (home / "auth.json").unlink()
+        calls.clear()
+        with mock.patch.object(local_record, "write_text_whole", side_effect=OSError("ro")):
+            self.assertFalse(xs.use_saved(self.ws, b, home, homes=[])[0])
+        self.assertFalse((home / "auth.json").exists(), "a home with no sign-in is left with none")
+
+    def test_import_names_each_file_it_cannot_take_and_retires_only_what_reads_back(self):
+        own = self.app / "accounts" / "codex"
+        own.mkdir(parents=True)
+        (own / ("f" * 16 + ".json")).write_text(json.dumps({"label": "x", "auth": suite.A}))  # not A's key
+        xs.save_current(self.ws, suite.B)
+        legacy = xs.legacy_key(suite.B)
+        (own / f"{legacy}.json").write_text(json.dumps({"label": "bob@work.io", "auth": suite.B}))
+        (own / f"{xs.identity(suite.C)[0]}.json").write_text(json.dumps({"label": "x", "auth": suite.C}))
+        real_replace = os.replace
+
+        def busy_move(src, dst, *a, **kw):
+            if xs.MIGRATED_DIR in str(dst):
+                raise OSError("busy")
+            return real_replace(src, dst, *a, **kw)
+        with mock.patch.object(xs, "_put", side_effect=xs.NotSaved("the Keychain refused it")), \
+                mock.patch.object(xs.os, "replace", side_effect=busy_move):
+            got = xs.import_desktop(self.ws, [own, self.app / "missing"], retire=True)
+        self.assertEqual(sorted(x["why"] for x in got["left"]), ["its name is not that account's", "the Keychain refused it"])
+        self.assertEqual((got["duplicates"], got["retired"]), (1, 1))
+        self.assertTrue(xs.known_alias(self.ws, legacy), "an earlier key is kept as an alias")
+        self.assertTrue((own / f"{legacy}.json").exists(), "a move that fails leaves the file")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(xs, "import_desktop", side_effect=xs.NotSaved("no")):
+            self.assertEqual(xs.main(["--workspace", str(self.ws), "import-desktop", str(own)]), 1)
+        with contextlib.redirect_stdout(out), mock.patch.object(xs, "import_desktop", side_effect=OSError("ro")):
+            self.assertEqual(xs.main(["--workspace", str(self.ws), "import-desktop", str(own)]), 1)
+
+
+ACCT_A, ACCT_B = suite.ACCT_A, suite.ACCT_B
+# alice in a second organisation: same email, another organisation id.
+ACCT_A2 = dict(ACCT_A, organizationUuid="55555555-eeee-4eee-8eee-555555555555", organizationName="Personal")
+
+
+def oauth(tag):
+    return {"accessToken": f"tok-SECRET-{tag}", "refreshToken": f"tok-SECRET-{tag}-r", "expiresAt": suite.FAR,
+            "scopes": ["user:inference"]}
+
+
+def profile_of(acct):
+    return {"account": {"uuid": acct["accountUuid"], "email": acct["emailAddress"]},
+            "organization": {"uuid": acct["organizationUuid"], "name": acct.get("organizationName", "")}}
+
+
+class ClaudeBase(Keychain):
+    def setUp(self):
+        super().setUp()
+        self.store = self.app / "accounts" / "claude"
+        self.store.mkdir(parents=True)
+        self.answers, self.asked = {}, []
+        who = mock.patch.object(cs, "_profile_get", side_effect=self.profile)
+        who.start()
+        self.addCleanup(who.stop)
+
+    def profile(self, access):
+        self.asked.append(access)
+        if access not in self.answers:
+            raise OSError("unreachable")
+        return 200, json.dumps(profile_of(self.answers[access])).encode()
+
+    def desktop(self, dkey, label, token, meta=None, proven=None):
+        index = self.store / "index.json"
+        data = json.loads(index.read_text()) if index.exists() else {}
+        index.write_text(json.dumps({**data, dkey: label}))
+        self.put_item(cs.DESKTOP_PREFIX + dkey, json.dumps({"claudeAiOauth": token, "mcpOAuth": {}}))
+        if meta is not None:
+            (self.store / f"{dkey}.account.json").write_text(json.dumps(meta))
+        if proven is not None:
+            self.answers[token["accessToken"]] = proven
+
+    def read_saved(self, key):
+        return next(i["p"] for i in self.items() if i["s"] == cs.SAVED_SERVICE and i["a"] == key)
+
+
+class ClaudeImport(ClaudeBase):
+    def test_one_email_in_two_organisations_keeps_two_copies(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), meta=ACCT_A, proven=ACCT_A)
+        # The desktop kept the identity of the other organisation beside this copy: the token's own wins.
+        self.desktop("b" * 16, "alice@example.com", oauth("a2"), meta=ACCT_A, proven=ACCT_A2)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual(sorted(got["imported"]), ["alice@example.com · Acme", "alice@example.com · Personal"])
+        saved = cs._index(self.ws)
+        self.assertEqual(set(saved), {cs.account_digest(ACCT_A), cs.account_digest(ACCT_A2)})
+        self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_A2))), oauth("a2"))
+        self.no_secret_in_files("tok-SECRET-")
+
+    def test_without_a_profile_answer_the_kept_identity_files_it_and_none_leaves_it(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), meta=ACCT_A)
+        self.desktop("c" * 16, "someone@example.com", oauth("c1"))
+        self.desktop("d" * 16, "empty@example.com", {"accessToken": "", "refreshToken": ""})
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual(got["imported"], ["alice@example.com · Acme"])
+        self.assertEqual(sorted(x["key"] for x in got["left"]), ["c" * 16, "d" * 16])
+        self.assertEqual(got["retired"], 1)
+        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {"c" * 16, "d" * 16})
+        self.assertEqual(set(json.loads((self.store / "index.migrated.json").read_text())), {"a" * 16})
+        self.assertTrue([i for i in self.items() if i["s"] == cs.DESKTOP_PREFIX + "a" * 16], "never deleted")
+
+    def test_a_saved_sign_in_or_a_working_copy_wins_and_a_dead_one_is_replaced(self):
+        accounts = cs._index(self.ws)
+        cs._keep(self.ws, accounts, cs.account_digest(ACCT_A), cs._identity(ACCT_A), oauth("kept-a"))
+        cs._keep(self.ws, accounts, cs.account_digest(ACCT_B), cs._identity(ACCT_B), oauth("dead-b"))
+        cs._mark_dead(self.ws, cs.account_digest(ACCT_B))
+        self.desktop("a" * 16, "alice@example.com", oauth("kept-a"))                # the same token
+        self.desktop("e" * 16, "alice@example.com", oauth("older-a"), proven=ACCT_A)  # another of A's
+        self.desktop("b" * 16, "bob@work.io", oauth("live-b"), proven=ACCT_B)
+        got = cs.import_desktop(self.ws, self.store)
+        self.assertEqual((got["imported"], got["duplicates"]), (["bob@work.io"], 2))
+        self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_A))), oauth("kept-a"))
+        self.assertEqual(json.loads(self.read_saved(cs.account_digest(ACCT_B))), oauth("live-b"))
+        self.assertNotIn("dead", cs._index(self.ws)[cs.account_digest(ACCT_B)])
+        self.asked.clear()
+        again = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((again["imported"], again["retired"]), ([], 3))
+        self.assertEqual(self.asked, [], "a copy already looked at is not asked about again")
+
+    def test_the_card_moves_the_desktops_copies_in_once_and_retires_nothing(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
+            suite.acc.import_desktop_claude(self.ws)
+            self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_A)})
+            self.desktop("b" * 16, "bob@work.io", oauth("b1"), proven=ACCT_B)
+            suite.acc.import_desktop_claude(self.ws)
+        self.assertEqual(set(cs._index(self.ws)), {cs.account_digest(ACCT_A)}, "once per data folder")
+        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {"a" * 16, "b" * 16})
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
+                mock.patch.object(suite.acc, "settled_app_data_dir", return_value=None):
+            suite.acc.import_desktop_claude(self.ws)  # no desktop on this computer: nothing to move
+
+    def test_the_cli_lists_and_imports_as_json(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        cdir = self.ws / "claude"
+        cdir.mkdir()
+        (cdir / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT_A}))
+        runs = (["version"], ["--workspace", str(self.ws), "import-desktop", str(self.store)],
+                ["--workspace", str(self.ws), "--config-dir", str(cdir), "list"])
+        for argv in runs:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cs.main(argv), 0)
+            self.assertNotIn("tok-SECRET", out.getvalue())
+        listed = json.loads(out.getvalue())
+        self.assertEqual(listed["current"], cs.account_digest(ACCT_A))
+        self.assertEqual([s["label"] for s in listed["saved"]], ["alice@example.com · Acme"])
+        ws, cfg = ["--workspace", str(self.ws)], ["--config-dir", str(cdir)]
+        other = cs.account_digest(ACCT_B)
+        for argv, rc in ((ws + ["switch", "not-a-key"], 2), (["list"], 2),
+                         (ws + cfg + ["switch", other], 1), (ws + cfg + ["forget", other], 1),
+                         (ws + cfg + ["save-current"], 0), (ws + cfg + ["adopt", str(cdir)], 1),
+                         (ws + ["import-desktop", str(self.ws / "none")], 0)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cs.main(argv), rc, argv)
+            self.assertNotIn("tok-SECRET", out.getvalue())
+            json.loads(out.getvalue())
+
+
+class ClaudeRetire(ClaudeBase):
+    """A desktop entry is retired only once the copy here that covers it reads back usable now."""
+
+    def drop_saved_item(self, key):
+        self.keychain.write_text(json.dumps([i for i in self.items()
+                                             if not (i["s"] == cs.SAVED_SERVICE and i["a"] == key)]))
+
+    def test_an_index_entry_with_no_readable_item_keeps_the_desktop_entry(self):
+        accounts = cs._index(self.ws)
+        cs._keep(self.ws, accounts, cs.account_digest(ACCT_A), cs._identity(ACCT_A), oauth("kept-a"))
+        with mock.patch.object(cs, "_read", side_effect=cs.KeychainError("security exited 51")):
+            self.assertFalse(cs._covered(self.ws, cs.account_digest(ACCT_A), ""), "an unreadable item proves nothing")
+        self.drop_saved_item(cs.account_digest(ACCT_A))  # listed here, but its item is gone
+        self.desktop("a" * 16, "alice@example.com", oauth("older-a"), proven=ACCT_A)
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual(got["retired"], 0)
+        self.assertEqual([(x["key"], x["retry"]) for x in got["left"]], [("a" * 16, True)])
+        self.assertEqual(set(json.loads((self.store / "index.json").read_text())), {"a" * 16})
+
+    def test_a_destination_forgotten_since_the_first_import_is_not_taken_as_proof(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        self.desktop("e" * 16, "alice@example.com", oauth("older-a"), proven=ACCT_A)
+        cs.import_desktop(self.ws, self.store)  # a1 saved; older-a found to be A's and remembered
+        key = cs.account_digest(ACCT_A)
+        self.drop_saved_item(key)
+        got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual(got["retired"], 0, "a remembered account is a shortcut, not a read-back")
+        self.assertEqual(sorted(x["key"] for x in got["left"]), ["a" * 16, "e" * 16])
+        self.assertEqual(len(json.loads((self.store / "index.json").read_text())), 2)
+        accounts = cs._index(self.ws)
+        accounts.pop(key)
+        cs._write_index(self.ws, accounts)  # forgotten here altogether: the desktop's copies are taken again
+        again = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((again["imported"], again["retired"], again["left"]), (["alice@example.com · Acme"], 2, []))
+
+
+class CardRetries(Keychain):
+    def test_a_folder_is_marked_done_only_when_nothing_left_can_be_taken_later(self):
+        acc = suite.acc
+        store = self.app / "accounts" / "codex"
+        store.mkdir(parents=True)
+        mark = self.ws / "state" / "codex-signins-imported.json"
+        answers = iter([{"left": [{"file": "x.json", "why": "the Keychain refused it", "retry": True}]},
+                        {"left": [{"file": "y.json", "why": "it names no ChatGPT account", "retry": False}]}])
+        calls = []
+
+        def importer(todo):
+            calls.append(todo)
+            return next(answers)
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertFalse(mark.exists(), "a copy left over a passing error is tried on the next card")
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertTrue(mark.exists())
+        acc._import_once(self.ws, mark.name, [store], importer)
+        self.assertEqual(len(calls), 2, "a folder with nothing retryable left is not read again")
+
+
+class ClaudeEdges(ClaudeBase):
+    def test_a_partial_or_refused_profile_proves_nothing(self):
+        self.assertIsNone(cs._profile_account(oauth("x")), "no answer")
+        with mock.patch.object(cs, "_profile_get", return_value=(401, b"")):
+            self.assertIsNone(cs._profile_account(oauth("x")))
+        partial = {"account": {"uuid": "u", "email": ""}, "organization": {"uuid": "o"}}
+        with mock.patch.object(cs, "_profile_get", return_value=(200, json.dumps(partial).encode())):
+            self.assertIsNone(cs._profile_account(oauth("x")))
+        named = {"account": {"uuid": "u", "email": "e@example.com"}, "organization": {"uuid": "o"}}
+        with mock.patch.object(cs, "_profile_get", return_value=(200, json.dumps(named))):
+            self.assertNotIn("organizationName", cs._profile_account(oauth("x")))
+
+    def test_what_cannot_be_read_or_kept_is_left_and_nothing_is_retired(self):
+        self.desktop("a" * 16, "alice@example.com", oauth("a1"), proven=ACCT_A)
+        (self.ws / "state").mkdir(exist_ok=True)
+        (self.ws / "state" / "claude-signins-desktop-seen.json").write_text("[]")
+        with mock.patch.object(cs, "_read", side_effect=cs.KeychainError("security exited 51")):
+            got = cs.import_desktop(self.ws, self.store, retire=True)
+        self.assertEqual((got["left"][0]["key"], got["retired"]), ("a" * 16, 0))
+        with mock.patch.object(cs, "_keep", side_effect=OSError("ro")):
+            got = cs.import_desktop(self.ws, self.store)
+        self.assertIn("could not be saved here", got["left"][0]["why"])
+        import local_record
+        real = local_record.write_whole
+        with mock.patch.object(local_record, "write_whole",
+                               side_effect=lambda path, rec: (_ for _ in ()).throw(OSError("ro"))
+                               if path.name == cs.DESKTOP_SEEN[1] else real(path, rec)):
+            self.assertEqual(cs.import_desktop(self.ws, self.store)["imported"], ["alice@example.com · Acme"])
+
+    def test_the_cli_says_what_it_cannot_do(self):
+        out = io.StringIO()
+        ws = ["--workspace", str(self.ws)]
+        with contextlib.redirect_stdout(out):
+            with mock.patch.object(cs, "import_desktop", side_effect=OSError("ro")):
+                self.assertEqual(cs.main(ws + ["import-desktop", str(self.store)]), 1)
+            with mock.patch("claude_account.core_config_dir", return_value=None):
+                self.assertEqual(cs.main(ws + ["switch", "a" * 16]), 2)
+            with mock.patch.object(cs, "adopt", return_value={"key": "k", "label": "l", "replaced": False, "fp": "f"}):
+                self.assertEqual(cs.main(ws + ["--config-dir", str(self.ws), "adopt", str(self.ws / "x")]), 0)
+        self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["ok"])
+
+
+class CardImports(Keychain):
+    """The account card's once-per-folder import of the desktop's earlier copies."""
+
+    def test_no_desktop_or_a_moving_one_takes_nothing_and_a_failed_import_is_tried_again(self):
+        from ag2_sparrow.desktop_accounts import DataDirUnsettled
+        acc = suite.acc
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}):
+            with mock.patch.object(acc, "settled_app_data_dir", side_effect=DataDirUnsettled("moving")):
+                self.assertIsNone(acc._desktop_data())
+            with mock.patch.object(acc, "settled_app_data_dir", return_value=None):
+                self.assertIsNone(acc._desktop_data())
+        own = self.app / "accounts" / "codex"
+        own.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
+            with mock.patch.object(acc.codex_signins, "import_desktop", side_effect=OSError("ro")):
+                acc.import_desktop_codex(self.ws)
+            self.assertFalse((self.ws / "state" / "codex-signins-imported.json").exists(), "tried again next card")
+            acc.import_desktop_codex(self.ws)
+            self.assertTrue((self.ws / "state" / "codex-signins-imported.json").exists())
+        with mock.patch.object(acc.codex_signins, "save_current", side_effect=xs.NotSaved("no")):
+            self.assertFalse(acc.save_current(self.ws, suite.A))
+
+
+if __name__ == "__main__":
+    unittest.main()

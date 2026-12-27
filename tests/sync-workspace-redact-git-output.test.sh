@@ -39,8 +39,8 @@ export PATH="$TMP/bin:$PATH"
 echo "_redact_url_text + _log_cmd (unit):"
 
 helpers="$(awk '/^_redact_url_text\(\) \{/,/^\}/; /^_log_cmd\(\) \{/,/^\}/' "$SYNC")"
-if ! printf '%s' "$helpers" | grep -q '^_log_cmd()' \
-   || ! printf '%s' "$helpers" | grep -q '^_redact_url_text()'; then
+if ! grep -q '^_log_cmd()' <<<"$helpers" \
+   || ! grep -q '^_redact_url_text()' <<<"$helpers"; then
     bad "sync-workspace.sh defines _redact_url_text and _log_cmd" "not found in $SYNC"
 else
     ok "sync-workspace.sh defines _redact_url_text and _log_cmd"
@@ -92,12 +92,12 @@ check_run() {
     if [ "$rc" = "$want_rc" ]; then ok "$name exits $want_rc"
     else bad "$name exits $want_rc" "rc=$rc; out: $out"; fi
     # Anchor first: a run whose git output never reached the log would pass vacuously.
-    if ! printf '%s' "$new_log" | grep -qF "unable to access '$REDACTED/'"; then
+    if ! grep -qF "unable to access '$REDACTED/'" <<<"$new_log"; then
         bad "$name logs git's error with the URL redacted" "log: $new_log"
     else
         ok "$name logs git's error with the URL redacted"
     fi
-    if printf '%s\n%s' "$new_log" "$out" | grep -qF "$SECRET"; then
+    if grep -qF "$SECRET" <<<"$new_log"$'\n'"$out"; then
         bad "$name never prints or logs the token" \
             "$(printf '%s\n%s' "$new_log" "$out" | grep -F "$SECRET")"
     else

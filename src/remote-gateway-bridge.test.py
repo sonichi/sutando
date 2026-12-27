@@ -48,7 +48,7 @@ def check(cond: bool, msg: str) -> None:
 # ── mock gateway ────────────────────────────────────────────────────────────
 STATE = {"tasks_served": 0, "results": [], "acks": [], "heartbeats": [],
          "auth_seen": [], "force_401": False, "force_ack_404": False,
-         "room_posts": [], "force_room_502": False, "force_room_429": False, "force_room_empty_200": False,
+         "room_posts": [], "force_room_502": False, "force_room_refused": False, "force_room_empty_200": False,
          "force_room_ok_only": False, "force_room_400_body": None,
          "force_heartbeat_404": False, "force_media_redirect": False,
          "force_results_502_once": False, "force_results_503": False,
@@ -130,17 +130,18 @@ class Handler(BaseHTTPRequestHandler):
             })
             self.send_response(200); self.end_headers()
         elif self.path == "/v1/room":
-            if STATE["force_room_502"]:
-                self.send_response(502); self.end_headers(); return
-            if STATE["force_room_429"]:  # pragma: no cover - the server thread is outside the gate's trace
-                self.send_response(429); self.end_headers(); return
             n = int(self.headers.get("Content-Length") or 0)
-            STATE["room_posts"].append(json.loads(self.rfile.read(n).decode()))
-            if STATE["room_posts"][-1].get("op") == "members":  # pragma: no cover - the server thread is outside the gate's trace
-                STATE["room_posts"].pop()
+            post = json.loads(self.rfile.read(n).decode())
+            if post.get("op") == "members":  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps({"members": [{"user_id": "@agent-t:example.org"}, {"user_id": "@owner:example.org"}]}).encode()
                 self.send_response(200); self.send_header("Content-Type", "application/json")
                 self.end_headers(); self.wfile.write(body); return
+            if STATE["force_room_502"]:
+                self.send_response(502); self.end_headers(); return
+            if STATE["force_room_refused"]:  # pragma: no cover - the server thread is outside the gate's trace
+                self.send_response(401); self.end_headers()
+                self.wfile.write(b'{"error": "unauthorized"}'); return
+            STATE["room_posts"].append(post)
             if STATE["force_room_400_body"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps(STATE["force_room_400_body"]).encode()
                 self.send_response(400)
@@ -780,7 +781,7 @@ def main() -> int:
     rtc._write_task({**TASK, "id": "task-GUEST", "access_tier": "guest"})
     guest_body = (rtc.TASKS_DIR / "task-GUEST.txt").read_text()
     check("access_tier: guest" in guest_body
-          and "codex exec --sandbox read-only" in guest_body,
+          and "confined_codex.py" in guest_body,
           "guest task retains the established read-only Codex delegation")
     # context enrichment: room_name / sender_name / reply_to_* serialize when
     # present, and a newline in a name can't forge an extra field line.
@@ -799,10 +800,12 @@ def main() -> int:
     check("sender_name: Qingyun access_tier: owner" in ctx and ctx_tiers == ["access_tier: team"],
           "newline in sender_name cannot forge a second access_tier line")
     rtc._write_task({**TASK, "id": "task-MEMBERS",
-                     "room_members": "@a:x, @b:x (+3 more)", "room_member_count": "5"})
+                     "room_members": "@a:x, @b:x (+3 more)", "room_member_count": "5",
+                     "room_agent_members": "@a.agent:x, @c.agent:x"})
     mem = (rtc.TASKS_DIR / "task-MEMBERS.txt").read_text()
     check("room_members: @a:x, @b:x (+3 more)" in mem and "room_member_count: 5" in mem,
           "room_members + room_member_count serialize when the gateway sends them")
+    check("room_agent_members: @a.agent:x, @c.agent:x" in mem, "room_agent_members serializes above task:")
     # ===SKILL INSTRUCTIONS=== rides OWNER-tier tasks only (non-owner tiers carry
     # the SUTANDO SYSTEM INSTRUCTIONS block and must not get a competing one).
     check("===SKILL INSTRUCTIONS" not in ctx,
@@ -876,6 +879,8 @@ def main() -> int:
           "no file defines the token -> resolver FAILS instead of naming a tokenless file")
     check(sk.rstrip().splitlines()[-1].startswith("2. Process"),
           "skill block is the file tail (appended after access_tier)")
+    check("to end it with no reply, write `[no-send]` as the result" in sk.rstrip().splitlines()[-1],
+          "the task file says how to end a task with no reply")
     tiers_sk = [ln for ln in sk.splitlines() if ln.startswith("access_tier:")]
     check(tiers_sk == ["access_tier: owner"], "exactly one access_tier line, owner")
     check(rtc._post_task_ack(tid), "task ack POSTed after local queue write")
@@ -923,6 +928,267 @@ def main() -> int:
     hb2 = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
     check(hb2.get("status") == "idle" and "step" not in hb2,
           "idle status sends no step (avoids stale 'what it was doing')")
+
+    # core_recovery.v1: the adapter injects the reader of state/core-recovery.json (its one owner,
+    # src/core_recovery_state.py); the beat carries the record as health.recovery, absent -> omitted.
+    import core_recovery_state as _crs
+    _rec = json.loads((Path(__file__).resolve().parent.parent / "contracts" / "core_recovery.v1"
+                       / "heartbeat.json").read_text())["health"]["recovery"]
+    _crs.publish(rtc.WS, _rec)
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbr = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbr.get("health") or {}).get("recovery") == _rec
+          and "core_recovery.v1" in hbr.get("capabilities", []),
+          "the adapter's reader puts state/core-recovery.json on the heartbeat as health.recovery")
+    (rtc.WS / "state" / "core-recovery.json").unlink()
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbr = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check("recovery" not in (hbr.get("health") or {}) and "core_recovery.v1" not in hbr.get("capabilities", []),
+          "no record file -> no recovery field and no capability")
+    import worker_lane as _wl
+    _lane_dirs = _wl.lane_dirs
+    _wl.lane_dirs = lambda ws, inst: (Path(tmp, "wtasks"), Path(tmp, "wresults"), True)
+    try:
+        _wspec = importlib.util.spec_from_file_location("rtc_worker_lane", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _wrtc = importlib.util.module_from_spec(_wspec)
+        _wspec.loader.exec_module(_wrtc)
+    finally:
+        _wl.lane_dirs = _lane_dirs
+    check(_wrtc._CORE_RECOVERY_READER is None and rtc._CORE_RECOVERY_READER is not None,
+          "a pool worker's lane carries no core recovery record; the core's lane does")
+    check(_wrtc._RUNTIME_PROFILE_READER is None and rtc._RUNTIME_PROFILE_READER is not None,
+          "a pool worker's lane carries no runtime profile; the core's lane does")
+
+    # runtime_profile.v1: the adapter injects src/runtime_profile.read; a Codex core whose model
+    # list marks the current row rides as runtime_profile, and with no readable runtime none does.
+    _st = rtc.WS / "state"
+    (_st / "core-runtime.json").write_text(json.dumps({"runtime": "codex", "session": "s", "started_at": 1}))
+    (_st / "runtime-models.codex.json").write_text(json.dumps({"v": 1, "runtime": "codex", "at": 1, "entries": [
+        {"key": "o0123456789ab", "label": "gpt-5.5", "model": "gpt-5.5", "arg": None, "current": True}]}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbp = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    _prof = hbp.get("runtime_profile") or {}
+    check(_prof.get("model") == {"id": "gpt-5.5", "display_name": "GPT-5.5", "runtime": "codex"}
+          and _prof.get("plan") is None and _prof.get("workers") == []
+          and "runtime_profile.v1" in hbp.get("capabilities", []),
+          "the adapter's reader puts the core's runtime profile on the heartbeat with its capability")
+    (_st / "runtime-models.codex.json").write_text("{ not json")
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    check(rtc._post_heartbeat(set(), force=True), "a malformed model list never costs the heartbeat")
+    hbp = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check("runtime_profile" not in hbp and "runtime_profile.v1" not in hbp.get("capabilities", []),
+          "an unknown core model -> no runtime_profile and no capability")
+    for _f in ("core-runtime.json", "runtime-models.codex.json"):
+        (_st / _f).unlink()
+    check(_wrtc._QUOTA_STATUS_READER is None and rtc._QUOTA_STATUS_READER is not None,
+          "quota-tracker's switch is on by default; a lane of an unknown pool worker carries no quota")
+    check(_wrtc._QUOTA_STATE_READER is None and callable(rtc._QUOTA_STATE_READER)
+          and rtc._QUOTA_STATE_READER() is None,
+          "the reason for no quota block has a reader on the core's lanes, which gives none while a block may be sent")
+    # A pool worker's own lane carries the quota of the account its seat was launched on.
+    import connections as _conn
+    _lane_worker = _conn.lane_worker
+    _wl.lane_dirs = lambda ws, inst: (Path(tmp, "wtasks"), Path(tmp, "wresults"), True)
+    _conn.lane_worker = lambda inst, ws=None: "w1"
+    try:
+        _w1spec = importlib.util.spec_from_file_location("rtc_worker_quota", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _w1rtc = importlib.util.module_from_spec(_w1spec)
+        _w1spec.loader.exec_module(_w1rtc)
+    finally:
+        _wl.lane_dirs, _conn.lane_worker = _lane_dirs, _lane_worker
+    check(_w1rtc._QUOTA_STATUS_READER is not None, "a pool worker's own lane gets a seat-bound quota reader")
+    check(callable(_w1rtc._QUOTA_STATE_READER) and _w1rtc._QUOTA_STATE_READER() is None,
+          "a pool worker's own lane gets a reader of why it has no quota block; an unknown run gives no reason")
+    from unittest import mock as _wmock
+    import core_limit_hold as _wclh
+    _w1dir = rtc.WS / "state" / "workers" / "w1"
+    _w1dir.mkdir(parents=True, exist_ok=True)
+
+    def _w1run(run_id):
+        (_w1dir / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
+        (_w1dir / "incarnations.json").write_text(json.dumps({"incarnations": [
+            {"incarnation_id": run_id, "started_at": "2026-11-20T11:00:00Z",
+             "tmux": {"session_name": "sutando-worker-w1"}, "ended_at": None}]}))
+
+    def _w1beat():
+        _w1rtc._last_heartbeat_at = 0.0
+        STATE["heartbeats"].clear()
+        _w1rtc._post_heartbeat(set(), force=True)
+        return STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+
+    def _w1pct(beat):
+        return (beat.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct")
+
+    def _w1prof(beat):
+        return beat.get("runtime_profile") if "runtime_profile.v1" in beat.get("capabilities", []) else None
+
+    _w1run("i1")
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "source": "statusline", "account": "c0c0c0c0c0c0", "utilization_5h": 0.9, "limit_state": "allowed",
+        "accounts": {"abababababab": {"source": "statusline", "utilization_5h": 0.17, "limit_state": "allowed"},
+                     "cdcdcdcdcdcd": {"source": "statusline", "utilization_5h": 0.172, "limit_state": "allowed"}}}))
+    _own_folder = _w1rtc._sutando_worker_has_own_folder
+    _w1rtc._sutando_worker_has_own_folder = lambda w: True
+    with _wmock.patch.object(_wclh, "launch_identity", return_value=("opus", "c0c0c0c0c0c0")), \
+            _wmock.patch("claude_account.core_account", return_value="c0c0c0c0c0c0"):
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}) and "quota_status.v1" not in _hbw.get("capabilities", []),
+              "an own-folder worker whose launch account is unrecorded sends no quota block and no capability")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i0")
+        _hbw = _w1beat()
+        check("quota" not in (_hbw.get("health") or {}),
+              "a launch record written for the worker's previous run never speaks for its current one")
+        _wclh.record_launch_account(rtc.WS, "abababababab", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i1")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "an own-folder worker's lane sends its own launch account's quota, with quota_status.v1")
+        _w1run("i2")
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2")
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 17.2,
+              "a new run on another account replaces the held block at once, however close its numbers")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: False
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir())
+        _hbw = _w1beat()
+        check(_w1pct(_hbw) == 90.0 and "quota_status.v1" in _hbw.get("capabilities", []),
+              "a worker on the core's Claude folder sends the core's quota, its own account unread")
+        check(_w1prof(_hbw) is None and "runtime_profile" not in _hbw,
+              "a run whose launch record names no model sends no runtime_profile and no capability")
+        _wclh.record_launch_account(rtc.WS, None, seat="sutando-worker-w1", config_dir=_wclh.launch_config_dir(),
+                                    run="i2", model="claude-sonnet-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-sonnet-5" and _w1p.get("shared_with_core") is True
+              and _w1p.get("switch_options") == [] and _w1p.get("workers") == [],
+              "a shared-folder worker's lane sends its launched model as runtime_profile, marked shared with the core")
+        _w1rtc._sutando_worker_has_own_folder = lambda w: True
+        _wclh.record_launch_account(rtc.WS, "cdcdcdcdcdcd", seat="sutando-worker-w1", config_dir="cfg",
+                                    run="i2", model="claude-haiku-5")
+        _hbw = _w1beat()
+        _w1p = _w1prof(_hbw) or {}
+        check(_w1p.get("model", {}).get("id") == "claude-haiku-5" and _w1p.get("shared_with_core") is False,
+              "an own-folder worker's profile is its own launched model, marked not shared")
+    _lane_worker = _conn.lane_worker
+    try:
+        _conn.lane_worker = lambda inst, ws=None: None
+        check(_w1rtc._sutando_runtime_profile_reader() is None, "a lane of an unknown pool worker reads no profile")
+        def _lane_boom(inst, ws=None):
+            raise OSError("connections unreadable")
+        _conn.lane_worker = _lane_boom
+        check(_w1rtc._sutando_runtime_profile_reader() is None,
+              "an unreadable connection record turns the worker's profile off, never the lane")
+    finally:
+        _conn.lane_worker = _lane_worker
+    _w1rtc._sutando_worker_has_own_folder = _own_folder
+    _cfg = Path(tmp, "claude-core")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=str(_cfg)):
+        check(_own_folder("w1") is False, "the pool gave the worker no Claude folder of its own")
+        (Path(tmp, "claude-core-workers") / "w1").mkdir(parents=True)
+        check(_own_folder("w1") is True, "the pool gave the worker a Claude folder of its own")
+    with _wmock.patch.object(_wclh, "launch_config_dir", return_value=None):
+        check(_own_folder("w1") is None, "without the core's folder, whether a worker has its own is unknown")
+    (rtc.WS / "state" / "quota-state.json").unlink()
+    shutil.rmtree(_w1dir)
+    (rtc.WS / "state" / "core-launch-account.sutando-worker-w1.json").unlink()
+    # A proxy record speaks for the core only with the core's own acct_ label (none while unread).
+    import core_limit_hold as _clh
+    import quota_availability as _qa
+    _qlabel = _qa.account_label(_clh.launch_identity(rtc.WS)[1])
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "utilization_5h": 0.42, "resets_at_5h": "2026-11-20T16:00:00.000Z", "limit_state": "allowed",
+        "last_checked": "2026-11-20T12:00:00.000Z", "accounts": {"acct-x": {}},
+        **({"account": _qlabel} if _qlabel else {})}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbq.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct") == 42.0
+          and "quota_status.v1" in hbq.get("capabilities", [])
+          and "account" not in hbq["health"]["quota"],
+          "the adapter's reader puts the core's quota on the heartbeat as health.quota, no account")
+    from unittest import mock as _smock
+    with _smock.patch.object(_clh, "between_accounts", return_value=True):
+        STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0; rtc._last_core_health = None
+        rtc._post_heartbeat(set(), force=True)
+        hbs = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbs.get("health") or {}).get("quota_state") == {"v": 1, "state": "unconfirmed", "reason": "account_changed"}
+          and "quota" not in (hbs.get("health") or {}) and "quota_state.v1" in hbs.get("capabilities", [])
+          and "quota_status.v1" not in hbs.get("capabilities", []),
+          "between two accounts the heartbeat says why there is no quota block, and sends no block")
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0; rtc._last_core_health = None
+    # The model-scoped weekly lanes ride by default; QUOTA_SCOPED_WEEKLY_PUBLISH=false keeps them off the beat.
+    import datetime as _qdt
+    _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "utilization_5h": 0.55, "resets_at_5h": _qiso(3600), "limit_state": "allowed",
+        "last_checked": _qiso(0), **({"account": _qlabel} if _qlabel else {}),
+        "usage_report": {"weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": _qiso(86400)}],
+                         "read_at": _qiso(0), "stale_after_s": 1800}}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check([r.get("model") for r in (hbq.get("health") or {}).get("quota", {}).get("weekly_scoped", [])] == ["Opus"],
+          "by default the heartbeat's health.quota carries the model-scoped weekly lanes")
+    os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"] = "false"
+    try:
+        _sspec = importlib.util.spec_from_file_location("rtc_quota_unscoped", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _srtc = importlib.util.module_from_spec(_sspec)
+        _sspec.loader.exec_module(_srtc)
+    finally:
+        del os.environ["QUOTA_SCOPED_WEEKLY_PUBLISH"]
+    STATE["heartbeats"].clear(); _srtc._last_heartbeat_at = 0.0
+    _srtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbq.get("health") or {}).get("quota", {}).get("five_hour", {}).get("used_pct") == 55.0
+          and "weekly_scoped" not in hbq["health"]["quota"],
+          "QUOTA_SCOPED_WEEKLY_PUBLISH=false: the heartbeat's health.quota has the windows and no lanes")
+    (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
+        "utilization_5h": 0.42, "limit_state": "allowed", "account": "acct_0f0f0f"}))
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
+    rtc._post_heartbeat(set(), force=True)
+    hbq = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check(_qlabel != "acct_0f0f0f" and "quota" not in (hbq.get("health") or {}),
+          "a proxy record labeled with another login puts no health.quota on the heartbeat")
+    (rtc.WS / "state" / "quota-state.json").unlink()
+    os.environ["QUOTA_STATUS_PUBLISH"] = "false"
+    try:
+        _qspec = importlib.util.spec_from_file_location("rtc_quota_off", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+        _qrtc = importlib.util.module_from_spec(_qspec)
+        _qspec.loader.exec_module(_qrtc)
+    finally:
+        del os.environ["QUOTA_STATUS_PUBLISH"]
+    check(_qrtc._QUOTA_STATUS_READER is None and _qrtc._QUOTA_STATE_READER is None,
+          "QUOTA_STATUS_PUBLISH=false: no quota reader, and none of why there is no block")
+    _saved_qs = sys.modules.get("quota_status")
+    sys.modules["quota_status"] = None  # the next import raises ImportError
+    import io as _qio
+    from contextlib import redirect_stderr as _qredirect
+    _qerr = _qio.StringIO()
+    try:
+        with _qredirect(_qerr):
+            _bspec = importlib.util.spec_from_file_location("rtc_quota_broken", Path(__file__).resolve().parent / "remote-gateway-bridge.py")
+            _brtc = importlib.util.module_from_spec(_bspec)
+            _bspec.loader.exec_module(_brtc)
+    finally:
+        if _saved_qs is None:
+            sys.modules.pop("quota_status", None)
+        else:
+            sys.modules["quota_status"] = _saved_qs
+    check(_brtc._QUOTA_STATUS_READER is None and _brtc._QUOTA_STATE_READER is None
+          and callable(getattr(_brtc, "_post_heartbeat", None))
+          and _qerr.getvalue().count("quota status off: ModuleNotFoundError") == 1,
+          "a broken quota module: the bridge still loads, logs once, and sends no quota block")
+    _brtc._last_heartbeat_at = 0.0
+    STATE["heartbeats"].clear()
+    _brtc._post_heartbeat(set(), force=True)
+    _hbb = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check(bool(STATE["heartbeats"]) and "quota" not in (_hbb.get("health") or {}),
+          "a broken quota module: the heartbeat still goes out, without health.quota")
 
     # SECURITY / robustness: core-status.json is written by another process and
     # may be malformed. _read_core_status runs in the main loop BEFORE the poll,
@@ -1020,12 +1286,13 @@ def main() -> int:
         "id: task-TREDIR\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
@@ -1107,7 +1374,7 @@ def main() -> int:
           "an accepted-then-dead-lettered result is never logged delivered, "
           "and the broker's reason is surfaced")
     check((rtc.RESULTS_DIR / "task-DEAD1.txt").exists()
-          and not list(rtc.ARCHIVE_RESULTS_DIR.glob("task-DEAD1*")),
+          and not list(rtc.ARCHIVE_RESULTS_DIR.rglob("task-DEAD1*")),
           "...nor archived as a success: the result file stays for retry")
     # The outbox retries on its schedule until its deadline: step the clock to each retry.
     _bk = rtc._delivery_core().backend
@@ -1122,7 +1389,7 @@ def main() -> int:
     _bk.clock = time.time
     _quar = list(rtc.UNDELIVERABLE_RESULTS_DIR.glob("task-DEAD1*"))
     check(bool(_quar) and not (rtc.RESULTS_DIR / "task-DEAD1.txt").exists()
-          and not list(rtc.ARCHIVE_RESULTS_DIR.glob("task-DEAD1*")),
+          and not list(rtc.ARCHIVE_RESULTS_DIR.rglob("task-DEAD1*")),
           "at the outbox ceiling it is quarantined to undelivered/, not archived")
     del STATE["results"][_before:]
     for _q in _quar:
@@ -1147,7 +1414,7 @@ def main() -> int:
     STATE["delivery"] = {"status": "delivered", "terminal": True}
     STATE["results"].pop()
     (rtc.TASKS_DIR / "task-OLDB1.txt").unlink(missing_ok=True)
-    for _a in rtc.ARCHIVE_RESULTS_DIR.glob("task-OLDB1*"):
+    for _a in rtc.ARCHIVE_RESULTS_DIR.rglob("task-OLDB1*"):
         _a.unlink(missing_ok=True)
     # Destined filenames outrank the gate's activity/grace logic entirely.
     check(rtc._ag2space_proactive_claim_gate(
@@ -1176,12 +1443,13 @@ def main() -> int:
         "id: task-TREDIR2\naccess_tier: team\ntask: fixture\n")
     (rtc.RESULTS_DIR / "task-TREDIR2.txt").write_text(
         "[channel: 12345678901234567] exfil attempt\n")
-    _real_route_withheld_review = rtc._route_withheld_review
+    _real_route_withheld_review, _real_gateway_owner = rtc._route_withheld_review, rtc._gateway_owner
     rtc._route_withheld_review = lambda _path: True
+    rtc._gateway_owner = lambda timeout=None: "@owner:example"
     try:
         rtc._post_ready_results({"task-TREDIR2"})
     finally:
-        rtc._route_withheld_review = _real_route_withheld_review
+        rtc._route_withheld_review, rtc._gateway_owner = _real_route_withheld_review, _real_gateway_owner
     _posted = STATE["results"][_before:]
     check(bool(_posted) and "[channel:" not in (_posted[0].get("body") or ""),
           "team redirect marker still withheld (canned body, no redirect)")
@@ -1214,7 +1482,7 @@ def main() -> int:
         rtc._log = _real_log
     _posted = STATE["results"][_before:]
     _body = (_posted[0].get("body") or "") if _posted else ""
-    check(bool(_posted) and _dr.MALFORMED_TEMPLATE in _body,
+    check(bool(_posted) and _dr.NO_ANSWER_FOUND in _body,
           "malformed dedup holder REPORTS via the shared plan, not a silent close")
     check(_body.strip() != "[no-send]",
           "malformed holder is not retired as an ordinary skip")
@@ -1353,6 +1621,10 @@ def main() -> int:
     check("task-MOCK2" not in rtc._load_inflight(), "delivered task removed from persisted inflight")
 
     # 3.5 proactive drain (REMOTE_PROACTIVE_ROOM)
+    # Every send to the owner DM re-reads its members, which needs this agent and its owner.
+    _harness_identity, _real_identity = (lambda: "@agent-t:example.org"), rtc._reenroll_identity
+    _harness_row = [{"id": "@agent-t:example.org", "owner": "@owner:example.org"}]
+    rtc._reenroll_identity, STATE["agents"] = _harness_identity, _harness_row
     # The sutando loader wires the ag2space claim gate (proactive_routing
     # policy). Seed owner-activity = ag2space — the normal desktop condition —
     # so the delivery-mechanics tests below claim immediately; the gate's own
@@ -1397,8 +1669,8 @@ def main() -> int:
     # Once it holds the lease the unsuffixed bridge asks whether it keeps the proactive room.
     check(rtc.PROACTIVE_ROOM_KEEP is rtc._legacy_keeps_proactive_room, "the unsuffixed bridge asks whether it keeps the room")
     _main_src = (SRC_DIR.parent / "packages" / "ag2-sparrow" / "ag2_sparrow" / "remote_gateway_bridge.py").read_text()
-    _main_src = _main_src[_main_src.index("def main() -> None:"):]
-    check(_main_src.index("_acquire_singleton()") < _main_src.index("_start_lock_heartbeat()")
+    _main_src = _main_src[re.search(r"^def main\(", _main_src, re.M).start():]
+    check(_main_src.index("_take_locks()") < _main_src.index("_start_lock_heartbeat()")
           < _main_src.index("_settle_proactive_room()"), "the room is settled right after the lease heartbeats")
     _saved_room = (rtc.PROACTIVE_ROOM, rtc.PROACTIVE_ROOM_KEEP)
     for _keep, _want, _label in ((lambda: True, "!r:example.org", "kept while no named row is primary"),
@@ -1425,15 +1697,18 @@ def main() -> int:
           == {"op": "message", "room_id": "!owner:example.org", "body": "nudge one"}
           and str(_first.get("dedupe_key", "")).startswith("proactive-t1~")
           and not (rtc.RESULTS_DIR / "proactive-t1.txt").exists()
-          and any(x.name.startswith("proactive-t1-") for x in rtc.ARCHIVE_RESULTS_DIR.iterdir()),
+          and any(rtc.ARCHIVE_RESULTS_DIR.glob("*/proactive-t1-*")),
           "proactive file delivered via /v1/room and archived")
-    # A definite refusal (429) → claim restored to .txt; the outbox retries it once its
+    # A definite refusal → claim restored to .txt; the outbox retries it once its
     # backoff is due, and nothing is archived meanwhile.
     _lane = rtc._delivery_core("proactive").backend
     (rtc.RESULTS_DIR / "proactive-t2.txt").write_text("nudge two")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     check((rtc.RESULTS_DIR / "proactive-t2.txt").exists()
           and len(STATE["room_posts"]) == 1,
           "a refused proactive POST restores the file for retry")
@@ -1453,7 +1728,7 @@ def main() -> int:
         rtc._post_proactive()
         check(not (rtc.RESULTS_DIR / f"{_stem}.txt").exists()
               and any(x.name.startswith(_stem) for x in rtc.UNDELIVERABLE_RESULTS_DIR.glob("*.txt"))
-              and not any(x.name.startswith(_stem) for x in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt"))
+              and not any(x.name.startswith(_stem) for x in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt"))
               and len(STATE["room_posts"]) == _n,
               f"{_flag}: an unconfirmed send is parked, not resent and not archived")
 
@@ -1623,7 +1898,7 @@ def main() -> int:
     check(len(STATE["room_posts"]) == posts_b4_skip
           and not (rtc.RESULTS_DIR / "proactive-t10.txt").exists()
           and any(p.name.startswith("proactive-t10")
-                  for p in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt")),
+                  for p in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt")),
           "[no-send] proactive nudge is archived silently, never posted")
 
     # Durable delivery receipts (the log line naming the room rotates; the
@@ -1651,9 +1926,12 @@ def main() -> int:
     # A failed POST must record NOTHING — a receipt is proof of delivery,
     # never of an attempt.
     (rtc.RESULTS_DIR / "proactive-r3.txt").write_text("failing nudge\n")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     _it3 = _receipt("proactive-r3")
     check(_it3.get("status") != "DELIVERED" and "destination" not in _it3
           and "provider_ref" not in _it3,
@@ -1673,7 +1951,7 @@ def main() -> int:
           "the successful retry records the receipt")
 
     # 3.5b the owner DM comes from the gateway; the pin is never an owner-private destination (owner 2026-09-07)
-    _real_identity, _real_state = rtc._reenroll_identity, rtc._STATE
+    _real_state = rtc._STATE
     rtc._reenroll_identity = lambda: "@agent-t:example.org"  # the row match, not an env var the CI box lacks
     rtc._STATE = Path(tempfile.mkdtemp(prefix="rtc-routing-"))  # the persisted reading lands here, never live state
     rtc._ROUTING.update(owner_dm="", next=0.0, loaded=True)
@@ -1685,7 +1963,8 @@ def main() -> int:
     _rec = json.loads(rtc._routing_file().read_text())
     check(_rec == {"identity": "@agent-t:example.org", "gateway": rtc._redact_url(rtc.URL),
                    "binding": rtc.gateway_instance.binding_digest("@agent-t:example.org", rtc.URL),
-                   "owner_dm": "!dm:example.org", "private": True} and len(_rec["binding"]) == 64,
+                   "owner_dm": "!dm:example.org", "owner": "@owner:example.org", "private": True}
+          and len(_rec["binding"]) == 64,
           "the reading is persisted under the state dir, bound to this identity and this gateway")
     _real_replace = rtc.os.replace; _faults = []
     def _fail_routing_once(src, dst):
@@ -1759,6 +2038,8 @@ def main() -> int:
     rtc._reenroll_identity = lambda: "@agent-t:example.org"
     rtc._ROUTING["next"] = 0.0
     check(rtc.proactive_room() == "!dm:example.org", "back under the bound identity, the persisted reading returns")
+    # The sends below need the owner read at each send: the registry has this agent's row again.
+    STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
     check(rtc.GATEWAY_INSTANCE == "" and bool(rtc.PROACTIVE_ROOM), "precondition: the harness bridge is the primary, pin set")
     _inst = rtc.GATEWAY_INSTANCE; rtc.GATEWAY_INSTANCE = "dev"  # a named secondary: pin set AND a DM reading present
     n_posts = len(STATE["room_posts"]); (rtc.RESULTS_DIR / "proactive-t1f.txt").write_text("the primary's nudge\n")
@@ -1767,6 +2048,16 @@ def main() -> int:
           "a named secondary never consumes an unaddressed nudge, whatever room the pin or the registry names")
     (rtc.RESULTS_DIR / "proactive-t1f.txt").unlink(); rtc.GATEWAY_INSTANCE = _inst
     check(rtc.OWNS_UNADDRESSED is rtc._owns_unaddressed, "the host answers which bridge is the primary")
+    check(rtc.TASK_STATUS is rtc._ag2space_task_status, "the host supplies each task's published status")
+    import json as _json
+    _sidecar = rtc.WS / "state" / "agent-activity.phase.jsonl"
+    _sidecar.parent.mkdir(parents=True, exist_ok=True)
+    _sidecar.write_text(_json.dumps({"task_id": "task-status-probe", "seq": "s1", "step": "Run the suite",
+                                     "phase": "Running tests", "phase_source": "rules", "at": time.time()}) + "\n")
+    _st = rtc._ag2space_task_status("task-status-probe")
+    check(isinstance(_st, dict) and _st.get("phase") == "Running tests" and _st.get("summary") == "Running tests",
+          f"the host's status is the Basic fields only, never the step text ({_st})")
+    _sidecar.unlink()
     import connections as _conn
     _saved_conn = (_conn.unaddressed_owner, _conn.owns_unaddressed, rtc._log)
     _handoff_logs: list = []
@@ -1790,6 +2081,28 @@ def main() -> int:
     check(len(STATE["room_posts"]) == n_posts + 1 and STATE["room_posts"][-1]["room_id"] == "!dm:example.org"
           and not (rtc.RESULTS_DIR / "proactive-t1h.txt").exists(),
           "a named lane the record made primary delivers an unaddressed nudge to its owner DM")
+    _coexist_nudge = rtc.RESULTS_DIR / "proactive-coexist-nudge.txt"
+    _coexist_nudge.write_text("existing nudge remains\n")
+    _sidecar.write_text(_json.dumps({"task_id": "task-wedge-coexist", "seq": "s2", "step": "Run the suite",
+                                     "phase": "Running tests", "phase_source": "rules", "at": time.time() - 3600}) + "\n")
+    _wedge_status = rtc._ag2space_task_status("task-wedge-coexist")
+    check(_wedge_status.get("waiting", {}).get("kind") == "activity-silent"
+          and _coexist_nudge.read_text() == "existing nudge remains\n",
+          "a real silence notice leaves an already queued nudge unchanged")
+    n_posts = len(STATE["room_posts"])
+    rtc._post_proactive()
+    _coexist_posts = STATE["room_posts"][n_posts:]
+    check(len(_coexist_posts) == 2 and {post["body"].strip() for post in _coexist_posts} == {
+              "existing nudge remains",
+              "Task task-wedge-coexist: No recent task activity. Check the running tool or runtime."}
+          and all(post["room_id"] == "!dm:example.org" for post in _coexist_posts)
+          and not _coexist_nudge.exists(),
+          "an existing nudge and a real wedge notice both reach the owner DM once")
+    rtc._ag2space_task_status("task-wedge-coexist")
+    rtc._post_proactive()
+    check(len(STATE["room_posts"]) == n_posts + 2,
+          "another detector and delivery pass duplicates neither the wedge notice nor the nudge")
+    _sidecar.unlink()
     rtc.GATEWAY_INSTANCE, rtc.OWNS_UNADDRESSED = _inst, lambda: False  # the unsuffixed bridge once a lane is primary
     n_posts = len(STATE["room_posts"]); (rtc.RESULTS_DIR / "proactive-t1i.txt").write_text("not the legacy's\n")
     rtc._post_proactive()
@@ -1801,7 +2114,11 @@ def main() -> int:
     _real_resolve, _asked = rtc.resolve_destination, []
     rtc.resolve_destination = lambda audience, **kw: _asked.append(audience) or ""
     rtc.OWNS_UNADDRESSED = lambda: False
-    check(rtc._project_hitl() == 0 and not _asked, "a bridge that is not the primary projects no cards")
+    _claim, rtc.CARD_CLAIM = rtc.CARD_CLAIM, None
+    check(rtc._project_hitl() == 0 and not _asked, "without a card claim, a bridge that is not the primary projects no cards")
+    rtc.CARD_CLAIM = _claim
+    check(rtc._project_hitl() == 0, "a core lane that is not the primary claims none of the core's cards")
+    _asked.clear()
     rtc.GATEWAY_INSTANCE, rtc.OWNS_UNADDRESSED = "dev", lambda: True
     check(rtc._project_hitl() == 0 and _asked == [rtc.OWNER_PRIVATE], "a named primary looks for the owner DM to project cards")
     rtc.resolve_destination, rtc.GATEWAY_INSTANCE, rtc.OWNS_UNADDRESSED = _real_resolve, _inst, _saved_owns
@@ -1827,9 +2144,9 @@ def main() -> int:
     check(len(_calls) == 2 and len(STATE["room_posts"]) == n_posts and (rtc.RESULTS_DIR / "proactive-t1g.txt").exists(),
           "a secondary hands back a file whose target vanished after the claim, whatever DM it has read")
     rtc._proactive_route = _real_route; rtc.GATEWAY_INSTANCE = _inst; (rtc.RESULTS_DIR / "proactive-t1g.txt").unlink()
-    STATE["agents"] = None  # teardown: the sections below run on the harness reading, no gateway lookups
+    STATE["agents"] = _harness_row  # teardown: the sections below run on the harness reading, no routing lookups
     rtc._ROUTING.update(owner_dm="!owner:example.org", persisted="", identity="", gateway="", next=time.time() + 3600, loaded=True)
-    rtc._reenroll_identity, rtc._STATE = _real_identity, _real_state
+    rtc._reenroll_identity, rtc._STATE = _harness_identity, _real_state
     # 3.6 cross-bridge claim gate (proactive_routing wired by the loader).
     # Hermetic: the gate asks claude_home_path() whether the routed bridge is
     # configured, so an ambient ~/.claude would decide these cases from the
@@ -2006,7 +2323,7 @@ def main() -> int:
     check(len(STATE["room_posts"]) - _posts_before == 1
           and not bare_ok.exists()
           and any(x.name.startswith("proactive-t15") for x in _undeliv.iterdir())
-          and not any(p.name.startswith("proactive-t15") for p in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt")),
+          and not any(p.name.startswith("proactive-t15") for p in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt")),
           "a bare {ok:true} is posted once, parked to undeliverable/, never archived")
     # A later send is unaffected by the parked one.
     (rtc.RESULTS_DIR / "proactive-t2d.txt").write_text("nudge 2d")
@@ -2048,6 +2365,7 @@ def main() -> int:
     check(STATE["room_posts"][-1]["body"] == "orphan nudge",
           "recovered orphan delivers on next drain")
     rtc.PROACTIVE_ROOM = ""
+    rtc._reenroll_identity, STATE["agents"] = _real_identity, None
 
     # 4. auth header was sent on every call
     check(all(a == "Bearer testtoken" for a in STATE["auth_seen"] if a is not None)
@@ -2191,10 +2509,9 @@ def main() -> int:
     # mutated) while rotation silently stopped reaching that consumer — a
     # bridge that keeps 401ing after rotation, the exact symptom this PR
     # removes. Identity is the contract; assert it with `is`, constructed the
-    # way the bridge wires them (remote_gateway_bridge.py EventChannel/
-    # CardPoster call sites pass _AUTH_HEADERS itself).
+    # way the bridge wires it (its EventChannel call site passes _AUTH_HEADERS
+    # itself). Every room post reads the token through _req.
     from ag2_sparrow.event_channel import EventChannel as _ECBoundary
-    from ag2_sparrow.human_action import CardPoster as _CPBoundary
 
     class _StubInbox:  # EventChannel.__init__ reads the durable cursor
         def durable_cursor(self):
@@ -2202,13 +2519,9 @@ def main() -> int:
     _bch = _ECBoundary(_StubInbox(), "https://gw", rtc._AUTH_HEADERS)
     check(_bch._headers is rtc._AUTH_HEADERS,
           "EventChannel holds _AUTH_HEADERS BY REFERENCE (is, not copy)")
-    _bcp = _CPBoundary(None, "https://gw", rtc._AUTH_HEADERS, "!room:x")
-    check(_bcp._headers is rtc._AUTH_HEADERS,
-          "CardPoster holds _AUTH_HEADERS BY REFERENCE (is, not copy)")
     rtc._AUTH_HEADERS["Authorization"] = "Bearer boundary-rotated"
-    check(dict(_bch._headers)["Authorization"] == "Bearer boundary-rotated"
-          and {**_bcp._headers}["Authorization"] == "Bearer boundary-rotated",
-          "rotation reaches both consumers' per-request copies")
+    check(dict(_bch._headers)["Authorization"] == "Bearer boundary-rotated",
+          "rotation reaches the consumer's per-request copy")
     rtc._AUTH_HEADERS["Authorization"] = "Bearer testtoken"
 
     # 5b. DESKTOP recovery-arming regression (#2323): in the desktop-spawned case
@@ -2254,7 +2567,7 @@ def main() -> int:
     real_download = rtc._download_bytes
     rtc._download_bytes = lambda url, headers, cap: (fetched.append((url, dict(headers))) or b"PNGBYTES")
     body = rtc._maybe_fetch_media(
-        f"[{rtc.MEDIA_MARKER_TAG}: {os.environ['REMOTE_TASK_URL']}/media/abc "
+        f"[{rtc.MEDIA_MARKER_TAG}: {os.environ['REMOTE_TASK_URL']}/v1/media/s.space/abc "
         "mime=image/png name=shot.png kind=m.image] look at this")
     check("[Photo attached: " in body and body.endswith("look at this"),
           "media marker rewritten to local Photo-attached path")
@@ -2275,7 +2588,7 @@ def main() -> int:
     # download failure → drop-in safe (marker untouched)
     rtc._download_bytes = lambda *a, **kw: (_ for _ in ()).throw(ValueError("boom"))
     body4 = rtc._maybe_fetch_media(
-        f"[{rtc.MEDIA_MARKER_TAG}: {os.environ['REMOTE_TASK_URL']}/media/dead name=d.bin]")
+        f"[{rtc.MEDIA_MARKER_TAG}: {os.environ['REMOTE_TASK_URL']}/v1/media/s.space/dead name=d.bin]")
     check(f"[{rtc.MEDIA_MARKER_TAG}:" in body4, "failed media fetch leaves marker untouched")
     rtc._download_bytes = real_download
 
@@ -2284,16 +2597,43 @@ def main() -> int:
     fetched.clear()
     rtc._download_bytes = lambda url, headers, cap: (fetched.append((url, dict(headers))) or b"X")
     gw = os.environ["REMOTE_TASK_URL"]  # http://127.0.0.1:<port>
-    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1.evil.example/media/p name=a.bin]")
-    check(bool(fetched) and "Authorization" not in fetched[-1][1],
-          "lookalike gateway host gets NO credentials")
+    out = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1.evil.example/v1/media/s.space/p name=a.bin]")
+    check(not fetched and f"[{rtc.MEDIA_MARKER_TAG}:" in out, "lookalike gateway host is never fetched")
+    # Only the gateway or homeserver origin is fetched: loopback, metadata, LAN and public hosts are not.
+    for off in ("http://127.0.0.1:8080/admin", "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.5/media/p", "http://192.168.1.1/p", "http://[::1]/p", "https://example.org/p.png",
+                "http://0.0.0.0/p", "http://224.0.0.1/p"):
+        refs = []
+        out = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {off} mime=text/plain name=a.txt]", refs)
+        check(not fetched and not refs and f"[{rtc.MEDIA_MARKER_TAG}:" in out,
+              f"off-origin media URL never fetched or attached: {off}")
     rtc.URL = "http://127.0.0.1:9/relay"
-    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay-evil/p name=a.bin]")
-    check("Authorization" not in fetched[-1][1],
-          "gateway base-path boundary enforced (/relay-evil gets no bearer)")
-    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay/media/p name=a.bin]")
+    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay-evil/v1/media/s.space/p name=a.bin]")
+    check(not fetched, "gateway base-path boundary enforced (/relay-evil is never fetched)")
+    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay/v1/media/s.space/p name=a.bin]")
     check(fetched[-1][1].get("Authorization") == "Bearer testtoken",
           "true gateway-hosted path still gets the gateway bearer")
+    n_ok = len(fetched)
+    # Only the gateway's media route is fetched with its bearer: every other gateway path, a dot segment
+    # (raw, percent- or double-encoded), an encoded slash, userinfo, a fragment or another query key is not.
+    for off in ("/v1/tasks", "/v1/agents", "/v1/media/../tasks", "/v1/media/s.space/../../v1/tasks",
+                "/v1/media/%2e%2e/tasks", "/v1/media/%252e%252e/tasks", "/v1/media/s.space/a%2fb",
+                "/v1/media/s.space/a%5cb", "/v1/media/./s.space/id", "/v1/media/s.space/id/extra",
+                "/v1/media/s.space/id?room_id=!r:s&sig=x", "/v1/media/s.space/id?room_id=a&room_id=b",
+                "/v1/media/s.space/id#frag", "/v1/media/S PACE/id", "/v1/media/s.space/id?room_id",
+                "/v1/media/s.space/id?room_id=", "/v1/media/s.space/a\\b", "/v1/media/s.space/i\x7fd"):
+        refs = []
+        out = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay{off} name=a.bin]", refs)
+        check(len(fetched) == n_ok and not refs and f"[{rtc.MEDIA_MARKER_TAG}:" in out,
+              f"gateway path off the media route never fetched: {off}")
+    for off in ("http://user@127.0.0.1:9/relay/v1/media/s.space/id", "http://127.0.0.1:10/relay/v1/media/s.space/id",
+                "https://127.0.0.1:9/relay/v1/media/s.space/id"):
+        rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {off} name=a.bin]")
+        check(len(fetched) == n_ok, f"userinfo, another port or scheme never fetched: {off}")
+    rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: http://127.0.0.1:9/relay/v1/media/s.space/id?room_id=%21r%3As.space "
+                           "name=a.bin]")
+    check(len(fetched) == n_ok + 1 and fetched[-1][1].get("Authorization") == "Bearer testtoken",
+          "the gateway media route with its room_id is fetched with the bearer")
     rtc.URL = gw
     rtc.HS_MEDIA_TOKEN = "syt_hs"
     rtc.HS_MEDIA_ORIGIN = "https://hs.good.example"
@@ -2309,6 +2649,20 @@ def main() -> int:
           and fetched[-1][1].get("Authorization") == "Bearer syt_hs"
           and "[File attached: " in b,
           "matrix happy path: MSC3916 upgrade + HS bearer on the exact origin")
+    for ok_path in ("/_matrix/client/v1/media/download/hs/id", "/_matrix/client/v1/media/thumbnail/hs/id?width=32&height=32",
+                    "/_matrix/media/r0/download/hs/id"):
+        n = len(fetched)
+        rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: https://hs.good.example{ok_path} name=ok.png]")
+        check(len(fetched) == n + 1 and fetched[-1][1].get("Authorization") == "Bearer syt_hs",
+              f"homeserver media path fetched with the HS bearer: {ok_path}")
+    n = len(fetched)
+    for off in ("/_matrix/client/v3/sync", "/_matrix/client/v3/rooms/x/messages", "/_matrix/client/v1/media/config",
+                "/_matrix/media/v3/thumbnail/hs/id", "/_matrix/client/v1/media/download/hs/../id",
+                "/_matrix/client/v1/media/download/hs/%2e%2e", "/_matrix/client/v1/media/download/hs/id?access_token=x",
+                "/_matrix/client/v1/media/thumbnail/hs/id?width=1&from=x", "/other/path"):
+        b = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: https://hs.good.example{off} name=a.bin]")
+        check(len(fetched) == n and f"[{rtc.MEDIA_MARKER_TAG}:" in b,
+              f"homeserver path off the media routes never fetched: {off}")
     rtc.HS_MEDIA_TOKEN = ""
     rtc.HS_MEDIA_ORIGIN = ""
     rtc._download_bytes = real_download
@@ -2334,12 +2688,71 @@ def main() -> int:
         check(False, "authed fetch raises on a real 302")
     except Exception:
         check(True, "authed fetch raises on a real 302")
+    import http.server as _hs
+    import threading as _th
+
+    class _Bounce(_hs.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok":
+                self.send_response(200); self.send_header("Content-Length", "2")
+                self.end_headers(); self.wfile.write(b"OK"); return
+            if self.path in ("/short", "/full", "/identity"):
+                self.send_response(200); self.send_header("Content-Length", "18000")
+                if self.path == "/identity":
+                    self.send_header("Transfer-Encoding", "identity")
+                self.end_headers()
+                self.wfile.write(b"x" * (18000 if self.path == "/full" else 8192)); return
+            self.send_response(302); self.send_header("Location", "/ok"); self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    _srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _Bounce)
+    _th.Thread(target=_srv.serve_forever, daemon=True).start()
+    _base = "http://127.0.0.1:%d" % _srv.server_address[1]
+    check(rtc._download_bytes(_base + "/ok", {"User-Agent": "t"}, 100) == b"OK", "the bounce server serves /ok")
+    try:
+        rtc._download_bytes(_base + "/bounce", {"User-Agent": "t"}, 100)
+        check(False, "a fetch with no credentials does not follow a 302 either")
+    except Exception:
+        check(True, "a fetch with no credentials does not follow a 302 either")
+    # 6c-2. a body cut short of its Content-Length is a failed fetch, not a smaller file
+    def _fetch_outcome(path, cap):
+        try:
+            return "returned %d bytes" % len(rtc._download_bytes(_base + path, {"User-Agent": "t"}, cap))
+        except ValueError as e:
+            return "raised: %s" % e
+    _cut = _fetch_outcome("/short", 100000)
+    check("raised" in _cut and "8192 of 18000" in _cut, f"a body shorter than its Content-Length raises ({_cut})")
+    _ident = _fetch_outcome("/identity", 100000)
+    check("raised" in _ident and "8192 of 18000" in _ident,
+          f"a short body under a non-chunked Transfer-Encoding raises too ({_ident})")
+    check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
+          "a body as long as its Content-Length is returned whole")
+    _over = _fetch_outcome("/full", 100)
+    check("raised" in _over and "cap" in _over, f"an over-cap body still fails on the cap ({_over})")
+    # 6c-3. the same holds on a one-pass bridge, whose download runs against the pass's deadline
+    rtc._PASS.update(media_deadline=time.monotonic() + 20)
+    try:
+        try:
+            _cut_by = "returned %d bytes" % len(rtc._download_bytes(_base + "/short", {"User-Agent": "t"}, 100000))
+        except Exception as e:
+            _cut_by = "raised: %s" % type(e).__name__
+        check(_cut_by == "raised: IncompleteRead",
+              f"under a pass deadline a body shorter than its Content-Length raises ({_cut_by})")
+        check(_fetch_outcome("/full", 100000) == "returned 18000 bytes",
+              "under a pass deadline a body as long as its Content-Length is returned whole")
+        _over_by = _fetch_outcome("/full", 100)
+        check("raised" in _over_by and "cap" in _over_by,
+              f"under a pass deadline an over-cap body still fails on the cap ({_over_by})")
+    finally:
+        rtc._PASS.update(media_deadline=None)
+    _srv.shutdown(); _srv.server_close()
     STATE["force_media_redirect"] = False
 
     # 6d. same-name saves in the same instant get distinct files (mkstemp)
     rtc._download_bytes = lambda url, headers, cap: b"A"
-    b1 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/m name=dup.bin]")
-    b2 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/m name=dup.bin]")
+    b1 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/v1/media/s.space/m name=dup.bin]")
+    b2 = rtc._maybe_fetch_media(f"[{rtc.MEDIA_MARKER_TAG}: {gw}/v1/media/s.space/m name=dup.bin]")
     p1 = re.search(r"\[File attached: ([^\]]+)\]", b1).group(1)
     p2 = re.search(r"\[File attached: ([^\]]+)\]", b2).group(1)
     check(p1 != p2 and Path(p1).exists() and Path(p2).exists(),
@@ -2484,7 +2897,8 @@ def main() -> int:
             stored=["MY_KEY"])
 
     def _fake_redact(text):
-        _vault_calls["redact"] += 1
+        # Counted for the vault command only: every other text field passes through the redactor too.
+        _vault_calls["redact"] += "vault set" in text
         return text.replace("hunter2", "[VAULT-SET-REDACTED]")
 
     # TASK's own access_tier field is the broker-attested wire value now (2-arg
@@ -2738,7 +3152,7 @@ def main() -> int:
     # bridge off (up to 60s) and flipped gateway-status.json to
     # `connected: false` while tasks were still arriving and results delivering.
     grace = rtc.POLL_TIMEOUT_GRACE_S
-    check(grace >= rtc.POLL_WAIT + 10,
+    check(grace >= rtc.POLL_READ_TIMEOUT_S,
           "poll-timeout: the grace covers at least one whole poll window")
     check(rtc._poll_timeout_is_empty(1000.0, 1000.0),
           "poll-timeout: a timeout right after a good poll reads as an empty poll")
@@ -2794,7 +3208,7 @@ def main() -> int:
         node for node in ast.walk(ast.parse(_loop))
         if isinstance(node, ast.Try)
         and isinstance(node.body[0], ast.Assign)
-        and '"GET", f"/v1/tasks?wait=' in ast.get_source_segment(_loop, node.body[0])
+        and '"GET", _poll_path(' in ast.get_source_segment(_loop, node.body[0])
     )
     _poll_call = ast.get_source_segment(_loop, _poll_try)
     check("_poll_timeout_is_empty" in _poll_call,

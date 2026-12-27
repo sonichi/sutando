@@ -4,7 +4,7 @@ Drive a fixed suite of spoken tests against a voice agent ("subject") from a co-
 
 **Design:** [docs/voice-agent-test-framework.md](../../docs/voice-agent-test-framework.md)
 
-> **v1 (macOS).** Real audio path: TTS via `gemini-tts` + `afplay`, mic capture via `sox` `rec` (CoreAudio), voice-onset via numpy RMS, STT + judge via Gemini (Sutando-standard, `GEMINI_API_KEY`). Manual trigger; reports to owner only. Each prober-side component is tested; the full closed loop needs the second laptop speaking.
+> **v1 (macOS).** Real audio path: TTS via `local-tts` (Kokoro, on-device) + `afplay`, mic capture via `sox` `rec` (CoreAudio), voice-onset via numpy RMS, STT + judge via Gemini (Sutando-standard, `GEMINI_API_KEY`). Manual trigger; reports to owner only. Each prober-side component is tested; the full closed loop needs the second laptop speaking.
 
 ## What runs end-to-end today
 

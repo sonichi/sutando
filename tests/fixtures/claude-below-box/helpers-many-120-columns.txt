@@ -1,0 +1,11 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mOpus 5.6 · 7d 5% · Fable 8% · me@example.com · me@example.com's Organization\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m17 background tasks\x1b[38;5;246m · ↓ to manage\x1b[39m
+
+  \x1b[1m⏺ main\x1b[0m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 2 shells · Rebase the branch · since Sunday 1:23 PM\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mCheck the tests                                                       \x1b[38;5;246m8h 41m 35s · ↓ 255.8k tokens\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mRead the docs                                                         \x1b[38;5;246m8h 41m 38s · ↓ 255.2k tokens\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 6 shells · Write the summary · since Sunday 1:23 PM\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · Compare two files · since 1:23 PM\x1b[39m
+  \x1b[38;5;246m↓ 2 more\x1b[39m
