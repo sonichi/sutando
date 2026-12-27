@@ -19,8 +19,8 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
 |---|---|
 | `card-kind: <kind>` | The question's kind. Plain kinds: `design-choice`, `who-reviews`, `wording`, `order-of-work`. |
 | `question-ref: <id>` | One id per question, the same on every card for it. |
-| `lead-asked: <time>` | When the lead was asked, with a zone: `2026-01-02T18:05:00Z`. |
-| `lead-card: <card id>` | The card the lead answered on; an answer counts for that card only. |
+| `lead-card: <card id>` | The lead's card for this question; an answer counts for that card only. |
+| `lead-asked: <time with zone>` | When the lead was asked. Used for the wait only, never as proof. |
 | `urgent: yes` | The lead gets the short wait, also at night. |
 | `tried-by: <link>` | Merge cards: the message in which someone else says what they tried. |
 | `Not tried: <reason>` | Merge cards: nothing could be tried. The owner reads this line. |
@@ -28,11 +28,11 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
 
 ## What happens
 
-- **A plain kind, no lead asked yet:** refused. Ask the lead in a DM or an owner-only room, never
-  a shared room, then send the card again with `question-ref:` and `lead-asked:`.
+- **A plain kind, no lead's card named:** refused. Ask the lead in a direct chat with the lead
+  only (nothing enforces where yet), then send the card again with `question-ref:` and `lead-card:`.
 - **The wait** (15 minutes; 5 when urgent) **is not over:** refused, with the minutes left. **Over:**
-  the card goes, and must say so. The hook can only refuse, so the check refuses once more with
-  the exact line to add ("The lead was asked at … and did not answer.").
+  the card goes, and must say so: the check refuses once more with the exact line to add. Until
+  the lead's card can be read that line is "Lead's card not checked.", never "did not answer".
 - **Night** (10 PM to 8 AM, the owner's zone): a plain question that is not urgent waits for 8 AM.
 - **A plain kind that names a pull request:** the target branch is looked up. Into `main`, not
   found, or named by a number alone: to the owner. So is any card when `CARD_CHECK_LEAD` is empty.
@@ -46,10 +46,10 @@ records anything, and a refusal exits 3 and prints what to do next. It ships off
 
 ## Still the sender's
 
-Whether a declared kind is true, and the time in `lead-asked:`, are the sender's word. The check
-reads no lead state and runs no timer: a waiting card goes up when its sender sends it again.
-Reading the lead's card and the linked try is not built, so a try is not verified yet: the card
-carries "Try not checked: <link>".
+Whether a declared kind is true is the sender's word. The check reads no lead state and runs no
+timer: a waiting card goes up when its sender sends it again. Reading the lead's card and the
+linked try is not built, so neither is verified yet and any link passes: keep the check off until
+both readers exist. Until then a merge card carries "Try not checked: <link>".
 
 ## Records
 

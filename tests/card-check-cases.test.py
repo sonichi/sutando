@@ -41,7 +41,9 @@ PR = "https://github.com/example-org/example-repo/pull/101"
 TRY = "https://chat.example/room/message/1"
 HEAD = "1a2b3c4d5e6f7a8b9c0d"
 DAY = datetime(2026, 3, 2, 18, 0, tzinfo=timezone.utc)
-ASKED = "question-ref: q1\nlead-asked: 2026-03-02T18:00:00Z"
+ASKED = "question-ref: q1\nlead-card: c1"
+AT = "2026-03-02T18:00:00Z"
+UNCHECKED = "Lead's card not checked."
 L2 = "The lead was asked at 6:00 PM UTC and did not answer."
 
 
@@ -50,6 +52,8 @@ class Stub(gate.Readers):
 
     def __init__(self, base="main", lead=None, tried=None):
         self.base, self.lead, self.tried, self.calls = base, lead, tried, []
+        if lead == "open":
+            self.lead = {"question_ref": "q1", "state": "open", "text": "", "asked_at": AT}
 
     def pr_info(self, repo, number):
         self.calls.append("pr_info")
@@ -116,6 +120,8 @@ class Cases(unittest.TestCase):
             d = self.held("M1", self.decide(f"card-kind: {kind}"))
             self.assertEqual((d.would_go, d.rule), ("lead", "R5"))
             self.assertIn(kind, d.text)
+            self.assertIn("in a direct chat with the lead only", d.text)
+            self.assertNotIn("lead-asked", d.text)
         rc, err = self.through_ask_owner("Which wording?", "--context", "card-kind: wording",
                                          CARD_CHECK="on", CARD_CHECK_LEAD="lead-agent")
         self.assertEqual(rc, 3, err)
@@ -165,10 +171,11 @@ class Cases(unittest.TestCase):
     def _no_lead_state_is_read(self):
         self.assertEqual({n for n in vars(gate.Readers) if not n.startswith("_")},
                          {"pr_info", "lead_card", "try_message"})
+        self.io = Stub(lead="open")
         self.held("M1", self.decide("card-kind: wording"))
         self.held("M2", self.decide(f"card-kind: wording\n{ASKED}", minutes=14))
         self.to_owner(self.decide(f"card-kind: wording\n{ASKED}\n{L2}", minutes=15), ["L2"])
-        self.assertEqual(self.io.calls, [])
+        self.assertEqual(set(self.io.calls), {"lead_card"})
 
     def test_case_07_a_stopped_lead_is_not_looked_at_and_the_wait_decides(self):
         self._no_lead_state_is_read()
@@ -178,28 +185,30 @@ class Cases(unittest.TestCase):
 
     def test_case_09_the_lead_chose_on_the_card_so_no_owner_card(self):
         self.io = Stub(lead={"question_ref": "q1", "state": "chosen", "text": ""})
-        d = self.held("M4", self.decide(f"card-kind: wording\n{ASKED}\nlead-card: c1", minutes=3))
+        d = self.held("M4", self.decide(f"card-kind: wording\n{ASKED}", minutes=3))
         self.assertEqual(d.would_go, "none")
 
     def test_case_10_words_from_the_lead_are_advice_not_an_answer(self):
-        self.io = Stub(lead={"question_ref": "q1", "state": "words", "text": "I would  pick the first"})
-        context = f"card-kind: wording\n{ASKED}\nlead-card: c1"
+        self.io = Stub(lead={"question_ref": "q1", "state": "words", "text": "I would  pick the first",
+                             "asked_at": AT})
+        context = f"card-kind: wording\n{ASKED}"
         self.held("M2", self.decide(context, minutes=14))
         advice = "The lead's advice, not an answer: I would pick the first"
         self.needs_line(self.decide(context, minutes=15), L2, advice)
         self.to_owner(self.decide(f"{context}\n{L2}\n{advice}", minutes=15), ["L2", "L3"])
 
     def test_case_11_no_answer_in_fifteen_minutes_goes_up_and_says_so(self):
+        self.io = Stub(lead="open")
         context = f"card-kind: wording\n{ASKED}"
         d = self.held("M2", self.decide(context, minutes=14))
-        self.assertIn("at 6:00 PM UTC and has 1 minutes left", d.text)
+        self.assertIn("the lead has 1 minutes left", d.text)
         self.assertEqual(d.outcome, "waiting")
         self.needs_line(self.decide(context, minutes=15), L2)
         self.to_owner(self.decide(f"{context}\n{L2}", minutes=15), ["L2"])
 
     def test_case_12_the_lead_sends_it_up_with_its_recommendation_first(self):
         self.io = Stub(lead={"question_ref": "q1", "state": "owners", "text": "take the short form"})
-        context, line = f"card-kind: wording\n{ASKED}\nlead-card: c1", "The lead recommends: take the short form"
+        context, line = f"card-kind: wording\n{ASKED}", "The lead recommends: take the short form"
         self.needs_line(self.decide(context, minutes=2), line)
         self.needs_line(self.decide(f"{context}\n{line}", minutes=2), line)
         self.to_owner(self.decide(f"{line}\n{context}", minutes=2), ["L1"])
@@ -207,14 +216,15 @@ class Cases(unittest.TestCase):
     def test_case_14_an_urgent_plain_question_waits_five_minutes_also_at_night(self):
         for asked in ("2026-03-02T18:00:00Z", "2026-03-02T23:30:00Z"):
             at = datetime.fromisoformat(asked.replace("Z", "+00:00"))
-            context = f"card-kind: wording\nurgent: yes\nquestion-ref: q1\nlead-asked: {asked}"
+            self.io = Stub(lead={"question_ref": "q1", "state": "open", "text": "", "asked_at": asked})
+            context = f"card-kind: wording\nurgent: yes\n{ASKED}"
             self.held("M2", self.decide(context, now=at, minutes=4))
             line = f"The lead was asked at {gate.shown_time(at)} and did not answer."
             self.to_owner(self.decide(f"{context}\n{line}", now=at, minutes=5), ["L2"])
 
     def test_case_15_a_withdrawn_question_sends_nothing_to_the_owner(self):
         self.io = Stub(lead={"question_ref": "q1", "state": "withdrawn", "text": ""})
-        d = self.held("M5", self.decide(f"card-kind: wording\n{ASKED}\nlead-card: c1", minutes=30))
+        d = self.held("M5", self.decide(f"card-kind: wording\n{ASKED}", minutes=30))
         self.assertEqual((d.outcome, d.would_go), ("withdrawn", "none"))
 
     def test_case_16_another_computer_follows_the_same_rules(self):
@@ -313,7 +323,8 @@ class Cases(unittest.TestCase):
         self.held("M1", d)
 
     def test_case_30_at_night_a_plain_question_waits_for_the_morning(self):
-        context = "card-kind: wording\nquestion-ref: q1\nlead-asked: 2026-03-02T23:00:00Z"
+        context = f"card-kind: wording\n{ASKED}"
+        self.io = Stub(lead={"question_ref": "q1", "state": "open", "text": "", "asked_at": "2026-03-02T23:00:00Z"})
         night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
         for minutes in (5, 16, 8 * 60 + 59):
             d = self.held("M3", self.decide(context, now=night, minutes=minutes))
@@ -323,7 +334,7 @@ class Cases(unittest.TestCase):
         self.needs_line(self.decide(context, now=night, minutes=9 * 60), asked, waited)
         self.to_owner(self.decide(f"{context}\n{asked}\n{waited}", now=night, minutes=9 * 60), ["L2", "L7"])
         self.io = Stub(lead={"question_ref": "q1", "state": "chosen", "text": ""})
-        self.held("M4", self.decide(f"{context}\nlead-card: c1", now=night, minutes=16))
+        self.held("M4", self.decide(context, now=night, minutes=16))
 
     def test_case_31_a_pull_request_named_by_a_number_alone_goes_to_the_owner(self):
         self.assertEqual(self.to_owner(self.decide("card-kind: wording\nabout #101")).rule, "R3")
@@ -334,6 +345,7 @@ class Cases(unittest.TestCase):
         self.assertEqual(self.rows()[0]["kind"], "not-known-yet")
 
     def test_case_35_three_cards_for_one_question_count_under_one_id(self):
+        self.io = Stub(lead="open")
         context = f"card-kind: wording\n{ASKED}"
         self.check("card-kind: wording\nquestion-ref: q1")
         self.check(context, now=DAY + timedelta(minutes=5))
@@ -351,7 +363,37 @@ class Cases(unittest.TestCase):
 
     def test_case_40_an_answer_given_on_another_card_does_not_count(self):
         self.io = Stub(lead={"question_ref": "q0", "state": "chosen", "text": ""})
-        self.held("M6", self.decide(f"card-kind: wording\n{ASKED}\nlead-card: c0", minutes=3))
+        self.held("M6", self.decide(f"card-kind: wording\n{ASKED}", minutes=3))
+
+    def test_a_backdated_asked_time_never_says_the_lead_did_not_answer(self):
+        context = "card-kind: wording\nquestion-ref: q1\nlead-asked: 2026-03-02T17:00:00Z"
+        claimed = "The lead was asked at 5:00 PM UTC and did not answer."
+        for io_ in (self.io, gate.Readers()):
+            self.io = io_
+            for text in (context, f"{context}\n{claimed}"):
+                d = self.decide(text)
+                self.needs_line(d, UNCHECKED)
+                self.assertNotIn("did not answer", d.text)
+                self.assertNotIn("L2", d.lines)
+        self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
+        self.held("M2", self.decide(context.replace("17:00", "17:50")))
+
+    def test_a_named_lead_card_that_cannot_be_read_is_not_no_answer(self):
+        context = f"card-kind: wording\n{ASKED}"
+        for io_ in (Stub(lead=None), gate.Readers()):
+            self.io = io_
+            for text in (context, f"{context}\nlead-asked: 2026-03-02T17:00:00Z", f"{context}\n{L2}"):
+                d = self.decide(text)
+                self.needs_line(d, UNCHECKED)
+                self.assertNotIn("did not answer", d.text)
+            self.to_owner(self.decide(f"{context}\n{UNCHECKED}"), ["L8"])
+        night = datetime(2026, 3, 2, 23, 0, tzinfo=timezone.utc)
+        self.held("M3", self.decide(f"{context}\n{UNCHECKED}", now=night))
+
+    def test_not_tried_is_read_in_any_letter_case(self):
+        for line in ("Not tried: no test site", "not tried: no test site", "NOT TRIED: no test site"):
+            d = self.to_owner(self.decide(f"{PR}\n{line}\npr-author: agent-a", "merge"), ["L6"])
+            self.assertEqual(d.rule, "R10")
 
     def test_every_built_case_has_exactly_one_test(self):
         numbers = sorted(int(n[10:12]) for n in dir(self) if n.startswith("test_case_"))

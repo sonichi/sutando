@@ -7,8 +7,9 @@ check needs as lines of the context (`card-kind:`, `question-ref:`, `lead-asked:
 `urgent: yes`, `tried-by:`, `Not tried:`, `pr-author:`, `pr-helper:`); the prose is not judged.
 
 A card goes to the owner at once unless its kind is on the plain list. A plain question goes to the
-lead agent first: the owner card is refused until the sender says when it asked the lead, and then
-until the wait is over. At night a plain question that is not urgent waits for the morning. A merge
+lead agent first: the owner card is refused until the sender names the lead's card, and then until
+the wait is over. Only a lead's card that was read lets a card say the lead did not answer; until a
+reader exists the card must say the lead's card was not checked. At night a plain question that is not urgent waits for the morning. A merge
 card must link the message of whoever tried the change, or say it was not tried.
 
 The hook can only refuse, so a line the owner must read is asked for: the card is refused with the
@@ -40,7 +41,7 @@ LIST_SIZE = 4
 NEVER_PLAIN = frozenset({"merge", "other", "test-site-restart", "skill-removal"})
 KEYS = ("card-kind", "question-ref", "lead-asked", "lead-card", "urgent", "tried-by", "pr-author", "pr-helper")
 _LINE = re.compile(rf"^[ \t]*({'|'.join(KEYS)})[ \t]*:[ \t]*(.*?)[ \t]*$", re.I | re.M)
-_NOT_TRIED = re.compile(r"^[ \t]*Not tried: (\S.*?)[ \t]*$", re.M)
+_NOT_TRIED = re.compile(r"^[ \t]*(Not tried: (\S.*?))[ \t]*$", re.I | re.M)
 _PR_LINK = re.compile(r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", re.I)
 _PR_SHORT = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)#(\d+)\b")
 _PR_BARE = re.compile(r"(?<![\w/])#(\d+)\b")
@@ -73,7 +74,8 @@ class Readers:
             return None
 
     def lead_card(self, card_id: str) -> Optional[dict]:
-        """The lead's card: {"question_ref", "state", "text"}; None while no reader is built."""
+        """The lead's card: {"question_ref", "state", "text", "asked_at"}; None when it cannot be
+        read, which is always while no reader is built."""
         return None
 
     def try_message(self, link: str) -> Optional[dict]:
@@ -107,7 +109,7 @@ def stated(context) -> dict:
         out.setdefault(key.lower(), value)
     m = _NOT_TRIED.search(str(context or ""))
     if m:
-        out["not-tried"] = m.group(1)
+        out["not-tried"], out["not-tried-line"] = m.group(2), m.group(1)
     return out
 
 
@@ -285,7 +287,7 @@ def merge_rules(context, said: dict, prs: list, now, ws, io: Readers, write: boo
     known, ids = author_ids(ws, pr, said, head, now, write)
     last = []
     if "not-tried" in said:
-        last.append(("L6", f"Not tried: {said['not-tried']}"))
+        last.append(("L6", said["not-tried-line"]))
     else:
         tried = io.try_message(link)
         if tried is None or not head:
@@ -302,15 +304,16 @@ def merge_rules(context, said: dict, prs: list, now, ws, io: Readers, write: boo
 
 
 def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) -> Decision:
-    """A plain question: the lead first, then the owner when the lead sends it up or the wait is over."""
-    ref, asked = said.get("question-ref", ""), parse_time(said.get("lead-asked", ""))
-    if not ref or asked is None:
+    """A plain question: the lead first, then the owner when the lead sends it up or the wait is over.
+    Only a lead's card that was read says the lead did not answer; the sender's word never does."""
+    ref, named = said.get("question-ref", ""), said.get("lead-card", "")
+    stated_at = parse_time(said.get("lead-asked", ""))
+    if not ref or (not named and stated_at is None):
         return _held("R5", "M1", f"this is a plain question ({kind}), so the lead answers first. Ask the lead "
-                     f"({cfg('CARD_CHECK_LEAD').strip()}) in a DM or an owner-only room, never a shared room. Then "
-                     "send this card again with the context lines `question-ref: <id>` and `lead-asked: <time, "
-                     "e.g. 2026-01-02T18:05:00Z>`, and `lead-card: <card id>` once the lead answers on a card. "
+                     f"({cfg('CARD_CHECK_LEAD').strip()}) in a direct chat with the lead only. Then send this card "
+                     "again with the context lines `question-ref: <id>` and `lead-card: <the lead's card id>`. "
                      "Ask the owner only if the lead sends it up or does not answer.")
-    card = io.lead_card(said["lead-card"]) if said.get("lead-card") else None
+    card = io.lead_card(named) if named else None
     state, words = (card or {}).get("state"), ""
     if card is not None and card.get("question_ref") != ref:
         return _held("R9", "M6", "the lead's answer belongs to another card, not to this question. Ask the lead "
@@ -324,20 +327,24 @@ def lead_rules(context, kind: str, said: dict, now: datetime, cfg, io: Readers) 
         return _with_lines(context, [("L1", f"The lead recommends: {card.get('text') or 'ask the owner'}")], [], sent)
     if state == "words":
         words = " ".join(str(card.get("text") or "").split())
+    read_at = parse_time(str((card or {}).get("asked_at") or ""))
+    asked = read_at or stated_at
     urgent = said.get("urgent", "").lower() in ("1", "true", "yes", "on")
     wait = int(cfg("CARD_CHECK_URGENT_WAIT_MINUTES" if urgent else "CARD_CHECK_WAIT_MINUTES"))
-    asked_local, here = _local(asked, cfg), _local(now, cfg)
-    ready, overnight = asked_local + timedelta(minutes=wait), False
+    here = _local(now, cfg)
+    asked_local = _local(asked, cfg) if asked else here
+    ready, overnight = asked_local + (timedelta(minutes=wait) if asked else timedelta(0)), False
     if not urgent and in_night(ready, cfg):
         ready, overnight = night_end(ready, cfg), True
-    at = shown_time(asked_local)
     if here < ready:
         if not urgent and in_night(here, cfg):
             return _held("R7", "M3", "a plain question does not wake the owner. It waits for the lead, or until "
                          f"{shown_time(night_end(here, cfg))}.", outcome="waiting")
         left = -(-int((ready - here).total_seconds()) // 60)
-        return _held("R6", "M2", f"the lead was asked at {at} and has {left} minutes left.", outcome="waiting")
-    last = [("L2", f"The lead was asked at {at} and did not answer.")]
+        return _held("R6", "M2", f"the lead has {left} minutes left to answer.", outcome="waiting")
+    if read_at is None:
+        return _with_lines(context, [], [("L8", "Lead's card not checked.")], sent._replace(rule="R7"))
+    last = [("L2", f"The lead was asked at {shown_time(asked_local)} and did not answer.")]
     if words:
         last.append(("L3", f"The lead's advice, not an answer: {words}"))
     if overnight:
