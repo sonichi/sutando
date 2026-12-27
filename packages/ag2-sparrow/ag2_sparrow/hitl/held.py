@@ -82,9 +82,11 @@ def take(req: Any, event_id: str, words: str, action_id: str, now: float) -> Non
     label = next(a.label for a in req.actions if a.id == action_id)
     was = state(req)
     check = int(was.get("check") or 0) + 1
+    answered = was.get("answered") or 0
     taps = {**(was.get("taps") or {}), event_id: {"words": words, "check": check}}
-    req.subject = {**(req.subject or {}), KEY: {"taps": dict(list(taps.items())[-TAPS_KEPT:]), "check": check,
-                                                "answered": was.get("answered") or 0, "label": label, "at": now}}
+    spent = [e for e, t in taps.items() if t["check"] <= answered][:-TAPS_KEPT]
+    req.subject = {**(req.subject or {}), KEY: {"taps": {e: t for e, t in taps.items() if e not in spent}, "check": check,
+                                                "answered": answered, "label": label, "at": now}}
 
 
 def asked(req: Any, event_id: str) -> tuple:

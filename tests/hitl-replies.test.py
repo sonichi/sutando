@@ -742,6 +742,18 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.assertEqual(self._finding("It is safe.", check=1), 1, "nor after the time limit")
         self.assertEqual(self._labels(), ["No", "Run it without the check"])
 
+    def test_words_without_an_answer_are_never_dropped_and_answered_ones_are(self):
+        from hitl import held
+        typed = ["condition %d" % n for n in range(1, held.TAPS_KEPT + 5)]
+        for n, words in enumerate(typed):
+            self.assertEqual(self._tap(answer=words, eid="$w%d" % n), "held")
+        self.assertIn("check them too: %s." % "; ".join('"%s"' % w for w in typed[:-1]), self.h.last_words)
+        self.assertEqual(self._finding("All of them hold."), 0)
+        self._tap(answer="one more", eid="$more")
+        self.assertNotIn("check them too", self.h.last_words)
+        kept = held.state(self.mgr.get(self.req.id))["taps"]
+        self.assertEqual([t["words"] for t in kept.values()], typed[-held.TAPS_KEPT:] + ["one more"])
+
     def test_opening_the_terminal_says_the_check_was_dropped_and_nothing_was_sent(self):
         self._tap(answer="if safe")
         self.assertEqual((self._tap("open_terminal", eid="$t2"), self._pressed()), ("applied", []))
