@@ -167,6 +167,7 @@ NO_CODE = "Never send sign-in codes or tokens here."
 SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
+NOT_STARTED = "I couldn't start on that tap. Nothing changed. Ask me for the account card to try again."
 GONE = "That account is no longer on my list. Ask me for the account card again."
 STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
 NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
@@ -1354,6 +1355,15 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: _act(
+        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read))
+    if code is not None:
+        return code
+    return _emit({"status": "say", "say": told}) if told else _emit({"status": "failed", "say": NOT_STARTED}, 1)
+
+
+def _act(ws: Path, args, headers: dict, verdict, *, core, execute, popen, now, run, codex_read) -> int:
+    """What the owner's tap on this agent's own card asks for, run once per tap (card_tap_outcome.act)."""
     verb = verdict.command.verb
     if WORKER:
         # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.

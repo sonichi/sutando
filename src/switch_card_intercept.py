@@ -49,6 +49,7 @@ _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
 sys.path.insert(0, str(_SRC))
 
+import card_tap_outcome  # noqa: E402
 import card_words  # noqa: E402
 
 POST_TIMEOUT_S = 45
@@ -344,7 +345,7 @@ TAP_HANDLERS = ("skills/account-switch/scripts/account_card.py reply",)
 # A worker's own model card: its tap runs here whatever the worker is doing.
 WORKER_TAP_HANDLERS = ("skills/model-switch/scripts/model_card.py reply",
                        "skills/account-switch/scripts/account_card.py reply")
-TAP_TIMEOUT_S = 120
+TAP_TIMEOUT_S = card_tap_outcome.RUN_S
 
 
 def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Path = _REPO,
@@ -387,7 +388,11 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         if outcome.live(rec):
             log(f"{name}: a tap another run is still acting on; held until it can answer")
             return HELD
-        log(f"{name}: a tap already run here; answered from its record")
+        if rec.get("by") == outcome.CORE and time.time() - float(rec.get("at") or 0) < outcome.WAIT_S \
+                and not result_out(workspace, results_dir, task):
+            log(f"{name}: a tap the core has just run; held while it answers")
+            return HELD
+        log(f"{name}: a tap already run; answered from its record")
         return reply(outcome.answer(rec))
     verdict = agent_card.click_verdict(headers, said, workspace, agent_card.lane_owner(workspace),
                                        platform_taps=agent_card.declared_platform_taps(workspace))
@@ -425,7 +430,7 @@ def tap(task_file: Path, text: str, workspace: Path, results_dir: Path, repo: Pa
         log(f"{name}: the tap's handler gave no outcome ({type(exc).__name__}); told as unconfirmed, never re-run")
         line = outcome.UNCONFIRMED
     else:
-        line = _answer_of(done.stdout)
+        line = outcome.answer_of(done.stdout)
         if not line:
             log(f"{name}: the tap's handler gave no answer it could read; told as unconfirmed, never re-run")
             line = outcome.UNCONFIRMED
@@ -467,20 +472,6 @@ def _outbox_says(outbox, root: Path, task: str) -> Optional[bool]:
     if item.get("unreadable") or item.get("status") == "PARKED" or outbox.dispatch_unsettled(item):
         return None
     return True
-
-
-def _answer_of(stdout) -> str:
-    """The line a card handler's last JSON line gives to say; "[no-send]" when it posted its own answer."""
-    try:
-        out = json.loads((stdout or "").strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return ""
-    if not isinstance(out, dict):
-        return ""
-    # A handler that posted its own answer already showed its line there: saying it too is a second copy.
-    if out.get("event_id") or out.get("status") in ("posted", "asked"):
-        return "[no-send]"
-    return str(out.get("say") or out.get("why") or "").strip()
 
 
 def _claimed(workspace: Path, task: str) -> bool:
