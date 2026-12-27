@@ -1541,7 +1541,7 @@ test('not sent again: at a usage limit, while another turn runs until it ends, o
   expect([done.submitted.length, done.publishes]).toEqual([1, []])
 })
 
-const CUT = 'A turn on task-1.txt was cut off in the middle: look at what is already done before you go on, and send or post nothing a second time. If all of it is done, only write its result.'
+const CUT = 'A turn on task-1.txt was cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or post nothing a second time. If all of it is done, only write its result.'
 
 test('a turn cut off by an error in the middle of its work: the message goes out again after a minute, with the warning, once', async () => {
   const h = setup({ reason: 'error', answer: '' })

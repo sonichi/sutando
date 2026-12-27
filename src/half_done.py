@@ -35,13 +35,13 @@ from task_disposition import ANSWERED, CLAIMED, PENDING, task_dispositions
 from workspace_default import resolve_workspace, status_path, write_status
 
 FOLDER = "half-done"
-#: A task that is gone may be on its way to a newer run or another folder; its record goes after this.
-GONE_S = 24 * 3600
+#: A task that left the folder unanswered can be put back, as the owner can with one the orphan check archived; its record goes after this.
+GONE_S = 30 * 24 * 3600
 
 
 def line(names) -> str:
     """What goes with such tasks; the Mod's cutOffLine says the same."""
-    return (f"A turn on {', '.join(names)} was cut off in the middle: look at what is already done before you go on, and send or "
+    return (f"A turn on {', '.join(names)} was cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or "
             "post nothing a second time. If all of it is done, only write its result.")
 
 
@@ -89,7 +89,7 @@ def _records(workspace: Path) -> list:
 
 
 def tidy(workspace: Path, now: "float | None" = None) -> None:
-    """Drops the records of answered tasks, and after a day of those that are gone."""
+    """Drops the records of answered tasks, and after GONE_S of those that left the folder unanswered."""
     records = _records(workspace)
     state = task_dispositions(workspace, [r["task"] for _, r in records])
     for path, rec in records:
@@ -100,6 +100,14 @@ def tidy(workspace: Path, now: "float | None" = None) -> None:
             continue
         if now_is == ANSWERED or now_is not in (PENDING, CLAIMED) and old:
             path.unlink(missing_ok=True)
+
+
+def _tidy_if_it_can(workspace: Path) -> None:
+    """A clean-up that fails takes nothing back: what was to be written is written."""
+    try:
+        tidy(workspace)
+    except Exception as e:  # noqa: BLE001 - it runs again at the next write
+        print(f"half_done: old records stay for now: {e}", file=sys.stderr)
 
 
 def end(workspace: Path, names, by: str) -> None:
@@ -138,7 +146,7 @@ def main(argv=None) -> int:
         if a.do in ("begin", "cut", "started"):
             for name in a.tasks or ([] if a.do == "begin" else _under_way(ws, by)):
                 _write(ws, name, by, a.do != "begin", a.agent)
-            tidy(ws)
+            _tidy_if_it_can(ws)
         elif a.do == "end":
             end(ws, a.tasks or _under_way(ws, by), by)
         else:

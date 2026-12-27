@@ -192,7 +192,7 @@ export function midTurnNotice(names: readonly string[]): string {
 
 /** What goes with a message that a turn was cut off on: part of its work may be done, and must not be done twice. */
 export function cutOffLine(names: readonly string[]): string {
-  return `A turn on ${names.join(', ')} was cut off in the middle: look at what is already done before you go on, and send or post nothing a second time. If all of it is done, only write its result.`
+  return `A turn on ${names.join(', ')} was cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or post nothing a second time. If all of it is done, only write its result.`
 }
 
 /** The owner's one message about a message whose turns are always cut off. */
