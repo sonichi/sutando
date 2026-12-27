@@ -49,6 +49,8 @@ source "$__SCRIPT_DIR/watcher_sentinel.sh"
 source "$__SCRIPT_DIR/task-emit.sh"
 # shellcheck source=bounded-wait.sh
 source "$__SCRIPT_DIR/bounded-wait.sh"
+# shellcheck source=read-event.sh
+source "$__SCRIPT_DIR/read-event.sh"
 # shellcheck source=./stop-child.sh
 source "$__SCRIPT_DIR/stop-child.sh"
 # shellcheck source=inbox-resolve.sh
@@ -1403,13 +1405,14 @@ if [ "$WATCHER_ROLE" = "session" ]; then
   : > "$TASKS_DIR/.ready-$$-$probe_n"
   ready=0
   while [ "$(date +%s)" -lt "$READY_DEADLINE" ]; do
-    if ! IFS= read -r -t 1 path <&3; then
+    if ! read_event 1 <&3; then
       kill -0 "$FSWATCH_PID" 2>/dev/null || break
       # A probe written before fswatch subscribed raises nothing: write a fresh one.
       probe_n=$((probe_n + 1))
       : > "$TASKS_DIR/.ready-$$-$probe_n"
       continue
     fi
+    path="$event"
     case "$path" in
       */.ready-$$-*|.ready-$$-*) ready=1; break ;;
       *) PRE_READY_EVENTS="$PRE_READY_EVENTS$path
@@ -1517,18 +1520,14 @@ while :; do
     catchup_sweep
     CATCHUP_NEXT=$(( SECONDS + CATCHUP_INTERVAL ))
   fi
-  path=""
   t="$(held_read_timeout)"
   catchup_left=$(( CATCHUP_NEXT - SECONDS ))
   [ "$catchup_left" -gt 0 ] || catchup_left=1
   if [ "$t" -eq 0 ] || [ "$t" -gt "$catchup_left" ]; then
     t="$catchup_left"
   fi
-  if [ "$t" -gt 0 ]; then
-    IFS= read -r -t "$t" path <&3; rc=$?
-  else
-    IFS= read -r path <&3; rc=$?
-  fi
+  read_event "$t" <&3; rc=$?
+  path="$event"
   # bash 3.2's `read -t` alarm can cut a TERM trap's cleanup short and resume here.
   [ "${CLEANING_UP:-0}" -eq 0 ] || { CLEANING_UP=0; cleanup; exit 0; }
   if [ "$rc" -eq 0 ]; then
@@ -1536,12 +1535,11 @@ while :; do
   elif [ "$rc" -gt 128 ]; then
     :   # the timeout: nothing arrived; the loop head serves the deadline
   elif kill -0 "$FSWATCH_PID" 2>/dev/null && ! proc_is_zombie "$FSWATCH_PID"; then
-    # A live writer: bash 3.2's timeout. A writer mid-exit answers kill -0 too, so
-    # an untimed read pauses here rather than spinning until it is gone.
-    [ "$t" -gt 0 ] || sleep 0.1
+    :   # a live writer: bash 3.2's timeout
   else
     # EOF: fswatch is gone. Relaunch it (restart_fswatch); only when it will not
     # stay up does this loop end, and then the watcher says so and exits 1.
+    EVENT_CUT=""        # the rest of its last line is never coming
     restart_fswatch || { FSWATCH_LOST=1; break; }
   fi
 done

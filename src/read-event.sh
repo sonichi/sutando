@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Read the watcher's announcements, a line at a time, with a time limit. From bash 4 on a `read -t` that times out in the
+# Read lines with a time limit: the watcher's announcements in a notifier, and fswatch's paths in the watcher. From bash 4 on a `read -t` that times out in the
 # middle of a line hands over the part it has read; thrown away, that task would never be announced again.
 
 EVENT_CUT=""
