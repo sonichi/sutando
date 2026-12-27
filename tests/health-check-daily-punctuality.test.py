@@ -200,7 +200,15 @@ class TestCollector(unittest.TestCase):
 
     def test_a_paused_daily_job_is_not_scored(self):
         nightly = {"name": "nightly-digest", "cron": "0 0 * * *", "prompt": "x"}
-        days = [datetime.now() - timedelta(days=d) for d in range(2, 9)]
+        # Noon on a fixed day: in the first hour of a day no job counts as missed.
+        class Noon(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 8, 12, 12, 0, tzinfo=tz)
+        clock = mock.patch("datetime.datetime", Noon)
+        clock.start()
+        self.addCleanup(clock.stop)
+        days = [Noon.now() - timedelta(days=d) for d in range(2, 9)]
         made = [(f"digest-{d:%Y-%m-%d}.txt", (d.year, d.month, d.day, 0, 1, 0, 0, 0, -1)) for d in days]
         run = lambda entry: self._run(json.dumps([entry]), made)
         self.assertEqual(run(nightly)["status"], "warn")
