@@ -55,6 +55,7 @@ class VaultPushLag(unittest.TestCase):
         self.push("me/abc123")
         self.fetched(hours=0.5)
         self.launchd = (113, "")
+        self.git_runs = True
 
     def git(self, *args, cwd=None, **env):
         ids = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@t"))}
@@ -77,6 +78,8 @@ class VaultPushLag(unittest.TestCase):
         real = subprocess.run
 
         def run(cmd, *args, **kw):
+            if cmd[0] == "git" and not self.git_runs:
+                raise FileNotFoundError(cmd[0])
             if cmd[0] != "/bin/launchctl":
                 return real(cmd, *args, **kw)
             if self.launchd is None:
@@ -219,6 +222,8 @@ class VaultPushLag(unittest.TestCase):
             (repo / "sutando.config.local.json").unlink()
             write(self.ws / "local.json", False)
             self.assertTrue(opted_out())
+        with patch.object(sutando_config, "_find_repo_root", lambda *a: None):
+            self.assertFalse(sutando_config.vault_opted_out())
         for choice in (True, False):
             with patch.object(sutando_config, "vault_opted_out", lambda **kw: choice), \
                  patch.object(sutando_config, "load_config", lambda *a, **kw: {}):
@@ -306,6 +311,22 @@ class VaultPushLag(unittest.TestCase):
         got = self.run_check(SHIPPED)
         self.assertEqual((got["status"], "could not be read" in got["detail"]), ("ok", True))
 
+    def test_when_git_cannot_run_nothing_is_called_fine_or_stopped(self):
+        self.git_runs = False
+        got = self.run_check()
+        self.assertEqual((got["status"], "git failed" in got["detail"]), ("warn", True))
+        self.declare()
+        self.fetched(hours=72)
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], "could not be read" in got["detail"]), ("ok", True))
+
+    def test_a_scheduled_backup_in_a_workspace_that_is_no_git_repo_never_backed_up(self):
+        self.declare()
+        shutil.rmtree(self.ws / ".git")
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], "disabled (shipped default)" in got["detail"]), ("ok", True))
+        self.assertNotIn("could not be read", got["detail"])
+
     def test_a_recent_download_never_silences_a_job_that_is_not_loaded(self):
         self.install_job(loaded=False)
         self.fetched(hours=0)
@@ -374,6 +395,13 @@ class VaultPushLag(unittest.TestCase):
             with patch.object(hc.sys, "platform", "linux"), \
                  patch.object(hc.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, table)):
                 self.assertEqual(hc._vault_sync_job(), want)
+
+    def test_off_macos_without_a_crontab_command_there_is_no_job(self):
+        def run(*a, **k):
+            raise FileNotFoundError("crontab")
+
+        with patch.object(hc.sys, "platform", "linux"), patch.object(hc.subprocess, "run", run):
+            self.assertEqual(hc._vault_sync_job(), "none")
 
     def test_a_peer_with_nothing_new_is_named_without_claiming_its_backup_failed(self):
         self.peer("other-host", days=14)

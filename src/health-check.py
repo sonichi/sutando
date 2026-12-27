@@ -3054,8 +3054,6 @@ def _vault_push_problem() -> "str | None":
 
 def _vault_quiet_peers() -> "list[str]":
     """Other computers with nothing new in the vault for a while, as this one last downloaded it."""
-    if not (WORKSPACE_DIR / ".git" / "FETCH_HEAD").exists():
-        return []
     quiet = []
     low, high = VAULT_PEER_QUIET_DAYS
     for line in _vault_git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
