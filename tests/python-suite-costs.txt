@@ -1666,7 +1666,9 @@
 39 tests/watch-tasks-stream-readiness-window-held-task-recovery.test.py
 73 tests/watch-tasks-stream-readiness-window-unreadable-config.test.py
 3 tests/watch-tasks-stream-sentinel-ownership.test.py
-133 tests/watch-tasks-stream-shutdown-leaves-inflight-claim.test.py
+52 tests/watch-tasks-stream-shutdown-leaves-inflight-claim-part2.test.py
+60 tests/watch-tasks-stream-shutdown-leaves-inflight-claim-part3.test.py
+60 tests/watch-tasks-stream-shutdown-leaves-inflight-claim.test.py
 8 tests/watch-tasks-stream-skips-worker-held.test.py
 9 tests/watch-tasks-stream-switch-card-held.test.py
 5 tests/watch-tasks-stream-vanished-payload.test.py
