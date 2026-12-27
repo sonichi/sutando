@@ -590,7 +590,7 @@ def limit_banner(capture: str) -> Optional[FrameAbnormal]:
 class LimitBaseline:
     banner: Tuple[str, ...]   # the banner rows, reset time included
     seen: frozenset           # every completed turn on screen when that banner was first seen
-    outrun: bool = False      # the newest turn under that banner ran, on screen still or not
+    outrun_at: Optional[float] = None  # when the screen last showed that the newest turn under it ran
 
 
 def limit_baseline(capture: str) -> LimitBaseline:
@@ -614,6 +614,9 @@ def spinner_elapsed(row: str) -> Optional[int]:
     return None
 #: A delivery the limit refuses ends within seconds; a turn running longer was served.
 FLIGHT_MIN_S = 10
+#: How long a banner stays outrun with no turn on screen to show it: past the start or end of a
+#: turn, short of hiding a refusal that no poll saw.
+OUTRUN_KEEP_S = 60.0
 # A turn waiting rather than working: a limit, a retry or a cancellable wait on its rows.
 _WAIT_TEXT = re.compile(r"\bretry(?:ing)?\b|\brate[ -]?limit|\boverloaded\b|\battempt \d+"
                         r"|esc to cancel|\b429\b", re.I)
@@ -704,10 +707,11 @@ def _refused_since_last_turn(capture: str) -> bool:
     return refused
 
 
-def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True):
+def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_work=True, now=None):
     """(stale, baseline) for this poll's limit banner. The baseline is taken when a banner
     first shows, and again when its text changes; the newest turn since then decides, and
-    is remembered once its row has scrolled away, until a turn is refused.
+    is remembered for OUTRUN_KEEP_S once its row has scrolled away, or until a turn is refused.
+    `now` is a monotonic time in seconds.
     A banner holds nothing on a seat that owes no work (`owes_work` False). An unknown
     queue (None) holds like an owed one: a count that could not be read is not zero.
     The seat monitor and the pool sweep both judge staleness here."""
@@ -717,13 +721,20 @@ def limit_step(pane, baseline, workspace=None, socket=None, session=None, owes_w
     current = limit_baseline(pane)
     if baseline is None or baseline.banner != current.banner:
         baseline = current
+    now = time.monotonic() if now is None else now
     new = [ran for key, ran in _turns(pane) if key not in baseline.seen]
-    outrun = (new[-1] if new else baseline.outrun or turn_in_flight(pane)) and not _refused_since_last_turn(pane)
-    baseline = replace(baseline, outrun=outrun)
+    at = baseline.outrun_at
+    if _refused_since_last_turn(pane) or (new and not new[-1]):
+        at = None
+    elif new or turn_in_flight(pane):
+        at = now
+    elif at is not None and now - at > OUTRUN_KEEP_S:
+        at = None
+    baseline = replace(baseline, outrun_at=at)
     if owes_work is False:
         return True, baseline
     only_limits = all(n in PROVIDER_LIMIT_PATTERNS for n in abn.names)
-    return (outrun and only_limits) or limit_is_stale(
+    return (at is not None and only_limits) or limit_is_stale(
         abn, workspace, socket, session, capture=pane, baseline=baseline), baseline
 
 

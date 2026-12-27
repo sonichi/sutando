@@ -2199,11 +2199,11 @@ class TestStaleLimitBanner(unittest.TestCase):
         stale, _ = _mod.limit_step(pane, _mod.limit_baseline(_LIVE_BEFORE), "/nonexistent-ws")
         self.assertTrue(stale)
 
-    def _polls(self, panes):
-        """Drive limit_step + compose_state over successive captures, as the loop does."""
+    def _polls(self, panes, every=3.0):
+        """Drive limit_step + compose_state over successive captures `every` seconds apart, as the loop does."""
         baseline, out = None, []
-        for pane in panes:
-            stale, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws")
+        for n, pane in enumerate(panes):
+            stale, baseline = _mod.limit_step(pane, baseline, "/nonexistent-ws", now=n * every)
             st = compose_state(pane, "idle", True, limit_stale=stale)
             out.append((st[0], st[3]))
         return out
@@ -2231,6 +2231,23 @@ class TestStaleLimitBanner(unittest.TestCase):
         self.assertEqual(self._polls([_LIVE_BEFORE, flying, ended])[1:], [("idle-ready", None)] * 2)
         refused = "❯ task-b\n  ⎿  You've hit your usage limit\n" + self._TAIL
         self.assertEqual(self._polls([_LIVE_BEFORE, flying, refused])[2], ("blocked-human", "usage-limit"))
+
+    def test_a_refusal_no_poll_saw_is_blocked_once_nothing_on_screen_shows_a_turn_ran(self):
+        """The refused turn and its rows came and went between two polls: the screen is unknown, not still outrun."""
+        blocked, ready = ("blocked-human", "usage-limit"), ("idle-ready", None)
+        gone = "⏺ An earlier reply.\n" + self._TAIL
+        flying = "❯ task-b\n✳ Choreographing… (42s · ↓ 1.2k tokens)\n" + self._TAIL
+        for ran in (_LIVE_PANE, flying):
+            self.assertEqual(self._polls([_LIVE_BEFORE, ran, gone, gone, gone, gone], every=20.0),
+                             [blocked, ready, ready, ready, ready, blocked])
+        # Turns too short to prove anything do not extend it.
+        self.assertEqual(self._polls([_LIVE_BEFORE, _LIVE_PANE] + [self._JUST_STARTED] * 4, every=20.0)[-1], blocked)
+
+    def test_a_banner_stays_outrun_while_the_turn_that_ran_is_on_screen(self):
+        self.assertEqual(self._polls([_LIVE_BEFORE] + [_LIVE_PANE] * 3 + [self._JUST_STARTED], every=3600.0)[1:4],
+                         [("idle-ready", None)] * 3)
+        self.assertEqual(self._polls([_LIVE_BEFORE] + [_LIVE_PANE] * 30 + [self._JUST_STARTED], every=30.0)[1:],
+                         [("idle-ready", None)] * 31)
 
     def test_a_turn_that_just_started_under_a_standing_banner_is_still_blocked(self):
         self.assertEqual(self._polls([_LIVE_BEFORE, self._JUST_STARTED])[1], ("blocked-human", "usage-limit"))
