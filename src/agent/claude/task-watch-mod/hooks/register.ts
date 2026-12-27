@@ -168,9 +168,9 @@ export function midTurnNotice(names: readonly string[]): string {
   ].join('\n')
 }
 
-/** What goes with a message whose last turn was cut off: part of its work may be done, and must not be done twice. */
+/** What goes with a message that a turn was cut off on: part of its work may be done, and must not be done twice. */
 export function cutOffLine(names: readonly string[]): string {
-  return `Your last turn on ${names.join(', ')} was cut off by an error: look at what is already done before you go on, and send or post nothing a second time.`
+  return `A turn on ${names.join(', ')} was cut off in the middle: look at what is already done before you go on, and send or post nothing a second time. If all of it is done, only write its result.`
 }
 
 /** The owner's one message about a message whose turns are always cut off. */
@@ -391,6 +391,10 @@ export class TaskWatch {
   private worker: string | null = null
   // Messages whose last turn an error cut off after its first tool call: since when, how often sent again, by which turn.
   private cut = new Map<string, { since: number; tries: number; turn: number }>()
+  // Messages with work that may be half done, until their tasks are closed: every copy of one says so (warned).
+  private half = new Set<string>()
+  // What midTurn named in the running turn.
+  private named: string[] = []
   constructor(private host: Host, private repo: string, private submitTimeoutMs = SUBMIT_TIMEOUT_MS, private turnStartWaitMs = TURN_START_WAIT_MS, private holdNoticeMs = HOLD_NOTICE_MS) {}
 
   /** A main-loop prompt.submit: where it came from (`origin.kind`), for the turn it starts or joins. */
@@ -408,6 +412,7 @@ export class TaskWatch {
     this.origin = undefined
     this.turnRunning = true
     this.turnTools = 0
+    this.named = []
     this.turnText = text
     this.mainTurns++
     this.starts.push(text)
@@ -423,8 +428,14 @@ export class TaskWatch {
     // limit, a server's fault) and as 'aborted' when the person stops it. The words of the account refusal are no answer.
     const answered = how.reason !== 'error' && typeof how.answer === 'string' && how.answer.trim() !== '' && !OTHER_ACCOUNT_RE.test(how.answer)
     const ours = taskNames(this.turnText)
-    const cut = ours.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
-    for (const n of ours) if (!cut.includes(n)) this.cut.delete(n)
+    const took = [...new Set([...ours, ...this.named])]
+    const cut = took.filter((n) => how.reason === 'error' && (this.turnTools || this.cut.has(n)))
+    for (const n of took) {
+      if (cut.includes(n) || how.reason === 'aborted' && this.turnTools) this.half.add(n)
+      else if (this.half.has(n)) detach(this.stillPending(`TASK_FILE: ${n}`, true))     // forgets it once closed
+      if (!cut.includes(n)) this.cut.delete(n)
+    }
+    this.noticed = this.noticed.filter((n) => !cut.includes(n))
     // Not after a turn of ours: two tasks answered in words only would bring each other back for ever.
     if (!ours.length && (answered || this.turnBy !== undefined && PERSON_ORIGINS.has(this.turnBy))) this.takeUpAgain()
     if (ours.length && !this.turnTools) {
@@ -482,9 +493,9 @@ export class TaskWatch {
     }
   }
 
-  /** `text` with the warning for those of its messages whose last turn was cut off. */
+  /** `text` with the warning for those of its messages that a turn was cut off on. */
   private warned(text: string): string {
-    const cut = taskNames(text).filter((n) => this.cut.has(n))
+    const cut = taskNames(text).filter((n) => this.half.has(n))
     return cut.length ? `${text}\n${cutOffLine(cut)}` : text
   }
 
@@ -836,6 +847,7 @@ export class TaskWatch {
           if (!quiet) this.note(`task_disposition gave no answer for ${round[at]}; announced anyway`)
         } else if (word !== 'pending') {
           handled.add(round[at])
+          this.half.delete(round[at])
           if (!quiet) this.note(`not announced: ${round[at]} is ${word}`)
         }
       })
@@ -904,6 +916,7 @@ export class TaskWatch {
     if (!named.length) return this.midNote(`mid-turn: nothing named; put back: ${names.map((n) => `${n} (${why(n)})`).join(' ')}`)
     for (const n of named) this.verdicts.delete(n)
     this.noticed.push(...named)
+    this.named.push(...named)
     this.lastMidNote = ''
     this.note(`delivered mid-turn via tool result: ${named.join(' ')}`)
     this.refreshWaiting()
