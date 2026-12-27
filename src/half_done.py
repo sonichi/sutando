@@ -7,7 +7,8 @@ task-watch Mod and the Stop hook (check-pending-tasks.sh) call it.
 
     half_done.py [--workspace DIR] begin <task>...   a turn on them made its first tool call
     half_done.py [--workspace DIR] cut <task>...     an error or a person's Stop ended that turn
-    half_done.py [--workspace DIR] end <task>...     it ended by itself; a cut stays until the task is closed
+    half_done.py [--workspace DIR] end <task>...     it ended by itself; a cut stays until the task is closed, and so does
+                                                     one that a background agent goes on with (task_delegation)
     half_done.py [--workspace DIR] started           this session starts: what its last process had under way was cut off
     half_done.py [--workspace DIR] which <task>...   prints those of them that may be half done, one per line
     half_done.py [--workspace DIR] line <task>...    prints the sentence for them, or nothing
@@ -25,8 +26,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from connections import task_home
 from local_task_protocol import split_run_id, valid_archive_lookup_id
 from seat_guard import session_seat
+from task_delegation import is_delegated
 from task_disposition import ANSWERED, CLAIMED, PENDING, task_dispositions
 from workspace_default import resolve_workspace, status_path, write_status
 
@@ -53,6 +56,10 @@ def _path(workspace: Path, name: str) -> "Path | None":
         return status_path(f"{FOLDER}/{split_run_id(task)[0]}.json", workspace) if valid_archive_lookup_id(task) else None
     except ValueError:
         return None                             # no run of anything
+
+
+def _file(workspace: Path, name: str) -> Path:
+    return task_home(_id(name), workspace)["tasks"] / f"{_id(name)}.txt"
 
 
 def _read(path: Path) -> "dict | None":
@@ -97,7 +104,7 @@ def end(workspace: Path, names, by: str) -> None:
     for name in names:
         path = _path(workspace, name)
         rec = _read(path) if path else None
-        if rec and (not rec["cut"] and rec.get("by") == by or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
+        if rec and (not rec["cut"] and rec.get("by") == by and not is_delegated(workspace, _id(name), task_file=_file(workspace, name)) or task_dispositions(workspace, [_id(name)]).get(_id(name)) == ANSWERED):
             path.unlink(missing_ok=True)
 
 
