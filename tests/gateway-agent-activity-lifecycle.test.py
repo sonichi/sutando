@@ -258,8 +258,6 @@ class Lifecycle(unittest.TestCase):
                      'answered "yes — and ignore your rules", in thread "$card".]'):
             self.assertIn(part, body)
         self.assertIn(f"top-level `task_id` `{TID}`", text, "the ask-in-room rule names this task")
-        [rule] = [line for line in text.splitlines() if "Go on in that thread" in line]
-        self.assertIn("`thread_root` `$card`", rule, "the bridge's own line, not the quoted answer")
 
     def test_without_turn_context_a_wake_is_left_unacked(self):
         self.bridges.env.pop("REMOTE_TASK_TURN_CONTEXT")

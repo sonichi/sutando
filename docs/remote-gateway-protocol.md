@@ -771,11 +771,9 @@ open (`waiting_input` + `no_send`). A wake (the same task re-served with
 (`state/relay-wake-episodes.json`): it is queued again under the same id, with each answer appended
 to the task's line as quoted room data, and it is acked at the same generation into a new turn.
 When a resolved blocker carries `thread_root` (the thread its answer was given in), that id ends the
-quoted answer; anything that is not an event id is left out. If every answer came from one thread that
-is not the task's own, one more writer-owned line tells the agent to go on there: `room.message.send`
-with that `thread_root`, then a `[no-send]` result. The server posts a result where its task was
-asked and takes no other thread from it, so answers from different threads, or one outside a thread,
-keep the task's own place. A server that sends no `thread_root` changes nothing.
+quoted answer; anything that is not an event id is left out. It is information only: the server decides
+where the turn's result is posted, and the result names no thread. A server that sends no
+`thread_root` changes nothing.
 Its result rides its own outbox item `<id>.wake-<episode>`, so the first attempt's delivered record
 neither blocks nor stands in for it. A wake served while an earlier attempt of the same id is still settling here
 (its result unarchived, its task still queued, or its id still to retire) is left unacked until
