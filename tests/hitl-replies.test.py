@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -766,6 +767,56 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         card.message = "```\nrm -rf ./build\n```\n\n" + "Go on, " * 20 + "yes?"
         self.assertTrue(held.shown(card).startswith("Not run yet, words checked.\n\n```\n"), held.shown(card))
 
+    def _type(self, text, at=None, eid="$typed"):
+        import datetime
+        sent = {} if at is None else {"timestamp": datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat()}
+        return self.h.offer_task({"id": "task-1", "source_message_id": eid, "user_id": OWNER, "channel_id": "!dm:x",
+                                  "reply_to_event": "$card", "task": text, **sent})
+
+    def _redrawn(self):
+        self.mgr.record_projection(self.req.id, self.mgr.get(self.req.id).revision, "$card")
+        return self.mgr.store.projection(self.req.id)["shown_at"]
+
+    def test_a_typed_yes_waits_until_the_finding_is_on_the_card(self):
+        self._tap(answer="if safe")
+        self._redrawn()
+        self._finding("It deletes your work.")
+        now = time.time()
+        for sent in (None, now + 60):
+            for text in ("Yes", "allow", "yes"):
+                with self.subTest(text=text, sent=sent):
+                    self.assertEqual(self._type(text, sent), "rejected")
+                    self.assertIn("The card changed after you wrote.", self.h.last_reason)
+        self.assertEqual(self._pressed(), [])
+        shown = self._redrawn()
+        self.assertEqual(self._type("Yes", shown - 1), "rejected", "sent before the finding was there")
+        self.assertEqual(self._pressed(), [])
+        self.assertEqual(self._type("Yes", shown + 5, eid="$typed-2"), "applied")
+        self.assertEqual(len(self._pressed()), 1)
+
+    def test_a_typed_yes_whose_send_time_is_unknown_needs_only_the_finding_on_the_card(self):
+        self._tap(answer="if safe")
+        self._finding("It is safe.")
+        self._redrawn()
+        from hitl.replies import _sent_at
+        for stamp in ("", "soon", "2026-12-27T08:00:00"):
+            self.assertIsNone(_sent_at({"timestamp": stamp}), stamp)
+        self.assertEqual(self._type("Yes"), "applied")
+
+    def test_an_unseen_finding_stops_no_other_answer(self):
+        self._tap(answer="if safe")
+        self._finding("It is safe.")
+        self.assertEqual(self._type("Yes: only once"), "held", "new words are checked, not refused")
+        self._finding("Still safe.")
+        self.assertEqual(self._type("No", eid="$no"), "applied")
+
+    def test_a_card_that_holds_nothing_takes_a_typed_yes_as_before(self):
+        card = self.mgr.get(self.req.id)
+        card.reopen()
+        self.mgr.store.save(card)
+        self.assertEqual(self._type("Yes", time.time() - 60), "applied")
+        self.assertNotIn("shown_at", self.mgr.store.projection(self.req.id))
+
     def test_the_line_is_counted_as_the_client_does_and_a_command_already_cut_is_not_cut_again(self):
         from hitl import held
         self._tap(answer="if safe")
@@ -950,6 +1001,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
     def test_when_nobody_checked_the_label_typed_exactly_runs_it_too(self):
         self._tap(answer="if safe")
         self.mgr.note_held(self.req.id, late=True)
+        self._redrawn()
         self.assertEqual(self._reply("run it without the check", "$typed"), "applied")
         self.assertEqual(self._pressed(), ["Enter"])
 
@@ -957,6 +1009,7 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self._tap(answer="if safe")
         self.mgr.note_held(self.req.id, late=True)
         self._finding("It is safe.")
+        self._redrawn()
         self.assertEqual((self._reply("allow", "$typed"), self._pressed()), ("applied", ["Enter"]))
 
     def test_words_with_the_labelled_button_are_checked_as_well(self):

@@ -20,6 +20,7 @@ nothing. No owner configured => inert, fail-closed.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import os
 import tempfile
@@ -249,6 +250,11 @@ class HitlReplyHandler:
             self.last_outcome = "rejected"
             self.last_reason = held_taps.still_checking(card)
             self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} refused, its words are still being checked")
+            return claimed
+        elif event.get("_unseen") and pressed is not None and held_taps.approves(card, pressed):
+            self.last_outcome = "rejected"
+            self.last_reason = held_taps.look_again(card, pressed)
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} typed before the card showed its newest text; refused")
             return claimed
         elif words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
             self.last_outcome = "applied"
@@ -493,6 +499,7 @@ class HitlReplyHandler:
             return None  # a reply to the card that is not a click stays a message
         self.last_branch = "fallback"
         base["_typed"] = True
+        base["_unseen"] = held_taps.unseen(req, self._manager.store.projection(req.id), _sent_at(task))
         payload = {"hitl_id": req.id, "expected_revision": req.revision,
                    "action_id": action.id, "guard": req.guard}
         if note:
@@ -506,6 +513,15 @@ class HitlReplyHandler:
             if self._manager.projection_target(req.id) == event_id:
                 return req
         return None
+
+
+def _sent_at(task: Dict[str, Any]) -> Optional[float]:
+    """When the task's message was sent, by its `timestamp`; None when that cannot be read."""
+    try:
+        sent = datetime.datetime.fromisoformat(str(task.get("timestamp") or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return sent.timestamp() if sent.tzinfo is not None else None
 
 
 # The separator is required: without it a label prefix-matches an unrelated

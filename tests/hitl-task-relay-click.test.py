@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from unittest import mock
@@ -704,6 +705,32 @@ class TaskRelayClickTests(unittest.TestCase):
         self.assertEqual(rgb._hitl_control_body(rgb._handle_hitl_action(again)),
                          "Still checking your words. “No” is open.", "the owner reads why, not that the card had moved")
         self.assertEqual(self.mgr.get(req.id).status, "pending")
+
+    def test_a_typed_yes_is_refused_until_the_finding_is_in_the_room(self):
+        req = self.mgr.create(HumanRequirement(
+            kind="permission", runtime="claude", message="Do you want to proceed?", title="Agent needs your confirmation",
+            guard=f"tui:{os.urandom(4).hex()}", device={"id": f"{self.SEAT_SESSION}-{os.urandom(3).hex()}"},
+            actions=[Action(id="deny", kind="reject_once", label="No"), Action(id="allow", kind="allow_once", label="Yes")],
+            subject={"session": self.SEAT_SESSION, "source": "tui", "option_for_action": {"deny": 1, "allow": 0}}))
+        card = f"$card-{req.id}"
+
+        def draw():
+            self.mgr.record_projection(req.id, self.mgr.get(req.id).revision, card, {"room_id": "!dm:ag2.space"})
+
+        def typed(text, at):
+            return rgb._handle_hitl_action(self._task(
+                reply_to_event=card, task=text, source_message_id=f"${os.urandom(4).hex()}",
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))))
+        draw()
+        self.assertIs(typed("Yes: if safe", time.time()), False, "a message for the agent, not a click")
+        code = self.mgr.get(req.id).subject["held"]["code"]
+        self.assertIsNotNone(self.mgr.note_held(req.id, "It deletes your work.", code))
+        said = "The card changed after you wrote. Read what it says now, then press or type “Yes” again."
+        self.assertEqual(rgb._hitl_control_body(typed("Yes", time.time() + 60)), said, "stored, not in the room yet")
+        draw()
+        self.assertEqual(rgb._hitl_control_body(typed("Yes", time.time() - 60)), said, "written before it was there")
+        self.assertIsNone(self.mgr.get(req.id).chosen_action)
+        self.assertEqual(typed("Yes", time.time() + 5), "applied")
 
     def test_twelve_long_sets_of_words_are_in_the_task_file_whole(self):
         req = self.mgr.create(HumanRequirement(

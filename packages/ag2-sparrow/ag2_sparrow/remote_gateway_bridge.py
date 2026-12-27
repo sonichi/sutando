@@ -3081,7 +3081,7 @@ def _hitl_control_body(hitl_out) -> str:
         return _card_click_sentence(out[8:]) or f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
         why = out[9:]
-        if why.startswith(("You already chose ", "Still checking your words.")):
+        if why.startswith(("You already chose ", "Still checking your words.", "The card changed after you wrote.")):
             return why
         return (_card_click_sentence(why)
                 or f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). "

@@ -526,6 +526,8 @@ class HitlManager:
             if req is None:
                 return
             current = self.store.projection(req_id)
+            if held.state(req):
+                extra = {**(extra or {}), "shown_at": time.time()}
             if revision <= current.get("revision", 0):
                 if replaces and event_id and current.get("event_id") == replaces:
                     self.store.save(req, projection={**current, **(extra or {}),

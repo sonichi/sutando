@@ -121,6 +121,21 @@ def checking(req: Any) -> bool:
     return bool(held) and req.status == "pending" and not held.get("finding") and not held.get("late")
 
 
+def unseen(req: Any, shown: Dict[str, Any], sent: Optional[float]) -> bool:
+    """A typed reply names no revision, so its Yes counts only if what the held card says now was in the
+    room (`shown`, the projection record) before the reply was sent. Without a send time, if it is there."""
+    if not state(req) or req.status != "pending":
+        return False
+    at = shown.get("shown_at")
+    return shown.get("revision", 0) < req.revision or (
+        sent is not None and isinstance(at, (int, float)) and sent < at)
+
+
+def look_again(req: Any, action: Any) -> str:
+    """The answer to a typed Yes that was sent before the card showed what it says now."""
+    return f"The card changed after you wrote. Read what it says now, then press or type “{action.label}” again."
+
+
 def units(text: str) -> int:
     """A text's length as the clients count it, where an emoji is two."""
     return len(text.encode("utf-16-le")) // 2
