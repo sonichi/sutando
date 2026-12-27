@@ -3,12 +3,16 @@
 
 Run: python3 tests/morning-briefing-arguments.test.py
 """
+import contextlib
+import importlib.util
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime
 from pathlib import Path
 
@@ -51,6 +55,17 @@ class Arguments(unittest.TestCase):
             with self.subTest(args):
                 done = self.run_script(*args)
                 self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+
+    def test_force_is_the_only_option(self):
+        spec = importlib.util.spec_from_file_location("morning_briefing", REPO / "src" / "morning-briefing.py")
+        briefing = importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.object(sys, "path", [str(REPO / "src"), *sys.path]):
+            spec.loader.exec_module(briefing)
+        self.assertEqual(vars(briefing.parse_args([])), {"force": False})
+        self.assertEqual(vars(briefing.parse_args(["--force"])), {"force": True})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused:
+            briefing.parse_args(["--forc"])
+        self.assertEqual(refused.exception.code, 2)
 
     def test_a_plain_run_still_reaches_the_briefing(self):
         done = self.run_script()
