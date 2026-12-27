@@ -13,6 +13,7 @@ import itertools
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -123,9 +124,12 @@ class StoppedWhileItReads(unittest.TestCase):
     SLOW = 'slow() { local x; x="$(/bin/sleep 2.5; echo cleaned)"; echo "$x"; }\nlog_notifier() { :; }\n'
 
     def stopped(self, bash, script):
-        done = subprocess.run([bash, "-c", 'dir=$(mktemp -d); mkfifo "$dir/events"; exec 4<> "$dir/events"\n'
-                                           f'(/bin/sleep 0.6; kill -TERM $$) > /dev/null &\n. "{SHARED}"\n{self.SLOW}{script}\n'],
-                              capture_output=True, text=True, timeout=60)
+        # From a file, as the scripts run: from `-c` bash hides some of these faults.
+        file = Path(tempfile.mkdtemp(prefix="stopped-")) / "script.sh"
+        self.addCleanup(shutil.rmtree, file.parent, True)
+        file.write_text('dir=$(mktemp -d); mkfifo "$dir/events"; exec 4<> "$dir/events"\n'
+                        f'(/bin/sleep 0.6; kill -TERM $$) > /dev/null &\n. "{SHARED}"\n{self.SLOW}{script}\n')
+        done = subprocess.run([bash, str(file)], capture_output=True, text=True, timeout=60)
         self.assertIn(done.returncode, (0, 143), f"{done.stdout[-200:]} {done.stderr[-300:]}")
         self.assertEqual(done.stdout.split(), ["cleaned", "to-its-end"], done.stderr[-300:])
 
