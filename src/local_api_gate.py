@@ -13,7 +13,8 @@ front of a loopback port. The rules live here once:
     secret minted once into `<workspace>/state/agent-api.token` (0600, atomic). The desktop
     shell reads that file and presents it as a bearer.
   * `bearer_request_allowed` — the agent API's connections gate: loopback Host on the bound
-    port, loopback or absent Origin, and the bearer above, always; no bearer is 401.
+    port, loopback or absent Origin, and the bearer above, always; no bearer is 401. A route
+    may also take the per-install secret beside a configured token, from this computer only.
   * `private_history_request_allowed` — the agent API's owner-history gate: with a configured
     `SUTANDO_API_TOKEN` the bearer must match (else 401); without one, only a loopback client
     sending no Origin may read (else 403), so a browser page never reaches localhost history.
@@ -187,11 +188,21 @@ def bearer_matches(authorization: str, expected: str) -> bool:
     return secret_equal(presented, expected)
 
 
+def _loopback_ip(client_ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(client_ip).is_loopback
+    except ValueError:
+        return False
+
+
 def bearer_request_allowed(origin, host, authorization, *, expected_token: str,
-                           bound_port: Optional[int]) -> "tuple[int, Optional[str]]":
+                           bound_port: Optional[int], local_token: str = "",
+                           client_ip: str = "") -> "tuple[int, Optional[str]]":
     """(status, reason) for a privileged loopback route; (200, None) when it may proceed.
     Host must name loopback on the bound port (DNS rebinding carries another name),
-    Origin must be absent or loopback, and the bearer must match: no bearer is 401."""
+    Origin must be absent or loopback, and the bearer must match: no bearer is 401.
+    `local_token` is a second accepted bearer, only when `client_ip` is this computer:
+    a Host header can be made up, the peer address cannot."""
     if _authority_host(host) not in _LOOPBACK_HOSTS:
         return 403, "host not allowed"
     port = _authority_port(host)
@@ -199,9 +210,11 @@ def bearer_request_allowed(origin, host, authorization, *, expected_token: str,
         return 403, "host not allowed"
     if not loopback_origin(origin or ""):
         return 403, "cross-origin request refused"
-    if not bearer_matches(authorization or "", expected_token):
-        return 401, "unauthorized"
-    return 200, None
+    if bearer_matches(authorization or "", expected_token):
+        return 200, None
+    if _loopback_ip(client_ip) and bearer_matches(authorization or "", local_token):
+        return 200, None
+    return 401, "unauthorized"
 
 
 def private_history_request_allowed(client_ip: str, origin: Optional[str], authorization: str, *,
@@ -212,10 +225,6 @@ def private_history_request_allowed(client_ip: str, origin: Optional[str], autho
         if bearer_matches(authorization or "", configured_token):
             return 200, None
         return 401, "unauthorized"
-    try:
-        loopback = ipaddress.ip_address(client_ip).is_loopback
-    except ValueError:
-        loopback = False
-    if loopback and not origin:
+    if _loopback_ip(client_ip) and not origin:
         return 200, None
     return 403, "task history requires a local proxy or API token"

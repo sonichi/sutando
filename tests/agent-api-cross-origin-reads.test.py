@@ -8,7 +8,8 @@ A REAL HTTP server on an ephemeral port, the workspace a temp dir. Contract:
      Origin echoed, with Vary: Origin
   c) /media/state/*, /media/tasks/*, /media/logs/* and any text-like file need the local API
      bearer: 401 without it (before any existence check), 403 for a foreign Origin even with it,
-     200 with it from the desktop app's origin
+     200 with it from the desktop app's origin. With SUTANDO_API_TOKEN set, that token and, from
+     this computer only, the per-install one
   d) embeddable media in results/, data/ and notes/ needs no bearer (an <img> cannot send one)
   e) DNS rebinding is refused: a Host that is not loopback, an IP literal or declared gets 403
      on every route (reads and POST /task), unless the request carries a valid bearer
@@ -150,6 +151,15 @@ def main() -> int:
     check(req("/media/state/missing.json", bearer=TOKEN)[0] == 404, "c) with the bearer, a missing file is 404")
     check(req("/media/state/agent-activity.jsonl", bearer="wrong")[0] == 401, "c) a wrong bearer is 401")
 
+    # c) with SUTANDO_API_TOKEN set the desktop app still sends the per-install token
+    api.API_TOKEN = "configured-for-the-test"
+    try:
+        for bearer, want in ((TOKEN, 200), (api.API_TOKEN, 200), ("wrong", 401), (None, 401)):
+            status = req("/media/state/agent-activity.jsonl", origin="tauri://localhost", bearer=bearer)[0]
+            check(status == want, f"c) both tokens set, {'install' if bearer == TOKEN else bearer} bearer: {want} ({status})")
+    finally:
+        api.API_TOKEN = ""
+
     # d) embeddable media in a shared folder needs no bearer, judged by where the file really is
     (WS / "state" / "secret.png").write_bytes(b"\x89PNG private")
     (WS / "results" / "media" / "smuggled.png").symlink_to(WS / "state" / "secret.png")
@@ -164,6 +174,28 @@ def main() -> int:
     status, acao, _v, body = req("/media/results/media/pic.png")
     check(status == 200 and body.startswith(b"\x89PNG"), f"d) an image in results/ embeds without the bearer ({status})")
 
+    #    each open type with its own Content-Type; what can carry script, and any other place, stays closed
+    types = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp",
+             "avif": "image/avif", "mp4": "video/mp4", "webm": "video/webm", "mov": "video/quicktime",
+             "mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4", "ogg": "audio/ogg"}
+    for folder in ("results", "data", "notes", "other"):
+        (WS / folder).mkdir(exist_ok=True)
+        for ext in (*types, "svg", "html"):
+            (WS / folder / f"t.{ext}").write_bytes(b"x")
+    for ext, want in types.items():
+        got = []
+        for folder in ("results", "data", "notes"):
+            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+            c.request("GET", f"/media/{folder}/t.{ext}", headers={"Host": HOST})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            got.append((r.status, r.getheader("Content-Type"), r.getheader("Cache-Control")))
+        check(got == [(200, want, "public, max-age=300")] * 3, f"d) .{ext} is open as {want} ({got[0]})")
+        check(req(f"/media/other/t.{ext}")[0] == 401, f"d) .{ext} outside the shared folders needs the bearer")
+    for ext in ("svg", "html"):
+        check(req(f"/media/results/t.{ext}")[0] == 401, f"d) .{ext} can carry script: needs the bearer")
+
     # the predicate itself
     check(gate.cors_origin(None, HOST) == "" and gate.cors_origin("", HOST) == "", "gate: no Origin, no grant")
     check(gate.cors_origin("http://[::1", HOST) == "", "gate: a malformed Origin gets no grant")
@@ -173,8 +205,9 @@ def main() -> int:
     import io
     from unittest import mock
 
-    def bare(method, path, headers, body=b""):
+    def bare(method, path, headers, body=b"", client="127.0.0.1"):
         h = api.Handler.__new__(api.Handler)
+        h.client_address = (client, 50000)
         h.path, h.headers, h.rfile, h.wfile = path, dict(headers), io.BytesIO(body), io.BytesIO()
         h.server = type("S", (), {"server_address": ("127.0.0.1", PORT)})()
         sent = []
@@ -204,6 +237,13 @@ def main() -> int:
                    {"Host": HOST, "Origin": "tauri://localhost", "Authorization": f"Bearer {TOKEN}"})
     check(sent.get("status") == 200 and sent.get("X-Content-Type-Options") == "nosniff"
           and b"private task text" in h.wfile.getvalue(), "f) in-process: with the bearer, state is served nosniff")
+    with mock.patch.object(api, "API_TOKEN", "configured-for-the-test"):
+        for client, bearer, want in (("127.0.0.1", TOKEN, 200), ("192.168.1.20", TOKEN, 401),
+                                     ("192.168.1.20", "configured-for-the-test", 200)):
+            sent, _h = bare("GET", "/media/state/agent-activity.jsonl",
+                            {"Host": HOST, "Authorization": f"Bearer {bearer}"}, client=client)
+            check(sent.get("status") == want, f"f) in-process: {'install' if bearer == TOKEN else 'configured'} "
+                  f"token from {client} under a made-up loopback Host: {want} ({sent.get('status')})")
     sent, _h = bare("GET", "/media/results/media/smuggled.png", {"Host": HOST})
     check(sent.get("status") == 401, "f) in-process: a results/ link into state/ needs the bearer")
     sent, _h = bare("GET", "/media/results/media/pic.png", {"Host": HOST, "Origin": "tauri://localhost"})
@@ -223,6 +263,45 @@ def main() -> int:
     check(gate.cors_origin("http://evil.example", "192.168.1.20:7843", {7843}) == "", "gate: another host gets none")
     check(gate.rebinding_safe_host("10.0.0.1:7843") and not gate.rebinding_safe_host("evil.example:7843"),
           "gate: an IP literal is safe, a foreign name is not")
+
+    # g) the real entry point on a fresh workspace with SUTANDO_API_TOKEN set: the per-install token exists and works
+    import os
+    import socket
+    import subprocess
+    import time
+    fresh = Path(tempfile.mkdtemp(prefix="agent-api-both-tokens-"))
+    (fresh / "state").mkdir()
+    (fresh / "state" / "agent-activity.jsonl").write_text("{}\n")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([sys.executable, str(REPO / "src" / "agent-api.py")], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=dict(os.environ, SUTANDO_WORKSPACE=str(fresh), SUTANDO_API_TOKEN="configured-for-the-test",
+                                     AGENT_API_BIND="127.0.0.1", AGENT_API_PORT=str(port)))
+    try:
+        # A health read first: the token must be there before any /media/ request could mint it.
+        up, deadline = False, time.monotonic() + 60
+        while not up and proc.poll() is None and time.monotonic() < deadline:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/ping")
+                up = c.getresponse().status == 200
+                c.close()
+            except OSError:
+                time.sleep(0.1)
+        minted = fresh / "state" / gate.LOCAL_API_TOKEN_NAME
+        check(up and minted.is_file(), "g) with SUTANDO_API_TOKEN set, starting up still mints the per-install token")
+        if minted.is_file():
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            c.request("GET", "/media/state/agent-activity.jsonl",
+                      headers={"Origin": "tauri://localhost", "Authorization": f"Bearer {minted.read_text().strip()}"})
+            status = c.getresponse().status
+            c.close()
+            check(status == 200, f"g) and /media/ takes it ({status})")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
 
     server.shutdown()
     if FAILS:

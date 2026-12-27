@@ -196,12 +196,23 @@ CONNECTIONS_BODY_CAP = 16384
 
 
 # /media/ files that need no bearer: embeddable media in the shared folders. Everything else needs it.
+# No SVG here: it can carry script.
 MEDIA_OPEN_DIRS = frozenset({"results", "data", "notes"})
-MEDIA_OPEN_TYPES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mp3", ".wav"})
+MEDIA_OPEN_TYPES = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.avif': 'image/avif',
+    '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg',
+}
 
 
 def connections_bearer() -> str:
     return local_api_gate.local_api_token(WORKSPACE_DIR, API_TOKEN)
+
+
+def install_bearer() -> str:
+    """The per-install secret, minted once, also when SUTANDO_API_TOKEN is set: the desktop app sends this one."""
+    return local_api_gate.local_api_token(WORKSPACE_DIR)
 
 
 def pool_room_bindings(repo: Path, workspace: Path):
@@ -1443,7 +1454,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not (parts[:1] and parts[0] in MEDIA_OPEN_DIRS and media_path.suffix.lower() in MEDIA_OPEN_TYPES):
                 status, why = local_api_gate.bearer_request_allowed(
                     self.headers.get("Origin"), self.headers.get("Host", ""), self.headers.get("Authorization", ""),
-                    expected_token=connections_bearer(), bound_port=self._bound_port())
+                    expected_token=connections_bearer(), bound_port=self._bound_port(),
+                    local_token=install_bearer(), client_ip=self.client_address[0])
                 if why:
                     self.send_json(status, {"error": why})
                     return
@@ -1452,10 +1464,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             # Use a fixed allowlist of safe content types
             SAFE_TYPES = {
-                '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-                '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp',
-                '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg',
-                '.wav': 'audio/wav', '.pdf': 'application/pdf', '.json': 'application/json',
+                **MEDIA_OPEN_TYPES,
+                '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.json': 'application/json',
                 '.txt': 'text/plain', '.html': 'text/html', '.css': 'text/css',
                 '.js': 'application/javascript',
             }
@@ -2048,7 +2058,7 @@ if __name__ == "__main__":
     # lsof guard, so nothing restarted it (2026-07-04 incident; same fix as
     # dashboard, #1709).
     server = http.server.ThreadingHTTPServer((bind, PORT), Handler)
-    connections_bearer()  # the desktop shell reads state/agent-api.token; mint it before the first client
+    install_bearer()  # the desktop shell reads state/agent-api.token; mint it before the first client
     workstream_maintenance_stop = threading.Event()
     workstream_maintenance = threading.Thread(
         target=task_workstreams.run_classifier_maintenance,
