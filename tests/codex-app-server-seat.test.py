@@ -2417,16 +2417,19 @@ class WatcherChild(SeatCase):
     def announcing(self, wake):
         """A watcher that announces a task once `<tmp>/announce-<task file>` exists: with the
         generation written in that file, else the one the task file has at that moment."""
+        # Each note is moved away before it is read: one put there under the same name meanwhile is the next.
         box = Path(self.tmp.name)
         return seat_mod.Watcher(str(self.tasks), wake, script=self.script(
             self.gen_sh() + f'while :; do for f in "{box}"/announce-*; do [ -e "$f" ] || continue; '
-            f'n="${{f##*/announce-}}"; g="$(cat "$f")"; [ -n "$g" ] || g="$(gen "{self.tasks}/$n")"; '
-            'echo "TASK_GENERATION: $n $g"; echo "TASK_FILE: $n"; rm -f "$f"; done; sleep 0.05; done\n'))
+            f'n="${{f##*/announce-}}"; mv "$f" "{box}/taken"; g="$(cat "{box}/taken")"; '
+            f'[ -n "$g" ] || g="$(gen "{self.tasks}/$n")"; '
+            'echo "TASK_GENERATION: $n $g"; echo "TASK_FILE: $n"; done; sleep 0.05; done\n'))
 
     def announce(self, s, name: str, generation: str = ""):
         mark = Path(self.tmp.name) / f"announce-{name}"
-        mark.with_suffix(".tmp").write_text(generation, encoding="utf-8")
-        os.replace(mark.with_suffix(".tmp"), mark)
+        draft = mark.with_name("draft")  # not a name the watcher looks for
+        draft.write_text(generation, encoding="utf-8")
+        os.replace(draft, mark)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and name not in s.watcher.announced:
             time.sleep(0.02)

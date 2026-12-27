@@ -652,6 +652,8 @@ def _proc_stat(pid: int) -> bytes:
 
 def _pid_answers(pid: int) -> "bool | None":
     """True while `pid` answers signal 0, False once no process has it, None when that cannot be told."""
+    if os.name == "nt":
+        return outbox.pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -667,7 +669,7 @@ def process_gone(pid: int) -> bool:
     if outbox.valid_pid(pid) is None:
         return True
     answers = _pid_answers(pid)
-    if answers is not True:
+    if os.name == "nt" or answers is not True:
         return answers is False
     stat = _proc_stat(pid)
     if not stat:
