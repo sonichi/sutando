@@ -761,9 +761,22 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.mgr.note_held(self.req.id, late=True)
         self.assertEqual(self._labels(), ["No", "Run it without the check"])
         self.assertEqual(self._tap(eid="$old", revision=seen), "rejected", "the plain Yes from before")
-        self.assertNotIn(self._reply("Yes", "$typed"), ("applied", "held"), "a typed plain Yes is no answer")
+        for typed in ("Yes", "allow", "Allow", "yes - go on", "allow: go on"):
+            self.assertIsNone(self._reply(typed, f"${typed}"), typed)
         self.assertEqual((self.mgr.get(self.req.id).status, self._pressed()), ("pending", []))
         self.assertEqual((self._tap(eid="$t2"), self._pressed()), ("applied", ["Enter"]))
+
+    def test_when_nobody_checked_the_label_typed_exactly_runs_it_too(self):
+        self._tap(answer="if safe")
+        self.mgr.note_held(self.req.id, late=True)
+        self.assertEqual(self._reply("run it without the check", "$typed"), "applied")
+        self.assertEqual(self._pressed(), ["Enter"])
+
+    def test_a_late_finding_lets_a_typed_yes_answer_again(self):
+        self._tap(answer="if safe")
+        self.mgr.note_held(self.req.id, late=True)
+        self._finding("It is safe.")
+        self.assertEqual((self._reply("allow", "$typed"), self._pressed()), ("applied", ["Enter"]))
 
     def test_words_with_the_labelled_button_are_checked_as_well(self):
         self._tap(answer="if safe")
@@ -874,7 +887,16 @@ class WordsWithAYesHoldItBack(unittest.TestCase):
         self.PROMPT = "This will replace the file.\nPress Enter to continue…"
         self.req = self.mgr.create(tui_gate.requirement_for(
             "blocked-human", "press-enter", self.PROMPT, "s", "awaiting user: press-enter", "blocked"))
+        self.mgr.record_projection(self.req.id, self.req.revision, "$go")
         self.assertEqual(self._tap("continue", answer="if safe"), "held")
+        opens = "“Continue” opens when the check ends, 10 minutes at the latest."
+        self.assertEqual(self._shown().count(f"the answer will appear here. {opens}"), 2)
+        self.assertEqual(self._tap("continue", eid="$soon"), "rejected")
+        self.assertEqual(self.h.last_reason, f"Still checking your words. {opens}")
+        self.mgr.note_held(self.req.id, late=True)
+        typed = {"id": "task-c", "source_message_id": "$c", "user_id": OWNER, "channel_id": "!dm:x",
+                 "reply_to_event": "$go", "task": "Continue"}
+        self.assertIsNone(self.h.offer_task(typed), "its old name runs nothing once nobody checked")
         self.assertEqual(self._pressed(), [])
         self._finding("It replaces a copy.")
         self._tap("continue", eid="$t2")

@@ -510,14 +510,14 @@ def match_action(req: HumanRequirement, text: str):
     # Exact match over the WHOLE action set outranks any prefix, or a shorter
     # sibling label claims the click and eats the rest of the longer one.
     for action in req.actions:
-        for cand in (action.label or "", action.id or ""):
-            c = cand.strip()
+        for cand in held_taps.typed_names(req, action):
+            c = (cand or "").strip()
             if c and low == c.lower():
                 return action, None
     best = None
     for action in req.actions:
-        for cand in (action.label or "", action.id or ""):
-            c = cand.strip()
+        for cand in held_taps.typed_names(req, action):
+            c = (cand or "").strip()
             if not c or not low.startswith(c.lower()):
                 continue
             tail = t[len(c):]

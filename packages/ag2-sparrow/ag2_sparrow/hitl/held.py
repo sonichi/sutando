@@ -39,20 +39,27 @@ def refusing_label(req: Any) -> str:
                  or (a.kind == "tui_select" and _REFUSES.match(a.label))), "")
 
 
-def _no_is_open(req: Any) -> str:
+def _open_now(req: Any) -> str:
+    """What the owner can press while the words are being checked, or when that is again."""
     no = refusing_label(req)
-    return f" “{no}” is open." if no else ""
+    return f"“{no}” is open." if no else (f"“{state(req).get('label') or 'Yes'}” opens when the check ends, "
+                                          f"{UNREAD_AFTER_S / 60:.0f} minutes at the latest.")
 
 
 def still_checking(req: Any) -> str:
     """The answer to a Yes pressed while its words are being checked."""
-    return f"Still checking your words.{_no_is_open(req)}"
+    return f"Still checking your words. {_open_now(req)}"
 
 
 def _own_labels(req: Any) -> None:
     labels = state(req).get("labels") or {}
     for action in req.actions:
         action.label = labels.get(action.id, action.label)
+
+
+def typed_names(req: Any, action: Any) -> tuple:
+    """What a typed reply may call a button: its label or id, but only the label once nobody checked."""
+    return (action.label,) if action.id in (state(req).get("labels") or {}) else (action.label, action.id)
 
 
 def note(req: Any, finding: str = "", late: bool = False) -> None:
@@ -109,4 +116,4 @@ def line(req: Any) -> str:
     if held.get("late"):
         return "Nobody checked your words. Nothing was run."
     return ("Not run yet. Your words are being checked first, and the answer will appear here. "
-            f"{_no_is_open(req).lstrip()}").rstrip()
+            f"{_open_now(req)}")
