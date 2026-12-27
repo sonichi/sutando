@@ -573,6 +573,15 @@ class NoSummary(_Clocked):
         self.assertEqual((self.asked, out["surfaced"]), ([], []))
         self.assertTrue(any(a in e and "summary" in e for e in out["errors"]), out["errors"])
 
+    def test_summary_refuses_an_unknown_row_and_a_bad_id(self):
+        self.self_held()
+        for given in ("cm-00000000", "not-an-id"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc, _ = self.cli("summary", given, "--summary", "a shareable line")
+            self.assertEqual(rc, 2, given)
+            self.assertIn("commitments:", err.getvalue())
+
     def test_once_the_row_has_a_summary_it_goes_the_normal_way(self):
         a = self.private_late_row()
         self.due_at(0)
