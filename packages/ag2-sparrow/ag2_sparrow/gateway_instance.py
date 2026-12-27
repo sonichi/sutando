@@ -227,6 +227,8 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _binding_key(create: bool) -> "bytes | None":
+    if not hasattr(os, "geteuid"):
+        return None  # its owner cannot be checked here
     try:
         path = binding_key_path()
     except OSError:
