@@ -17,6 +17,7 @@ import time
 from typing import NamedTuple, Optional
 
 from . import holder_lock, local_task_protocol
+from .agent_triggers import read_only_message
 
 DONE_KEEP = 2000   # ids kept in state/done; older ones are gone from tasks/ long before
 
@@ -51,12 +52,12 @@ NOTICE_EVERY_S = 24 * 3600
 
 def refusal_body(headers, state_dir="", now=None):
     """What a refused task is answered with: NON_OWNER_REFUSED at most once a day for a sender in a room,
-    and never to another agent, nor for a message that replies to someone else or mentions only the owner.
+    and never to another agent, nor for a message that replies to someone else, mentions only the owner or is only to be read.
     A room that delivers every message would otherwise get the notice under each one. The notice belongs to
     the task that took it: answered again (its result write failed, or it is retried), it says the same."""
     who, room = (headers.get("user_id") or "").strip(), (headers.get("channel_id") or "").strip()
     to_other = (headers.get("addressed_to") or "").strip() or headers.get("owner_mentioned") == "true"
-    if who.split(":", 1)[0].endswith(".agent") or to_other:
+    if who.split(":", 1)[0].endswith(".agent") or to_other or read_only_message(headers):
         return REFUSED_QUIETLY
     if not state_dir or not who:
         return NON_OWNER_REFUSED

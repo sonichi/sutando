@@ -675,7 +675,7 @@ INSERT INTO runtime_requests VALUES ('approval-old1','approval','t',NULL,
              "@test-agent:example.org", "--print"],
             capture_output=True, text=True, env=ENV)
         check(at18.stdout.strip() ==
-              "tmux -S /tmp/e2e-tmux.sock attach-session -t e2e-core",
+              "'tmux' '-S' '/tmp/e2e-tmux.sock' 'attach-session' '-t' '=e2e-core'",
               "attach resolves the tmux argv from the manifest")
         check(inst[0].get("launcher", {}).get("args") == ["serve"]
               and inst[0]["launcher"]["executable"].endswith("bin/sutando"),

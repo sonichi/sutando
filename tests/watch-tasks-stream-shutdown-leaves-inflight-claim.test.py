@@ -60,6 +60,7 @@ never announced to the live core by either watcher.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import shutil
@@ -255,11 +256,12 @@ class Watcher:
         if self.proc is None:
             return
         if graceful:
-            try:
+            # Asked again each second: bash 5.2 can drop a trapped signal (src/stop-child.sh).
+            for _ in range(15):
                 self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=15)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=1)
+                    break
         try:
             os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -418,6 +420,10 @@ def proc_start(pid: int) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def ps_stat(pid: int) -> str:
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
 def seed_delivered(w: Workspace, name: str) -> Path:
     """The state a kill after delivery leaves: sentinel + attribution, task in tasks/."""
     tid = name[:-4]
@@ -516,8 +522,11 @@ def arm_zombie_owner_is_retired() -> None:
         claim = w.claims / "task-z.txt"
         lines = claim.read_text().splitlines() if claim.is_file() else []
         check("the production writer's claim has five lines", len(lines) == 5 and lines[4] != "", str(lines))
-        os.killpg(os.getpgid(w1.proc.pid), signal.SIGTERM)
-        time.sleep(2.0)     # exited, NOT reaped: a zombie
+        # Asked again each second, as in stop(), until it has exited but is NOT reaped: a zombie.
+        for _ in range(15):
+            os.killpg(w1.proc.pid, signal.SIGTERM)
+            if wait_for(lambda: ps_stat(w1.proc.pid).startswith("Z"), 1.0):
+                break
         check("the zombie still answers kill -0", os.kill(w1.proc.pid, 0) is None)
         w.mode("normal")
         w2 = Watcher(w)

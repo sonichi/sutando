@@ -36,6 +36,7 @@ import uuid
 from pathlib import Path
 
 from . import account_switch, card_desk, connector_cards
+from .agent_triggers import read_only_message
 
 FILE, ROOM_FILE = "quota-card.json", "quota-room.json"   # the incident; the owner's DM room
 TASKS_KEEP = 50                 # the owner messages of one limit remembered as told
@@ -241,8 +242,9 @@ class QuotaNotice:
         It is owed (kept, with its card's key) before it is queued, so one that could not be is tried again."""
         agent_card, _ = connector_cards._core()
         sent, _ = agent_card.reply_words(task_text or "")
-        if agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent):
-            return ""                    # not the owner's own words: no account card for it
+        if (agent_card.owner_may_act(sent, dm_only=False) is not None or agent_card.click_tagged(sent)
+                or read_only_message(sent)):
+            return ""                    # not the owner's own words, or not said to this agent: no account card for it
         rec = self.load()
         told = [t for t in rec.get("tasks") or [] if isinstance(t, str)]
         owed = dict(rec.get("owed") or {})

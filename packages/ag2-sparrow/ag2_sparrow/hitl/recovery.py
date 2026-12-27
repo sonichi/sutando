@@ -65,7 +65,7 @@ SEAT_MODEL_SWITCH = "To switch its model, use Change on its Model row in its pro
 
 _LABELS = {REFRESH_OPTIONS: "Refresh options", RETRY_NOW: "Retry now", RESTART_CORE: "Restart core", ESCAPE_PROMPT: "Escape and retry",
            BUY_CREDITS: "Add usage credits", ADD_ACCOUNT: "Add another account",
-           CONTINUE_ACCOUNT: "Copy and continue", CONTINUE_ACCOUNT_ALWAYS: "Always for these two accounts",
+           CONTINUE_ACCOUNT: "Continue this once", CONTINUE_ACCOUNT_ALWAYS: "Continue, and don't ask again",
            LEAVE_ACCOUNT: "Leave it"}
 
 

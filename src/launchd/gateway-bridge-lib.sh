@@ -67,7 +67,7 @@ gateway_restart_alert() {
   mkdir -p "$dir" "$WORKSPACE/results" 2>/dev/null || true
   echo "$now" > "$stamp"
   printf '%s\n' "⚠️ The gateway bridge exited and was automatically restarted." \
-    | python3 "$REPO/src/result_publish.py" "$WORKSPACE/results/proactive-gateway-bridge-restarted-$now.txt"
+    | python3 "$REPO/src/result_publish.py" "$WORKSPACE/results/proactive-gateway-bridge-restarted-$now.txt" --machine-notice
   bash "$REPO/src/macos-notify.sh" "The gateway bridge exited and was automatically restarted." || true
 }
 

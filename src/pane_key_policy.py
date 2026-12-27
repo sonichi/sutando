@@ -12,11 +12,16 @@ read that way is guarded.
 """
 import re
 
-# Claude Code's "This session belongs to another account" screens, as a title alone on its row (POSIX
+# Claude Code's "This session belongs to another account" screens (the first, its copy question, and the
+# "Continue this session as" question after its "don't ask again" row), as a title alone on its row (POSIX
 # ERE, the tmux server's #{C/r:} matcher). Escape there exits the CLI; Enter answers it.
 ACCOUNT_SCREEN_TITLES = (r"^[^A-Za-z0-9]*This session belongs to another account[^A-Za-z0-9]*$",
-                         r"^[^A-Za-z0-9]*Copy this session to [^ ]+@[^ ]+( \([^)]*\))?\?[^A-Za-z0-9]*$")
-ACCOUNT_SCREEN_SHOWN = "#{||:%s}" % ",".join("#{!=:#{C/r:%s},0}" % t for t in ACCOUNT_SCREEN_TITLES)
+                         r"^[^A-Za-z0-9]*Copy this session to [^ ]+@[^ ]+( \([^)]*\))?\?[^A-Za-z0-9]*$",
+                         r"^[^A-Za-z0-9]*Continue this session as [^ ]+@[^ ]+( \([^)]*\))?[^A-Za-z0-9]*$")
+_DRAWN = ["#{!=:#{C/r:%s},0}" % t for t in ACCOUNT_SCREEN_TITLES]
+ACCOUNT_SCREEN_SHOWN = _DRAWN[-1]
+for _t in reversed(_DRAWN[:-1]):
+    ACCOUNT_SCREEN_SHOWN = "#{||:%s,%s}" % (_t, ACCOUNT_SCREEN_SHOWN)
 
 # Keys that move or edit and never confirm or cancel; any other key name is guarded.
 SAFE_KEY_NAMES = frozenset({"up", "down", "left", "right", "bspace", "home", "end", "dc", "delete",

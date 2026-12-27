@@ -316,7 +316,8 @@ Lines 23 and 24 are for the web client.
   about, with their state) and says what each option does. Ask it with
   [`scripts/ask-owner.py`](../scripts/ask-owner.py) and its `--option` / `--default` flags so it
   is a decision card, not a sentence; see the
-  [`pending-questions`](../skills/pending-questions/SKILL.md) skill.
+  [`pending-questions`](../skills/pending-questions/SKILL.md) skill. The agent that acts on the
+  answer sends the card, in its own conversation with the owner (`--acts-on-answer`).
 - A question never tells the owner to edit a row or a database. The engine keeps its own
   bookkeeping.
 - A refusal or a blocker names the way through. It never sends the owner back to the step that

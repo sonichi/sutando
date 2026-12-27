@@ -1,0 +1,25 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "worker_health.v1",
+    "quota_state.v1"
+  ],
+  "health": {
+    "alive": true,
+    "motion": "idle",
+    "condition": "healthy",
+    "reason": null,
+    "since": null,
+    "quota_state": {
+      "v": 1,
+      "state": "unconfirmed",
+      "reason": "account_changed"
+    }
+  }
+}

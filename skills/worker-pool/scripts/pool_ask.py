@@ -44,7 +44,7 @@ sys.path.insert(0, str(_HERE))
 # it lands in is parsed for headers. Repo root is parents[3] from here.
 sys.path.insert(0, str(_HERE.parents[2] / "src"))
 from task_body_guard import confine_user_content, header_safe_value  # noqa: E402
-import skill_config  # noqa: E402
+import skill_config, watched_tasks  # noqa: E401,E402
 
 pr = _sibling("pool_roster")
 rt = _sibling("pool_router")
@@ -127,13 +127,17 @@ def resolve_in(roster, name: str) -> str:
 
 def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
             tier: str = "team", relayed_from: "str | None" = None,
-            parent_task: "str | None" = None, parent_generation: "int | None" = None) -> str:
+            parent_task: "str | None" = None, parent_generation: "int | None" = None,
+            only_read: bool = False) -> str:
     """The task file. `task:` is the LAST header: everything below it is body."""
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}: {tier!r}")
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     reply = (f"Reply by writing results/{task_id}.txt whose FIRST line is {NO_SEND} "
              f"(the asker reads the file directly; nothing is posted to a room).")
+    if only_read:
+        reply += (" This is part of a message that was only sent to be read, not answered: post nothing about it "
+                  "anywhere, tell nobody else, and make no other task from it without --parent-task.")
     # Team-tier collaborator by default (never an owner waiting); relayed content keeps
     # its tier. Branch on intent, sanitize for emission: an unnameable origin is refused.
     origin_of = header_safe_value(relayed_from).strip() if relayed_from is not None else None
@@ -153,10 +157,22 @@ def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
         lines.append(f"parent_task: {header_safe_value(parent_task)}")
         if parent_generation is not None:
             lines.append(f"parent_generation: {int(parent_generation)}")
+    if only_read:
+        lines.append("only_read: true")
     origin = f"[pool-ask from {sender}" + (f", relaying {origin_of}" if origin_of else "") + "]"
     body = confine_user_content(question.strip())
     lines.append(f"task: {origin} {body}\n\n{reply}")
     return "\n".join(lines) + "\n"
+
+
+def _parent_only_read(ws: Path, sender: str, parent_task: str) -> bool:
+    """Whether the message behind `parent_task` was only read, or that cannot be told: in the shared tasks/, and in
+    the asker's own folder when it has one."""
+    folders = [ws / "tasks"]
+    own = _sibling("pool_handoff").own_dirs(ws, sender) if sender != pr.CORE else None
+    if own is not None:
+        folders.append(Path(own[0]))
+    return any(watched_tasks.only_read(ws / "state", tasks, parent_task) is not False for tasks in folders)
 
 
 def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
@@ -182,10 +198,13 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     # Only a supervision probe (no hand-off allowed) reaches an own-dir worker here: into its own inbox.
     tasks = Path(dirs[0]) if own else ws / "tasks"
     tasks.mkdir(parents=True, exist_ok=True)
+    only_read = bool(parent_task) and _parent_only_read(ws, sender, parent_task)
+    if only_read:
+        watched_tasks.carry(ws / "state", task_id)      # before the file: no seat sees it unmarked
     tmp = tasks / f".{task_id}.txt.tmp"
     tmp.write_text(compose(task_id, rid, question, sender=sender, wait=wait_s > 0, tier=tier,
                            relayed_from=relayed_from, parent_task=parent_task,
-                           parent_generation=parent_generation), encoding="utf-8")
+                           parent_generation=parent_generation, only_read=only_read), encoding="utf-8")
     os.replace(tmp, tasks / f"{task_id}.txt")
     out = {"task_id": task_id, "to": rid, "from": sender, "task_file": str(tasks / f"{task_id}.txt")}
     if parent_task:

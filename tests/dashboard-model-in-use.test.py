@@ -6,6 +6,10 @@ the quota in the dashboard. The source is what the credential proxy saw on the
 wire — a launch-time marker goes stale on a mid-session /model switch. Absence
 renders as an honest "model —", never as a guess.
 """
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 import importlib.util
 import pathlib
 import sys

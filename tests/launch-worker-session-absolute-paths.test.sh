@@ -125,7 +125,7 @@ check $? "--print-env leaves the checkout's .claude/settings.json untouched"
 # its own code, so no core invocation could ever emit them.
 core_env="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_PY="$INJECTED_PY" \
     bash "$STARTCLI" --print-core-env 2>/dev/null)"
-if ! printf '%s\n' "$core_env" | grep -qE '^SUTANDO_(WATCHER_CMD|PY)='; then
+if ! grep -qE '^SUTANDO_(WATCHER_CMD|PY)=' <<<"$core_env"; then
   check 0 "core launch forwards neither — env invariance holds"
 else
   echo "    core env leaked: $(printf '%s\n' "$core_env" | grep -E '^SUTANDO_(WATCHER_CMD|PY)=')"

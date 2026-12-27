@@ -29,6 +29,13 @@ def is_refused_for_good(reason: object) -> bool:
                                         or reason.startswith(f"{REFUSED_FOR_GOOD}:"))
 
 
+def is_really_delivered(record: object) -> bool:
+    """A delivery the broker took as the answer, not one it settled by refusing it (a late generation,
+    a closed task): both read DELIVERED."""
+    return (isinstance(record, dict) and record.get("status") == "DELIVERED"
+            and not str(record.get("provider_ref") or "").startswith("settled:"))
+
+
 class DesignAClaimBackend:
     """A: free-standing claim records + flock-serialized transitions.
     Reclaim TTL is A's dead-owner recovery window; force-release exists
@@ -38,13 +45,15 @@ class DesignAClaimBackend:
     persists_provider_ref = True       # ...and the provider's reference (an event id)
     records_source_digest = True       # publish(source_ready_sha256=) persists the source
     records_lifecycle = True           # publish(lifecycle=) persists the claim the item was published under
+    records_made_for = True            # publish(made_for=) persists the agent and owner the item was first for
 
     capabilities = BackendCapabilities(supports_force_release=True)
 
     def __init__(self, root: Path, reclaim_ttl_s: float = 300.0,
                  retry_schedule: Optional[outbox.RetrySchedule] = None,
-                 clock=time.time, republish_delivered: bool = True,
-                 replace_refused: Optional[Callable[[str], Optional[str]]] = None):
+                 clock=lambda: time.time(), republish_delivered: bool = True,
+                 replace_refused: Optional[Callable[[str], Optional[str]]] = None,
+                 marks_refused: bool = True, dates_unclear: bool = False):
         self.root = Path(root)
         self.reclaim_ttl_s = reclaim_ttl_s
         self.retry_schedule = retry_schedule
@@ -53,11 +62,14 @@ class DesignAClaimBackend:
         # Opt-in: a payload refused for good is replaced once by `replace_refused(stored)` and
         # retried as any failure is; with no replacement left it parks as `refused_for_good()`.
         self.replace_refused = replace_refused
+        self.dates_unclear = dates_unclear      # its server knows a repeat for a while only (outbox.REPEAT_WITHIN_S)
+        self.marks_refused = marks_refused      # False: such a park keeps the refusal's own reason
 
     def publish(self, item_id: str, payload: bytes, *,
                 republish_delivered: Optional[bool] = None,
                 source_ready_sha256: Optional[str] = None,
-                lifecycle: Optional[dict] = None) -> bool:
+                lifecycle: Optional[dict] = None,
+                made_for: Optional[dict] = None) -> bool:
         allow_republish = (self.republish_delivered if republish_delivered is None
                            else republish_delivered)
         with outbox._item_lock(self.root, item_id):
@@ -79,6 +91,10 @@ class DesignAClaimBackend:
             }
             if lifecycle is not None:
                 record["lifecycle"] = dict(lifecycle)
+            if self.dates_unclear:
+                record["refusals"] = 0
+            if made_for is not None:
+                record["made_for"] = dict(made_for)     # whose it was when it first entered delivery
             outbox._write_item(self.root, item_id, record)
             return True
 
@@ -117,8 +133,14 @@ class DesignAClaimBackend:
                     self.root, item_id, self.reclaim_ttl_s):
                 return None
             # A recorded receipt or an interrupted send is settled first, never spent as a retry.
-            unsettled = outbox.dispatch_unsettled(outbox._read_item(self.root, item_id))
-            if self.retry_schedule is not None and not unsettled and not outbox.retry_ready_locked(
+            record = outbox._read_item(self.root, item_id)
+            if self.dates_unclear and outbox.date_older_tries(record):
+                outbox._write_item(self.root, item_id, record)
+            unsettled = outbox.dispatch_unsettled(record)
+            too_late = not unsettled and outbox.too_late_to_repeat(record, self.clock())
+            if too_late:
+                outbox.park_item(self.root, item_id, "outcome-unknown")
+            if too_late or self.retry_schedule is not None and not unsettled and not outbox.retry_ready_locked(
                     self.root, item_id, self.retry_schedule, self.clock()):
                 if recovered_torn:
                     outbox._release_locked(self.root, item_id, worker)
@@ -171,7 +193,7 @@ class DesignAClaimBackend:
             elif terminal_reason and (self.replace_refused is None
                                       or not self._replace_refused_locked(item_id)):
                 outbox.note_attempt(self.root, item_id)
-                outbox.park_item(self.root, item_id, terminal_reason if self.replace_refused is None
+                outbox.park_item(self.root, item_id, terminal_reason if self.replace_refused is None or not self.marks_refused
                                  else refused_for_good(terminal_reason))
             else:
                 if self.retry_schedule is not None:
@@ -240,6 +262,12 @@ class DesignAClaimBackend:
 
     def attempts(self, item_id: str) -> int:
         return outbox.attempts_for(self.root, item_id)
+
+    def note_refusal(self, item_id: str, maybe_posted: bool, counted: bool = True) -> int:
+        return outbox.note_refusal(self.root, item_id, self.clock(), maybe_posted, counted)
+
+    def too_late_to_repeat(self, item_id: str) -> bool:
+        return outbox.too_late_to_repeat(outbox._read_item(self.root, item_id), self.clock())
 
     def park(self, item_id: str, reason: str) -> None:
         outbox.park_item(self.root, item_id, reason)

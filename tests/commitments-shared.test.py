@@ -666,6 +666,22 @@ class SelfHolder(_Base):
         with mock.patch.object(cli, "_self_mxid", lambda: "@other:example.invalid"):
             self.assertEqual(cli._notify_holder({"id": "cm-1", "holder": HOLDER}, None), cli.NOT_SENT)
 
+    def test_the_agent_a_second_connection_posts_as_never_mentions_itself(self):
+        import channel_credentials
+        rec, calls = {"id": "cm-1", "holder": HOLDER, "action": "a", "deadline": "2026-01-01T00:00:00+00:00"}, []
+        posts_as = {ROOM: HOLDER}.get
+        with mock.patch.object(cli, "_self_mxid", lambda: "@primary:example.invalid"), \
+                mock.patch.object(channel_credentials, "room_agent_mxid", posts_as), \
+                mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            for ask in (cli._notify_holder(rec, ROOM), cli._escalate_holder(rec, ROOM),
+                        cli._notify_lead(rec, ROOM, HOLDER), cli._escalate_lead(rec, ROOM, HOLDER)):
+                self.assertEqual(ask, cli.SELF)
+            self.assertEqual(calls, [])
+            self.assertEqual(cli._notify_holder(rec, "!other:example.invalid"), cli.SENT)
+            self.assertEqual(cli._notify_holder({**rec, "holder": "@primary:example.invalid"}, ROOM), cli.SELF)
+        with mock.patch.object(channel_credentials, "room_agent_mxid", side_effect=RuntimeError("none")):
+            self.assertEqual(cli._sender_mxid(ROOM), "")
+
     def test_unreadable_own_identity_still_mentions_the_holder(self):
         import agent_display_name
         calls = []

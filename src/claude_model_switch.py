@@ -12,6 +12,7 @@ and for ag2-sparrow's claude-local adapter (bundled verbatim; the package drift 
     python3 claude_model_switch.py baseline <model> --settings FILE           # pre-send evidence + FILE's mark
     python3 claude_model_switch.py settled <model> --settings FILE --baseline B  # 1 when the screen shows
                                                        # a NEW switch line (a size-omitted [1m] one only after a fresh save)
+    python3 claude_model_switch.py unavailable <model>  # Claude Code's words that it cannot be used, '' when it said none
     python3 claude_model_switch.py confirm-text         # the text of Claude Code's confirm dialog
 """
 from __future__ import annotations
@@ -58,13 +59,20 @@ def composer_typed(shown) -> "str | None":
 def accept_pattern(model: str) -> str:
     """Claude Code's line for a switch to `model`, as an ERE to match ignoring case. It echoes display
     names ("Set model to Opus 4.6"): an alias accepts any version of its family at a boundary, an id
-    exactly its own version ("Opus 5" is not "Opus 5.1")."""
+    exactly its own version ("Opus 5" is not "Opus 5.1"). For an id it does not know, Claude Code has no
+    display name and echoes the id as typed, so an id also accepts exactly itself, never a longer one."""
     plain = re.sub(r"\[1m\]$", "", model)
     family = re.sub(r"^claude-([a-z]+)-?.*", r"\1", plain)
     version = re.match(r"^claude-[a-z]+-([0-9]+(-[0-9]+)*)", plain)
     if version:
-        return r"%s %s %s([^0-9.]|$)" % (MODEL_SET, family, version.group(1).replace("-", r"\."))
-    return r"%s %s( [0-9][0-9.]*)?([^0-9.a-z]|$)" % (MODEL_SET, re.escape(family))
+        named = r"%s %s([^0-9.]|$)" % (family, version.group(1).replace("-", r"\."))
+    else:
+        named = r"%s( [0-9][0-9.]*)?([^0-9.a-z]|$)" % re.escape(family)
+    if not model.startswith("claude-"):
+        return "%s %s" % (MODEL_SET, named)
+    # re.escape also escapes "-", which an ERE leaves undefined.
+    typed = re.sub(r"([.\[\]])", r"\\\1", model)
+    return r"%s (%s|%s([^a-z0-9.[-]|$))" % (MODEL_SET, named, typed)
 
 
 def model_accepted(model: str) -> "re.Pattern":
@@ -102,6 +110,26 @@ def evidence(model: str, shown) -> "tuple[int, int]":
     pattern = model_accepted(model)
     omitted = sum(1 for line in (shown or "").splitlines() if pattern.search(line) and not STATES_SIZE.search(line))
     return accepted_count(model, shown), omitted
+
+
+# Claude Code's own answers that a model cannot be used here; a failed check (network, sign-in) is not one.
+UNAVAILABLE = re.compile(r"\bnot found\b|\bisn.t available\b|\bis not available\b|\bmay not (?:exist|have access)\b"
+                         r"|\brestricted by your organization\b", re.I)
+
+
+def unavailable(model: str, shown) -> str:
+    """Claude Code's answer to the last `/model <model>` on screen when it says the model cannot be used, else ''."""
+    lines = (shown or "").splitlines()
+    at = max((i for i, ln in enumerate(lines) if ln.strip().lstrip("❯> ").strip() == "/model " + model), default=None)
+    if at is None:
+        return ""
+    said = []
+    for ln in lines[at + 1:at + 5]:
+        if not ln.strip() or ln.strip()[:1] in "❯─●⏺✻":
+            break
+        said.append(ln.strip().lstrip("⎿").strip())
+    text = " ".join(said)
+    return text if UNAVAILABLE.search(text) and not text.startswith(MODEL_SET) else ""
 
 
 def saved_setting(settings_file) -> str:
@@ -159,6 +187,9 @@ def main(argv) -> int:
     if argv[:1] == ["count"] and len(argv) == 2 and MODEL_RE.match(argv[1]):
         print(accepted_count(argv[1], sys.stdin.read()))
         return 0
+    if argv[:1] == ["unavailable"] and len(argv) == 2 and MODEL_RE.match(argv[1]):
+        print(unavailable(argv[1], sys.stdin.read()))
+        return 0
     if argv[:1] == ["baseline"] and len(argv) == 4 and argv[2] == "--settings" and MODEL_RE.match(argv[1]):
         print(baseline(argv[1], sys.stdin.read(), argv[3]))
         return 0
@@ -166,7 +197,7 @@ def main(argv) -> int:
             and MODEL_RE.match(argv[1])):
         print("1" if settled(argv[1], sys.stdin.read(), argv[3], argv[5]) else "0")
         return 0
-    print("usage: claude_model_switch.py model-pattern | accept <model> | count <model> | "
+    print("usage: claude_model_switch.py model-pattern | accept <model> | count <model> | unavailable <model> | "
           "baseline <model> --settings FILE | settled <model> --settings FILE --baseline B | confirm-text", file=sys.stderr)
     return 2
 

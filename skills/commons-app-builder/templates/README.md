@@ -88,8 +88,9 @@ chunks of at most 20,000 bytes.
 
 - `tests/commons-app-builder-templates.test.mjs` runs every page against a fake
   `window.artifact` and checks each control's data path: the exact `createRow` and `write`
-  calls, the empty and error states, consent pending, a refused write retrying, and the
-  game's replay, turn order and win detection.
+  calls, the empty and error states, consent pending, a refused write retrying, a save whose
+  outcome is unknown (one row, with a retry token and without), and the game's replay, turn
+  order and win detection.
 - `tests/commons-app-builder-templates.test.py` checks each schema (types, options, groups,
   `created_by` present, no declared title column, views pointing at real columns), that every
   column a page names exists in its schema, and the phone-first CSS contract.

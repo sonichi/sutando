@@ -43,8 +43,8 @@ function agent(opts: { check?: WorkRequestCheck; submit?: (args: Record<string, 
 	return { relay, store, submitted, logs, notices };
 }
 
-test('a call re-issued after its result was returned is closed quietly and never resent', async () => {
-	const { relay, store, submitted, logs, notices } = agent({
+test('a repeat is submitted, also after its answer was said', async () => {
+	const { relay, store, submitted } = agent({
 		// The check compares the new request with open AND recently answered tasks.
 		check: async ({ task, openTasks, answeredTasks }) => {
 			const same = [...openTasks, ...(answeredTasks ?? [])].find((t) => t.text === task);
@@ -60,25 +60,16 @@ test('a call re-issued after its result was returned is closed quietly and never
 	assert.match(await first, /the apple is red/);
 	assert.equal(store.get('task-1')?.delivery, 'injected');
 
-	// The model re-issues the same call before saying the result: closed, not resent, told to say the result now.
-	const acknowledged = notices.length;
-	const again = await relay.invoke('work', { task: 'find the apple' });
-	assert.equal(notices.length, acknowledged, 'no "on it" for something already answered');
-	assert.deepEqual(submitted, ['find the apple'], 'the core must not see the request twice');
-	assert.match(again, /already came back through its earlier call/);
-	assert.match(again, /Say it to the user now/);
-	assert.ok(logs.some((l) => l.includes('asked again before its result was said')), logs.join('\n'));
-	// Said, and re-issued with no user turn since: an orphan, closed quietly.
-	store.set('task-1', 'spoken');
-	const orphan = await relay.invoke('work', { task: 'find the apple' });
-	assert.match(orphan, /Stay silent/);
-	assert.deepEqual(submitted, ['find the apple']);
-	// Said, and the user asked again afterwards ("check it again"): a new request, sent.
-	relay.onUserTurn('find the apple again', Date.now() + 1);
+	// An injected answer still permits a new marked request.
+	const again = relay.invoke('work', { task: 'find the apple' });
+	await new Promise((r) => setImmediate(r));
+	assert.deepEqual(submitted, ['find the apple', 'find the apple']);
+	relay.endAllCalls('continuing');
+	await again;
+	for (const id of ['task-1', 'task-2']) store.set(id, 'spoken');
 	const repeat = relay.invoke('work', { task: 'find the apple' });
 	await new Promise((r) => setImmediate(r));
-	assert.deepEqual(submitted, ['find the apple', 'find the apple'], 'a deliberate repeat reaches the core');
-	assert.ok(logs.some((l) => l.includes('asked again after a user turn; sent as a new request')));
+	assert.equal(submitted.length, 3);
 	relay.endAllCalls('continuing');
 	await repeat;
 });
@@ -178,7 +169,7 @@ test('a submitted request is acknowledged by a separate notice; the call stays o
 	assert.match(await call, /the cat is drawn/);
 });
 
-test('no "on it" when the check asks the user; a duplicate of an open task is told it is on its way; nothing said when the call is aborted or the core is offline', async () => {
+test('no "on it" when the check asks the user; a suspected repeat is acknowledged like any request; nothing said when the call is aborted or the core is offline', async () => {
 	for (const verdict of [{ action: 'ask', question: 'Which PR?' }, { action: 'duplicate', of: 'task-open' }] as const) {
 		const notices: string[] = [];
 		const store = createVoiceTaskStore();
@@ -187,7 +178,7 @@ test('no "on it" when the check asks the user; a duplicate of an open task is to
 		void relay.invoke('work', { task: 'check the PR' });
 		await new Promise((r) => setTimeout(r, 20));
 		if (verdict.action === 'ask') assert.equal(notices.length, 0, 'ask: nothing said to be "on it"');
-		else { assert.equal(notices.length, 1); assert.match(notices[0], /already sent to the core and its result will be told/); }
+		else { assert.equal(notices.length, 1); assert.match(notices[0], /Tell the user in one short sentence that you are on it/); }
 		relay.endAllCalls('continuing');
 	}
 	// Aborted during submit: the call ends with "continuing" and no acknowledgement follows it.
