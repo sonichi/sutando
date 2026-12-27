@@ -45,6 +45,7 @@ class Rejection(unittest.TestCase):
         """What a new process starts with: nothing in memory."""
         gw._FAILED_TAKES.update(file=None, tries={})
         gw._TAKE_FAULTS["acks_unread"] = False
+        gw._INFLIGHT_DEGRADED = False
 
     def stage(self, path, text):
         if self.fault and path.name.startswith("task-"):
@@ -353,6 +354,7 @@ class Rejection(unittest.TestCase):
             "archived": lambda: (archive.mkdir(), (archive / f"{TID}.txt").write_text("x")),
             "answered": lambda: (gw.RESULTS_DIR / f"{TID}.txt").write_text("x"),
             "in flight": lambda: self.inflight.add(TID),
+            "in flight, unreadable": lambda: (gw.INFLIGHT_FILE.write_text("not json"), gw._load_inflight()),
             "ack owed": lambda: gw.PENDING_ACK_FILE.write_text(json.dumps({TID: True})),
             "ack owed, unreadable": lambda: gw.PENDING_ACK_FILE.write_text("not json"),
             "ack owed, not a map": lambda: gw.PENDING_ACK_FILE.write_text("[]"),
