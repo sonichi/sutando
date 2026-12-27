@@ -24,9 +24,8 @@ from typing import Callable, Iterator, Optional
 
 LOCK_WAIT_SEC = 10
 NEW_FILE_MODE = 0o644
-# Our folder is made without the owner's write bit, in the one call that makes it: whoever has the flock knows such a
-# folder is left over. An older copy's folder has the bit. Where a system doesn't keep it (Windows), the folder of a killed
-# writer counts as an older copy's; the one of a save that ended is known by its inode and goes at once.
+# Our folder is made without the owner's write bit: whoever has the flock knows such a folder is left over. An older copy's
+# has the bit. Where a system keeps none (Windows), the folder of a killed writer counts as an older copy's.
 OUR_FOLDER_MODE = 0o555
 # An older copy holds its folder for seconds. One this old, and still the same after a wait, was left by one that was killed.
 LEFT_BEHIND_SEC = 600
