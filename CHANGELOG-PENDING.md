@@ -105,6 +105,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 - cron-gate: a task that already has its answer no longer defers gated cron jobs while its file is still in `tasks/`. A task whose state cannot be read still defers them.
 - health-check: `cron-blocked` names every scheduler-owned prompt job blocked by an answered task, with the task file; the daily check says the same instead of "the schedule itself did not fire".
 - worker-pool: the card and the message after an approval name a worker once when its agent has the same name ("Pylon now has its own agent." instead of "pylon is Pylon's own agent now."). ([#7928])
+- task-watch Mod: a message queued in the core's terminal before Esc runs, and the waiting tasks now go out after it instead of being held until someone types there. Esc with nothing queued holds them as before. ([#7884])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])
 - Voice: a plain screen recording with subtitles now also takes the voice agent's words; before, only a phone call's words became subtitles.
