@@ -440,7 +440,7 @@ class TestAgainstTheRealInstaller(unittest.TestCase):
         self._tmp.cleanup()
 
     def _repo(self, stop_command, archive_command=None):
-        r = Path(self._tmp.name) / f"repo{abs(hash((stop_command, archive_command))) % 99999}"
+        r = Path(tempfile.mkdtemp(prefix="repo", dir=self._tmp.name))
         (r / "src").mkdir(parents=True)
         (r / ".claude").mkdir(parents=True)
         (r / "src" / "install-claude-hooks.sh").write_text(self.installer_src)

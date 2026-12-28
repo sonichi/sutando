@@ -283,6 +283,18 @@ class Record(unittest.TestCase):
             self.assertEqual(op.load_asks(Path(d) / "missing"), {})
             self.assertEqual(op.load_asks(None), {})
 
+    def test_a_ledger_row_in_another_case_still_covers_the_pr(self):
+        """GitHub resolves owner/repo case-insensitively; older rows keep whatever spelling they had."""
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Path(d) / "review-asks.jsonl"
+            ledger.write_text(json.dumps({"repo": "O/R", "pr": 1, "reviewer": "r",
+                                          "ts": "2026-11-14T11:00:00Z"}) + "\n")
+            asks = op.load_asks(ledger)
+            p = pr(committed="2026-11-14T10:00:00Z")
+            self.assertTrue(op.asked_since_content(asks, "o/r#1", "needs_reviewer", p))
+            self.assertTrue(op.asked_since_content(asks, "O/R#1", "needs_reviewer", p))
+            self.assertFalse(op.asked_since_content(asks, "o/rr#1", "needs_reviewer", p), "control")
+
     def test_an_ask_before_a_base_merge_still_covers_it(self):
         asks = {"o/r#1": "2026-11-14T11:00:00Z"}
         self.assertTrue(op.asked_since_content(asks, "o/r#1", "needs_reviewer", merged_base()),

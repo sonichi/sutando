@@ -20,10 +20,11 @@ THREE states and lets the caller choose which risk it carries.
 from __future__ import annotations
 
 # confirmed = an event id came back. unconfirmed = 200 with nothing proving
-# delivery. failed = transport or HTTP error.
+# delivery. failed = transport or HTTP error. not_sent = refused before any network call.
 CONFIRMED = "confirmed"
 UNCONFIRMED = "unconfirmed"
 FAILED = "failed"
+NOT_SENT = "not_sent"
 
 
 def event_id_of(parsed) -> str | None:

@@ -13,9 +13,12 @@ isolate_os_environ()
 import io
 import json
 import os
+import queue
+import subprocess
 import sys
 import shutil
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -26,6 +29,7 @@ from unittest import mock
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 import core_block_signal as cbs  # noqa: E402
+import file_lock  # noqa: E402
 
 SOCK = "/tmp/test-sutando.sock"
 
@@ -321,6 +325,83 @@ class TestClearIsScopedToTheInteraction(unittest.TestCase):
 FAKE_APP_SERVER = os.path.join(_HERE, "fixtures", "fake-codex-app-server.py")
 
 
+@unittest.skipUnless(file_lock.fcntl, "flock")
+class TestTheLockIsTheOneItWas(unittest.TestCase):
+    """Hooks of the version before may still run: they flock the whole <path>.lock, exclusively, and wait for it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = cbs.record_path(self.tmp.name, SOCK, "%1")
+        self.path.parent.mkdir(parents=True)
+        self.flock, self.fcntl = file_lock.fcntl.flock, file_lock.fcntl
+
+    def record(self):
+        return cbs.record_event(self.tmp.name, SOCK, "%1", 42, {"hook_event_name": "PermissionRequest"}, "claude", "s")
+
+    def test_it_is_held_against_everybody_until_the_record_is_replaced(self):
+        def others(kind):
+            with open(f"{self.path}.lock", "a") as lock:
+                try:
+                    self.flock(lock, kind | self.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return "wait"
+                return "enter"
+
+        def write(*args, **kwargs):
+            seen.append(others(self.fcntl.LOCK_SH))
+            written = real(*args, **kwargs)
+            seen.append(others(self.fcntl.LOCK_EX))
+            return written
+        seen, real = [], cbs.write
+        with mock.patch.object(cbs, "write", write):
+            self.assertEqual(self.record(), self.path)
+        self.assertEqual((seen, others(self.fcntl.LOCK_EX)), (["wait", "wait"], "enter"))
+
+    def test_it_waits_for_a_holder_and_then_records(self):
+        asked, done = queue.Queue(), []
+
+        def flock(fd, kind):
+            asked.put(kind)
+            return self.flock(fd, kind)
+        with open(f"{self.path}.lock", "a") as lock, mock.patch.object(self.fcntl, "flock", flock):
+            self.flock(lock, self.fcntl.LOCK_EX)
+            hook = threading.Thread(target=lambda: done.append(self.record()))
+            hook.start()
+            self.assertEqual(asked.get(timeout=60), self.fcntl.LOCK_EX, "exclusive, and it waits")
+            self.assertEqual((done, self.path.exists()), ([], False))
+            self.flock(lock, self.fcntl.LOCK_UN)
+            hook.join(60)
+        self.assertEqual(done, [self.path])
+
+
+class TestWithoutPosixModules(unittest.TestCase):
+    def test_it_and_the_supervisor_load_as_on_windows(self):
+        load = ("import ctypes.util, importlib.util, sys, types\n"
+                "class Gone:\n"
+                "    def find_spec(self, name, path=None, target=None):\n"
+                "        if name in ('fcntl', 'termios', 'tty', 'pty', 'pwd', 'grp', 'resource'):\n"
+                "            raise ModuleNotFoundError(f'No module named {name!r}', name=name)\n"
+                "import subprocess, tempfile, shutil, pathlib  # these may ask for one of them, and cope\n"
+                "for name in ('fcntl', 'pwd', 'grp', 'resource'): sys.modules.pop(name, None)\n"
+                "sys.meta_path.insert(0, Gone())\n"
+                "sys.modules['msvcrt'] = types.ModuleType('msvcrt')\n"
+                "def cdll(name, *args, **kwargs):\n"
+                "    if name is None: raise TypeError(\"argument of type 'NoneType' is not iterable\")\n"
+                "    raise FileNotFoundError(f'Could not find module {name!r}')\n"
+                "ctypes.CDLL = cdll\n"
+                "sys.platform = 'win32'\n"
+                "spec = importlib.util.spec_from_file_location('loaded', sys.argv[1])\n"
+                "module = importlib.util.module_from_spec(spec); sys.modules['loaded'] = module\n"
+                "spec.loader.exec_module(module)\n")
+        for name in ("core_block_signal.py", "core-input-watch.py", "recovery_gate.py"):
+            with self.subTest(name):
+                src = Path(cbs.__file__).resolve().parent
+                r = subprocess.run([sys.executable, "-c", load, str(src / name)], capture_output=True, text=True,
+                                   timeout=60, env={**os.environ, "PYTHONPATH": str(src)})
+                self.assertEqual(r.returncode, 0, r.stderr[-800:])
+
+
 class TestCodexArgs(unittest.TestCase):
     def test_each_event_is_a_valid_toml_override_and_trust_is_never_bypassed(self):
         repo = "/tmp/a repo/with 'quote\" and \\slash"
@@ -336,6 +417,9 @@ class TestCodexArgs(unittest.TestCase):
             self.assertEqual(handler["command"], cbs.codex_hook_command(repo))
             self.assertIn("with 'quote\" and \\slash", handler["command"].replace("'\"'\"'", "'"))
         self.assertEqual(tuple(seen), cbs.CODEX_EVENTS)
+
+
+needs_an_app_server = unittest.skipIf(os.name == "nt", "its client waits on a pipe with select, which Windows has for sockets only")
 
 
 class TestSeedCodexTrust(unittest.TestCase):
@@ -367,6 +451,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         except OSError:
             return []
 
+    @needs_an_app_server
     def test_first_seed_trusts_all_five_then_is_idempotent(self):
         self.assertEqual(self.seed(), "trusted")
         w = self.writes()
@@ -376,11 +461,13 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertEqual(self.seed(), "already-trusted")
         self.assertEqual(len(self.writes()), 1)
 
+    @needs_an_app_server
     def test_a_foreign_hook_is_never_trusted(self):
         os.environ["FAKE_FOREIGN"] = "1"
         self.assertEqual(self.seed(), "trusted")
         self.assertNotIn("/u/hooks.json:stop:0:0", self.writes()[0]["value"])
 
+    @needs_an_app_server
     def test_a_changed_command_is_trusted_again(self):
         self.seed()
         trust = json.loads(Path(self.home, "fake-trust.json").read_text())
@@ -389,6 +476,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         Path(self.home, "fake-trust.json").write_text(json.dumps(trust))
         self.assertEqual(self.seed(), "trusted")
 
+    @needs_an_app_server
     def test_a_codex_that_never_answers_is_given_up_on_quickly(self):
         with open(self.codex, "w") as f:
             f.write("#!/bin/sh\nexec sleep 60\n")
@@ -398,6 +486,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 5)
         self.assertLessEqual(cbs.SEED_TIMEOUT_S, 5)
 
+    @needs_an_app_server
     def test_failures_raise(self):
         os.environ["FAKE_MODE"] = "exit"
         with self.assertRaises(RuntimeError):
@@ -406,6 +495,7 @@ class TestSeedCodexTrust(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.seed()
 
+    @needs_an_app_server
     def test_an_rpc_error_or_a_short_list_raises(self):
         for mode, needle in (("error", "hooks unavailable"), ("partial", "listed 2 of")):
             os.environ["FAKE_MODE"] = mode
@@ -414,6 +504,7 @@ class TestSeedCodexTrust(unittest.TestCase):
             self.assertIn(needle, str(cm.exception))
         self.assertEqual(self.writes(), [])
 
+    @needs_an_app_server
     def test_close_survives_a_process_that_will_not_die(self):
         srv = cbs._AppServer([self.codex, "app-server"], dict(os.environ, CODEX_HOME=self.home), self.tmp.name, 5)
         real_kill = srv.p.kill

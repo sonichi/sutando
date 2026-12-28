@@ -8,7 +8,8 @@
   "config": {
     "COLLAB_MAP_ROOM": "",
     "COLLAB_MAP_DATABASE": "",
-    "COLLAB_MAP_CACHE_MAX_HOURS": "24"
+    "COLLAB_MAP_CACHE_MAX_HOURS": "24",
+    "PR_OPENER_LOOKUP_AFTER_HOURS": "24"
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"

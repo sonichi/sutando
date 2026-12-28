@@ -53,6 +53,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 	'skills',
 	'notifications',
 	'egress',
+	'launch',
 ]);
 
 /**
@@ -72,6 +73,7 @@ const OBJECT_TOP_LEVEL_KEYS = new Set([
 	'skills',
 	'notifications',
 	'egress',
+	'launch',
 ]);
 
 /**

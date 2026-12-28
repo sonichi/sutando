@@ -26,6 +26,15 @@ display = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(display)
 
 
+def _answer(url, token, method="GET", body=None):
+    """What a homeserver answers for a room without display settings and an agent without a profile field."""
+    if method == "PUT":
+        return 200, {} if "/profile/" in url else {"event_id": "$e"}
+    if "/profile/" in url:
+        return 404, {"errcode": "M_NOT_FOUND"}
+    return 200, [{"type": "m.room.create", "state_key": "", "content": {}}]
+
+
 class DisplayGateBinds(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ, hermetic_env(**{"MATRIX_HS_URL": "http://hs.test",
@@ -36,7 +45,7 @@ class DisplayGateBinds(unittest.TestCase):
         self.addCleanup(self._gate_dir.cleanup)
         self._req_calls = []
         self._real_req = display._req
-        display._req = lambda *a, **k: (self._req_calls.append(a), (200, {}))[1]
+        display._req = lambda *a, **k: (self._req_calls.append(a), _answer(*a))[1]
         self.addCleanup(setattr, display, "_req", self._real_req)
 
     def _gate(self, doc):
@@ -93,7 +102,7 @@ class DisplayBranches(unittest.TestCase):
         self.addCleanup(env.stop)
         self._real_req = display._req
         self.addCleanup(setattr, display, "_req", self._real_req)
-        display._req = lambda *a, **k: (200, {})
+        display._req = _answer
 
     def test_missing_env_is_usage_error(self):
         os.environ["MATRIX_AS_TOKEN"] = ""
@@ -108,7 +117,7 @@ class DisplayBranches(unittest.TestCase):
     def test_every_setter_lands_in_content(self):
         seen = {}
         display._req = lambda url, tok, method="GET", body=None: (
-            seen.update({"body": body}) or (200, {}))
+            seen.update({"body": body}) or _answer(url, tok, method))
         rc = display.main(["!r:test", "--clear", "--base-color", "#112233",
                            "--corner", "tl", "--shape", "star",
                            "--worker-color", "w1=#445566", "--description", "d",
@@ -132,7 +141,7 @@ class DisplayBranches(unittest.TestCase):
     def test_worker_name_persists_and_blank_is_usage_error(self):
         seen = {}
         display._req = lambda url, tok, method="GET", body=None: (
-            seen.update({"body": body}) or (200, {}))
+            seen.update({"body": body}) or _answer(url, tok, method))
         rc = display.main(["!r:test", "--clear", "--worker-name", "worker-1=Scout"])
         self.assertEqual(rc, 0)
         self.assertEqual(seen["body"]["names"], {"worker-1": "Scout"})

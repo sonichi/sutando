@@ -130,6 +130,8 @@ class HumanRequirement:
     room: str = ""
     # The revision the accepted tap answered: with `chosen_action`, which tap the card is on.
     accepted_revision: Optional[int] = None
+    # The event id of that tap; "" on a card accepted before this was kept, or by a caller that has none.
+    accepted_event: str = ""
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -169,6 +171,7 @@ class HumanRequirement:
         self.status = STATUS_PENDING
         self.chosen_action = None
         self.accepted_revision = None
+        self.accepted_event = ""
         self.answer = None
         self.revision += 1
         self.updated_at = time.time()
@@ -271,6 +274,8 @@ class ActionReply:
     # Where the reply came from and who sent it, as the transport attests them.
     room: str = ""
     sender: str = ""
+    # The tap's own event id, from the transport, never from the payload.
+    event_id: str = ""
 
     @classmethod
     def from_wire(cls, payload: Dict[str, Any]) -> "ActionReply":

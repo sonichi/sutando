@@ -168,7 +168,10 @@ class HeldInbox:
 
 
 def _lock(workspace: Path, which: tuple = LOCK):
-    import fcntl
+    try:
+        import fcntl
+    except ModuleNotFoundError:
+        from file_lock import FLOCK as fcntl
     path = Path(workspace).joinpath(*which)
     path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(path, "a+")

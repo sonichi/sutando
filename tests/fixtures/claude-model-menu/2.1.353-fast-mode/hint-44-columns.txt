@@ -1,0 +1,20 @@
+  Select model
+  Your pick is the default for new
+  sessions. For other models, use --model.
+
+  ❯ 1. Default             ✔  Opus 5.5
+       (recommended)
+    2. Opus                   Opus 5.5
+    3. Fable                  Fable 5.2
+    4. Sonnet                 Sonnet 5.5
+    5. Haiku                  Haiku 5.5
+
+  For complex work and everyday tasks
+
+  ◐ Medium effort (default) ←/→ to adjust
+
+  Use /fast to turn on fast mode (Opus
+  5.5).
+
+  s to use this session only · enter to
+  save · esc to cancel

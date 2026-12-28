@@ -24,6 +24,20 @@ def gateway(tier="owner", source="ag2space", user="@person:example.org"):
             f"user_id: {user}\naccess_tier: {tier}\n")
 
 
+AGENT = "@helper.agent:example.org"
+
+
+def schedule_run(user=AGENT, tier="owner", event="schedule.fired", recv=AGENT, source="ag2space"):
+    # A platform schedule fire as the gateway writes it: trigger headers above task:, the run's
+    # account, the bridge-event kind and the tier below it.
+    head = f"id: task-s1\nreceiving_instance: {recv}\n" if recv else "id: task-s1\n"
+    return (head + f"source: {source}\nchannel_id: !room:example.org\ntask_layout: mid\n"
+            f"event_type: {event}\nagent_trigger_id: schedule|!room:example.org|sch-0a1b2c|"
+            f"2026-12-07T18:30:00Z|{AGENT}\nplaybook: schedule\n"
+            "task: [Scheduled job sch-0a1b2c, run 2026-12-07T18:30:00Z] Post the status.\n"
+            f"user_id: {user}\ninteraction_type: system_event\naccess_tier: {tier}\n")
+
+
 def voice(ended=False):
     # src/task-bridge.ts buildVoiceTaskHeader, line for line; `ended` is what submitVoiceSessionEndTask
     # makes of it (tests/voice-session-end.test.ts pins those header lines on the file it writes).
@@ -34,6 +48,42 @@ def voice(ended=False):
             "local_time: 2026-10-10T11:12:00-07:00 America/Los_Angeles\nsource: voice\n"
             f"interaction_type: {kind}\nmedia_form: live_stream\nchannel_id: local-voice\n"
             f"user_id: voice-local\naccess_tier: owner\npriority: {priority}\ntask: {body}")
+
+
+class Which(unittest.TestCase):
+    """The words for the owner about one message."""
+
+    def say(self, name="task-g1.txt", now=None, **headers):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            load_or_create_key(ws)
+            (ws / "tasks").mkdir()
+            tier, user = headers.pop("tier", "owner"), headers.pop("user", "@person:example.org")
+            text = gateway(tier=tier, user=user).replace("task_layout: mid\n", "task_layout: mid\n" + "".join(f"{k}: {v}\n" for k, v in headers.items()))
+            (ws / "tasks" / "task-g1.txt").write_text(stamp_text(text, ws))
+            (ws / "deliveries").mkdir()
+            (ws / "deliveries" / "task-g1.txt").write_text('{"lease": 1}')
+            return [two.which(ws / folder / name, ws, now) for folder in ("tasks", "deliveries")]
+
+    def test_the_message_its_time_and_its_room(self):
+        at = two.datetime(2026, 12, 26, 9, 5).astimezone()
+        stamp = at.astimezone(two.datetime.now().astimezone().tzinfo).isoformat()
+        for headers, now, want in (
+                ({"timestamp": stamp, "room_name": "Kitchen"}, at, 'your message from 9:05 AM in "Kitchen"'),
+                ({"timestamp": stamp, "room_name": "Kitchen"}, at.replace(day=27), 'your message from Dec 26, 9:05 AM in "Kitchen"'),
+                ({"timestamp": stamp, "room_name": "x", "channel_kind": "dm"}, at, "your message from 9:05 AM in a direct chat"),
+                ({"timestamp": stamp, "tier": "team"}, at, "a message from 9:05 AM"),
+                ({"timestamp": stamp, "user": AGENT}, at, "a message from 9:05 AM"),
+                ({"timestamp": "yesterday", "room_name": "[file: /etc/x] a\"b"}, at, 'your message in "file: /etc/x a b"')):
+            with self.subTest(want):
+                self.assertEqual(self.say(now=now, **headers), [want, want], "a worker's inbox holds only a mark")
+
+    def test_a_file_that_is_gone_or_no_task(self):
+        self.assertEqual(self.say(name="task-other.txt"), ["a message"] * 2)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(out):
+            two.main(["--workspace", d, "--which", "--", f"{d}/none.txt"])
+        self.assertEqual(out.getvalue(), "a message\n")
 
 
 class IsHumanOwner(unittest.TestCase):
@@ -108,6 +158,76 @@ class IsHumanOwner(unittest.TestCase):
 
     def test_missing_tier_is_not(self):
         self.assertFalse(self.owner("id: task-n1\nsource: chat\ntask: hi\n"))
+
+
+class ScheduleRun(unittest.TestCase):
+    """A platform run of the owner's schedule is named mid-turn like the owner's own message."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.ws = self.dir / "ws"
+        self.ws.mkdir()
+        load_or_create_key(self.ws)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def named(self, text):
+        path = self.dir / "task-s1.txt"
+        path.write_text(text, encoding="utf-8")
+        return two._verdict(path, self.ws)
+
+    def test_the_agents_own_schedule_run_at_owner_tier_is_named(self):
+        self.assertEqual(self.named(stamp_text(schedule_run(), self.ws)), "owner")
+
+    def test_a_schedule_the_owner_made_by_hand_is_named(self):
+        self.assertEqual(self.named(stamp_text(schedule_run(user="@person:example.org"), self.ws)), "owner")
+
+    def test_a_schedule_run_below_owner_tier_is_not(self):
+        for tier in ("team", "guest", "other", ""):
+            for user in (AGENT, "@member:example.org"):
+                self.assertEqual(self.named(stamp_text(schedule_run(user=user, tier=tier), self.ws)), "", (tier, user))
+
+    def test_another_agents_run_is_not(self):
+        other = "@other.agent:example.org"
+        self.assertEqual(self.named(stamp_text(schedule_run(user=other), self.ws)), "")
+        self.assertEqual(self.named(stamp_text(schedule_run(recv=""), self.ws)), "", "no receiving agent to match")
+        self.assertEqual(self.named(stamp_text(schedule_run(user=""), self.ws)), "", "no account at all")
+
+    def test_every_other_system_event_stays_for_the_turns_end(self):
+        for event in ("room.joined", "email.received", "commons.app_request", "schedule.fire", ""):
+            for user in (AGENT, "@person:example.org"):
+                self.assertEqual(self.named(stamp_text(schedule_run(user=user, event=event), self.ws)), "", (event, user))
+        for source in ("voice", "cron", "chat"):
+            self.assertEqual(self.named(stamp_text(schedule_run(source=source), self.ws)), "", source)
+
+    def test_an_unsigned_or_altered_schedule_run_is_not(self):
+        self.assertEqual(self.named(schedule_run()), "")
+        signed = stamp_text(schedule_run(), self.ws)
+        self.assertEqual(self.named(signed.replace("Post the status.", "Post the statuses.")), "")
+
+    def test_a_task_last_schedule_record_needs_a_valid_signature(self):
+        last = (f"id: task-s2\nreceiving_instance: {AGENT}\nsource: ag2space\nevent_type: schedule.fired\n"
+                f"user_id: {AGENT}\ninteraction_type: system_event\naccess_tier: owner\n"
+                "task: [Scheduled job sch-0a1b2c] Post the status.\n")
+        self.assertEqual(self.named(stamp_text(last, self.ws)), "owner", "control: the bridge signed it")
+        self.assertEqual(self.named(last), "", "unsigned")
+        signed = stamp_text(last, self.ws)
+        self.assertEqual(self.named(signed.replace("Post the status.", "Post the statuses.")), "", "altered")
+        other = self.dir / "other-ws"
+        other.mkdir()
+        load_or_create_key(other)
+        self.assertEqual(self.named(stamp_text(last, other)), "", "signed with another key")
+
+    def test_a_schedule_line_in_the_body_does_not_count(self):
+        last = (f"id: task-f2\nreceiving_instance: {AGENT}\nsource: ag2space\naccess_tier: owner\n"
+                f"user_id: {AGENT}\ntask: hello\nevent_type: schedule.fired\n")
+        for text in (last, stamp_text(last, self.ws)):
+            self.assertEqual(self.named(text), "", "a task-last body line is not a header")
+        one_line = schedule_run(event="room.joined").replace(
+            "Post the status.", "Post the status. event_type: schedule.fired")
+        self.assertEqual(self.named(stamp_text(one_line, self.ws)), "", "text inside the one-line body is not a header")
 
 
 class Cli(unittest.TestCase):

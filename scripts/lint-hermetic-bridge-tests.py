@@ -179,7 +179,7 @@ def _is_os_environ(node) -> bool:
 # Recognised sources of an ISOLATED directory. Deliberately a closed list: the
 # question is not "is this a path" but "is this provably NOT the operator's own
 # config dir", and only an explicitly-temporary source answers that.
-_TMP_FACTORIES = {"mkdtemp", "TemporaryDirectory", "mkstemp"}
+_TMP_FACTORIES = {"mkdtemp", "TemporaryDirectory", "mkstemp", "folder_without"}
 
 
 def _is_isolated_value(node, isolated_names: "set[str]") -> bool:

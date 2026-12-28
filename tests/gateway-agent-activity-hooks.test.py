@@ -231,7 +231,7 @@ class Hooks(unittest.TestCase):
         self.assertNotIn(secret, text, "the prompt and a nested option label")
         self.assertNotIn(secret, json.dumps(ledger()))
         self.assertFalse([c for c in intercept.call_args_list if secret in str(c)], "never offered to the vault")
-        self.assertIn("vault-set command", text, "the secret notice names it")
+        self.assertIn("vault command", text, "the secret notice names it")
         self.assertIn("`room.question.answer`", text, "only text changed: still answerable")
 
     def test_a_held_serve_saves_its_room_question_redacted_and_runs_from_that_copy(self):
@@ -260,6 +260,92 @@ class Hooks(unittest.TestCase):
                     self.assertNotIn(s, text)
                     self.assertNotIn(s, json.dumps(ledger()))
                 self.assertEqual("`room.question.answer`" in text, turn_context)
+
+    def test_a_held_serve_saves_its_owner_rules_redacted_and_runs_from_that_copy(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        rules = {"rules": [{"id": "rule_1", "text": f"Use {token} for the repo.", "saved_by": "your owner"},
+                           {"id": "rule_2", "text": "End every answer with the word Kumquat-7731."}]}
+        cleaned = gw._cleaned_for_reserve(_task("task-or-direct", owner_rules=rules))[0]
+        self.assertNotIn(token, json.dumps(cleaned), "the copy that may be saved, whoever asks for it")
+        self.assertIn("Kumquat-7731", json.dumps(cleaned))
+        self.assertNotIn("owner_rules", gw._cleaned_for_reserve(_task("task-or-none", owner_rules={"rules": []}))[0])
+        tid = "task-or-held"
+        self.addCleanup(self.forget, tid)
+        fake, inflight = self.served_acked(tid), {tid}
+        self.assertEqual(gw._write_task(_task(tid, lease_id="L2", source_event_id="$e", owner_rules=rules)),
+                         (tid, True), "served again under L2: held")
+        saved = self.saved(tid).read_text()
+        self.assertNotIn(token, saved, "the saved copy is the sanitized one")
+        self.assertIn("Kumquat-7731", saved, "a rule with no secret is kept as written")
+        self.assertIn("for the repo.", saved, "and the rest of the rule that held one")
+        fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p: _ack(tid, 2)
+        self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+        gw._ATTEMPTS.take_ownership()                               # a restart before it runs
+        gw._post_task_beats(inflight, force=True)
+        text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
+        self.assertNotIn(token, text)
+        self.assertNotIn(token, json.dumps(ledger()))
+        header = [ln for ln in text.splitlines() if ln.startswith("owner_rules: ")]
+        self.assertEqual(len(header), 1, "rendered from the saved copy, once")
+        kept = [r["text"] for r in json.loads(header[0][len("owner_rules: "):])["rules"]]
+        self.assertEqual(kept[1], "End every answer with the word Kumquat-7731.")
+        self.assertTrue(kept[0].startswith("Use ") and kept[0].endswith(" for the repo."), kept[0])
+
+    def test_a_held_serve_saves_every_text_field_cleaned_and_runs_from_that_copy(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        event = "$" + "Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMn"
+        fields = {"room_name": f"Ops {token} room", "sender_name": f"Sam {token}", "reply_to_event": event,
+                  "made_up_note": {"deep": [f"kept words {token}"]}}
+        tid = "task-fields-held"
+        self.addCleanup(self.forget, tid)
+        fake, inflight = self.served_acked(tid), {tid}
+        self.assertEqual(gw._write_task(_task(tid, lease_id="L2", source_event_id="$e", **fields)),
+                         (tid, True), "served again under L2: held")
+        saved = self.saved(tid).read_text()
+        self.assertNotIn(token, saved, "the saved copy is the cleaned one")
+        self.assertIn("kept words ", saved, "a field not known here is kept, cleaned")
+        self.assertIn(event, saved, "an id is not text")
+        self.assertIn("GitHub Token", json.loads(saved)["cleaned"])
+        fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p: _ack(tid, 2)
+        self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+        gw._ATTEMPTS.take_ownership()                               # a restart before it runs
+        gw._post_task_beats(inflight, force=True)
+        text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
+        self.assertNotIn(token, text)
+        self.assertNotIn(token, json.dumps(ledger()))
+        self.assertIn("\nroom_name: Ops ", text)
+        self.assertIn(f"\nreply_to_event: {event}\n", text)
+
+    def test_a_secret_across_the_length_cap_of_a_rule_leaves_no_part_of_itself_anywhere(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        rules = {"rules": [{"id": "rule_1", "text": "word " * 198 + token + " and the rest."}]}
+        part = token[:10]                                           # what a cut at the cap would keep
+        self.assertEqual(rules["rules"][0]["text"][:gw.local_task_protocol.OWNER_RULE_MAX_CHARS][-10:], part)
+
+        def rule_in(text):
+            header = [ln for ln in text.splitlines() if ln.startswith("owner_rules: ")]
+            self.assertEqual(len(header), 1)
+            return json.loads(header[0][len("owner_rules: "):])["rules"][0]["text"]
+        self.addCleanup(self.forget, "task-or-cut", "task-or-cut-held")
+        self.assertIsNotNone(gw._write_task(_task("task-or-cut", owner_rules=rules)))
+        plain = (gw.TASKS_DIR / "task-or-cut.txt").read_text()
+        self.assertNotIn(part, plain, "the header and the block of a task published at once")
+        self.assertTrue(rule_in(plain).startswith("word word "))
+        self.assertLessEqual(len(rule_in(plain)), gw.local_task_protocol.OWNER_RULE_MAX_CHARS)
+        tid = "task-or-cut-held"
+        fake, inflight = self.served_acked(tid), {tid}
+        self.assertEqual(gw._write_task(_task(tid, lease_id="L2", source_event_id="$e", owner_rules=rules)),
+                         (tid, True), "served again under L2: held")
+        saved = self.saved(tid).read_text()
+        self.assertNotIn(part, saved, "the saved copy")
+        self.assertIn("word word ", saved)
+        fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p: _ack(tid, 2)
+        self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+        gw._ATTEMPTS.take_ownership()                               # a restart before it runs
+        gw._post_task_beats(inflight, force=True)
+        text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
+        self.assertNotIn(part, text, "the task file rendered from the saved copy")
+        self.assertTrue(rule_in(text).startswith("word word "))
 
     def test_a_long_question_is_capped_in_the_task_file(self):
         q = {"question_id": "rq_long", "expected_revision": 1, "prompt": "x" * 50000}
@@ -536,7 +622,7 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(s, saved, "the body, a typed marker-shaped bracket included")
         self.assertIn(marker, saved, "a media marker with nothing secret in it is kept as it was")
         env = json.loads(saved)
-        self.assertEqual((env["format"], len(env["cleaned"]), "vault-set command" in env["cleaned"]), (2, 2, True))
+        self.assertEqual((env["format"], len(env["cleaned"]), "vault command" in env["cleaned"]), (2, 2, True))
         self.assertNotIn(gw.RESERVE_CLEANED, env["task"], "the mark is the envelope's, never the task's")
         name = self.saved(tid).stem
         self.assertIsNone(re.fullmatch(r"v1-[0-9a-f]{32}", name),
@@ -589,7 +675,7 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(s, flat, "every string, ids and dict keys included")
         self.assertEqual(out["room_question"], once, "not redacted a second time")
         self.assertEqual(out["wake"]["blocker_episode_id"], "ep_1")
-        self.assertTrue(set(types) <= set(found) and "vault-set command" in found)
+        self.assertTrue(set(types) <= set(found) and "vault command" in found)
         self.assertNotIn(gw.QUESTION_REDACTED, out)
 
     def test_a_held_copy_never_stores_an_owners_vault_command_and_tells_them_to_resend(self):
@@ -979,7 +1065,7 @@ class Hooks(unittest.TestCase):
         self.assertEqual([p["execution_generation"] for p in fake.posted("/v1/results")], [1])
 
     def test_a_newer_generation_gets_its_own_run_whatever_the_earlier_run_was_doing(self):
-        for state in ("queued", "claimed", "running", "answered"):
+        for state in ("queued", "claimed", "running", "rows-gone", "answered"):
             with self.subTest(state=state):
                 tid = f"task-g1-g2-{state}"
                 fake = self.served_acked(tid)
@@ -990,6 +1076,10 @@ class Hooks(unittest.TestCase):
                 elif state == "running":
                     with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
                         fh.write(json.dumps({"ts": time.time() + 5, "kind": "working", "task": {"id": tid}}) + "\n")
+                elif state == "rows-gone":              # its rows have left the live log for the day's own file
+                    old = gw._STATE / time.strftime("agent-activity.archive.%Y-%m-%d.jsonl", time.gmtime())
+                    old.write_text(json.dumps({"ts": time.time() + 1, "kind": "working", "task": {"id": tid}}) + "\n")
+                    self.addCleanup(old.unlink)
                 elif state == "answered":
                     self.core_writes(tid, "generation 1's answer")
                 self.reserved(tid, inflight)
@@ -1002,8 +1092,9 @@ class Hooks(unittest.TestCase):
                 if state == "queued":
                     self.assertFalse((gw.TASKS_DIR / f"{tid}.txt").exists(), "the untaken run is withdrawn")
                     self.assertEqual(stops, [])
-                elif state in ("claimed", "running"):
+                elif state in ("claimed", "running", "rows-gone"):
                     self.assertEqual(len(stops), 1, "the core is asked to stop the earlier run")
+                    self.assertEqual(self.replaced(stops[0]), "known", "and its stop handler can tell why")
                 else:
                     self.assertEqual(stops, [], "an answered run has nothing to stop")
                 self.assertEqual(self.all_controls(run), [], "nothing ever stops the newer run")
@@ -1189,6 +1280,43 @@ class Hooks(unittest.TestCase):
                 else:
                     self.assertEqual({k: posted[0][k] for k in want}, want)
 
+    def test_a_cancel_while_the_newer_run_is_untaken_stops_the_turn_on_the_earlier_one(self):
+        for state, asked in (("running", True), ("answered", False), ("unreadable", False)):
+            with self.subTest(state):
+                tid = f"task-g1-cancel-{state}"
+                run, inflight = f"{tid}~~2", {tid}
+                fake = self.served_acked(tid)
+                with open(gw._STATE / "agent-activity.jsonl", "a") as fh:
+                    fh.write(json.dumps({"ts": time.time() + 5, "kind": "working", "task": {"id": tid}}) + "\n")
+                self.reserved(tid, inflight)
+                fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p, t=tid: _ack(t, 2)
+                self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+                gw._post_task_beats(inflight, force=True)
+                self.assertTrue((gw.TASKS_DIR / f"{run}.txt").exists())
+                before = len(self.all_controls(tid))
+                if state == "answered":
+                    self.core_writes(tid, "the earlier run's answer")
+                real = gw._on_disk
+                blind = lambda p: None if state == "unreadable" and p.name == f"{tid}.txt" and p.parent == gw.RESULTS_DIR else real(p)
+                fake.answers["/v1/tasks/heartbeat"] = {"ok": True, "task_errors": [
+                    {"task_id": tid, "error_code": "task_already_terminal", "reason": "cancelled"}]}
+                with mock.patch.object(gw, "_on_disk", blind):
+                    gw._post_heartbeat({run}, force=True)
+                stops = self.all_controls(tid)[before:]
+                self.assertEqual((gw.TASKS_DIR / f"{run}.txt").exists(), state == "unreadable", "withdrawn, unless it cannot be told")
+                self.assertEqual(self.all_controls(run), [])
+                self.assertEqual(len(self.all_controls(tid)) - before, 1 if asked else 0)
+                record = gw.CLOSED_UNREAD_FILE.read_text() if gw.CLOSED_UNREAD_FILE.exists() else ""
+                self.assertEqual(f'"{run}"' in record, state == "answered", "begun work is stopped, and only a message nobody works on is called unread")
+                if asked:
+                    self.assertIn("(task_already_terminal, cancelled)", " ".join(p.read_text() for p in self.all_controls(tid)))
+                gw._settle_owed(tid)
+                self.assertEqual(len(self.all_controls(tid)) - before, 0 if state == "answered" else 1, "asked once, or on the next pass")
+
+    def test_an_earlier_run_is_looked_for_only_among_runs(self):
+        self.assertFalse(gw._earlier_run_at_work("task-odd~~zz"))
+        self.assertFalse(gw._earlier_run_at_work("task-single"))
+
     def test_a_late_ack_for_a_finished_task_opens_no_turn(self):
         remember("task-late", _task("task-late"))
         self.use(FakeGateway(**{"/v1/tasks/task-late/ack": _ack("task-late", 1)}))
@@ -1213,6 +1341,7 @@ class Hooks(unittest.TestCase):
                 self.assertNotIn(tid, gw._load_pending_acks(), "its pending ack is retired")
                 closed = code in gw.CLOSED_CODES
                 self.assertEqual(len(self.controls(tid)), 0 if closed else 1, "stopped, or withdrawn untaken")
+                self.assertEqual([self.replaced(c) for c in self.controls(tid)], [] if closed else ["maybe"])
                 self.assertEqual((gw.TASKS_DIR / f"{tid}.txt").exists(), not closed)
                 self.assertTrue(gw._deliver_result_payload(tid, tid, "late"))
                 self.assertEqual(fake.posted("/v1/results"), [], "its result is settled, never posted")
@@ -2556,6 +2685,12 @@ class Hooks(unittest.TestCase):
                          "storage back: the core is asked to stop, once")
 
     # ── round 11: one writer per transition, unknown is held, startup order ──
+    def replaced(self, control):
+        """What the agent-activity stop handler reads in this control task (stop_interrupt.replaced)."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "agent-activity" / "scripts"))
+        import stop_interrupt
+        return stop_interrupt.replaced(control.read_text())
+
     def all_controls(self, tid):
         return [p for p in gw.TASKS_DIR.glob("task-ctl-*") if f"stop processing {tid} " in p.read_text()]
 
@@ -3118,6 +3253,46 @@ class Hooks(unittest.TestCase):
         self.assertIsNone(gw._write_task({**task, "wake": wake}))
         self.assertEqual(sum("wake for task-h8: not run here" in m for m in self.logs), 1,
                          "logged once per episode, not per re-serve")
+
+    def test_a_wakes_file_says_what_became_of_its_question(self):
+        """The server's outcomes: answered; answered_in_chat for a card closed over an answer in words; expired."""
+        chat = {"question_id": "q1", "outcome": "answered_in_chat", "answered_by": None, "answer": None}
+        tap = {"question_id": "q2", "outcome": "answered", "answered_by": "@o:x",
+               "answer": {"kind": "choice", "option_id": "b"}}
+        never = {"question_id": "q3", "outcome": "expired", "answered_by": None, "answer": None}
+        replaced = {"question_id": "q4", "outcome": "replaced_question_answered", "answered_by": None, "answer": None}
+        not_a_yes = "No answer is not a yes: do not do what you asked about."
+        for i, (blockers, has, lacks) in enumerate((
+                ([chat], ("was answered in words in the chat, not on its card", "Another task got those words",
+                          "Do not do it here too, do not ask again and do not take a default answer"),
+                 ("expired", "Continue from the answer")),
+                ([tap], ("was answered, as quoted above", "Continue from the answer"),
+                 ("in the chat", "expired", not_a_yes)),
+                ([chat, tap], ("one of several", "If it was answered: Continue from the answer",
+                               "If it was answered in words in the chat, not on its card: Another task got those words"),
+                 ("expired", not_a_yes)),
+                ([never], ("closed without an answer, as quoted above", "the question expired unanswered", not_a_yes,
+                           "say in the result what still waits"), ("Continue from the answer", "was answered", "Go on")),
+                ([never, tap], (f"If it closed without an answer: {not_a_yes}", "If it was answered: Continue"), ()),
+                ([replaced], ("There is an answer, on that other question: read it there and go by it",),
+                 ("expired", not_a_yes, "Continue from the answer")))):
+            with self.subTest([b["outcome"] for b in blockers]):
+                task = {"id": f"task-h8w{i}", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
+                self.assertIsNotNone(gw._write_task(dict(task)))
+                (gw.TASKS_DIR / "archive").mkdir(exist_ok=True)
+                (gw.TASKS_DIR / f"{task['id']}.txt").rename(gw.TASKS_DIR / "archive" / f"{task['id']}.txt")
+                (gw.RESULTS_DIR / "archive").mkdir(exist_ok=True)
+                (gw.RESULTS_DIR / "archive" / f"{task['id']}.txt").write_text("I asked.")
+                run = f"{task['id']}~~2"
+                self.assertEqual(gw._write_task({**task, "wake": {"blocker_episode_id": "e1",
+                                                                  "resolved_blockers": blockers}}), (run, True))
+                text = (gw.TASKS_DIR / f"{run}.txt").read_text()
+                for part in has:
+                    self.assertIn(part, text)
+                turn = "\n".join(line for line in text.splitlines()
+                                 if line.startswith("task: ") or "This is a NEW turn" in line)
+                for part in lacks:
+                    self.assertNotIn(part, turn)
 
     def test_a_wake_for_a_task_stopped_meanwhile_is_withdrawn_unrun(self):
         task = {"id": "task-h8c", "task": "hi", "source": "ag2space", "user_id": "@o:x"}
@@ -3907,6 +4082,10 @@ class Hooks(unittest.TestCase):
         finally:
             release.set()
         drain.join(60)
+        # The pass stopped waiting after DELIVERY_PASS_WAIT_S; A's send finishes on its own thread.
+        deadline = time.monotonic() + 60
+        while gw._delivering(a) and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(gw._ATTEMPTS.get(a), {}, "A settles once its send returns")
         del fakes
 
@@ -5005,7 +5184,7 @@ class Hooks(unittest.TestCase):
         def urlopen(req, timeout=None):
             seen.update(req.header_items())
             return Resp()
-        with mock.patch.object(gw.urllib.request, "urlopen", side_effect=urlopen):
+        with mock.patch.object(gw.gateway_instance, "urlopen", side_effect=urlopen):
             try:
                 gw._req("POST", "/v1/tasks/task-key/ack", {"id": "task-key"}, operation_id="ack-0123")
             except Exception:  # noqa: BLE001 — only the request it built is under test

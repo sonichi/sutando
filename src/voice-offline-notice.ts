@@ -1,5 +1,5 @@
 // Which voice-offline categories the owner has already been told about, kept in the workspace
-// so the notice is owed once per outage, not once per voice-agent process (#6368).
+// so the notice is owed once per outage, not once per voice-agent process.
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -7,19 +7,8 @@ import { dirname } from 'node:path';
 /** How long a notice silences repeats: a longer outage is announced again once a day. */
 export const OFFLINE_NOTICE_TTL_S = 24 * 3600;
 
-/**
- * A set of announced failure categories that survives a restart of the voice agent. A restarted
- * process that meets the same refusal (a region Gemini Live does not serve, a revoked key) reads
- * that the owner was already told and stays quiet; recovery clears it, so the next outage is
- * announced again, and a notice older than OFFLINE_NOTICE_TTL_S lapses. A lapsed category still
- * owes its recovery notice until a clear. Each category keeps the time it was last announced.
- *
- * The file is the record whenever it was last written successfully: every read takes it whole, so
- * a clear another process wrote is seen here (the last writer wins). When a write fails, what this
- * process holds is authoritative until a write succeeds again, so a recovery that could not be
- * saved is never undone by the stale file. Reads fail soft: an absent, unreadable or wrong-shaped
- * record leaves the set as this process holds it.
- */
+// A lapsed category still owes its recovery notice until a clear. After a failed write this
+// process's set stands until a write succeeds, so the stale file never undoes an unsaved recovery.
 export class OfflineNoticeStore implements Iterable<string> {
 	private notified = new Map<string, number>();
 	private diskCurrent = true;

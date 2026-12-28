@@ -56,7 +56,7 @@ class _Loop:
               "_heartbeat_singleton", "_post_heartbeat", "_req", "_write_task",
               "_post_task_ack", "_post_ready_results", "_post_proactive",
               "_reconcile_abandoned", "_reconcile_orphan_results", "_emit_gateway_status",
-              "_save_inflight", "_log", "RESULTS_DIR")
+              "_save_inflight", "_log", "RESULTS_DIR", "_quick_empty_pause")
 
     def __init__(self, gw, poll_raises=None, advance=0.0):
         self.gw, self.poll_raises, self.advance = gw, poll_raises, advance
@@ -91,6 +91,8 @@ class _Loop:
         gw._acquire_singleton = lambda *a, **k: True
         gw._load_inflight = lambda *a, **k: set()
         gw._heartbeat_singleton = lambda *a, **k: self._alive.pop(0) if self._alive else False
+        # An empty poll here stands for one the relay held, whatever the fake clock says of it.
+        gw._quick_empty_pause = lambda *a: 0
         for noop in ("_recover_orphan_proactive", "_maybe_start_event_channel",
                      "_post_heartbeat", "_post_task_ack", "_post_ready_results",
                      "_post_proactive", "_reconcile_orphan_results"):
@@ -407,6 +409,145 @@ class LongPollTimeoutTest(unittest.TestCase):
             loop.run()
         self.assertEqual(loop.polls, [f"/v1/tasks?wait={self.gw.POLL_WAIT}"
                                       "&capabilities=voice-outcome-v1"] * 2)
+
+    def test_both_polls_name_every_contract_and_keep_them_when_asking_for_one_task(self):
+        # What a poll leaves out the broker holds back: such a task would just never arrive.
+        words = "&capabilities=voice-outcome-v1&capabilities=" + self.gw.OBSERVE_CAPABILITY
+        for one, tail in ((False, ""), (True, "&max_tasks=1")):
+            with self.subTest(tail or "all"), patch.object(self.gw, "OBSERVE_PLAYBOOK_INSTALLED", lambda: True):
+                with _Loop(self.gw, poll_raises=None, advance=1.0) as loop, \
+                        patch.dict(self.gw._CUT_POLLS, {"until": loop.clock.now + 60 if one else 0.0}), \
+                        patch.object(self.gw, "_CUT_POLLS_READ", Mock(is_set=lambda: True)):
+                    loop.run()
+                    self.assertEqual(loop.polls, [f"/v1/tasks?wait={self.gw.POLL_WAIT}{words}{tail}"])
+                    asked = []
+                    with patch.object(self.gw, "_req", lambda m, path, *a, **k: asked.append(path) or {"tasks": []}), \
+                            patch.object(self.gw, "_outbound_once", lambda *a: None), \
+                            patch.object(self.gw, "_pass_heartbeat", lambda *a: None):
+                        self.gw._serve_once(9.0)
+                    polls = [p for p in asked if p.startswith("/v1/tasks?")]
+                    self.assertEqual([p.partition("&")[2] for p in polls], [(words + tail)[1:]])
+
+
+class QuickEmptyAnswerTest(unittest.TestCase):
+    """A relay that answers "nothing" at once must not be asked again and again, and a held poll is never followed
+    by a pause, so a message that arrives as usual is not late."""
+
+    def setUp(self):
+        self.gw = _GW
+
+    def polls_at(self, answers, url="https://chat.s.space/relay", until=300.0):
+        """When each poll was made: `answers` gives (seconds it took, tasks) per poll, the last one for good."""
+        at, answers = [], list(answers)
+        with _Loop(self.gw, poll_raises=None) as loop:
+            clock, start = loop.clock, loop.clock.now
+
+            def req(method, path, *a, **k):
+                if not path.startswith("/v1/tasks?wait="):
+                    return {}
+                at.append(clock.now - start)
+                took, tasks = answers.pop(0) if len(answers) > 1 else answers[0]
+                clock.now += took + 0.001        # no answer takes no time at all
+                if isinstance(tasks, Exception):
+                    raise tasks
+                return {"tasks": tasks}
+            self.gw._req, self.gw.URL = req, url
+            self.gw._quick_empty_pause = loop._saved["_quick_empty_pause"]
+            self.gw._heartbeat_singleton = lambda *a, **k: clock.now - start < until and len(at) < 5000
+            loop.run()
+        return at
+
+    def test_answers_that_come_at_once_are_asked_for_ever_more_rarely(self):
+        at = self.polls_at([(0.0, [])])
+        gaps = [round(b - a) for a, b in zip(at, at[1:])]
+        self.assertEqual(gaps[:6], [1, 2, 4, 8, 16, self.gw.POLL_WAIT])
+        self.assertLessEqual(len(at), 17, "300 seconds; without the pause it is thousands")
+
+    def test_the_pause_stays_at_five_seconds_until_no_task_came_for_ten_minutes(self):
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(0.0, []), (0.0, []), (0.0, task), (0.0, [])], until=800.0)
+        gaps = [(a, round(b - a)) for a, b in zip(at, at[1:])]
+        self.assertEqual([g for _, g in gaps[:7]], [1, 2, 0, 1, 2, 4, 5])
+        came = gaps[2][0]
+        self.assertEqual({g for t, g in gaps[6:] if t - came < 599}, {5}, "a task came in the last ten minutes")
+        self.assertEqual([g for t, g in gaps if t - came > 601][:4], [10, 20, 25, 25], "then it grows on to one normal poll")
+
+    def test_a_task_after_a_long_quiet_time_brings_the_short_limit_back(self):
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(0.0, [])] * 6 + [(0.0, task), (0.0, [])], until=200.0)
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:12], [1, 2, 4, 8, 16, 25, 0, 1, 2, 4, 5, 5])
+
+    def test_a_task_that_only_keeps_coming_back_is_nothing_new(self):
+        task = {"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x", "execution_generation": 1}
+        at = self.polls_at([(0.0, [task])])
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:6], [0, 1, 2, 4, 5, 5])
+        self.assertLessEqual(len(at), 65, "300 seconds; without the pause it is thousands")
+        # The same task to be run again, and another one beside it, are both news.
+        for name, tasks in (("a new run", [{**task, "execution_generation": 2}]), ("another task", [task, {**task, "id": "task-2"}])):
+            with self.subTest(name):
+                at = self.polls_at([(0.0, [task])] * 4 + [(0.0, tasks), (0.0, [task])], until=60.0)
+                self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:7], [0, 1, 2, 4, 0, 1, 2])
+
+    def test_the_status_says_so_after_ten_in_a_row_and_the_health_check_with_it(self):
+        from ag2_sparrow.adapters.hatch import cli
+        with _StatusLoop(self.gw) as loop:
+            self.gw.URL = "https://chat.s.space/relay"
+            self.gw._quick_empty_pause = loop._saved["_quick_empty_pause"]
+            loop.run([(0.001, {"tasks": []})] * 13 + [(float(self.gw.POLL_WAIT), {"tasks": []})] + [(0.001, {"tasks": []})] * 2)
+            told = [r.get("quick_polls") for r in loop.records]
+            path = self.gw.GATEWAY_STATUS_FILE
+            health = {}
+            for name, more in (("told", {"quick_polls": {"count": 12, "since": 1}}), ("quiet", {})):
+                path.write_text(json.dumps({"connected": True, "ts": 100, **more}))
+                with patch.object(cli, "sparrow_status_path", lambda *a: path):
+                    health[name] = cli.check_sparrow(path.parent, now=100, instance="")
+        self.assertEqual([t["count"] for t in told if t], [10, 11, 12, 13])
+        self.assertIsNone(told[-1], "a held poll ends it")
+        self.assertEqual({code for code, _ in health.values()}, {cli.SPARROW_OK})
+        self.assertIn("answers at once with nothing new, 12 times in a row", health["told"][1])
+        self.assertNotIn("nothing new", health["quiet"][1])
+
+    def test_a_poll_the_relay_held_is_followed_by_no_pause_however_long_a_wait_is_set(self):
+        for asked in (25, 67, 90, 300):
+            for held, pause in ((4.0, True), (6.0, False), (12.4, False), (32.0, False)):
+                with self.subTest(asked=asked, held=held), patch.dict(self.gw._QUICK_POLLS), \
+                        patch.object(self.gw, "URL", "https://chat.s.space/relay"):
+                    self.gw._reset_quick_polls()
+                    self.assertEqual(self.gw._quick_empty_pause([], held, asked, 1000.0) > 0, pause)
+
+    def test_the_pause_ends_at_thirty_seconds_with_a_long_wait_too(self):
+        with patch.dict(self.gw._QUICK_POLLS), patch.object(self.gw, "URL", "https://chat.s.space/relay"):
+            self.gw._reset_quick_polls()
+            self.assertEqual([self.gw._quick_empty_pause([], 0.0, 300, 1000.0) for _ in range(7)], [1, 2, 4, 8, 16, 30, 30])
+
+    def test_a_relay_that_may_answer_at_once_is_not_reported(self):
+        with patch.dict(self.gw._QUICK_POLLS, {"count": 99, "since": 1}):
+            for url, told in (("https://relay.example.org", None), ("https://chat.s.space", {"count": 99, "since": 1})):
+                with patch.object(self.gw, "URL", url):
+                    self.assertEqual(self.gw._quick_polls_told(), told)
+
+    def test_a_relay_that_may_answer_at_once_is_asked_every_two_seconds(self):
+        at = self.polls_at([(0.0, [])], url="https://relay.example.org")
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 2, 2])
+
+    def test_a_poll_that_timed_out_is_no_answer_so_no_pause_follows_it(self):
+        at = self.polls_at([(0.0, []), (0.0, []), (0.0, TimeoutError("read timed out")), (0.0, [])], until=20.0)
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 0, 4])
+
+    def test_a_held_poll_and_one_that_brought_a_task_are_followed_by_the_next_at_once(self):
+        held = float(self.gw.POLL_WAIT)
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(held, []), (3.0, task), (0.0, [{**task[0], "id": "task-2"}]), (held, [])], until=held + 5)
+        self.assertEqual([round(t) for t in at[:4]], [0, held, held + 3, held + 3])
+
+    def test_the_pause_starts_over_after_a_task_or_a_held_poll(self):
+        held = float(self.gw.POLL_WAIT)
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        for name, ends in (("a task", (0.0, task)), ("a held poll", (held, []))):
+            with self.subTest(name):
+                at = self.polls_at([(0.0, []), (0.0, []), ends, (0.0, [])], until=held + 20)
+                gaps = [round(b - a) for a, b in zip(at, at[1:])]
+                self.assertEqual(gaps[:5], [1, 2, ends[0], 1, 2])
 
 
 class AckFirstInTheLoopTest(unittest.TestCase):

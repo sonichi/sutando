@@ -8,7 +8,7 @@ Covers:
      is stripped from the delivered body, and the room comes from the
      task→room sidecar map recorded at queue time.
   3. Disallowed / missing-room attachments degrade to an in-band
-     `[attachment not sent: …]` note — never a silent drop, never a crash.
+     note — never a silent drop, never a crash.
   4. `[channel:]` redirect is re-stitched (gateway handles redirect
      server-side for this transport).
   5. The task→room sidecar map round-trips and is pruned on delivery.
@@ -17,6 +17,7 @@ Run: python3 tests/remote-gateway-file-attach.test.py
 """
 from __future__ import annotations
 
+import io
 import importlib.util
 import json
 import os
@@ -92,7 +93,7 @@ class FileAttachTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertIn("[no-send]", (posts[0][2] or {}).get("body", ""),
                       "raw marker preserved so the server suppresses delivery")
-        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("t1-*.txt")))
+        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("*/t1-*.txt")))
 
     # 1b — a skip-marker POST that fails must NOT archive: the open lease is
     # only recoverable while the result file survives for the next drain.
@@ -112,7 +113,7 @@ class FileAttachTests(unittest.TestCase):
                     self.mod._post_ready_results(inflight)
                 self.assertTrue((self.mod.RESULTS_DIR / f"{tid}.txt").exists(),
                                 "failed POST must keep the result for retry")
-                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).glob(f"{tid}-*.txt")),
+                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).rglob(f"{tid}-*.txt")),
                                  "failed POST must not archive")
                 self.assertIn(tid, inflight, "failed POST must stay in flight")
 
@@ -161,14 +162,14 @@ class FileAttachTests(unittest.TestCase):
         results = [c for c in self.calls if c[1] == "/v1/results"]
         self.assertEqual(media, [])
         self.assertEqual(len(results), 1)
-        self.assertIn("[attachment not sent: /etc/passwd", results[0][2]["body"])
+        self.assertEqual(results[0][2]["body"], "sensitive\nI couldn't attach a file to this message.")
 
     def test_unknown_room_noted_in_band(self):
         self._result("t4", "report [file: /tmp/whatever.txt]")
         self.mod._post_ready_results({"t4"})
         results = [c for c in self.calls if c[1] == "/v1/results"]
         self.assertEqual(len(results), 1)
-        self.assertIn("origin room unknown", results[0][2]["body"])
+        self.assertEqual(results[0][2]["body"], "report\nI couldn't attach a file to this message.")
 
     # 4 — redirect is re-stitched for the gateway to handle
     def test_redirect_restitched_first_line(self):
@@ -209,11 +210,19 @@ class FileAttachTests(unittest.TestCase):
             with patch.object(self.mod, "_req",
                               side_effect=urllib.error.HTTPError("u", 500, "boom", {}, None)):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
-            self.assertFalse(ok); self.assertIn("HTTP 500", reason)
+            self.assertFalse(ok); self.assertIn("may have been sent", reason)
+            with patch.object(self.mod, "_req",
+                              side_effect=urllib.error.HTTPError("u", 413, "big", {}, io.BytesIO(b'{"error": "media exceeds the limit"}'))):
+                ok, reason = self.mod._upload_attachment("!r:s", fpath)
+            self.assertFalse(ok); self.assertIn("HTTP 413", reason)
             with patch.object(self.mod, "_req",
                               side_effect=urllib.error.URLError("down")):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
-            self.assertFalse(ok); self.assertIn("network error", reason)
+            self.assertFalse(ok); self.assertIn("may have been sent", reason)
+            with patch.object(self.mod, "_req",
+                              side_effect=urllib.error.URLError(ConnectionRefusedError())):
+                ok, reason = self.mod._upload_attachment("!r:s", fpath)
+            self.assertFalse(ok); self.assertIn("could not be reached", reason)
         finally:
             self._req_patch.start()
 

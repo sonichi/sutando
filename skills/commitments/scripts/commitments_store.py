@@ -21,7 +21,7 @@ import re
 import secrets
 import sys
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -217,6 +217,56 @@ def overdue(rec: dict, now: datetime) -> bool:
         return _parse_iso(rec["deadline"], "deadline") <= now
     except ValueError:
         return False
+
+
+def escalation_due(rec: dict, now: datetime, grace_sec: float) -> bool:
+    """Past its deadline, and `grace_sec` past the holder's reminder (the deadline when none was sent);
+    never while a reminder send is still claimed and unsettled."""
+    if rec.get("notified_at_claim"):
+        return False
+    try:
+        deadline = _parse_iso(rec["deadline"], "deadline")
+        start = _parse_iso(rec["notified_at"], "notified_at") if rec.get("notified_at") else deadline
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return deadline <= now and start + timedelta(seconds=grace_sec) <= now
+
+
+def reminder_due(rec: dict, now: datetime, lead_sec: float) -> bool:
+    """Open, never reminded, and within `lead_sec` of its deadline (or past it), fired or not."""
+    if rec.get("status") not in OPEN or rec.get("notified_at") or not rec.get("deadline"):
+        return False
+    try:
+        deadline = _parse_iso(rec["deadline"], "deadline")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return deadline - timedelta(seconds=lead_sec) <= now
+
+
+def lead_unreached(rec: dict) -> bool:
+    """The lead notice surely did not go out, and no lead notice is sent or in flight."""
+    return bool(rec.get("lead_unreached_at") and not rec.get("lead_notified_at")
+                and not rec.get("lead_notified_at_claim"))
+
+
+def lead_window_over(rec: dict, now: datetime, window_sec: float) -> bool:
+    """The holder's lead was told at least `window_sec` ago."""
+    try:
+        at = _parse_iso(rec["lead_notified_at"], "lead_notified_at")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return at + timedelta(seconds=window_sec) <= now
+
+
+def escalation_unanswered(rec: dict, now: datetime, wait_sec: float) -> bool:
+    """Escalated to its holder at least `wait_sec` ago and not yet raised to the owner again."""
+    if rec.get("escalation_surfaced_at") or not rec.get("escalated_at"):
+        return False
+    try:
+        at = _parse_iso(rec["escalated_at"], "escalated_at")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return at + timedelta(seconds=wait_sec) <= now
 
 
 # ---- the room mirror -------------------------------------------------------------------

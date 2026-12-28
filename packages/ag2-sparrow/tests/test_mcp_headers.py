@@ -14,18 +14,23 @@ plain http to loopback) is refused before the bearer is sent.
 Run: python3 packages/ag2-sparrow/tests/test_mcp_headers.py
 """
 import hashlib
+import http.client
 import http.server
 import io
 import json
 import os
 import shlex
 import pathlib
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -373,6 +378,42 @@ class EdgeTest(unittest.TestCase):
         self.assertNotIn(SECRET, err)
 
 
+class TimeoutTest(unittest.TestCase):
+    """A caller with less time left than HTTP_TIMEOUT_S holds discovery and the mint to it."""
+
+    def test_discovery_and_the_mint_hand_the_opener_the_timeout_they_are_given(self):
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        refused = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        closed.close()  # connections are refused at once
+        build, given = urllib.request.build_opener, []
+
+        def recording(*handlers):
+            opener = build(*handlers)
+            real_open = opener.open
+            opener.open = lambda req, data=None, timeout=None: given.append(timeout) or real_open(req, data, timeout)
+            return opener
+        for call, timeout in ((lambda: mcp_auth.discover(refused, SECRET, timeout=0.2), 0.2),
+                              (lambda: mcp_auth.mint(f"{refused}{mcp_auth.MINT_PATH}", SECRET, timeout=0.2), 0.2),
+                              (lambda: mcp_auth.mint(f"{refused}{mcp_auth.MINT_PATH}", SECRET), mcp_auth.HTTP_TIMEOUT_S)):
+            given.clear()
+            with mock.patch.object(urllib.request, "build_opener", recording), \
+                    self.assertRaises(mcp_auth.McpAuthError) as caught:
+                call()
+            self.assertEqual(given, [timeout])
+            self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_a_relay_that_never_answers_is_left_at_that_timeout(self):
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(4)  # the connection is accepted into the backlog and never answered
+        start = time.monotonic()
+        with self.assertRaises(mcp_auth.McpAuthError):
+            mcp_auth.discover(f"http://127.0.0.1:{silent.getsockname()[1]}", SECRET, timeout=0.2)
+        self.assertLess(time.monotonic() - start, mcp_auth.HTTP_TIMEOUT_S)
+
+
 class RedirectTest(unittest.TestCase):
     """A 3xx would carry the bearer to its Location, past the https/loopback check."""
 
@@ -538,6 +579,15 @@ class EntryPointTest(unittest.TestCase):
             [sys.executable, "-m", "ag2_sparrow.mcp_auth", "headers"],
             capture_output=True, text=True, timeout=60,
             env=hermetic_env(PYTHONPATH=str(PKG_ROOT), **env))
+
+    def test_an_error_whose_body_is_cut_is_still_an_auth_error(self):
+        from ag2_sparrow import mcp_auth
+        body = mock.Mock(read=mock.Mock(side_effect=http.client.IncompleteRead(b"{")))
+        refused = urllib.error.HTTPError("https://relay.example", 503, "busy", {}, body)
+        with mock.patch.object(mcp_auth.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = refused
+            with self.assertRaises(mcp_auth.McpAuthError):
+                mcp_auth._call("POST", "https://relay.example/mint", SECRET)
 
     def test_token_from_the_environment(self):
         r = self._child(REMOTE_TASK_TOKEN=f"{self.stub.relay}|{SECRET}")
