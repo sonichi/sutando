@@ -118,11 +118,36 @@ class Loads(Base):
                   "class Child:\n    wait = staticmethod(lambda: 0)\n"
                   "assert cm.run_launchd([], popen=lambda argv: Child()) == cm.launchd_exit(0)\nprint('loaded')")
 
-    def test_as_the_file_the_core_starts(self):
+    def load_core(self, check):
         self.load("import importlib.util\n"
                   f"spec = importlib.util.spec_from_file_location('bridge', {str(REPO / 'src' / 'remote-gateway-bridge.py')!r})\n"
                   "b = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(b)\n"
-                  "assert callable(b.main)\nprint('loaded')")
+                  + check + "\nprint('loaded')")
+
+    def test_as_the_file_the_core_starts(self):
+        self.load_core("assert callable(b.main)")
+
+    def test_worker_holder_reads_delivery_sentinels_without_posix_locks(self):
+        self.load_core("""
+from ack_overlap import overlap_veto
+from unittest.mock import patch
+
+ws = b.WS
+tid = 'task-1761300000000'
+holder = b._ag2space_worker_holder
+assert holder(ws, tid) is None
+assert overlap_veto(ws, tid, holder) is None
+folder = ws / 'deliveries' / 'worker1'
+folder.mkdir(parents=True)
+for suffix in ('.txt', '.accepted', '.claimed'):
+    sentinel = folder / (tid + suffix)
+    sentinel.touch()
+    assert holder(ws, tid) == 'worker1', suffix
+    assert 'worker1' in overlap_veto(ws, tid, holder), suffix
+    sentinel.unlink()
+with patch('worker_delivery._sentinel_present', side_effect=PermissionError):
+    assert 'PermissionError' in overlap_veto(ws, tid, holder)
+""")
 
 
 class HoldsRefuse(Base):
