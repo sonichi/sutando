@@ -246,6 +246,13 @@ class Codex(codex_t.CardWorld, unittest.TestCase):
         self.stamp.return_value = [1, 2, 4]
         self.assertIsNone(self.told(), "signed in again, and nothing answered yet")
 
+    def test_a_sign_in_the_server_says_is_over_ends_a_refusal_that_is_in_no_file(self):
+        self.stamp.return_value, self.c.refused = None, True
+        self.c.login_over({"loginId": "x", "success": False})
+        self.assertEqual(self.told(), ("abnormal", "needs-login", None))
+        self.c.login_over({"loginId": "x", "success": True})
+        self.assertIsNone(self.told(), "and nothing answered yet")
+
     def test_a_refused_login_that_is_in_no_file_across_a_restart(self):
         self.stamp.return_value = None
         self.c.refused = True
@@ -279,36 +286,50 @@ class Antigravity(agy_t.AccountCardTest):
         row = stop_report.row(self.connector.args.bridge_state)
         return row and (row["condition"], row["reason"])
 
-    def test_a_quota_error_until_a_turn_is_answered(self):
-        self.dm("task-s1", "STUB:QUOTA hi")
+    def served(self, task, text):
+        """What the serving loop itself left told, with no look of the test's own."""
+        self.dm(task, text)
         self.serve()
-        self.assertEqual(self.told(), ("abnormal", "quota-limit"))
-        self.dm("task-s2", "hello")
-        self.serve()
-        self.assertEqual(self.told(), ("healthy", None))
+        rec = stop_report.load(self.connector.args.bridge_state)
+        return rec.get("reason") or "healthy" if rec.get("at") else "no row"
+
+    def test_the_serving_loop_reports_each_way_a_turn_ends(self):
+        self.assertEqual(self.served("task-s1", "STUB:QUOTA hi"), "quota-limit")
+        self.assertEqual(self.served("task-s2", "hello"), "healthy")
 
     def test_signed_out_across_a_restart_until_a_turn_is_answered(self):
         signed_in = self.w.home / "signed-in"
         kept = signed_in.read_bytes()
         signed_in.unlink()
-        self.dm("task-s1", "STUB:TEXT hi")
-        self.serve()
-        self.assertEqual(self.told(), ("abnormal", "needs-login"))
-        self.connector.refused = None
+        self.assertEqual(self.served("task-s1", "STUB:TEXT hi"), "needs-login")
+        self.connector.refused = self.connector.refused_under = None
         self.assertEqual(self.told(), ("abnormal", "needs-login"), "a restart knows no better until a turn runs")
         signed_in.write_bytes(kept)
-        self.dm("task-s2", "hello")
+        self.assertEqual(self.served("task-s2", "hello"), "healthy")
+
+    def test_a_sign_in_changed_since_ends_signed_out_and_proves_nothing(self):
+        self.dm("task-s0", "hello")
         self.serve()
-        self.assertEqual(self.told(), ("healthy", None))
+        for restarted in (False, True):
+            self.connector.refused, self.connector.refused_under = True, None
+            with mock.patch.object(self.connector.accounts, "auth_marker", return_value="one") as marker:
+                self.connector.stop_report.doubt()
+                self.assertEqual(self.told(), ("abnormal", "needs-login"))
+                if restarted:
+                    self.connector.refused = self.connector.refused_under = None
+                    self.assertEqual(self.told(), ("abnormal", "needs-login"))
+                marker.return_value = None
+                self.assertEqual(self.told(), ("abnormal", "needs-login"), "not known is no change")
+                marker.return_value = "two"
+                self.assertIsNone(self.told())
+                self.assertIsNone(self.told())
 
     def test_a_quota_error_after_signing_in_again_is_the_limit(self):
         self.dm("task-s0", "hello")
         self.serve()
         self.connector.refused = True
         self.assertEqual(self.told(), ("abnormal", "needs-login"))
-        self.dm("task-s1", "STUB:QUOTA hi")
-        self.serve()
-        self.assertEqual(self.told(), ("abnormal", "quota-limit"))
+        self.assertEqual(self.served("task-s1", "STUB:QUOTA hi"), "quota-limit")
 
 
 RULE = "\u2500" * 60 + "\n"
@@ -349,7 +370,7 @@ class Claude(claude_t.NoticeBase):
 
     def answer(self):
         with mock.patch.object(claude_local_records.time, "time", lambda: self.at[0] + 1):
-            claude_local_records.note_answered(self.root)
+            claude_local_records.note_turn(self.root, True)
 
     def limited(self, until=None):
         return ("abnormal", "quota-limit", self.THREE_PM if until is None else until)
@@ -418,12 +439,12 @@ class Claude(claude_t.NoticeBase):
 
     def test_only_the_sessions_own_stage_verb_is_evidence(self):
         self.assertNotEqual(self.verb("stage", stages="parked"), 0)
-        self.assertEqual(claude_local_records.answered_at(self.root), 0.0, "an answer that was refused")
+        self.assertEqual(claude_local_records.turn_times(self.root)[0], 0.0, "an answer that was refused")
         self.failed("rate_limit")
         self.assertEqual(self.verb("park"), 0)
-        self.assertEqual(claude_local_records.answered_at(self.root), 0.0, "a failed or aborted turn")
+        self.assertEqual(claude_local_records.turn_times(self.root)[0], 0.0, "a failed or aborted turn")
         self.assertEqual(self.verb("stage"), 0)
-        self.assertGreater(claude_local_records.answered_at(self.root), 0.0)
+        self.assertGreater(claude_local_records.turn_times(self.root)[0], 0.0)
 
     def test_the_connector_starts_again_on_the_records_it_kept(self):
         self.assertEqual(inbox.prepare_root(str(self.root)), "")
@@ -448,6 +469,13 @@ class Claude(claude_t.NoticeBase):
         self.failed("rate_limit")
         self.assertIsNone(self.look(after("  \u23bf  API Error: 429 rate limited")))
         self.assertIsNone(self.look(BOX))
+        for line in ("  \u23bf  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.",
+                     "  \u23bf  Your account does not have access to Claude Code. Please run /login.", ""):
+            self.answer()
+            self.assertEqual(self.look(BOX), self.HEALTHY)
+            self.failed("rate_limit")
+            for wait in (30, 3600):
+                self.assertIsNone(self.look(after(line), self.at[0] + wait), line)
         out = after("  \u23bf  Login expired \u00b7 Please run /login")
         self.assertEqual(self.look(out), ("abnormal", "needs-login", None))
         self.failed("authentication_failed")
@@ -457,6 +485,14 @@ class Claude(claude_t.NoticeBase):
         self.look(limit("3pm"))
         self.answer()
         self.assertEqual(self.look(BOX), self.HEALTHY)
+
+    def test_an_answer_and_then_a_failed_turn_between_two_looks_are_both_seen(self):
+        self.look(limit("3pm"))
+        self.look(limit("3pm", menu=False))
+        self.answer()
+        self.at[0] += 2
+        self.failed("server_error")
+        self.assertIsNone(self.look(BOX), "the limit is over, and nothing is known to work")
 
     def test_a_reset_proves_nothing_when_something_else_turned_up_meanwhile(self):
         self.look(limit("3pm"))
@@ -508,6 +544,7 @@ class Claude(claude_t.NoticeBase):
                           ("  \u23bf  You're out of usage credits. Run /usage-credits to adjust your monthly spend limit or\n"
                            "     /model to switch models.\n\u273b Cooked for 1s \u00b7 done 11:12 PM", "out-of-credits"),
                           ("  \u23bf  Credit balance is too low", "out-of-credits"),
+                          ("  \u23bf  Credit balance too low \u00b7 Add funds: https://example.com/billing", "out-of-credits"),
                           ("  \u23bf  You're out of credits. Add more to keep going.", "out-of-credits")):
             self.assertEqual(session_stop.firm(after(line)), why, line)
         self.assertEqual(session_stop.firm("  \u23bf  Login expired \u00b7 Please run /login\n"), "needs-login", "no box")
@@ -515,12 +552,26 @@ class Claude(claude_t.NoticeBase):
         self.assertEqual(session_stop.firm(screen), "needs-login")
         self.assertIsNone(session_stop.firm(screen + "\n  Login successful\n\n" + BOX))
 
+    def test_the_signed_out_pane_kept_in_the_repository_is_the_stop(self):
+        """STUCK_PANE of tests/runtime-health.test.py, as captured and with its input box."""
+        stuck = ("  \u23bf  Not logged in \u00b7 Please run /login\n     \u00b7 Run in another terminal: security unlock-keychain\n"
+                 "\u273b Worked for 0s\n" + " " * 53 + "Not logged in \u00b7 Run /login\n")
+        self.assertEqual(session_stop.firm(stuck), "needs-login")
+        self.assertEqual(session_stop.firm(stuck + BOX), "needs-login")
+
+    def test_no_words_of_the_pane_are_kept(self):
+        self.look(after("\u23fa Not logged in \u00b7 Please run /login is what it said"))
+        self.look(after("API Error: 429 a private word"))
+        kept = Path(self.root, "state", session_stop.FILE).read_text()
+        self.assertTrue(json.loads(kept)["doubts"])
+        self.assertNotIn("private", kept)
+
     def test_what_is_drawn_around_the_box_hides_no_line(self):
         """Rows as captured in tests/core-input-watch.test.py, tests/_helpers/claude_pane.py and tests/fixtures."""
         right, named = " " * 44, "\u2500" * 70 + " sutando-worker-17c6 \u2500\n"
         box = "\u276f\u00a0\n" + RULE
         above = ("", right + "\u25cf high \u00b7 /effort\n", right + "\u2714 Update installed \u00b7 Restart to update\n",
-                 right + "\u25cf a notice added later\n", "\u25cf high \u00b7 /effort\n", right + "tmux detected \u00b7 scroll with PgUp/PgDn\n",
+                 right + "\u25cf a notice added later\n", " " * 16 + "tmux focus-events off\n", "\u25cf high \u00b7 /effort\n", right + "tmux detected \u00b7 scroll with PgUp/PgDn\n",
                  "Sutando: compacting" + right + "[-]\n\n",
                  "  \u23bf  Automatic continue stopped \u00b7 your login changed or ended \u00b7 send a prompt to continue\n")
         below = ("  ? for shortcuts\n", "  \u23f5\u23f5 bypass permissions on \u00b7 1 monitor\n\n  \u23fa main\n"

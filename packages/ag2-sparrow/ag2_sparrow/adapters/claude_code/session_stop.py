@@ -3,15 +3,16 @@
 Three kinds of sign, and only the first is told as a stop:
 - firm: Claude Code's own limit menu, live; or its own error or sign-in screen as the last thing on the pane.
 - doubtful: words that read like a stop anywhere on the pane (a limit banner without its menu, a reply, a
-  tool's output), a new session, a startup dialog, a stall. They tell nothing, and end "healthy".
-- evidence that it works: a task the session answered (the `stage` verb; a failed turn's `park` is none),
-  or a limit's reset time gone by.
+  tool's output), a turn that ended without an answer (the `park` verb), a new session, a startup dialog, a
+  stall. They tell nothing, and end "healthy".
+- evidence that it works: a task the session answered (the `stage` verb), or a limit's reset time gone by.
 Healthy is told only while the newest evidence is newer than the newest sign, firm or doubtful. A limit whose
 menu was closed stands until its reset time or an answer. One small record in the root's state folder keeps
 that across a restart of the supervisor; the words told to the owner are quota_card's, not these."""
 from __future__ import annotations
 
 import collections
+import hashlib
 import datetime
 import json
 import re
@@ -31,7 +32,7 @@ _PROMPT = re.compile(r"^\s*❯(?!\s*\d+\.\s)")
 _BORDER = re.compile(r"^\s*─{4,}(?: \S.* ─+)?\s*$")
 # Drawn between the last message and the box: notices at the right (effort level, update, tmux hint), a plugin's
 # band with its fold mark, the note that it will not go on by itself.
-_NOTICE = re.compile(r"^ {20,}\S|^\s*(?:\S \w+ · /effort|✔ Update installed\b.*|tmux detected · .*)\s*$"
+_NOTICE = re.compile(r"^ {12,}\S|^\s*(?:\S \w+ · /effort|✔ Update installed\b.*|tmux detected · .*)\s*$"
                      r"|\S\s{3,}\[[-+]\]\s*$|^\s*⎿\s+Automatic continue stopped · ")
 _BLOCK = re.compile(r"^\s*(?P<mark>[⎿⏺●])\s*(?P<text>.*)$")
 _TOOL = re.compile(r"^\s*[⏺●]\s+\w[\w .:-]*\(")                # a tool's call: the ⎿ under it is that tool's output
@@ -41,7 +42,7 @@ _LOGIN_LINE = re.compile(
     r"(?:expired|been revoked|revoked)|api error: 401\b.{0,600}?)\s·\s(?:(?:please )?run /login\b.{0,160}|sign in again to continue)"
     r"|please run /login\s·\sapi error\b.*|(?:✗ )?401 oauth (?:access )?token has expired\. re-authenticate to continue\.", re.I)
 _LOGIN_BARE = re.compile(r"please run /login", re.I)
-_CREDITS_LINE = re.compile(r"credit balance is too low\.?(?:\s·\s.*)?", re.I)
+_CREDITS_LINE = re.compile(r"credit balance (?:is )?too low\.?(?:\s·\s.*)?", re.I)
 _CREDITS_OUT = re.compile(r"(?:you're|your organization is) out of (?:usage |extra )?credits\b.{0,160}", re.I)
 _PINNED = re.compile(r"^\s*⚠\s+Usage limit reached\b", re.I)      # under the box, while it waits a limit out
 _LOGIN_SCREEN = re.compile(r"^\s*Select login method:?\s*$", re.I)
@@ -134,6 +135,11 @@ def doubts(text: str) -> collections.Counter:
     return collections.Counter(ln for ln in lines if _PINNED.match(ln) or any(rx.match(ln) for rx in _DOUBT))
 
 
+def _mark(line: str) -> str:
+    """What is kept of a doubtful line: enough to know it again, not its words."""
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()[:16]
+
+
 def _own_banner(line: str, rec: dict) -> bool:
     """Whether `line` is the banner of the limit kept (its reset words, or the hint under it), back in view."""
     return bool(rec.get("said")) and (bool(quota_card._HINT.match(line)) or quota_card.reset_words(line) == rec["said"])
@@ -154,9 +160,9 @@ def look(root, report, text: str, at: float, session: str = "", stuck: bool = Fa
     if rec.get("session") != session:
         rec = {"session": session}          # a new session: what stopped the one before proves nothing here
         report.doubt(at)
-    answered = records.answered_at(root)
-    if answered:
-        report.worked(answered)
+    answered, failed = records.turn_times(root)
+    report.worked(answered)
+    report.doubt(failed)
     seen = doubts(text)
     why = firm(text)
     if why:
@@ -166,7 +172,8 @@ def look(root, report, text: str, at: float, session: str = "", stuck: bool = Fa
         rec = dict(rec, seen=at, unsure=False)
         report.doubt(at)
     else:
-        fresh = any(not _own_banner(ln, rec) for ln in seen - collections.Counter(rec.get("doubts") or {}))
+        known = rec.get("doubts") or {}
+        fresh = any(n > known.get(_mark(ln), 0) and not _own_banner(ln, rec) for ln, n in seen.items())
         if fresh or stuck:
             report.doubt(at)
         if rec.get("why"):
@@ -177,7 +184,7 @@ def look(root, report, text: str, at: float, session: str = "", stuck: bool = Fa
                 report.worked(until)
             if over:
                 rec = {"session": session}
-    rec = dict(rec, doubts=dict(seen))
+    rec = dict(rec, doubts={_mark(ln): n for ln, n in seen.items()})
     if rec != kept:
         records.write_durable(records.state_dir(root) / FILE, json.dumps(rec, sort_keys=True).encode("utf-8"))
     until = rec.get("until")

@@ -845,6 +845,8 @@ class Connector:
     def login_over(self, params):
         """The server said a sign-in ended (`account/login/completed`): the account card tells the owner. The
         server is moved to the new account by the sign-in check (signin_settle), not here."""
+        if params.get("success"):
+            self.refused = False    # another login, which no turn has been refused on
         note = SHARED_LOGIN if shared_login() else ""
         outcome = self.accounts.finished(params.get("loginId"), bool(params.get("success")), params.get("error") or "",
                                          note=note)

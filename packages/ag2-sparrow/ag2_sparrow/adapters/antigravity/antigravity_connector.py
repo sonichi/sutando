@@ -521,6 +521,7 @@ class Connector:
                                               account=self.quota_account)
         self.stop_report = stop_report.StopReport(getattr(args, "bridge_state", None), log)
         self.refused = None   # whether the last turn that ended found agy signed out; None: none did yet
+        self.refused_under = None   # the sign-in it was refused under (accounts.auth_marker); None: not known
         self.desk = card_desk.Desk(self.root, card_desk.led(publish, self.models.unsaid, quoted), quoted,
                                    [self.models, self.accounts], self.limit_first,
                                    lambda: self.quota.says_in_room(), bridge_state=getattr(args, "bridge_state", None))
@@ -561,6 +562,10 @@ class Connector:
             return
         # Only a turn says it: before the first one of this process, what was told last stands.
         if self.stop_report.reason() == stop_report.SIGNED_OUT if self.refused is None else self.refused:
+            now = self.accounts.auth_marker()
+            self.refused_under = now if self.refused_under is None else self.refused_under
+            self.refused = now is None or now == self.refused_under     # a sign-in changed since was refused by nobody
+        if self.refused:
             self.stop_report.stand(stop_report.SIGNED_OUT)
             return
         limited, resets_at = self.quota.standing()
@@ -854,6 +859,7 @@ class Connector:
         self.stop_report.turn_ended(status == "completed")
         if status == "completed" or limited or agy_account.signed_out_error(status, detail):
             self.refused = status != "completed" and not limited      # a quota answer came through a sign-in
+            self.refused_under = None
         unsaid = "" if asked else quoted(self.models.unsaid()).strip()
         body = self.answer_body(headers, status, text, detail, turn) + (unsaid and unsaid + "\n")
         if owner_turn and switched and not body.startswith("[no-send]"):

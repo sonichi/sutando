@@ -210,21 +210,25 @@ def write_progress(root, mutate) -> dict:
 
 # ── the last answer: when the session itself last answered a task ──────────
 
-def note_answered(root) -> None:
-    """The session answered a task now. Advisory: one that cannot be kept never stops the answer."""
+def turn_times(root) -> "tuple[float, float]":
+    """When the session last answered a task, and when a turn of it last ended without an answer, as epoch
+    seconds; 0.0 for one that is not known."""
     try:
-        write_durable(state_dir(root) / ANSWERED_NAME, json.dumps({"at": time.time()}).encode("utf-8"))
+        rec = json.loads((state_dir(root) / ANSWERED_NAME).read_text(encoding="utf-8"))
+        times = rec.get("at"), rec.get("failed")
+    except (OSError, ValueError, AttributeError):
+        return 0.0, 0.0
+    return tuple(float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0 for t in times)
+
+
+def note_turn(root, answered: bool) -> None:
+    """A turn of the session ended now, answered or not. Advisory: a note that cannot be kept stops nothing."""
+    at, failed = turn_times(root)
+    at, failed = (time.time(), failed) if answered else (at, time.time())
+    try:
+        write_durable(state_dir(root) / ANSWERED_NAME, json.dumps({"at": at, "failed": failed}).encode("utf-8"))
     except (RecordError, OSError):
         pass
-
-
-def answered_at(root) -> float:
-    """When the session last answered a task, as epoch seconds; 0.0 when that is not known."""
-    try:
-        at = json.loads((state_dir(root) / ANSWERED_NAME).read_text(encoding="utf-8")).get("at")
-    except (OSError, ValueError, AttributeError):
-        return 0.0
-    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
 
 
 # ── the progress alarm: the CLI's word that the record could not be written ───
