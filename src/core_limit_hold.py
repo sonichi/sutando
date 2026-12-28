@@ -633,8 +633,8 @@ def _seat_inputs(repo) -> Optional[tuple]:
 
 def _resolve_seat(repo) -> tuple:
     """(seat, whether the resolver answered): one that could not run, timed out, failed or was killed did not."""
-    import signal
     import subprocess
+    from session_config_hooks import kill_group
     try:
         proc = subprocess.Popen(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -644,14 +644,12 @@ def _resolve_seat(repo) -> tuple:
     try:
         out, _err = proc.communicate(timeout=_RESOLVE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc)
         with contextlib.suppress(Exception):
             proc.communicate(timeout=1)
         return None, False
     except (OSError, subprocess.SubprocessError):
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        kill_group(proc)
         return None, False
     # Command substitution drops trailing newlines only; a seat name may end in spaces.
     seat = (out or "").rstrip("\n")
