@@ -37,6 +37,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -294,11 +295,11 @@ def _socket(run: Callable) -> str | None:
     return (out.strip() or None) if out else None
 
 
-def _where(sock: str, pane: str, run: Callable) -> "tuple[str, str, str] | None":
-    """(the tmux server's pid, the pane's id, its session's name), as a process in that pane knows them."""
-    out = run(["tmux", "-S", sock, "display-message", "-p", "-t", pane, "#{pid}\t#{pane_id}\t#{session_name}"])
+def _where(sock: str, pane: str, run: Callable) -> "tuple[str, str, str, str] | None":
+    """(the tmux server's pid, the pane's id, its session's name, the pid of the pane's own process)."""
+    out = run(["tmux", "-S", sock, "display-message", "-p", "-t", pane, "#{pid}\t#{pane_id}\t#{session_name}\t#{pane_pid}"])
     parts = (out or "").strip().split("\t")
-    return (parts[0], parts[1], parts[2]) if len(parts) == 3 and re.fullmatch(r"%\d+", parts[1]) else None
+    return tuple(parts) if len(parts) == 4 and re.fullmatch(r"%\d+", parts[1]) else None
 
 
 def mark_path(workspace: Path, where) -> Path:
@@ -313,10 +314,14 @@ def _mark(workspace: Path, where, target: str, sent: bool) -> None:
     os.replace(tmp, f)
 
 
-def _careful(argv: list, **kw):
-    """The shared sender in its strict way: Enter only while the box holds exactly our line. A person may begin to type
-    right after our Escape."""
-    return subprocess.run([*argv, "--only-while", "true"], **kw)
+def _careful(sock: str, where, stopped: str) -> Callable:
+    """Runs the shared sender in its strict way: Enter only while the box holds exactly our line, since a person may begin
+    to type right after our Escape. It takes a session's name, and types into the window in front: so right before each
+    key that must still be the pane of the stopped turn, on the same tmux server, with no newer turn, and with the same process: a session started anew in the pane keeps the rest."""
+    seen = "#{pid} #{pane_id} #{pane_pid} #{%s}" % turns.PANE_OPTION
+    ours = "|".join(shlex.quote(f"{where[0]} {where[1]} {where[3]} {turn}") for turn in (stopped, ""))
+    still = f'case "$(tmux -S {shlex.quote(sock)} display-message -p -t {shlex.quote(where[2])} {shlex.quote(seen)})" in {ours}) ;; *) exit 1 ;; esac'
+    return lambda argv, **kw: subprocess.run([*argv, "--only-while", still], **kw)
 
 
 def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks_dir: Path, sock: str, where, send: Callable = deliver, run: Callable = _run,
@@ -327,16 +332,18 @@ def resume(control_id: str, target: str, *, stopped: str, workspace: Path, tasks
     stopped before its first output leaves its prompt in the input box: exactly the watcher's own line for the stopped
     task is taken out of it, once; any other text stays untouched. `stopped`: the turn the Escape ended, whose id the
     pane keeps; only another id is a new turn, never a read that failed."""
-    deadline, cleared = clock() + RESUME_MAX_S, False
+    deadline, cleared, careful = clock() + RESUME_MAX_S, False, _careful(sock, where, stopped)
     while True:
         if _result_state(workspace, control_id) is not None or _pane_turn(sock, where[1], run) not in (stopped, "", None):
             return True                     # somebody, or something else, went on already
         try:
-            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True, runner=_careful)
+            out = send(f"TASK_FILE: {control_id}.txt", where[2], "claude", socket_path=sock, refuse_if_pending=True, runner=careful)
             code, why = out.code, out.message
             if code == 5 and not cleared:
-                cleared = True
-                if send(f"TASK_FILE: {target}.txt", where[2], "claude", socket_path=sock, clear_own=True).code == 0:
+                # 0 took it out, 5 found other text; after anything else, as another window in front, it is asked again.
+                end = send(f"TASK_FILE: {target}.txt", where[2], "claude", socket_path=sock, clear_own=True, runner=careful).code
+                cleared = end in (0, 5)
+                if end == 0:
                     continue
         except (OSError, subprocess.SubprocessError) as e:
             code, why = None, type(e).__name__

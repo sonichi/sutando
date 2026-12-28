@@ -1516,7 +1516,7 @@
 1 tests/stop-hook-reason-carries-the-gate-text.test.py
 1 tests/stop-hook-repeat.test.py
 1 tests/stop-hook-unwatched.test.py
-5 tests/stop-interrupt.test.py
+65 tests/stop-interrupt.test.py
 3 tests/suite-parts.test.py
 0 tests/sutando-app-toggle-voice-foreground.test.py
 2 tests/sutando-bench.test.py
