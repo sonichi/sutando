@@ -203,7 +203,7 @@ class RedirectsTest(unittest.TestCase):
                         lane.deliver("item", message, "key")
 
     def test_a_file_into_a_room_that_is_redirected_may_have_been_sent(self):
-        with mock.patch.object(gw, "_read_attachment", lambda *_a: ("a.txt", "eA==", "")):
+        with mock.patch.object(gw, "_read_attachment", lambda *_a, **_kw: ("a.txt", "eA==", "")):
             for name, code, to in self.everywhere():
                 with self.subTest(to=name, code=code):
                     self.gate.answer = (code, to)
