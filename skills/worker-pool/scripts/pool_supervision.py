@@ -52,6 +52,8 @@ REDELIVER_WINDOW_S = 3600.0
 CARD_CAUSE, CARD_FROZEN, CARD_LOGIN, CARD_HUMAN, CARD_UNDELIVERED = (
     "card_cause", "card_frozen", "card_login", "card_human", "card_undelivered")
 CARD_BACKGROUND = "card_background"
+# Not a wedge of the pane: the session predates the worker's own folders, and only a restart shows it its inbox.
+CARD_RESTART = "card_restart"
 # Each wedge kind asks for a durable card.
 WEDGE_CARDS = {"abnormal": CARD_CAUSE, "stuck": CARD_FROZEN, "login": CARD_LOGIN,
                "human": CARD_HUMAN, "undelivered": CARD_UNDELIVERED, "background": CARD_BACKGROUND}
