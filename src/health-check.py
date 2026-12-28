@@ -651,6 +651,9 @@ def _resolved_vault() -> dict:
     (`sutando_config.resolve_vault`) — the SINGLE source of truth for
     `vault.enabled` and `vault.remote_url`.
 
+    `_opted_out` is True only when this host's own config says off; `_explicit_disable`
+    is also True for the shipped default, which carries `enabled: false`.
+
     Augments the resolver's dict with `_explicit_disable`: True only when the
     config file actually carries `vault.enabled=false` (a deliberate opt-out),
     as opposed to the resolver's default-False for a host with no vault block
@@ -662,10 +665,11 @@ def _resolved_vault() -> dict:
     hiccup never masks a real check. Mirrors resolve_vault's own defaults.
     """
     try:
-        from sutando_config import resolve_vault, load_config  # noqa: PLC0415
+        from sutando_config import resolve_vault, load_config, vault_opted_out  # noqa: PLC0415
         vault = dict(resolve_vault(repo_root=REPO_DIR))
         raw_vault = load_config(repo_root=REPO_DIR).get("vault") or {}
         vault["_explicit_disable"] = raw_vault.get("enabled") is False
+        vault["_opted_out"] = vault_opted_out(repo_root=REPO_DIR)
         return vault
     except Exception:
         return {"enabled": False, "remote_url": "", "_explicit_disable": False}
@@ -2875,6 +2879,195 @@ def check_memory_index_integrity() -> "dict | None":
             "detail": "; ".join(parts) + _corpus_note()}
 
 
+VAULT_FETCH_STALE_H = 48
+VAULT_UNPUSHED_WARN_H = 24
+# sync-workspace.sh alerts at the same count by default; it removes the file on a successful push.
+VAULT_REFUSED_WARN_COUNT = 3
+# A peer with nothing new for longer than the upper bound is taken as retired, so it is no longer named.
+VAULT_PEER_QUIET_DAYS = (7, 30)
+
+
+# Under an opt-out, a job that is not known to run is reported in words, never as a failed backup.
+_VAULT_JOB_NOTES = {
+    "none": "",
+    "not-loaded": "; a backup job is installed but not loaded, so it does not run",
+    "unknown": "; launchd did not say whether a backup job runs",
+}
+
+
+def _vault_sync_job() -> str:
+    """Does a job on this host run this checkout's sync: "on", "not-loaded" (installed, but
+    launchd does not have it), "unknown" (launchd could not answer), or "none".
+
+    `vault.enabled` does not say: the sync never reads it, so a host whose config says off can
+    still be backing up."""
+    script = os.path.realpath(REPO_DIR / "scripts" / "sync-workspace.sh")
+    state = "none"
+    if sys.platform == "darwin":
+        label = "com.sutando.workspace-sync"
+        try:
+            probe = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                                   capture_output=True, text=True, timeout=10)
+            rc, out = probe.returncode, probe.stdout
+        except (OSError, subprocess.SubprocessError):
+            rc, out = None, ""
+        if rc == 0:
+            executed = _job_executed_script(_launchctl_job_arguments(out) or [])
+            if executed is None:
+                state = "unknown"
+            elif os.path.realpath(executed[0]) == script:
+                return "on"
+        elif rc == _LAUNCHCTL_NOT_FOUND_RC:
+            plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+            job = _plist_via_plutil(plist) if plist.exists() else None
+            executed = _job_executed_script((job or {}).get("ProgramArguments") or [])
+            if executed and os.path.realpath(executed[0]) == script:
+                state = "not-loaded"
+        else:
+            state = "unknown"
+    else:
+        try:
+            table = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            table = ""
+        if any(str(REPO_DIR / "scripts" / "sync-workspace.sh") in line for line in table.splitlines() if not line.lstrip().startswith("#")):
+            return "on"
+    return state
+
+
+def _vault_sync_declared() -> bool:
+    """Whether this host's crons.json has the shipped sync entry, not paused. The starter list
+    carries it, so it says what may run, never what does."""
+    try:
+        crons = json.loads((WORKSPACE_DIR / "hosts" / _host_label() / "crons.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return any(isinstance(c, dict) and c.get("name") == "sync-workspace" and c.get("disabled") is not True
+               for c in (crons if isinstance(crons, list) else []))
+
+
+def _vault_fetched_lately() -> bool:
+    """A download into the workspace was seen; any git fetch moves it, so it is no proof the sync ran."""
+    try:
+        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
+    except OSError:
+        return False
+    return age_s <= VAULT_FETCH_STALE_H * 3600
+
+
+def _vault_git(*args) -> "list[str] | None":
+    try:
+        out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), *args], capture_output=True, text=True,
+                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.splitlines() if out.returncode == 0 else None
+
+
+def _backed_up_before() -> "bool | None":
+    """Whether this host has a branch of its own on the vault; None when that could not be read."""
+    if not (WORKSPACE_DIR / ".git").exists():
+        return False
+    try:
+        out = subprocess.run(["git", "-C", str(WORKSPACE_DIR), "for-each-ref", "--format=%(refname)",
+                              f"refs/remotes/origin/host/{_host_label()}/"], capture_output=True, text=True,
+                             timeout=20, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.stdout.strip():
+        return True
+    # git exits 0 and only warns when it skips a ref it cannot read.
+    return None if out.returncode or "broken ref" in out.stderr else False
+
+
+def _vault_job_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
+    """(status, detail) for an installed job launchd does not have, on a host that never opted
+    out; None when that is no sign of a stopped backup. The evidence of a past backup is this host's own branch on
+    the vault, never the job."""
+    if job != "not-loaded" or vault.get("_opted_out", True):
+        return None
+    if vault.get("enabled"):
+        return ("warn", "backup is switched on, but its job is installed and not loaded, so nothing is backed up; "
+                        "run bash scripts/install-workspace-sync.sh to start it")
+    before = _backed_up_before()
+    if before:
+        return ("warn", "backup job is not active on a computer that backed up before. If that is intended, switch it off "
+                        "with the supported uninstall command: bash scripts/install-workspace-sync.sh --uninstall")
+    if before is None:
+        return ("ok", "a backup job is installed but not loaded, and it could not be read whether this "
+                      "computer backed up before")
+    return None
+
+
+def _vault_schedule_stopped(vault: dict, job: str) -> "tuple[str, str] | None":
+    """(status, detail) when crons.json schedules the sync here, no installed job runs it, and no
+    recent download was seen on a host that backed up before; else None."""
+    if job == "on" or vault.get("_opted_out", True) or not _vault_sync_declared() or _vault_fetched_lately():
+        return None
+    before = _backed_up_before()
+    if before is None:
+        return ("ok", "a backup is scheduled in this computer's cron list, but it could not be read whether this "
+                      "computer backed up before")
+    if not before:
+        return None
+    try:
+        age_s = time.time() - (WORKSPACE_DIR / ".git" / "FETCH_HEAD").stat().st_mtime
+        seen = f"for {age_s / 86400:.0f}d"
+    except OSError:
+        seen = "at all"
+    return ("warn", f"backup is scheduled in this computer's cron list, but no download was seen {seen}, so it has "
+                    f"probably stopped; run bash scripts/sync-workspace.sh to see. If no backup is wanted here, "
+                    f"remove the sync-workspace entry from {WORKSPACE_DIR / 'hosts' / _host_label() / 'crons.json'}")
+
+
+def _vault_push_problem() -> "str | None":
+    """What is wrong with backups LEAVING this workspace; None when fine.
+
+    Read from local git state only. The caller asks only when the sync is on."""
+    git_dir = WORKSPACE_DIR / ".git"
+    if not (git_dir / "HEAD").exists() or not (git_dir / "FETCH_HEAD").exists():
+        return None
+
+    problems = []
+    unpushed = _vault_git("log", "--format=%ct", "HEAD", "--not", "--remotes=origin")
+    if unpushed is None:
+        return "could not read whether the workspace backup reached the vault (git failed)"
+    try:
+        refused = int((git_dir / "sutando-push-failures").read_text())
+    except FileNotFoundError:
+        refused = 0
+    except (OSError, ValueError):
+        refused = None
+    if refused is None:
+        problems.append("could not read how many workspace backups were refused or failed; that count is kept only "
+                        "after a failure, so run bash scripts/sync-workspace.sh --push-only to see")
+    elif refused >= VAULT_REFUSED_WARN_COUNT:
+        problems.append(f"the last {refused} workspace backups were refused or failed, so nothing new reaches the "
+                        f"vault; run bash scripts/sync-workspace.sh --push-only to see why")
+    if unpushed:
+        age_h = (time.time() - min(map(int, unpushed))) / 3600
+        if age_h > VAULT_UNPUSHED_WARN_H:
+            problems.append(f"workspace backup is not reaching the vault: {len(unpushed)} commit(s) unpushed, "
+                            f"oldest {age_h / 24:.0f}d ago; run bash scripts/sync-workspace.sh --push-only to see why")
+    return "; ".join(problems) or None
+
+
+def _vault_quiet_peers() -> "list[str]":
+    """Other computers with nothing new in the vault for a while, as this one last downloaded it."""
+    quiet = []
+    low, high = VAULT_PEER_QUIET_DAYS
+    for line in _vault_git("for-each-ref", "--format=%(committerdate:unix) %(refname:lstrip=4)",
+                           "refs/remotes/origin/host/") or []:
+        stamp, _, peer = line.partition(" ")
+        if not stamp.isdigit():
+            continue
+        days = (time.time() - int(stamp)) / 86400
+        if peer.split("/")[0] != _host_label() and low < days < high:
+            quiet.append(f"nothing new from {peer.split('/')[0]} in the vault for {days:.0f}d "
+                         f"(idle, switched off, or its backup stopped)")
+    return quiet
+
+
 def check_memory_sync() -> dict:
     """Verify memory sync is configured and has run recently.
 
@@ -2890,15 +3083,26 @@ def check_memory_sync() -> dict:
     """
     name = "memory-sync"
     vault = _resolved_vault()
+    job = _vault_sync_job()
+    # First, so that no entry in crons.json and no recent download can hide an inactive job.
+    stopped = _vault_job_stopped(vault, job) or _vault_schedule_stopped(vault, job)
+    if stopped:
+        return {"name": name, "status": stopped[0], "detail": stopped[1]}
+    # An entry in crons.json never outranks the owner's own "off"; a loaded job does, because
+    # backups do leave this host.
+    scheduled = job == "on" or (not vault.get("_opted_out", True) and _vault_sync_declared()
+                                and _vault_fetched_lately())
     # Deliberate config opt-out (vault.enabled=false) → informational, never a
     # nag (#2069).
-    if vault.get("_explicit_disable"):
-        return {"name": name, "status": "ok", "detail": "cross-machine sync disabled (config opt-out)"}
+    if vault.get("_explicit_disable") and not scheduled:
+        why = "config opt-out" if vault.get("_opted_out", True) else "shipped default"
+        return {"name": name, "status": "ok", "detail": f"cross-machine sync disabled ({why})" + _VAULT_JOB_NOTES[job]}
     repo_url = _vault_remote_url(vault)
-    if not repo_url:
+    if not repo_url and not scheduled:
         # Not configured anywhere → single-machine mode is a valid choice, not
         # a warn (#2069).
-        return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)"}
+        return {"name": name, "status": "ok", "detail": "cross-machine sync not configured (single-machine mode)" + _VAULT_JOB_NOTES[job]}
+    problem = _vault_push_problem()
     # Current model (sync-workspace.sh): the workspace ITSELF is a git repo with
     # the vault as a remote — sync = git fetch/merge/push on the workspace, no
     # separate clone dir. So the freshness signal is the workspace's own
@@ -2909,11 +3113,14 @@ def check_memory_sync() -> dict:
     if (WORKSPACE_DIR / ".git").exists():
         if ws_git_fetch.exists():
             age_h = (time.time() - ws_git_fetch.stat().st_mtime) / 3600
-            if age_h > 48:
-                return {"name": name, "status": "warn",
-                        "detail": f"workspace vault last fetched {age_h:.0f}h ago (stale)"}
-            return {"name": name, "status": "ok",
-                    "detail": f"workspace vault last fetched {age_h:.1f}h ago"}
+            if age_h > VAULT_FETCH_STALE_H:
+                # No word on other computers: without a download, silence says nothing about them.
+                detail = f"workspace vault last fetched {age_h:.0f}h ago (stale)"
+                return {"name": name, "status": "warn", "detail": "; ".join(filter(None, [detail, problem]))}
+            # A quiet computer cannot be fixed from here, so it is told but never warns.
+            detail = problem or f"workspace vault last fetched {age_h:.1f}h ago"
+            return {"name": name, "status": "warn" if problem else "ok",
+                    "detail": "; ".join([detail, *_vault_quiet_peers()])}
         return {"name": name, "status": "ok", "detail": "workspace git repo, never fetched"}
     # Legacy memory-sync clone dir: PR #764 renamed legacy ~/.sutando-memory-sync/
     # → ~/.sutando/memory-sync/. Check new path first; fall back to legacy
