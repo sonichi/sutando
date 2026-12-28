@@ -53,6 +53,7 @@ class Record(unittest.TestCase):
         self.report.tell("needs-login", NOW + 3600)
         self.assertEqual(self.row(), {"alive": True, "motion": "unknown", "condition": "abnormal",
                                       "reason": "needs-login", "since": NOW + 60}, "no reset time for a sign-in")
+        self.assertIsNone(stop_report.load(self.dir)["resets_at"])
         self.at[0] += 60
         self.report.tell()
         self.assertEqual((self.row()["condition"], self.row()["reason"], self.row()["since"]),
@@ -214,18 +215,27 @@ class Antigravity(agy_t.AccountCardTest):
         self.connector.report_stop()
         return stop_report.load(self.connector.args.bridge_state)["reason"]
 
-    def test_a_quota_error_then_a_sign_in_error_then_an_answer(self):
+    def test_a_quota_error_until_a_turn_is_answered(self):
         self.dm("task-s1", "STUB:QUOTA hi")
         self.serve()
+        self.assertIsNone(stop_report.load(self.connector.args.bridge_state)["reason"], "the serving loop reports")
         self.assertEqual(self.told(), "quota-limit")
-        self.connector.quota.cleared()
-        self.connector.refused = True
+        self.dm("task-s2", "hello")
+        self.serve()
+        self.assertIsNone(self.told())
+
+    def test_signed_out_across_a_restart_until_a_turn_is_answered(self):
+        signed_in = self.w.home / "signed-in"
+        kept = signed_in.read_bytes()
+        signed_in.unlink()
+        self.dm("task-s1", "STUB:TEXT hi")
+        self.serve()
         self.assertEqual(self.told(), "needs-login")
         self.connector.refused = None
         self.assertEqual(self.told(), "needs-login", "a restart knows no better until a turn runs")
+        signed_in.write_bytes(kept)
         self.dm("task-s2", "hello")
         self.serve()
-        self.assertIs(self.connector.refused, False)
         self.assertIsNone(self.told())
 
 
