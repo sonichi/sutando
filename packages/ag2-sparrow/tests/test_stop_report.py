@@ -464,6 +464,12 @@ class Claude(claude_t.NoticeBase):
         waiting.mkdir()
         self.assertEqual(inbox.prepare_root(str(self.root)), "", "while one waits, or left by a reboot")
 
+    def test_the_connector_starts_again_after_it_refused_somebody_it_does_not_serve(self):
+        self.assertEqual(inbox.prepare_root(str(self.root)), "")
+        inbox.refusal_body(str(self.root), {"id": "task-1", "user_id": "@guest:s.example", "channel_id": "!r:s.example"})
+        self.assertTrue(list(Path(self.root, "state", "refusal-notices").iterdir()), "the note stays behind")
+        self.assertEqual(inbox.prepare_root(str(self.root)), "")
+
     def test_a_failed_turn_never_turns_a_stop_healthy(self):
         self.look(limit("3pm"))
         self.assertEqual(self.look(limit("3pm", menu=False)), self.limited())
@@ -549,6 +555,7 @@ class Claude(claude_t.NoticeBase):
                           ("  \u23bf  OAuth access token has expired \u00b7 Please run /login", "needs-login"),
                           ("  \u23bf  Login reached its time limit \u00b7 Please run /login", "needs-login"),
                           ('  \u23bf  API Error: 401 {"type":"error"} \u00b7 Please run /login', "needs-login"),
+                          ('  \u23bf  API Error: 403 {"type":"error"} \u00b7 Please run /login', "needs-login"),
                           ("  \u23bf  \u2717 401 OAuth token has expired. Re-authenticate to continue.", "needs-login"),
                           ("  \u23bf  You're out of usage credits. Run /usage-credits to adjust your monthly spend limit or\n"
                            "     /model to switch models.\n\u273b Cooked for 1s \u00b7 done 11:12 PM", "out-of-credits"),

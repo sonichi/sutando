@@ -39,7 +39,7 @@ _TOOL = re.compile(r"^\s*[⏺●]\s+\w[\w .:-]*\(")                # a tool's ca
 # Whole lines Claude Code prints itself when it cannot call the model, by its own openings.
 _LOGIN_LINE = re.compile(
     r"(?:not logged in|login expired|login reached its time limit|invalid api key|oauth (?:access )?token (?:has )?"
-    r"(?:expired|been revoked|revoked)|api error: 401\b.{0,600}?)\s·\s(?:(?:please )?run /login\b.{0,160}|sign in again to continue)"
+    r"(?:expired|been revoked|revoked)|api error: 40[13]\b.{0,600}?)\s·\s(?:(?:please )?run /login\b.{0,160}|sign in again to continue)"
     r"|please run /login\s·\sapi error\b.*|(?:✗ )?401 oauth (?:access )?token has expired\. re-authenticate to continue\.", re.I)
 _LOGIN_BARE = re.compile(r"please run /login", re.I)
 _CREDITS_LINE = re.compile(r"credit balance (?:is )?too low\.?(?:\s·\s.*)?", re.I)

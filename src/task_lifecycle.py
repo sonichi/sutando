@@ -91,8 +91,10 @@ LOCAL_FEATURE_FILES = ("model.json", "account.json", "model-apply.log", "model-a
                        "quota-room.json", "quota-seen.json", "account-remote.log",
                        "claude-local-stop.json", "claude-local-answered.json", "account-sign-in.lock")
 # Their directories, each a plain one: issued_cards' ledger, card-mark answers kept for a staging retry, account
-# switches (account_remote), hold.ROOM_TOOLS_DIR, and a waiting sign-in (AccountCard.sign_in_dir).
-STATE_OPTIONAL_DIRS = frozenset(("agent-cards", "card-marks", "account-remote", "room-tools", "account-sign-in"))
+# switches (account_remote), hold.ROOM_TOOLS_DIR, a waiting sign-in (AccountCard.sign_in_dir), and who was
+# refused lately (task_io.refusal_body).
+STATE_OPTIONAL_DIRS = frozenset(("agent-cards", "card-marks", "account-remote", "room-tools", "account-sign-in",
+                                 "refusal-notices"))
 STATE_ALLOWED = frozenset(("format", "claims", "settled-ids", "rate.jsonl", "done", "collaborator-turns.json")
                           + LOCAL_STATE_FILES + LOCAL_FEATURE_FILES) | STATE_OPTIONAL_DIRS
 # Optional records the adapters rewrite in place: when present, each must be a plain file.
