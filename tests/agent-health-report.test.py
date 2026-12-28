@@ -78,8 +78,13 @@ class HealthReportTests(unittest.TestCase):
     def test_failing_diagnostic_keeps_a_reason_only_a_person_ends(self):
         self.publish('down')
         checked = json.loads((self.state / 'agent-health.json').read_text())['checked_at']
-        cases = [(r, 'abnormal', True) for r in ('needs-login', 'login', 'quota-limit', 'usage-limit',
-                 'session-limit', 'out-of-credits', 'permission', 'awaiting-input')]
+        watcher = importlib.util.spec_from_file_location('core_input_watch', REPO / 'src' / 'core-input-watch.py')
+        gates = importlib.util.module_from_spec(watcher)
+        watcher.loader.exec_module(gates)
+        # health_snapshot sends the watcher's `unknown` gate as awaiting-input.
+        reasons = {'awaiting-input' if gate == 'unknown' else gate for gate in gates._HUMAN_GATES}
+        reasons |= {'needs-login', 'quota-limit', 'out-of-credits', 'awaiting-input'}
+        cases = [(r, 'abnormal', True) for r in sorted(reasons)]
         cases += [('api-error', 'abnormal', False), ('needs-login', 'unknown', False)]
         for reason, condition, kept in cases:
             health = {'alive': True, 'motion': 'idle', 'condition': condition, 'reason': reason, 'since': 5.0}

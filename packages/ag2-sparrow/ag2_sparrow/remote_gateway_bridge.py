@@ -5870,7 +5870,8 @@ def _reported_core_status(core_health: "dict | None" = None) -> tuple[str | None
 
 # Abnormal reasons that only a person ends; a failing local check never replaces one of them.
 PERSON_REASONS = frozenset({"needs-login", "login", "quota-limit", "usage-limit", "session-limit",
-                            "out-of-credits", "permission", "awaiting-input"})
+                            "out-of-credits", "permission", "awaiting-input", "selection",
+                            "fable-limit-unfocused", "turn-rejected", "session-account"})
 
 
 def _diagnostic_health(health: "dict | None") -> "dict | None":
