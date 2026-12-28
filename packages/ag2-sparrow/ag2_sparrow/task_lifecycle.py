@@ -86,9 +86,10 @@ FORMATS = frozenset((FORMAT, FORMAT_LOCAL))
 LOCAL_STATE_FILES = ("claude-local-plugin.json", "claude-local-supervisor.json", "claims.lock", "progress.lock",
                      "model-switch.json", "model-switch.lock", "isolated-turns.json")
 # What claude-local's cards keep beside them: the model, account and quota cards' records, the detached
-# switch's log and lock. Unnamed, each refuses the start.
+# switch's log and lock; and what stopped the session and when it last answered. Unnamed, each refuses the start.
 LOCAL_FEATURE_FILES = ("model.json", "account.json", "model-apply.log", "model-apply.lock", "quota-card.json",
-                       "quota-room.json", "quota-seen.json", "account-remote.log")
+                       "quota-room.json", "quota-seen.json", "account-remote.log",
+                       "claude-local-stop.json", "claude-local-answered.json")
 # Their directories: the cards this agent posted (issued_cards' ledger), the card-mark answers kept for a
 # staging retry, the account switches asked of the desktop app (account_remote), and the session's AG2 Space
 # room tools (hold.ROOM_TOOLS_DIR: the MCP shim, descriptor, proxy log and --mcp-config). Each a plain directory.

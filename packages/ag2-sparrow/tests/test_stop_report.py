@@ -425,6 +425,15 @@ class Claude(claude_t.NoticeBase):
         self.assertEqual(self.verb("stage"), 0)
         self.assertGreater(claude_local_records.answered_at(self.root), 0.0)
 
+    def test_the_connector_starts_again_on_the_records_it_kept(self):
+        self.assertEqual(inbox.prepare_root(str(self.root)), "")
+        self.look(BOX)
+        self.assertEqual(self.verb("stage"), 0)
+        self.look(limit("3pm"))
+        kept = {p.name for p in Path(self.root, "state").iterdir()}
+        self.assertLessEqual({session_stop.FILE, claude_local_records.ANSWERED_NAME}, kept)
+        self.assertEqual(inbox.prepare_root(str(self.root)), "")
+
     def test_a_failed_turn_never_turns_a_stop_healthy(self):
         self.look(limit("3pm"))
         self.assertEqual(self.look(limit("3pm", menu=False)), self.limited())
