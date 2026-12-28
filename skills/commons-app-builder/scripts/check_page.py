@@ -99,6 +99,19 @@ def _script_code(src: str) -> str:
     return "".join(out)
 
 
+def _writes_are_conditional(script_code: str) -> bool:
+    """True when the page writes and every write or createRow call passes ifVersion."""
+    calls = list(re.finditer(r"\.(?:write|createRow)\s*\(", script_code))
+    for m in calls:
+        depth, j = 1, m.end()
+        while j < len(script_code) and depth:
+            depth += {"(": 1, ")": -1}.get(script_code[j], 0)
+            j += 1
+        if not re.search(r"\bifVersion\b", script_code[m.end():j]):
+            return False
+    return bool(calls)
+
+
 def check(src: str) -> dict:
     errors: List[dict] = []
     warnings: List[dict] = []
@@ -121,7 +134,12 @@ def check(src: str) -> dict:
     writes = re.search(r"\.(?:write|createRow)\s*\(", code) is not None
     if uses_runtime and not re.search(r"artifact\s*\.\s*ready|\.ready\b", script_code):
         add(errors, "await-ready", "artifact.ready is never awaited before reading me or state")
-    if writes and not re.search(r"waiting for the viewer", code, re.I):
+    # A conditional write is refused, not held, so it must not retry by itself.
+    if writes and _writes_are_conditional(script_code):
+        if not re.search(r"CONSENT_REQUIRED|viewer", code):
+            add(errors, "consent-retry", "conditional writes never check for a consent refusal: tell the "
+                "viewer to allow saving, then press again")
+    elif writes and not re.search(r"waiting for the viewer", code, re.I):
         add(errors, "consent-retry", "writes never retry on 'waiting for the viewer': the first click is lost")
     if re.search(r"\.(?:read|write|createRow)\s*\(", script_code) and "onChange" not in script_code:
         add(warnings, "live-updates", "reads without db.onChange: other viewers' edits will not appear")
