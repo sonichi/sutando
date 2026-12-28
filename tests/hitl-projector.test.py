@@ -1341,7 +1341,7 @@ class NoFloatOnTheWireTests(unittest.TestCase):
         for payload in sent.sent:
             self.assertEqual(_floats_at(payload), [], payload)
         wire = sent.sent[0]["extra_content"][WIRE_FIELD]
-        self.assertEqual(wire["expires_at"], "1793110319.208562")
+        self.assertEqual(wire["expires_at"], 1793110320)   # a whole second, rounded up
         self.assertEqual(wire["subject"]["input"],
                          {"timeout": "1.5", "retries": 3, "argv": ["0.25", "x"],
                           "nested": {"deep": [{"at": "1793110319.5"}]}})

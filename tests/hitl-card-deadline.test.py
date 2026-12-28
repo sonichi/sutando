@@ -9,7 +9,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "runtime-api"))
 
+from ha_adapter import HumanActionAdapter  # noqa: E402
 from hitl import cards  # noqa: E402
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
 
@@ -42,6 +44,22 @@ class BuilderDeadline(unittest.TestCase):
             with self.subTest(given=given):
                 got = ask(expires_at=given).to_wire()["expires_at"]
                 self.assertEqual((got, type(got)), (wire, int))
+
+    def test_a_runtime_request_cards_deadline_is_a_whole_second_on_the_wire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = HumanActionAdapter(tmp)
+            for rid, given, wire in (("r1", 1_800_000_000.25, 1_800_000_001), ("r2", 1_800_000_000, 1_800_000_000),
+                                     ("r3", None, None)):
+                with self.subTest(given=given):
+                    made = adapter.open_human_action({"requestId": rid, "expiresAt": given,
+                                                      "params": {"action": "Sign the form"}})
+                    req = adapter.manager.get(made)
+                    got = req.to_wire()["expires_at"]
+                    self.assertIs(type(got), int)
+                    self.assertGreaterEqual(got, req.expires_at)
+                    self.assertLess(got - req.expires_at, 1)
+                    if wire is not None:
+                        self.assertEqual(got, wire)
 
     def test_a_deadline_that_is_no_time_is_refused(self):
         for bad in (float("nan"), float("inf")):

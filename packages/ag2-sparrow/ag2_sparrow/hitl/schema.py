@@ -7,6 +7,7 @@ State here is authority; every Matrix event is a projection of one revision.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -251,7 +252,9 @@ class HumanRequirement:
         if outcome:
             wire["outcome"] = outcome
         if self.expires_at is not None:
-            wire["expires_at"] = self.expires_at
+            # A whole second, rounded up: never earlier than the producer named.
+            whole = isinstance(self.expires_at, float) and abs(self.expires_at) <= WIRE_INT_MAX
+            wire["expires_at"] = math.ceil(self.expires_at) if whole else self.expires_at
         if self.turn_on_action:
             wire["turn_on_action"] = True
         # `answer` is inbound-only (what the human typed back); a card never
