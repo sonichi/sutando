@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A choice card's deadline: `expires_at` is optional on the builder and a whole second on the wire;
-the projector's drive expires a card nobody answered by then, and a later click is refused as expired."""
+the projector's drive expires a card nobody answered by then, a later click is refused as expired,
+and the edit that tells the room stays owed until a send of it is accepted."""
 
 import sys
 import tempfile
@@ -61,7 +62,7 @@ class Store(unittest.TestCase):
         self.addCleanup(self.td.cleanup)
         self.ws = Path(self.td.name)
         self.manager = HitlManager(HitlStore(self.ws / "state" / "hitl" / "requirements"))
-        self.sent, self.now = [], DEADLINE - 3600.0
+        self.sent, self.fails, self.now = [], [], DEADLINE - 3600.0
 
     def card(self, guard="guard-1", **kw):
         kw.setdefault("expires_at", DEADLINE)
@@ -70,14 +71,23 @@ class Store(unittest.TestCase):
 
     def send(self, payload):
         self.sent.append(payload)
+        if self.fails and payload.get("op") == "edit":
+            outcome = self.fails.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
         return {"ok": True, "event_id": f"$m{len(self.sent)}"}
 
     def drive(self, at):
         """One tick as the bridge runs it: what is owed, then the pass that sends it."""
         self.now = at
-        owed = pending_ids(self.manager, clock=lambda: self.now)
+        clocks = {"clock": lambda: self.now, "monotonic": lambda: self.now}
+        owed = pending_ids(self.manager, **clocks)
         if owed:
-            project_pass(self.manager, self.send, DM, clock=lambda: self.now)
+            try:
+                project_pass(self.manager, self.send, DM, **clocks)
+            except Exception:  # noqa: BLE001 - the bridge backs off on it and drives again
+                pass
         return owed
 
     def status(self, req):
@@ -144,6 +154,69 @@ class LateClick(Store):
         self.manager.apply_action(ActionReply(hitl_id=early.id, expected_revision=1, action_id="yes",
                                               guard="early"), now=DEADLINE - 1)
         self.assertEqual((self.status(late), self.status(early)), (STATUS_EXPIRED, STATUS_IN_PROGRESS))
+
+
+def refused(code):
+    err = OSError(f"HTTP {code}")
+    err.code = code
+    return err
+
+
+class OwedUpdate(Store):
+    def posted_and_due(self):
+        req = self.card()
+        self.drive(DEADLINE - 1)
+        return req
+
+    def state(self, req):
+        """(status, the revision the room was shown, still in the live set)."""
+        shown = self.manager.store.projection(req.id)["revision"]
+        return self.status(req), shown, req.id in [r.id for r in self.manager.store.all()]
+
+    def sent_again_and_settled(self, req, at):
+        self.assertEqual(self.drive(at), [req.id], "still owed")
+        last = self.sent[-1]
+        self.assertEqual((last["op"], last["event_id"], last["extra_content"][WIRE_FIELD]["status"]),
+                         ("edit", "$m1", STATUS_EXPIRED))
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 2, True))
+        self.assertEqual(self.drive(at + 1), [])
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 2, False), "archived only once it was shown")
+
+    def test_a_send_the_relay_did_not_accept_is_sent_again(self):
+        req = self.posted_and_due()
+        self.fails = [{"ok": False}]
+        self.drive(DEADLINE)
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 1, True), "not recorded as shown, not archived")
+        self.sent_again_and_settled(req, DEADLINE + 5)
+        self.assertEqual([p["op"] for p in self.sent], ["message", "edit", "edit"])
+
+    def test_a_send_that_raised_is_sent_again(self):
+        req = self.posted_and_due()
+        self.fails = [ConnectionError("relay down")]
+        self.drive(DEADLINE)
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 1, True))
+        self.sent_again_and_settled(req, DEADLINE + 5)
+
+    def test_a_send_the_relay_refused_waits_its_backoff_and_is_sent_again(self):
+        req = self.posted_and_due()
+        self.card("another", expires_at=None)       # accepted in the same pass, so the refusal is the card's
+        self.fails = [refused(400)]
+        self.drive(DEADLINE)
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 1, True))
+        self.assertEqual(self.manager.store.projection(req.id)["refusals"], 1)
+        self.assertEqual(self.drive(DEADLINE + 5), [], "backing off")
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 1, True), "and kept while it does")
+        self.sent_again_and_settled(req, DEADLINE + 60)
+
+    def test_the_update_of_a_card_a_late_click_expired_is_owed_the_same_way(self):
+        req = self.posted_and_due()
+        with self.assertRaises(StaleRequirementError):
+            self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=1, action_id="yes",
+                                                  guard=req.guard), now=DEADLINE + 1)
+        self.fails = [{"ok": False}]
+        self.drive(DEADLINE + 2)
+        self.assertEqual(self.state(req), (STATUS_EXPIRED, 1, True))
+        self.sent_again_and_settled(req, DEADLINE + 5)
 
 
 if __name__ == "__main__":
