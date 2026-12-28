@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys as src_keys  # noqa: E402
 sys.path.remove(str(REPO / "src"))
 
-VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "tmux-pane-keys.sh", "bounded-wait.sh")
+VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "pane_key_policy.py", "tmux-pane-keys.sh", "bounded-wait.sh")
 NONCE = "0123456789abcdef0123456789abcdef"
 
 

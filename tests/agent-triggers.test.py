@@ -59,7 +59,7 @@ class Registry(unittest.TestCase):
             self.assertEqual(at.playbook_value(pb), pb, "a default must be a valid id")
 
     def test_headers_are_registered(self):
-        for key in ("event_type", "agent_trigger_id", "playbook", "onboarding"):
+        for key in ("event_type", "agent_trigger_id", "playbook", "onboarding", "agent_setup"):
             self.assertIn(key, ltp.KNOWN_HEADER_KEYS)
 
     def test_event_type_value(self):

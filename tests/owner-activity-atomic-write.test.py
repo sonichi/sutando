@@ -29,6 +29,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -156,18 +157,49 @@ class TestOwnerActivityAtomicWrite(unittest.TestCase):
             f"per-invocation staging tore {torn} times under same-process threads — must be 0",
         )
 
+    def _read_in_the_worst_overlap(self, writer) -> str:
+        """What a reader finds when one thread publishes just after a second one of this process has opened, and so
+        emptied, its temp file. The order is forced: the second thread runs inside the first one's os.replace."""
+        target = Path(tempfile.mkdtemp(prefix="oa-2222-order-")) / "last-owner-activity.json"
+        write_text, replace, first = Path.write_text, os.replace, threading.current_thread()
+        publish, found = [], []
+
+        def second():
+            try:
+                writer(target, {"tid": 2})
+            except OSError:
+                pass    # its temp file was the first one's, and is published by now
+
+        def replace_in_order(src, dst):
+            if threading.current_thread() is not first:
+                return replace(src, dst)
+            publish.append((src, dst))
+            thread = threading.Thread(target=second)
+            thread.start()
+            thread.join()
+
+        def write_in_order(path, data, *args, **kwargs):
+            if threading.current_thread() is first:
+                return write_text(path, data, *args, **kwargs)
+            with open(path, "w") as temp:
+                replace(*publish.pop())
+                found.append(target.read_text())
+                return temp.write(data)
+
+        with mock.patch.object(Path, "write_text", write_in_order), mock.patch.object(os, "replace", replace_in_order):
+            writer(target, {"tid": 1})
+        self.assertEqual(len(found), 1, "the writer no longer stages with write_text and publishes with os.replace")
+        return found[0]
+
     def test_perpid_does_tear_same_process_threads(self):
         """Regression witness: PID-only staging (the earlier, insufficient fix)
         DOES tear when writers share a PID across threads — the exact collision
-        per-invocation staging removes. If this ever stops tearing, the test above
-        no longer proves anything, so it must fail loudly. High concurrency makes
-        it deterministic in practice (qingyun-001's repro: 8 threads → 1,216 torn)."""
-        torn = self._run_threads(_write_perpid)
-        self.assertGreater(
-            torn, 0,
-            "PID-only staging did not tear same-process — the per-invocation test "
-            "can then no longer demonstrate it fixes a real race",
-        )
+        per-invocation staging removes."""
+        with self.assertRaises(ValueError):
+            json.loads(self._read_in_the_worst_overlap(_write_perpid))
+
+    def test_perinvocation_does_not_tear_in_that_overlap(self):
+        self.assertIn("ts", json.loads(self._read_in_the_worst_overlap(_write_perinvocation)))
 
     def test_remaining_package_and_typescript_writers_use_unique_staging(self):
         """Independent package and cross-language writers retain unique temps."""

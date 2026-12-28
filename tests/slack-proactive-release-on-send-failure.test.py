@@ -15,10 +15,10 @@ import json
 import os
 import sys
 import tempfile
-import threading
-import time
 import types
 from pathlib import Path
+
+from _helpers.watcher_passes import WatcherPasses
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -89,29 +89,6 @@ def _load_bridge():
     return mod
 
 
-def _read_either(*paths):
-    """Return the body from whichever name currently exists.
-    exists()-then-read races the watcher's rename between the two calls."""
-    for _ in range(100):
-        for p in paths:
-            try:
-                return p.read_text()
-            except FileNotFoundError:
-                continue
-        time.sleep(0.02)
-    return None
-
-
-def _settle(predicate, timeout=4.0, interval=0.1):
-    """Poll until predicate holds; the watcher runs on its own cadence."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return predicate()
-
-
 def main() -> int:
     bridge = _load_bridge()
 
@@ -141,32 +118,33 @@ def main() -> int:
     body = "a proactive message slack cannot deliver"
     (results / name).write_text(body)
 
-    watcher = threading.Thread(target=bridge.result_watcher, daemon=True)
-    watcher.start()
-
+    passes = WatcherPasses(bridge)
     check("the failing send was actually attempted",
-          _settle(lambda: raised["n"] > 0), "watcher never reached the send")
+          raised["n"] > 0, "watcher never reached the send")
 
     txt = results / name
     sending = results / name.replace(".txt", ".sending")
-    # It oscillates .txt -> .sending -> .txt while retrying; the defect is
-    # DESTRUCTION, so assert the body exists under either name.
-    survived = _settle(lambda: txt.exists() or sending.exists())
+    # The send had begun, so it may have arrived: the body is put away, never destroyed and never sent again.
+    kept = lambda: next((results / "undelivered").glob("proactive-release-on-send-failure*"), None)  # noqa: E731
+    survived = kept() is not None
     check("a refused proactive DM is NOT destroyed", survived,
           "both the claim and the released file are gone — message lost")
 
     if survived:
-        # The watcher oscillates .txt/.sending, so exists()-then-read is a TOCTOU.
-        got = _read_either(txt, sending)
+        got = kept().read_text()
         check("its body is intact", got == body, f"body became {str(got)[:40]!r}")
 
     check("nothing was delivered on the failure path",
           len(bridge.app.client.calls) == 0,
           f"{len(bridge.app.client.calls)} send(s) recorded")
 
-    check("it returns to the .txt stream that pollers scan",
-          _settle(lambda: txt.exists()),
-          "left stranded as .sending — invisible until the next restart sweep")
+    # A try that is repeated comes after a real pause of 1 second.
+    tried = raised["n"]
+    passes.go_on_for(3.0)
+    check("a send that broke off is not repeated, and one line says so",
+          not txt.exists() and not sending.exists() and raised["n"] <= tried + 1
+          and any("confirm" in p.read_text() for p in (*results.glob("proactive-not-sent-*"), *results.rglob("undelivered/*"))),
+          f"txt={txt.exists()} sending={sending.exists()} sends={tried}->{raised['n']}")
 
     # PHASE 1b — REFUSED WITHOUT RAISING. This is the ordinary Slack failure and
     # the `except` above never sees it; only the delivery result does.
@@ -183,13 +161,14 @@ def main() -> int:
     txt2 = results / name2
     sending2 = results / name2.replace(".txt", ".sending")
 
+    passes.next()
     check("the non-raising refusal was attempted",
-          _settle(lambda: refused["n"] > 0), "drain never called the refusing send")
+          refused["n"] > 0, "drain never called the refusing send")
     check("a NON-RAISING refusal does not consume the claim",
-          _settle(lambda: txt2.exists() or sending2.exists()),
+          txt2.exists() or sending2.exists(),
           "consumed on the ordinary refusal — the except never fires for it")
     check("it too returns to the .txt stream",
-          _settle(lambda: txt2.exists()), "left stranded as .sending")
+          txt2.exists(), "left stranded as .sending")
 
     # PHASE 2 — positive control. Without this, an unconditional "always
     # release" would pass every assertion above.
@@ -201,10 +180,11 @@ def main() -> int:
 
     bridge._send_reply = _ok
 
-    check("a successful send delivers", _settle(lambda: delivered["n"] > 0),
+    check("a successful send delivers", passes.until(lambda: delivered["n"] > 0),
           "the retry never succeeded after the send was repaired")
     check("and CONSUMES the file (release is not unconditional)",
-          _settle(lambda: not txt.exists() and not sending.exists()),
+          passes.until(lambda: not txt2.exists() and not sending2.exists())
+          and not list((results / "undelivered").glob(f"{txt2.stem}*")),
           "a delivered proactive file was left behind — it would send again")
 
     print()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -33,7 +34,7 @@ sys.path.insert(0, str(_REPO / "src"))
 
 import local_task_protocol as ltp
 from task_body_guard import confine_user_content
-from ag2_sparrow import outbox, remote_gateway_bridge as gw
+from ag2_sparrow import dedup_recovery, outbox, remote_gateway_bridge as gw
 from ag2_sparrow import local_task_protocol as pkg_ltp
 from ag2_sparrow.dedup_recovery import plan_dedup_recovery
 
@@ -41,8 +42,7 @@ OWNER = "@owner:example.org"
 ALICE, BOB = "@alice:example.org", "@bob:example.org"
 ROOM, OTHER_ROOM = "!call:example.org", "!other:example.org"
 ASK_A, ASK_B = "ask-5f3c9e0a1b2c", "ask-7d4e2f1a9b8c"
-UNVERIFIED = ("⚠️ The holder's delivery destination or sender could not be verified. "
-              "This question needs a direct answer.")
+UNVERIFIED = dedup_recovery.NOT_CONFIRMED
 
 _LEDGERS = {"INFLIGHT_FILE": "remote-task-inflight", "TASK_ROOMS_FILE": "remote-task-rooms",
             "TASK_MEDIA_FILE": "remote-task-media", "PENDING_ACK_FILE": "remote-task-acks",
@@ -214,6 +214,7 @@ class RelayFold(_Bridge):
             for accepted in (True, False):
                 n += 1
                 with self.subTest(name, accepted=accepted):
+                    shutil.rmtree(gw.RESULTS_DIR / dedup_recovery._ASKED_DIR, ignore_errors=True)    # each on its own
                     holder_id, asker_id = f"ask-holder-{n}", f"ask-asker-{n}"
                     holder = self.holder(holder_id, accepted, **holder_kw)
                     asker = self.serve(relay_ask(asker_id, **asker_kw))

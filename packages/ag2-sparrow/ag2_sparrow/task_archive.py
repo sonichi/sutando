@@ -196,3 +196,49 @@ def archive_file(src: Path, kind: str, task_id: str, *,
     except Exception as e:
         log(f"  archive_file({kind}, {task_id}) STILL in the live queue, expect reprocessing: {e}")
         return False
+
+
+def archive_month_dir(archive_root: Path, when: float | None = None) -> Path:
+    """`archive_root/<YYYY-MM>/` for `when` (default now): where an archive write lands, so
+    the root holds month folders only and a listing of it stays small."""
+    return Path(archive_root) / archive_month(when)
+
+
+def partition_flat_archive(archive_root: Path, log: Callable[[str], None] = print) -> int:
+    """Move each regular file at the top of `archive_root` into the month folder of its mtime.
+    Never replaces a file already there (that one stays flat); idempotent. Dot names (partial
+    writes), links and folders stay. Returns how many moved."""
+    import os
+    root = Path(archive_root)
+    moved = kept = 0
+    try:
+        with os.scandir(root) as it:
+            # Listed in full first: unlinking during readdir can skip entries on some filesystems.
+            entries = [e for e in it if not e.name.startswith(".") and e.is_file(follow_symlinks=False)]
+    except OSError:
+        return 0
+    for e in entries:
+        try:
+            dest = archive_month_dir(root, e.stat(follow_symlinks=False).st_mtime) / e.name
+            dest.parent.mkdir(exist_ok=True)
+            os.link(e.path, dest)
+        except FileExistsError:
+            try:
+                same = os.path.samefile(e.path, dest)   # a run killed between link and unlink
+            except OSError:
+                same = False
+            if not same:
+                kept += 1
+                continue
+        except OSError as exc:
+            log(f"archive partition: {e.name} left in place ({exc})")
+            continue
+        try:
+            os.unlink(e.path)
+        except FileNotFoundError:
+            pass
+        moved += 1
+    if moved or kept:
+        log(f"archive partition: moved {moved} flat file(s) of {root} into month folders"
+            + (f"; {kept} left flat (a same-named file is already in its month)" if kept else ""))
+    return moved

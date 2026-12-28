@@ -274,9 +274,10 @@ class RefuseUndeliverable(unittest.TestCase):
 
     def test_retirements_within_one_second_keep_distinct_records(self):
         tid = "task-cron-hourly-burst"
-        self._task(tid, CRON_TASK)
         bodies = [f"[no-send] run {n}\n" for n in range(4)]
         for body in bodies:
+            # Each retirement archives the task, and a closed task refuses a new body.
+            self._task(tid, CRON_TASK)
             proc, _ = self._publish(tid, body)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         archived = sorted(self._archived(tid), key=lambda p: (len(p.name), p.name))

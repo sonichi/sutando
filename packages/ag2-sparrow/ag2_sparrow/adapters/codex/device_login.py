@@ -256,6 +256,8 @@ def start(codex: str, env: dict, state_dir, popen=subprocess.Popen, run=subproce
     """(the sign-in's meta, whether it was already running) of Codex's device-code sign-in into a staging
     home. Refused as `own_home` is (a linked login allowed: Yes ends the sharing), and when Codex printed
     no usable link and code."""
+    if os.name == "nt":  # its processes are told apart by ps, so one could be neither watched nor ended
+        raise Refused("Signing in to Codex from here is not available on Windows yet")
     own_home(env, homes, unshare=True)
     with locked(state_dir):
         d = Path(state_dir)

@@ -1,0 +1,22 @@
+8 9
+\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mWorked for 0s · done 6:45 PM\x1b[39m
+
+\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231mline 13\x1b[39m
+
+\x1b[38;5;231m\x1b[49m⏺\x1b[39m ok
+
+\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mCogitated for 0s · done 6:45 PM\x1b[39m
+
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ \x1b[38;5;153m/model\x1b[7m\x1b[39m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;153m❯ /\x1b[1mmodel\x1b[0m\x1b[38;5;153m                      Switch \x1b[1mmodel\x1b[0m\x1b[38;5;153m (currently Opus 5.5)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/effort\x1b[39m                     \x1b[38;5;248mSet\x1b[39m \x1b[38;5;248mthe\x1b[39m \x1b[1mmodel\x1b[0m\x1b[38;5;248m's\x1b[39m \x1b[38;5;248meffort\x1b[39m \x1b[38;5;248mlevel\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/update-config\x1b[39m              \x1b[38;5;248mChange\x1b[39m \x1b[38;5;248msettings:\x1b[39m \x1b[38;5;248mhooks,\x1b[39m \x1b[38;5;248mpermissions,\x1b[39m
+                                \x1b[38;5;248menvironment\x1b[39m \x1b[38;5;248mvariables\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/code-review\x1b[39m                \x1b[38;5;248mReview\x1b[39m \x1b[38;5;248mthe\x1b[39m \x1b[38;5;248mcurrent\x1b[39m \x1b[38;5;248mdiff\x1b[39m \x1b[38;5;248mor\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mPR\x1b[39m \x1b[38;5;248mfor\x1b[39m \x1b[38;5;248mbugs\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/loop\x1b[39m                       \x1b[38;5;248mRepeat\x1b[39m \x1b[38;5;248ma\x1b[39m \x1b[38;5;248mprompt\x1b[39m \x1b[38;5;248mor\x1b[39m \x1b[38;5;248mcommand\x1b[39m \x1b[38;5;248mon\x1b[39m \x1b[38;5;248man\x1b[39m \x1b[38;5;248minterval\x1b[39m
+                                \x1b[38;5;248m(e.g.\x1b[39m \x1b[38;5;248m/loop\x1b[39m \x1b[38;5;248m5m\x1b[39m \x1b[38;5;248m/foo)\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/claude-api\x1b[39m                 \x1b[38;5;248mBuild\x1b[39m \x1b[38;5;248mand\x1b[39m \x1b[38;5;248mdebug\x1b[39m \x1b[38;5;248mapps\x1b[39m \x1b[38;5;248mthat\x1b[39m \x1b[38;5;248muse\x1b[39m \x1b[38;5;248mthe\x1b[39m \x1b[38;5;248mClaude\x1b[39m \x1b[38;5;248mAPI\x1b[39m
+  \x1b[38;5;248m \x1b[39m \x1b[38;5;248m/status\x1b[39m                     \x1b[38;5;248mShow\x1b[39m \x1b[38;5;248mversion,\x1b[39m \x1b[38;5;248maccount,\x1b[39m \x1b[1mmodel\x1b[0m\x1b[38;5;248m,\x1b[39m \x1b[38;5;248mMCP\x1b[39m \x1b[38;5;248mservers,\x1b[39m \x1b[38;5;248mand\x1b[39m
+                                \x1b[38;5;248msetup\x1b[39m \x1b[38;5;248mwarnings\x1b[39m

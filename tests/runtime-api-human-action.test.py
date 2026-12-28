@@ -190,7 +190,8 @@ class AdapterEdgeTests(unittest.TestCase):
                     f"r-retry{resolve_before_retry}", question="Choose?",
                     options=["A", "B"]))
                 before = self.ha.manager.get(aid)
-                with mock.patch("hitl.manager.os.replace",
+                # The store replaces through a different call on Windows.
+                with mock.patch("hitl.manager._replace_write_through" if sys.platform == "win32" else "hitl.manager.os.replace",
                                 side_effect=PermissionError("synthetic write failure")):
                     with self.assertRaisesRegex(PermissionError, "synthetic write failure"):
                         self.ha.cancel(aid)

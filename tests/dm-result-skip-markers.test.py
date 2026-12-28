@@ -48,7 +48,7 @@ class SkipMarkers(unittest.TestCase):
             called["voice"] = True
             return False
 
-        def fake_send(_t):
+        def fake_send(_t, _ended=None, begin=None):
             called["send"] = True
             return True
 

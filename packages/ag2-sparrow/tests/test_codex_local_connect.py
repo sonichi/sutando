@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import http.client
 import io
 import json
 import os
@@ -952,7 +953,9 @@ class LauncherProcess(Base):
 
     def launcher(self):
         env = isolated_child_env(PYTHONPATH=str(PKG))
-        proc = subprocess.Popen([sys.executable, "-c", covered_code("import sys; from ag2_sparrow.adapters.codex import connect_cli\n"
+        proc = subprocess.Popen([sys.executable, "-c", covered_code("import sys, own_passwd_home; from ag2_sparrow.adapters.codex import connect_cli\n"
+                                                                    "own = connect_cli.child_env\n"
+                                                                    "connect_cli.child_env = lambda *a: own_passwd_home.add_to(own(*a))\n"
                                                                     "sys.exit(connect_cli.main(['run']))")], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.end, proc)
@@ -1113,7 +1116,9 @@ class VerifyUninstall(Base):
         mac = self.runner()
         self.assertEqual(self.install_with(mac, True)[0], 0)
         plist = cm.plist_path(L)
-        with mock.patch.object(cm, "is_macos", return_value=True):
+        now = [0.0]                                    # the settle window runs on a fake clock: sleeps advance it
+        with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(cm, "_settle_clock", lambda: now[0]), \
+                mock.patch.object(cm, "_settle_sleep", lambda s: now.__setitem__(0, now[0] + s)):
             with mock.patch.object(sm, "_run", side_effect=self.runner({("launchctl", "bootout"): 3, ("launchctl", "print"): 0})):
                 self.assertEqual(self.main("uninstall")[0], 1)
             self.assertTrue(plist.exists())
@@ -1270,7 +1275,7 @@ class ConnectCode(UndoSeams, Base):
         out, err = io.StringIO(), io.StringIO()
         stdin = io.StringIO(CODE + "\n") if stdin is None else stdin
         with mock.patch.object(sm, "_run", side_effect=fake), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: (sleeps if sleeps is not None else []).append(s))), \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1288,7 +1293,7 @@ class ConnectCode(UndoSeams, Base):
                   (cb, "redeem_into_seat"), (cli, "connect_preflight"))}
         gc.collect()    # an earlier test's leaked pipes warn when collected: not into the stderr asserted below
         with mock.patch.object(sm, "_run", side_effect=fake), mock.patch.object(cm, "is_macos", return_value=False), \
-                mock.patch.object(urllib.request, "urlopen", side_effect=backend), \
+                mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend), \
                 contextlib.ExitStack() as stack, \
                 mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             called = {name: stack.enter_context(spy) for name, spy in spies.items()}
@@ -1455,6 +1460,14 @@ class ConnectCode(UndoSeams, Base):
         loop = Backend(answer={"relay_url": "http://127.0.0.1:9/relay", "bearer": BEARER, "agent_id": AGENT})
         rc, _out, err = self.connect(loop, base="http://127.0.0.1:9/api")
         self.assertEqual(rc, 0, err)
+
+    def test_an_answer_cut_on_its_way_spends_the_code_and_says_so(self):
+        cut = mock.MagicMock()
+        cut.__enter__.return_value.status = 200
+        cut.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+        got, why = cm.redeem_code("https://backend.example/api", "device.code", opener=lambda *a, **k: cut)
+        self.assertIsNone(got)
+        self.assertIn("the code is spent, make a new one", why)
 
     def test_a_relay_url_that_is_http_or_off_host_is_never_written(self):
         for relay, why in (("http://relay.backend.example/relay", "is not https"),

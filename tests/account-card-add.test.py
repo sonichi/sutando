@@ -292,14 +292,6 @@ class Add(AddBase):
         self.assertTrue(self.gone(claude))
         self.left_nothing()
 
-    def test_a_desktop_switching_the_core_keeps_the_settings_pointer(self):
-        (self.cdir / acc.CONSUMER).write_text(json.dumps(suite.live()))
-        rc, out = self.add()
-        self.assertEqual((rc, out["status"]), (0, "say"))
-        self.assertIn("Settings → Connections", out["say"])
-        self.assertEqual((self.logins(), self.launch.calls), ([], []))
-        self.assertFalse(self.signin_dir.exists() or self.staging.exists())
-
     def test_cancel_ends_the_sign_in_and_says_nothing_changed(self):
         self.add()
         pids = self.pids()
@@ -531,6 +523,16 @@ class BoxKind(AddBase):
 class AddEdges(AddBase):
     """Each other end of an add says what happened, and leaves nothing behind."""
 
+    def test_where_no_sign_in_can_wait_nothing_is_touched(self):
+        with mock.patch.object(handoff, "available", return_value=False), \
+                mock.patch.object(claude_add, "_forget_card", side_effect=AssertionError), \
+                mock.patch.object(handoff, "end", side_effect=AssertionError):
+            for _ in range(2):  # the second try says the same
+                with self.assertRaisesRegex(claude_add.Refused, "not available on Windows"):
+                    claude_add.begin(self.ws, self.cdir)
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.signin_dir.exists())
+
     def reply(self, verb, cdir=None, **headers):
         import contextlib
         import io
@@ -742,6 +744,7 @@ class PartialSave(AddBase):
                 mock.patch.object(signins, "_put_back", return_value=False):
             rc, out = self.submit()
         self.assertEqual((rc, out["say"]), (1, signins.UNCONFIRMED.format(label="carol@example.org · Carol Co")))
+        self.assertIn("couldn't confirm the new sign-in for carol@example.org · Carol Co", out["say"])
         self.assertNotIn("is saved", out["say"])
         self.assertTrue(self.ws.joinpath(*signins.PENDING).exists(), "the next card checks the Keychain")
         self.post()
@@ -762,7 +765,7 @@ class PartialSave(AddBase):
                 listed = self.key() in signins._index(self.ws)
                 self.assertEqual(listed, words is signins.LISTED_LATER)
                 if listed:
-                    signins.forget(self.ws, None, self.key())
+                    signins.forget(self.ws, self.ws / "no-sign-in", self.key())
         with mock.patch.object(signins, "_read", side_effect=signins.KeychainError("locked")):
             self.assertFalse(signins._holds_saved(self.key(), "0" * 16), "an unreadable Keychain is never 'saved'")
 

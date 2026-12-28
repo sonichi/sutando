@@ -68,6 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
+import { cleanVaultTurns } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -77,7 +78,8 @@ import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voi
 import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
-import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
+import { WORK_CHECK_MODEL } from './work-request-check.js';
+import { relayChecksFor } from './work-request-rules.js';
 import {
 	classifyTransportClose,
 	fatalCloseForRecovery,
@@ -321,7 +323,7 @@ const VOICE_SHADOW_STT = VOICE_AGENT_CONFIG.shadowStt === true;
 // "divergenceCorrection": true additionally speaks a self-correction when
 // the shadow pass disagrees. Requires shadowStt.
 const VOICE_DIVERGENCE_CORRECTION = VOICE_AGENT_CONFIG.divergenceCorrection === true;
-// The relay agent's text-model checks: on by default; "relayCheck": false turns them off, {"model": …} picks the model.
+// The relay agent's checks: local rules by default; {"judge": "gemini"} opts in to the Gemini judge; "relayCheck": false turns them off.
 const RELAY_CHECK = resolveRelayCheck(VOICE_AGENT_CONFIG, WORK_CHECK_MODEL);
 // Phase 0.5 seams (design §2.1/§2.2): OFF unless configured — with nothing
 // set the VoiceSession config carries neither key and the wire behaviour is
@@ -1027,20 +1029,22 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		inject: (text) => { void sessionRef?.injectText(text, { mode: 'live' }); },
 		log: (m) => console.log(`${ts()} ${m}`),
 	});
+	// Gemini only when the owner chose it; the turn check exists only then.
+	const relayChecks = relayChecksFor(RELAY_CHECK, { apiKey: () => GEMINI_VOICE_API_KEY, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules });
 	const relayAgent = new RelayAgent({
 		submit: submitWorkTask,
 		captureOrigin: captureWorkOrigin,
 		store: voiceTaskStore,
 		speech: speechGate,
-		// A text model, not the voice model, decides whether a request is complete enough to submit.
-		check: RELAY_CHECK ? createGeminiWorkCheck({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`) }) : undefined,
+		// The relay, not the voice model, decides whether a request is complete enough to submit.
+		check: relayChecks.check,
 		// From the live conversation, not conversation.log: the log is written asynchronously, so a check that
 		// starts right after a turn would miss the voice model's own reply (2026-10-12 00:06: it missed "哪一个餐馆？"
 		// and sent "那个餐馆的 menu" with the blank in it).
 		recentConversation: () => recentConversationLines(sessionRef?.conversationContext.items ?? [], 8) || getRecentConversation(8),
-		// Every finished user turn too, whatever tool the voice model chose: is it a request for the core?
+		// With the Gemini judge, every finished user turn too, whatever tool the voice model chose: is it a request for the core?
 		// A skill's tools answer some turns themselves (read_room): the check is told, so it does not send those to the core.
-		classify: RELAY_CHECK ? createGeminiTurnClassifier({ apiKey: () => GEMINI_VOICE_API_KEY, model: RELAY_CHECK.model, log: (m) => console.log(`${ts()} ${m}`), extraRules: personalVoiceSurface.turnCheckRules }) : undefined,
+		classify: relayChecks.classify,
 		notice: (text) => { sessionRef?.tryPublishSystemNotification(text); },
 		// A question for the user is said as live input once the model stops speaking, not queued as a notification.
 		ask: (text) => { relayAsk.ask(text); },
@@ -1385,9 +1389,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 					return false;
 				}
 			}, () => {
-				// OS notification — visible even if no browser tab is open. Routed
-				// through the cross-platform platform.notify helper (osascript on
-				// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
+				// OS notification: seen even when no browser tab is open.
 				const safe = formatVoiceOfflineNotification(c.userMessage, new Date());
 				platformNotify(safe, 'Sutando — voice offline');
 			});
@@ -1551,17 +1553,19 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			itemsClear.clear('session-ending-turn-end');
 			return;
 		}
-		for (const item of items.slice(itemsClear.cursor.index)) {
+		const cleaned = cleanVaultTurns(items).texts;
+		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
-				console.log(`${ts()}   [${item.role}] ${item.content}`);
+				const said = cleaned[n];
+				console.log(`${ts()}   [${item.role}] ${said}`);
 				const evtRole = item.role === 'user' ? 'user' : 'sutando';
 				// utterance event push removed per #1052 — canonical record is
 				// the voice-table row ConversationLogStore writes
 				// (kind='user'/'agent', ts_unix). session_events keeps only
 				// lifecycle entries to stop triple-encoding the same atom.
-				recorder.transcript.push({ role: evtRole, text: item.content || '' });
+				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${item.content}\n`); } catch {}
+				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1570,7 +1574,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				if (item.role === 'user' && item.content && !item.content.startsWith('[System:')) {
 					userTurnCount++;
 					// The relay agent looks at every request, not only the ones the voice model sent with work.
-					relayAgent.onUserTurn(item.content);
+					relayAgent.onUserTurn(said);
 				}
 			}
 		}

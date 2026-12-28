@@ -8,10 +8,15 @@
  */
 import { createHmac, randomBytes } from 'node:crypto';
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { requirePython } from './python-binary.js';
+import { repoSrcScriptPath } from './sutando_config.js';
 import { resolveWorkspace } from './workspace_default.js';
 
 const STAMP_PREFIX = 'envelope_hmac: v1:';
+const KEY_SCRIPT = repoSrcScriptPath('task_envelope.py', dirname(fileURLToPath(import.meta.url)));
 
 export function keyPath(workspace?: string): string {
 	return join(workspace ?? resolveWorkspace(), 'state', 'auth', 'task-hmac.key');
@@ -28,6 +33,17 @@ function parseKey(text: string, p: string): Buffer {
 	return key;
 }
 
+/** Makes the key through `task_envelope.py ensure-key`, which creates it private; throws when it cannot. */
+export type KeyCreator = (workspace: string) => void;
+const pythonCreator: KeyCreator = (workspace) => {
+	execFileSync(requirePython(), [KEY_SCRIPT, 'ensure-key', workspace], { timeout: 15_000, stdio: 'ignore' });
+};
+let createKey: KeyCreator = pythonCreator;
+/** For tests: the creator used on Windows; no argument restores the real one. */
+export function setKeyCreatorForTests(creator?: KeyCreator): void {
+	createKey = creator ?? pythonCreator;
+}
+
 function loadOrCreateKey(workspace?: string): Buffer {
 	const p = keyPath(workspace);
 	let text: string | null = null;
@@ -36,14 +52,19 @@ function loadOrCreateKey(workspace?: string): Buffer {
 	} catch { /* no key yet — create below */ }
 	if (text === null) {
 		mkdirSync(dirname(p), { recursive: true });
-		// Complete bytes land in a tmp file first; link() publishes atomically
-		// with first-writer-wins — a reader can never see a partial key.
-		const tmp = `${p}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
-		writeFileSync(tmp, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
-		try {
-			linkSync(tmp, p);
-		} catch { /* concurrent creator won — read theirs */ } finally {
-			try { unlinkSync(tmp); } catch { /* already gone */ }
+		if (process.platform === 'win32') {
+			// A file mode protects nothing on Windows: the Python writer makes the key, or nothing does.
+			createKey(workspace ?? resolveWorkspace());
+		} else {
+			// Complete bytes land in a tmp file first; link() publishes atomically
+			// with first-writer-wins — a reader can never see a partial key.
+			const tmp = `${p}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+			writeFileSync(tmp, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+			try {
+				linkSync(tmp, p);
+			} catch { /* concurrent creator won — read theirs */ } finally {
+				try { unlinkSync(tmp); } catch { /* already gone */ }
+			}
 		}
 		text = readFileSync(p, 'utf-8').trim();
 	}

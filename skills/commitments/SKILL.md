@@ -48,8 +48,27 @@ python3 skills/commitments/scripts/commitments.py due
 ```
 
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
-commitments room, tells the owner once (`scripts/ask-owner.py`) about a row past its deadline,
-each send claimed first under the cache lock so overlapping passes send once, and a pass that died
+commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
+`config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
+tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
+`COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
+no reminder went out; never in the pass that first reminded the holder. That question names the
+holder by its s.space display name, says what was promised (its `--summary`) and the deadline in the
+owner's local time, keeps the id in its context line, and offers three choices on a card, each
+described in plain words only: **Drop it**, **Keep waiting**, **Escalate** (below).
+
+With `COMMITMENTS_LEAD` set to an agent id (the owner's lead agent, for example
+`@your-lead.agent:s.space`; empty by default), an overdue row goes to that lead first: one
+mention in the room the reminder used, with the same plain text and the lead's choices (drop it,
+keep waiting, escalate, or take it over / reassign it), recorded as `lead_notified_at`. The owner is
+asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
+says when the lead was told. A row the lead escalated reaches the owner through the escalation
+instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
+above. A lead notice that surely was not sent sends the owner's question in the same pass (it says
+the lead could not be reached); one whose outcome is unknown counts as sent once its 15-minute claim
+closes, and the owner is asked a window later. When this agent is the lead, `due` prints the row for
+it to decide instead of mentioning it.
+Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
 mid-send is never repeated (closed as uncertain after 15 minutes and reported),
 files rows held while the room was unreachable, and prints each due row as
 `id<TAB>holder<TAB>action`, followed by that reminder line. A due row you hold: check it has not
@@ -60,6 +79,39 @@ python3 skills/commitments/scripts/commitments.py done <id>
 python3 skills/commitments/scripts/commitments.py drop <id> --reason "<why>"   # the owner called it off
 python3 skills/commitments/scripts/commitments.py list [--holder <agent id>] [--all]
 ```
+
+### The owner's click on an overdue card
+
+The card's buttons carry no command or id, so the owner reads only plain words. A `chose` line from
+`pending_questions_reader.py clicks` for **Drop it**, **Keep waiting** or **Escalate** on that
+question maps to one command: pass the label and the question's context line (`Commitment <id>; …`
+or `Commitments table row <row>; …`), as the pending question's row holds it, then ack the click:
+
+```bash
+python3 skills/commitments/scripts/commitments.py on-click --label "<label>" --context "<context line>"
+```
+
+**Drop it** runs `drop <id>`. For a shared-table row (the scanner never writes Status) it reads
+the row back: until it reads Dropped it prints `pending: <the Status edit to make>` and exits 3;
+make the edit, run `on-click` again, and ack the click only on exit 0. **Keep waiting** changes
+nothing, and **Escalate** runs
+`escalate <id>` (or `escalate --room-row <row>`), which can also be run directly:
+
+```bash
+python3 skills/commitments/scripts/commitments.py escalate <id>            # a local row
+python3 skills/commitments/scripts/commitments.py escalate --room-row <row>  # a shared-table row
+```
+
+`escalate` asks the holder's lead (`COMMITMENTS_LEAD`), marked urgent and saying the owner asked,
+to find a solution: push the holder, reassign it, take it over, or drop it with a reason. With no
+lead set, a holder that is the lead, or a lead that could not be reached, it pings the holder again
+instead, marked urgent, asking for a status reply or the named blocker. The card's Escalate button
+says which ("Ask <lead> to find a solution" or "Ping <holder> again now, marked urgent"). It records
+`escalated_at` and `escalated_to` with the send, under the row's claim lock; while it is in flight or
+sent, the lead report and the owner's overdue question are not sent. A second `escalate` sends
+nothing (exit 1). If the row is still open `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30)
+later, `due` asks the owner once more, saying the lead was asked to find a solution (or the holder
+did not answer) and it is still open (Drop it / Keep waiting).
 
 ## Where the rows live
 

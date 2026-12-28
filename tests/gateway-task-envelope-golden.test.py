@@ -78,7 +78,9 @@ def _render(mod, name: str) -> str:
     task.update(ENVELOPES[name])
     written = mod._write_task(task)
     assert written, f"writer returned no task id for {name}"
-    return (mod.TASKS_DIR / f"{written[0]}.txt").read_text()
+    # The runner's command names this install's own interpreter and folder: environment, not policy.
+    from ag2_sparrow.team_guardrail import CONFINED_CODEX_COMMAND
+    return (mod.TASKS_DIR / f"{written[0]}.txt").read_text().replace(CONFINED_CODEX_COMMAND, "<confined-codex>")
 
 
 def capture(out: Path) -> int:

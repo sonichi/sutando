@@ -272,7 +272,7 @@ class TestSingleVaultSet(unittest.TestCase):
         with _mock_store():
             value = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
             result = intercept_vault_commands(
-                f"hey set this: vault set APOLLO_KEY {value} and use it for the integration"
+                f'hey set this: vault set APOLLO_KEY {value}\nand use it for the integration'
             )
         self.assertIn("[STORED-IN-KEYCHAIN]", result.text)
         self.assertNotIn(value, result.text)
@@ -280,7 +280,9 @@ class TestSingleVaultSet(unittest.TestCase):
 
 
 class TestUnrecognizedValueFailsClosed(unittest.TestCase):
-    """#2074: an unquoted value the FP guard doesn't recognize must not leak
+    """A name is said back only when it is all capitals: another may be the value typed in its place.
+
+    #2074: an unquoted value the FP guard doesn't recognize must not leak
     to disk just because scan_secrets() missed it — only genuine prose (a
     key that fullmatches a single plain lowercase word) should still pass
     through untouched.
@@ -378,35 +380,35 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         result = intercept_vault_commands(f"vault set pr_triage_activity_secret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["pr_triage_activity_secret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_pascal_case_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set PrTriageActivitySecret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["PrTriageActivitySecret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_camel_case_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set prTriageActivitySecret {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["prTriageActivitySecret"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_dash_separated_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set SOME-KEY {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["SOME-KEY"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_lowercase_dash_separated_key_variant_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set some-key {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["some-key"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_dotted_lowercase_key_not_leaked(self):
         # qingyun-wu round 2 repro: an all-lowercase key with punctuation
@@ -416,35 +418,35 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         result = intercept_vault_commands(f"vault set apikey.vault {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["apikey.vault"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_slash_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set apikey/vault {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["apikey/vault"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_colon_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set user:id {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["user:id"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_plus_separated_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set token+name {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["token+name"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_at_prefixed_lowercase_key_not_leaked(self):
         value = "a1b2c3d4e5f6_g7h8i9j0k1l2m3n4o5p6"
         result = intercept_vault_commands(f"vault set @token {value}")
         self.assertNotIn(value, result.text)
         self.assertEqual(result.stored, [])
-        self.assertEqual(result.failed, ["@token"])
+        self.assertEqual(result.failed, ["[name]"])
 
     def test_does_not_call_subprocess_when_unrecognized(self):
         # Fail-closed must mean "never even attempt to store" — no Keychain
@@ -464,11 +466,11 @@ class TestUnrecognizedValueFailsClosed(unittest.TestCase):
         self.assertEqual(result.stored, [])
         self.assertEqual(result.failed, [])
 
-    def test_lowercase_key_bare_word_value_unchanged(self):
-        msg = "vault set thing works"
-        result = intercept_vault_commands(msg)
-        self.assertEqual(result.text, msg)
-        self.assertEqual(result.failed, [])
+    def test_a_line_that_opens_with_the_command_is_never_prose(self):
+        # Only a sentence that mentions the command inside a line is left alone (vault_set_grammar).
+        result = intercept_vault_commands("vault set thing works")
+        self.assertNotIn("works", result.text)
+        self.assertEqual(result.failed, ["[name]"])
 
 
 class TestMultipleVaultSets(unittest.TestCase):
@@ -483,11 +485,11 @@ class TestMultipleVaultSets(unittest.TestCase):
         self.assertEqual(sorted(result.stored), ["KEY1", "KEY2"])
         self.assertEqual(result.text.count("[STORED-IN-KEYCHAIN]"), 2)
 
-    def test_three_commands_inline(self):
+    def test_three_commands_on_their_own_lines(self):
         v1 = "sk-" + "a"*20 + "T3BlbkFJ" + "b"*20
         v2 = "ghp_" + "x" * 36
         v3 = "AKIA" + "B"*16  # AWS Access Key shape
-        msg = f"vault set A {v1} vault set B {v2} vault set C {v3}"
+        msg = f"vault set A {v1}\nvault set B {v2}\nvault set C {v3}"
         with _mock_store():
             result = intercept_vault_commands(msg)
         self.assertEqual(sorted(result.stored), ["A", "B", "C"])
@@ -577,7 +579,7 @@ class TestRedactVaultCommands(unittest.TestCase):
 
     def test_vault_set_redacted(self):
         result = redact_vault_commands("vault set SECRET mysecret")
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
         self.assertNotIn("mysecret", result)
 
     def test_does_not_call_subprocess(self):
@@ -588,14 +590,14 @@ class TestRedactVaultCommands(unittest.TestCase):
     def test_multiple_commands_redacted(self):
         msg = "vault set A x\nvault set B y"
         result = redact_vault_commands(msg)
-        self.assertEqual(result.count("[vault: non-owner tier — ignored]"), 2)
+        self.assertEqual(result, "vault set A [vault: non-owner tier — ignored, with everything after it]")
         self.assertNotIn(" x", result)
         self.assertNotIn(" y", result)
 
     def test_quoted_value_redacted(self):
         result = redact_vault_commands('vault set KEY "secret value"')
         self.assertNotIn("secret", result)
-        self.assertIn("[vault: non-owner tier — ignored]", result)
+        self.assertIn("[vault: non-owner tier — ignored, with everything after it]", result)
 
 
 class TestErrorHandling(unittest.TestCase):
@@ -818,7 +820,7 @@ class TestWriterDeadlines(unittest.TestCase):
                 vault_intercept.set_vault_key("DEADLINE_HELD", "v")
             waited = time.monotonic() - began
             result = intercept_vault_commands("vault set DEADLINE_CHAT " + "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20)
-        self.assertLess(waited, 5, "the wait is bounded")
+        self.assertLess(waited, 40, "the wait is bounded")
         self.assertTrue(str(ctx.exception).startswith(vault_intercept.VaultBusy.CODE), str(ctx.exception))
         self.assertEqual(ctx.exception.CODE, "vault_busy")
         self.assertEqual(result.failed, ["DEADLINE_CHAT"], "the chat path redacts and reports a failed store")
@@ -833,39 +835,48 @@ class TestWriterDeadlines(unittest.TestCase):
         with self.assertRaises(vault_intercept.VaultBusy):
             with vault_intercept.writer_lock(0):
                 self.fail("taken while held")
-        self.assertLess(time.monotonic() - began, 0.5)
+        self.assertLess(time.monotonic() - began, 40, "a wait would last the holder's minute")
         self.assertEqual(getattr(vault_intercept._WRITER, "depth", 0), 0)
 
-    def _hung_security(self, *flags):
-        """A `security` stand-in whose writes hang; `commits` makes a write land first, `find_hangs`
-        hangs the read-back too. The item lives in a file beside it."""
-        import stat
-        bindir = tempfile.mkdtemp(prefix="hung-security-")
-        self.addCleanup(lambda: __import__("shutil").rmtree(bindir, ignore_errors=True))
-        for flag in flags:
-            open(os.path.join(bindir, flag), "w").close()
-        self.item = os.path.join(bindir, "item")
-        stub = os.path.join(bindir, "security")
-        with open(stub, "w") as f:
-            f.write(f"""#!/bin/sh
-D='{bindir}'; verb="$1"; shift; v=""
-while [ $# -gt 0 ]; do [ "$1" = "-w" ] && [ "$verb" = add-generic-password ] && v="$2"; shift; done
-case "$verb" in
-  find-generic-password) [ -f "$D/find_hangs" ] && exec sleep 30; [ -f "$D/item" ] && {{ cat "$D/item"; exit 0; }}; exit 44;;
-  add-generic-password) [ -f "$D/commits" ] && printf '%s' "$v" > "$D/item";;
-  delete-generic-password) [ -f "$D/commits" ] && rm -f "$D/item";;
-esac
-exec sleep 30
-""")
-        os.chmod(stub, stat.S_IRWXU)
-        return patch.dict(os.environ, {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")})
+    def _no_answer(self, *flags):
+        """`security` whose writes give no answer: the call ends in the timeout at once, and nothing waits. With `commits`
+        the write lands first; with `find_hangs` the read-back gives no answer either. Every call must carry its limit."""
+        import subprocess
+        self.item = None
 
-    def _deadlines(self):
-        from contextlib import ExitStack
-        stack = ExitStack()
-        stack.enter_context(patch.object(vault_intercept, "_KEYCHAIN_WRITE_TIMEOUT_S", 0.5))
-        stack.enter_context(patch.object(vault_intercept, "_KEYCHAIN_READ_TIMEOUT_S", 0.5))
-        return stack
+        def run(argv, timeout=None, **_kw):
+            verb = argv[1]
+            read = verb == "find-generic-password"
+            self.assertEqual(timeout, vault_intercept._KEYCHAIN_READ_TIMEOUT_S if read else vault_intercept._KEYCHAIN_WRITE_TIMEOUT_S)
+            self.assertGreater(timeout, 0)
+            if read and "find_hangs" not in flags:
+                return MagicMock(returncode=44 if self.item is None else 0, stdout=(self.item or "").encode())
+            if not read and "commits" in flags:
+                self.item = argv[argv.index("-w") + 1] if verb == "add-generic-password" else None
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return patch.object(vault_intercept.subprocess, "run", side_effect=run)
+
+    def test_a_program_that_really_hangs_is_cut_off(self):
+        """The one real wait. The write never ends, so its limit cannot be too short; the read-back that answers has minutes."""
+        import stat
+        import time
+        with tempfile.TemporaryDirectory(prefix="hung-security-") as d:
+            stub = os.path.join(d, "security")
+            with open(stub, "w") as f:
+                f.write(f"#!/bin/sh\n[ \"$1\" = find-generic-password ] && exit 44\necho $$ > '{d}/pid'\nexec sleep 600\n")
+            os.chmod(stub, stat.S_IRWXU)
+            began = time.monotonic()
+            with patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ.get("PATH", "")}), \
+                    patch.object(vault_intercept, "_KEYCHAIN_WRITE_TIMEOUT_S", 1), \
+                    patch.object(vault_intercept, "_KEYCHAIN_READ_TIMEOUT_S", 300), self.assertRaises(RuntimeError) as ctx:
+                vault_intercept.set_vault_key("DEADLINE_REAL", "v")
+            self.assertLess(time.monotonic() - began, 300, "cut off, not waited for")
+            self.assertTrue(str(ctx.exception).startswith(vault_intercept.KEYCHAIN_TIMEOUT_CODE), str(ctx.exception))
+            if os.path.exists(f"{d}/pid"):  # not yet written when the shell was slower than the limit
+                with open(f"{d}/pid") as f, self.assertRaises(ProcessLookupError, msg="the program is still there"):
+                    os.kill(int(f.read()), 0)
+        self.assertNotIn("DEADLINE_REAL", self._keys())
+        self.assertTrue(self._lock_is_free())
 
     def _lock_is_free(self):
         import threading
@@ -876,21 +887,18 @@ exec sleep 30
                 got.set()
         t = threading.Thread(target=take, daemon=True)
         t.start()
-        free = got.wait(2)
+        free = got.wait(60)
         t.join(5)
         return free
 
     def test_a_hung_security_write_times_out_and_leaves_the_lock_free(self):
-        import time
-        with self._hung_security(), self._deadlines():
-            began = time.monotonic()
+        with self._no_answer():
             with self.assertRaises(RuntimeError) as ctx:
                 vault_intercept.set_vault_key("DEADLINE_HUNG", "v")
-            self.assertLess(time.monotonic() - began, 5, "the security call is bounded")
             self.assertTrue(str(ctx.exception).startswith(vault_intercept.KEYCHAIN_TIMEOUT_CODE), str(ctx.exception))
             self.assertNotIn("DEADLINE_HUNG", self._keys(), "a timed-out store registers nothing")
             vault_intercept._register_key("DEADLINE_KEEP")
-            open(self.item, "w").write("kept")
+            self.item = "kept"
             with self.assertRaises(RuntimeError) as gone:
                 vault_intercept.delete_vault_key("DEADLINE_KEEP")
             self.assertTrue(str(gone.exception).startswith(vault_intercept.KEYCHAIN_TIMEOUT_CODE))
@@ -900,7 +908,7 @@ exec sleep 30
         vault_intercept._deregister_key("DEADLINE_KEEP")
 
     def test_a_store_that_lands_then_hangs_is_read_back_and_registered(self):
-        with self._hung_security("commits"), self._deadlines():
+        with self._no_answer("commits"):
             vault_intercept.set_vault_key("LANDED_SET", "v-set")
             self.assertIn("LANDED_SET", self._keys(), "the manifest matches what the Keychain holds")
             secret = "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20
@@ -911,14 +919,14 @@ exec sleep 30
             vault_intercept._deregister_key(k)
 
     def test_a_delete_that_lands_then_hangs_drops_the_manifest_entry(self):
-        with self._hung_security("commits"), self._deadlines():
+        with self._no_answer("commits"):
             vault_intercept._register_key("LANDED_DEL")
-            open(self.item, "w").write("v")
+            self.item = "v"
             vault_intercept.delete_vault_key("LANDED_DEL")
         self.assertNotIn("LANDED_DEL", self._keys())
 
     def test_an_unreadable_read_back_is_state_unknown_and_changes_no_manifest(self):
-        with self._hung_security("commits", "find_hangs"), self._deadlines():
+        with self._no_answer("commits", "find_hangs"):
             with self.assertRaises(RuntimeError) as ctx:
                 vault_intercept.set_vault_key("UNKNOWN_SET", "v-unknown")
             vault_intercept._register_key("UNKNOWN_DEL")

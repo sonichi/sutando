@@ -5,6 +5,7 @@ wheel or sdist and the installed ag2-sparrow died at import. This builds both
 distributions in a throwaway venv, checks every package directory is inside
 them, installs the wheel and runs the console entry point.
 """
+import ast
 import json
 import os
 import pathlib
@@ -99,6 +100,7 @@ def main():
         assert "ModuleNotFoundError" not in r.stderr, r.stderr
         assert "REMOTE_TASK_TOKEN" in r.stderr, f"expected the missing-token message:\n{r.stderr}"
         print("PASS installed wheel imports and ag2-sparrow fails cleanly without a token")
+        _words_are_checked_before_a_login_is_read(d, bindir, py, env)
         r = subprocess.run([str(bindir / "ag2-sparrow-hatch"), "--help"], capture_output=True,
                            text=True, cwd=d, env=env, timeout=60)
         assert r.returncode == 0 and "install" in r.stdout, f"{r.stdout}\n{r.stderr}"
@@ -132,6 +134,46 @@ def main():
             f"{r.stdout}\n{r.stderr}"
         print(f"PASS installed hook prompt names the reply command by absolute path: {named.pop()}")
         _claude_local_tmux_off_path(d, bindir, py, env)
+
+
+TRAP = """
+import importlib.abc, os, subprocess, sys
+class Trap(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.startswith("ag2_sparrow.") and name not in ("ag2_sparrow.command", "ag2_sparrow.__main__") or "vault" in name:
+            os.write(2, ("BREACH: " + name).encode())
+            os._exit(97)
+sys.meta_path.insert(0, Trap())
+def ran(*a, **k):
+    os.write(2, b"BREACH: child process")
+    os._exit(97)
+subprocess.Popen = os.system = ran
+"""
+
+
+def _words_are_checked_before_a_login_is_read(d, bindir, py, env):
+    """The installed command, with a trap on every import from the package but the command itself, on the vault and on
+    any child. The package's own __init__, which runs first, imports nothing at all."""
+    where = _run([py, "-c", "import ag2_sparrow; print(ag2_sparrow.__file__)"], cwd=d, env=env).stdout.strip()
+    init = ast.parse(pathlib.Path(where).read_text(encoding="utf-8"))
+    assert [type(n) for n in init.body] == [ast.Expr, ast.Assign], "the package's __init__ holds its docstring and version only"
+    (d / "trap").mkdir()
+    (d / "trap" / "sitecustomize.py").write_text(TRAP)
+    trapped = dict(env, PYTHONPATH=str(d / "trap"), REMOTE_TASK_TOKEN="https://127.0.0.1:9|made-up")
+    for command in ([str(bindir / "ag2-sparrow")], [py, "-m", "ag2_sparrow"]):
+        for words, code in (([], 97), (["--help"], 0), (["-h"], 0), (["--hlep"], 64), (["start"], 64), (["start", "--help"], 64)):
+            r = subprocess.run([*command, *words], capture_output=True, text=True, cwd=d, env=trapped, timeout=60)
+            assert r.returncode == code, f"{command} {words}: {r.returncode}\n{r.stdout}\n{r.stderr}"
+            assert ("BREACH" in r.stderr) == (code == 97) and "made-up" not in r.stdout + r.stderr, r.stderr
+            assert code == 97 or "Usage: ag2-sparrow" in (r.stderr if code else r.stdout), r.stdout + r.stderr
+    # A worker's launcher runs the bridge in its own process, which still carries the launcher's words.
+    launch = ("import runpy, sys; sys.argv = ['sparrow_agent_bridge.py', *sys.argv[1:]]; "
+              "runpy.run_module('ag2_sparrow.remote_gateway_bridge', run_name='__main__', alter_sys=True)")
+    r = subprocess.run([py, "-c", launch, "/w/agents/a.bridge/worker.json"], capture_output=True, text=True, cwd=d, env=env, timeout=60)
+    assert r.returncode not in (0, 64) and "REMOTE_TASK_TOKEN" in r.stderr, f"{r.returncode}\n{r.stderr}"
+    r = subprocess.run([py, "-c", launch, "--help"], capture_output=True, text=True, cwd=d, env=env, timeout=60)
+    assert r.returncode == 0 and "Usage: " in r.stdout, f"{r.returncode}\n{r.stderr}"
+    print("PASS installed ag2-sparrow checks its words before a login is read; a worker's launcher still starts the bridge")
 
 
 def _claude_local_tmux_off_path(d, bindir, py, env):

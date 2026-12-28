@@ -78,6 +78,7 @@ JSON
         SUTANDO_WORKSPACE="$FIXTURE_WS"
         SUTANDO_TEST_MODE=1
         SUTANDO_HOST_OVERRIDE=local-host
+        SUTANDO_HOST_LABEL=local-host
         SUTANDO_WS_ID_OVERRIDE=guard1
         SUTANDO_SYNC_LOCK_DIR="$FIXTURE_ROOT/sync.lock"
         GIT_AUTHOR_NAME="Sync Guard Test"
