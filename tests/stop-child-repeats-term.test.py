@@ -7,8 +7,10 @@ and then waited hung for good. That timing is rare, so the child here drops its 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -87,6 +89,36 @@ class StopChild(unittest.TestCase):
                     p.wait()
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(int((Path(td) / "pid").read_text()), signal.SIGKILL)
+
+    def test_a_notifier_stopped_while_it_reads_cleans_up_to_its_end(self):
+        """Each notifier's own loop, clean-up and traps; the first step of the clean-up outlasts the read's second.
+        From a file, as they run: with `bash -c` the fault does not show."""
+        for (rt, bash) in itertools.product(("claude", "codex"), sorted({"/bin/bash", shutil.which("bash") or "/bin/bash"})):
+            text = (REPO / f"src/agent/{rt}/cli/task-notifier.sh").read_text()
+            clean = re.search(r"^cleanup_notifier\(\) \{\n.*?^\}$", text, re.M | re.S).group(0)
+            traps = "\n".join(re.findall(r"^trap .*$", text[text.index(clean):], re.M))
+            loop = re.search(r"^while :; do\n(?:(?!done).*\n)*?.*(?:read -r -t|read_event) .*\n(?:(?!done).*\n)*done < \"\$event_dir/events\"$",
+                             text, re.M).group(0)
+            shared = REPO / "src" / "read-event.sh"
+            with self.subTest(rt, bash=bash), tempfile.TemporaryDirectory() as td:
+                script = Path(td) / "notifier.sh"
+                script.write_text(
+                    f'set -euo pipefail\nmkfifo "{td}/events"; exec 4<> "{td}/events"\n(sleep 0.6; kill -TERM $$) > /dev/null &\n'
+                    + (f'. "{shared}"\n' if shared.exists() else "")
+                    + 'stop_watcher() { local x; x="$(sleep 2.5; echo cleaned)"; echo "$x"; }\n'
+                    "log_notifier() { :; }; restore_window() { :; }; standby_end_log() { :; }; clear_workstream_context() { :; }\n"
+                    "reconcile_finished_pickups() { :; }; process_announced_queue() { :; }; queue_lost_announcements() { :; }\n"
+                    f'queue_retry_interval() {{ echo 1; }}; RETRY_POLL_SEC=1 event_dir="{td}" queue_dir=""; watcher_pid=$$\n'
+                    f'rmdir() {{ echo to-its-end; }}\n{clean}\n{traps}\n{loop}\n')
+                p = subprocess.Popen([bash, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+                try:
+                    out, err = p.communicate(timeout=20)
+                except subprocess.TimeoutExpired:
+                    self.fail("it never ended")
+                finally:
+                    p.kill()
+                    p.communicate()
+                self.assertEqual((out.split(), p.returncode), (["cleaned", "to-its-end"], 143 if rt == "claude" else 0), err[-300:])
 
     def fake(self, call, ps=(), jobs=(), refused=()):
         """What `call` sends when ps, kill, jobs, sleep and wait are all fakes, so no real pid is ever touched.
