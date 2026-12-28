@@ -1027,10 +1027,20 @@ def _refused_review_rooms(cached: dict) -> list:
 
 def _cache_review_room(owner: str, room: str, cached: dict) -> None:
     data = {"owner": owner, "room_id": room, "private": True}
+    if is_bare_room(room):  # the id names no server, so the record says whose it is
+        data["binding"] = gateway_instance.binding_digest(_reenroll_identity(), URL, create=True)
     refused = _refused_review_rooms(cached)
     if refused:
         data.update(refused=refused, refused_hint=_GATEWAY_OWNER_DM_HINT or cached.get("refused_hint", ""))
     _atomic_private_json(_WITHHELD_DM_CACHE, data)
+
+
+def _review_room_is_ours(cached: dict) -> bool:
+    """Whether the remembered room is this agent's on this gateway; an id naming its server shows that itself."""
+    if not is_bare_room(cached.get("room_id")):
+        return True
+    ours = gateway_instance.binding_digest(_reenroll_identity(), URL)
+    return bool(ours) and hmac.compare_digest(str(cached.get("binding") or "").encode("utf-8"), ours.encode("utf-8"))
 
 
 def _known_review_dm(owner: str) -> str:
@@ -1043,6 +1053,7 @@ def _known_review_dm(owner: str) -> str:
         return _GATEWAY_OWNER_DM_HINT
     room = gateway_instance.owner_room_candidate(cached.get("room_id"), _reenroll_identity())
     if (cached.get("owner") == owner and room and room not in refused and cached.get("private") is True
+            and _review_room_is_ours(cached)
             and _owner_dm_is_private(room, owner) is not False):  # someone else may have joined it since
         return room  # an unmarked cache predates the membership check and may name a shared room
     return ""

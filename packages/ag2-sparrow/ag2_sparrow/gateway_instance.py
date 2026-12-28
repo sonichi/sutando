@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import diagnostics, file_lock, gateway_credentials, local_task_protocol, task_io
+from .proactive_routing import is_bare_room
 
 INSTANCE_RE = local_task_protocol.INSTANCE_ID_RE
 
@@ -149,8 +150,6 @@ def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
 
 ROOM_PIECE_MIN = 6  # a shorter localpart is a "piece" of nearly any secret and reveals none
 MATRIX_ROOM_RE = re.compile(r"!([A-Za-z0-9._~=-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
-# Room version 12: an id is its create event's SHA-256, always 43 characters.
-SERVERLESS_ROOM_RE = re.compile(r"![A-Za-z0-9_-]{43}")
 MATRIX_USER_RE = re.compile(r"@([A-Za-z0-9._=/+-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
 
 
@@ -177,9 +176,9 @@ def owner_room(room: Any, identity: str) -> str:
 
 def owner_room_candidate(room: Any, identity: str) -> str:
     """owner_room, or a whole room id with no server part (room version 12); any other length is an id that was
-    cut. It names no server, so only a caller that had it from the agent's own gateway, or from a record bound to
-    that gateway or owner, and that reads the room's members before it sends there, may take it."""
-    if isinstance(room, str) and SERVERLESS_ROOM_RE.fullmatch(room):
+    cut. Its shape proves nothing (a token can have it), so a caller also needs a proof: the agent's own gateway
+    naming it, or a record marked private and bound to this agent and gateway; and it reads the members."""
+    if is_bare_room(room):
         local = room[1:]
         piece = len(local) >= ROOM_PIECE_MIN and diagnostics.holds_or_is_piece(local)
         return "" if diagnostics.contains_secret(room) or piece else room
@@ -284,8 +283,8 @@ def _publish_key(path: Path) -> "bytes | None":
 def binding_digest(identity: str, gateway_url: str, create: bool = False) -> str:
     """HMAC-SHA256, under the per-install key, of an agent identity and the FULL gateway
     URL: binds a saved reading to one enrollment without persisting anything the URL could
-    be recovered from. '' when either is missing or there is no key; only the owner-routing
-    writer creates one (create=True)."""
+    be recovered from. '' when either is missing or there is no key; only a writer of an owner
+    DM or review-room record creates one (create=True)."""
     key = _binding_key(create) if identity and gateway_url else None
     if key is None:
         return ""

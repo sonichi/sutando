@@ -10,7 +10,10 @@ For each kind of id:
   c) a third member, or a member list that cannot be read, holds both
   d) a private review goes to the DM; a new review room of that kind is taken and remembered
   e) a record saved for another agent or another gateway names no DM
-And an id without a server is still refused when it is cut, too long, or holds a credential.
+  f) a saved DM without its private mark is not used
+An id without a server is never believed for its shape: a remembered review room of that kind also needs
+its private mark, its owner and its binding to this agent and gateway. It is refused when it is cut, too
+long, or is or holds a known credential, wherever it comes from.
 
 Run: python3 tests/gateway-owner-dm-room-version-12.test.py
 """
@@ -21,6 +24,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SPEC = importlib.util.spec_from_file_location(
     "owner_dm_private", Path(__file__).resolve().parent / "gateway-owner-dm-must-be-private.test.py")
@@ -122,6 +126,16 @@ class OwnerDmNamingItsServer(unittest.TestCase):
         self.assertEqual(mod._known_review_dm(OWNER), created, "which is remembered")
         self.assertEqual((mod._owner_review_dm(OWNER), gw.creates), (created, 1), "so no further room is made")
 
+    def test_a_saved_dm_needs_its_private_mark(self):
+        room = self.room
+        _ws, _gw, mod = self.start(room)
+        for marked in (False, True):
+            with self.subTest(marked=marked):
+                mod._routing_file().write_text(json.dumps(mod._routing_record(AGENT, mod.URL, room, private=marked)))
+                mod._ROUTING.update(owner_dm="", persisted="")
+                mod._load_routing()
+                self.assertEqual(mod._ROUTING["owner_dm"], room if marked else "")
+
     def test_a_record_of_another_agent_or_gateway_names_no_dm(self):
         room = self.room
         _ws, _gw, mod = self.start(room)
@@ -135,6 +149,65 @@ class OwnerDmNamingItsServer(unittest.TestCase):
 
 class OwnerDmNamingNoServer(OwnerDmNamingItsServer):
     room, created = V12, V12_NEW
+
+    def remember(self, mod, room, **changed):
+        """A remembered review room, as the gateway wrote it but for `changed`."""
+        mod._cache_review_room(OWNER, room, {})
+        mod._WITHHELD_DM_CACHE.write_text(json.dumps({**json.loads(mod._WITHHELD_DM_CACHE.read_text()), **changed}))
+        return mod._known_review_dm(OWNER)
+
+    def test_a_remembered_review_room_needs_its_mark_its_owner_and_its_connection(self):
+        _ws, _gw, mod = self.start(V12)
+        mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.remember(mod, V12), V12)
+        for changed in ({"private": False}, {"owner": ELSE}, {"binding": ""}, {"binding": None},
+                        {"binding": mod.gateway_instance.binding_digest("@other:example.org", mod.URL)},
+                        {"binding": mod.gateway_instance.binding_digest(AGENT, "http://127.0.0.1:8")}):
+            with self.subTest(changed):
+                self.assertEqual(self.remember(mod, V12, **changed), "")
+
+    def test_an_install_that_never_saved_a_dm_opens_one_review_room(self):
+        _ws, gw, mod = self.start("", V12_NEW)
+        mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        key = base.workspace() / "keys" / "binding.key"
+        patched = mock.patch.object(mod.gateway_instance, "binding_key_path", lambda: key)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.assertEqual(mod.gateway_instance.binding_digest(AGENT, mod.URL), "", "premise: no key yet")
+        self.assertEqual([mod._owner_review_dm(OWNER) for _ in range(2)], [V12_NEW, V12_NEW])
+        self.assertEqual(gw.creates, 1)
+
+    def test_the_shape_alone_never_makes_a_dm(self):
+        """The server names no DM: an id of the right shape in an unmarked or unbound record, or a queued
+        note's own address, is not taken for the owner's DM."""
+        ws, gw, mod = self.start("")
+        gw.members[V12] = [AGENT]
+        mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        mod._routing_file().write_text(json.dumps({"identity": AGENT, "owner_dm": V12, "private": True}))
+        mod._WITHHELD_DM_CACHE.write_text(json.dumps({"owner": OWNER, "room_id": V12, "private": True}))
+        self.assertTrue(base.drain(mod, ws, "proactive-note-6.txt"))
+        self.assertEqual((self.card(mod, ws), gw.posts, mod.proactive_room()), (0, [], ""))
+        self.assertEqual(mod._known_review_dm(OWNER), "")
+
+    def test_no_path_takes_a_known_credential_for_a_room(self):
+        secret = "Gk4" * 14 + "x"
+        for name, known, room in (("is one", secret, "!" + secret), ("holds one", V12[5:30], V12)):
+            with self.subTest(name):
+                _ws, _gw, mod = self.start(room, created=room)
+                mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+                self.assertEqual(self.remember(mod, room), room, "premise: taken before it is known as a credential")
+                mod._routing_file().write_text(json.dumps(mod._routing_record(AGENT, mod.URL, room, private=True)))
+                self.addCleanup(setattr, mod.diagnostics, "REGISTRY", mod.diagnostics.REGISTRY)
+                mod.diagnostics.REGISTRY = type(mod.diagnostics.REGISTRY)()
+                mod.diagnostics.register_secret(known)
+                self.assertEqual(mod._registry_owner(), (OWNER, ""), "named by the server")
+                self.assertEqual(mod._routing_record(AGENT, mod.URL, room)["owner_dm"], "", "saved")
+                mod._ROUTING.update(owner_dm="", persisted="")
+                mod._load_routing()
+                self.assertEqual(mod._ROUTING["owner_dm"], "", "read back")
+                self.assertEqual(mod._known_review_dm(OWNER), "", "remembered for reviews")
+                with self.assertRaises(RuntimeError, msg="made for reviews"):
+                    mod._owner_review_dm(OWNER)
 
     def test_what_is_not_a_whole_room_id_is_refused(self):
         credential = "Gk4" * 14 + "x"  # 43 characters: with "!" it has the shape of a room id
