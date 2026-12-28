@@ -246,6 +246,7 @@ class OwnerDmNamingItsServer(unittest.TestCase):
                 for _ in range(8):
                     self.assertIsNone(scan())
                     clock[0] += 60
+            self.assertFalse(mod._agent_not_in_room(answer))
         self.assertEqual((gw.posts, gw.creates), ([], 0))
 
     def test_every_part_of_a_long_review_is_sent_only_while_its_room_is_private(self):
@@ -256,7 +257,7 @@ class OwnerDmNamingItsServer(unittest.TestCase):
                                    ("nobody can say", OSError("gateway unreachable"), whole),
                                    ("the agent left", refused("members read failed (HTTP 403)"), whole)):
             with self.subTest(name):
-                gw, _mod, scan, record = self.review(long)
+                gw, mod, scan, record = self.review(long)
                 gw.lists = [whole, whole, answer]
                 got = scan()
                 self.assertEqual((len(gw.posts), "SECOND" in str(gw.posts)), (2, False))
@@ -272,7 +273,13 @@ class OwnerDmNamingItsServer(unittest.TestCase):
                     self.assertIn("SECOND", str(gw.posts))
                     self.assertEqual((self.went_to(gw), gw.creates), ([self.room], 0))
                 else:
-                    self.assertIsNone(got)
+                    gw.lists, clock = [answer], [mod.time.monotonic()]
+                    with mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
+                        for _ in range(8):
+                            clock[0] += 60
+                            got = got or scan()
+                    self.assertEqual((got, record()["dm_unconfirmed"]), ("[no-send]", True))
+                    self.assertEqual((self.went_to(gw), "SECOND" in str(gw.posts)), ([self.room], False))
 
     def test_a_review_never_waits_for_another_room_while_the_dm_is_private(self):
         """So a wait means that the DM can't be checked either, and a note about it could not be sent."""
