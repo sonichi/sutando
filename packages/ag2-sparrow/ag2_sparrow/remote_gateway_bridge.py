@@ -10509,7 +10509,10 @@ OWNER_DM_ONLY = "deliverable only in the owner's DM"
 
 def _is_owner_dm_room(room: str) -> bool:
     """Whether `room` is the owner DM the gateway verified as private to the agent and its owner."""
-    return bool(room) and room == resolve_destination(OWNER_PRIVATE)
+    try:
+        return bool(room) and room == resolve_destination(OWNER_PRIVATE)
+    except Exception:  # noqa: BLE001 - a check that breaks admits nothing
+        return False
 
 
 def _read_attachment(path_str: str, confine_root=None, room: str = "") -> "tuple[str, str, str]":
