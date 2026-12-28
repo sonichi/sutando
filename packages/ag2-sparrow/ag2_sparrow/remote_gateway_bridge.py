@@ -980,10 +980,24 @@ def _members_shown(answer) -> "tuple[frozenset, str, bool]":
     return frozenset(ids), why, listed
 
 
+AGENT_NOT_IN_ROOM = "the agent is not in the room"
+
+
+def _agent_not_in_room(exc: urllib.error.HTTPError) -> bool:
+    """The gateway's words for a members read the room itself refused; any other 403 may be an edge's."""
+    try:
+        body = json.loads(_http_error_body(exc))
+    except (ValueError, RecursionError):
+        return False
+    return exc.code == 403 and isinstance(body, dict) and body.get("error") == "members read failed (HTTP 403)"
+
+
 def _room_seen(room: str, timeout: float) -> "tuple[frozenset, str, bool]":
     """_members_shown for one read of `room`; a read that failed says nothing."""
     try:
         answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return frozenset(), AGENT_NOT_IN_ROOM if _agent_not_in_room(e) else diagnostics.describe(e), False
     except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
         return frozenset(), diagnostics.describe(e), False
     return _members_shown(answer)
@@ -1044,19 +1058,27 @@ def _review_room_is_ours(cached: dict) -> bool:
 
 
 def _known_review_dm(owner: str) -> str:
-    """The private room reviews go to now, "" while there is none; it opens none."""
-    cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
-    refused = set(_refused_review_rooms(cached))
-    if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
-            and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
-        _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
-        return _GATEWAY_OWNER_DM_HINT
-    room = gateway_instance.owner_room_candidate(cached.get("room_id"), _reenroll_identity())
-    if (cached.get("owner") == owner and room and room not in refused and cached.get("private") is True
-            and _review_room_is_ours(cached)
-            and _owner_dm_is_private(room, owner) is not False):  # someone else may have joined it since
-        return room  # an unmarked cache predates the membership check and may name a shared room
-    return ""
+    """The private room reviews go to now, "" while there is none; it opens none. Each room is read once.
+    Raises when nobody can say now who is in the remembered room: the review waits, and is retried. ReviewRoomShut
+    when that is because the agent is not in it, which waiting may not change."""
+    cached, agent = _read_private_json(_WITHHELD_DM_CACHE) or {}, _reenroll_identity()
+    refused, hint, members, why = set(_refused_review_rooms(cached)), _GATEWAY_OWNER_DM_HINT, "", ""
+    if hint and hint not in refused:
+        members, why = _dm_members(hint, agent, owner)
+        if members == ROOM_EXACT:
+            _cache_review_room(owner, hint, cached)
+            return hint
+    room = gateway_instance.owner_room_candidate(cached.get("room_id"), agent)
+    if not (cached.get("owner") == owner and room and room not in refused and cached.get("private") is True
+            and _review_room_is_ours(cached)):
+        return ""  # an unmarked cache predates the membership check and may name a shared room
+    if room != hint:
+        members, why = _dm_members(room, agent, owner)
+    if why == AGENT_NOT_IN_ROOM:
+        raise ReviewRoomShut(why)
+    if members in (NOT_READ, ROOM_UNCLEAR):
+        raise RuntimeError(f"who is in the private review room is not known now: {why}")
+    return "" if members == ROOM_ELSE else room  # a new room's owner may not have joined yet
 
 
 def _owner_review_dm(owner: str) -> str:
@@ -1130,6 +1152,10 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
     if "maybe_in_room" in (_read_review_json(artifact) or {}):
         return _review_unconfirmed(artifact, verdict, "its new private room refused the agent too")
     return _review_unconfirmed(artifact, verdict, f"the review room {why} and the next one surely refused the agent", True)
+
+
+class ReviewRoomShut(RuntimeError):
+    """The agent is not in the private review room, so nobody can say who is, and nothing was sent there."""
 
 
 class ReviewUnconfirmed(Exception):
@@ -2490,15 +2516,16 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
                 return None, "private owner review could not be settled; retried on the next pass"
         except ReviewOwnerChanged:
             verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
-        except urllib.error.HTTPError as exc:
-            upgraded = not room_refused_sender(exc) and _review_room_upgraded(exc)
-            if not (upgraded or room_refused_sender(exc)):
+        except (urllib.error.HTTPError, ReviewRoomShut) as exc:
+            shut = isinstance(exc, ReviewRoomShut)
+            upgraded = not shut and not room_refused_sender(exc) and _review_room_upgraded(exc)
+            if not (shut or upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if not upgraded and not may_not_write(exc) and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and (shut or not may_not_write(exc)) and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
-                              f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
+                              f"({'read' if shut else 'send'} {refused}/{ROOM_REFUSAL_ATTEMPTS})")
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
             verdict = _reroute_refused_review(artifact, verdict, refused, upgraded)
             if verdict is None:
@@ -11118,6 +11145,14 @@ class OwnerDmFacts(NamedTuple):
     detail: str = ""  # why what was not read was not, with no id in it
 
 
+def _dm_members(room: str, agent: str, owner: str, timeout: float = 10) -> "tuple[str, str]":
+    """(whether only `agent` and `owner` are in `room`, why its list is not whole or ""), from one read. Someone
+    else who is shown counts even in an answer that is otherwise unusable."""
+    ids, why, says = _room_seen(room, timeout)
+    return (ROOM_ELSE if ids - {agent, owner} else NOT_READ if not says else ROOM_UNCLEAR if why
+            else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING), why
+
+
 def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = False) -> OwnerDmFacts:
     """Whether `owner` (with none, whoever is registered) is the registered owner of `agent`, and whether only
     the two are in `room`: each read once, for this send. A name or a member that was read counts even in an
@@ -11136,10 +11171,8 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
         return OwnerDmFacts(OWNER_OTHER, NOT_READ)
     if not room or not named and (owner_first or not owner):
         return OwnerDmFacts(OWNER_SAME if named else NOT_READ, NOT_READ, "; ".join(detail))
-    ids, why, says = _room_seen(room, OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    members, why = _dm_members(room, agent, owner, OWNER_DM_SEND_CHECK_TIMEOUT_S)
     detail += [why] if why else []
-    members = (ROOM_ELSE if ids - {agent, owner} else NOT_READ if not says else ROOM_UNCLEAR if why
-               else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING)
     return OwnerDmFacts(OWNER_SAME if named else NOT_READ, members, "; ".join(detail))
 
 

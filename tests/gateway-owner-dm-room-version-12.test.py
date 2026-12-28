@@ -8,7 +8,9 @@ For each kind of id:
   b) after a restart the DM is read back from disk; a note waits until the gateway can be asked who is in
      it, then goes there
   c) a third member, or a member list that cannot be read, holds both
-  d) a private review goes to the DM; a new review room of that kind is taken and remembered
+  d) a private review goes to the DM; a new review room of that kind is taken and remembered. Once anyone else
+     is shown in the DM, even in part of a list, it goes to a new room; while nobody can say who is in the DM it
+     waits, also when it was tried before
   e) a record saved for another agent or another gateway names no DM
   f) a saved DM without its private mark is not used
 An id without a server is never believed for its shape: a remembered review room of that kind also needs
@@ -20,9 +22,11 @@ Run: python3 tests/gateway-owner-dm-room-version-12.test.py
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -41,11 +45,22 @@ V12_NEW = "!Synth3tic_v12-Another0123456789abcdefABCDEF"
 ELSE = "@else:example.org"
 
 
+def refused(words):
+    err = urllib.error.HTTPError("https://gw.invalid/v1/room", 403, "Forbidden", {}, None)
+    err.sparrow_body = io.BytesIO(json.dumps({"error": words}).encode())
+    return err
+
+
+def listing(*members):
+    return {"members": [{"user_id": m} for m in members]}
+
+
 class Gateway(base.Gateway):
     def __init__(self, room, created=base.CREATED):
         super().__init__(room)
         self.members[room] = [AGENT, OWNER]
         self.created, self.creates, self.down = created, 0, False
+        self.lists, self.reads, self.lose_next_answer = [], 0, False
 
     def req(self, method, path, payload=None, timeout=None, **kw):
         if self.down:
@@ -53,6 +68,16 @@ class Gateway(base.Gateway):
         if (payload or {}).get("op") == "create":
             self.creates += 1
             return {"ok": True, "room_id": self.created}
+        if (payload or {}).get("op") == "members":
+            self.reads += 1
+            if self.lists:  # the last one stands for every later read
+                answer = self.lists.pop(0) if len(self.lists) > 1 else self.lists[0]
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        if (payload or {}).get("op") == "message" and self.lose_next_answer:
+            self.lose_next_answer = False
+            raise TimeoutError("no answer")
         return super().req(method, path, payload, timeout, **kw)
 
 
@@ -125,6 +150,106 @@ class OwnerDmNamingItsServer(unittest.TestCase):
         self.assertEqual(mod._owner_review_dm(OWNER), created, "a new room once someone else is in the DM")
         self.assertEqual(mod._known_review_dm(OWNER), created, "which is remembered")
         self.assertEqual((mod._owner_review_dm(OWNER), gw.creates), (created, 1), "so no further room is made")
+
+    def review(self):
+        """A DM that is the remembered review room, and one pass over a result that is withheld for its owner."""
+        ws, gw, mod = self.start(self.room, self.created)
+        (ws / "tasks").mkdir()
+        (ws / "tasks" / "task-1.txt").write_text("id: task-1\nsource: ag2space\nchannel_id: !shared:example.org\n"
+                                                 "task: hello\naccess_tier: team\n")
+        body = "[channel: !elsewhere:example.org]\nrouted output\n"
+        mod._WITHHELD_DM_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        mod._cache_review_room(OWNER, self.room, {})
+
+        def scan():
+            gw.reads = 0
+            return mod._guarded_result_body("task-1", body)[0]
+
+        def record():
+            return json.loads(mod.team_result_guard.withheld_review_artifact(mod._STATE, "task-1", body).read_text())
+        return gw, mod, scan, record
+
+    def went_to(self, gw):
+        return list(dict.fromkeys(p["room_id"] for p in gw.posts))
+
+    def test_a_review_never_goes_where_anyone_else_is_shown(self):
+        whole, third = listing(AGENT, OWNER), listing(AGENT, OWNER, ELSE)
+        for name, lists in {
+                "a whole list": [third], "a list that says there is more": [{**third, "has_more": True}],
+                "a total above its rows": [{**third, "total": 4}],
+                "shown once, then no read works": [third, OSError("gateway unreachable")],
+                "shown once, then an error answer": [third, {"error": "not supported"}],
+                "shown once, then not": [third, whole]}.items():
+            with self.subTest(name):
+                gw, _mod, scan, _record = self.review()
+                gw.lists = lists
+                self.assertEqual(scan(), "[no-send]")
+                self.assertEqual((self.went_to(gw), gw.creates, gw.reads), ([self.created], 1, 1))
+
+    def test_a_review_waits_while_nobody_can_say_who_is_in_its_room(self):
+        whole, third = listing(AGENT, OWNER), listing(AGENT, OWNER, ELSE)
+        for name, unclear in {
+                "someone may be on the next page": {**whole, "next_batch": "p2"}, "a total above its rows": {**whole, "total": 3},
+                "no read works": OSError("gateway unreachable"), "an error answer": {"error": "not supported"}}.items():
+            for tried in (False, True):
+                for then, answer in (("only the two", whole), ("someone else", third)):
+                    with self.subTest(name, tried=tried, then=then):
+                        gw, mod, scan, record = self.review()
+                        if tried:
+                            gw.lose_next_answer = True
+                            self.assertIsNone(scan(), "premise: a send with no answer is tried again")
+                            self.assertIn("maybe_in_room", record())
+                        gw.lists = [unclear]
+                        for _ in range(3):
+                            self.assertIsNone(scan(), "the result is kept")
+                            self.assertEqual((gw.posts, gw.creates, gw.reads, record()["status"], mod._load_lost_replies()),
+                                             ([], 0, 1, "pending_dm", {}))
+                        gw.lists = [answer]
+                        self.assertEqual(scan(), "[no-send]")
+                        if then == "only the two":
+                            self.assertEqual((self.went_to(gw), gw.creates), ([self.room], 0))
+                        elif tried:  # it may stand in the old room, so no second one gets it
+                            self.assertEqual((gw.posts, gw.creates, record()["dm_unconfirmed"]), ([], 0, True))
+                        else:
+                            self.assertEqual((self.went_to(gw), gw.creates), ([self.created], 1))
+
+    def test_a_review_leaves_a_room_the_agent_is_no_longer_in(self):
+        """The room refuses the members read too: after its tries a new room, never a wait without end."""
+        for tried in (False, True):
+            with self.subTest(tried=tried):
+                gw, mod, scan, record = self.review()
+                if tried:
+                    gw.lose_next_answer = True
+                    self.assertIsNone(scan(), "premise: it may stand in the old room")
+                gw.lists = [refused("members read failed (HTTP 403)")]
+                clock = [1000.0]
+                with mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
+                    for _ in range(4):
+                        self.assertIsNone(scan())
+                        self.assertEqual((gw.posts, gw.creates), ([], 0))
+                        clock[0] += 60
+                    self.assertEqual(scan(), "[no-send]")
+                if tried:
+                    self.assertEqual((gw.posts, gw.creates, record()["dm_unconfirmed"]), ([], 0, True))
+                else:
+                    self.assertEqual((self.went_to(gw), gw.creates), ([self.created], 1))
+
+    def test_another_refusal_of_the_members_read_only_waits(self):
+        gw, mod, scan, _record = self.review()
+        clock = [1000.0]
+        for words in ("Invalid access token", "members read failed (HTTP 502)"):
+            gw.lists = [refused(words)]
+            with mock.patch.object(mod.time, "monotonic", lambda: clock[0]):
+                for _ in range(8):
+                    self.assertIsNone(scan())
+                    clock[0] += 60
+        self.assertEqual((gw.posts, gw.creates), ([], 0))
+
+    def test_a_review_room_whose_owner_has_not_joined_yet_is_still_used(self):
+        gw, _mod, scan, _record = self.review()
+        gw.lists = [listing(AGENT)]
+        self.assertEqual(scan(), "[no-send]")
+        self.assertEqual((self.went_to(gw), gw.creates), ([self.room], 0))
 
     def test_a_saved_dm_needs_its_private_mark(self):
         room = self.room
