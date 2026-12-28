@@ -13,8 +13,13 @@ is a commitment. Record it in the same turn, from the task that carried it:
 python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
   --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
   --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
-  [--summary "<one line the agents room may read>"]
+  --summary "<one line the agents room and the owner may read>"
 ```
+
+`--summary` is required when another agent holds the row: its reminders and overdue notices have no
+other words to show, and an overdue row without one is never put to the owner as a card; its holder's lead
+is asked to add one (`commitments.py summary <id> --summary "<one line>"`). Never put the ask's own
+words in it if they are private. A row you hold yourself may be recorded without one; it stays on this computer.
 
 It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to interpret:
 
@@ -50,27 +55,49 @@ python3 skills/commitments/scripts/commitments.py due
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
 commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
 `config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
-tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
-`COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
-no reminder went out; never in the pass that first reminded the holder. That question names the
-holder by its s.space display name, says what was promised (its `--summary`) and the deadline in the
-owner's local time, keeps the id in its context line, and offers three choices on a card, each
-described in plain words only: **Drop it**, **Keep waiting**, **Escalate** (below).
+and prints each due row. A row still open `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) after its
+deadline, or after its reminder when that came later, needs a proposal (next section). The owner is asked
+about it only then.
 
-With `COMMITMENTS_LEAD` set to an agent id (the owner's lead agent, for example
-`@your-lead.agent:s.space`; empty by default), an overdue row goes to that lead first: one
-mention in the room the reminder used, with the same plain text and the lead's choices (drop it,
-keep waiting, escalate, or take it over / reassign it), recorded as `lead_notified_at`. The owner is
-asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
-says when the lead was told. A row the lead escalated reaches the owner through the escalation
-instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
-above. A lead notice that surely was not sent sends the owner's question in the same pass (it says
-the lead could not be reached); one whose outcome is unknown counts as sent once its 15-minute claim
-closes, and the owner is asked a window later. When this agent is the lead, `due` prints the row for
-it to decide instead of mentioning it.
-Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
-mid-send is never repeated (closed as uncertain after 15 minutes and reported),
-files rows held while the room was unreachable, and prints each due row as
+### An overdue row: look first, then propose
+
+`due` prints such a row on every pass, until somebody acts, as a line starting `NEEDS A PROPOSAL`. That is
+what keeps it from being forgotten: no send, claim or lead has to work for it. With `COMMITMENTS_LEAD` set
+to an agent id (the owner's lead agent, for example `@your-lead.agent:s.space`; empty by default), that lead
+is also mentioned in the room the reminder used, again `COMMITMENTS_LEAD_WINDOW_MIN` (60) later and then
+after twice as long each time, a day at most. A holder that is the lead is not mentioned; the core looks.
+
+Whoever acts, the lead or the core, looks at the real state first:
+
+- **Done already, or no longer needed:** `done <id>` or `drop <id> --reason "<why>"`. The owner is not asked.
+- **It can be taken over or reassigned:** do that.
+- **Only the owner can decide:** propose what he should choose, and say what you found:
+
+```bash
+python3 skills/commitments/scripts/commitments.py propose <id> --option drop|wait|escalate \
+  --because "<one plain sentence with what you found>"      # --room-row <row> for a shared-table row
+```
+
+The next `due` asks the owner once (`scripts/ask-owner.py`), as a card with the proposed choice first and
+that sentence beside it. The sentence is for the owner: plain words, no ids, at most 200 characters. The
+card names the holder by its s.space display name, says what was promised (its `--summary`), and gives the
+deadline and the reminder in the owner's local time. Its choices are **Drop it**, **Keep waiting** and
+**Escalate** (below). No path asks without a proposal. A row that isn't past its deadline, has no summary,
+or was put to the owner already is refused.
+
+A lead on another computer can't run the command for this host's row. The mention gives it the exact words to
+reply with in the room, for example `<id>: drop, because <what was found>` or `<id>: done`. When you see such a
+reply, record it here with `propose` or `done`.
+
+A row the owner was asked about and left open (**Keep waiting**, or no answer yet) is never asked about again
+on its own. `due` keeps printing it, as `STILL OPEN` while its trigger has not fired and as a due row after
+that, so somebody looks whether it is done.
+
+### What `due` prints
+
+Each send is claimed first under the cache lock, so overlapping passes send once, and a pass that died
+mid-send is never repeated (closed as uncertain after 15 minutes and reported). `due` files rows held
+while the room was unreachable, and prints each due row as
 `id<TAB>holder<TAB>action`, followed by that reminder line. A due row you hold: check it has not
 already happened, do the action once, then
 
@@ -82,9 +109,10 @@ python3 skills/commitments/scripts/commitments.py list [--holder <agent id>] [--
 
 ### The owner's click on an overdue card
 
-The card's buttons carry no command or id, so the owner reads only plain words. A `chose` line from
-`pending_questions_reader.py clicks` for **Drop it**, **Keep waiting** or **Escalate** on that
-question maps to one command: pass the label and the question's context line (`Commitment <id>; …`
+The card's buttons carry no command or id, so the owner reads only plain words. The button of the proposed
+choice is **Approve**; the context line says which one that is. A `chose` line from
+`pending_questions_reader.py clicks` for **Approve**, **Drop it**, **Keep waiting** or **Escalate** on that
+question maps to one command: pass the label and the question's context line (the whole line, `Commitment <id>; …`
 or `Commitments table row <row>; …`), as the pending question's row holds it, then ack the click:
 
 ```bash
@@ -108,10 +136,10 @@ lead set, a holder that is the lead, or a lead that could not be reached, it pin
 instead, marked urgent, asking for a status reply or the named blocker. The card's Escalate button
 says which ("Ask <lead> to find a solution" or "Ping <holder> again now, marked urgent"). It records
 `escalated_at` and `escalated_to` with the send, under the row's claim lock; while it is in flight or
-sent, the lead report and the owner's overdue question are not sent. A second `escalate` sends
-nothing (exit 1). If the row is still open `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30)
-later, `due` asks the owner once more, saying the lead was asked to find a solution (or the holder
-did not answer) and it is still open (Drop it / Keep waiting).
+sent, the lead report and the owner's question are not sent. A second `escalate` sends nothing (exit 1). If the
+row is still open `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30) later, it needs a new proposal,
+**Drop it** or **Keep waiting**: the one from before the escalation was answered. Only with that does `due` ask
+the owner once more.
 
 ## Where the rows live
 
