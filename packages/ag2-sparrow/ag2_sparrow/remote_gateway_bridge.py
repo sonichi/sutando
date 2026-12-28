@@ -11963,6 +11963,7 @@ _FILE_REASONS = {
     "origin room unknown": "I don't know which chat it belongs to",
     "its upload could not be recorded first": "something went wrong on my computer",
     "task provenance unavailable": "something went wrong on my computer",
+    OWNER_DM_ONLY: "I couldn't confirm this chat is private to you",
 }
 
 
