@@ -23,8 +23,8 @@ import test_antigravity_account_card as agy_t
 import test_claude_code_quota_card as claude_t
 import test_claude_local_profile as bridge_t
 import test_codex_connector as codex_t
-from ag2_sparrow import claude_local_records, health_command, stop_report
-from ag2_sparrow.adapters.claude_code import inbox, launcher, session_stop
+from ag2_sparrow import claude_local_records, claude_signin_handoff, health_command, stop_report
+from ag2_sparrow.adapters.claude_code import account_card, inbox, launcher, session_stop
 
 NOW = 1_790_000_000.0
 
@@ -454,6 +454,15 @@ class Claude(claude_t.NoticeBase):
         kept = {p.name for p in Path(self.root, "state").iterdir()}
         self.assertLessEqual({session_stop.FILE, claude_local_records.ANSWERED_NAME}, kept)
         self.assertEqual(inbox.prepare_root(str(self.root)), "")
+
+    def test_the_connector_starts_again_after_and_during_an_account_sign_in(self):
+        self.assertEqual(inbox.prepare_root(str(self.root)), "")
+        waiting = account_card.AccountCard.sign_in_dir(mock.Mock(root=str(self.root)))
+        claude_signin_handoff.cancel(waiting)
+        self.assertTrue(Path(str(waiting) + ".lock").is_file(), "the lock stays behind")
+        self.assertEqual(inbox.prepare_root(str(self.root)), "", "after a sign-in")
+        waiting.mkdir()
+        self.assertEqual(inbox.prepare_root(str(self.root)), "", "while one waits, or left by a reboot")
 
     def test_a_failed_turn_never_turns_a_stop_healthy(self):
         self.look(limit("3pm"))
