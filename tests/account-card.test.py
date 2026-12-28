@@ -1564,7 +1564,8 @@ ACCT_A = {"accountUuid": "11111111-aaaa-4aaa-8aaa-111111111111", "emailAddress":
           "organizationUuid": "22222222-bbbb-4bbb-8bbb-222222222222", "organizationName": "Acme",
           "organizationRole": "admin"}
 ACCT_B = {"accountUuid": "33333333-cccc-4ccc-8ccc-333333333333", "emailAddress": "bob@work.io",
-          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444"}  # no organisation name: email alone
+          "organizationUuid": "44444444-dddd-4ddd-8ddd-444444444444",
+          "organizationName": "bob@work.io's Organization"}  # personal: email alone
 FAR = 4102444800000  # 2100: a saved sign-in no switch needs to check
 OAUTH_A = {"accessToken": SECRET_A, "refreshToken": SECRET_A + "-r", "expiresAt": FAR, "scopes": ["user:inference"]}
 OAUTH_B = {"accessToken": SECRET_B, "refreshToken": SECRET_B + "-r", "expiresAt": FAR + 1, "scopes": ["user:inference"]}
@@ -1799,6 +1800,17 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$c")
         self.assertEqual((out["status"], self.identity()["emailAddress"]), ("done", "alice@example.com"))
 
+    def test_a_switch_from_or_to_an_account_whose_organisation_is_not_known_is_confirmed_every_time(self):
+        with mock.patch.dict(ACCT_B):
+            del ACCT_B["organizationName"]
+            self.both_saved()
+            for n, use in enumerate((self.USE, "Use bob@work.io", self.USE, "Use bob@work.io")):
+                self.post()
+                rc, out = self.tap(use, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id=f"$u{n}")
+                self.assertEqual(out["status"], "asked", (n, out))
+                self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$y{n}")[1]["status"], "done")
+                self.assertEqual(acc.signins.signin_moves.pairs(self.ws), [], "the yes was for this switch only")
+
     def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
         self.both_saved()
         _, event = self.ask()
@@ -1886,7 +1898,8 @@ class SelfRunClaude(SelfRunBase):
         sg._write_index(self.ws, {**accounts, key: dict(accounts[key], account=account, label=sg.label_of(account))})
 
     def test_only_what_the_words_said_is_approved_and_a_name_learned_since_is_asked_again(self):
-        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net")
+        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net",
+                     organizationName="carol@example.net's Organization")
         carols = dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")
         new_org = functools.partial(self.rename, "alice@example.com", "Acme")
         old_org = functools.partial(self.sign_in, dict(ACCT_B, organizationName="Beta"), OAUTH_B)
@@ -1895,7 +1908,7 @@ class SelfRunClaude(SelfRunBase):
                 ("the new account's organisation", lambda: self.rename("alice@example.com", ""), new_org,
                  "its organization's admins may be able to read it", [self.PAIR]),
                 ("the organisation of the account left", None, old_org, "switches from",
-                 [self.PAIR, ("bob@work.io (Beta)", "alice@example.com", "Acme")]),
+                 [("bob@work.io (Beta)", "alice@example.com", "Acme")]),
                 ("the account left", None, other_start, "from carol@example.net",
                  [("carol@example.net", "alice@example.com", "Acme")])):
             with self.subTest(name):
@@ -2937,7 +2950,8 @@ class SelfRunClaudeRows(SelfRunBase):
         self.post()
         self.sign_in(ACCT_A, OAUTH_A)
         labels = [i["label"] for i in picks(self.card())]
-        self.assertEqual(labels[:2], ["bob@work.io #1", "bob@work.io #2"])
+        self.assertEqual(labels[:2], ["bob@work.io · bob@work.io's Organization #1",
+                                      "bob@work.io · bob@work.io's Organization #2"])
 
     def test_a_sign_in_the_endpoint_refused_is_offered_as_a_new_sign_in_not_a_switch(self):
         self.expire(self.ka)
