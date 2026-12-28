@@ -64,6 +64,8 @@ def _activity(task_ids, to_phase: str, reason: str) -> None:
 # Per process, keyed by store root: ids warned about while still failing, and
 # the (count, error, time) last published for health-check.
 _ARCHIVE_WARNED: Dict[str, set] = {}
+# Ids whose expiry failed on their last try, per store root: each failing spell is warned once.
+_EXPIRY_WARNED: Dict[str, set] = {}
 _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
 # The status is rewritten at least this often, so a reader can tell a stopped
 # writer (older than ARCHIVE_STATUS_STALE_S) from a steady state.
@@ -423,19 +425,33 @@ class HitlManager:
 
     def expire_overdue(self, now: float, records: Optional[List[HumanRequirement]] = None) -> List[str]:
         """Expire every requirement that is `overdue` at `now`; returns their ids. `records` is a
-        listing the caller already holds; each overdue one is still loaded again under the lock."""
+        listing the caller already holds; each overdue one is still loaded again under the lock.
+        One that cannot be judged or saved is skipped and warned once, so the others still go out."""
         out: List[str] = []
-        for seen in self.store.all() if records is None else records:
-            if not seen.overdue(now):
+        failed: Dict[str, BaseException] = {}
+        listed = self.store.all() if records is None else records
+        for seen in listed:
+            try:
+                if not seen.overdue(now):
+                    continue
+                with self.store.locked():
+                    req = self.store.load(seen.id)
+                    if req is None or not req.overdue(now):
+                        continue  # answered or closed since the scan
+                    req.transition(STATUS_EXPIRED)
+                    self.store.save(req)
+            except (OSError, TypeError) as e:
+                failed[seen.id] = e
                 continue
-            with self.store.locked():
-                req = self.store.load(seen.id)
-                if req is None or not req.overdue(now):
-                    continue  # answered or closed since the scan
-                req.transition(STATUS_EXPIRED)
-                self.store.save(req)
             _activity(req.blocked_task_ids, "RUNNING", STATUS_EXPIRED)
             out.append(req.id)
+        warned = _EXPIRY_WARNED.setdefault(str(self.store.root), set())
+        for req_id, err in failed.items():
+            if req_id not in warned:
+                logging.getLogger("hitl.store").warning("hitl: could not expire %s: %s", req_id, err)
+        # Only the ids this call looked at are settled: a lane sweeps its own cards of a shared store.
+        warned.difference_update(r.id for r in listed)
+        warned.update(failed)
         return out
 
     def _terminate(self, req_id: str, status: str) -> List[str]:

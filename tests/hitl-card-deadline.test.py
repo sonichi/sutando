@@ -3,6 +3,8 @@
 the projector's drive expires a card nobody answered by then, a later click is refused as expired,
 and the edit that tells the room stays owed until a send of it is accepted."""
 
+import json
+import logging
 import sys
 import tempfile
 import unittest
@@ -152,6 +154,43 @@ class Sweep(Store):
         count, owed = self.listings(DEADLINE)
         self.assertEqual((count, sorted(owed)), (1, sorted(r.id for r in reqs)), "the pass that expires them")
         self.assertEqual({self.status(r) for r in reqs}, {STATUS_EXPIRED})
+
+    def warnings_of(self, at):
+        with self.assertLogs("hitl.store", level="WARNING") as logs:
+            logging.getLogger("hitl.store").warning("marker")
+            owed = self.drive(at)
+        return [m for m in logs.output if "could not expire" in m], owed
+
+    def test_a_card_that_cannot_be_saved_is_skipped_and_the_others_still_expire(self):
+        bad, good = self.card("bad"), self.card("good")
+        self.drive(DEADLINE - 1)
+        store, save = self.manager.store, self.manager.store.save
+
+        def full(req, *a, **kw):
+            if req.id == bad.id:
+                raise OSError(28, "No space left on device")
+            return save(req, *a, **kw)
+        with patch.object(store, "save", side_effect=full):
+            said, owed = self.warnings_of(DEADLINE)
+            self.assertEqual((owed, self.status(good), self.status(bad)), ([good.id], STATUS_EXPIRED, STATUS_PENDING))
+            self.assertEqual((len(said), bad.id in said[0]), (1, True), said)
+            self.assertEqual(self.warnings_of(DEADLINE + 1), ([], []), "warned once while it keeps failing")
+        said, owed = self.warnings_of(DEADLINE + 2)
+        self.assertEqual((said, owed, self.status(bad)), ([], [bad.id], STATUS_EXPIRED), "saved once it can be")
+        with patch.object(store, "save", side_effect=full):
+            late = self.card("bad-again", expires_at=DEADLINE + 3)
+            bad = late
+            self.assertEqual(len(self.warnings_of(DEADLINE + 3)[0]), 1, "a later failure is warned again")
+
+    def test_a_stored_deadline_that_is_no_number_does_not_stop_the_other_cards(self):
+        bad, good = self.card("bad"), self.card("good")
+        path = next(p for p in self.manager.store.root.glob("hitl_*.json") if bad.id in p.name)
+        raw = json.loads(path.read_text())
+        raw["requirement"]["expires_at"] = "2027-01-15T12:00:00Z"
+        path.write_text(json.dumps(raw))
+        said, owed = self.warnings_of(DEADLINE)
+        self.assertEqual((len(said), self.status(good)), (1, STATUS_EXPIRED))
+        self.assertIn(good.id, owed)
 
     def test_a_card_answered_between_the_listing_and_the_lock_is_not_expired(self):
         req, store = self.card(), self.manager.store
