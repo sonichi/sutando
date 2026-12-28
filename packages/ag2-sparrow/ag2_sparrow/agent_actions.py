@@ -136,9 +136,11 @@ class Client:
             self._connect()
         return self._post(name, arguments)
 
-    def execute(self, action: str, arguments: dict, room_id: str, operation_id: str) -> dict:
-        """The Action's result, through the safe tool, else the confirmed one when it asks for that."""
-        call = {"action": action, "arguments": arguments, "room_id": room_id, "operation_id": operation_id}
+    def execute(self, action: str, arguments: dict, room_id: str, operation_id: str, revision: str = "") -> dict:
+        """The Action's result, through the safe tool, else the confirmed one when it asks for that. `revision`: the one
+        room.actions.describe gave; a server on which the Action reads otherwise answers CONFLICT and does nothing."""
+        call = {"action": action, "arguments": arguments, "room_id": room_id, "operation_id": operation_id,
+                **({"expected_action_revision": revision} if revision else {})}
         try:
             env = self.tool("room.action.execute_safe", call)
         except ActionError as e:

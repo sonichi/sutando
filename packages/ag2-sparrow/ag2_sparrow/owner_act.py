@@ -25,6 +25,8 @@ SWEEP_BUDGET_S = 45.0
 RUNNING = ("approved", "doing", "held")
 ENDS = ("done", "not_done", "unconfirmed", "changed_since")
 CONFLICT = ("CONFLICT", "conflict", "http_409")
+# A message's send may meet another version of the server, or its own first call still running. So often it is let go.
+CONFLICTS_MAX = 3
 
 YES = "My owner said yes"
 GONE = f"{YES}, but it is no longer there, so I haven't done anything."
@@ -35,6 +37,9 @@ CHANGED = "It changed after my owner said yes, so I haven't done it. I'm asking 
 CHANGED_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. I'm asking them again."
 CHANGED_END = "It changed after I asked my owner, so I haven't done it. Please ask them directly."
 CHANGED_END_UNSURE = f"{YES}. I can't confirm whether it was done, and it has changed since. Please ask them directly."
+OTHER_ACT = "What I would do has changed since my owner said yes, so I haven't done it. I'm asking them again."
+OTHER_WORDS = f"{YES}, but I can't match that to what the card showed, so I haven't done it. Ask again if you still need it."
+NOT_AS_WRITTEN = f"{YES}, but {owner_request.FORMATS}, so I haven't sent it. Please ask them directly."
 HELD = f"{YES}. It now waits for the platform's approval."
 REFUSED = f"{YES}, but the server didn't allow it, so it isn't done."
 NOT_HELD = {"declined": "The platform's approval was declined, so it isn't done.",
@@ -135,6 +140,8 @@ class _Pass:
             return record
         if owner_question.run_out(record):
             return owner_question._end(self.host, self.tid, {**record, "state": "unused"})
+        if not owner_request.as_shown(record):
+            return self._end("not_done", OTHER_WORDS)
         try:
             seen = self._look()
         except Gone as e:
@@ -143,7 +150,9 @@ class _Pass:
             return self._changed(None)
         if self._already_named(seen):
             return self._end("not_done", NAMED)
-        return self._do() if self._same(seen) else self._changed(seen)
+        if not self._same(seen):
+            return self._changed(seen)
+        return self._do() if self._same_act() else self._changed(seen, owner_request.AGAIN_ACT, OTHER_ACT)
 
     def _look(self) -> Seen:
         return owner_target.read(self.call, self.act, self.record["agent"], self.record["owner"], self.record["bound"])
@@ -151,12 +160,16 @@ class _Pass:
     def _same(self, seen: Seen) -> bool:
         return (seen.facts, seen.bound) == (self.record["facts"], self.record["bound"])
 
+    def _same_act(self) -> bool:
+        """Whether this version does on a yes what the one that wrote the card did."""
+        return self.record.get("acts") == owner_request.ACTS
+
     def _already_named(self, seen: Seen) -> bool:
         return self.act["do"] == "rename" and seen.bound["title"] == self.act["new_name"]
 
     def _after_stop(self, who: dict) -> dict:
         first = self.record["first"]
-        if 0 <= time.time() - first["local"] < SETTLE_S:
+        if 0 <= time.time() - max(first["local"], self.record.get("conflict_at", 0.0)) < SETTLE_S:
             return self.record
         if (known := self._known()) is not None:
             return self._as_known(known)
@@ -169,9 +182,9 @@ class _Pass:
             raise
         if seen is True:
             return self._done()
-        if too_late or seen is Gone or not self._stands(who):
+        if too_late or seen is Gone or not self._stands(who) or not owner_request.as_shown(self.record):
             return self._end("unconfirmed", UNSURE)
-        if seen is None or not self._same(seen):
+        if seen is None or not self._same(seen) or not self._same_act():
             return self._changed(seen)
         return self._do()
 
@@ -234,29 +247,38 @@ class _Pass:
                 and time.time() - record["answered_at"] < owner_question.EXPIRES_S)
 
     def _do(self) -> dict:
-        """The one place that calls. After a stop only `_after_stop` leads here, once it saw that nothing was done."""
+        """The one place that calls. After a stop only `_after_stop` leads here, once it saw that nothing was done. The yes
+        may be days old: whether a message still goes out as the card showed it is asked right before each call."""
+        sends = self.act["do"] == "send"
+        revision = owner_target.sends_as_written(self.call, self.record["bound"]["room"]) if sends else ""
+        if sends and not revision:
+            return self._end("unconfirmed", UNSURE) if self.stopped else self._end("not_done", NOT_AS_WRITTEN)
         if not self.stopped:
-            arguments = {"body": self.act["text"]} if self.act["do"] == "send" else {
+            arguments = {"body": self.act["text"], "plain": True} if sends else {
                 "kind": self.act["page"], **({"title": self.act["new_name"]} if self.act["do"] == "rename" else {})}
             self._write(state="doing", first={
                 "operation_id": f"{self.record['operation_id']}-act", "arguments": arguments, "room": self.record["bound"]["room"],
                 "local": time.time(), "server": self.call.server_time})
         first = self.record["first"]
         try:
-            self.call.execute(ACTIONS[self.act["do"]], first["arguments"], first["room"], first["operation_id"])
+            self.call.execute(ACTIONS[self.act["do"]], first["arguments"], first["room"], first["operation_id"], revision)
         except agent_actions.ActionError as e:
             if e.code == agent_actions.HELD:
                 return self._now_held(e.details)
+            if e.code in CONFLICT and revision:
+                conflicts = self.record.get("conflicts", 0) + 1
+                self._write(conflicts=conflicts, conflict_at=time.time())
+                return self.record if conflicts < CONFLICTS_MAX else self._end("unconfirmed", UNSURE)
             if e.transient and (self.stopped or e.code not in CONFLICT):
                 raise
             return self._end("unconfirmed", UNSURE) if self.stopped else self._end("not_done", REFUSED)
-        if not self.stopped or self.act["do"] == "send":
+        if not self.stopped or sends:
             return self._done()
         # The server may repeat its first answer although somebody undid it since.
         return self._done() if self._carried_out() is True else self._end("unconfirmed", UNSURE)
 
-    def _changed(self, seen: "Seen | None") -> dict:
-        """What the card showed is no longer so. The next card is ready before the asker is told of one."""
+    def _changed(self, seen: "Seen | None", again: str = owner_request.AGAIN, line: str = CHANGED) -> dict:
+        """What the card showed, or what a yes does, is no longer so. The next card is ready before the asker is told of one."""
         record, now = self.record, time.time()
         if seen is not None and record.get("cards", 1) < owner_request.CARDS_MAX:
             if owner_request.equal_open(self.host, self.tid, record, seen):
@@ -264,8 +286,8 @@ class _Pass:
             fresh = {k: record[k] for k in ("act", "asker", "message", "by", "asked_in", "sender_key", "room", "agent", "owner") if k in record}
             fresh.update(state="sending", card=owner_question.NEVER_SENT, operation_id=f"{record['operation_id']}-2", at=now,
                          cards=record.get("cards", 1) + 1, facts=seen.facts, bound=seen.bound,
-                         again=owner_request.AGAIN_UNSURE if self.stopped else owner_request.AGAIN,
-                         say=["changed", CHANGED_UNSURE if self.stopped else CHANGED])
+                         again=owner_request.AGAIN_UNSURE if self.stopped else again,
+                         say=["changed", CHANGED_UNSURE if self.stopped else line])
             try:
                 self.record = {**fresh, **owner_request.words(fresh, seen.facts, now)}
             except owner_question.NotAsked:
