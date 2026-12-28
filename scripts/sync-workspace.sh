@@ -301,6 +301,7 @@ die() {
 # (sutando-workspace.test.sh Test 23, Codex P1.3 reproducer). Not for
 # production use.
 _host() {
+    if [ -n "${_HOST_ONCE:-}" ]; then printf '%s\n' "$_HOST_ONCE"; return; fi
     # The configured label FIRST, through the one helper that reads
     # sutando.config*.json — a pin placed where the config lives is invisible to
     # a reader that only consults the process environment, and this one names
@@ -352,6 +353,9 @@ _host() {
         hostname | sed 's/\..*//'
     fi
 }
+# The label cannot change during one run, and each lookup starts a shell and a Python.
+_HOST_ONCE=""
+_HOST_ONCE="$(_host)" || _HOST_ONCE=""
 
 # Workspace identity (used for `host/<host>/<wsId>` branch name).
 # Persisted at <workspace>/.sutando-vault/ws-id — 6-char lowercase hex,
@@ -1036,6 +1040,7 @@ _push_host_branch() {
 }
 
 # Failed pushes went unnoticed for weeks when only stderr knew; count them and tell the owner.
+# $2 = what the alert says instead, for a refusal that a retry does not clear.
 _record_push_result() {
     local _f _n=0 _limit="${SUTANDO_SYNC_PUSH_FAIL_ALERT:-3}" _msg
     case "$_limit" in ''|*[!0-9]*|0)
@@ -1049,6 +1054,7 @@ _record_push_result() {
     echo "$_n" > "$_f"
     [ "$_n" -eq "$_limit" ] || return 0
     _msg="Workspace backup has failed to push $_n times in a row, so nothing new reaches your vault. Details: $LOG. Retry: bash $REPO_DIR/scripts/sync-workspace.sh --push-only"
+    [ -z "${2:-}" ] || _msg="$2"
     log "_record_push_result: alerting owner after $_n consecutive push failures"
     _alert_owner "$_msg" || true
     return 0
@@ -1064,7 +1070,7 @@ _alert_owner() {
     _ts=$(( $(date +%s) * 1000 + ALERT_SEQ ))
     while [ -e "$WORKSPACE_DIR/results/proactive-$_ts.txt" ]; do _ts=$((_ts + 1)); done
     printf '%s\n' "$1" | python3 "$REPO_DIR/src/result_publish.py" \
-        "$WORKSPACE_DIR/results/proactive-$_ts.txt" >/dev/null 2>&1 || _rc=$?
+        "$WORKSPACE_DIR/results/proactive-$_ts.txt" --machine-notice >/dev/null 2>&1 || _rc=$?
     [ "$_rc" -eq 0 ] || log "_alert_owner: could not queue the owner alert"
     bash "$REPO_DIR/src/macos-notify.sh" "$1" "Sutando sync" >/dev/null 2>&1 || true
     return "$_rc"
@@ -2229,6 +2235,7 @@ _push_only_impl() {
         return 1
     fi
     if ! _refuse_foreign_host_deletions; then
+        _record_push_result fail
         return 1
     fi
     if git diff --cached --quiet; then
@@ -2313,6 +2320,7 @@ _push_only_impl() {
         log "_push_only_impl: ABORT — would delete $deleted files (>$max_delete tripwire)"
         echo "sync-workspace: refusing push — would delete $deleted files (>SUTANDO_SYNC_MAX_DELETE=$max_delete). Set SUTANDO_FORCE_SYNC=1 to override." >&2
         git reset -q
+        _record_push_result fail "Workspace backup has stopped: $deleted backed-up files are gone from this workspace, more than the limit of $max_delete, so nothing new reaches your vault. The vault still has them. First look at which ones: git -C $(printf '%q' "$WORKSPACE_DIR") ls-files --deleted. Only if they are all meant to be gone, run this once: SUTANDO_FORCE_SYNC=1 bash $(printf '%q' "$REPO_DIR/scripts/sync-workspace.sh") --push-only"
         return 1
     fi
 

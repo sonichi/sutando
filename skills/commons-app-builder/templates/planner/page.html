@@ -115,10 +115,18 @@
 
   const save = async (call) => {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
     for (;;) {
-      const r = await call();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      const r = await (opt ? call(opt) : call());
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   };
@@ -136,6 +144,10 @@
   // Pending writes live here, not on the elements: a redraw must not re-enable a control whose
   // write is still in flight.
   let busy = false;
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm the item was saved. Reload to check.";
 
   const paint = () => {
     if (!snapshot) return;
@@ -180,6 +192,7 @@
     const ul = $('unscheduled');
     ul.textContent = '';
     if (loose.length) ul.appendChild(itemList(loose, true));
+    if (unsure) show('bad', UNSURE);
   };
 
   const itemList = (rows, flat) => {
@@ -212,7 +225,7 @@
         const want = done ? (stateOpts[0] && stateOpts[0].name) || 'Planned' : 'Done';
         let r = { ok: false, reason: '' };
         try {
-          r = await save(() => db.write(id, row.id, 'State', want));
+          r = await save((...opt) => db.write(id, row.id, 'State', want, ...opt));
         } catch (e) {
           r = { ok: false, reason: e.message || 'The change was refused.' };
         } finally {
@@ -231,6 +244,7 @@
   const render = (snap) => {
     // Clear the snapshot on removal, or week navigation would redraw the deleted rows.
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('week').textContent = ''; $('unscheduled').textContent = ''; $('unscheduledTitle').hidden = true; $('sub').textContent = ''; show('bad', 'The Planner database was removed from this room.'); $('add').disabled = true; return; }
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const slot = snap.props.find((p) => p.name === 'Slot');
@@ -249,7 +263,7 @@
     sel.value = slotOpts.some((o) => o.name === want)
       ? want
       : (slotOpts[0] ? slotOpts[0].name : '');
-    $('add').disabled = !titleProp || busy;
+    $('add').disabled = !titleProp || busy || unsure;
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
     paint();
   };
@@ -257,13 +271,44 @@
   db.onChange(id, render);
   try { render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
+    return new Promise((done) => {
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
+  }
+
   $('prev').onclick = () => setStart(addDays(start, -7));
   $('next').onclick = () => setStart(addDays(start, 7));
   $('thisWeek').onclick = () => setStart(new Date(nowMs()));
   window.addEventListener('hashchange', () => { start = weekStart(); paint(); });
 
   $('add').onclick = async () => {
-    if (busy) return;                                  // one item in flight at a time
+    if (busy || unsure) return;                        // one item in flight at a time
     const text = $('title').value.trim();
     if (!text || !titleProp) return;
     const values = {};
@@ -271,11 +316,20 @@
     if ($('day').value) values.Day = $('day').value;
     if ($('slot').value) values.Slot = $('slot').value;
     if (stateOpts.length) values.State = stateOpts[0].name;
+    const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
-      r = await save(() => db.createRow(id, values));
+      r = await save((...opt) => db.createRow(id, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(before, (x) => x.cells[titleProp] === text && (x.cells.Day || '') === (values.Day || ''),
+          () => { if ($('title').value.trim() === text) $('title').value = ''; });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      // Cleared before Add comes back, and only if the reader has not typed something new.
+      if (r.ok && $('title').value.trim() === text) $('title').value = '';
     } catch (e) {
       r = { ok: false, reason: e.message || 'The item was not saved.' };
     } finally {
@@ -283,9 +337,7 @@
       // No snapshot means the database is gone: leave Add disabled, as the removal left it.
       if (snapshot) render(snapshot);
     }
-    if (!r.ok) { show('bad', r.reason || 'The item was not saved.'); return; }
-    // Clear only if the reader has not typed something new during the retry.
-    if ($('title').value.trim() === text) $('title').value = '';
+    if (!r.ok && !unsure) show('bad', r.reason || 'The item was not saved.');
   };
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();

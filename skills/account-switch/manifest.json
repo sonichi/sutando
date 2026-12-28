@@ -8,6 +8,7 @@
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   },
+  "known_accounts": "scripts/known_accounts.py",
   "config": {
     "ACCOUNT_SWITCH_AUTO_ON_LIMIT": "on",
     "ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN": "10",

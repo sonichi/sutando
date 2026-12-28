@@ -941,7 +941,7 @@ def _guard_result_by_tier(task_id: str, body: str) -> str:
     passed through.
     """
     try:
-        from policy.egress.result import guard_result_for_tier, resolve_access_tier
+        from policy.egress.result import guard_result_for_tier, request_words, resolve_access_tier
         from local_task_protocol import find_archived_task
         task_file = _safe_path(TASK_DIR, task_id)
         if not (task_file and task_file.exists()):
@@ -956,7 +956,7 @@ def _guard_result_by_tier(task_id: str, body: str) -> str:
             tier = resolve_access_tier(task_file)
         if tier == "owner":
             return body
-        safe, _reason = guard_result_for_tier(body, tier, REPO_DIR)
+        safe, _reason = guard_result_for_tier(body, tier, REPO_DIR, asked=request_words(TASK_DIR, task_id))
         return safe
     except Exception:
         return "[result withheld: could not verify it is free of secrets]"

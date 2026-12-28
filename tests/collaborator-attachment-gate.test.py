@@ -138,7 +138,9 @@ class BridgeWiring(unittest.TestCase):
         import re
         _m = re.search(r"def channel_allows_collaborator_attachments.*?(?=\ndef )", src, re.S)
         _pad = "\n" * src[:_m.start()].count("\n")
-        ns = {}
+        # The bridge delegates to the shared policy owner both bridges read.
+        self.assertIn("return collaborator_attachments_allowed(access_data, channel_id)", _m.group(0))
+        ns = {"collaborator_attachments_allowed": guard.collaborator_attachments_allowed}
         exec(compile(_pad + _m.group(0), "src/discord-bridge.py", "exec"), ns)
         fn = ns["channel_allows_collaborator_attachments"]
         self.assertFalse(fn({}, "123"))

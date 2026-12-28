@@ -37,7 +37,7 @@ out="$(env HOME="$TMP/home" PATH="$TMP/bin:$PATH" TEST_CORE_CONFIG_DIR="$CFG" CL
 check $? "installer renders the plist for a checkout-missing-skill install"
 
 # 2. The plist persists the resolved CLAUDE_CONFIG_DIR.
-grep -A1 "<key>CLAUDE_CONFIG_DIR</key>" "$PLIST" | grep -q "<string>$CFG</string>"
+grep -q "<string>$CFG</string>" <<<"$(grep -A1 "<key>CLAUDE_CONFIG_DIR</key>" "$PLIST")"
 check $? "plist persists the install-time CLAUDE_CONFIG_DIR"
 
 # 3. env -i plus ONLY the plist's EnvironmentVariables — the launchd environment.

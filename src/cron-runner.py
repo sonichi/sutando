@@ -665,10 +665,34 @@ def emit_task(name: str, entry: dict) -> Path:
              if p.name[len(prefix):-4].isdigit()),
             key=lambda p: int(p.name[len(prefix):-4]),
         )
-        if pending:
-            print(f"cron-runner: coalesced {name!r} into outstanding {pending[0].stem}", file=sys.stderr)
-            return pending[0]
+        for task_file in pending:
+            if _retired_if_answered(task_file):
+                continue
+            print(f"cron-runner: coalesced {name!r} into outstanding {task_file.stem}", file=sys.stderr)
+            return task_file
         return _emit_new_task(name, entry)
+
+
+def _retired_if_answered(task_file: Path) -> bool:
+    """True when `task_file` already has an answer and has left the live queue.
+
+    A publisher that stops between archiving the answer and moving the task leaves an answered task
+    in tasks/; coalescing into it would swallow every later fire. Fails open to "still outstanding"."""
+    workspace = TASKS_DIR.parent
+    try:
+        import task_archive
+        import task_disposition
+        if task_disposition.task_disposition(workspace, task_file.stem) != task_disposition.ANSWERED:
+            return False
+        log = lambda m: print(f"cron-runner: {m.strip()}", file=sys.stderr)  # noqa: E731
+        if not task_archive.archive_file(task_file, "tasks", task_file.stem, tasks_dir=TASKS_DIR / "archive",
+                                         results_dir=workspace / "results" / "archive", log=log):
+            return False
+    except Exception as exc:  # noqa: BLE001 — a failed check must never cost the fire
+        print(f"cron-runner: could not check {task_file.stem} for an answer: {exc}", file=sys.stderr)
+        return False
+    print(f"cron-runner: retired {task_file.stem}, already answered", file=sys.stderr)
+    return True
 
 
 def _emit_new_task(name: str, entry: dict) -> Path:

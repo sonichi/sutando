@@ -258,14 +258,14 @@ def test_an_ack_on_a_dropped_connection_is_retried_once_with_the_same_lease():
         m = _load(pathlib.Path(d))
         real_sleep = m.time.sleep
         try:
-            for err in (http.client.RemoteDisconnected("Remote end closed connection without response"),
-                        http.client.IncompleteRead(b"", 29),
-                        ConnectionResetError(54, "Connection reset by peer"),
-                        urllib.error.URLError(ConnectionResetError(54, "reset"))):
+            for n, err in enumerate((http.client.RemoteDisconnected("Remote end closed connection without response"),
+                                     http.client.IncompleteRead(b"", 29),
+                                     ConnectionResetError(54, "Connection reset by peer"),
+                                     urllib.error.URLError(ConnectionResetError(54, "reset")))):
                 bodies = _dropped_then(m, [err, {"ok": True}])
-                assert m._post_task_ack("task-1", True, "lease-a") is True, err
+                assert m._post_task_ack("task-1", True, f"lease-{n}") is True, err
                 sent = [b for b in bodies if isinstance(b, dict)]
-                assert sent == [{"id": "task-1", "lease_id": "lease-a", "durable": True}] * 2, sent
+                assert sent == [{"id": "task-1", "lease_id": f"lease-{n}", "durable": True}] * 2, sent
                 assert [b for b in bodies if isinstance(b, tuple)] == [("slept", m.ACK_DROP_RETRY_S)]
                 assert 0 < m.ACK_DROP_RETRY_S <= 2
         finally:
@@ -633,6 +633,116 @@ def test_an_ack_being_posted_is_never_posted_again_by_another_thread():
         print("PASS test_an_ack_being_posted_is_never_posted_again_by_another_thread")
 
 
+def test_a_batch_and_the_ledger_retry_ack_each_serve_once():
+    """The outbound worker walks the ledger it read during the round's first ack, in another order
+    than the round. Whoever comes second to a serve finds it acked and posts nothing."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        batch = [{**_served(f"task-{n}"), "lease_id": f"L-{n}"} for n in "hbfdgace"]
+        posts, inflight, holding, go = [], set(), threading.Event(), threading.Event()
+        worker = threading.Thread(target=lambda: m._retry_pending_acks(inflight))
+
+        def req(method, path, body=None, **k):
+            posts.append((body["id"], body["lease_id"]))
+            if threading.current_thread() is worker:
+                holding.set()
+                assert go.wait(5)       # its list is read; the round acks the others meanwhile
+            elif not holding.is_set():
+                worker.start()
+                assert holding.wait(5)
+            return {"ok": True}
+
+        m._req = req
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, inflight, [], fates, [])
+        go.set()
+        worker.join(5)
+        assert sorted(posts) == sorted((t["id"], t["lease_id"]) for t in batch), posts
+        assert m._load_pending_acks() == {} and m._load_pending_leases() == {}
+        # The next serve of the same task is another one, and is acked.
+        assert m._post_task_ack("task-a", True, "L-a2") is True and posts[-1] == ("task-a", "L-a2")
+        assert m._post_task_ack("task-a", True, "L-a2") is True and len(posts) == len(batch) + 1
+        print("PASS test_a_batch_and_the_ledger_retry_ack_each_serve_once")
+
+
+def test_a_failed_ack_and_one_without_a_lease_are_posted_again():
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        away = urllib.error.HTTPError("https://gw/relay", 503, "unavailable", {}, io.BytesIO(b""))
+        answers, posts = [_http404_not_leased(), away, {"ok": True}, {"ok": True}, {"ok": True}], []
+
+        def req(method, path, body=None, **k):
+            posts.append(body.get("lease_id"))
+            got = answers.pop(0)
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        m._req = req
+        assert m._record_pending_acks([("task-a", True, "L1")])
+        assert m._post_task_ack("task-a", True, "L1") is False
+        assert m._record_pending_acks([("task-a", True, "L1")])
+        assert m._post_task_ack("task-a", True, "L1") is False and m._load_pending_acks() == {"task-a": True}
+        m._retry_pending_acks({"task-a"})       # the 503 left it to the ledger retry, under the same lease
+        assert m._load_pending_acks() == {}
+        assert m._post_task_ack("task-a", True) is True and m._post_task_ack("task-a", True) is True
+        assert posts == ["L1", "L1", "L1", None, None], posts
+        print("PASS test_a_failed_ack_and_one_without_a_lease_are_posted_again")
+
+
+def test_a_round_that_meets_the_ledger_retry_on_a_task_says_so():
+    """The other thread posts that task's ack at the moment: it is not lost, and not served again."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        logs, posts, holding, go = [], [], threading.Event(), threading.Event()
+        batch = [{**_served(f"task-{n}"), "lease_id": f"L-{n}"} for n in "ab"]
+
+        def req(method, path, body=None, **k):
+            posts.append(body["id"])
+            if threading.current_thread() is worker:
+                holding.set()
+                assert go.wait(5)
+            return {"ok": True}
+
+        m._req, m._log = req, logs.append
+        worker = threading.Thread(target=m._post_task_ack, args=("task-a", True, "L-a"))
+        worker.start()
+        assert holding.wait(5)
+        fates = {m._served_key(t): None for t in batch}
+        m._take_served_round(batch, set(), [], fates, [])
+        m._settle_round(fates)
+        go.set()
+        worker.join(5)
+        assert posts == ["task-a", "task-b"] and fates == {"task-a": "posting", "task-b": "acked"}, (posts, fates)
+        assert "served task-a: its ack is being posted by the pending-ack retry" in logs, logs
+        assert not [line for line in logs if "was not acked" in line], logs
+        assert m._load_pending_acks() == {}
+        print("PASS test_a_round_that_meets_the_ledger_retry_on_a_task_says_so")
+
+
+def test_the_ledger_retry_never_posts_a_leased_ack_without_its_lease():
+    """An ack retired between the reads of the ledger and of its leases looked like one that has none.
+    Without a lease the server counts an ack for whatever serve is live."""
+    import threading
+    with tempfile.TemporaryDirectory() as d:
+        m = _load(pathlib.Path(d))
+        bodies, real = _ack_bodies(m), m._load_pending_leases
+        assert m._record_pending_acks([("task-a", True, "L1")])
+
+        def leases():
+            other = threading.Thread(target=m._forget_pending_ack, args=("task-a", "L1"))
+            other.start()
+            other.join(0.3)
+            return real()
+
+        m._load_pending_leases = leases
+        m._retry_pending_acks({"task-a"})
+        assert [b.get("lease_id") for b in bodies] == ["L1"], bodies
+        print("PASS test_the_ledger_retry_never_posts_a_leased_ack_without_its_lease")
+
+
 if __name__ == "__main__":
     test_ack_success_no_backoff()
     test_ack_invalid_tid_never_hits_network()
@@ -661,4 +771,8 @@ if __name__ == "__main__":
     test_a_refused_ack_never_stops_an_intake_gated_task_being_written()
     test_intake_gated_tasks_are_all_written_before_their_acks()
     test_gated_acks_past_the_round_deadline_go_to_the_ledger()
+    test_a_batch_and_the_ledger_retry_ack_each_serve_once()
+    test_a_failed_ack_and_one_without_a_lease_are_posted_again()
+    test_the_ledger_retry_never_posts_a_leased_ack_without_its_lease()
+    test_a_round_that_meets_the_ledger_retry_on_a_task_says_so()
     print("ALL PASS test_ack_retry")

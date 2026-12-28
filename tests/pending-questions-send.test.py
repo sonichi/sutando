@@ -63,6 +63,12 @@ GATEWAY_DERIVED_PATHS = ("MEDIA_DIR", "TASKS_DIR", "RESULTS_DIR", "ARCHIVE_RESUL
                          "TOKEN_FILE")
 
 
+def _store_only(script):
+    """declared_script patched for the store field alone; other fields (the question gate) scan as shipped."""
+    real = skill_roots.declared_script
+    return lambda field, roots: script if field == "pending_questions_store" else real(field, roots)
+
+
 def assert_gateway_isolated(rgb, scratch):
     """Raise AssertionError unless every path the gateway module derived AT IMPORT lies
     inside `scratch` and its token/URL are the fakes. Read from the module object, so
@@ -114,7 +120,6 @@ import pending_questions_reader as reader
 import skill_roots
 from proactive_routing import proactive_destination
 from result_markers import parse_markers
-
 HOST = "test-host"
 
 
@@ -140,7 +145,7 @@ class _Workspace(unittest.TestCase):
         self._osascript(0)
         os.environ["SUTANDO_HOST_LABEL"] = HOST
         self.addCleanup(os.environ.pop, "SUTANDO_HOST_LABEL", None)
-        patcher = mock.patch.object(skill_roots, "declared_script", return_value=ADAPTER)
+        patcher = mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(ADAPTER))
         patcher.start()
         self.addCleanup(patcher.stop)
         # The macOS cases below are the owner's opt-in (notifications.macos); default is off.
@@ -693,7 +698,7 @@ class TestNoSkill(_Workspace):
 
     def setUp(self):
         super().setUp()
-        mock.patch.object(skill_roots, "declared_script", return_value=None).start()
+        mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)).start()
 
     def test_the_question_is_queued_to_the_dm_and_one_generic_record_is_kept(self):
         r = self._run("which draft?", "--context", "A or B", "--task-file", self._task(
@@ -751,6 +756,61 @@ class TestNoSkill(_Workspace):
             r = self._run("q?")
         self.assertIn("record: FAILED — OSError: disk full (NOT recorded anywhere", r.stdout)
         self.assertEqual(len(local_record.RecordDir(self.ws / "state" / "ask-owner").entries()), 1, "no half-written record")
+
+
+class TestActsOnAnswer(_Workspace):
+    """A decision card names who acts on its answer; only the asking agent itself may send it."""
+    CARD = ("Merge #12?", "--default", "merge it", "--option", "Hold=wait")
+    REMINDER = "if another agent will act on the answer, stop: that agent must ask"
+
+    def assert_nothing_written(self):
+        self.assertEqual(self._proactive(), [], "nothing queued to the owner")
+        self.assertEqual(self._records(), [], "no pending-question row or outbox entry")
+        self.assertEqual(list((self.ws / "state").rglob("*")), [], "no record of any kind")
+        self.assertFalse(self.calls.exists(), "no notification")
+
+    def assert_asked(self, r):
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [(q, _)] = self._records()
+        self.assertEqual(q.question, "Merge #12?")
+        [f] = self._proactive()
+        self.assertIn("Question: Merge #12?", self.calls.read_text())
+        return f
+
+    def test_a_card_the_asking_agent_acts_on_is_asked_as_before(self):
+        r = self._run(*self.CARD, "--acts-on-answer", "self")
+        self.assert_asked(r)
+        self.assertNotIn(self.REMINDER, r.stderr)
+
+    def test_a_card_without_the_flag_is_asked_as_before_with_a_reminder_on_stderr_only(self):
+        r = self._run(*self.CARD)
+        f = self.assert_asked(r)
+        self.assertEqual(len([ln for ln in r.stderr.splitlines() if self.REMINDER in ln]), 1)
+        self.assertNotIn(self.REMINDER, r.stdout)
+        self.assertNotIn("another agent", f.read_text(), "not in the card")
+        stored = [x for x in (self.ws / "state").rglob("*") if x.is_file()]
+        self.assertTrue(stored)
+        for x in stored:
+            self.assertNotIn("another agent", x.read_text(errors="replace"), f"not in the record {x.name}")
+
+    def test_a_card_another_agent_acts_on_is_refused_and_nothing_is_written(self):
+        r = self._run(*self.CARD, "--acts-on-answer", "agent-b")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertEqual(r.stderr.strip().count("\n"), 0, "one line")
+        self.assertIn("agent-b must send this card itself, in its own conversation with the owner", r.stderr)
+        self.assert_nothing_written()
+
+    def test_a_plain_question_that_names_another_agent_is_refused(self):
+        r = self._run("Approve pull requests without asking?", "--acts-on-answer", "agent-b")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assert_nothing_written()
+
+    def test_a_plain_question_needs_no_declaration_and_gets_no_reminder(self):
+        r = self._run("Which draft did you mean?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(self.REMINDER, r.stderr)
+        self.assertEqual(len(self._records()), 1)
+        self.assertEqual(len(self._proactive()), 1)
 
 
 if __name__ == "__main__":

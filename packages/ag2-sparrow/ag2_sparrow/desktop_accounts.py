@@ -173,6 +173,22 @@ def codex_saved(agent: str, codex_home: str, dirs=None) -> dict:
     return {}
 
 
+def every_saved(dirs=None) -> list:
+    """Every address the desktop saved on this computer, for whichever agent: Claude Code's, Codex's and agy's."""
+    out = []
+    for d in (app_data_dirs("", "", "") if dirs is None else dirs):
+        for path in sorted(Path(d).glob("accounts/claude-local/*/index.json")) + sorted(Path(d).glob("accounts/codex-local/*/*.json")):
+            text, _ = read_regular(str(path), CODEX_FILE_MAX, follow=False)
+            try:
+                data = json.loads(text) if text else None
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                out += data.values() if path.name == "index.json" else [data.get("label")]
+        out += agy_saved([d]).values()
+    return [found for found in map(address, out) if found]
+
+
 def _agy_seen(dirs=None):
     """The desktop's list of the Google accounts agy signed in with here, as read; None when no app has one."""
     for d in (app_data_dirs("", "", "") if dirs is None else dirs):

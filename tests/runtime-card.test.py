@@ -2083,5 +2083,402 @@ class SwitchEdges(Base):
         self.assertEqual((rc, out["outcome"]), (0, "done"))
 
 
+
+class SwitchUnderALimitHold(Base):
+    """A switch onto Claude Code under a provider-limit hold is the owner's "retry now": without the lift, the Claude
+    launcher's gate (exit 75) refuses every launch and the switch rolls back to Codex. The gate below is the real one
+    (core_limit_hold.decide)."""
+
+    def setUp(self):
+        super().setUp()
+        self.post()
+        self.tap("Switch the core to Claude Code")
+        argv = self.launch.calls[0][0]
+        self.attempt = argv[argv.index("--attempt") + 1]
+        import core_limit_hold as clh
+        self.clh = clh
+        self.record("codex", T0 - 600)
+        self.panes = ("codex",)
+        self.hold_file = self.ws / "state" / clh.HOLD_FILE
+        self.hold_file.write_text(json.dumps({
+            "status": "held", "kind": "usage-limit", "model": None, "source": "provider-record",
+            "reset_at": T0 + 20 * 3600, "evidence_at": T0 - 1800, "set_at": T0 - 1800, "until": T0 + 4 * 3600,
+            "strikes": 1, "account": None, "account_at": None, "started_at": T0 - 1800, "notice": "n.txt",
+            "notice_queued": True, "held_tasks": [], "present_at_hold": [],
+            "reason": "core paused: usage limit on opus, resets tomorrow"}))
+        self.fresh = ()             # a refusal newer than the hold's own evidence, seen by the gate
+        self.restart = self.gated
+
+    def gated(self, rt, handoff=""):
+        """graceful-restart, then the target's launcher; the Claude launcher passes the hold's gate first."""
+        if rt == "claude":
+            if handoff:
+                Path(handoff).write_text("grp-1-2 prep-ready\n")
+            model, account = self.clh.launch_identity(self.ws)
+            decision = self.clh.decide(self.ws, self.clock.t, evidence=self.fresh, launch_model=model,
+                                       launch_account=account)
+            if not decision.launch:
+                self.restarts.append(rt)
+                self.clock.t += 30
+                return self.clh.HOLD_EXIT
+        return Base.restart(self, rt, handoff)
+
+    def hold(self):
+        return json.loads(self.hold_file.read_text())
+
+    switch = Switch.switch
+    carded = Switch.carded
+
+    def test_the_switch_lifts_the_hold_as_retry_now_and_the_core_comes_up_on_claude(self):
+        rc, out = self.carded()
+        self.assertEqual(self.restarts, ["claude"], "no bounce back to Codex")
+        self.assertEqual((rc, out["outcome"]), (0, "done"), out["say"])
+        self.assertEqual((self.hold()["status"], self.hold()["cleared_by"]),
+                         ("cleared", f"runtime-switch:{self.attempt}"))
+        self.assertEqual(out["limit_hold"], "lifted")
+        self.assertTrue(out["say"].endswith("If its limit is still in force, it pauses again and I'll tell you."),
+                        out["say"])
+
+    def test_a_limit_still_in_force_at_the_gate_is_named_and_the_core_goes_back_to_codex(self):
+        self.fresh = (self.clh.Limit("usage-limit", T0 - 60, T0 + 20 * 3600, None, "cli-transcript"),)
+        rc, out = self.carded()
+        self.assertEqual(self.restarts, ["claude", "codex"])
+        self.assertEqual((rc, out["outcome"], out["reason"], out["fell_back"]), (1, "error", "limit-held", "codex"))
+        self.assertTrue(out["say"].startswith("Couldn't switch to Claude Code: Claude Code is still at its provider "
+                                              "limit (usage limit on its model, resets "), out["say"])
+        self.assertTrue(out["say"].endswith("I started Codex again, and the core is running on it."), out["say"])
+        self.assertEqual(self.hold()["status"], "held", "the gate's own hold stands")
+        self.assertNotIn("reinstated_at", self.hold(), "the newer hold is not replaced by the lifted one")
+        self.assertEqual(out["limit_hold"], "lifted")
+        self.assertLess(self.clock.t - T0, rtc.CONFIRM_TIMEOUT_S, "a refused launch is not waited on")
+
+    def test_a_restart_that_did_not_happen_puts_the_hold_back(self):
+        for code in rtc.NOT_RESTARTED:
+            with self.subTest(rc=code):
+                self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
+                    {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": self.clock.t}))
+                self.restart_rc, self.restart = code, Base.restart.__get__(self)
+                rc, out = self.switch()
+                self.assertEqual((rc, out["restart"]), (1, "not-restarted"))
+                self.assertEqual(self.hold()["status"], "held", "a retry that never ran leaves the pause in force")
+                self.assertEqual(out["limit_hold"], "put-back")
+
+    def test_a_claude_launch_that_fails_otherwise_rolls_back_and_puts_the_hold_back(self):
+        def restart(rt, handoff=""):
+            if rt == "claude":
+                self.restarts.append(rt)
+                self.clock.t += 30
+                return 1
+            return Base.restart(self, rt, handoff)
+        self.restart = restart
+        rc, out = self.carded()
+        self.assertEqual((self.restarts, out["fell_back"], out["limit_hold"]),
+                         (["claude", "codex"], "codex", "put-back"))
+        self.assertEqual(self.hold()["status"], "held")
+        self.assertIn("the restart did not finish cleanly (exit 1)", out["say"])
+
+    def test_an_error_after_the_lift_puts_the_hold_back_and_hands_the_launch_back(self):
+        # An error before the core is seen up puts the hold back, or the held inbox would launch by itself.
+        import core_held_inbox as chi
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        for where in ("rollback_point", "restart"):
+            with self.subTest(where):
+                self.rearm()
+                self.restart = boom if where == "restart" else self.gated
+                with contextlib.ExitStack() as stack:
+                    if where != "restart":
+                        stack.enter_context(mock.patch.object(rtc, where, boom))
+                    with self.assertRaises(RuntimeError):
+                        self.carded()
+                self.assertEqual(self.hold()["status"], "held", "the lifted hold is back in force")
+                self.assertNotIn("cleared_by", self.hold())
+                free = chi.reserve_launch(self.ws)
+                self.assertIsNotNone(free, "the inbox has its launch back")
+                free.close()
+
+    def test_a_failed_cleanup_step_after_the_core_came_up_still_releases_the_switch(self):
+        # Whatever fails in the cleanup after the core came up, this attempt's record is still released.
+        import core_held_inbox as chi
+        handoff, unlink = self.ws.joinpath(*rtc.HANDOFF_DIR), Path.unlink
+
+        def stand_down(*a, **k):
+            raise OSError("stand-down write failed")
+
+        def unlink_mark(path, missing_ok=False):
+            if path.parent == handoff:
+                raise PermissionError("handoff mark not removed")
+            return unlink(path, missing_ok=missing_ok)
+        for where, patch in (("stand-down", mock.patch.object(chi, "stand_down", stand_down)),
+                             ("mark", mock.patch.object(Path, "unlink", unlink_mark))):
+            with self.subTest(where):
+                self.rearm()
+                with patch, self.assertRaises(OSError):
+                    self.carded()
+                self.assertEqual((self.restarts[-1], self.hold()["status"]), ("claude", "cleared"), "it came up")
+                self.assertFalse(self.ws.joinpath(*rtc.RUNNING).exists(), "the switch-attempt record is released")
+                if where == "stand-down":
+                    self.assertEqual(list(handoff.glob(f"{self.attempt}-*")), [], "its handoff marks are removed")
+                free = chi.reserve_launch(self.ws)
+                self.assertIsNotNone(free, "the inbox has its launch back")
+                free.close()
+
+    def test_an_error_while_taking_over_the_launch_lets_it_go(self):
+        # An error right after the launch is reserved still closes its handle.
+        import core_held_inbox as chi
+        real, handles = chi.reserve_launch, []
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            handles.append(real(ws, wait_s, **kw))
+            return handles[-1]
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        for target, where in ((chi, "older_loop_watching"), (self.clh, "clear")):
+            with self.subTest(where):
+                self.rearm()
+                handles.clear()
+                with mock.patch.object(chi, "reserve_launch", reserve_launch), \
+                        mock.patch.object(target, where, boom), self.assertRaises(RuntimeError):
+                    self.carded()
+                self.assertTrue(handles and handles[0] is not None and handles[0].closed,
+                                "the reserved launch is closed")
+                self.assertEqual(self.hold()["status"], "held")
+
+    def test_the_held_inbox_launch_is_held_from_before_the_lift_until_the_switch_settles(self):
+        # An inbox left by an earlier refusal would launch Claude Code as soon as the hold lifts,
+        # killing the running core before this switch's drained restart.
+        import core_held_inbox as chi
+        seen, real = [], chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            seen.append((self.hold()["status"], list(self.restarts)))
+            return real(ws, wait_s, **kw)
+
+        def restart(rt, handoff=""):
+            seen.append(("restart", chi.reserve_launch is reserve_launch and real(self.ws) is None))
+            return self.gated(rt, handoff)
+        self.restart = restart
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            rc, out = self.carded()
+        self.assertEqual(seen, [("held", []), ("restart", True)], "held before the lift, still held in the restart")
+        self.assertEqual((rc, self.restarts, self.hold()["status"]), (0, ["claude"], "cleared"))
+        free = real(self.ws)
+        self.assertIsNotNone(free, "handed back once the switch settled")
+        free.close()
+
+    def test_an_inbox_that_does_not_hand_over_leaves_the_hold_and_restarts_nothing(self):
+        import core_held_inbox
+        with mock.patch.object(core_held_inbox, "reserve_launch", lambda ws, wait_s=0.0, **kw: None):
+            rc, out = self.carded()
+        self.assertEqual((rc, self.restarts, self.hold()["status"]), (1, [], "held"))
+        self.assertEqual((out["restart"], out["reason"], out["limit_hold"]), ("not-restarted", "limit-held", "held"))
+        self.assertTrue(out["say"].startswith("Couldn't switch to Claude Code: it is paused for a provider limit "
+                                              "(usage limit on its model, resets "), out["say"])
+        self.assertIn("The core is still on Codex.", out["say"])
+
+    def watcher(self, launched):
+        """What core_held_inbox.main does when started: one loop per inbox, else it exits."""
+        import core_held_inbox as chi
+        lock = chi.claim_inbox(self.ws)
+        if lock is None:
+            return None
+        self.addCleanup(lock.close)
+        return lock, chi.HeldInbox(self.ws, ROOT, now=self.clock, launch=lambda repo: launched.append(repo) or 0,
+                                   quota=mock.Mock(hit=lambda *a, **k: ""), intercept=lambda p: None,
+                                   log=lambda *a: None)
+
+    @staticmethod
+    def tick(loops):
+        states = []
+        for lock, box in [w for w in loops if w]:
+            if not lock.closed:
+                states.append(box.step())
+                if states[-1] in ("stood-down", "launched"):
+                    lock.close()
+        return states
+
+    def ticking(self, loops):
+        """The switch's sleeps pass time, and the watchers tick while it waits."""
+        def sleep(s, real=self.clock.sleep):
+            real(s)
+            self.tick(loops)
+        return sleep
+
+    def rearm(self, hold=None):
+        self.ws.joinpath(*rtc.RUNNING).write_text(json.dumps(
+            {"attempt": self.attempt, "runtime": "claude", "room": DM, "ts": self.clock.t}))
+        self.hold_file.write_text(json.dumps(hold or dict(self.hold(), status="held", until=self.clock.t + 3600)))
+        self.restarts.clear()
+
+    def test_a_hold_that_changes_while_the_switch_takes_over_is_not_lifted_in_its_name(self):
+        # The clear must be the hold the switch checked, judged by the launch identity it sees then.
+        checked = self.hold()
+        newer = dict(checked, set_at=T0 - 5, evidence_at=T0 - 5, started_at=T0 - 5, until=T0 + 2 * 3600)
+        released = dict(checked, status="cleared", released_at=T0 - 5, cleared_by="account-change")
+        cases = {"a newer pause": (newer, None), "released meanwhile": (released, None),
+                 "another account now": (None, (None, "acct-b"))}
+        for case, (replace, identity) in cases.items():
+            with self.subTest(case):
+                self.rearm(dict(checked, account="acct-a", until=self.clock.t + 3600))
+                seen, real = [], self.clh.binding_hold
+                ident = [(None, "acct-a")]
+
+                def binding_hold(ws, now=None, ident_arg=None, replace=replace, identity=identity):
+                    found = real(ws, now, ident_arg if ident_arg is not None else ident[0])
+                    if found and not seen:
+                        seen.append(found)
+                        if replace is not None:
+                            self.hold_file.write_text(json.dumps(dict(replace, account="acct-a")))
+                        if identity is not None:
+                            ident[0] = identity
+                    return found
+                with mock.patch.object(self.clh, "binding_hold", binding_hold), \
+                        mock.patch.object(self.clh, "launch_identity", lambda ws, config_dir=None: ident[0]):
+                    rc, out = self.switch()
+                after = self.hold()
+                self.assertNotEqual(after.get("cleared_by"), f"runtime-switch:{self.attempt}",
+                                    "nothing is lifted in the switch's name but the hold it checked")
+                self.assertNotIn("limit_hold", {k: v for k, v in out.items() if v == "lifted"})
+                if case == "a newer pause":
+                    self.assertEqual((rc, self.restarts, after["status"], after["set_at"]), (1, [], "held", T0 - 5))
+                    self.assertEqual((out["restart"], out["reason"], out["limit_hold"]),
+                                     ("not-restarted", "limit-held", "held"))
+                    self.assertIn("paused again for a provider limit", out["say"])
+                else:
+                    self.assertEqual((rc, self.restarts), (0, ["claude"]), out.get("say"))
+
+    def test_a_watcher_starting_during_the_switch_never_launches(self):
+        # Once the old watcher is gone, a new one (a launcher's refusal starts one) can take the
+        # inbox, see the hold lifted and launch beside this switch's restart.
+        import core_held_inbox as chi
+        real = getattr(chi, "reserve_launch", None)
+        for live_at_start, held in ((True, True), (False, True), (True, False)):
+            with self.subTest(live_at_start=live_at_start, control=not held):
+                self.rearm()
+                launched = []
+                loops = [self.watcher(launched)] if live_at_start else []
+                unheld = mock.patch.object(chi, "reserve_launch", lambda ws, wait_s=0.0, **kw: (
+                    real(ws, wait_s, **kw) if not wait_s else io.StringIO()))
+
+                def restart(rt, handoff="", loops=loops, launched=launched):
+                    if rt == "claude":
+                        loops.append(self.watcher(launched))
+                        self.tick(loops)
+                    return self.gated(rt, handoff)
+                self.restart = restart
+                with mock.patch.object(self.clock, "sleep", self.ticking(loops)), \
+                        (contextlib.nullcontext() if held else unheld):
+                    rc, out = self.switch()
+                self.tick(loops)
+                self.tick(loops)
+                self.assertEqual((rc, self.restarts, launched), (0, ["claude"], [] if held else [ROOT]),
+                                 out.get("say"))
+                self.assertFalse(any(w and not w[0].closed for w in loops), "the watchers end once the core is up")
+
+    def test_a_switch_that_does_not_come_up_leaves_the_held_watcher_serving_the_hold(self):
+        # A watcher handed over to this switch is never restarted, so the hold put back has none.
+        cases = {"not restarted": (5, ()),
+                 "refused again": (0, (self.clh.Limit("usage-limit", T0 - 60, T0 + 20 * 3600, None,
+                                                       "cli-transcript"),))}
+        for case, (code, fresh) in cases.items():
+            with self.subTest(case):
+                self.rearm()
+                self.restart_rc, self.fresh, self.restart = code, fresh, self.gated
+                launched = []
+                loops = [self.watcher(launched)]
+                with mock.patch.object(self.clock, "sleep", self.ticking(loops)):
+                    rc, out = self.switch()
+                self.assertEqual((rc, self.hold()["status"]), (1, "held"), out.get("say"))
+                import core_held_inbox as chi
+                self.assertTrue(chi.watching(self.ws), "a watcher still serves the paused core's inbox")
+                self.assertEqual(self.tick(loops), ["held"])
+                self.assertEqual(launched, [])
+                for lock, _box in loops:
+                    lock.close()
+
+    def test_a_failed_launch_with_no_runtime_to_go_back_to_puts_the_hold_back_for_the_watcher(self):
+        # With no previous runtime known there is no rollback; the hold still goes back, and the
+        # watcher is not told to stop when no core started.
+        import core_held_inbox as chi
+        self.panes = ()
+        self.ws.joinpath(*rtc.RECORD).unlink()
+
+        def restart(rt, handoff=""):
+            self.restarts.append(rt)
+            self.clock.t += 30
+            return 1
+        self.restart = restart
+        launched = []
+        loops = [self.watcher(launched)]
+        with mock.patch.object(self.clock, "sleep", self.ticking(loops)):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, out["outcome"]), (1, ["claude"], "error"), out.get("say"))
+        self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
+        self.assertTrue(chi.watching(self.ws), "the paused core's inbox is still served")
+        self.assertEqual((self.tick(loops), launched), (["held"], []))
+
+    def test_the_rollback_point_is_read_after_waiting_for_the_held_inbox(self):
+        # Another restart can bring Codex up while the switch waits for the inbox's launch, so the
+        # rollback point is read after that wait.
+        import core_held_inbox as chi
+        self.panes = ()
+        self.ws.joinpath(*rtc.RECORD).unlink()
+        real = chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.record("codex", self.clock.t)
+            self.panes = ("codex",)
+            return real(ws, wait_s, **kw)
+
+        def restart(rt, handoff=""):
+            if rt == "claude":
+                self.restarts.append(rt)
+                self.clock.t += 30
+                return 1
+            return Base.restart(self, rt, handoff)
+        self.restart = restart
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, out.get("fell_back")), (1, ["claude", "codex"], "codex"), out["say"])
+        self.assertEqual((self.hold()["status"], out["limit_hold"]), ("held", "put-back"))
+
+    def test_a_loop_from_before_an_update_is_never_launched_around(self):
+        # A loop started by an older revision never waits for the switch's launch reservation, so
+        # lifting the hold under it would launch beside the drained restart.
+        import core_held_inbox as chi
+        older, launched = chi._lock(self.ws), []
+        self.addCleanup(older.close)
+
+        def tick():
+            if self.clh.binding_hold(self.ws, self.clock.t) is None:
+                launched.append(self.clock.t)
+
+        def restart(rt, handoff=""):
+            tick()
+            return self.gated(rt, handoff)
+        self.restart = restart
+        with mock.patch.object(self.clock, "sleep", lambda s, real=self.clock.sleep: (real(s), tick())):
+            rc, out = self.switch()
+        self.assertEqual((rc, self.restarts, launched, self.hold()["status"]), (1, [], [], "held"))
+        self.assertEqual((out["restart"], out["reason"], out["limit_hold"]), ("not-restarted", "limit-held", "held"))
+
+    def test_a_hold_that_does_not_bind_the_launch_is_left_alone(self):
+        held = dict(self.hold(), account="acct-a")
+        self.hold_file.write_text(json.dumps(held))
+        with mock.patch.object(self.clh, "launch_identity", lambda ws, config_dir=None: (None, "acct-b")):
+            rc, out = self.carded()
+        self.assertEqual((rc, self.restarts), (0, ["claude"]))
+        self.assertEqual(self.hold()["status"], "released", "the launcher's own gate let it through")
+        self.assertNotIn("cleared_by", self.hold())
+        self.assertNotIn("limit_hold", out)
+
+    def test_a_switch_to_codex_lifts_nothing(self):
+        self.assertEqual(rtc.lift_limit_hold(self.ws, "codex", "runtime-switch:x", sleep=self.clock.sleep,
+                                             clock=self.clock), (None, None))
+        self.assertEqual(self.hold()["status"], "held")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

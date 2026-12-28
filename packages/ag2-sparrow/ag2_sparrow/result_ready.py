@@ -13,7 +13,7 @@ treats it as readiness delivers an empty message or a prefix and archives the
 task as done, which strands the real answer written moments later (#3956).
 
 A body is ready only when it is non-empty and holds still: unchanged across the
-read, and — when younger than `SETTLE_SEC` — unchanged across a short hold too.
+read. Young bodies without a matching atomic publication also need a short hold.
 
 A deliberately empty reply is expressed with the `[no-send]` marker, parsed by
 `result_markers`, not by writing an empty file.
@@ -37,7 +37,20 @@ _sleep = time.sleep  # bound here: a drain's loop may swap time.sleep for its ow
 
 
 def _shape(st: os.stat_result) -> tuple:
-    return (st.st_size, st.st_mtime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _published(path, identity):
+    try:
+        if __package__ == "delivery":
+            import result_commit
+        elif __package__ and __package__.endswith(".delivery"):
+            from .. import result_commit
+        else:
+            from . import result_commit
+        return result_commit.matches(path, identity)
+    except (OSError, ImportError, AttributeError, NotImplementedError):
+        return False
 
 
 class ResultIdentity(NamedTuple):
@@ -102,12 +115,14 @@ def read_ready_result_with_identity(path: str | Path) -> "ReadyResult | None":
             return None
         data, identity = identity_of(p)
         after = os.stat(p)
-        if _shape(after) != _shape(before) or (len(data), identity.mtime_ns) != _shape(after):
-            return None  # changed under the read: a prefix, not the body
+        if (_shape(after) != _shape(before) or
+                (identity.dev, identity.ino, len(data), identity.mtime_ns) != _shape(after)[:4]):
+            return None
         if time.time() - after.st_mtime < SETTLE_SEC:
-            _sleep(_HOLD_SEC)
+            if not _published(p, identity):
+                _sleep(_HOLD_SEC)
             if _shape(os.stat(p)) != _shape(after):
-                return None  # young and still growing
+                return None
     except OSError:
         return None                     # missing or unreadable: readable again on a later pass
     body = ready_body_of(data)

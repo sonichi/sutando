@@ -2,7 +2,6 @@
 + HandlerChain. Covers: owner-only resolution, reaction/reply/answer-command
 decision forms, terminal-state immutability, one-card-per-action, chain routing
 (decision events never become taskify material). Self-contained; exit 0/1."""
-import io
 import json
 import os
 import sys
@@ -328,19 +327,14 @@ def test_card_poster_posts_once():
     store, rec = _store_with_action(card_event_id=None)
     calls = []
 
-    def fake_open(req, timeout=None):
-        calls.append(json.loads(req.data.decode()))
-        return io.BytesIO(json.dumps({"event_id": "$newcard"}).encode())
+    def post(payload):
+        calls.append(payload)
+        return {"event_id": "$newcard"}
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = fake_open
-    try:
-        poster = ha.CardPoster(store, "https://gw", {"Authorization": "Bearer x"},
-                               "!room:hs", log=lambda *_: None, include_a2ui=True)
-        n1 = poster.sweep()
-        n2 = poster.sweep()
-    finally:
-        ha.urllib.request.urlopen = orig
+    poster = ha.CardPoster(store, post,
+                           "!room:hs", log=lambda *_: None, include_a2ui=True)
+    n1 = poster.sweep()
+    n2 = poster.sweep()
     check(n1 == 1 and n2 == 0, "poster: one card per action, never re-posted")
     check(calls[0]["op"] == "message" and calls[0]["room_id"] == "!room:hs"
           and "Ship v1" in calls[0]["body"],
@@ -359,30 +353,17 @@ def test_card_poster_posts_once():
     check(got["audit"][-1]["event"] == "card_posted", "poster: post is audited")
 
 
-def test_card_poster_default_omits_a2ui_and_sends_ua():
+def test_card_poster_default_omits_a2ui():
     # Deployed client shows an unclickable "Room App" for a2ui content and
-    # hides the fallback text — so the block is OPT-IN (default off), and the
-    # request must carry the gateway client UA (Cloudflare 403s urllib's
-    # default — review blocker).
+    # hides the fallback text — so the block is OPT-IN (default off).
     store, rec = _store_with_action(card_event_id=None)
     seen = {}
-
-    def fake_open(req, timeout=None):
-        seen["body"] = json.loads(req.data.decode())["body"]
-        seen["ua"] = req.headers.get("User-agent")
-        return io.BytesIO(json.dumps({"event_id": "$c"}).encode())
-
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = fake_open
-    try:
-        ha.CardPoster(store, "https://gw", {"Authorization": "Bearer x"},
-                      "!room:hs", log=lambda *_: None).sweep()
-    finally:
-        ha.urllib.request.urlopen = orig
+    ha.CardPoster(store, lambda payload: seen.update(payload) or {"event_id": "$c"},
+                  "!room:hs", log=lambda *_: None).sweep()
     check("```a2ui" not in seen["body"] and "Ship v1" in seen["body"],
           "poster default: plain text card, NO a2ui block (client can't render it yet)")
-    check(seen["ua"] == "sutando-gateway-client/1.0",
-          "poster: explicit gateway UA header present (review fix)")
+    check(seen["dedupe_key"] == f"human-action:{rec['action_id']}",
+          "poster: one key per action, so a repeat is recognised")
 
 
 def test_card_poster_never_resurrects_terminal_action():
@@ -392,20 +373,15 @@ def test_card_poster_never_resurrects_terminal_action():
     # record under the shared transition lock, and only while still pending.
     store, rec = _store_with_action(card_event_id=None)
 
-    def expire_during_post(req, timeout=None):
+    def expire_during_post(_payload):
         cur = json.loads(Path(store.dir, rec["action_id"] + ".json").read_text())
         cur["status"] = "expired"
         cur.setdefault("audit", []).append({"event": "expired"})
         Path(store.dir, rec["action_id"] + ".json").write_text(json.dumps(cur))
-        return io.BytesIO(json.dumps({"event_id": "$card-race"}).encode())
+        return {"event_id": "$card-race"}
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = expire_during_post
-    try:
-        n = ha.CardPoster(store, "https://gw", {}, "!room:hs",
-                          log=lambda *_: None).sweep()
-    finally:
-        ha.urllib.request.urlopen = orig
+    n = ha.CardPoster(store, expire_during_post, "!room:hs",
+                      log=lambda *_: None).sweep()
     got = json.loads(Path(store.dir, rec["action_id"] + ".json").read_text())
     check(n == 0 and got["status"] == "expired",
           "TERMINAL IMMUTABILITY — a mid-POST expiry is never overwritten back to pending")
@@ -416,17 +392,12 @@ def test_card_poster_never_resurrects_terminal_action():
 def test_card_poster_failure_retries():
     store, rec = _store_with_action(card_event_id=None)
 
-    def boom(req, timeout=None):
+    def boom(_payload):
         raise OSError("gateway down")
 
-    orig = ha.urllib.request.urlopen
-    ha.urllib.request.urlopen = boom
-    try:
-        poster = ha.CardPoster(store, "https://gw", {}, "!room:hs",
-                               log=lambda *_: None)
-        n = poster.sweep()
-    finally:
-        ha.urllib.request.urlopen = orig
+    poster = ha.CardPoster(store, boom, "!room:hs",
+                           log=lambda *_: None)
+    n = poster.sweep()
     got = json.loads(Path(store.dir, rec["action_id"] + ".json").read_text())
     check(n == 0 and not got.get("card_event_id"),
           "poster: failed post leaves the action card-less (retried next sweep)")
@@ -438,7 +409,7 @@ def test_card_instructions_match_answer_grammar():
     # the owner to react on a multi-question action is silently
     # claimed-but-pending until timeout.
     store, rec = _store_with_action(card_event_id=None)
-    poster = ha.CardPoster(store, "https://gw", {}, "!room:hs",
+    poster = ha.CardPoster(store, None, "!room:hs",
                            log=lambda *_: None)
     single = poster._render(rec)
     check("React with the option number" in single and "<n>`" in single,
@@ -457,7 +428,7 @@ def test_card_instructions_match_answer_grammar():
                                  {"question": "Q2?", "options": [{"label": "A"}]}])
     check("decides autonomously at timeout" in poster._render(mixed),
           "multi-question + multiSelect: honest can't-answer-by-numbers notice")
-    a2 = ha.CardPoster(store, "https://gw", {}, "!room:hs",
+    a2 = ha.CardPoster(store, None, "!room:hs",
                        log=lambda *_: None, include_a2ui=True)
     check("```a2ui" in a2._render(rec),
           "a2ui: single-question single-select still gets buttons")

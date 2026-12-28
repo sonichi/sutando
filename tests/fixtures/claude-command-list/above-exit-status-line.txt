@@ -1,0 +1,41 @@
+7 36
+
+\x1b[38;5;174m ▐\x1b[48;5;16m▛███▛█\x1b[39m\x1b[49m   \x1b[1mClaude Code\x1b[0m \x1b[38;5;248mv2.1.353\x1b[39m
+\x1b[38;5;174m▝▜\x1b[48;5;16m█████\x1b[49m█▀\x1b[39m  \x1b[38;5;248mOpus 5.5 · Claude Max\x1b[39m
+\x1b[38;5;174m ▝▝   ▝▝ \x1b[39m  \x1b[38;5;248m/…/demo\x1b[39m
+
+\x1b[2m▎\x1b[0m \x1b[38;5;248mDebug mode enabled · logging to /…/demo\x1b[39m
+
+\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231mhello\x1b[39m
+
+\x1b[38;5;220m\x1b[49m∷\x1b[39m \x1b[3m\x1b[38;5;248mStreaming response ended before any complete data was received. Retrying without streaming. If this keeps \x1b[0m
+  \x1b[3m\x1b[38;5;248mhappening, check any proxy or gateway between Claude Code and your model provider.\x1b[0m
+
+\x1b[38;5;231m⏺\x1b[39m ok
+
+\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mCogitated for 0s · done 7:12 PM\x1b[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  \x1b[38;5;153m❯ /\x1b[1mexit\x1b[0m\x1b[38;5;153m                       \x1b[1mExit\x1b[0m\x1b[38;5;153m the CLI\x1b[39m
+  \x1b[38;5;248m  /context                    Show what fills the context\x1b[39m
+  \x1b[38;5;248m  /usage-credits              Configure usage credits or request them from your admin when you hit a limit\x1b[39m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m❯ \x1b[38;5;153m/exit\x1b[7m\x1b[39m \x1b[0m
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;248m5h 42% · week 17% · stand-in status\x1b[39m
+  \x1b[38;5;220m⏵⏵ auto mode on\x1b[38;5;248m (shift+tab to cycle)\x1b[39m

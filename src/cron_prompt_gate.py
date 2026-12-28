@@ -23,7 +23,8 @@ Never gated, and registered verbatim:
     gating it deadlocks the queue;
   - a prompt that already runs `bash scripts/cron-gate.sh ...` (never double-wrap).
 
-CLI (prints the owner-filtered entries, each with `registered_prompt`):
+CLI (prints the owner-filtered entries that are not paused, each with `registered_prompt`;
+names the paused session jobs on stderr, with what a job registered earlier looks like):
     python3 src/cron_prompt_gate.py <crons.json> [--owner core|<worker id>]
 """
 from __future__ import annotations
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cron_loop_policy import entry_is_paused, is_main_loop, loop_ignores_pause  # noqa: E402
 from cron_ownership import CORE, entries_for_owner  # noqa: E402
 
 GATE_SCRIPT = "scripts/cron-gate.sh"
@@ -45,10 +47,6 @@ GATE_PATH = Path(__file__).resolve().parents[1] / GATE_SCRIPT
 # An invocation of the gate (relative, absolute or quoted), not a mention of it in prose.
 _GATE_CALL = re.compile(r"(^|[\s`])bash (?:'[^']*/|\"[^\"]*/|\S*/)?"
                         + re.escape(GATE_SCRIPT) + r"['\"]?\s")
-LOOP_NAME = "main-loop"
-LOOP_SKILL = "proactive-loop"
-# The slash command itself, not a path such as skills/proactive-loop/scripts/x.py.
-_LOOP_CALL = re.compile(r"(^|[\s`])/" + re.escape(LOOP_SKILL) + r"(?![\w/-])")
 
 
 def base_prompt(entry: dict) -> Optional[str]:
@@ -61,16 +59,6 @@ def base_prompt(entry: dict) -> Optional[str]:
     if isinstance(prompt, str) and prompt.strip():
         return prompt
     return None
-
-
-def is_main_loop(entry: dict) -> bool:
-    skill = entry.get("prompt_skill")
-    if isinstance(skill, str) and skill.strip().lstrip("/") == LOOP_SKILL:
-        return True
-    if entry.get("name") == LOOP_NAME:
-        return True
-    prompt = entry.get("prompt")
-    return isinstance(prompt, str) and _LOOP_CALL.search(prompt) is not None
 
 
 def _field_values(field: str, lo: int, hi: int) -> Optional[set]:
@@ -168,13 +156,23 @@ def registered_prompt(entry: dict, workspace: Optional[str] = None) -> Optional[
 
 def registration_view(entries: list, owner_id: str = CORE,
                       workspace: Optional[str] = None) -> list:
-    """entries_for_owner(...) with `registered_prompt` filled in on each entry."""
+    """entries_for_owner(...) without the paused ones, `registered_prompt` filled in on each."""
     out = []
     for entry in entries_for_owner(entries, owner_id):
+        if entry_is_paused(entry):
+            continue
         e = dict(entry)
         e["registered_prompt"] = registered_prompt(entry, workspace)
         out.append(e)
     return out
+
+
+def _is_session_job(entry: dict) -> bool:
+    """Whether a session's CronCreate could hold a job for the entry; the other kinds of entry
+    belong to launchd, the Codex runner, a Monitor or a /loop."""
+    return bool(entry.get("cron")) and not (
+        entry.get("launchd") is True or entry.get("execution") == "codex-task"
+        or entry.get("monitor") or entry.get("loop") == "dynamic")
 
 
 def main(argv=None) -> int:
@@ -192,6 +190,14 @@ def main(argv=None) -> int:
     if not isinstance(cfg, list):
         print(f"{args.crons_json}: expected a JSON list", file=sys.stderr)
         return 2
+    paused = [e for e in entries_for_owner(cfg, args.owner) if entry_is_paused(e) and _is_session_job(e)]
+    for e in paused:
+        print(f"paused, not registered: {e.get('name')} (cron {e['cron']}); its old job, if any, starts: "
+              f"{(registered_prompt(e, args.workspace) or '')[:200]!r}", file=sys.stderr)
+    for e in entries_for_owner(cfg, args.owner):
+        if loop_ignores_pause(e) and _is_session_job(e):
+            print(f"NOT paused, still registered: {e.get('name')} drives the core loop, so the mark alone "
+                  f"does not pause it", file=sys.stderr)
     print(json.dumps(registration_view(cfg, args.owner, args.workspace)))
     return 0
 

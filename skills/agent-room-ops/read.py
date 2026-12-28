@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason,
+from _gateway import (gate_allows, load_gate, gateway, http_request, degrade_reason_from,
                     quote, urlencode, HTTPError, URLError)
 
 DEFAULT_LIMIT = 20
@@ -224,7 +224,7 @@ def read_room(room_id, agent_mxid=None, limit=DEFAULT_LIMIT, *, gate=None, befor
             if len(messages) >= limit:
                 break
     except HTTPError as e:
-        return _result(False, reason=degrade_reason(e.code), room_id=room_id)
+        return _result(False, reason=degrade_reason_from(e), room_id=room_id)
     except (URLError, TimeoutError) as e:
         return _result(False, reason=f"network error: {e}", room_id=room_id)
     except ValueError as e:

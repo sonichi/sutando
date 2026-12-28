@@ -38,6 +38,8 @@ from ag2_sparrow import send_allowlist as transport_allowlist
 
 SCRIPT = REPO / "src" / "remote-gateway-bridge.py"
 DM, SHARED = "!dm:server", "!shared:server"
+# The line a reply carries where the file's name is not shown.
+LEFT_OUT = "I couldn't attach a file to this message."
 
 
 def _mk(p: Path) -> str:
@@ -157,6 +159,7 @@ class GatewayTransport(unittest.TestCase):
         self.ws = _tmp_ws()
         self.mod = _load_gateway(self.ws)
         self.calls = []
+        self.logged = []
         self.owner_dm = DM
 
         def fake_req(method, path, payload=None, timeout=35):
@@ -164,6 +167,7 @@ class GatewayTransport(unittest.TestCase):
             return {}
 
         for p in (patch.object(self.mod, "_req", side_effect=fake_req),
+                  patch.object(self.mod, "_log", side_effect=lambda line, *a, **k: self.logged.append(str(line))),
                   patch.object(self.mod, "resolve_destination",
                                side_effect=lambda audience, **_: self.owner_dm)):
             p.start()
@@ -179,18 +183,24 @@ class GatewayTransport(unittest.TestCase):
         bodies = [c[2]["body"] for c in self.calls if c[1] == "/v1/results"]
         return media, bodies
 
+    def _skipped_for(self, reason: str) -> bool:
+        return any("attachment skipped" in line and f"({reason})" in line for line in self.logged)
+
     def test_owner_dm_receives_the_projects_file(self):
         media, bodies = self._deliver("tdm", DM, self.proj_file)
         self.assertEqual(len(media), 1)
         self.assertIn("/v1/rooms/%21dm%3Aserver/media", media[0][1])
         self.assertEqual(media[0][2]["filename"], "file.json")
-        self.assertNotIn("attachment not sent", bodies[0])
+        self.assertNotIn(LEFT_OUT, bodies[0])
+        self.assertNotIn("couldn't", bodies[0])
 
     def test_owner_task_in_a_shared_room_uploads_nothing_and_leaks_no_path(self):
         media, bodies = self._deliver("tshared", SHARED, self.proj_file)
         self.assertEqual(media, [], "a projects/ file must never reach a shared room")
         self.assertEqual(len(bodies), 1)
-        self.assertIn("[attachment not sent: file.json (deliverable only in the owner's DM)]", bodies[0])
+        self.assertIn(LEFT_OUT, bodies[0])
+        self.assertTrue(self._skipped_for(self.mod.OWNER_DM_ONLY), self.logged)
+        self.assertNotIn("file.json", bodies[0])
         self.assertNotIn(str(self.ws), bodies[0])
         self.assertNotIn("projects", bodies[0])
 
@@ -198,7 +208,8 @@ class GatewayTransport(unittest.TestCase):
         self.owner_dm = ""
         media, bodies = self._deliver("tnodm", DM, self.proj_file)
         self.assertEqual(media, [])
-        self.assertIn("deliverable only in the owner's DM", bodies[0])
+        self.assertIn(LEFT_OUT, bodies[0])
+        self.assertTrue(self._skipped_for(self.mod.OWNER_DM_ONLY), self.logged)
 
     def test_proactive_upload_to_a_shared_room_is_refused(self):
         self.assertEqual(self.mod._upload_attachment(SHARED, self.proj_file),
@@ -213,7 +224,8 @@ class GatewayTransport(unittest.TestCase):
         f = _mk(outside / "leak.json")
         media, bodies = self._deliver("tlink", DM, str(self.ws / "projects" / "leak.json"))
         self.assertEqual(media, [])
-        self.assertIn("path not allowlisted", bodies[0])
+        self.assertIn(LEFT_OUT, bodies[0])
+        self.assertTrue(self._skipped_for("path not allowlisted"), self.logged)
         self.assertTrue(os.path.isfile(f))
 
     def test_existing_roots_in_a_shared_room_are_unchanged(self):

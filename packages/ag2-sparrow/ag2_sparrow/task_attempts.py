@@ -45,6 +45,8 @@ DISPATCH_LOST_S = 600
 STALLED_S = 1800
 STALLED_UNOBSERVED_S = 7200
 ACTIVITY_TAIL_BYTES = 256 * 1024
+# How many days of older rows are looked through for one task.
+TOUCHED_DAYS = 32
 ACTIVE_TASKS_PATH = "/v1/tasks/active"
 ACTIVE_TASKS_LIMIT = 200
 PROTOCOL_VERSION = 2
@@ -69,25 +71,58 @@ ASK_IN_ROOM_RULE = (
     "from a shared room; then end this task with a result file starting `[no-send]` and a one-line "
     "note that you asked the owner directly. To ask in the room: call `room.action.execute` "
     "with action `room.question.ask`, top-level `task_id` `{task_id}`, and `arguments` `prompt` "
-    "(plus `options` when the answer is a choice). Anything the room should read besides the "
-    "question, send first with `room.message.send`. Then write this task's result file with a "
-    "one-line note of what you asked; it is never posted while the question is open, and the task "
-    "waits for the answer. Use "
+    "(plus `options` when the answer is a choice; in the owner's own DM also `allow_free_text` `false` "
+    "then, unless words of their own help). Anything the room "
+    "should read besides the question, send first with `room.message.send`. Then write this task's result file with a one-line note of what you asked and its `question_id`; "
+    "it is never posted while the question is open, and the task waits for the answer. When a message in the "
+    "owner's DM answers an open question in words, run `python3 src/pending_questions_reader.py words "
+    "--question-id <id> --task-file <that message's task file>` before you act on it, and do what it says; the "
+    "`question_id` is in `python3 src/pending_questions_reader.py list`, or else in the note of the task that "
+    "asked (`results/`, later `results/archive/`). Use "
     "`ask-owner.py` for every other question (no task, another channel, or the MCP is unreachable).")
 # A wake reuses the task's id and filename, so its file says it is a new turn.
 WAKE_TURN_RULE = (
     "This is a NEW turn of this task (question episode {episode}), not a repeat of an earlier "
-    "notification: your question in the room was answered, as quoted above. Your earlier result "
-    "closed only the earlier turn. Continue from the answer, then write this task's result file "
+    "notification: your question in the room {what}, as quoted above. Your earlier result "
+    "closed only the earlier turn. {then}, then write this task's result file "
     "again, starting it with `[no-send]` when there is nothing to post.")
+IN_CHAT = "answered_in_chat"
+REPLACED_ANSWERED = "replaced_question_answered"
+# (what became of the question, what the woken task does), by the wake's own record.
+WAKE_ANSWERED = ("was answered", "Continue from the answer")
+WAKE_IN_CHAT = (
+    "was answered in words in the chat, not on its card",
+    "Another task got those words and does what they ask. Do not do it here too, do not ask again and do not "
+    "take a default answer: finish only what is left of this task without it")
+WAKE_REPLACED = (
+    "closed because the question it replaced was answered",
+    "There is an answer, on that other question: read it there and go by it")
+WAKE_NO_ANSWER = (
+    "closed without an answer",
+    "No answer is not a yes: do not do what you asked about. Finish what does not depend on it, and say in the "
+    "result what still waits")
+WAKE_SEVERAL = "is one of several that closed"
+_THREAD_ROOT_RE = re.compile(r"\$[A-Za-z0-9._~:/+=-]{1,254}")
+# What a closed question says when no answer came with it; the outcomes are the server's own words.
+NO_ANSWER = {
+    "expired": "no answer: the question expired unanswered",
+    IN_CHAT: "no answer on the card: it was answered in words in the chat, and the task that got those words "
+             "does what they ask",
+    "no_longer_needed": "no answer: the question was closed because no answer is needed any more",
+    "superseded": "no answer: a newer question replaced this one",
+    REPLACED_ANSWERED: "no answer: the question this one replaced was answered",
+}
 
 # A newer generation's run is not a redelivery: its file says what became of the earlier attempt.
 RERUN_RULES = {
     "not_delivered": (
         "This is a NEW generation of this task, re-issued by the broker; it is NOT a redelivery of a "
         "message already answered. The earlier attempt's answer was never delivered (the broker "
-        "refused it as late), so nobody has seen it. Do the task again and write a full answer to this "
-        "task's result file; do not end it with `[no-send]` because it was answered before."),
+        "refused it as late), so nobody has seen it. If you worked on it earlier in this session, use what "
+        "you found, check what is already done, do what is missing, and repeat nothing with an effect "
+        "outside (a message, a push, a payment); if not, do the task from the start. If you can't tell, "
+        "first check what is already there. Either way write a full answer to this task's result file; do "
+        "not end it with `[no-send]` because it was answered before."),
     "posted_in_room": (
         "This is a NEW generation of this task, re-issued by the broker; it is NOT a redelivery. The "
         "earlier attempt's result was never delivered, but the messages it sent with "
@@ -1461,7 +1496,8 @@ def write_if_absent(path: Path, text: str, claim: "Callable[[list], bool] | None
         with os.fdopen(fd, "wb") as fh:
             fh.write(text.encode("utf-8"))
             fh.flush()
-            os.fchmod(fh.fileno(), mode)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
         if claim is not None and not claim(file_identity(Path(tmp))):
             return False
@@ -1491,14 +1527,27 @@ def _quoted(value) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def _said(answer) -> str:
-    if not isinstance(answer, dict):
-        return "no answer: the question expired unanswered"
-    if answer.get("kind") == "choice" and answer.get("label"):
-        return f"chose {_quoted(answer['label'])} (option {_quoted(answer.get('option_id'))})"
+def _answers(blocker: dict) -> list:
+    """The answers a resolved blocker carries; none for a question that expired."""
+    given = blocker.get("answers") if isinstance(blocker.get("answers"), list) else [blocker.get("answer")]
+    return [] if blocker.get("outcome") == "expired" else [a for a in given if isinstance(a, dict)]
+
+
+def _said(answer: dict) -> str:
     if answer.get("kind") == "choice":
-        return f"chose option {_quoted(answer.get('option_id'))}"
+        note = answer.get("note")
+        with_note = f", with note {_quoted(note)}" if isinstance(note, str) and note else ""
+        if answer.get("label"):
+            return f"chose {_quoted(answer['label'])} (option {_quoted(answer.get('option_id'))}){with_note}"
+        return f"chose option {_quoted(answer.get('option_id'))}{with_note}"
     return f"answered {_quoted(answer.get('text') or '')}"
+
+
+def _answer_thread(blocker: dict) -> "str | None":
+    """The thread a question was answered in, as the server names it; None without an answer or for
+    anything that is not an event id."""
+    root = blocker.get("thread_root")
+    return root if type(root) is str and _THREAD_ROOT_RE.fullmatch(root) and _answers(blocker) else None
 
 
 def render_wake(text: str, wake: dict) -> str:
@@ -1507,11 +1556,11 @@ def render_wake(text: str, wake: dict) -> str:
     for b in wake.get("resolved_blockers") or []:
         if not isinstance(b, dict):
             continue
-        answers = b.get("answers") if isinstance(b.get("answers"), list) else [b.get("answer")]
-        if b.get("outcome") == "expired" or not any(isinstance(a, dict) for a in answers):
-            said = _said(None)
-        else:
-            said = "; ".join(_said(a) for a in answers if isinstance(a, dict))
+        said = "; ".join(_said(a) for a in _answers(b)) or NO_ANSWER.get(
+            str(b.get("outcome")), "no answer: the question closed without one")
+        thread = _answer_thread(b)
+        if thread:          # last, so a reader of the line without it still finds every other part
+            said += f", in thread {_quoted(thread)}"
         parts.append(f"question_id {_quoted(b.get('question_id'))}, outcome {_quoted(b.get('outcome'))}, "
                      f"answered_by {_quoted(b.get('answered_by'))}: {said}")
     if not parts:
@@ -1520,8 +1569,20 @@ def render_wake(text: str, wake: dict) -> str:
             f"in the room: {'; '.join(parts)}.]")
 
 
-def wake_turn_rule(episode: str) -> str:
-    return WAKE_TURN_RULE.format(episode=episode)
+def _wake_kind(blocker: dict) -> tuple:
+    if _answers(blocker):
+        return WAKE_ANSWERED
+    return {IN_CHAT: WAKE_IN_CHAT, REPLACED_ANSWERED: WAKE_REPLACED}.get(str(blocker.get("outcome")), WAKE_NO_ANSWER)
+
+
+def wake_turn_rule(episode: str, wake: "dict | None" = None) -> str:
+    """The new turn's rule, by what became of its questions: each kind of end says what to do about it."""
+    kinds = list(dict.fromkeys(_wake_kind(b) for b in (wake or {}).get("resolved_blockers") or []
+                               if isinstance(b, dict))) or [WAKE_ANSWERED]
+    what, then = kinds[0]
+    if len(kinds) > 1:
+        what, then = WAKE_SEVERAL, " ".join(f"If it {w}: {t}." for w, t in kinds).rstrip(".")
+    return WAKE_TURN_RULE.format(episode=episode, what=what, then=then)
 
 
 def rerun_rule(verdict: str) -> str:
@@ -1805,6 +1866,36 @@ def last_activity(state_dir: Path, task_id: str) -> "float | None":
             continue
         if row and row[0] == task_id:
             newest = row[1] if newest is None else max(newest, row[1])
+    return newest
+
+
+def last_touched(state_dir: Path, task_id: str, since: float, now: "float | None" = None) -> "float | None":
+    """`last_activity` at or after `since`, the rows that left the log included: it keeps only the newest few hundred of
+    all sessions, and the older ones go to one file per UTC day. None when there is no such row. A file that can't be read
+    counts as a row at `since`, so that nothing is taken for untouched on the strength of it."""
+    now = time.time() if now is None else now
+    # The log first: a row moves from it to a day's file, never back.
+    names, day = ["agent-activity.jsonl"], max(since, now - TOUCHED_DAYS * 86400)
+    while day < now + 86400:
+        names.append(f"agent-activity.archive.{time.strftime('%Y-%m-%d', time.gmtime(day))}.jsonl")
+        day += 86400
+    newest, named = None, task_id.encode()
+    for name in names:
+        try:
+            with open(Path(state_dir) / name, "rb") as fh:
+                rows = [line for line in fh if named in line]
+        except FileNotFoundError:
+            continue
+        except OSError:
+            newest = max(since, newest or since)
+            continue
+        for line in rows:
+            try:
+                row = session_row(json.loads(line))
+            except ValueError:
+                continue
+            if row and row[0] == task_id and row[1] >= since:
+                newest = max(row[1], newest or row[1])
     return newest
 
 

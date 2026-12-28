@@ -141,6 +141,14 @@ held_elsewhere() {
   [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]
 }
 
+# Another seat's task by the one rule result_publish.py also refuses on (src/seat_guard.py): a
+# pool worker holds it, or it is addressed to a pool worker's agent (fb_1ab44366dd). rc 0 foreign;
+# anything else, a missing interpreter included, is not.
+seat_foreign() {
+  [ -n "$PYBIN" ] && [ -f "$REPO_DIR/src/seat_guard.py" ] || return 1
+  "$PYBIN" "$REPO_DIR/src/seat_guard.py" foreign "$WORKSPACE" "$1" >/dev/null 2>&1
+}
+
 # A delivered result is claimed out of results/ within about a second
 # (proactive-loop's own documented poller latency) — by the time this hook
 # next runs, `results/<id>.txt` is routinely already gone even though the
@@ -286,6 +294,7 @@ sys.stdout.write("".join(str(p) + "\0" for p in sort_tasks_by_priority(first) + 
     BASENAME=$(basename "$f")
     TASK_ID="${BASENAME%.txt}"
     held_elsewhere "$TASK_ID" "$f" && continue
+    seat_foreign "$TASK_ID" && continue
     already_delivered "$TASK_ID" "$f" && continue
     task_in_progress "$TASK_ID" "$f" && continue
     UNPROCESSED_NAMES="$UNPROCESSED_NAMES $BASENAME"
@@ -344,6 +353,16 @@ elif [ -n "$UNPROCESSED" ]; then
     echo '{}'
     exit 0
   fi
+  # A task that a turn was cut off on may be half done: said before its body, so nothing is done twice.
+  # shellcheck disable=SC2086
+  HALF_DONE="$("$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" line -- $UNPROCESSED_NAMES 2>/dev/null)" \
+    || HALF_DONE="A turn on one of these may have been cut off in the middle: look at what is already done, and whether it is still running, before you go on, and send or post nothing a second time."
+  [ -z "$HALF_DONE" ] || UNPROCESSED="$HALF_DONE
+
+$UNPROCESSED"
+  # The session is shown their text now and goes on in this turn; the Mod ends the records with it.
+  # shellcheck disable=SC2086
+  [ "${SUTANDO_TASK_WATCH_MOD:-}" != 1 ] || "$PYBIN" "$REPO_DIR/src/half_done.py" --workspace "$WORKSPACE" begin -- $UNPROCESSED_NAMES >/dev/null 2>&1 || true
   # `reason` is what a blocking Stop delivers to the model, so the task names and
   # bodies ride it (a top-level additionalContext is not read on this event; it is
   # kept for the wire-shape pin). A real JSON encoder: hand-rolled escaping put a raw

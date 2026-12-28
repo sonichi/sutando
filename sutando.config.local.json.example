@@ -20,6 +20,11 @@
     "macos": false
   },
 
+  "bridges": {
+    "_comment_agents_room": "The room where you and your agents talk. A session that stands at a question I can't answer says so there in one line, beside the card you get. Empty (the default): only the card.",
+    "agents_room": ""
+  },
+
   "vault": {
     "_comment": "Enable + point at your private remote git repo to sync notes/memory/archives off-host.",
     "enabled": true,

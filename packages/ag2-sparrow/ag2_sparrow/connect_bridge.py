@@ -320,7 +320,7 @@ def agent_root(agent_id: str) -> "tuple[str, str]":
 
 
 _NOT_SESSION = ("help", "base", "code", "agent", "trust_relay_host", "work", "inbox", "token_env_file",
-                "token_stdin", "bridge_state_dir", "experimental_connect")
+                "token_stdin", "bridge_state_dir", "experimental_connect", "device")
 
 
 def session_flags(args) -> list:
@@ -716,14 +716,15 @@ def known_root_problem(local: cm.Shape) -> str:
 
 
 def redeem_into_seat(base: str, code_arg, trust_relay_host: str, preflight,
-                     local: cm.Shape, agent_id) -> "tuple[dict | None, str]":
+                     local: cm.Shape, agent_id, device: bool = False) -> "tuple[dict | None, str]":
     """({agent_id, root, seat_env, root_id, lock}, '') or (None, the line to print): `agent_id` (--agent),
     `preflight()`, `local`'s job, agent_owner_problem and known_root_problem asked before the code is even
     read; the code checked, then redeemed once, and refused unless it is `agent_id`'s; the credential
     written to the agent's seat only while this process holds the free root and its path still names it
     (connect_common.under_root). `root_id` is that root's identity, for install to hold to; `lock` is the
     agent lock, taken once the root is known and held until finish_connect.
-    The bearer never leaves the seat's token file."""
+    The bearer never leaves the seat's token file. `device`: no code; the owner approves a new token for
+    `agent_id` in a browser (connect_common.device_connect) and it goes to the same seat."""
     agent_id = (agent_id or "").strip()
     problem = connect_agent_problem(agent_id)
     if not problem:     # the agent's own job, or its earlier one
@@ -731,6 +732,8 @@ def redeem_into_seat(base: str, code_arg, trust_relay_host: str, preflight,
         local = job or local
     problem = problem or (preflight() or cm.active_job_problem(local) or agent_owner_problem(local, agent_id)
                           or known_root_problem(local))
+    if device:
+        return _device_into_seat(base, trust_relay_host, local, agent_id, problem)
     code, why = cm.read_code(code_arg) if not problem else ("", "")
     problem = problem or why or cm.code_problem(base, code)
     if problem:
@@ -749,12 +752,60 @@ def redeem_into_seat(base: str, code_arg, trust_relay_host: str, preflight,
     return _seat_held(local, root, redeemed, CODE_WORDS)
 
 
+def _device_into_seat(base: str, trust_relay_host: str, local: cm.Shape, agent_id: str,
+                      problem: str) -> "tuple[dict | None, str]":
+    """redeem_into_seat's --device path: every refusal that needs no approval, the seat's own writability
+    included, comes before the link is made; the approval is kept in the seat until the token is written."""
+    root = ""
+    if not problem:
+        root, problem = cm.canonical_root(str(_dirs.agents_dir() / agent_identity.root_segment(agent_id)), "")
+    seat = bridge_home(root) if root else None
+    problem = problem or cm.endpoint_problem(base, "--base") or cm.seat_problem(seat) or cm.seat_writable_problem(seat)
+    if problem:
+        return None, f"{problem}; no approval was started"
+    redeemed, problem = cm.device_connect(base, agent_id, seat=seat)
+    if problem:
+        return None, problem
+    if redeemed["agent_id"] != agent_id:
+        cm.write_pending(seat, None)
+        return None, (f"s.space answered a token for {redeemed['agent_id']}, not {agent_id}; nothing was written: run "
+                      "connect --device again")
+    problem = cm.relay_problem(base, redeemed["relay_url"], trust_relay_host or "")
+    if problem:
+        cm.write_pending(seat, None)
+        return None, f"the token was approved but the seat was not written: {problem}; run connect --device again"
+    out, problem = _seat_held(local, root, redeemed, DEVICE_WORDS)
+    if out is not None:
+        cm.write_pending(seat, None)
+    return out, problem
+
+
+def device_agent(local: cm.Shape, given) -> "tuple[str, str]":
+    """(the agent connect --device renews, '') : --agent, else the one agent an install here records; else why."""
+    given = (given or "").strip()
+    if given:
+        return given, ""
+    agents = sorted({a for a in (cm.recorded_agent(job) for job in cm.installed_jobs(local)) if a})
+    if len(agents) == 1:
+        return agents[0], ""
+    return "", ("connect --device needs --agent <the agent's Matrix ID>" + (
+        f": {len(agents)} agents are installed here ({', '.join(agents)})" if agents else
+        ": no install here names one yet"))
+
+
 # What a refused or failed seat write says: connect's code is spent by then, a pasted token is not.
 CODE_WORDS = {"busy": "the code is spent and nothing was written: make a new code once it is done",
               "held": "the code is spent and nothing was written ({home} is unchanged): make a new "
                       "code in s.space once the root is free",
               "failed": "the code is spent but the seat was not written: {problem}; make a new code",
               "written": "connected: {agent}; credentials in {where} (mode 600)"}
+DEVICE_WORDS = {"busy": "the new token was approved but nothing was written: run connect --device again within 5 "
+                        "minutes, once it is done, to collect the same token",
+                "held": "the new token was approved but nothing was written ({home} is unchanged): run connect "
+                        "--device again within 5 minutes, once the root is free, to collect the same token",
+                "failed": "the new token was approved but the seat was not written: {problem}; run connect --device "
+                          "again within 5 minutes to collect the same token",
+                "written": "connected: {agent}; new token in {where} (mode 600)"}
 TOKEN_WORDS = {"busy": "nothing was written: run the same command once it is done",
                "held": "nothing was written ({home} is unchanged)",
                "failed": "the seat was not written: {problem}",

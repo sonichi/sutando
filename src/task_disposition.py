@@ -5,20 +5,26 @@ A task named by a watcher notification can be gone by the time it is read: a lan
 claimed it, a bridge archived it after delivery, or it was answered. None of those
 is missing state, so a reader resolves the id here before treating it as an error.
 
-    python3 src/task_disposition.py <task-id> [--workspace DIR]
+    python3 src/task_disposition.py <task-id> [--workspace DIR] [--held]
 
 Prints one word: pending | claimed | answered | archived | missing (exit 0), or
-exits 2 on an id that cannot be looked up. Only `missing` is unexplained, and even
+exits 2 on an id that cannot be looked up. With --held an open task is `held` while a background agent of the
+calling session may still work on it (task_delegation.agent_may_be_at_work), so it is not handed over a second time. Only `missing` is unexplained, and even
 that is the owner's to read in a log or the owner's DM, never a task conversation.
 """
 from __future__ import annotations
 
 import argparse
+import calendar
+import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import holder_lock  # noqa: E402
+import task_delegation  # noqa: E402
 import task_lookup  # noqa: E402
 from connections import task_home  # noqa: E402
 from delivery.task_dispatch import find_ready_result, ready_result_filenames
@@ -26,6 +32,7 @@ from local_task_protocol import find_archived_task, valid_archive_lookup_id  # n
 from task_archive import find_task_file  # noqa: E402
 
 PENDING, CLAIMED, ANSWERED, ARCHIVED, MISSING = "pending", "claimed", "answered", "archived", "missing"
+HELD = "held"
 SETTLED = frozenset((ANSWERED, ARCHIVED))
 # A worker's delivery sentinel for a task in one of these owes no work.
 SPENT = frozenset((ANSWERED, ARCHIVED, MISSING))
@@ -68,6 +75,14 @@ def _decide(workspace, tasks: Path, task_id: str, answered: bool) -> str:
     return MISSING
 
 
+def held(workspace, task_id: str, session_pid: int) -> bool:
+    """Whether a background agent of the session whose process is `session_pid` may be at work on this open task."""
+    home = task_home(task_id, Path(workspace))
+    began = holder_lock.start_time(session_pid)
+    since = calendar.timegm(time.strptime(began, "%Y-%m-%dT%H:%M:%SZ")) if began else None
+    return task_delegation.agent_may_be_at_work(workspace, task_id, task_file=home["tasks"] / f"{task_id}.txt", since=since)
+
+
 def _task_id(arg: str) -> str:
     name = Path(arg).name
     return name[:-4] if name.endswith(".txt") else name
@@ -77,6 +92,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("task", help="task id or task file name")
     ap.add_argument("--workspace", help="workspace root (default: resolved workspace)")
+    ap.add_argument("--held", action="store_true", help="say `held` for an open task a background agent of the calling session works on")
     args = ap.parse_args(argv)
     if args.workspace:
         workspace = Path(args.workspace)
@@ -84,7 +100,8 @@ def main(argv=None) -> int:
         from workspace_default import resolve_workspace
         workspace = resolve_workspace(migrate=False)
     try:
-        print(task_disposition(workspace, _task_id(args.task)))
+        word = task_disposition(workspace, _task_id(args.task))
+        print(HELD if word == PENDING and args.held and held(workspace, _task_id(args.task), os.getppid()) else word)
     except ValueError as e:
         print(f"task_disposition: {e}", file=sys.stderr)
         return 2

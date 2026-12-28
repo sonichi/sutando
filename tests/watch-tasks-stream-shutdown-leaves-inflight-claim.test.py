@@ -60,6 +60,7 @@ never announced to the live core by either watcher.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import os
 import shutil
@@ -69,6 +70,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -218,6 +220,8 @@ class Watcher:
         # A second standby on one inbox is refused by design; a SESSION watcher
         # takes over from a standby that has not stood down after this timeout.
         env["SUTANDO_STANDBY_STOP_TIMEOUT"] = "2"
+        # A hanging handler hangs until the arm ends its watcher; the watcher's own limit is not what is tested here.
+        env["SUTANDO_HANDLER_RUN_TIMEOUT"] = "600"
         env["SUTANDO_HELD_RETRY_INTERVAL"] = "1"   # the production floor (integer `read -t`)
         env["SUTANDO_WATCHER_START_LOCK_TIMEOUT_S"] = "3"   # the lock is held for a watcher's lifetime
         env["SUTANDO_FSWATCH_RESTART_MAX"] = "0"   # arm k drives the exit through a killed fswatch's EOF
@@ -255,11 +259,12 @@ class Watcher:
         if self.proc is None:
             return
         if graceful:
-            try:
+            # Asked again each second: bash 5.2 can drop a trapped signal (src/stop-child.sh).
+            for _ in range(15):
                 self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=15)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=1)
+                    break
         try:
             os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
@@ -418,6 +423,10 @@ def proc_start(pid: int) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def ps_stat(pid: int) -> str:
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
 def seed_delivered(w: Workspace, name: str) -> Path:
     """The state a kill after delivery leaves: sentinel + attribution, task in tasks/."""
     tid = name[:-4]
@@ -516,8 +525,11 @@ def arm_zombie_owner_is_retired() -> None:
         claim = w.claims / "task-z.txt"
         lines = claim.read_text().splitlines() if claim.is_file() else []
         check("the production writer's claim has five lines", len(lines) == 5 and lines[4] != "", str(lines))
-        os.killpg(os.getpgid(w1.proc.pid), signal.SIGTERM)
-        time.sleep(2.0)     # exited, NOT reaped: a zombie
+        # Asked again each second, as in stop(), until it has exited but is NOT reaped: a zombie.
+        for _ in range(15):
+            os.killpg(w1.proc.pid, signal.SIGTERM)
+            if wait_for(lambda: ps_stat(w1.proc.pid).startswith("Z"), 1.0):
+                break
         check("the zombie still answers kill -0", os.kill(w1.proc.pid, 0) is None)
         w.mode("normal")
         w2 = Watcher(w)
@@ -779,7 +791,8 @@ def arm_handler_overlap_lost_acquisition_recovers(sig: str = "TERM") -> None:
               wait_for(lambda: claim_attempts(w, w2, "task-v.txt") >= 2, 20.0),
               f"{claim_attempts(w, w2, 'task-v.txt')} attempt(s)")
         check("...and lost every time: nothing routed, the owner's claim intact",
-              router_runs(w) == 0 and w.claim_pid("task-v.txt") == str(w1.proc.pid), str(w.log()))
+              router_runs(w) == 0 and w.claim_pid("task-v.txt") == str(w1.proc.pid),
+              f"claim of {w.claim_pid('task-v.txt') or 'nobody'}, owner {w1.proc.pid}: {w.log()} {w1.err.read_text()[-300:]}")
         if sig == "KILL":
             os.killpg(os.getpgid(w1.proc.pid), signal.SIGKILL)   # no settle, no log line
             w1.proc.wait(timeout=5)
@@ -921,35 +934,75 @@ def arm_rebind_between_kill_and_replay() -> None:
         w.cleanup()
 
 
-def main() -> int:
-    arm_barrier("a", "before-claim", delivered_before_kill=False)
-    arm_during_routing("b1", "hang-before")
-    arm_during_routing("b2", "hang-after")
-    arm_barrier("c", "after-handler", delivered_before_kill=True)
-    arm_barrier("d", "after-done", delivered_before_kill=True)
-    arm_recycled_pid()
-    arm_live_owner_preserved()
-    arm_production_writer_identity_across_locales()
-    arm_zombie_owner_is_retired()
-    arm_reader_ps_failure_keeps_then_recovers()
-    arm_legacy_four_line_claim()
-    arm_no_handler_restart()
-    arm_no_handler_live_claim_committed_never_announced()
-    arm_no_handler_live_claim_uncommitted_announced_once()
-    arm_handler_overlap_lost_acquisition_recovers("TERM")
-    arm_handler_overlap_lost_acquisition_recovers("KILL")
-    arm_dead_claim_met_by_own_dispatch_once()
-    arm_writer_ps_failure_holds_then_routes_once()
-    arm_eof_while_held_exits_promptly()
-    arm_rebind_between_kill_and_replay()
-    if FAILURES:
-        print(f"\n{len(FAILURES)} failure(s)")
-        return 1
-    print("\nPASS — a kill at any phase ends with one sentinel, one attribution, no announce, "
-          "no refusal, and no claim left behind; a recycled pid, a no-handler restart and a "
-          "rebind are each recovered")
-    return 0
+class ShutdownLeavesInflightClaim(unittest.TestCase):
+    """One test per arm, so that suite_parts can spread them over the part files."""
+
+    def arm(self, run, *args, **kwargs) -> None:
+        before = len(FAILURES)
+        run(*args, **kwargs)
+        self.assertEqual(FAILURES[before:], [])
+
+    def test_barrier_a(self) -> None:
+        self.arm(arm_barrier, "a", "before-claim", delivered_before_kill=False)
+
+    def test_during_routing_b1(self) -> None:
+        self.arm(arm_during_routing, "b1", "hang-before")
+
+    def test_during_routing_b2(self) -> None:
+        self.arm(arm_during_routing, "b2", "hang-after")
+
+    def test_barrier_c(self) -> None:
+        self.arm(arm_barrier, "c", "after-handler", delivered_before_kill=True)
+
+    def test_barrier_d(self) -> None:
+        self.arm(arm_barrier, "d", "after-done", delivered_before_kill=True)
+
+    def test_recycled_pid(self) -> None:
+        self.arm(arm_recycled_pid)
+
+    def test_live_owner_preserved(self) -> None:
+        self.arm(arm_live_owner_preserved)
+
+    def test_production_writer_identity_across_locales(self) -> None:
+        self.arm(arm_production_writer_identity_across_locales)
+
+    def test_zombie_owner_is_retired(self) -> None:
+        self.arm(arm_zombie_owner_is_retired)
+
+    def test_reader_ps_failure_keeps_then_recovers(self) -> None:
+        self.arm(arm_reader_ps_failure_keeps_then_recovers)
+
+    def test_legacy_four_line_claim(self) -> None:
+        self.arm(arm_legacy_four_line_claim)
+
+    def test_no_handler_restart(self) -> None:
+        self.arm(arm_no_handler_restart)
+
+    def test_no_handler_live_claim_committed_never_announced(self) -> None:
+        self.arm(arm_no_handler_live_claim_committed_never_announced)
+
+    def test_no_handler_live_claim_uncommitted_announced_once(self) -> None:
+        self.arm(arm_no_handler_live_claim_uncommitted_announced_once)
+
+    def test_handler_overlap_lost_acquisition_recovers_term(self) -> None:
+        self.arm(arm_handler_overlap_lost_acquisition_recovers, "TERM")
+
+    def test_handler_overlap_lost_acquisition_recovers_kill(self) -> None:
+        self.arm(arm_handler_overlap_lost_acquisition_recovers, "KILL")
+
+    def test_dead_claim_met_by_own_dispatch_once(self) -> None:
+        self.arm(arm_dead_claim_met_by_own_dispatch_once)
+
+    def test_writer_ps_failure_holds_then_routes_once(self) -> None:
+        self.arm(arm_writer_ps_failure_holds_then_routes_once)
+
+    def test_eof_while_held_exits_promptly(self) -> None:
+        self.arm(arm_eof_while_held_exits_promptly)
+
+    def test_rebind_between_kill_and_replay(self) -> None:
+        self.arm(arm_rebind_between_kill_and_replay)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

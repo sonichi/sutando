@@ -178,15 +178,16 @@ class TaskMediaRoute(unittest.TestCase):
                 task_dir.unlink()
                 backup.rename(task_dir)
 
-        with patch.object(mod, "_upload_task_attachment", side_effect=swap_then_upload):
+        logs = []
+        with patch.object(mod, "_upload_task_attachment", side_effect=swap_then_upload), patch.object(mod, "_log", logs.append):
             mod._post_ready_results({"task-team-swap"})
         self.assertEqual(self._media_posts(), [],
                          "a replacement task directory never supplies upload bytes")
         results = self._result_posts()
         self.assertEqual(len(results), 1)
         body = results[0][2]["body"]
-        self.assertIn("[attachment not sent:", body)
-        self.assertIn("outside the task's media directory", body)
+        self.assertIn("I couldn't attach a file to this message.", body)
+        self.assertTrue(any("outside the task's media directory" in line for line in logs), logs)
 
     def test_ordinary_team_task_gets_no_allowance(self):
         mod = self.mod
@@ -262,13 +263,15 @@ class TaskMediaRoute(unittest.TestCase):
         own.mkdir(parents=True, exist_ok=True)
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone", f"x [file: {own / 'chart.png'}]")
+        logs = []
         with patch.object(mod, "_guarded_result_body",
-                          side_effect=lambda tid, raw: (raw, None)):
+                          side_effect=lambda tid, raw, **_kw: (raw, None)), patch.object(mod, "_log", logs.append):
             mod._post_ready_results({"task-team-gone"})
         self.assertEqual(self._media_posts(), [])
         posts = self._result_posts()
         self.assertEqual(len(posts), 1)
-        self.assertIn("provenance", posts[0][2]["body"])
+        self.assertIn("I couldn't attach a file to this message.", posts[0][2]["body"])
+        self.assertTrue(any("provenance" in line for line in logs), logs)
 
     def test_missing_task_file_marker_is_withheld_before_the_loop(self):
         # Production order: a missing task file resolves to guest upstream, so
@@ -277,14 +280,16 @@ class TaskMediaRoute(unittest.TestCase):
         mod.LOCAL_TIER = "team"
         mod._load_tier_map = lambda: {}
         self._allow_this_workspace_results(mod)
-        mod._write_task(self._team_signal_task("task-team-gone2"))
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):  # verified at intake
+            mod._write_task(self._team_signal_task("task-team-gone2"))
         for f in mod.TASKS_DIR.glob("task-team-gone2*"):
             f.unlink()
         own = mod.RESULTS_DIR / "task-team-gone2"
         own.mkdir(parents=True, exist_ok=True)
         (own / "chart.png").write_bytes(b"payload")
         self._result(mod, "task-team-gone2", f"x [file: {own / 'chart.png'}]")
-        mod._post_ready_results({"task-team-gone2"})
+        with patch.object(mod, "_gateway_owner", return_value="@owner:example"):
+            mod._post_ready_results({"task-team-gone2"})
         self.assertEqual(self._media_posts(), [])
         self.assertEqual(self._result_posts(), [])
         # Left for retry, not delivered — the withheld marker is intact.
@@ -556,11 +561,12 @@ class TaskMediaRoute(unittest.TestCase):
                         raise _http(_c)
                     return {}
 
-                inflight = {tid}
-                with patch.object(mod, "_req", side_effect=one):
+                inflight, logs = {tid}, []
+                with patch.object(mod, "_req", side_effect=one), patch.object(mod, "_log", logs.append):
                     mod._post_ready_results(inflight)
                 body = [p for p in posts if p[0] == "/v1/results"][0][1]["body"]
-                self.assertIn(f"[attachment not sent: {fpath} ({needle}", body)
+                self.assertIn("I couldn't attach a file to this message.", body)
+                self.assertTrue(any(needle in line for line in logs), logs)
                 self.assertNotIn(tid, inflight, "a reported refusal still delivers")
 
     # -- 7. instance isolation ---------------------------------------------- #

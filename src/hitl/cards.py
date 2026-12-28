@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from .manager import HitlManager, HitlStore, default_store
-from .schema import STATUS_CANCELLED, Action, HumanRequirement
+from .schema import STATUS_CANCELLED, STATUS_PENDING, Action, HumanRequirement
 
 CHOICE_KIND = "choice"
 ACTION_KIND = "confirmation"
@@ -69,11 +69,20 @@ def create_choice(question: str, actions: Iterable[Any], guard: str, subject: Di
     return (manager or manager_for(workspace)).create(req)
 
 
+def archive_unposted(manager: HitlManager, req_id: str, now: float) -> None:
+    """Archive a settled card no lane is left to post: its last state is recorded as current first."""
+    done = manager.store.load(req_id)
+    if done is not None and done.terminal:
+        manager.record_projection(done.id, done.revision, None)
+        manager.archive_if_settled(done.id, now)
+
+
 def withdraw_worker_cards(worker: str, workspace: Optional[Path] = None, now: Optional[float] = None,
                           manager: Optional[HitlManager] = None) -> list:
     """Cancel every open card `worker`'s own agent asked (`subject.by_worker`), for a worker being retired:
     its lane posts nothing more, so no lane could update or answer them. Each is recorded as current
-    without a post and archived. Returns their titles and messages, for the owner's notice."""
+    without a post and archived. One the owner already answered is kept: its answer goes to the core.
+    Returns the withdrawn cards' titles and messages, for the owner's notice."""
     import time  # noqa: PLC0415
     manager = manager or manager_for(workspace)
     now = time.time() if now is None else now
@@ -81,11 +90,14 @@ def withdraw_worker_cards(worker: str, workspace: Optional[Path] = None, now: Op
     for req in manager.store.all():
         if req.terminal or (req.subject or {}).get("by_worker") != worker:
             continue
-        manager.cancel(req.id)
+        with manager.store.locked():  # a click takes this lock too, so none lands before the cancel
+            live = manager.store.load(req.id)
+            if live is None or live.status != STATUS_PENDING:
+                continue
+            manager.cancel(req.id)
         done = manager.store.load(req.id)
         if done is None or done.status != STATUS_CANCELLED:
             continue  # answered or settled meanwhile: not withdrawn
-        manager.record_projection(done.id, done.revision, None)
-        manager.archive_if_settled(done.id, now)
+        archive_unposted(manager, done.id, now)
         withdrawn.append(req.message.splitlines()[0] if req.message else req.title)
     return withdrawn

@@ -165,6 +165,16 @@ class Handoff(Base):
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(h.supervise(str(self.wait), str(self.claude), [], wait_s=0.3), 0, "no key to delete")
 
+    def test_without_mkfifo_a_start_is_refused_and_an_earlier_sign_in_stays(self):
+        self.wait.mkdir()
+        (self.wait / "out.log").write_text("an earlier sign-in")
+        ran = []
+        with mock.patch.object(h, "os", mock.Mock(wraps=os, spec=[n for n in dir(os) if n != "mkfifo"])):
+            with self.assertRaisesRegex(h.Refused, "not available on Windows"):
+                self.start(popen=lambda *a, **k: ran.append(a))
+        self.assertEqual(ran, [])
+        self.assertEqual((self.wait / "out.log").read_text(), "an earlier sign-in")
+
     def test_sweep_removes_what_an_ended_or_aged_sign_in_left(self):
         self.assertFalse(h.sweep(self.wait, 600))
         self.start()
