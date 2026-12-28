@@ -9367,7 +9367,7 @@ def check_stranded_destined_proactive() -> dict:
     try:
         sys.path.insert(0, str(REPO_DIR / "src"))
         from presenter_mode import presenter_mode_active
-        from proactive_routing import PROACTIVE_DESTINATIONS, proactive_destination
+        from proactive_routing import PROACTIVE_DESTINATIONS, is_expired, proactive_destination
     except ImportError as e:
         return {"name": name, "status": "warn",
                 "detail": f"could not load proactive_routing: {e}"}
@@ -9382,6 +9382,8 @@ def check_stranded_destined_proactive() -> dict:
         dest = proactive_destination(path.name)
         if dest is None:
             continue  # undestined: activity routing owns it, self-heals
+        if is_expired(path.name, now):
+            continue  # its time is over: every bridge leaves it alone on purpose
         try:
             age = now - path.stat().st_mtime
         except OSError:
