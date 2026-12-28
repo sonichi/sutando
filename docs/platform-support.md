@@ -35,8 +35,8 @@ alter the clipboard, or interrupt a deployed service.
 | Task dispatch | CLI watcher/Monitor path | Implemented [task-dispatcher.ps1](../src/task-dispatcher.ps1); separate one-shot task architecture | Security divergence remains tracked in [#5459](https://github.com/sonichi/sutando/issues/5459); no non-owner isolation claim from parity tests |
 | Startup, restart and stop | Shell lifecycle scripts | Implemented PowerShell scripts; lifecycle ownership and installed supervision need per-service verification | Native child argument/Unicode checks pass; restart stop plans are contract only |
 | Workspace paths with spaces and Unicode | Shared workspace contract | Implemented in the PowerShell/Python resolver | Native fixture passes under deliberately conflicting cp1252/ASCII settings; caller encoding restored |
-| Delivery claims and process identity | POSIX locks and platform process probes | Implemented Windows process handles and locks | Native contention, owner identity, death and claim tests pass; gateway import regression below prevents a blanket gateway claim |
-| AG2 Space gateway / Sparrow | Shared packaged gateway | Blocked at this baseline: importing either entry point raises `TypeError` in the quarantine libc probe on Windows | `outbox-windows.test.py`: 18 methods ran; 17 passed, one failed in two gateway-import subcases |
+| Delivery claims and process identity | POSIX locks and platform process probes | Implemented Windows process handles and locks | Native contention, owner identity, death and claim tests passed independently of gateway imports |
+| AG2 Space gateway / Sparrow | Shared packaged gateway | Both entry points loaded in [later Windows checks](#windows-follow-up). Full agent-loop delivery remains unverified. | On 2026-10-27, 17 of 18 `outbox-windows.test.py` methods passed. Both gateway-import subcases failed in the quarantine probe. |
 | Telegram, Discord and Slack | Shared bridges | Implemented/documented; each bridge's authorization and delivery require independent validation | No real-account delivery tested; Discord interpreter fallback passes with controlled interpreter responses |
 | Still screen capture and description | Native `screencapture`, shared description pipeline | Implemented [System.Drawing backend](../src/sutando_platform.py); description additionally requires its model/service | Source audited; no desktop pixels captured in this verification |
 | Display inventory and per-display capture | Native display indices and separate frames | Partial: [capture server](../src/screen-capture-server.py) exposes a virtual screen; `display`/`all` fall back to virtual-screen capture | Source audited; physical/multiple-monitor behavior unverified |
@@ -114,16 +114,24 @@ The watcher test copies only its production entry point and resolver into a
 disposable fixture, with a clean child environment and no live configuration.
 The startup test's two core launches and installation decisions are mocked; the
 child argument round trips are real. The restart test never stops real services.
-The outbox failure is reproducible through both the source gateway wrapper and
-the packaged gateway: `_probe_rename()` calls `ctypes.CDLL(None)` before reaching
-its existing Windows `os.rename` branch. Preserve this failed evidence until a
-fix has its own Windows result; passing lock tests must not hide a failed import.
 
-As of 2026-11-30, follow-up [PR #5963](https://github.com/sonichi/sutando/pull/5963)
-is open. Its branch fixes that
-quarantine probe and passes 13 native no-clobber tests. The gateway then reaches
-an unrelated unconditional `fcntl` import in `task_hold.py`; full Windows gateway
-startup remains blocked and needs its own fix and end-to-end verification.
+## Windows follow-up
+
+- **Task watcher, 2026-12-22.** On Windows 11 with PowerShell 7.6.9, the
+  [native fixture](https://github.com/sonichi/sutando/pull/5964#issuecomment-7970735236)
+  passed at `8fb7df9f` and with runtime files from `dc296b8ce`. It emitted
+  existing, created and renamed tasks once each and ignored edits and non-tasks.
+  A duplicate-emission control failed as expected. Hosted Windows CI was skipped.
+- **Quarantine, 2026-12-27.** [#5963](https://github.com/sonichi/sutando/pull/5963)
+  merged the fix for the October failure. Windows selects `os.rename` before
+  probing libc with `ctypes.CDLL(None)`. The [December 26 Windows 11 check](https://github.com/sonichi/sutando/pull/5963#issuecomment-8105782560)
+  confirmed that `src/recovery_gate.py` loaded and all 13 quarantine tests passed.
+  [#7768](https://github.com/sonichi/sutando/pull/7768) incorporated the same fix.
+- **Gateway imports, 2026-12-27.** On the November 30 quarantine branch, the
+  next import failure was `fcntl` in `task_hold.py`. [#7863](https://github.com/sonichi/sutando/pull/7863)
+  addressed it and verified that the source wrapper and packaged module loaded
+  on Windows. The round trip used a stand-in server. A [Windows CI run](https://github.com/sonichi/sutando/actions/runs/52187132688/job/161378035289)
+  still failed when the worker pool imported `fcntl` in `pool_delivery.py`.
 
 The [Windows runtime workflow](../.github/workflows/windows-runtime.yml) runs on
 schedule, manual dispatch, or the `windows-ci` PR label. It is skipped on ordinary
@@ -138,7 +146,7 @@ assigned before treating the roadmap as a delivery commitment.
 | Priority | Next bounded outcome | Tracking / required evidence |
 |---|---|---|
 | P0 | Shared non-owner dispatcher protection | [#5459](https://github.com/sonichi/sutando/issues/5459); native dummy-secret denial plus intended allowed operation |
-| P0 | Restore Windows gateway import | Quarantine probe regression above; native source/package import, no-clobber rename and gateway round trip |
+| P0 | Verify Windows gateway delivery end to end | [#7433](https://github.com/sonichi/sutando/issues/7433) tracks Windows CI failures. Verify a real message and reply through a restarted Windows agent. |
 | P0 | Accurate capability advertisement and warning | [#5499](https://github.com/sonichi/sutando/issues/5499); audit all built-in/manifest tools, supported alternatives, and explicit missing-dependency/permission errors |
 | P1 | Keyboard, mouse, browser navigation and display selection | Small outcome-specific adapters/skills with contract tests and real Windows desktop interaction |
 | P1 | Practical meeting joining | Verify joining, audio/video policy, cancellation and permission failures; a URL launch is insufficient |
