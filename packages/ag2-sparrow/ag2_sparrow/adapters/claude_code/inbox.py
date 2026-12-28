@@ -802,7 +802,6 @@ def stage(root, task_id, turn_id, body: bytes) -> dict:
             # This body's descriptor is recorded but its blob is not in place: the identical retry finishes.
             raise Parked("%s: this answer is accepted but its staging did not finish; retried" % task_id)
         raise Refused("%s: staging %s" % (task_id, outcome))
-    records.note_answered(root)
     return _mirror(root, task_id, lifecycle.RESULT_STAGED, {"task_id": task_id, "outcome": outcome}, {"turn_id": turn_id})
 
 
@@ -907,6 +906,7 @@ def main(args) -> int:
             out = confirm(root, args.task_id, args.turn_id, args.nonce, args.text_hash)
         elif verb == "stage":
             out = stage(root, args.task_id, args.turn_id, sys.stdin.buffer.read())
+            records.note_answered(root)     # the session's own answer; `park` stages a failure through stage() too
         elif verb == "publish":
             out = publish(root, args.task_id)
         elif verb == "park":

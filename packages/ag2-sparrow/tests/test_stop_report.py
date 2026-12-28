@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A connector's reason for not answering, from its own state to the bridge's heartbeat (stop_report).
 The runtimes are the connectors' own stand-ins: no account, no network."""
+import io
 import json
 import os
 import sys
@@ -399,17 +400,49 @@ class Claude(claude_t.NoticeBase):
         self.assertEqual(self.look(limit("3pm")), self.limited())
         self.assertEqual(stop_report.load(self.bridge)["since"], first, "the same stop, told once")
 
-    def test_only_an_answer_the_session_gave_is_evidence(self):
-        for outcome, known in (("parked", False), ("staged", True)):
-            lc = types.SimpleNamespace(stage_result=lambda *a, said=outcome: said,
-                                       claims=types.SimpleNamespace(load=lambda task_id: None))
-            with mock.patch.object(inbox, "_lifecycle", return_value=lc), \
-                    mock.patch.object(inbox, "marked", lambda root, task_id, body, **kw: body):
-                try:
-                    inbox.stage(self.root, "task-1", "turn-1", b"hello")
-                except inbox.Refused:
-                    pass
-            self.assertEqual(claude_local_records.answered_at(self.root) > 0, known, outcome)
+    def verb(self, name, *extra, stages="staged", said=b"hello"):
+        """The CLI verb the Mod runs at a turn's end, on a claim that stages and publishes; its exit code."""
+        lc = types.SimpleNamespace(stage_result=lambda *a: stages, publish_and_settle=lambda *a, **kw: "settled",
+                                   claims=types.SimpleNamespace(load=lambda task_id: None))
+        args = types.SimpleNamespace(root=str(self.root), verb=name, task_id="task-1", turn_id="turn-1",
+                                     **dict({"detail": "turn error without a reply", "error_stdin": False}, **dict(extra)))
+        with mock.patch.object(inbox, "_lifecycle", return_value=lc), mock.patch.object(inbox, "print", create=True), \
+                mock.patch.object(inbox, "marked", lambda root, task_id, body, **kw: body), \
+                mock.patch.object(inbox.sys, "stdin", io.TextIOWrapper(io.BytesIO(said))), \
+                mock.patch.object(claude_local_records.time, "time", lambda: self.at[0] + 1):
+            return inbox.main(args)
+
+    def failed(self, code):
+        """A turn that Claude Code ended with the error `code`, as the Mod parks it."""
+        self.assertEqual(self.verb("park", ("error_stdin", True), said=code.encode()), 0)
+
+    def test_only_the_sessions_own_stage_verb_is_evidence(self):
+        self.assertNotEqual(self.verb("stage", stages="parked"), 0)
+        self.assertEqual(claude_local_records.answered_at(self.root), 0.0, "an answer that was refused")
+        self.failed("rate_limit")
+        self.assertEqual(self.verb("park"), 0)
+        self.assertEqual(claude_local_records.answered_at(self.root), 0.0, "a failed or aborted turn")
+        self.assertEqual(self.verb("stage"), 0)
+        self.assertGreater(claude_local_records.answered_at(self.root), 0.0)
+
+    def test_a_failed_turn_never_turns_a_stop_healthy(self):
+        self.look(limit("3pm"))
+        self.assertEqual(self.look(limit("3pm", menu=False)), self.limited())
+        self.failed("rate_limit")
+        for pane in (limit("3pm", menu=False), BOX):
+            self.assertEqual(self.look(pane), self.limited(), "before the reset")
+        self.session = "two"
+        self.look(BOX)
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+        self.assertIsNone(self.look(after("  \u23bf  API Error: 429 rate limited")))
+        self.failed("rate_limit")
+        self.assertIsNone(self.look(after("  \u23bf  API Error: 429 rate limited")))
+        self.assertIsNone(self.look(BOX))
+        out = after("  \u23bf  Login expired \u00b7 Please run /login")
+        self.assertEqual(self.look(out), ("abnormal", "needs-login", None))
+        self.failed("authentication_failed")
+        self.assertEqual(self.look(out), ("abnormal", "needs-login", None))
 
     def test_an_answer_ends_a_closed_limit_before_its_reset(self):
         self.look(limit("3pm"))
@@ -441,14 +474,30 @@ class Claude(claude_t.NoticeBase):
             self.answer()
             self.assertIsNone(self.look(after(line)), line)
             self.look(BOX)
-        for line in ("\u23fa You're out of credits there.", "\u23fa Please run /login", "\u23fa All done."):
+        for line in ("\u23fa You're out of credits there.", "\u23fa Please run /login", "\u23fa All done.",
+                     "\u23fa The message you saw is: Not logged in \u00b7 Please run /login",
+                     "\u23fa Bash(claude -p hi)\n  \u23bf  Invalid API key \u00b7 Please run /login",
+                     "  \u23bf  \u2717 401 OAuth token has expired. Re-authenticate to continue. \u00b7 Retrying in 8s"):
             self.assertIsNone(session_stop.firm(after(line)), line)
+        self.look(BOX)
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+        pinned = BOX + "  \u26a0 Usage limit reached \u00b7 continuing automatically at 1am \u00b7 esc to cancel\n"
+        self.assertIsNone(self.look(pinned), "it waits a limit out")
 
     def test_claude_codes_own_lines_are_the_stop(self):
         for line, why in (("  \u23bf  Login expired \u00b7 Please run /login", "needs-login"),
                           ("  \u23bf  Invalid API key \u00b7 Please run\n     /login", "needs-login"),
                           ("  \u23bf  Please run /login \u00b7 API Error: 401\n\u273b Worked for 0s", "needs-login"),
                           ("\u23fa Not logged in \u00b7 Please run /login", "needs-login"),
+                          ("\u23fa Please run /login \u00b7 API Error: 401", "needs-login"),
+                          ("  \u23bf  OAuth token revoked \u00b7 Please run /login", "needs-login"),
+                          ("  \u23bf  OAuth access token has expired \u00b7 Please run /login", "needs-login"),
+                          ("  \u23bf  Login reached its time limit \u00b7 Please run /login", "needs-login"),
+                          ('  \u23bf  API Error: 401 {"type":"error"} \u00b7 Please run /login', "needs-login"),
+                          ("  \u23bf  \u2717 401 OAuth token has expired. Re-authenticate to continue.", "needs-login"),
+                          ("  \u23bf  You're out of usage credits. Run /usage-credits to adjust your monthly spend limit or\n"
+                           "     /model to switch models.\n\u273b Cooked for 1s \u00b7 done 11:12 PM", "out-of-credits"),
                           ("  \u23bf  Credit balance is too low", "out-of-credits"),
                           ("  \u23bf  You're out of credits. Add more to keep going.", "out-of-credits")):
             self.assertEqual(session_stop.firm(after(line)), why, line)
@@ -456,6 +505,24 @@ class Claude(claude_t.NoticeBase):
         screen = "  Login\n\n  Select login method:\n\n  \u276f 1. Claude account\n    2. Console account\n"
         self.assertEqual(session_stop.firm(screen), "needs-login")
         self.assertIsNone(session_stop.firm(screen + "\n  Login successful\n\n" + BOX))
+
+    def test_what_is_drawn_around_the_box_hides_no_line(self):
+        """Rows as captured in tests/core-input-watch.test.py, tests/_helpers/claude_pane.py and tests/fixtures."""
+        right, named = " " * 44, "\u2500" * 70 + " sutando-worker-17c6 \u2500\n"
+        box = "\u276f\u00a0\n" + RULE
+        above = ("", right + "\u25cf high \u00b7 /effort\n", right + "\u2714 Update installed \u00b7 Restart to update\n",
+                 right + "\u25cf a notice added later\n", "\u25cf high \u00b7 /effort\n", right + "tmux detected \u00b7 scroll with PgUp/PgDn\n",
+                 "Sutando: compacting" + right + "[-]\n\n",
+                 "  \u23bf  Automatic continue stopped \u00b7 your login changed or ended \u00b7 send a prompt to continue\n")
+        below = ("  ? for shortcuts\n", "  \u23f5\u23f5 bypass permissions on \u00b7 1 monitor\n\n  \u23fa main\n"
+                 "  \u25ef general-purpose  Write the summary\u2026 7m 12s\n", "  \u29c9  a-page\n")
+        for line, why in (("  \u23bf  Login expired \u00b7 Please run /login\n", "needs-login"),
+                          ("  \u23bf  Credit balance is too low\n", "out-of-credits"), ("\u23fa Done.\n", None)):
+            for row in above:
+                for edge in (RULE, named):
+                    for under in below:
+                        pane = "\u276f hello\n" + line + "\u273b Worked for 0s\n\n" + row + edge + box + under
+                        self.assertEqual(session_stop.firm(pane), why, pane)
 
     def test_signing_in_again_ends_it_and_an_answer_makes_it_healthy(self):
         out = "  \u23bf  Login expired \u00b7 Please run /login"

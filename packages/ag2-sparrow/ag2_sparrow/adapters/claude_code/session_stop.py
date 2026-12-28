@@ -4,7 +4,8 @@ Three kinds of sign, and only the first is told as a stop:
 - firm: Claude Code's own limit menu, live; or its own error or sign-in screen as the last thing on the pane.
 - doubtful: words that read like a stop anywhere on the pane (a limit banner without its menu, a reply, a
   tool's output), a new session, a startup dialog, a stall. They tell nothing, and end "healthy".
-- evidence that it works: a task the session answered (inbox.stage), or a limit's reset time gone by.
+- evidence that it works: a task the session answered (the `stage` verb; a failed turn's `park` is none),
+  or a limit's reset time gone by.
 Healthy is told only while the newest evidence is newer than the newest sign, firm or doubtful. A limit whose
 menu was closed stands until its reset time or an answer. One small record in the root's state folder keeps
 that across a restart of the supervisor; the words told to the owner are quota_card's, not these."""
@@ -26,12 +27,23 @@ _DOUBT = tuple(rx for name, rx in ABNORMAL_PATTERNS
 _RULE = re.compile(r"^[\s─-╿]*$")
 _DONE = re.compile(r"^\s*[✻✳✶✢✽·*]\s.*\bfor \d+(?:h|m|s)\b")      # "✻ Worked for 3s", under a finished turn
 _PROMPT = re.compile(r"^\s*❯(?!\s*\d+\.\s)")
+# The input box's upper edge, which may name the session.
+_BORDER = re.compile(r"^\s*─{4,}(?: \S.* ─+)?\s*$")
+# Drawn between the last message and the box: notices at the right (effort level, update, tmux hint), a plugin's
+# band with its fold mark, the note that it will not go on by itself.
+_NOTICE = re.compile(r"^ {20,}\S|^\s*(?:\S \w+ · /effort|✔ Update installed\b.*|tmux detected · .*)\s*$"
+                     r"|\S\s{3,}\[[-+]\]\s*$|^\s*⎿\s+Automatic continue stopped · ")
 _BLOCK = re.compile(r"^\s*(?P<mark>[⎿⏺●])\s*(?P<text>.*)$")
-# Whole lines Claude Code prints itself when it cannot call the model.
-_LOGIN_LINE = re.compile(r"[A-Za-z][^\n]{0,600}?\s·\s(?:please )?run /login(?:\s·\s.*)?", re.I)
-_LOGIN_BARE = re.compile(r"please run /login(?:\s·\s.*)?", re.I)
+_TOOL = re.compile(r"^\s*[⏺●]\s+\w[\w .:-]*\(")                # a tool's call: the ⎿ under it is that tool's output
+# Whole lines Claude Code prints itself when it cannot call the model, by its own openings.
+_LOGIN_LINE = re.compile(
+    r"(?:not logged in|login expired|login reached its time limit|invalid api key|oauth (?:access )?token (?:has )?"
+    r"(?:expired|been revoked|revoked)|api error: 401\b.{0,600}?)\s·\s(?:(?:please )?run /login\b.{0,160}|sign in again to continue)"
+    r"|please run /login\s·\sapi error\b.*|(?:✗ )?401 oauth (?:access )?token has expired\. re-authenticate to continue\.", re.I)
+_LOGIN_BARE = re.compile(r"please run /login", re.I)
 _CREDITS_LINE = re.compile(r"credit balance is too low\.?(?:\s·\s.*)?", re.I)
-_CREDITS_OUT = re.compile(r"you're out of (?:usage |extra )?credits\b.{0,120}", re.I)
+_CREDITS_OUT = re.compile(r"(?:you're|your organization is) out of (?:usage |extra )?credits\b.{0,160}", re.I)
+_PINNED = re.compile(r"^\s*⚠\s+Usage limit reached\b", re.I)      # under the box, while it waits a limit out
 _LOGIN_SCREEN = re.compile(r"^\s*Select login method:?\s*$", re.I)
 _SAID = re.compile(r"resets (?:(?P<day>[A-Za-z0-9 ]+), )?(?P<clock>[0-9:]+[ap]m)(?: \((?P<zone>[^)]+)\))?")
 
@@ -61,23 +73,34 @@ def reset_at(said: str, at: float) -> "float | None":
     return None
 
 
-def last_block(text: str) -> "tuple[str, str]":
-    """(mark, text) of the last thing said above the prompt box, its wrapped lines joined; ('', '') when that
-    is not one marked block (a running turn's spinner, a reply of several paragraphs)."""
-    lines = str(text or "").splitlines()
+def _above_box(lines: list) -> list:
+    """The rows above the input box. Rows under it (helpers, a status line) carry the same marks as messages."""
+    for i in range(len(lines) - 1, 0, -1):
+        if _PROMPT.match(lines[i]) and _BORDER.match(lines[i - 1]):
+            return lines[:i - 1]
     prompt = max((i for i, ln in enumerate(lines) if _PROMPT.match(ln)), default=None)
     if prompt is not None and not any(_BLOCK.match(ln) for ln in lines[prompt + 1:]):
-        lines = lines[:prompt]
-    while lines and (_RULE.match(lines[-1]) or _DONE.match(lines[-1])):
-        lines.pop()
+        return lines[:prompt]
+    return lines
+
+
+def last_block(text: str) -> "tuple[str, str]":
+    """(mark, text) of the last thing said above the input box, its wrapped lines joined; ('', '') when that
+    is not one marked block (a running turn's spinner, a reply of several paragraphs) or is a tool's output."""
+    lines = _above_box(str(text or "").splitlines())
+    while lines and any(rx.search(lines[-1]) for rx in (_RULE, _DONE, _NOTICE)):
+        lines = lines[:-1]
     under = []
-    for line in reversed(lines):
-        found = _BLOCK.match(line)
+    for i in range(len(lines) - 1, -1, -1):
+        found = _BLOCK.match(lines[i])
         if found:
+            above = next((ln for ln in reversed(lines[:i]) if ln.strip()), "")
+            if found.group("mark") == "⎿" and _TOOL.match(above):
+                break
             return found.group("mark"), " ".join([found.group("text").strip(), *reversed(under)]).strip()
-        if not line.startswith("    "):
+        if not lines[i].startswith("    "):
             break
-        under.append(line.strip())
+        under.append(lines[i].strip())
     return "", ""
 
 
@@ -108,7 +131,7 @@ def firm(text: str) -> "str | None":
 def doubts(text: str) -> collections.Counter:
     """The lines of the pane that read like a stop, whoever wrote them."""
     lines = (" ".join(detector._DECOR.sub("", ln).split()) for ln in str(text or "").splitlines())
-    return collections.Counter(ln for ln in lines if any(rx.match(ln) for rx in _DOUBT))
+    return collections.Counter(ln for ln in lines if _PINNED.match(ln) or any(rx.match(ln) for rx in _DOUBT))
 
 
 def _own_banner(line: str, rec: dict) -> bool:

@@ -71,7 +71,7 @@ class StopReport:
         return True
 
     def reason(self) -> "str | None":
-        """The reason that stands told, by this process or the one before it."""
+        """The reason being told, by this process or the one before it; None when healthy or nothing is (`hush`)."""
         rec = load(self.state_dir) if self.state_dir else {}
         return rec.get("reason") if _epoch(rec.get("at")) else None
 
@@ -96,7 +96,8 @@ class StopReport:
             self.hush()
 
     def hush(self) -> None:
-        """No row from now on. The reason and its start stay: the same stop seen again is the same stop."""
+        """Tell nothing from now on. The record keeps the last stop and its start for `tell` only, so that the
+        same stop seen again is the same stop; `reason` no longer names it."""
         kept = load(self.state_dir) if self.state_dir else {}
         if _epoch(kept.get("at")):
             self._write(dict(kept, at=None))
