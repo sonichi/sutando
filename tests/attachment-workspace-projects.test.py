@@ -180,14 +180,19 @@ class GatewayTransport(unittest.TestCase):
             return {}
 
         for p in (patch.object(self.mod, "_req", side_effect=fake_req),
-                  patch.object(self.mod, "_registry_owner", side_effect=lambda *_, **__: (self.owner, self.owner_dm)),
+                  patch.object(self.mod, "_registry_owner", side_effect=lambda *_, **__: (self.owner, self._owner_dm_reading())),
                   patch.object(self.mod, "_reenroll_identity", return_value=self.agent),
                   patch.object(self.mod, "_log", side_effect=lambda line, *a, **k: self.logged.append(str(line))),
                   patch.object(self.mod, "resolve_destination",
-                               side_effect=lambda audience, **_: self.owner_dm)):
+                               side_effect=lambda audience, **_: self._owner_dm_reading())):
             p.start()
             self.addCleanup(p.stop)
         self.proj_file = _mk(self.ws / "projects" / "demo" / "file.json")
+
+    def _owner_dm_reading(self) -> str:
+        if isinstance(self.owner_dm, Exception):
+            raise self.owner_dm
+        return self.owner_dm
 
     def _deliver(self, tid: str, room: str, path: str):
         (self.mod.TASKS_DIR / f"{tid}.txt").write_text(f"id: {tid}\naccess_tier: owner\ntask: fixture\n")
@@ -294,6 +299,15 @@ class GatewayTransport(unittest.TestCase):
         with patch.object(self.mod, "_file_item", side_effect=name_then_lose_the_reading):
             media, bodies = self._deliver("tlost", DM, self.proj_file)
         self._assert_named_but_not_delivered("tlost", media, bodies)
+
+    def test_owner_dm_check_that_raises_is_a_refusal_not_a_maybe(self):
+        self.owner_dm = RuntimeError("owner DM lookup broke")
+        media, bodies = self._deliver("tbroke", DM, self.proj_file)
+        self.assertEqual(media, [])
+        self.assertEqual(bodies[0].count(LEFT_OUT), 1)
+        self.assertNotIn("couldn't confirm", bodies[0])
+        self.assertTrue(self._skipped_for(self.mod.OWNER_DM_ONLY), self.logged)
+        self.assertEqual([i["status"] for i in self._file_items("tbroke")], ["PARKED"])
 
     def test_owner_dm_note_says_the_private_chat_was_not_confirmed(self):
         note = self.mod._attachment_note
