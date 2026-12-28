@@ -347,21 +347,20 @@ preflight() {
   done
 
   # macOS permissions — non-fatal, just a hint.
-  # macOS 15+ silently writes a tiny PNG when perm is denied (exit 0).
-  # Denied artifacts are <2KB; real captures are hundreds-of-KB to MB.
-  # Black 5120x2880 PNG compresses to ~43KB, so 5KB is the safe floor.
+  # Preflight only: a real screencapture here makes macOS show its Screen Recording prompt.
   local perms_warn=0
-  local permcheck_ok=1
-  screencapture -x /tmp/sutando-permcheck.png 2>/dev/null || permcheck_ok=0
-  if [ "$permcheck_ok" -eq 1 ]; then
-    # wc -c is portable across BSD (macOS) and GNU coreutils (Homebrew may override).
-    local permcheck_size
-    permcheck_size=$(wc -c < /tmp/sutando-permcheck.png 2>/dev/null | tr -d ' ' || echo 0)
-    if [ "${permcheck_size:-0}" -lt 5000 ]; then permcheck_ok=0; fi
+  local permcheck_ok=1 screen_perm=unknown __py=""
+  if [ -f "$REPO/scripts/python-binary.sh" ]; then
+    . "$REPO/scripts/python-binary.sh"
+    __py="$(resolve_python "$REPO" 2>/dev/null || true)"
   fi
-  rm -f /tmp/sutando-permcheck.png
+  [ -n "$__py" ] && screen_perm="$("$__py" "$REPO/src/sutando_platform.py" screen-recording-permission 2>/dev/null || echo unknown)"
+  [ "$screen_perm" = "denied" ] && permcheck_ok=0
   if [ "$permcheck_ok" -eq 0 ]; then
     log "  ⚠ Screen Recording not granted (System Settings → Privacy → Screen Recording → grant the app running this terminal, then quit + relaunch it)"
+    perms_warn=1
+  elif [ "$screen_perm" != "granted" ]; then
+    log "  ⚠ Screen Recording UNKNOWN — could not check"
     perms_warn=1
   fi
   # $REPO is overridable (tests point it at a scratch dir), so fall back to

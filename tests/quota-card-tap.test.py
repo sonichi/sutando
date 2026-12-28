@@ -55,6 +55,8 @@ class QuotaCard:
         self.reset_at = time.time() + 6 * 3600
         send = cqn.card_sender([sys.executable, str(suite.SCRIPT)], self.ws, lambda *a: None, run=self.inproc)
         self.quota = cqn.QuotaNotice(self.ws, "Claude Code", send, log=lambda *a: None)
+        # The pair is approved already, so a "Use" switches at once; the question has its own test below.
+        self.assertTrue(acc.signins.signin_moves.approve_pair(self.ws, "bob@work.io", "alice@example.com", "Acme"))
 
     def inproc(self, argv, **kw):
         """subprocess.run for this checkout's account_card.py: run in this process, on the suite's fakes."""
@@ -137,6 +139,19 @@ class QuotaCardTaps(QuotaCard, suite.SelfRunBase):
         self.assertEqual(self.intercept(path), sci.ANSWERED)
         self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
         self.told_once(path, "Switched to alice@example.com")
+
+    def test_a_switch_not_approved_yet_is_asked_and_confirmed_while_the_core_is_out_of_usage(self):
+        (self.ws / "state" / "claude-signin-moves.json").unlink()
+        _, eid = self.quota_card()
+        self.assertEqual(self.intercept(self.tap_task("Use alice@example.com · Acme", eid)), sci.ANSWERED)
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io", "asked, nothing switched")
+        asked = self.fake.cards()[-1]
+        self.assertEqual(asked["id"], acc.CORE_CONFIRM_ID)
+        path = self.tap_task(acc.SWITCH_WORDS, f"$card{len(self.fake.calls)}", name="task-yes", source_message_id="$yes",
+                             card_click=json.dumps({"card_id": acc.CORE_CONFIRM_ID, "action": acc.SWITCH_WORDS}))
+        self.assertEqual(self.intercept(path), sci.ANSWERED)
+        self.assertEqual(self.identity()["emailAddress"], "alice@example.com")
+        self.assertTrue(acc.signins.signin_moves.approved(self.ws, "bob@work.io", "alice@example.com", "Acme"))
 
     def test_retry_on_the_quota_card_is_the_limit_holds_to_act_on(self):
         card, eid = self.quota_card()

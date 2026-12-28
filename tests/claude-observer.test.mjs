@@ -129,6 +129,19 @@ test('a completed step records last_success_at and clears the condition', async 
   assert(rec.last_success_at > 0);
 });
 
+test('a failed request keeps its reason when the turn ends in the same moment', async () => {
+  const cases = [['authentication_failed', 'needs-login'], ['rate_limit', 'quota-limit'], ['billing_error', 'out-of-credits']];
+  for (const [error, reason] of cases) {
+    const h = await boot({ SUTANDO_CORE_SESSION: '1' });
+    await h.fire('turn.start', { turnId: 't1' });
+    await h.handlers['turn.step']({ ...h.$ }, { turnId: 't1' }, async function* () { yield* []; return 1; }).next();
+    await Promise.all([h.fire('classic.StopFailure', { error }), h.fire('turn.complete', { turnId: 't1', reason: 'error' })]);
+    await h.flushTimers();
+    const rec = JSON.parse(h.runs.at(-1).init.stdin);
+    assert.deepEqual([rec.phase, rec.condition, rec.reason], ['failed', 'abnormal', reason]);
+  }
+});
+
 test('subagent turns neither change the record nor leak into the main loop', async () => {
   const h = await boot({ SUTANDO_CORE_SESSION: '1', SUTANDO_TMUX_SESSION: 'sutando-core' });
   await h.fire('turn.start', { turnId: 'main' });

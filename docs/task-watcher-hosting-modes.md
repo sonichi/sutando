@@ -8,6 +8,11 @@ produce two notifications for one pending task; it is named under "Known issues 
 issue that closes it. This page is the design as it stands on `main` after #4477, #4585 and #4602;
 the behaviour is pinned by the tests named at the end.
 
+On native Windows, a shell watcher PID cannot establish Windows process identity.
+The Task Watcher badge reports `unknown` and a bound room stays reserved.
+Interactive pane typing declines a lease for the same reason. The journal clears a lock only
+when its native writer is confirmed dead. A busy file or uncertain owner makes it wait.
+
 ## The hosting modes
 
 | mode | who runs the watcher | how tasks reach the agent | when it is used |
@@ -96,7 +101,10 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   answers `owner` only for `access_tier: owner` from a person's channel (`ag2space`, `discord`,
   `telegram`, `slack`, `voice`, `phone`, `chat`) whose sender is not an agent and that is not the
   bridge's own event (`interaction_type: system_event`: the end-of-call task a voice session or a
-  phone call leaves); cron, health-check,
+  phone call leaves). One bridge event also answers `owner`: an s.space schedule's run
+  (`source: ag2space`, `event_type: schedule.fired`) at `access_tier: owner` whose `user_id` is a person
+  or the receiving agent itself (`receiving_instance`, the account a schedule the agent created runs
+  as), so the owner's own scheduled job is not held for the turn's end; cron, health-check,
   API, connector and other machine tasks keep the turn-end submit. Those still `pending` by
   `task_disposition.py` are named in one line attached to that tool's result as `context`
   (`delivered mid-turn via tool result: <names>` in the trail) and leave the buffer. When the turn
@@ -153,7 +161,7 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   does: the Mod types one line into its own tmux pane (`$TMUX_PANE`, passed as `--pane`, never the
   session's selected pane) through `scripts/tmux-send-line.sh --refuse-if-pending`, that turn ends the hold, and every held task, the "go on" one included, is
   then submitted in order. A room message, any other sender or any other words never release it;
-  a definitely refused send (a sender exit after which nothing was typed) leaves the Stop standing,
+  a definitely refused send (a sender exit after which nothing of the line stands) leaves the Stop standing,
   is logged, tells the owner in their DM why, and the next held "go on", if any, is tried. Exit 9 (the
   line typed, Enter withheld) leaves it in the input box: the owner is told to press Enter there or
   clear it, and only a "go on" written after that is tried. A typed release (exit 0) waits for its
@@ -165,6 +173,26 @@ same session watcher can instead be run by a Claude Code Mod, `src/agent/claude/
   restart can send it again. The same status line is shown while submits resolve but start no turn (those are
   still resent). `session.stop` is not hooked: the Mod's floor (`MIN_CLAUDE_VERSION`) is below the
   engine that has the event, and naming it there stops the Mod loading.
+- **A Stop of our own is no person's.** `stop_interrupt.py` (agent-activity) presses Escape for a cancelled
+  task and then types the next announcement itself, which ends the engine's Stop as a person's input does,
+  so the hold above is over in seconds. If that line can't be typed, the hold stays, and the owner is told
+  that the session stopped a cancelled task itself and what is in the way. The Mod knows by a mark for this
+  pane and tmux server, written within 10 seconds of the end of a turn the engine calls `aborted`; one mark
+  is used up by one stopped turn.
+- **A session in which no message starts anything tells its owner.** A failed start is a submit the engine
+  refuses, one it takes with no turn after it, one that stays open while the session is idle, and a turn
+  started by our message that ends with neither a tool call nor an answer, unless the person stopped it. When starts fail for 10 minutes (at least 5
+  refusals, or 2 of the others) the Mod writes one owner message, the same way as for a hold: which
+  session, how many messages still wait and since when, and what helps; after 3 hours a second and last
+  one. What a dead turn took is sent again after 1 and 8 minutes, then every half hour, so one passing
+  server fault heals itself; not at a usage limit. Time behind a running turn, and time the computer sleeps, is not counted. Only a main-loop tool
+  call ends the run as working; the owner then hears that it runs again, and tasks that dead turns took
+  are checked once more. When none of its messages waits any more the run ends without a word. A Stop
+  (above) and a usage limit are not counted: they have notices of their own. The input monitor's
+  `state/core-supervisor*.json` tells the account question, a limit and a running turn, and counts only
+  while that monitor runs. A plugin reload or restart starts over.
+- The engine keeps every open submit and lets it in later, even for a task that is finished by then. After
+  one is given up with no turn since, the next copy goes only once a turn has run, or after two hours.
 - The Mod keeps a delivery trail in `<workspace>/logs/task-watch-mod.log`: each watcher start and
   end, each announcement and stderr line the watcher printed, and each submit's start and outcome
   (`ok`, `failed`, `timeout`, settled late). The watcher itself appends one line per start to
@@ -192,6 +220,9 @@ in the environment of a worker spawn opts that worker out. Either way the launch
 the Mod only when `claude --version` is at least `MIN_CLAUDE_VERSION` in
 `src/agent/claude/task-watch-mod/hooks/version.ts`; below it, it logs one line and the session keeps
 the `Monitor`. The Mod checks the same floor itself.
+A core whose Claude quits within a few seconds of starting is started once more with no plugins at all;
+that session's marker is empty, so it is on the `Monitor` until the next start, which tries the plugins
+again. The reason is on the launcher's stderr and in `<workspace>/logs/restart-attempts.log`.
 The worker default covers Claude workers only: `launch-worker-session.sh` hands a Codex worker to
 `launch-codex-worker-session.sh` before `add_task_watch_mod`, so a Codex worker keeps the supervisor's task notifier.
 

@@ -117,6 +117,8 @@ def probe_watcher_sentinels(state_dir: Path, pid_alive
 
     Enumerated at probe time, so a sentinel written after startup is seen.
     """
+    if os.name == "nt" and pid_alive is _real_pid_alive:
+        return ("unknown", "watcher pid is shell-local", None)
     from util_paths import watcher_sentinel_path, watcher_sentinel_paths
     found = watcher_sentinel_paths(state_dir)
     if not found:
@@ -169,7 +171,10 @@ def probe_pidfile(path: Path, pid_alive) -> tuple[str, str, float | None]:
         # os.kill(0, 0) / negative pids signal the process GROUP, which succeeds
         # and would read as falsely "running" — a 0/negative pidfile is corrupt.
         return ("unknown", f"non-positive pid {pid} in pidfile", None)
-    if pid_alive(pid):
+    alive = pid_alive(pid)
+    if os.name == "nt" and alive is None:
+        return ("unknown", f"pid {pid} unobserved", None)
+    if alive:
         return ("running", f"pid {pid}", None)
     return ("offline", f"pid {pid} dead", None)
 
@@ -235,7 +240,10 @@ def probe_gateway(
     return probe_process(pattern, pgrep)  # absent/unreadable/malformed/stale
 
 
-def _real_pid_alive(pid: int) -> bool:
+def _real_pid_alive(pid: int) -> "bool | None":
+    if os.name == "nt":
+        from outbox import pid_alive
+        return pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True

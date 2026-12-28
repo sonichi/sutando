@@ -51,6 +51,7 @@ os.environ.update({
 })
 
 from ag2_sparrow import remote_gateway_bridge as gb  # noqa: E402
+from _helpers.proactive_lane import known_owner, registry_reply  # noqa: E402
 
 ROOM = "!TargetRoomAbCdEf:ag2.space"
 OWNER_DM = "!OwnerDmRoomXyZ:ag2.space"
@@ -79,6 +80,9 @@ def drain(body, passes: int = 1, name: str = "proactive-1.txt", between=None):
     logs: list[str] = []
 
     def _fake_req(method, path, payload=None, timeout=None, **_kw):
+        reply = registry_reply(gb, method, path, payload, OWNER_DM)
+        if reply is not None:
+            return reply
         if method == "POST" and path.endswith("/media"):
             media.append((path, payload))
         elif method == "POST":
@@ -96,7 +100,8 @@ def drain(body, passes: int = 1, name: str = "proactive-1.txt", between=None):
             if i and between:
                 between(i)
             (tmp / name).write_text(text, encoding="utf-8")
-            gb._post_proactive()
+            with known_owner(gb):
+                gb._post_proactive()
     finally:
         (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.PROACTIVE_ROOM,
          gb._req, gb.PROACTIVE_CLAIM_GATE, gb._log) = saved
@@ -162,7 +167,7 @@ def main() -> int:
 
     messages, media, logs = drain(f"[channel: {ROOM}]\nsee /Users/someone/private/notes.txt\n[file: {CSV}]\n",
                                   name="proactive-i.txt")
-    check(len(messages) == 1 and messages[0].get("body") == gb.team_result_guard.TEAM_LEAK_RESULT,
+    check(len(messages) == 1 and messages[0].get("body") == gb.team_result_guard.HELD_BACK_MESSAGE,
           f"i) the withheld notice is posted, got {messages}")
     check(media == [], f"i) no attachment reaches a room whose body was withheld, got {media}")
     withheld = [line for line in logs if "attachment(s) withheld" in line]

@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
     --timeout) TIMEOUT="${2:?}"; shift 2 ;;
     --fence) FENCE_PRED="${2:?}"; FENCE_ACTION="${3:?}"; FENCED=1; shift 3 ;;
     --fence-keys) FENCE_PRED="${2:?}"; FENCED=keys; shift 2 ;;
+    --account-answer) shift ;;
     --) shift; break ;;
     *) echo "tmux-pane-keys: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -69,6 +70,13 @@ SERVER_PATH="PATH=\"\$PATH\":$(tmux_quote "$PATH"); export PATH;"
 ORPHAN="$SERVER_PATH mv $(tmux_quote "$TICKET.claimed") $(tmux_quote "$TICKET.orphaned")"
 CLAIM="$SERVER_PATH mv $(tmux_quote "$TICKET") $(tmux_quote "$TICKET.claimed") && case \"\$(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p $PPID 2>/dev/null)\" in \"$STARTED\"*Z*) $ORPHAN; false ;; \"$STARTED\"*) true ;; *) $ORPHAN; false ;; esac"
 
+# Set by tmux_pane_keys.py for a confirm or cancel key: never sent while the account screen is drawn.
+SHOWN="${TMUX_PANE_KEYS_SCREEN_GUARD:-}"
+if [ -n "$SHOWN" ] && [ -n "$FENCED" ]; then FENCE_PRED="#{&&:#{==:$SHOWN,0},$FENCE_PRED}"; fi
+# The account screen's own answer: the sender, not its caller, makes the screen a condition of it.
+REQUIRED="${TMUX_PANE_KEYS_SCREEN_REQUIRED:-}"
+if [ -n "$REQUIRED" ]; then FENCE_PRED="#{&&:$REQUIRED,$FENCE_PRED}"; fi
+
 KEYS="send-keys -t $(tmux_quote "$TARGET")"
 for key in "$@"; do
   # As argv, a trailing ';' ends the command and a trailing '\;' is a literal ';'.
@@ -89,14 +97,16 @@ else
   # when the pane is back in a mode at the moment of sending.
   if [ -n "$EXPECTED_PID" ]; then
     SAFE="#{&&:#{==:#{pane_pid},$EXPECTED_PID},#{==:#{pane_in_mode},0}}"
+    [ -z "$SHOWN" ] || SAFE="#{&&:#{==:$SHOWN,0},$SAFE}"
     SEND="copy-mode -q -t $(tmux_quote "$TARGET") ; if-shell -F -t $(tmux_quote "$TARGET") $(tmux_quote "$SAFE") $(tmux_quote "$KEYS") $(tmux_quote "run-shell $(tmux_quote "$ORPHAN")")"
   else
-    SEND="copy-mode -q -t $(tmux_quote "$TARGET") ; if-shell -F -t $(tmux_quote "$TARGET") '#{pane_in_mode}' $(tmux_quote "run-shell $(tmux_quote "$ORPHAN")") $(tmux_quote "$KEYS")"
+    HELD="#{pane_in_mode}"; [ -z "$SHOWN" ] || HELD="#{||:#{pane_in_mode},$SHOWN}"
+    SEND="copy-mode -q -t $(tmux_quote "$TARGET") ; if-shell -F -t $(tmux_quote "$TARGET") $(tmux_quote "$HELD") $(tmux_quote "run-shell $(tmux_quote "$ORPHAN")") $(tmux_quote "$KEYS")"
   fi
 fi
 printf '%s\n' "$SEND" > "$WORK/cmd"
 bounded if-shell "$CLAIM" "$SEND"; rc=$?
 # Withheld is read from the orphaned ticket: a failing run-shell would put the pane in view mode (tmux < 3.5).
-{ [ -z "$FENCED" ] && [ -z "$EXPECTED_PID" ]; } || [ "$rc" != 0 ] || [ ! -e "$TICKET.orphaned" ] || rc=1
+{ [ -z "$FENCED" ] && [ -z "$EXPECTED_PID" ] && [ -z "$SHOWN" ]; } || [ "$rc" != 0 ] || [ ! -e "$TICKET.orphaned" ] || rc=1
 cat "$WORK/out"; cat "$WORK/err" >&2
 exit "$rc"

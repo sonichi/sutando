@@ -229,8 +229,9 @@ for i, t in [(1, 600), (2, 1200), (3, 1800), (4, 2400)]:
 import os
 import sys
 import tempfile
-import threading
 import time as _time
+
+from _helpers.watcher_passes import WatcherPasses
 
 
 class _StubApp:
@@ -297,7 +298,7 @@ if _mod is not None:
     _mod._session_changes.clear()
     check("realmod-recovery-healthy", _mod._socket_healthy() is True)
 
-    # Loop-level: run the REAL result_watcher thread.
+    # Loop-level: run the REAL result_watcher, one pass at a time.
     for d in (_mod.RESULTS_DIR, _mod.ARCHIVE_RESULTS_DIR, _mod.STATE_DIR,
               _mod.REPO / "tasks"):
         Path(d).mkdir(parents=True, exist_ok=True)
@@ -314,17 +315,15 @@ if _mod is not None:
     now = _time.time()
     _mod._session_changes.clear()
     _mod._session_changes.extend([now - 10, now - 5, now - 1])
-    threading.Thread(target=_mod.result_watcher, daemon=True).start()
-    _time.sleep(2.5)
+    passes = WatcherPasses(_mod)
+    passes.next()
     check("watcher-suppresses-heartbeat-under-churn",
           not hb.exists(),
           "result_watcher must not write the heartbeat while churn is active")
 
-    # Phase B: churn drains — the loop must resume writing within ~2 ticks.
+    # Phase B: churn drains — the loop must resume writing in its next pass.
     _mod._session_changes.clear()
-    deadline = _time.time() + 6
-    while _time.time() < deadline and not hb.exists():
-        _time.sleep(0.25)
+    passes.next()
     check("watcher-resumes-heartbeat-after-churn",
           hb.exists(),
           "result_watcher must resume the heartbeat once churn subsides")

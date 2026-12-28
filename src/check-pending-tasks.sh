@@ -141,6 +141,14 @@ held_elsewhere() {
   [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]
 }
 
+# Another seat's task by the one rule result_publish.py also refuses on (src/seat_guard.py): a
+# pool worker holds it, or it is addressed to a pool worker's agent (fb_1ab44366dd). rc 0 foreign;
+# anything else, a missing interpreter included, is not.
+seat_foreign() {
+  [ -n "$PYBIN" ] && [ -f "$REPO_DIR/src/seat_guard.py" ] || return 1
+  "$PYBIN" "$REPO_DIR/src/seat_guard.py" foreign "$WORKSPACE" "$1" >/dev/null 2>&1
+}
+
 # A delivered result is claimed out of results/ within about a second
 # (proactive-loop's own documented poller latency) — by the time this hook
 # next runs, `results/<id>.txt` is routinely already gone even though the
@@ -286,6 +294,7 @@ sys.stdout.write("".join(str(p) + "\0" for p in sort_tasks_by_priority(first) + 
     BASENAME=$(basename "$f")
     TASK_ID="${BASENAME%.txt}"
     held_elsewhere "$TASK_ID" "$f" && continue
+    seat_foreign "$TASK_ID" && continue
     already_delivered "$TASK_ID" "$f" && continue
     task_in_progress "$TASK_ID" "$f" && continue
     UNPROCESSED_NAMES="$UNPROCESSED_NAMES $BASENAME"

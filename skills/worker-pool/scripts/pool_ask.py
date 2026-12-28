@@ -44,11 +44,13 @@ sys.path.insert(0, str(_HERE))
 # it lands in is parsed for headers. Repo root is parents[3] from here.
 sys.path.insert(0, str(_HERE.parents[2] / "src"))
 from task_body_guard import confine_user_content, header_safe_value  # noqa: E402
-import skill_config  # noqa: E402
+import skill_config, watched_tasks  # noqa: E401,E402
+from local_task_protocol import valid_archive_lookup_id  # noqa: E402
 
 pr = _sibling("pool_roster")
 rt = _sibling("pool_router")
 sup = _sibling("pool_supervise")
+pd = _sibling("pool_delivery")
 
 SOURCE = "pool-ask"
 NO_SEND = "[no-send]"
@@ -127,13 +129,18 @@ def resolve_in(roster, name: str) -> str:
 
 def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
             tier: str = "team", relayed_from: "str | None" = None,
-            parent_task: "str | None" = None, parent_generation: "int | None" = None) -> str:
-    """The task file. `task:` is the LAST header: everything below it is body."""
+            parent_task: "str | None" = None, parent_generation: "int | None" = None,
+            target_only: bool = False, only_read: bool = False) -> str:
+    """The task file. `task:` is the LAST header: everything below it is body. `target_only` marks it
+    for `to` alone, which a folder switch honours by moving it with that worker."""
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}: {tier!r}")
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     reply = (f"Reply by writing results/{task_id}.txt whose FIRST line is {NO_SEND} "
              f"(the asker reads the file directly; nothing is posted to a room).")
+    if only_read:
+        reply += (" This is part of a message that was only sent to be read, not answered: post nothing about it "
+                  "anywhere, tell nobody else, and make no other task from it without --parent-task.")
     # Team-tier collaborator by default (never an owner waiting); relayed content keeps
     # its tier. Branch on intent, sanitize for emission: an unnameable origin is refused.
     origin_of = header_safe_value(relayed_from).strip() if relayed_from is not None else None
@@ -149,27 +156,44 @@ def compose(task_id: str, to: str, question: str, *, sender: str, wait: bool,
         lines.append("collaborator: true")
     if to != pr.CORE:
         lines.append(f"requested_worker: {to}")
+        if target_only:
+            lines.append(f"{pd.TARGET_ONLY_HEADER}: {header_safe_value(to)}")
     if parent_task:
         lines.append(f"parent_task: {header_safe_value(parent_task)}")
         if parent_generation is not None:
             lines.append(f"parent_generation: {int(parent_generation)}")
+    if only_read:
+        lines.append("only_read: true")
     origin = f"[pool-ask from {sender}" + (f", relaying {origin_of}" if origin_of else "") + "]"
     body = confine_user_content(question.strip())
     lines.append(f"task: {origin} {body}\n\n{reply}")
     return "\n".join(lines) + "\n"
 
 
+def _parent_only_read(ws: Path, sender: str, parent_task: str) -> bool:
+    """Whether the message behind `parent_task` was only read, or that cannot be told: in the shared tasks/, and in
+    the asker's own folder when it has one."""
+    folders = [ws / "tasks"]
+    own = _sibling("pool_handoff").own_dirs(ws, sender) if sender != pr.CORE else None
+    if own is not None:
+        folders.append(Path(own[0]))
+    return any(watched_tasks.only_read(ws / "state", tasks, parent_task) is not False for tasks in folders)
+
+
 def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
         sleep=time.sleep, tier: str = "team", relayed_from: "str | None" = None,
         parent_task: "str | None" = None, parent_generation: "int | None" = None,
-        allow_handoff: bool = True, runner=None) -> dict:
+        allow_handoff: bool = True, runner=None, task_id: "str | None" = None) -> dict:
     ws = Path(workspace)
     roster = pr.load_roster(ws)     # one snapshot: the recipient is resolved and routed against it
     rid = resolve_in(roster, to)
     sender = whoami()
     if rid == sender:
         raise ValueError("that is you")
-    task_id = f"task-{secrets.token_hex(9)}"
+    if task_id is None:
+        task_id = f"task-{secrets.token_hex(9)}"
+    elif not (task_id.startswith("task-") and valid_archive_lookup_id(task_id)):
+        raise ValueError(f"not a task id: {task_id!r}")
     ph = _sibling("pool_handoff")
     # Read once: every decision below and the folder written use this one answer.
     dirs = ph.own_dirs(ws, rid) if rid != pr.CORE else None
@@ -182,10 +206,13 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     # Only a supervision probe (no hand-off allowed) reaches an own-dir worker here: into its own inbox.
     tasks = Path(dirs[0]) if own else ws / "tasks"
     tasks.mkdir(parents=True, exist_ok=True)
+    only_read = bool(parent_task) and _parent_only_read(ws, sender, parent_task)
+    if only_read:
+        watched_tasks.carry(ws / "state", task_id)      # before the file: no seat sees it unmarked
     tmp = tasks / f".{task_id}.txt.tmp"
     tmp.write_text(compose(task_id, rid, question, sender=sender, wait=wait_s > 0, tier=tier,
                            relayed_from=relayed_from, parent_task=parent_task,
-                           parent_generation=parent_generation), encoding="utf-8")
+                           parent_generation=parent_generation, only_read=only_read), encoding="utf-8")
     os.replace(tmp, tasks / f"{task_id}.txt")
     out = {"task_id": task_id, "to": rid, "from": sender, "task_file": str(tasks / f"{task_id}.txt")}
     if parent_task:
@@ -202,6 +229,51 @@ def ask(workspace, to: str, question: str, *, wait_s: float = 0.0,
     if wait_s > 0:
         out["reply"] = wait_for_reply(ws, task_id, wait_s, sleep=sleep)
     return out
+
+
+def wake(workspace, to: str, question: str, *, task_id: str, admit=None) -> dict:
+    """A target-only ask for supervision: the task reaches worker `to` and no one else, the core included.
+    Returns {task_id, to, from, folders, reached, why?, task_file?}; `reached` is decided under the lock.
+    `admit(folders)` runs under that lock before anything is written: a dict it returns ends the wake."""
+    import connections
+    ws = Path(workspace)
+    roster = pr.load_roster(ws)
+    rid = resolve_in(roster, to)
+    sender = whoami()
+    if rid in (pr.CORE, sender):
+        raise ValueError("a wake is for another worker")
+    if not (task_id.startswith("task-") and valid_archive_lookup_id(task_id)):
+        raise ValueError(f"not a task id: {task_id!r}")
+    # Route, sentinel, publish and the reached check all run under the lock a folder switch takes first.
+    with pd.wake_switch_lock(ws, rid):
+        state = connections.worker_dirs_state(rid, ws)
+        out = {"task_id": task_id, "to": rid, "from": sender, "folders": state or "shared", "reached": False}
+        if state not in ("", "own"):
+            return {**out, "why": "folders-switching"}
+        dirs = connections.worker_dirs(rid, ws) if state == "own" else None
+        if state == "own" and dirs is None:
+            return {**out, "why": "own-folders-unreadable"}
+        refused = admit(state) if admit else None
+        if refused is not None:
+            return {**out, **refused}
+        tasks = Path(dirs[0]) if dirs else ws / "tasks"
+        tasks.mkdir(parents=True, exist_ok=True)
+        tmp, final = tasks / f".{task_id}.txt.tmp", tasks / f"{task_id}.txt"
+        tmp.write_text(compose(task_id, rid, question, sender=sender, wait=False, target_only=True),
+                       encoding="utf-8")
+        if dirs:
+            os.replace(tmp, final)
+            return {**out, "reached": True, "task_file": str(final)}
+        task = {"id": task_id, "source": SOURCE, "requested_worker": rid}
+        try:
+            staged = rt.route(ws, task, roster, payload=tmp, target_only=True)
+            if rid not in staged["delivered"] + staged["already"]:
+                return {**out, "why": "not-delivered", "route": staged}
+            os.replace(tmp, final)
+        finally:
+            tmp.unlink(missing_ok=True)
+        out["route"] = rt.route(ws, task, roster, renotify=True, target_only=True)
+        return {**out, "reached": pd.find(ws, rid, task_id) is not None, "task_file": str(final)}
 
 
 def handoff_ask(ws: Path, route: dict, task_id: str, rid: str, sender: str, question: str, *,

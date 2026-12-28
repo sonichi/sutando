@@ -30,6 +30,9 @@ INFLIGHT_DIR="$WORKSPACE_DIR/state/task-notifier-inflight"
 PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 # shellcheck source=../../../../scripts/python-binary.sh
 . "$REPO/scripts/python-binary.sh"
+# shellcheck source=../../../line-lock.sh
+. "$REPO/src/line-lock.sh"
+. "$REPO/src/stop-child.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
 PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
@@ -37,6 +40,8 @@ PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
 # leading marker into scrollback -- capture-pane -p alone never sees it.
 CAPTURE_SCROLLBACK_LINES="${SUTANDO_NOTIFIER_CAPTURE_SCROLLBACK_LINES:-2000}"
 POLL_INTERVAL="${SUTANDO_NOTIFIER_POLL_INTERVAL:-0.5}"
+# How long to wait for another sender's line, or a person taking the keyboard, before leaving the task queued.
+LINE_WAIT="${SUTANDO_NOTIFIER_LINE_WAIT:-10}"
 # One tmux write past ~1 KB reaches the CLI as only its tail (measured: 1022 bytes),
 # so a paste goes in chunks well below that, each read back before the next.
 PASTE_CHUNK=256
@@ -64,8 +69,8 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  kill -TERM "-$watcher_pid" 2>/dev/null || kill -TERM "$watcher_pid" 2>/dev/null || true
-  wait "$watcher_pid" 2>/dev/null || true
+  # 30 s outlasts the watcher's slowest step, a handler bounded at 10 s.
+  stop_child_group "$watcher_pid" 30 log_notifier || true
   watcher_pid=""
 }
 
@@ -94,6 +99,7 @@ standby_end_log() {
 trap 'exit 0' HUP INT TERM
 
 cleanup_notifier() {
+  trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
   # The watcher goes FIRST: the ending is logged from here, and a probe that ran
   # before the watcher was stopped would delay its kill past a caller's patience.
   stop_watcher
@@ -246,6 +252,7 @@ wait_for_core_healthy() {
   local started
   started="$(date +%s)"
   while ! core_is_healthy; do
+    settle_left_text
     target_pane_is_live || return 1
     if [ $(( $(date +%s) - started )) -ge "$CORE_READY_TIMEOUT" ]; then
       log_notifier "core did not become healthy within ${CORE_READY_TIMEOUT}s"
@@ -526,8 +533,27 @@ deliver_prompt() {
   local rc=0
   grow_window "$(rows_for "$2")" || log_notifier "could not grow the window for $1; a prompt taller than the box will not verify"
   deliver_prompt_grown "$@" || rc=$?
+  drop_line
   restore_window
   return $rc
+}
+
+# Held from the first byte typed until the prompt has left the composer, so a person's own Enter never sends it.
+own_line() {
+  local rc=0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT" || rc=$?
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
+  [ "$rc" -ne 0 ] || return 0
+  if [ "$rc" -eq 75 ]; then log_notifier "a person left unsent text in the composer; not typing $1 yet"
+  else log_notifier "another sender has the composer, or a person is taking it; not typing $1"; fi
+  return 1
+}
+
+# Text left in shell mode reads as an unhealthy pane, so it is settled while waiting for a healthy one.
+settle_left_text() {
+  turn_unsettled "$TMUX_SOCKET" "$SESSION" || return 0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
 }
 
 deliver_prompt_grown() {
@@ -542,6 +568,7 @@ deliver_prompt_grown() {
     log_notifier "result for $filename appeared while waiting for the core; not delivering"
     return 0
   fi
+  own_line "$filename" || return 1
   while :; do
     # ONE snapshot is the last read before the paste and is judged whole:
     # healthy (an abnormal banner or a gate fails it) and composer empty
@@ -701,6 +728,7 @@ nudge_deliver() {
   local rc=0
   grow_window "$(rows_for "$(nudge_prompt)")" || log_notifier "nudge: could not grow the window"
   nudge_deliver_grown || rc=$?
+  drop_line
   restore_window
   return $rc
 }
@@ -712,6 +740,7 @@ nudge_deliver_grown() {
     log_notifier "nudge: core did not become healthy; not nudging"
     return 1
   fi
+  own_line nudge || return 1
   baseline_esc="$(capture_view_esc)"
   baseline_raw="$(printf '%s\n' "$baseline_esc" | strip_sgr)"
   if ! pane_text_is_healthy "$baseline_raw"; then
@@ -809,7 +838,12 @@ submit_task_grown() {
       return 0
     fi
     log_notifier "prompt for $filename is staged but unsent; resuming its submission"
-    press_enter_and_confirm "$filename" "$prompt" "$incarnation" || return 0
+    own_line "$filename" || return 0
+    if ! press_enter_and_confirm "$filename" "$prompt" "$incarnation"; then
+      drop_line
+      return 0
+    fi
+    drop_line
   elif [ "$live_rc" -eq 0 ]; then
     log_notifier "prompt for $filename was already submitted to this core; awaiting its result, not re-typing"
   elif composer_is_cut_prompt "$raw" "$prompt"; then

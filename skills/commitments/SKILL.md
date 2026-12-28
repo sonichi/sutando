@@ -1,0 +1,161 @@
+---
+name: commitments
+description: "Record the owner's deferred asks (\"when it's live, share it with them\", \"once merged, tell me\", \"after she replies, send the doc\") as Commitments rows, and keep them until done. Use on any owner message that asks for something to happen later, and every loop pass to fire due rows."
+user-invocable: true
+---
+
+# commitments
+
+An owner's ask that waits on something (a merge, a deploy, a time, someone's reply, any check)
+is a commitment. Record it in the same turn, from the task that carried it:
+
+```bash
+python3 skills/commitments/scripts/commitments.py add --asked-by <owner id> \
+  --quote "<his exact words>" --link <message permalink> --holder <agent id that will do it> \
+  --trigger <spec> --do "<the action>" --from <task id> [--deadline <ISO with offset>] \
+  [--summary "<one line the agents room may read>"]
+```
+
+It prints the id (`cm-xxxxxxxx`). Triggers are structured specs, never words to interpret:
+
+| spec | fires when |
+| --- | --- |
+| `pr:OWNER/REPO#N:merged` | the PR is merged (`gh pr view`) |
+| `pr:OWNER/REPO#N:deployed[:WORKFLOW]` | merged, and a run of WORKFLOW (default: a workflow whose name has "deploy") on the merge commit concluded success |
+| `time:<ISO with offset>` | that time has passed |
+| `reply:<room>/<@person>` | that person posted in the room after the row was made |
+| `reply:<room>/<$event>` | a message replying in or threaded on that event came after it |
+| `check:file_exists <workspace-relative path>` | that file exists under the workspace |
+
+`check:` takes only this registered read-only predicate, with a validated argument; anything else is
+refused at `add`. No trigger runs a shell command. Network checks (a URL's status) wait for a
+destination policy, so none is registered.
+
+## Every loop pass
+
+This skill only reminds. Before doing a due action, the holder checks whether it has already
+happened (the PR comment exists, the message was sent), does it once, and then runs `done <id>`;
+a due row may be shown again. A due row is a reminder, not permission to act: the usual approvals
+still apply. If an earlier attempt may have succeeded and there is no receipt, check the actual
+outcome before repeating the action. Nothing here performs an action; there is no `doing` claim on the
+action itself, because the check-first rule is what keeps a repeat harmless.
+
+The proactive loop runs this in its step 2. Pool workers have no per-pass loop of their own (they
+are task-driven); the core's pass covers every row this host recorded, whoever holds it.
+
+```bash
+python3 skills/commitments/scripts/commitments.py due
+```
+
+It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
+commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
+`config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
+tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
+`COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
+no reminder went out; never in the pass that first reminded the holder. That question names the
+holder by its s.space display name, says what was promised (its `--summary`) and the deadline in the
+owner's local time, keeps the id in its context line, and offers three choices on a card, each
+described in plain words only: **Drop it**, **Keep waiting**, **Escalate** (below).
+
+With `COMMITMENTS_LEAD` set to an agent id (the owner's lead agent, for example
+`@your-lead.agent:s.space`; empty by default), an overdue row goes to that lead first: one
+mention in the room the reminder used, with the same plain text and the lead's choices (drop it,
+keep waiting, escalate, or take it over / reassign it), recorded as `lead_notified_at`. The owner is
+asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
+says when the lead was told. A row the lead escalated reaches the owner through the escalation
+instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
+above. A lead notice that surely was not sent sends the owner's question in the same pass (it says
+the lead could not be reached); one whose outcome is unknown counts as sent once its 15-minute claim
+closes, and the owner is asked a window later. When this agent is the lead, `due` prints the row for
+it to decide instead of mentioning it.
+Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
+mid-send is never repeated (closed as uncertain after 15 minutes and reported),
+files rows held while the room was unreachable, and prints each due row as
+`id<TAB>holder<TAB>action`, followed by that reminder line. A due row you hold: check it has not
+already happened, do the action once, then
+
+```bash
+python3 skills/commitments/scripts/commitments.py done <id>
+python3 skills/commitments/scripts/commitments.py drop <id> --reason "<why>"   # the owner called it off
+python3 skills/commitments/scripts/commitments.py list [--holder <agent id>] [--all]
+```
+
+### The owner's click on an overdue card
+
+The card's buttons carry no command or id, so the owner reads only plain words. A `chose` line from
+`pending_questions_reader.py clicks` for **Drop it**, **Keep waiting** or **Escalate** on that
+question maps to one command: pass the label and the question's context line (`Commitment <id>; …`
+or `Commitments table row <row>; …`), as the pending question's row holds it, then ack the click:
+
+```bash
+python3 skills/commitments/scripts/commitments.py on-click --label "<label>" --context "<context line>"
+```
+
+**Drop it** runs `drop <id>`. For a shared-table row (the scanner never writes Status) it reads
+the row back: until it reads Dropped it prints `pending: <the Status edit to make>` and exits 3;
+make the edit, run `on-click` again, and ack the click only on exit 0. **Keep waiting** changes
+nothing, and **Escalate** runs
+`escalate <id>` (or `escalate --room-row <row>`), which can also be run directly:
+
+```bash
+python3 skills/commitments/scripts/commitments.py escalate <id>            # a local row
+python3 skills/commitments/scripts/commitments.py escalate --room-row <row>  # a shared-table row
+```
+
+`escalate` asks the holder's lead (`COMMITMENTS_LEAD`), marked urgent and saying the owner asked,
+to find a solution: push the holder, reassign it, take it over, or drop it with a reason. With no
+lead set, a holder that is the lead, or a lead that could not be reached, it pings the holder again
+instead, marked urgent, asking for a status reply or the named blocker. The card's Escalate button
+says which ("Ask <lead> to find a solution" or "Ping <holder> again now, marked urgent"). It records
+`escalated_at` and `escalated_to` with the send, under the row's claim lock; while it is in flight or
+sent, the lead report and the owner's overdue question are not sent. A second `escalate` sends
+nothing (exit 1). If the row is still open `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30)
+later, `due` asks the owner once more, saying the lead was asked to find a solution (or the holder
+did not answer) and it is still open (Drop it / Keep waiting).
+
+## Where the rows live
+
+`<workspace>/state/commitments.json` is the local cache and its only writer is
+`scripts/commitments_store.py` (locked, staged and renamed whole). Each change is also filed as a
+row of the "Commitments" database in the owner's agents room: the room the installed
+pending-questions store uses, through its room client. While that room is unreachable the change is
+held in the cache and `due` files it later. Rows are evaluated by the host that recorded them.
+
+The quote, link, action and trigger never leave the local cache, whichever room the ask came from.
+The room row carries only the id, holder, trigger kind, status, deadline and the `--summary` you
+wrote to be shared; without `--summary` the row stays local. Holder mentions and owner notices name
+the row by its summary too.
+
+## The intake gate
+
+The skill declares a `result_gate` (`scripts/commitments_gate.py`). `src/result_publish.py` refuses
+(exit 4) a result for an owner's message (a `task-*` result whose task is `access_tier: owner` or
+has none, not cron, not a card click or event playbook) unless its `commitment: <id>` lines name
+exactly the rows recorded `--from` that task, or it says `commitment: none` and the task recorded none. It reads no
+intent from the words: you judge whether the message defers anything, and the gate only checks
+that the judgement was written. The marker lines are removed before the body is delivered. Remove
+the skill and results publish as before.
+
+## For agents without Sutando
+
+In the opted-in room's Commitments table, add a row in the same turn as the deferred ask.
+Fill **Action** with a short, room-safe summary only; **Status** = Open; **Holder** = the exact
+Matrix agent ID; **Trigger kind** = time, pr, or reply; **Trigger spec** =
+`time:<ISO with UTC offset>`, `pr:OWNER/REPO#N:merged|deployed` (approved public repo only),
+or `reply:<this room>/<@person|$event>`. Optionally set **Deadline** to an ISO time with an
+offset. Leave **Host**, **Commitment id**, **Recovery**, and **Reminder state** blank.
+Never copy private wording, private links, or raw instructions. When finished or canceled,
+set **Status** to Done or Dropped. The scanner writes **Reminder state** = Due, not Status,
+so a stale write does not reopen a closed row. A reminder never grants permission to act.
+
+The pilot is off by default. Its settings are this skill's `manifest.json` `config` keys (an env
+var or the host's `.env` of the same name overrides, per skills/MANIFEST.md); set
+`COMMITMENTS_SHARED_ROOM` to the approved room; this does
+not change the Pending Questions room or move existing local records. Initialize the existing
+Commitments table's `trigger_spec` and `reminder_state` text columns before the first room-only
+test. Set `COMMITMENTS_SHARED_SCANNER_HOST` to one core host label and use one workspace on that
+host. Set `COMMITMENTS_SHARED_HOLDERS` and `COMMITMENTS_SHARED_PUBLIC_REPOS` to space-separated
+allowlists; a malformed holder id turns the pilot off. Do not enable a second scanner or move it without carrying its local claim state.
+The scanner rechecks the room before each send; a close concurrent with an already in-flight
+send can still arrive too late to suppress it. Verify a non-Sutando add, one reminder across
+overlapping passes, and Done suppressing a future notice before expanding beyond the pilot.

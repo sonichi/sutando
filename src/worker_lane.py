@@ -277,9 +277,12 @@ def is_worker_card_lane(instance: str, worker: str, workspace=None, room_id: str
 
 def note_lane(worker: str, room_id: str = "", workspace=None):
     """The identity row whose lane posts `worker`'s note bound for `room_id`, or None when none can: a room
-    names its server's serving identity; a note naming no server goes to the home lane."""
+    names its server's serving identity; a note naming no server goes to the home lane, and one bound
+    for a room id that names none to the lane a card for it would take."""
     from connections import server_of_room, worker_identity, _serving
     server = server_of_room(room_id or "")
+    if room_id and not server:
+        return card_lane(worker, room_id, workspace)
     if not server:
         return primary_identity(worker, workspace)
     row = worker_identity(worker, workspace, server=server)
@@ -296,11 +299,11 @@ def is_worker_note_lane(instance: str, worker: str, room_id: str = "", workspace
 
 def claim_gate(worker: str, *, instance: str = "", workspace=None, route=None):
     """Claim only this worker's stamped notes through their destination lane."""
-    from proactive_routing import lane_claims_proactive
+    from proactive_routing import is_expired, lane_claims_proactive
     def gate(path, text=None):
         """`text`: the body of a file the bridge has already claimed. Its live name `path` is gone
         while the claim is held, so the body is judged as given, never re-read from that name."""
-        if not lane_claims_proactive(path.name, worker):
+        if not lane_claims_proactive(path.name, worker) or is_expired(path.name):
             return False
         if not instance:
             return True

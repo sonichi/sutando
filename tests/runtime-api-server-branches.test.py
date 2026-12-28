@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 import server as srv  # noqa: E402
 import identity_source  # noqa: E402
+import tasks_view  # noqa: E402
 
 
 class _DeadWriter:
@@ -296,22 +297,23 @@ class EmitNewResults(unittest.TestCase):
         f = rdir / "task-race.txt"
         f.write_text("race body")
 
-        real_read = srv.read_ready_result
+        mtime_ns = f.stat().st_mtime_ns
+        real_read = tasks_view.read_ready_result_with_identity
 
         def read_then_unlink(p):
-            body = real_read(p)
-            if body is not None:
+            ready = real_read(p)
+            if ready is not None:
                 Path(p).unlink()      # concurrent archival wins the gap
-            return body
+            return ready
 
         live = _LiveWriter()
         s._subscribers.add(live)
         seen: set = set()
         import unittest.mock as mock
-        with mock.patch.object(srv, "read_ready_result", read_then_unlink):
+        with mock.patch.object(tasks_view, "read_ready_result_with_identity", read_then_unlink):
             class _T:
                 def _result_files(self):
-                    return [(f, 1787000000)]
+                    return [(f, mtime_ns)]
             run(s._emit_new_results(_T(), seen))
         joined = b"".join(live.frames).decode(errors="replace")
         self.assertIn("race body", joined)
@@ -339,7 +341,7 @@ class EmitNewResults(unittest.TestCase):
 
         class _Tasks:
             def _result_files(self):
-                return [(good, 1787000000), (bad, 1787000001)]
+                return [(good, good.stat().st_mtime_ns), (bad, bad.stat().st_mtime_ns)]
 
         live = _LiveWriter()
         dead = _DeadWriter()

@@ -266,6 +266,12 @@ def parent_pid(pid: int) -> Optional[int]:
 
 
 def _pid_alive(pid: int) -> Optional[bool]:
+    if os.name == "nt":
+        if __package__:
+            from .outbox import pid_alive
+        else:
+            from outbox import pid_alive
+        return pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -310,6 +316,8 @@ def verify_lineage(pid: int, start: Optional[str], host: Optional[str] = None) -
     alive = _pid_alive(pid)
     if alive is not True:
         return alive
+    if os.name == "nt":
+        return None  # A live pid alone cannot establish lineage.
     seen = start_time(pid)
     if seen is None or not start:
         return None
