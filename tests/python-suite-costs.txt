@@ -819,6 +819,7 @@
 57 tests/hermetic-env-structural.test.py
 1 tests/hermetic-workspace-guard.test.py
 0 tests/hitl-archive-lanes.test.py
+1 tests/hitl-card-deadline.test.py
 1 tests/hitl-click-header.test.py
 0 tests/hitl-detector.test.py
 0 tests/hitl-events.test.py

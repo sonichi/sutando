@@ -957,7 +957,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         if not needs_owner(state):
             return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
-                             title="Moving sessions to the new account", turn_on_action=False)
+                             title="Moving sessions to the new account", turn_on_action=False,
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S)
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
@@ -1051,7 +1052,8 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     message, actions = render(state)
     if card is None:
         req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",
-                             title="Moving sessions to the new account", turn_on_action=False)
+                             title="Moving sessions to the new account", turn_on_action=False,
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S)
         card = manager.create(req)
         return {"result": "carded", "to": to, "moved": moved, "hitl_id": card.id}
     done = settled(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S

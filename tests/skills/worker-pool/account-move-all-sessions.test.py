@@ -33,6 +33,7 @@ import contextlib
 import importlib.util as u
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -842,6 +843,14 @@ class Edges(Pool):
         self.assertTrue(self.manager.get(live.id).terminal)
         self.assertIn("I stopped tracking this", self.manager.get(live.id).message)
 
+    def test_the_card_carries_its_give_up_time_as_its_deadline(self):
+        self.panes[self.session(W1)] = WORKING
+        self.sign_in("B")
+        self.cycle()
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(card.subject["started"] + pam.CARD_GIVE_UP_S)))
+        self.assertEqual(card.to_wire()["expires_at"], int(card.expires_at))
+
     def test_follow_and_the_command_line(self):
         clock = [0.0]
 
@@ -1303,6 +1312,11 @@ class AdoptionEdges(Pool):
         self.panes[self.session(W1)] = IDLE
         self.cycle()
         self.assertEqual((self.row(W1), self.card().terminal), ("Mars: on the new account ✓", True))
+
+    def test_the_adoption_card_carries_its_give_up_time_as_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.assertEqual(card.expires_at, float(math.ceil(card.subject["started"] + pam.CARD_GIVE_UP_S)))
 
     def test_after_a_day_it_says_that_it_stopped_tracking(self):
         self.carded(self.session(W1))
