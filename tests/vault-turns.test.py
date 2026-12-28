@@ -141,6 +141,67 @@ class Parts(unittest.TestCase):
         self.assertEqual(vault_turns.clean_turns([]), ([], [], False))
         self.assertEqual(vault_turns.clean_turns([("other", "vault set KEY"), ("user", DENTIST)])[0][1], DENTIST)
 
+    def test_a_long_value_read_out_in_many_turns_is_withheld_to_its_end(self):
+        pieces = [f"zq{c}{n}" for n, c in enumerate("abcdefghij", 1)]
+        for between in ([], ["> Go on."]):
+            said = turns(["vault set KEY", "> What is the value?", *[line for piece in pieces for line in (piece, *between)], DENTIST])
+            self.assertNotIn(MARK, "".join(vault_turns.clean_turns(said)[0]))
+            self.assertEqual(vault_turns.clean_turns(said)[0][-1], DENTIST)
+
+    def test_a_value_spelled_letter_by_letter_is_withheld_to_its_end(self):
+        for spelled in ("h u n t e r 2 b l u e", "h", "7", "x dash 9"):
+            for between in ([], ["> Go on."]):
+                lines = ["vault set KEY", "> What is the value?", *[line for _ in range(9) for line in (spelled, *between)], DENTIST]
+                texts, withheld, still = vault_turns.clean_turns(turns(lines))
+                self.assertEqual((withheld.count(True), texts[-1], still), (9, DENTIST, True), (spelled, between))
+
+    TALK = ("好的，谢谢。", "明天天气怎么样？", "帮我订一下牙医，谢谢。", "另外，明天3点提醒我开会。", "行。", "你能不能把那个文件发给我，我等一下要用，不急的话明天也可以。", "2026年12月25日，可以吗？",
+            "帮我看一下GitHub的更新，然后告诉我。", "十点半，好吗？", "わかりました、ありがとう。", "歯医者を予約してください、お願いします。", "はい。", "それで大丈夫です", "네, 감사합니다.", "치과 예약해 주세요.")
+
+    def test_chinese_japanese_and_korean_talk_after_a_command_stays_and_ends_the_watch(self):
+        for start in (["vault set KEY zqhunter2"], ["vault set KEY", "zqhunter2"], ["请vault set KEY zqhunter2", "是zq-9x"]):
+            for between in ([], ["> 好的。"]):
+                said = turns([*start, *[line for text in self.TALK for line in (*between, text)]])
+                texts, withheld, still, watch = vault_turns._clean(said)
+                self.assertEqual([t for (role, _), t in zip(said, texts) if role == "user"][len(start):], list(self.TALK), (start, between))
+                self.assertEqual((still, watch), (False, False))
+                self.assertNotIn(MARK, "".join(texts))
+                for text in self.TALK:  # each one while the watch still runs
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+        # Right after a command without a value one turn of talk is taken for it, as in English.
+        self.assertEqual(vault_turns.clean_turns(turns(["vault set KEY", *self.TALK]))[1].count(True), 1)
+
+    def test_a_value_inside_a_chinese_or_japanese_sentence_goes(self):
+        for start in (["vault set KEY"], ["vault set KEY zqa1"]):
+            for between in ([], ["> 好的。"]):
+                for text in ("请保存zqabc123", "请保存ZQabc123，谢谢", "zqabc123です", "はい、zq-9xです", "是zq4821吧", "请保存zqab!cd，谢谢", "是 zqa1 b2", "请用 zqabc123 这个"):
+                    texts, withheld, _still = vault_turns.clean_turns(turns([*start, *between, text]))
+                    self.assertTrue(withheld[-1], (start, between, text))
+                for text in ("是4821吧", "是48213，谢谢", "是四八二一九七", "四八二九です"):
+                    self.assertTrue(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_digits_in_groups_are_withheld_with_the_agent_in_between(self):
+        for start in (["vault set KEY"], ["vault set KEY 48213"], ["vault set KEY 4821-9317"]):
+            for groups in (["48213", "77145", "90"], ["48", "29", "17", "33", "90", "12"], ["482 917", "336", "128 904"],
+                           ["4821-9317", "5520-1188"], ["48,213", "77,145"], ["48.21", "93.17"], ["4821/9317", "5520", "11-88"]):
+                said = turns([*start, *[line for group in groups for line in ("> Go on.", group)], "> Done.", DENTIST])
+                texts, withheld, _still = vault_turns.clean_turns(said)
+                self.assertEqual((withheld.count(True), texts[-1]), (len(groups), DENTIST), (start, groups))
+
+    def test_a_date_or_a_phone_number_in_talk_starts_no_wait(self):
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "12/28", "555-0100", "the price is 48.21", "2026년 12월 28일에 봐요", "电话是555-0100"):
+            for between in ([], ["> Sure."]):
+                self.assertEqual(vault_turns._clean(turns([text, *between, "555-0111", DENTIST]))[1:], ([False] * (3 + len(between)), False, False), text)
+        for text in ("Let's meet on 2026-12-28 at 3", "call me at 555-0100 please", "the price is 48.21", "2026년 12월 28일에 봐요"):
+            for start in (["vault set KEY zqhunter2"], ["vault set KEY 4821-9317"], ["vault set KEY", "4821-9317"]):
+                for between in ([], ["> Sure."]):
+                    self.assertFalse(vault_turns.clean_turns(turns([*start, *between, text]))[1][-1], (start, between, text))
+
+    def test_ordinary_talk_ends_the_watch_for_more_of_a_value(self):
+        said = turns(["vault set KEY zqa1", "zqb2", "zqc3", *[DENTIST] * vault_turns.LATER_TURNS, "release-v2", "4"])
+        self.assertEqual(vault_turns.clean_turns(said)[0][-2:], ["release-v2", "4"])
+        self.assertEqual(vault_turns._clean(said)[2:], (False, False))
+
     def test_an_ordinary_turn_after_the_value_is_not_taken_for_the_rest_of_it(self):
         for text in ("4", "3pm", "at 10:30 am", "Tuesday", "yes", "the PR is 5308", "ask Bob about release v2 again"):
             texts, _withheld, _still = vault_turns.clean_turns(turns(["vault set KEY zq-9_x", "> Done. When?", text]))
@@ -159,7 +220,7 @@ class Parts(unittest.TestCase):
         for lines in GONE.values():
             done = subprocess.run([sys.executable, str(REPO / "src" / "vault_turns.py")], input=json.dumps(turns(lines)).encode(), capture_output=True)
             texts, withheld, still = vault_turns.clean_turns(turns(lines))
-            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still})
+            self.assertEqual(json.loads(done.stdout), {"texts": texts, "withheld": withheld, "open": still, "waiting": True})
 
 
 if __name__ == "__main__":

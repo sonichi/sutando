@@ -68,7 +68,7 @@ import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
-import { cleanVaultTurns } from './vault-set-clean.js';
+import { turnCleaner } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -1542,6 +1542,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		lastUserSpeechAt,
 		summary: session.conversationContext.summary,
 	}));
+	const cleanTurns = turnCleaner();
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
@@ -1553,8 +1554,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			itemsClear.clear('session-ending-turn-end');
 			return;
 		}
-		const cleaned = cleanVaultTurns(items).texts;
-		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
+		const fresh = items.slice(itemsClear.cursor.index);
+		const cleaned = cleanTurns(fresh);
+		for (const [n, item] of fresh.entries()) {
 			if (item.role === 'user' || item.role === 'assistant') {
 				const said = cleaned[n];
 				console.log(`${ts()}   [${item.role}] ${said}`);
