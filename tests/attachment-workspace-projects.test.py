@@ -42,6 +42,8 @@ from ag2_sparrow import send_allowlist as transport_allowlist
 
 SCRIPT = REPO / "src" / "remote-gateway-bridge.py"
 DM, SHARED = "!dm:server", "!shared:server"
+# A room id of room version 12: no server part, `!` and 43 characters.
+BARE_DM = "!" + "Qx7_" * 10 + "k-Z"
 # The line a reply carries where the file's name is not shown.
 LEFT_OUT = "I couldn't attach a file to this message."
 # How an outbox item of a file ends when its bytes were never read.
@@ -180,7 +182,8 @@ class GatewayTransport(unittest.TestCase):
             return {}
 
         for p in (patch.object(self.mod, "_req", side_effect=fake_req),
-                  patch.object(self.mod, "_registry_owner", side_effect=lambda *_, **__: (self.owner, self._owner_dm_reading())),
+                  patch.object(self.mod, "_registry_row", side_effect=lambda *_, **__: {
+                      "owner": self.owner, "owner_dm_room": self._owner_dm_reading()}),
                   patch.object(self.mod, "_reenroll_identity", return_value=self.agent),
                   patch.object(self.mod, "_log", side_effect=lambda line, *a, **k: self.logged.append(str(line))),
                   patch.object(self.mod, "resolve_destination",
@@ -336,6 +339,26 @@ class GatewayTransport(unittest.TestCase):
             "tunread", lambda: setattr(self, "members", OSError("members read failed")))
         self._assert_named_but_not_delivered("tunread", media, bodies)
 
+    def test_owner_dm_whose_id_names_no_server_receives_the_projects_file(self):
+        self.owner_dm = BARE_DM
+        media, bodies = self._deliver("tbare", BARE_DM, self.proj_file)
+        self.assertEqual(len(media), 1)
+        self.assertIn(f"/v1/rooms/{BARE_DM.replace('!', '%21')}/media", media[0][1])
+        self.assertNotIn(LEFT_OUT, bodies[0])
+
+    def test_serverless_owner_dm_with_a_third_member_uploads_nothing(self):
+        self.owner_dm = BARE_DM
+        self.members.append({"user_id": "@other:server"})
+        media, _ = self._deliver("tbare3", BARE_DM, self.proj_file)
+        self.assertEqual(media, [])
+
+    def test_malformed_or_foreign_owner_dm_ids_are_still_refused(self):
+        for n, bad in enumerate((BARE_DM[:-1], BARE_DM + "A", "!dm", "dm:server", "!dm:elsewhere", "!d m:server")):
+            self.owner_dm = bad
+            self.assertFalse(self.mod._is_owner_dm_room(bad), bad)
+            media, _ = self._deliver(f"tbad{n}", bad, self.proj_file)
+            self.assertEqual(media, [], bad)
+
     def test_proactive_upload_to_a_shared_room_is_refused(self):
         self.assertEqual(self.mod._upload_attachment(SHARED, self.proj_file),
                          (False, self.mod.OWNER_DM_ONLY))
@@ -347,7 +370,7 @@ class GatewayTransport(unittest.TestCase):
         self.assertEqual([c for c in self.calls if "/media" in c[1]], [])
 
     def test_unreadable_owner_registry_is_not_the_owner_dm(self):
-        with patch.object(self.mod, "_registry_owner", side_effect=RuntimeError("registry down")):
+        with patch.object(self.mod, "_registry_row", side_effect=RuntimeError("registry down")):
             self.assertFalse(self.mod._is_owner_dm_room(DM))
             media, bodies = self._deliver("tregistry", DM, self.proj_file)
         self.assertEqual(media, [])

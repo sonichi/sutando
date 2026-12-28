@@ -254,17 +254,45 @@ for attr, other in (("channel_kind: dm", "channel_kind: room"),
 denied = run_full(write_call(RESULT, project_body))["permissionDecisionReason"]
 assert "share.txt  (deliverable only in a verified owner DM)" in denied, denied
 assert str(project) not in denied, "an owner-DM-only denial names the file, never its path"
-assert "reply from the owner DM instead" in denied, denied
-for bad_room in ("!owner", "owner:example.test", "!owner :example.test"):
+# The fix names the owner DM only for a task asked elsewhere, never for one already there.
+ELSEWHERE, UNPROVEN = "reply from the owner DM instead", "could not be verified as one"
+
+
+def fix_text():
+    return run_full(write_call(RESULT, project_body))["permissionDecisionReason"]
+
+
+assert UNPROVEN in denied and ELSEWHERE not in denied, denied
+for attr, other, said, unsaid in (
+        ("channel_kind: dm", "channel_kind: room", ELSEWHERE, UNPROVEN),
+        ("access_tier: owner", "access_tier: guest", ELSEWHERE, UNPROVEN),
+        ("source: ag2space", "source: slack", ELSEWHERE, UNPROVEN),
+        ("room_member_count: 2", "room_member_count: 3", UNPROVEN, ELSEWHERE)):
+    task_path.write_text(stamp_text(task.replace(attr, other), WS))
+    text = fix_text()
+    assert said in text and unsaid not in text, (other, text)
+task_path.write_text(task)
+text = fix_text()
+assert UNPROVEN in text and ELSEWHERE not in text, ("an unsigned owner DM task", text)
+# A room id of room version 12 has no server part: `!` and 43 characters.
+BARE_ROOM = "!" + "Qx7_" * 10 + "k-Z"
+task_path.write_text(stamp_text(task.replace("!owner:example.test", BARE_ROOM), WS))
+assert run(write_call(RESULT, project_body)) is None, "a signed owner DM whose id names no server must pass"
+for bad_room in ("!owner", "owner:example.test", "!owner :example.test",
+                 BARE_ROOM[:-1], BARE_ROOM + "A", BARE_ROOM[1:], BARE_ROOM.replace("_", "/")):
     task_path.write_text(stamp_text(task.replace("!owner:example.test", bad_room), WS))
     assert run(write_call(RESULT, project_body)) == "deny", f"malformed room id {bad_room!r}"
+text = fix_text()
+assert UNPROVEN in text and ELSEWHERE not in text, ("a malformed room id", text)
 task_path.unlink()
 assert run(write_call(RESULT, project_body)) == "deny", "no task file is no proof"
 task_path.write_text(task)
 assert run(write_call(RESULT, project_body)) == "deny", "unsigned owner claim is not proof"
 task_path.write_text(stamp_text(task, WS).replace("share it", "send it"))
 assert run(write_call(RESULT, project_body)) == "deny", "tampered task must not grant admission"
-assert run(write_call(RESULTS / "proactive-123.txt", project_body)) == "deny"
+proactive = run_full(write_call(RESULTS / "proactive-123.txt", project_body))
+assert proactive["permissionDecision"] == "deny"
+assert ELSEWHERE in proactive["permissionDecisionReason"], proactive
 task_path.write_text(stamp_text(task, WS))
 # A task that cannot be read or checked is doubt, and doubt denies (never the fail-open path).
 task_path.unlink()

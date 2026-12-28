@@ -10512,7 +10512,11 @@ def _is_owner_dm_room(room: str) -> bool:
     if not room:
         return False
     try:
-        owner, registered_room = _registry_owner(timeout=10)
+        # A room id with no server part is taken here: the members are read before every use.
+        identity = _reenroll_identity()
+        row = _registry_row(identity, 10) if identity else {}
+        owner = gateway_instance.owner_mxid(str(row.get("owner") or ""), identity)
+        registered_room = gateway_instance.owner_room_candidate(str(row.get("owner_dm_room") or ""), identity)
         return room == registered_room and _owner_dm_is_private(room, owner) is True
     except Exception:  # noqa: BLE001 - an unverified route never gets a project file
         return False
