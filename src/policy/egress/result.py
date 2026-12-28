@@ -23,6 +23,7 @@ import contextlib
 import errno
 import fnmatch
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -683,7 +684,8 @@ def _walk(path) -> "int | None":
     # a file on the way (ENOTDIR); None only when genuinely absent below a real, readable directory.
     path = path if isinstance(path, Path) else Path(path)
     root = _namespace_root(path)
-    steps = [root, *reversed([a for a in path.parents if root in a.parents]), path]
+    below = [] if root == path else list(itertools.takewhile(lambda a: a != root, path.parents))
+    steps = [root, *reversed(below), path]
     for step in dict.fromkeys(steps):
         try:
             status = os.lstat(step)
