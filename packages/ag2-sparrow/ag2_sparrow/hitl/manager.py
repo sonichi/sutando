@@ -421,10 +421,11 @@ class HitlManager:
     def expire(self, req_id: str) -> List[str]:
         return self._terminate(req_id, STATUS_EXPIRED)
 
-    def expire_overdue(self, now: float) -> List[str]:
-        """Expire every requirement that is `overdue` at `now`; returns their ids."""
+    def expire_overdue(self, now: float, records: Optional[List[HumanRequirement]] = None) -> List[str]:
+        """Expire every requirement that is `overdue` at `now`; returns their ids. `records` is a
+        listing the caller already holds; each overdue one is still loaded again under the lock."""
         out: List[str] = []
-        for seen in self.store.all():
+        for seen in self.store.all() if records is None else records:
             if not seen.overdue(now):
                 continue
             with self.store.locked():

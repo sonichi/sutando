@@ -108,8 +108,9 @@ def fallback_body(req: HumanRequirement) -> str:
     return head
 
 
-def _notices(manager: HitlManager, now: float) -> List[renotify.Notice]:
-    entries = [(r, manager.store.projection(r.id)) for r in manager.store.all()
+def _notices(manager: HitlManager, now: float,
+             records: Optional[List[HumanRequirement]] = None) -> List[renotify.Notice]:
+    entries = [(r, manager.store.projection(r.id)) for r in (manager.store.all() if records is None else records)
                if r.decided_by is None]
     return renotify.plan(entries, now) + renotify.failures(entries)
 
@@ -291,11 +292,15 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
     health-check reads (`archive_health`); cleanup never blocks delivery.
     """
     now, mono = (clock or time.time)(), (monotonic or time.monotonic)()
-    manager.expire_overdue(now)
-    owed = {r.id for n in _notices(manager, now) for r, _ in n.members}
+    # The store is listed once a pass; a card the sweep just expired is read again by its id.
+    records = manager.store.all()
+    expired = set(manager.expire_overdue(now, records))
+    if expired:
+        records = [r for r in (manager.store.load(s.id) if s.id in expired else s for s in records) if r is not None]
+    owed = {r.id for n in _notices(manager, now, records) for r, _ in n.members}
     out: List[str] = []
     failed: Dict[str, BaseException] = {}
-    for r in manager.store.all():
+    for r in records:
         if (manager.needs_projection(r.id) and not _backing_off(manager, r, now, mono)) or r.id in owed:
             out.append(r.id)
         elif r.terminal:

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "runtime-api"))
@@ -136,6 +137,29 @@ class Sweep(Store):
         req = self.card()
         self.assertEqual(self.drive(DEADLINE + 1), [req.id])
         self.assertEqual(self.status(req), STATUS_EXPIRED)
+
+    def listings(self, at):
+        """How often one `pending_ids` pass at `at` lists the store, and what it found owed."""
+        self.now, store = at, self.manager.store
+        with patch.object(store, "all", wraps=store.all) as listed:
+            owed = pending_ids(self.manager, clock=lambda: self.now, monotonic=lambda: self.now)
+        return listed.call_count, owed
+
+    def test_one_pass_lists_the_store_once(self):
+        reqs = [self.card(f"guard-{i}") for i in range(3)]
+        self.drive(DEADLINE - 2)
+        self.assertEqual(self.listings(DEADLINE - 1), (1, []), "nothing overdue")
+        count, owed = self.listings(DEADLINE)
+        self.assertEqual((count, sorted(owed)), (1, sorted(r.id for r in reqs)), "the pass that expires them")
+        self.assertEqual({self.status(r) for r in reqs}, {STATUS_EXPIRED})
+
+    def test_a_card_answered_between_the_listing_and_the_lock_is_not_expired(self):
+        req, store = self.card(), self.manager.store
+        listed = store.all()
+        self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=1, action_id="yes",
+                                              guard="guard-1"), now=DEADLINE - 1)
+        self.assertEqual(self.manager.expire_overdue(DEADLINE + 5, listed), [])
+        self.assertEqual(self.status(req), STATUS_IN_PROGRESS)
 
 
 class LateClick(Store):
