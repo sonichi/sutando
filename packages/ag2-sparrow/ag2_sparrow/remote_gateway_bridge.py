@@ -1042,7 +1042,8 @@ def _known_review_dm(owner: str) -> str:
         _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
         return _GATEWAY_OWNER_DM_HINT
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
-    if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
+    if (cached.get("owner") == owner and room and room not in refused and cached.get("private") is True
+            and _owner_dm_is_private(room, owner) is not False):  # someone else may have joined it since
         return room  # an unmarked cache predates the membership check and may name a shared room
     return ""
 
