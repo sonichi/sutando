@@ -848,7 +848,8 @@ class Edges(Pool):
         self.sign_in("B")
         self.cycle()
         card = self.card()
-        self.assertEqual(card.expires_at, float(math.ceil(card.subject["started"] + pam.CARD_GIVE_UP_S)))
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
         self.assertEqual(card.to_wire()["expires_at"], int(card.expires_at))
 
     def test_follow_and_the_command_line(self):
@@ -1316,7 +1317,8 @@ class AdoptionEdges(Pool):
     def test_the_adoption_card_carries_its_give_up_time_as_its_deadline(self):
         self.carded(self.session(W1))
         card = self.card()
-        self.assertEqual(card.expires_at, float(math.ceil(card.subject["started"] + pam.CARD_GIVE_UP_S)))
+        self.assertEqual(card.expires_at, float(math.ceil(
+            card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S)))
 
     def swept(self):
         """The bridge's drive got to the deadline before this script's pass: expired, shown, archived."""
@@ -1336,6 +1338,17 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.cycle()["result"], "settled")
         self.assertEqual([r.id for r in self.manager.store.all()], [], "no second card")
         self.assertEqual(self.manager.get(card.id).status, "expired")
+
+    def test_inside_the_grace_this_scripts_pass_closes_the_card_not_its_deadline(self):
+        self.carded(self.session(W1))
+        card = self.card()
+        self.now = card.subject["started"] + pam.CARD_GIVE_UP_S + pam.CARD_DEADLINE_GRACE_S - 1
+        self.assertEqual(pending_ids(self.manager, clock=lambda: self.now), [])
+        self.assertEqual(self.manager.get(card.id).status, "pending", "the drive leaves it inside the grace")
+        self.cycle(advance=0)
+        closed = self.manager.get(card.id)
+        self.assertEqual(closed.status, "resolved")
+        self.assertIn("I stopped tracking this", closed.message)
 
     def test_after_a_day_it_says_that_it_stopped_tracking(self):
         self.carded(self.session(W1))

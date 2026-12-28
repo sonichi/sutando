@@ -61,6 +61,8 @@ MOVE_AGAIN_S = 600.0
 MOVE_TRIES = 3
 WAIT_REMIND_S = 30 * 60.0
 CARD_GIVE_UP_S = 24 * 3600.0
+# The card's own deadline is this much later, so this script's pass closes it first, in its own words.
+CARD_DEADLINE_GRACE_S = 600.0
 FOLLOW_FOR_S, FOLLOW_EVERY_S = 45 * 60.0, 60.0
 LABEL_MAX = 40
 # How long the pane gets to redraw after the Escape that closes the limit menu.
@@ -965,7 +967,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False,
-                             expires_at=float(state["started"]) + CARD_GIVE_UP_S, req_id=_switch_card_id(key))
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S + CARD_DEADLINE_GRACE_S, req_id=_switch_card_id(key))
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
@@ -1060,7 +1062,7 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     if card is None:
         req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False,
-                             expires_at=float(state["started"]) + CARD_GIVE_UP_S)
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S + CARD_DEADLINE_GRACE_S)
         card = manager.create(req)
         return {"result": "carded", "to": to, "moved": moved, "hitl_id": card.id}
     done = settled(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
