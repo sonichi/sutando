@@ -23,11 +23,16 @@ UNCHECKED = "Run it without the check"
 
 
 # A runtime event names a terminal option by its words only; an option that is not plainly a no is held.
-_REFUSES = re.compile(r"\s*(?:no|deny|reject|decline|cancel|don['’]?t|do not)\b", re.I)
+_REFUSES = re.compile(r"\s*(?:(?:no|deny|reject|decline|cancel|don['’]?t|do not|not now|not yet|never ?mind)\b"
+                      r"|(?:skip|exit|abort|later|maybe later|go back)\W*$)", re.I)
+# A row of a list that asks back or takes text: choosing it lets nothing run.
+_ASKS_MORE = re.compile(r"\?\s*$|\s*(?:type something|chat about this)\b", re.I)
 
 
 def approves(req: Any, action: Any) -> bool:
     """True for a button that lets the waiting session go on with what it asked about."""
+    if action.kind == "select":     # a list that offers a no asks for a yes; one without (a model menu) does not
+        return bool(refusing_label(req)) and not (_REFUSES.match(action.label) or _ASKS_MORE.search(action.label))
     if action.kind == "tui_select":
         return req.kind != "choice" and not _REFUSES.match(action.label)
     return action.kind.startswith("allow") or action.kind == "continue"
@@ -40,7 +45,7 @@ def state(req: Any) -> Dict[str, Any]:
 
 def refusing_label(req: Any) -> str:
     return next((a.label for a in req.actions if a.kind.startswith("reject")
-                 or (a.kind == "tui_select" and _REFUSES.match(a.label))), "")
+                 or (a.kind in ("select", "tui_select") and _REFUSES.match(a.label))), "")
 
 
 def _open_now(req: Any) -> str:

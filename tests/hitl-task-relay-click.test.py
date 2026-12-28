@@ -794,6 +794,21 @@ class TaskRelayClickTests(unittest.TestCase):
         self.assertEqual(self._press(req), "applied")
         self.assertNotIn("Not run yet", stands(req))
 
+    def test_the_packaged_copy_names_each_row_of_a_list_that_nobody_checked(self):
+        rows = ("Turn them on", "How does this work?", "Not now")
+        req = self.mgr.create(HumanRequirement(
+            kind="choice", runtime="claude", message="Use this check?", title="Agent needs your choice",
+            guard=f"tui:{os.urandom(4).hex()}", device={"id": f"{self.SEAT_SESSION}-{os.urandom(3).hex()}"},
+            actions=[Action(id=f"opt{n}", kind="select", label=row) for n, row in enumerate(rows, 1)],
+            subject={"session": self.SEAT_SESSION, "source": "tui",
+                     "option_for_action": {f"opt{n}": n - 1 for n in range(1, 4)}}))
+        self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
+        self.assertIs(self._press(req, "opt1", answer="if safe"), False, "a message for an agent, not a click")
+        mgr, _ = self._packaged()
+        mgr.note_held(req.id, late=True)
+        self.assertEqual([a.label for a in mgr.get(req.id).actions],
+                         ["Run it without the check", "How does this work?", "Not now"])
+
     def test_a_card_whose_yes_came_with_words_says_how_it_closed(self):
         mgr, stands = self._packaged()
         closed, opened, taken = self._yes_card(), self._yes_card(), self._yes_card()
