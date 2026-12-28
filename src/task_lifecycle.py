@@ -90,9 +90,8 @@ LOCAL_STATE_FILES = ("claude-local-plugin.json", "claude-local-supervisor.json",
 LOCAL_FEATURE_FILES = ("model.json", "account.json", "model-apply.log", "model-apply.lock", "quota-card.json",
                        "quota-room.json", "quota-seen.json", "account-remote.log",
                        "claude-local-stop.json", "claude-local-answered.json", "account-sign-in.lock")
-# Their directories, each a plain one: issued_cards' ledger, card-mark answers kept for a staging retry, account
-# switches (account_remote), hold.ROOM_TOOLS_DIR, a waiting sign-in (AccountCard.sign_in_dir), and who was
-# refused lately (task_io.refusal_body).
+# Their directories, each a plain one: issued_cards' ledger, card-mark answers kept for a retry, account_remote's
+# switches, hold.ROOM_TOOLS_DIR, a waiting sign-in (AccountCard.sign_in_dir), refusals (task_io.refusal_body).
 STATE_OPTIONAL_DIRS = frozenset(("agent-cards", "card-marks", "account-remote", "room-tools", "account-sign-in",
                                  "refusal-notices"))
 STATE_ALLOWED = frozenset(("format", "claims", "settled-ids", "rate.jsonl", "done", "collaborator-turns.json")
