@@ -1,141 +1,22 @@
 #!/usr/bin/env python3
-"""The account-switch "continue" on a pane that draws late, and what a model switch does with one left there,
-on a real tmux server.
+"""The account-switch "continue" and its Enter on a pane that draws late, on a real tmux server.
 
 Claude Code draws what was typed in its own time. After an account switch every seat draws at once, and a
 sender that read the pane back a single time withheld Enter for good and left the word in the input box.
 
 Run: python3 tests/tmux-send-line-late-draw.test.py
 """
-import json
-import os
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-SENDER = os.environ.get("SEND_LINE_UNDER_TEST") or str(REPO / "scripts" / "tmux-send-line.sh")
-# A stand-in Claude Code, stopped at its limit. argv: a folder with say.json {late, ignore, busy}: seconds until typed
-# text is drawn, Enters it does not take, whether typing starts a turn. Each line it takes is appended to `taken`.
-PANE = r'''
-import json, os, select, sys, termios, time, tty
-d = sys.argv[1]; say = json.load(open(d + "/say.json"))
-FABLE = "  ⎿  \x1b[38;5;211mYou've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\x1b[39m"
-REFUSED = ["❯ check the inbox", "  ⎿  You've hit your usage limit · resets 3am", "✻ Cooked for 0s · done 1:53 PM"]
-# Claude Code 2.1.353's own screen once its limit menu is closed: the limit named by the model, no completion line.
-if say.get("limit") == "own": REFUSED = REFUSED[:1] + ["  ⎿ \xa0\x1b[38;5;211mYou've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)\x1b[39m"]
-MENU = ["❯ check the inbox", FABLE,
-        "❯ /rate-limit-options", "─" * 60, "  What do you want to do?", "❯ 1. Stop and wait for limit to reset",
-        "  2. Wait here, then continue automatically at Nov 15 at 6am", "  3. Add funds to continue with usage credits",
-        "  Enter to confirm · Esc to cancel"]
-menu = bool(say.get("menu"))
-models = False      # its own /model menu, as 2.1.353 drew it
-RULE = "─" * 60
-tty.setraw(0)
-pending = redraw = None
-text, ignore, turn, due = say.get("draft", ""), say.get("ignore", 0), False, None
-model = []
-def draw():
-    if models:
-        sys.stdout.write("\x1b[H\x1b[2J" + open(d + "/models").read().rstrip().replace("\n", "\r\n")); sys.stdout.flush(); return
-    if menu:
-        sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(MENU)); sys.stdout.flush(); return
-    top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
-    top += ["✳ Thinking… (2s · esc to interrupt)"] if turn else [
-        "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
-    if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if turn else [])
-    rows = top + model + [RULE, "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
-    sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows) + "\x1b[%d;%dH" % (len(top + model) + 2, 3 + len(text)))
-    sys.stdout.flush()
-draw(); open(d + "/up", "w").close()
-while True:
-    wait = min([max(0, t - time.time()) for t in (due, pending, redraw) if t], default=None)
-    if select.select([0], [], [], wait)[0]:
-        for ch in os.read(0, 1024).decode():
-            if models:
-                if ch == "\x1b": models = False; model += ["❯ /model", "  \u23bf  Kept model as Fable 5.2"]
-                else: open(d + "/answered", "a").write("x")
-                continue
-            if menu:
-                if ch == "\r": open(d + "/answered", "a").write("x")
-                menu = ch != "\x1b"
-                continue
-            if ch == "\r":
-                open(d + "/enters", "a").write("x")
-                if say.get("menu_after"):
-                    pending = time.time() + say["menu_after"]
-                elif ignore:
-                    ignore -= 1
-                    redraw = time.time() + 1.2
-                elif text:
-                    open(d + "/taken", "a").write(text + "\n")
-                    if text == "/model": models = True
-                    elif text.startswith("/model"):
-                        name = (text.split("claude-")[-1] if "claude-" in text else text.split()[-1] + "-5-5").split("-", 1)
-                        model += ["❯ " + text, "  \u23bf  Set model to " + name[0].capitalize() + " " + name[-1].replace("-", ".") + " and saved as your default"]
-                    else: turn = True
-                    text = ""
-            elif ch in "\x7f\x08": text = text[:-1]
-            else: text += ch
-        if say.get("busy"): turn = True
-        if not (say.get("frozen") and text and ignore < say["ignore"]) and not pending: due = due or time.time() + say.get("late", 0)
-    if pending and time.time() >= pending:
-        pending, menu = None, True; draw()
-    if redraw and time.time() >= redraw and not say.get("frozen"):
-        redraw = None; draw()
-    if redraw and say.get("frozen"): redraw = None
-    if due is not None and time.time() >= due:
-        draw(); due = None
-'''
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.claude_pane import HAS_TMUX, OnTmux  # noqa: E402
 
 
-@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
-class LateDraw(unittest.TestCase):
-    SEAT = "sutando-core"
-
-    def pane(self, **say):
-        self.dir = Path(tempfile.mkdtemp(prefix="ld", dir="/tmp"))
-        self.sock = str(self.dir / "s")
-        (self.dir / "say.json").write_text(json.dumps(say))
-        (self.dir / "pane.py").write_text(PANE)
-        (self.dir / "models").write_text((REPO / "tests/fixtures/claude-model-menu/2.1.353-80-columns.txt").read_text())
-        self.addCleanup(shutil.rmtree, self.dir, True)
-        self.addCleanup(subprocess.run, ["tmux", "-S", self.sock, "kill-server"], capture_output=True)
-        subprocess.run(["tmux", "-S", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", self.SEAT, "-e", "SUTANDO_CORE_RUNTIME=claude", "-x", "100", "-y", "30",
-                        f"exec '{sys.executable}' {self.dir}/pane.py {self.dir}"], check=True, capture_output=True)
-        self.until((self.dir / "up").exists)
-        self.until(lambda: ("What do you want" if say.get("menu") else "bypass permissions") in self.screen())
-
-    def until(self, true):
-        end = time.time() + 60
-        while not true():
-            if time.time() > end:
-                state = sorted((self.dir / "ws/state").glob("*")) + sorted((self.dir / "ws/state").glob(".send*"))
-                self.fail("never got there\n" + "\n".join(f"{p.name}: {p.read_text()[-600:]}" for p in
-                          [q for q in [self.dir / "taken", self.dir / "monitor.log", *state] if q.is_file()]) + self.screen())
-            time.sleep(0.05)
-
-    def screen(self):
-        return subprocess.run(["tmux", "-S", self.sock, "capture-pane", "-p", "-t", self.SEAT], capture_output=True,
-                              text=True).stdout
-
-    def send(self, *flags):
-        r = subprocess.run(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock,
-                            *(flags or ("--refuse-if-pending", "--require-stopped"))], capture_output=True, text=True, timeout=120)
-        self.said = r.stderr
-        return r.returncode
-
-    def got(self, name="taken"):
-        p = self.dir / name
-        return p.read_text() if p.exists() else ""
-
-    def box(self):
-        return [ln for ln in self.screen().splitlines() if ln.startswith("❯")][-1][1:].strip()
-
+@unittest.skipUnless(HAS_TMUX, "tmux not installed")
+class LateDraw(OnTmux):
     def test_a_pane_that_draws_at_once_or_late_gets_its_enter_once(self):
         for late in (0, 2.5):
             with self.subTest(late=late):
@@ -176,89 +57,6 @@ class LateDraw(unittest.TestCase):
         self.pane(busy=True)
         self.assertEqual(self.send(), 10, self.said)
         self.assertEqual((self.got("enters"), self.box()), ("", ""), "nothing left behind either")
-
-    def test_clear_own_removes_exactly_the_word_and_nothing_else(self):
-        for draft, rc, left in (("continue", 0, ""), ("continue and more", 5, "continue and more"), ("contin", 5, "contin")):
-            with self.subTest(draft=draft):
-                self.pane(draft=draft)
-                self.assertEqual(self.send("--clear-own"), rc, self.said)
-                self.assertEqual((self.box(), self.got("enters")), (left, ""))
-
-    def switch(self, record):
-        """switch-model.sh to haiku on this pane, with `record` as what is kept of the core's continue."""
-        state = self.dir / "ws" / "state"
-        state.mkdir(parents=True)
-        (self.dir / "brain").mkdir()
-        self.kept = state / "core-account-continue.json"
-        if record is not None:
-            self.kept.write_text(json.dumps(record))
-        r = subprocess.run(["bash", str(REPO / "skills/model-switch/scripts/switch-model.sh"), "haiku", "--session", self.SEAT,
-                            "--target", "core", "--socket", self.sock, "--state-dir", str(state), "--brain",
-                            str(self.dir / "brain"), "--accept-timeout", "10"], capture_output=True, text=True, timeout=120)
-        self.said = r.stderr
-        return r.returncode
-
-    def test_a_model_switch_removes_our_recorded_continue_and_goes_on(self):
-        self.pane(draft="continue")
-        self.assertEqual(self.switch({"key": "k:1", "at": time.time() - 480, "state": "unknown", "told": True}), 0, self.said)
-        self.assertIn("removed the account switch's unsent 'continue'", self.said)
-        self.assertEqual(self.got(), "/model haiku\n")
-        self.assertTrue(json.loads(self.kept.read_text())["removed"], "once: a later one is not ours")
-
-    def test_a_later_account_switch_does_not_lose_track_of_the_word(self):
-        self.pane(draft="continue")
-        self.assertEqual(self.switch({"key": "k:1", "at": time.time() - 480, "state": "superseded"}), 0, self.said)
-        self.assertEqual(self.got(), "/model haiku\n")
-
-    def test_a_model_switch_refuses_any_other_text_and_a_continue_nobody_recorded(self):
-        ours = {"key": "k:1", "at": time.time() - 480, "state": "unknown"}
-        for what, draft, record in (("more than our word", "continue please", ours), ("no record", "continue", None),
-                                    ("one that was taken", "continue", {**ours, "state": "sent"})):
-            with self.subTest(what):
-                self.pane(draft=draft)
-                self.assertEqual(self.switch(record), 5, self.said)
-                self.assertIn(f"prompt carries pending text ({draft})", self.said)
-                self.assertEqual((self.box(), self.got("enters")), (draft, ""))
-                self.assertEqual(self.kept.exists() and json.loads(self.kept.read_text()), record or False)
-
-    def monitor(self, record):
-        """The core's own monitor on this pane, until stopped, with the owner's automatic switch on."""
-        ws = self.dir / "ws"
-        (ws / "state").mkdir(parents=True)
-        (ws / ".claude-sutando").mkdir()
-        kept = {"core-account-continue.json": record, "gateway-status.json": {"connected": True, "ts": time.time(), "last_ok_ts": time.time()}}
-        for name, value in kept.items():
-            (ws / "state" / name).write_text(json.dumps(value))
-        (ws / "state" / "core-model").write_text("claude-fable-5-2\n")
-        self.kept = ws / "state" / "core-account-continue.json"
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUTANDO_", "CLAUDE", "MODEL_SWITCH_"))}
-        env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(ws), SUTANDO_CORE_RUNTIME="claude")
-        (ws / ".env").write_text("MODEL_SWITCH_AUTO_ON_LIMIT=on\n")
-        self.log = open(self.dir / "monitor.log", "w+")
-        self.addCleanup(self.log.close)
-        proc = subprocess.Popen([sys.executable, str(REPO / "src/core-input-watch.py"), "--socket", self.sock, "--session", self.SEAT,
-                                 "--out", str(ws / "state/core-supervisor.json"), "--interval", "0.3", "--no-chat-escalation",
-                                 "--quota-card-script", ""], env=env, stdout=self.log, stderr=self.log)
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-
-    def test_a_session_at_its_limit_with_our_continue_left_is_switched_without_a_tap(self):
-        for screen in ({"limit": "usage"}, {"limit": "usage", "menu": True}, {"limit": "own"}, {"limit": "Fable"}):
-            with self.subTest(screen):
-                self.pane(draft="continue", **screen)
-                self.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown", "told": True})
-                self.until(lambda: self.got().count("\n") >= 3)
-                self.assertEqual(self.got(), "/model\n/model claude-opus-5-5\ncontinue\n",
-                                 "the menu is read and closed, the free model set, and the refused turn goes on")
-                self.assertEqual(self.got("answered"), "", "nothing is chosen in a menu")
-                self.assertTrue(json.loads(self.kept.read_text())["removed"])
-
-    def test_a_session_at_its_limit_with_another_draft_is_left_alone(self):
-        self.pane(draft="continue the report", limit="usage")
-        self.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown"})
-        self.until((self.dir / "ws/state/core-supervisor.json").exists)
-        time.sleep(3)
-        self.assertEqual((self.got("enters"), self.box()), ("", "continue the report"))
 
 
 if __name__ == "__main__":

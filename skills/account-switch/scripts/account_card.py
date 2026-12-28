@@ -167,6 +167,7 @@ NO_CODE = "Never send sign-in codes or tokens here."
 SIGNED_OUT = "Codex isn't signed in anymore."
 CONTROLS = "account_controls"  # the desktop draws the core's account controls in a card carrying it
 RETRY_WORDS = "retry now"  # core_limit_hold's bare owner reply
+NOT_STARTED = "I couldn't start on that tap. Nothing changed. Ask me for the account card to try again."
 GONE = "That account is no longer on my list. Ask me for the account card again."
 STALE_LEAD = "That card was out of date, so I didn't act on that tap. This is the current one."
 NO_FRESH_CARD = "Nothing changed. Open the account card again to see what you can do with its sign-in."
@@ -313,22 +314,26 @@ def _desktop_data() -> Optional[Path]:
     return Path(app) if app else None
 
 
-def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
+def _import_once(ws: Path, mark_name: str, stores: list, importer, untold=None) -> list:
     """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly. A
-    folder is marked done only when nothing it left could be taken on a later try."""
+    folder is marked done only when nothing it left could be taken on a later try, and the owner was shown the
+    line about each copy that `untold(left)` names: those are returned."""
     mark = ws / "state" / mark_name
     seen = _read_json(mark).get("stores") or []
     todo = [d for d in stores if d.is_dir() and str(d) not in seen]
     if not todo:
-        return
+        return []
+    waiting = []
     try:
         got = importer(todo)
-        if any(x.get("retry") for x in got["left"]):
-            return  # a copy left over a passing error (an unreadable item, a failed save) is tried again
+        waiting = untold(got["left"]) if untold else []
+        if waiting or any(x.get("retry") for x in got["left"]):
+            return waiting  # a copy left over a passing error (an unreadable item, a failed save) is tried again
         from local_record import write_whole
         write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):
         pass  # tried again on the next card
+    return waiting
 
 
 def import_desktop_codex(ws: Path) -> None:
@@ -363,13 +368,31 @@ def held_elsewhere(core_home: Path, key: str, homes=None) -> bool:
     return codex_signins.held_elsewhere(core_home, key, local_codex_homes() if homes is None else homes)
 
 
-def import_desktop_claude(ws: Path) -> None:
+def import_desktop_claude(ws: Path) -> list:
     """The desktop app's earlier copies of the core's Claude sign-ins, added to claude_signins once per data
-    folder."""
+    folder. The copies held for good that the owner is still to be shown a line about (`not_brought`)."""
     app = _desktop_data()
     if app is not None and (app.joinpath(*CLAUDE_DESKTOP_SUB) / signins.DESKTOP_INDEX).is_file():
-        _import_once(ws, "claude-signins-imported.json", [app.joinpath(*CLAUDE_DESKTOP_SUB)],
-                     lambda todo: signins.import_desktop(ws, todo[0]))
+        return _import_once(ws, "claude-signins-imported.json", [app.joinpath(*CLAUDE_DESKTOP_SUB)],
+                            lambda todo: signins.import_desktop(ws, todo[0]), lambda left: signins.untold(ws, left))
+    return []
+
+
+HELD_NAMED = 3  # a card whose text is over its limit is not drawn, or not posted at all
+
+
+def not_brought(copies: list) -> str:
+    """The line about desktop copies that were not brought over; "" for none."""
+    if not copies:
+        return ""
+    names = [n for n in dict.fromkeys(masked(x["name"]) for x in copies) if n]
+    more = len(names) - HELD_NAMED
+    under = " under " + ", ".join(ac.md_escape(n if len(n) <= 80 else n[:79] + "…") for n in names[:HELD_NAMED]) if names else ""
+    under += f" and {more} other address{'es' if more > 1 else ''}" if more > 0 else ""
+    one = len(copies) == 1
+    return (f"I didn't bring over {'a sign-in' if one else f'{len(copies)} sign-ins'} the desktop app kept{under}: I couldn't "
+            f"tell whose {'it is, and it' if one else 'they are, and each'} may be an account you removed. Nothing was "
+            f"deleted. To use {'it' if one else 'one'} here, tap \"{ADD_WORDS}\" and sign in to that account.")
 
 
 def _saved_auth(ws: Path, key: str) -> Optional[str]:
@@ -511,6 +534,13 @@ def codex_mode(ws: Path, cur: dict, store: Optional[Path]) -> tuple:
 def keys_here(cur: dict) -> bool:
     """Whether the card offers "Add API key…": a self-run Claude core, or a Codex core."""
     return bool(cur.get("local") or cur["runtime"] == "codex")
+
+
+def held_words(cur: dict) -> str:
+    """The fallback line's sentence about sign-ins not brought over: a client may show that line alone."""
+    n = len(cur.get("held") or [])
+    return "" if not n else ("A sign-in from the desktop app wasn't brought over" if n == 1 else
+                             f"{n} sign-ins from the desktop app weren't brought over") + "; the card says why."
 
 
 def in_use_words(cur: dict) -> str:
@@ -699,7 +729,7 @@ def menu_card(cur: dict, others: list, signed_out: bool = False, lead: str = "",
     body, card = ac.build(CARD_ID, "pending" if stuck else "info", title="Account", avatar_=ac.avatar(initial="A"),
                           text=words, groups=choice_rows(cur, others, names, signed_out, retry), buttons=buttons,
                           note=note, note_tone="dim",
-                          body=" ".join(w for w in (lead, using, 'Reply "switch account" for options.') if w))
+                          body=" ".join(w for w in (lead, using, held_words(cur), 'Reply "switch account" for options.') if w))
     # The marker by which the desktop app on the core's computer draws the core's own account controls;
     # `signed_out` makes it lead with "Sign in again" for this account, above the account dropdown.
     marker = {"runtime": cur["runtime"], "core": True, **({"signed_out": True} if signed_out else {}),
@@ -824,14 +854,19 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Option
 def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
     leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
-    it approves nothing new: its pairs are approved already, or cannot be told (an API key in use)."""
-    if api_keys.in_use(cdir):
+    there is nothing to say: no worker stays on the account it leaves, and its pairs are approved already or cannot
+    be told (an API key in use)."""
+    left = signins.current_key(cdir)
+    if not left or left == key:
         return "", {}
-    pairs, left = signins.pairs_drawn(ws, cdir, key), signins.current_key(cdir)
-    if not left or not pairs or all(signins.signin_moves.approved(ws, *pair) for pair in pairs):
-        return "", {}
-    was, to = signins.label_for(ws, left, signins.oauth_account(str(cdir))), signins._index(ws)[key]["label"]
-    return CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else ""), {"left": left, "pairs": pairs}
+    was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
+    words, pairs = signins.no_way_back(was, signins.workers_on(ws, cdir, left)), []
+    drawn = [] if api_keys.in_use(cdir) else signins.pairs_drawn(ws, cdir, key)
+    if drawn and not all(signins.signin_moves.approved(ws, *pair) for pair in drawn):
+        pairs = drawn
+        words = f"{words} " if words else ""
+        words += CONTINUES.format(to=signins._index(ws)[key]["label"], was=was, admins=ADMINS if pairs[0][2] else "")
+    return (words, {"left": left, "pairs": pairs}) if words else ("", {})
 
 
 def confirm_card(label: str, nonce: str, expires_at: float, continues: str = "", lead: str = "") -> tuple:
@@ -928,7 +963,7 @@ def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core
         posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
                        execute=execute)
         if posted.get("event_id") and not posted.get("why"):
-            remember_keys(ws, posted["event_id"], [key], t)
+            remember_keys(ws, posted["event_id"], [key], t, asked=asked_unsaved(ws, event))
             if bind_confirm(ws, who, nonce, posted["event_id"]):
                 return {"event_id": posted["event_id"], "say": card["text"]}
         why = posted.get("why", "")
@@ -1048,9 +1083,9 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "") -> None:
-    """Keep which saved keys the card posted as `event_id` offered, and the fingerprint of the sign-in its
-    Replace was shown for; fixed once kept."""
+def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "", asked: bool = False) -> None:
+    """Keep which saved keys the card posted as `event_id` offered, the fingerprint of the sign-in its
+    Replace was shown for, and whether it `asked` before leaving an unsaved one; fixed once kept."""
     from file_lock import locked_file
     from local_record import write_whole
     path = ws.joinpath(*ISSUED)
@@ -1058,9 +1093,30 @@ def remember_keys(ws: Path, event_id: str, keys: list, now: float, seen: str = "
         cards = _read_json(path).get("cards")
         cards = cards if isinstance(cards, dict) else {}
         if event_id not in cards:
-            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {})}
+            cards[event_id] = {"keys": list(keys), "ts": now, **({"seen": seen} if seen else {}),
+                               **({"asked": True} if asked else {})}
         newest = sorted(cards.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))[-ISSUED_KEPT:]
         write_whole(path, dict(_read_json(path), cards=dict(newest)))
+
+
+def send_id(ws: Path, base: str, held: list) -> str:
+    """The operation id of a card that carries the line about `held`: `base` and the copies it names. The same
+    send again reuses it once the line was told, and gets its own when it names a copy the first did not."""
+    from file_lock import locked_file
+    from local_record import write_whole
+    fps, path = sorted(x["fp"] for x in held), ws.joinpath(*ISSUED)
+    try:
+        with locked_file(path.with_name(path.name + ".lock")):
+            data = _read_json(path)
+            sends = data.get("sends") if isinstance(data.get("sends"), list) else []
+            was = next((s[1] for s in sends if isinstance(s, list) and len(s) == 2 and s[0] == base), [])
+            if set(fps) <= set(was):
+                fps = was
+            else:
+                write_whole(path, dict(data, sends=([s for s in sends if s[:1] != [base]] + [[base, fps]])[-ISSUED_KEPT:]))
+    except OSError:
+        pass  # the card still goes; a second try may post another
+    return f"{base}:{hashlib.sha256(','.join(fps).encode()).hexdigest()[:12]}" if fps else base
 
 
 def offered_seen(ws: Path, event_id: str) -> str:
@@ -1068,6 +1124,12 @@ def offered_seen(ws: Path, event_id: str) -> str:
     entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
     seen = entry.get("seen") if isinstance(entry, dict) else None
     return seen if isinstance(seen, str) else ""
+
+
+def asked_unsaved(ws: Path, event_id: str) -> bool:
+    """Whether the card posted as `event_id` asked before a switch that leaves an unsaved sign-in."""
+    entry = (_read_json(ws.joinpath(*ISSUED)).get("cards") or {}).get(event_id)
+    return isinstance(entry, dict) and entry.get("asked") is True
 
 
 def offered_keys(ws: Path, event_id: str) -> list:
@@ -1095,17 +1157,18 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
     cdir = claude_core_dir() if rt == "claude" else None
     if cdir is not None:
         # The core's own sign-ins, saved in this computer's Keychain, on every install.
-        import_desktop_claude(ws)
+        held = import_desktop_claude(ws)
         claude_add.sweep(ws, cdir, _log(ws))
         api_keys.sweep(ws)
         got = signins.save_current(ws, cdir)
         kid = api_keys.active(cdir)
         every = [dict(s, current=s["current"] and kid == "") for s in signins.saved(ws, cdir, got["current"])]
         every += api_keys.saved(ws, kid or "")
-        note = " ".join(w for w in (got["note"], "" if pool_adopts() else POOL_RESTARTS,
+        broken = signins.forgotten_signins.card_words(ws, "claude")
+        note = " ".join(w for w in (not_brought(held), broken, got["note"], "" if pool_adopts() else POOL_RESTARTS,
                                     api_keys.FOREIGN if api_keys.foreign(cdir) else "") if w)
         cur = dict(cur, local=True, key=got["current"], blocked=signins.blocked(cdir), note=note,
-                   replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir))
+                   replace=got["replace"], seen=got["seen"], helper=claude_add.helper_in_use(cdir), held=held)
         mine = next((s["label"] for s in every if s["current"]), "")
         if cur.get("email") and mine.lower().startswith(cur["email"].lower()):
             cur = dict(cur, shown=mine)  # the saved label names the organisation when two share the email
@@ -1114,6 +1177,7 @@ def menu_state(ws: Path, *, run=subprocess.run, codex_read=None) -> tuple:
     elif rt == "codex":
         api_keys.sweep(ws)
         cur, every = codex_mode(ws, cur, store)
+        cur = dict(cur, note=signins.forgotten_signins.card_words(ws, "codex"))
     else:
         every = saved(store, cur["key"])
     return cur, every
@@ -1157,14 +1221,21 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
     kind = "signed-out" if args.signed_out else "menu"
     reply_to = args.reply_to or ""
     op = getattr(args, "operation_id", "") or f"account-card:{kind}:{ac.send_key(room, reply_to, now)}:{tag}"
+    op = op if WORKER else send_id(ws, op, cur.get("held") or [])  # a worker's card has no such line
     out = _post(ws, room, body, card, op, reply_to=reply_to, core=core, execute=execute)
     if out.get("event_id"):
         try:
             # The account in use is offered too: a tap on it (a client that ignores `disabled`) is told so.
             remember_keys(ws, out["event_id"], ([cur["key"]] if in_use and cur["key"] else []) + shown
-                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "")
+                          + ([cur["replace"]] if cur.get("replace") else []), now(), cur.get("seen") or "",
+                          bool(cur.get("replace")))
         except OSError as e:
             out["why"] = f"its buttons will not act ({type(e).__name__})"
+        try:
+            if cur.get("held") and not WORKER:  # after the keys: this waits while an import holds the store
+                signins.mark_told(ws, cur["held"])
+        except OSError:
+            pass  # shown again on the next card
     return out, 0 if out["status"] == "posted" else 1
 
 
@@ -1354,6 +1425,15 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
                            codex_read=codex_read)
     if other is not None:
         return _emit(other, 1)
+    code, told = card_tap_outcome.act(ws, Path(args.task_file).stem, lambda: _act(
+        ws, args, headers, verdict, core=core, execute=execute, popen=popen, now=now, run=run, codex_read=codex_read))
+    if code is not None:
+        return code
+    return _emit({"status": "say", "say": told}) if told else _emit({"status": "failed", "say": NOT_STARTED}, 1)
+
+
+def _act(ws: Path, args, headers: dict, verdict, *, core, execute, popen, now, run, codex_read) -> int:
+    """What the owner's tap on this agent's own card asks for, run once per tap (card_tap_outcome.act)."""
     verb = verdict.command.verb
     if WORKER:
         # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.
@@ -1513,7 +1593,17 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
                 audit(ws, headers, audit_key, "asked", t)
                 return _emit({"status": "asked", **asked})
         # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
-        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or ())
+        left = "" if read else signins.current_key(cdir)
+        was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
+        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or (),
+                                   unsaved="" if asked_unsaved(ws, event) else "ask")
+        if ok is False and words.startswith(signins.ASK_FIRST.split("{")[0]):
+            release_tap(ws, tap)
+            audit(ws, headers, audit_key, "asked:unsaved", t)
+            posted = fresh_card(ws, room, words, f"account-card:local:{ac.send_key(room, tap, now)}:card",
+                                reply_to=event, core=core or None, execute=execute, now=now, run=run)
+            return _emit({"status": "asked" if posted.get("event_id") else "refused", "say": words,
+                          **({"event_id": posted["event_id"]} if posted.get("event_id") else {"card_why": posted.get("why", "")})})
         if read and ok is False and signins.said_reworded(words):
             lead = signins.REWORDED.format(label=names[key])
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute, lead=lead)
@@ -1536,6 +1626,9 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
                               "card_why": posted.get("why", "")})
             return _emit({"status": "say", "say": already_on(names[key])})
         moved = moved if leaving else bool(ok)
+        if ok and left and left != key:
+            stays = signins.no_way_back(was, signins.workers_on(ws, cdir, left), left=True)
+            words += f" {stays}" if stays else ""
         if ok and moved:
             words += WORKERS_FOLLOW if start_moves(ws, popen) is not None else ""
         outcome, state, status = ("switched" if ok else "failed"), ("done" if ok else "error"), \

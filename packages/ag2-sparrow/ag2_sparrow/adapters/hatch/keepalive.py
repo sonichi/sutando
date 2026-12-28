@@ -1567,6 +1567,7 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         "running" if not free else "env-held")
     if free and not blocked and not fence:
         _end_lapsed_asks(cfg)
+        _say_still_open(cfg, now)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
         + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "") \
         + (f" install={inspected}" if upgrade and inspected else "")
@@ -1698,6 +1699,16 @@ def _end_lapsed_asks(cfg: dict) -> None:
                         Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE hold: {diagnostics.describe(e)}", file=sys.stderr)
+
+
+def _say_still_open(cfg: dict, now: float) -> None:
+    """One line for each message nobody did anything about, so none ends in silence; never fails the run."""
+    from . import still_open
+    try:
+        still_open.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                         Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg), now)
+    except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+        print(f"NOTE still open: {diagnostics.describe(e)}", file=sys.stderr)
 
 
 def last_keepawake(log: Path) -> float | None:

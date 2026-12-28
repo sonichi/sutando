@@ -36,8 +36,10 @@ export const HEADER_KEYS: readonly string[] = [
 	'callSid',
 	'caller',
 	'lane',
+	'possible_repeat_of',
 	'wake_episode',
 	'recent_tasks',
+	'blocked_answer',
 	'owner_rules',
 	'thread_root',
 	'source_room_id',
@@ -63,6 +65,8 @@ export const HEADER_KEYS: readonly string[] = [
 	'watch_mode',
 	'room_watch',
 	'sender_may_ask',
+	'watched_for',
+	'only_read',
 	'asked_by',
 	'task_layout',
 	'hook',
@@ -90,6 +94,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'room_member_count',
 	'room_agent_members',
 	'agent_chain_run',
+	'sender_kind',
 ];
 
 /** Alternation source for a header-line guard. Keys are plain

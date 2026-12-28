@@ -37,6 +37,13 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py
+    # A declared worker's bridge runs this file under its launcher's command line: only flags are refused.
+    sys.path.insert(0, str(_SRC))
+    import bridge_args
+    bridge_args.check(sys.argv, "Usage: python3 src/remote-gateway-bridge.py\n\nStarts the gateway bridge. It takes no "
+                      "arguments; its settings are environment variables (packages/ag2-sparrow/README.md).", flags_only=True)
+
 # src/ first (workspace_default, util_paths), then the in-repo package root so
 # ``import ag2_sparrow`` resolves without an install step (same code the PyPI
 # dist ships; the in-repo copy is canonical for the live core).
@@ -44,7 +51,7 @@ for _p in (str(_SRC), str(_REPO / "packages" / "ag2-sparrow")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from proactive_routing import (BRIDGE_CHANNELS, body_target_channel,  # noqa: E402
+from proactive_routing import (BRIDGE_CHANNELS, body_target_channel, is_expired,  # noqa: E402
                                lane_claims_card, lane_claims_proactive, proactive_destination,
                                should_claim_proactive)
 from workspace_default import resolve_workspace  # noqa: E402
@@ -539,7 +546,7 @@ def _ag2space_proactive_claim_gate(path: Path) -> bool:
     """Claim when routing says the owner lives here; otherwise claim only what
     no other bridge will ever take (see _routed_bridge_still_owns). A file a pool
     worker's session stamped is that worker's own lane's, never a core lane's."""
-    if not lane_claims_proactive(path.name):
+    if not lane_claims_proactive(path.name) or is_expired(path.name):
         return False
     if _tagged_voice_result(path.name) and not _voice_result_room_verified(path):
         return False
@@ -806,12 +813,14 @@ if _LANE_WORKER:
     _install_worker_lane(_LANE_WORKER)
 
 
-def _ag2space_card_claim(req) -> bool:
+def _ag2space_card_claim(req, primary: "bool | None" = None) -> bool:
     """A card a worker's session asked is its own lane's to post (one lane of a worker with agents on
-    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's."""
+    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's. `primary`: whether
+    this lane is it, already read for the pass (asking reads the connection record from disk)."""
+    primary = owns_unaddressed() if primary is None else primary  # noqa: F821
     subject = getattr(req, "subject", None)
     by_worker = subject.get("by_worker") if isinstance(subject, dict) else None
-    if not lane_claims_card(by_worker, _LANE_WORKER, primary=owns_unaddressed()):  # noqa: F821
+    if not lane_claims_card(by_worker, _LANE_WORKER, primary=primary):
         return False
     if not _LANE_WORKER:
         return True

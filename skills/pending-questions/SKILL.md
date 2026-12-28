@@ -99,16 +99,55 @@ is a room question, for the core and every pool worker alike:
   `**Sent:** room question requested (pq-<ask id>) for ag2space <room> at <time>`. The report
   prints the exact `room.action.execute` call (`room.question.ask` on that task and generation, in
   that DM, Approve first then the options, targeted at the owner, answerable by targets, placed on
-  the asking message). The asking agent makes it through its own MCP tool, so its turn journal
+  the asking message, `allow_free_text` false: the choices are the answer, so the card offers no
+  field for another). The asking agent makes it through its own MCP tool, so its turn journal
   records the task waiting and the answer wakes that same task, whichever agent it is.
+- **An answer in words.** The owner can always write instead of tapping. That arrives as an
+  ordinary message in the same DM, a task of its own, and that task does the work. `pq.py list`
+  prints the question id of each open one; when the words fit more than one, ask which was meant.
+  A question a task asked by the rule in its own file has no row: its id is in that task's result
+  note. Before acting, `src/pending_questions_reader.py words --question-id <id> --task-file <the
+  message's task>` prints the next step, by the server's record. Words typed in a session have no
+  task: leave `--task-file` out and the note names the session, which a resumed session shares.
+  - open: close the card with the Action `room.question.close` (reason `answered_in_chat`), then
+    run it again. The server lets the close or a tap win, never both. The task is noted on disk
+    first (`room-closers/`), so the same task started again knows the close as its own; the server
+    keeps no record that tells who closed it. If the close is refused or not available, the task does
+    not act on the words and tells the owner to tap the card.
+  - open, and another task is closing it: the words are an ordinary new message. Its note stands for
+    180 seconds; a card still open after that is the next task's to close.
+  - closed by this task: the words count; act, then `pq.py resolve <ask id> --answered --how chat`
+    (refused while the card can still be tapped, or once a tap answered it).
+  - closed for another task, or for another reason: the words are an ordinary new message ("yes",
+    then "no, wait"), never dropped.
+  - not to be seen from here (another agent's chat, another computer): the words are not acted on;
+    the owner is asked to tap the card or to answer in that chat. The row stays open.
+  - answered by a tap: the waiting task has it; words that ask for something else are a new message.
+  - expired: the words count, after a look at what the waiting task did when it expired.
+  The close wakes the waiting task, which is told that the owner answered in words and that it must
+  not repeat the work.
 - **Link.** `ask-owner.py --asked <ask id> --question-id <id>` links that id only once the
   platform shows that the ask's own operation posted that question, created by the agent the
   operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
   question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
-  it. Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
-  same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
-  such question; a question that did post is linked instead; an outcome that cannot be told leaves
-  the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
+  it. The proof is the question's own record (`room.question.inspect`), because `operation.inspect`
+  answers NOT_FOUND for a question card: all of its choices' ids and labels, its room, prompt, person
+  asked and creator are the ask's. Each ask puts a mark of its own, 128 random bits, into the id of every
+  choice but `approve` (`option-1.<mark>`; the owner sees only the label), and keeps it in its record
+  before the call is printed. `approve` stays exactly that, because the phone app asks for a second tap
+  only on that id; a question with no other choice is asked as a decision card. An ask without a mark, or
+  whose asking agent cannot be told, is never linked this way: its words prove nothing, and it goes out as
+  text, at once when the owner has answered its card. The answer is turned back into the asker's choice
+  (`option-1`) by the ids the ask stored, never by cutting one. After an answer that is cut off or unclear, the
+  asker repeats the same `room.question.ask` call with the same operation id: the server returns the
+  question already there, and its id is the one to link (a repeat after the owner has answered still
+  says `pending`; only `room.question.inspect` shows the answer). Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
+  same look-up first: text goes out once in the same DM (`card_to_text`) when no such
+  question is found; one that is found is linked instead; a record that leaves it open holds the ask
+  and exits 1. A card may be on screen beside the text all the same (the server keeps no record of the
+  card's operation): asked twice is better than never, and the first answer, by card or by text, closes
+  the one row; the second changes nothing. That text's last line says so to the owner: "This may already
+  be on screen as a card." Both commands and the
   reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
   order, and its question id only after the rest: its own reference (operation id or client
   operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
@@ -129,21 +168,24 @@ is a room question, for the core and every pool worker alike:
   question, or a record that cannot be read, leaves the row open.
 - **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the
   stored operation id (`operation.inspect`, and each `room.question.ask` this host's Action journal
-  ties to the task), then closed; the woken task's own pass never turns an ask into text. A
+  ties to the task), then closed; the woken task's own pass turns an ask into text only when the owner answered a card that
+  reads as this ask's and cannot be linked to it. A
   confirmed answer is written to
   `state/pending-questions-outbox/room-answers/` before the row is touched and removed only once the
   row is closed or a local close record stands in for it; every reconcile pass applies what is held.
 - **Reminder and fallback.** A request never linked is looked up 30 minutes after it was recorded,
   then at most once every 30 minutes, on each reconcile pass: a posted question is linked; text is
   the fallback only when the platform holds no such operation and the journal shows no ask of that
-  task that may have posted. When that cannot be told, the request stays the ask with no text
+  task that may have posted, with the same last line, and only while its row is open: one answered in chat
+  meanwhile is not asked again. When that cannot be told, the request stays the ask with no text
   beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
 - **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
   [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target
   members, the respondent, the selected option id and label, and when it was accepted. It exits 0
   only when the question is answered, the respondent is one of its target members and, with
-  `--expect-option`, that option was the one selected. It reads no table cell and changes nothing.
+  `--expect-option` (the choice as asked, `approve` or `option-1`; also after the ask is closed, for 8 days, and
+  by its full id always), that option was the one selected. It reads no table cell and changes nothing.
   The record does not carry an immutable subject (the action, repository, change, commit or acting
   agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
   the acting agent: an agent that needs those must not infer them from a receipt.

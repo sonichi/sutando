@@ -23,7 +23,6 @@ Usage: status_ack.py --workspace <ws> [--loop] [--enabled 1]
 from __future__ import annotations
 
 import argparse
-import fcntl
 import importlib.util
 import json
 import os
@@ -46,7 +45,8 @@ import proactive_routing
 import skill_config
 import status_ack_policy as policy
 from activity_bus import cancel_target
-from outbox import list_items
+from file_lock import try_lock_fd
+from outbox import list_items, pid_alive
 from proactive_dispatch_gate import dispatch_veto
 from result_markers import has_skip_action, parse_markers
 from result_publish import publish_text
@@ -358,6 +358,8 @@ def run_once(ws: Path, cfg: Settings, now: Optional[float] = None, holders=None,
 def _pid_alive(pid) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
+    if os.name == "nt":
+        return pid_alive(pid) is not False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -425,11 +427,14 @@ def runner_lock(ws: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(path, "a")
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if try_lock_fd(fh.fileno()):
+            return fh
     except OSError:
-        fh.close()
-        return None
-    return fh
+        if os.name == "nt":
+            fh.close()
+            raise
+    fh.close()
+    return None
 
 
 def serve(ws: Path, settings_fn: Callable[[], Settings] = settings, passes: Optional[int] = None,

@@ -42,6 +42,7 @@ from ...delivery_core import WITHDRAWN
 from ...proactive_routing import about_task_filename
 from ...result_markers import parse_markers
 from ...service_manager import _systemctl, _systemd_run, systemd_user_available  # noqa: F401
+from ...watched_tasks import REFUSED as ONLY_READ
 from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
@@ -73,6 +74,7 @@ REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
 HOLD_NOTICE = "I've asked my owner."
 HOLD_UNCONFIRMED = ("I tried to ask my owner, but I can't confirm that the question arrived. "
                     "Please ask them directly too.")
+HOLD_LATER = "I can't put this to my owner right now. I'll ask as soon as I can."
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
 NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
@@ -650,6 +652,8 @@ def _proc_stat(pid: int) -> bytes:
 
 def _pid_answers(pid: int) -> "bool | None":
     """True while `pid` answers signal 0, False once no process has it, None when that cannot be told."""
+    if os.name == "nt":
+        return outbox.pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -665,7 +669,7 @@ def process_gone(pid: int) -> bool:
     if outbox.valid_pid(pid) is None:
         return True
     answers = _pid_answers(pid)
-    if answers is not True:
+    if os.name == "nt" or answers is not True:
         return answers is False
     stat = _proc_stat(pid)
     if not stat:
@@ -1090,6 +1094,18 @@ def check_sparrow(state_dir: Path, now: float | None = None,
         return SPARROW_OK, (f"running, but only short answers get through: {int(cut['count'])} task answers did not arrive "
                             "whole, so a long message may not reach this agent. A proxy between this computer and "
                             f"the relay may cut them ({path} written {max(age, 0)}s ago)")
+    quick = status.get("quick_polls")
+    if isinstance(quick, dict) and bounded_number(quick.get("count"), 1, _STATUS_TS_MAX) is not None:
+        return SPARROW_OK, (f"running and connected, but the relay answers at once with nothing new, {int(quick['count'])} "
+                            "times in a row, where it should wait for a message. Sparrow asks more rarely meanwhile, so a "
+                            f"message can come up to half a minute late ({path} written {max(age, 0)}s ago)")
+    again = status.get("repeats")
+    if isinstance(again, dict):
+        tasks, copies = (int(bounded_number(again.get(k), 0, _STATUS_TS_MAX) or 0) for k in ("tasks", "copies"))
+        if tasks or copies:
+            return SPARROW_OK, (f"running and connected, but the relay keeps sending what is already handled: {tasks} finished "
+                                f"task(s) over and over, {copies} copies of a message as new tasks. Sparrow runs none of them "
+                                f"again ({path} written {max(age, 0)}s ago)")
     return SPARROW_OK, f"running and connected ({path} written {max(age, 0)}s ago)"
 
 
@@ -1561,6 +1577,58 @@ def _lane_homeserver(cfg: dict, instance: str) -> str:
     return snap[1] if snap else ""
 
 
+def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
+    """Whether no line and no card may go out for `tid`, after printing why. A message that cannot be read may have
+    been addressed to the agent, so nobody is told to close it."""
+    known = owner_ask.read_only(cfg, tid)
+    if known:
+        print(f"{outcome}: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+    elif known is None:
+        print(f"{outcome}: it isn't certain whether this message was addressed to you, because its task file {tid}.txt, or "
+              "the earlier message it answers, can't be read now. It stays open. Read the message again, and answer it with "
+              "reply if it was addressed to you", file=sys.stderr)
+    return known is not False
+
+
+def wait(args) -> int:
+    """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
+    was told, by this call or before."""
+    from . import still_open
+    cfg = _installed_config()
+    found = _wake_item(cfg, Path(args.result_file).expanduser())
+    if found is None:
+        return 2
+    result_dir, task_dir, tid, _item, instance = found
+    if _nothing_goes_out(cfg, tid, "nothing posted"):
+        return REPLY_NOT_POSTED
+    fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
+    if not fields.get("room_id") or not still_open.is_message(fields):
+        print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
+              file=sys.stderr)
+        return REPLY_NOT_POSTED
+    if still_open.is_a_line(task_dir / f"{tid}.txt", result_dir):
+        answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
+        print(f"nothing posted: {tid} is only another agent's line about its own work, so nobody waits for a line. The "
+              "item is closed; it needs no HANDOFF. If you still need what you asked them for, write to them again",
+              file=sys.stderr)
+        return REPLY_NOT_POSTED
+    try:
+        came = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
+    except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
+        print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
+        return REPLY_UNCONFIRMED
+    if came == still_open.CLOSED:
+        print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
+        return REPLY_NOT_POSTED
+    if came == still_open.REPEATED:
+        print(f"nothing posted: {tid} says again, word for word, what its sender had a line back for before. It stays "
+              "open; answer it with reply", file=sys.stderr)
+        return REPLY_NOT_POSTED
+    print(f"{'queued one line in the room' if came == still_open.QUEUED else 'its room was told before'}: {tid} stays open; answer it with "
+          "reply when the work is done")
+    return REPLY_POSTED
+
+
 def _held_line(cfg: dict, instance: str) -> str:
     """The served held line when the setup cache wake-context reads has a usable one, else
     HOLD_NOTICE."""
@@ -1577,6 +1645,8 @@ def hold(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
+    if _nothing_goes_out(cfg, tid, "NOT held"):
+        return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
         print(f"error: --ask reads your recommendation and the exact proposal on stdin, 1 to "
@@ -1585,6 +1655,7 @@ def hold(args) -> int:
         return 2
     try:
         task_hold.prune(result_dir, task_dir)
+        task_hold.settle_clock(result_dir)
         held = task_hold.read(result_dir, tid)
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
@@ -1621,17 +1692,21 @@ def hold(args) -> int:
     refused = _ask_owner(cfg, result_dir, task_dir, tid, instance, fields, proposal)
     if refused is not None:
         return refused
-    if (task_hold.read_ask(result_dir, tid) or {}).get("state") in owner_ask.UNCONFIRMED:
-        body = prefix + HOLD_UNCONFIRMED + "\n"
+    asked = task_hold.read_ask(result_dir, tid) or {}
+    if asked.get("state") in owner_ask.UNCONFIRMED:
+        body = prefix + (HOLD_UNCONFIRMED if owner_ask.may_stand(asked) else HOLD_LATER) + "\n"
     try:
         with delivery_destination.send_lock(result_dir):
-            return _hold_under_lock(result_dir, tid, body,
+            code = _hold_under_lock(result_dir, tid, body,
                                     lambda: _lane_snapshot(cfg, instance) == snap)
     except delivery_destination.SendLockUnavailable as e:
         print(f"NOT confirmed: the hold-line send lock was not taken ({diagnostics.describe(e)}); "
               f"no hold recorded and {tid} still reads task-not-picked-up. Run hold again",
               file=sys.stderr)
         return REPLY_UNCONFIRMED
+    if code == REPLY_POSTED:
+        owner_ask.read_repeated(cfg, result_dir, task_dir, tid, instance)
+    return code
 
 
 def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, fields: dict,
@@ -1646,8 +1721,7 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
         record = owner_ask.ensure(cfg, result_dir, tid, fields, dm, proposal)
     except owner_ask.NotAsked as e:
         sender = fields.get("sender") or ""
-        answer_now(result_dir, task_dir, tid, instance, (f"{sender} " if valid_mxid(sender) else "")
-                   + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+        answer_now(result_dir, task_dir, tid, instance, owner_ask.not_asked_line(sender, e))
         print(f"NOT held: your owner could not be asked ({e}); the asker was told and the item is closed. "
               "Do nothing more for it", file=sys.stderr)
         return REPLY_NOT_POSTED
@@ -1656,6 +1730,11 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
             print(f"NOT confirmed: your owner was not asked yet ({diagnostics.describe(e)}); no hold recorded. Run "
                   "hold again", file=sys.stderr)
             return REPLY_UNCONFIRMED
+        if e.code == owner_ask.NO_PLACE:
+            print("NOTE: no card was sent yet: your owner has as many unanswered cards from you as the server allows. "
+                  "The room hears only that you can't ask right now; don't say why there. Sparrow sends this card once "
+                  "there is room", file=sys.stderr)
+            return None
         print(f"NOTE: whether your owner got the card is unknown ({diagnostics.describe(e)}). The room is told so, and "
               "Sparrow sends the same card again, never a second one", file=sys.stderr)
         return None
@@ -2159,6 +2238,10 @@ def main(argv=None) -> int:
     h.add_argument("--ask", action="store_true", help="read the card's words on stdin: your recommendation, then "
                    f"exactly what you would do or post (at most {owner_ask.ASK_TEXT_MAX} characters)")
     h.set_defaults(func=hold)
+    w = add("wait", help="before handing an item to your main session: say once in its room that it needs another "
+                         "step; the item stays open and your owner is not asked")
+    w.add_argument("result_file", help="the item's result_file from the wake payload")
+    w.set_defaults(func=wait)
     ok = add("approved", help=f"right before acting on an item with owner_approved: read the owner's answer once "
                               f"more and use it up (exit {REPLY_POSTED} go, {REPLY_NOT_POSTED} no go, "
                               f"{REPLY_UNCONFIRMED} could not be read)")

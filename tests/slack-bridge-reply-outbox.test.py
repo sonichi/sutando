@@ -95,7 +95,7 @@ class ReplyOutboxTest(unittest.TestCase):
         sb.ARCHIVE_RESULTS_DIR = results / "archive"
         sb.ARCHIVE_TASKS_DIR = tasks / "archive"
         sb.app = types.SimpleNamespace(client=types.SimpleNamespace(chat_postMessage=_post))
-        sb._atomic_write_pending_replies = lambda *a, **k: None
+        sb._atomic_write_pending_replies = lambda *a, **k: True
         for _k, _v in (patch or {}).items():
             setattr(sb, _k, _v)
         sb.pending_replies.clear()
@@ -143,7 +143,7 @@ class ReplyOutboxTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             def prepare(results):
                 tok = srd.claim_for_send(results, TID)
-                srd.unknown(results, tok)  # parked, archive lost
+                srd.close(results, tok, srd.Fate.UNCONFIRMED)  # parked, archive lost
             r = self._one_pass(td, lambda: _Resp(), prepare)
             self.assertEqual(len(r["calls"]), 0, "parked item is never re-sent")
             self.assertTrue(r["archived"] and not r["live"], "pair archived")
@@ -227,8 +227,7 @@ class ReplyOutboxTest(unittest.TestCase):
             r = self._one_pass(td, _timeout)
             self.assertEqual(r["status"], "PARKED",
                              "maybe-delivered reply parks (at-most-once bias)")
-            self.assertTrue(r["live"], "pair archived on the NEXT pass by is_parked")
-
+            self.assertTrue(r["archived"] and not r["live"], "and the pair is put away at once")
 
     def test_live_claim_holder_defers_the_send(self):
         # claim held by a LIVE incarnation (this pid): the pass must neither
@@ -241,9 +240,9 @@ class ReplyOutboxTest(unittest.TestCase):
             self.assertTrue(r["live"] and not r["archived"], "kept for a later pass")
             self.assertTrue(r["pending"], "route kept")
 
-    def test_escaped_raise_re_readies_via_outbox(self):
-        # a raise ESCAPING _send_reply (provider raises park inside it): the
-        # watcher's except must release the claim via failed() for retry.
+    def test_escaped_raise_is_unclear(self):
+        # a raise ESCAPING _send_reply (provider raises end inside it): nobody knows
+        # whether a part went out before it, so the reply is ended and told.
         def _boom(*a, **k):
             raise RuntimeError("local failure outside the provider call")
         orig = sb._send_reply
@@ -253,9 +252,9 @@ class ReplyOutboxTest(unittest.TestCase):
                 r = self._one_pass(td, lambda: _Resp())
         finally:
             sb._send_reply = orig
-        self.assertEqual(r["status"], "READY", "failed() re-readied the item")
-        self.assertTrue(r["live"] and not r["archived"], "kept for retry")
-        self.assertTrue(r["pending"], "route kept")
+        self.assertEqual(r["status"], "PARKED", "not sent again")
+        self.assertTrue(r["archived"] and not r["live"], "put away")
+        self.assertFalse(r["pending"], "no route left behind")
 
 
 class IngressReplaySkip(unittest.TestCase):

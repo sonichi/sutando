@@ -154,6 +154,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/pane_key_policy.py",
             # pane_gate and hitl/tui_gate read the limit wording from here.
             "src/limit_wording.py",
+            "src/quiet_args.py",
             # pane_gate reads whether a sign-in followed the last limit banner.
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.

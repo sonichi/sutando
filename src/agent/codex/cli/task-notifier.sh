@@ -81,6 +81,8 @@ stop_watcher() {
 
 cleanup_notifier() {
   trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
+  # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
+  IFS= read -r -t 1 _ < /dev/null || true
   stop_watcher
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context

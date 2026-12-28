@@ -16,7 +16,6 @@ import os
 import subprocess
 import sys
 import unittest
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -84,6 +83,9 @@ class BridgeJob:
     def __call__(self, cmd):
         self.calls.append(list(cmd))
         verb, out = verb_of(cmd), ""
+        # As the managers do: neither loads nor enables a job whose file is not there.
+        if (cmd[0], verb) in (("launchctl", "bootstrap"), ("systemctl", "enable")) and not cm.supervisor_path(self.shape).exists():
+            return subprocess.CompletedProcess(cmd, 1, "", "no such unit file\n")
         if self.unknown and verb in ("show", "print"):
             return None
         if verb == "show":
@@ -152,7 +154,7 @@ class Exclusive(fx.AgentRootBase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(sm, "_run", side_effect=jobs))
             if backend is not None:
-                stack.enter_context(mock.patch.object(urllib.request, "urlopen", side_effect=backend))
+                stack.enter_context(mock.patch.object(cm.gateway_instance, "urlopen", side_effect=backend))
                 stack.enter_context(mock.patch.object(cm, "redeem_code", side_effect=functools.partial(
                     cm.redeem_code, sleep=lambda s: None)))
                 stack.enter_context(mock.patch.object(sys, "stdin", stdin or io.StringIO(fx.CODE + "\n")))

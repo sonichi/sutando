@@ -23,10 +23,16 @@ class LockTimeout(TimeoutError):
     """Another holder kept the lock past the caller's `timeout`."""
 
 
-def lock_fd(fd: int, *, blocking: bool = True) -> None:
-    """Lock one stable byte range (Windows) or the whole file (POSIX)."""
+def _fileno(fd) -> int:
+    return fd if isinstance(fd, int) else fd.fileno()
+
+
+def lock_fd(fd: int, *, blocking: bool = True, shared: bool = False) -> None:
+    """Lock a file or descriptor. Shared holders can coexist only on POSIX.
+    Windows serializes all holders on the same byte range."""
+    fd = _fileno(fd)
     if fcntl is not None:
-        flags = fcntl.LOCK_EX
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         if not blocking:
             flags |= fcntl.LOCK_NB
         fcntl.flock(fd, flags)
@@ -54,11 +60,33 @@ def try_lock_fd(fd: int) -> bool:
 
 
 def unlock_fd(fd: int) -> None:
+    fd = _fileno(fd)
     if fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return
     os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+class _Flock:
+    """`fcntl.flock` and its flags over lock_fd / unlock_fd, for a module that keeps its fcntl lines.
+    Unlike flock, taking a lock this descriptor already holds waits, and unlocking a free one raises."""
+
+    LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = 1, 2, 4, 8
+
+    def flock(self, fd, flags: int) -> None:
+        if flags & self.LOCK_UN:
+            unlock_fd(fd)
+            return
+        try:
+            lock_fd(fd, blocking=not flags & self.LOCK_NB, shared=bool(flags & self.LOCK_SH))
+        except OSError as exc:
+            if flags & self.LOCK_NB and exc.errno == errno.EACCES and not isinstance(exc, BlockingIOError):
+                raise BlockingIOError(errno.EAGAIN, "lock held") from exc
+            raise
+
+
+FLOCK = _Flock() if fcntl is None else None
 
 
 def lock_fd_within(fd: int, path: Path, timeout: "float | None") -> None:

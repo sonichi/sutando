@@ -466,7 +466,7 @@ class AnswerGoesToItsAsker(_Room):
         self.assertTrue(new_token)
         self.assertNotEqual(new_token, old_token)
         stale = run(self.W1, "ack", ask_id, "--token", old_token, expected_exit=1)
-        self.assertIn(f"stale ack for {ask_id}", stale.stdout)
+        self.assertIn("stale ack for (what was given)", stale.stdout)
         self.assertEqual(self.m.get(card).status, STATUS_IN_PROGRESS)
         self.assertEqual(token_of(self.m, card), new_token)
 
@@ -1341,11 +1341,13 @@ class PassIsBounded(_Room):
         click(self.m, self.card, "option-1")
         real = cards._take
 
+        later, now = [0.0], time.monotonic
+
         def slow(*a):
             got = real(*a)
-            time.sleep(1.5)
+            later[0] = cards.PASS_DEADLINE_SEC      # only now, however long the first click took
             return got
-        with mock.patch.object(cards, "_take", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.5):
+        with mock.patch.object(cards, "_take", slow), mock.patch.object(cards.time, "monotonic", lambda: now() + later[0]):
             out = self.run_clicks()
         self.assertEqual([(c["ask_id"], c["actionable"]) for c in out], [(self.ask_id, True)])
         self.assertNotIn("claim", self.m.get(card).subject)
@@ -1483,14 +1485,37 @@ class PassIsBounded(_Room):
     def test_a_close_given_up_on_does_not_leave_the_stores_write_lock_behind(self):
         click(self.m, self.card, "option-1")
         real, held = pq_store.ScriptDbClient._call, []
+        asked, waited_for, gave_up, stuck = threading.Event(), threading.Event(), [], []
+        self.addCleanup(waited_for.set)
 
         def slow(client, req):
             if req["op"] == "guarded":
                 held.append(self.store.lock.is_dir())
-                time.sleep(2)
+                asked.set()
+                waited_for.wait(BOUNDED_SEC)
             return real(client, req)
-        with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.0):
-            [c] = self.run_clicks()
+
+        class Call(threading.Thread):
+            """The pass's time is up once its close was asked for, not after some seconds; that call goes on, lock in
+            hand, only when somebody waits for it afterwards. A call that never asks for the close ends the wait after
+            BOUNDED_SEC of real time; the pass would swallow an error raised here, so the test looks at `stuck`."""
+
+            def join(self, timeout=None):
+                watchdog = time.monotonic() + BOUNDED_SEC
+                while self.is_alive() and not asked.is_set() and not stuck:
+                    super().join(0.02)
+                    if time.monotonic() >= watchdog:
+                        stuck.append(True)
+                if self.is_alive() and not gave_up:
+                    gave_up.append(True)
+                    return
+                if gave_up:
+                    waited_for.set()
+                super().join(timeout)
+        with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards.threading, "Thread", Call):
+            out = self.run_clicks()
+        self.assertFalse(stuck, f"the pass never asked for its close within {BOUNDED_SEC} s")
+        [c] = out
         self.assertEqual((held, c["deferred"]), ([True], True))
         self.assertFalse(self.store.lock.exists(), "a later write would wait on it until it was removed by hand")
 
@@ -1548,7 +1573,7 @@ class ActedOnAsAMessage(_Room):
         self.assertEqual((c["actionable"], c["retired"]), (False, True))
 
     def test_what_it_refuses_stays_as_it_was(self):
-        self.assertEqual(self.ack(), (1, f"no unsettled click for {self.ask_id}\n"))
+        self.assertEqual(self.ack(), (1, "no unsettled click for (what was given)\n"))
         click(self.m, self.card, "option-1")
         ok, why = room_db.ack_acted(self.ws, self.ask_id, self.m, caller="someone-else")
         self.assertEqual((ok, "only that session" in why), (False, True))

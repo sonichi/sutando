@@ -15,15 +15,17 @@ Run: python3 tests/ack-claim-lock-cleanup.test.py
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import os
 import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import ack_claim  # noqa: E402
+
+fcntl = ack_claim.fcntl  # the real one, or what stands in for it on Windows
 
 FAILS = []
 KEY = "ack:task-1761300000001:initial"
@@ -167,10 +169,54 @@ def main() -> int:
         (waited, intact), done, calls = interleave(ws, lock)
     finally:
         ack_claim._dir_lock = real
-    check(waited and not intact and len(calls) == 2,
-          f"CONTROL (d): without the directory lock cleanup unlinks mid-open and the publisher reopens ({len(calls)})")
+    if os.name == "nt":  # Windows refuses to unlink a lock the publisher has open
+        check(waited and intact and len(calls) == 1, f"CONTROL (d): the open lock file stays ({len(calls)})")
+    else:
+        check(waited and not intact and len(calls) == 2,
+              f"CONTROL (d): without the directory lock cleanup unlinks mid-open and the publisher reopens ({len(calls)})")
 
     check((ack_claim.claims_dir(ws) / ack_claim.DIR_LOCK).exists(), "e) the directory lock is never removed")
+    ws = ws_()
+    lock = released_lock(ws)
+    now = lock.stat().st_mtime + 2 * RET
+    windows = Mock(wraps=os)
+    windows.name = "nt"
+    with patch.object(ack_claim, "os", windows):
+        windows.fstat.side_effect = lambda fd: Mock(st_ino=-1)
+        check(ack_claim.prune_orphan_locks(ws, now, RET) == [] and lock.exists(),
+              "a replacement must survive cleanup")
+        windows.fstat.side_effect = os.fstat
+        with patch.object(Path, "unlink", side_effect=OSError("disk failure")):
+            try:
+                ack_claim.prune_orphan_locks(ws, now, RET)
+            except OSError as exc:
+                check(str(exc) == "disk failure", "cleanup preserves the original error")
+            else:
+                check(False, "cleanup must report a disk error")
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            with patch.object(windows, "name", "posix"):
+                try:
+                    ack_claim.prune_orphan_locks(ws, now, RET)
+                except PermissionError:
+                    pass
+                else:
+                    check(False, "Unix cleanup must surface a denied unlink")
+            check(ack_claim.prune_orphan_locks(ws, now, RET) == [] and lock.exists(),
+                  "a Windows reader postpones orphan removal")
+        opened = []
+        unlink = Path.unlink
+
+        def remove(path):
+            check(opened[-1].closed and not opened[0].closed, "only the directory stays locked at unlink")
+            unlink(path)
+
+        def track(*args):
+            opened.append(open(*args))
+            return opened[-1]
+
+        with patch.object(ack_claim, "open", track, create=True), patch.object(Path, "unlink", remove):
+            check(ack_claim.prune_orphan_locks(ws, now, RET) == [f"lock:{lock.stem}"] and not lock.exists(),
+                  "the next pass can remove the orphan")
     directory_unlock_handoff()
     print(f"\n{'FAIL' if FAILS else 'PASS'}: {len(FAILS)} failure(s)")
     return 1 if FAILS else 0

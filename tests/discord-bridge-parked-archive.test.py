@@ -74,7 +74,7 @@ class ParkedArchiveTest(unittest.TestCase):
             self.skipTest(f"discord-bridge not importable: {str(e)[:60]}")
         self.drd = _load("_pa_drd", "discord_result_delivery.py")
 
-    def _one_pass(self, td: str, prepare):
+    def _one_pass(self, td: str, prepare, on_send=None):
         import asyncio
         db = self.db
         results, tasks = Path(td) / "results", Path(td) / "tasks"
@@ -91,7 +91,9 @@ class ParkedArchiveTest(unittest.TestCase):
             id = 4242
 
             async def send(self, text, **kw):
-                raise AssertionError("send must not be reached in these cases")
+                if on_send is None:
+                    raise AssertionError("send must not be reached in these cases")
+                on_send(text)
 
         chan = _Chan()
 
@@ -117,11 +119,12 @@ class ParkedArchiveTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(buf):
                 asyncio.run(db.poll_results())
-        except _Stop:
+        except (_Stop, KeyboardInterrupt):
             pass
         finally:
             db.asyncio.sleep = _orig_sleep
-        return {"archived": (results / "archive" / f"{TID}.txt").exists()
+        return {"notes": [p.read_text() for p in results.glob("proactive-not-sent-*")], "kept": len(list(results.glob("undelivered/*"))),
+                "marks": len(list(results.glob(".may-have-arrived/*.json"))), "archived": (results / "archive" / f"{TID}.txt").exists()
                 or bool(list((results / "archive").glob(f"{TID}*"))),
                 "live": (results / f"{TID}.txt").exists(),
                 "log": buf.getvalue()}
@@ -135,6 +138,32 @@ class ParkedArchiveTest(unittest.TestCase):
             self.assertFalse(r["live"],
                              f"parked result still live; log={r['log'][:300]}")
             self.assertIn("Parked (terminal)", r["log"])
+
+    def a_dead_bridges_mark(self, answer):
+        recovery = self.db.proactive_recovery
+        self.assertEqual(recovery.begin(answer, "discord"), recovery.SENDING)
+        mark = recovery.note_beside(answer, ".json")
+        mark.write_text(json.dumps({**json.loads(mark.read_text()), "start": 1}))
+
+    def test_an_answer_whose_send_was_cut_off_is_put_away_and_told(self):
+        def ends(_text):
+            raise KeyboardInterrupt     # the bridge ends in the middle of the send
+        with tempfile.TemporaryDirectory() as td:
+            r = self._one_pass(td, lambda results: None, on_send=ends)
+            self.assertEqual((r["live"], r["marks"], r["notes"]), (True, 1, []))
+        with tempfile.TemporaryDirectory() as td:       # the next start finds the answer and its mark
+            r = self._one_pass(td, lambda results: self.a_dead_bridges_mark(results / f"{TID}.txt"))
+            self.assertEqual((r["live"], r["marks"], r["kept"], len(r["notes"])), (False, 0, 1, 1))
+            self.assertIn("[channel: 4242]", r["notes"][0])
+
+    def test_an_answer_that_was_sent_leaves_no_mark_and_waits_when_none_can_be_written(self):
+        said = []
+        with tempfile.TemporaryDirectory() as td:
+            r = self._one_pass(td, lambda results: None, on_send=said.append)
+            self.assertEqual((said, r["live"], r["marks"], r["notes"]), (["a reply body"], False, 0, []))
+        with tempfile.TemporaryDirectory() as td:
+            r = self._one_pass(td, lambda results: (results / ".may-have-arrived").write_text("in the way"))
+            self.assertTrue(r["live"])
 
     def test_held_claim_is_left_alone(self):
         with tempfile.TemporaryDirectory() as td:

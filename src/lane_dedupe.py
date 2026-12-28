@@ -44,8 +44,12 @@ import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from agent_triggers import read_only_served
-from local_task_protocol import RUN_SEPARATOR
+try:
+    from .agent_triggers import read_only_served
+    from .local_task_protocol import RUN_SEPARATOR
+except ImportError:  # a flat load (src/ on the path) has no parent package
+    from agent_triggers import read_only_served
+    from local_task_protocol import RUN_SEPARATOR
 
 STORE_NAME = "gateway-seen.sqlite3"
 READ_ONLY = "+read-only"        # on the claimed tier of a copy that is only read
@@ -132,7 +136,7 @@ def _ensure_content_schema(con: sqlite3.Connection) -> None:
 
 
 # Each makes the task an action on the message rather than a reading of it.
-_ACTION_FIELDS = ("hitl_click", "picker_command", "picker_args", "event_type", "agent_trigger_id")
+_ACTION_FIELDS = ("hitl_click", "card_click", "picker_command", "picker_args", "event_type", "agent_trigger_id")
 
 
 def content_of(task: Mapping[str, object]) -> Optional[str]:

@@ -21,7 +21,7 @@ skills-driver-code-drift live-checkout-branch engine-revision-drift migrate-read
 tcc-documents-access quota-telemetry claude-sign-in core-request-rejections core-quota quota-account-identity
 battery memory cron-schedule core-proactive-loop core-supervisor gateway-bridge sspace-migration runtime-identity owner-dm-routing-stale
 daily-cron-punctuality live-tree-drift disk-space ephemeral-port-pressure skill-symlinks task-queue pool-advertisement pool-suspended pool-worker-identity held-no-consumer
-orphaned-results stranded-destined-proactive proactive-quarantine stale-proactive-backlog
+orphaned-results stranded-destined-proactive proactive-quarantine message-marks stale-proactive-backlog
 task-watcher a-fallback-hits outbox-parked withheld-reviews-readable task-claims codex-task-notifier claude-task-notifier
 codex-presence confined-codex sandbox-delegation notes-split-brain
 vendored-resolver-env legacy-notes-divergence vault-manifest claude-hooks comm-sweep

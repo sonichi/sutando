@@ -1,5 +1,5 @@
 {
-  "about": "What the platform puts on a room message's task and whether the engine may answer it in the room. `watch_mode` `observe`: read, never answer. In a room the agent watches quietly every message carries `room_watch` `observe` and `sender_may_ask`: one whose `sender_may_ask` is not true is only read, also when it names the agent. The platform and the engine each test their own half against this same file.",
+  "about": "What the platform puts on a room message's task and whether the engine may answer it in the room. `watch_mode` `observe`: read, never answer. In a room the agent watches quietly every message carries `room_watch` `observe` and `sender_may_ask`: one whose `sender_may_ask` is not true is only read, also when it names the agent. A task that is only read names in `watched_for` whom the agent watched for when the platform made it; only that person may be told of it, and nobody when it is missing. The platform and the engine each test their own half against this same file.",
   "observe_capability": "watch-observe-v1",
   "cases": [
     {
@@ -64,7 +64,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -179,7 +180,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -203,7 +205,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -264,7 +267,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -288,7 +292,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -312,7 +317,8 @@
         "replied_to_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": true
+        "sender_may_ask": true,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -381,7 +387,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": false
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -405,7 +412,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": false
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -430,7 +438,8 @@
         "watch_mode": "observe",
         "room_watch": "observe",
         "sender_may_ask": false,
-        "replied_to_you": "false"
+        "replied_to_you": "false",
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },
@@ -455,7 +464,8 @@
         "mentions_you": "false",
         "watch_mode": "observe",
         "room_watch": "observe",
-        "sender_may_ask": false
+        "sender_may_ask": false,
+        "watched_for": "@owner:hs.example"
       },
       "answered_in_room": false
     },

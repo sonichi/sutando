@@ -28,6 +28,7 @@ SPEC = importlib.util.spec_from_file_location("health_check", SCRIPT)
 assert SPEC and SPEC.loader
 health = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(health)
+from cron_entry_digest import stamp_map  # noqa: E402
 
 SESSION_ENTRIES = [
     {"name": "main-loop", "cron": "*/5 * * * *", "prompt_skill": "proactive-loop"},
@@ -325,8 +326,45 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
         self.assertEqual(res["status"], "warn", res["detail"])
         self.assertIn("1/2", res["detail"])
 
+    def test_pausing_a_registered_job_and_resuming_it_both_warn_until_reregistered(self):
+        live = {"name": "main-loop", "cron": "*/3 * * * *", "prompt": "x"}
+        job = {"name": "nightly", "cron": "0 4 * * *", "prompt": "y"}
+        paused = {**job, "disabled": True}
+        for entry, registered, status, says in (
+                (job, 2, "ok", "2 session cron(s)"),
+                (paused, 2, "warn", "parked"),
+                (paused, 1, "ok", "1 session cron(s)"),
+                (job, 1, "warn", "1/2"),
+                (job, 2, "ok", "2 session cron(s)")):
+            with tempfile.TemporaryDirectory() as td:
+                res = self._check(self._workspace(Path(td), [live, entry], registered=registered))
+            self.assertEqual((res["status"], says in res["detail"]), (status, True), res["detail"])
+
+    def test_a_pause_is_named_though_another_job_was_added_and_the_counts_match(self):
+        live = {"name": "main-loop", "cron": "*/3 * * * *", "prompt": "x"}
+        job = {"name": "nightly", "cron": "0 4 * * *", "prompt": "y"}
+        new = {"name": "weekly", "cron": "0 5 * * 1", "prompt": "z"}
+        before = {"ts": 100.0, "registered": 2, "config_digests": stamp_map([live, job])}
+        after = [live, {**job, "disabled": True}, new]
+        for entries, stamp, status, says in (
+                (after, before, "warn", "paused since they were registered: nightly"),
+                ([live, {**job, "name": "nightly"}, ], before, "ok", "2 session cron(s)"),
+                (after, {**before, "config_digests": stamp_map(after)}, "ok", "2 session cron(s)"),
+                (after, {**before, "config_digests": stamp_map(after, ["nightly"])}, "warn", "ends with a fresh session, not a resumed one"),
+                ([live, {**job, "name": "nightly-DISABLED"}, new],
+                 {**before, "config_digests": stamp_map([live, {**job, "name": "nightly-DISABLED"}, new], ["nightly-DISABLED"])},
+                 "warn", "registered: nightly-DISABLED"),
+                ([live, new, {**job, "disabled": True, "owner": "w1"}], before, "ok", "2 session cron(s)"),
+                ([live, new, {**job, "disabled": True, "launchd": True}], before, "ok", "2 session cron(s)"),
+                ([live, new, {**job, "disabled": True, "cron": "0 0 31 2 *"}], before, "ok", "2 session cron(s)")):
+            with tempfile.TemporaryDirectory() as td:
+                ws = self._workspace(Path(td), entries, registered=2)
+                (ws / "hosts" / "test-host" / "schedule-crons-stamp.json").write_text(json.dumps(stamp))
+                res = self._check(ws)
+            self.assertEqual((res["status"], says in res["detail"]), (status, True), res["detail"])
+
     def test_parked_signal_matrix(self):
-        """Exclusion needs BOTH a parked marker AND an unregistrable date.
+        """A parked marker excludes an entry; an unregistrable date alone does not.
 
         Axis, not just the reviewer's case: {DISABLED-name, disabled:true field,
         no marker} x {impossible cron, valid cron}.
@@ -337,9 +375,10 @@ class ParkedCronNotExpectedTest(unittest.TestCase):
             ({"name": "wire-DISABLED-2026", "cron": IMPOSSIBLE}, True,  "parked name + impossible"),
             ({"name": "parked", "disabled": True, "cron": IMPOSSIBLE}, True,  "disabled field + impossible"),
             ({"name": "monthly-report", "cron": IMPOSSIBLE},      False, "NO marker + impossible = typo"),
-            ({"name": "wire-DISABLED-2026", "cron": VALID},       False, "parked name + registrable"),
-            ({"name": "parked", "disabled": True, "cron": VALID}, False, "disabled field + registrable"),
+            ({"name": "wire-DISABLED-2026", "cron": VALID},       True,  "parked name + registrable"),
+            ({"name": "parked", "disabled": True, "cron": VALID}, True,  "disabled field + registrable"),
             ({"name": "ordinary", "cron": VALID},                 False, "plain active entry"),
+            ({"prompt_skill": "proactive-loop", "disabled": True, "cron": VALID}, False, "paused core loop"),
         ]
         for entry, excluded, label in cases:
             entry = {**entry, "prompt": "y"}

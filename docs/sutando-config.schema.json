@@ -218,6 +218,19 @@
         }
       }
     },
+    "launch": {
+      "type": "object",
+      "description": "Which launchers start Sutando on this host. See docs/workspace-config.md.",
+      "additionalProperties": false,
+      "properties": {
+        "windows_route": {
+          "type": "string",
+          "enum": ["powershell", "posix"],
+          "default": "powershell",
+          "description": "Windows only. powershell starts through src/startup.ps1 (the default). posix starts through src/startup.sh under Git for Windows, for a host application that embeds the engine. macOS and Linux ignore this key."
+        }
+      }
+    },
     "bridges": {
       "type": "object",
       "description": "Bridge-wide toggles shared by the Discord/Telegram/Slack bridges.",
@@ -226,6 +239,11 @@
         "progress_stream": {
           "type": "boolean",
           "description": "Emit in-channel '\u23f3 working\u2026 (Ns)' progress placeholders while a task runs."
+        },
+        "agents_room": {
+          "type": "string",
+          "default": "",
+          "description": "The owner's agents room: the id of the room (s.space, Discord or Slack) where the owner and their agents talk. While a session stands at Claude Code's account question unanswered, one line for the whole computer says so there, beside the card to the owner (src/agents_room_notice.py), and one when it is over. Empty: only the card."
         },
         "discord_post_gate": {
           "description": "Discord post-gate policy resolved by src/channels/discord/post_gate.py for every Discord sender. Either one path applied to every channel, or a {channel_id: path} map. Unset: ungated. A configured path that fails to load refuses sends (fail-closed). Env override: $SUTANDO_DISCORD_POST_GATE.",

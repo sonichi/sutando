@@ -278,6 +278,8 @@ with (rec / "log").open("w") as log:
     scheduler = subprocess.Popen(["bash", lane, "1", str(rec / "files"), str(rec),
                                   sys.executable], cwd=repo, stdout=log, stderr=log,
                                  start_new_session=True,
+                                 # A background shell ignores SIGINT, and a child inherits that.
+                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                                  env=dict(os.environ, LANE_INTERRUPT_RECDIR=str(rec)))
     try:
         deadline = time.monotonic() + 10

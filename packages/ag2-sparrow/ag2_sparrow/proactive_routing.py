@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 # Bridges that deliver proactive files; any other activity channel (voice, github-commits)
@@ -132,7 +133,8 @@ def proactive_filename(ts, channel: "str | None" = None, worker: "str | None" = 
 
 OWNER_NOTICE_PREFIX = "proactive-owner-notice-"
 OWNER_NOTICE_BRIDGE = "ag2space"
-_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})\.to-ag2space\.txt\Z")
+_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})"
+                              r"(?:\.by-[a-z0-9][a-z0-9-]{0,31})?\.to-ag2space\.txt\Z")
 
 
 def owner_notice_bind(agent: str, owner: str, room: str) -> str:
@@ -140,12 +142,14 @@ def owner_notice_bind(agent: str, owner: str, room: str) -> str:
     return hashlib.sha256(f"{agent}\0{owner}\0{room}".encode("utf-8")).hexdigest()[:16]
 
 
-def owner_notice_filename(token: str, agent: str, owner: str, room: str) -> str:
+def owner_notice_filename(token: str, agent: str, owner: str, room: str, worker: "str | None" = None) -> str:
     """The name of a notice for the owner alone, bound to `agent`, its `owner` and the owner DM
-    `room`, and destined to the one bridge that can check them; its readers are below."""
+    `room`, and destined to the one bridge that can check them; its readers are below. `worker`: the
+    pool worker whose own lane writes it."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,45}", token or "") or not (agent and owner and room):
         raise ValueError(f"not an owner-notice token and binding: {token!r}")
-    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE)
+    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE,
+                              worker)
 
 
 def is_owner_notice(name) -> bool:
@@ -283,11 +287,40 @@ def proactive_destination(name) -> "str | None":
     return m.group(1) if m else None
 
 
+# Ten digits after words nobody writes by chance: any other name, dates and times in it included, has no end.
+_EXPIRES_RE = re.compile(r"\Aproactive-expires-at-(\d{10})-")
+
+
+def expiring_filename(ts, until: float, channel: "str | None" = None, worker: "str | None" = None) -> str:
+    """A proactive name no bridge posts once `until` (epoch seconds) has passed: its words are true only for a while."""
+    return proactive_filename(f"expires-at-{int(until):010d}-{ts}", channel, worker)
+
+
+def is_expired(name, now: "float | None" = None) -> bool:
+    """Whether a proactive name carries an end that has passed. Every bridge asks this before it claims a file."""
+    m = _EXPIRES_RE.match(Path(name).name)
+    return bool(m) and (time.time() if now is None else now) >= int(m.group(1))
+
+
+def nobody_may_send(name, state_file_path: Path, this_channel: str) -> bool:
+    """Whether a bridge must leave a proactive file alone whatever its tag, its address or the owner's activity say:
+    its time is over (is_expired), it is about a message that was only read, or that cannot be told, or it is an owner
+    notice, which only its own bridge can check. Asked before every claim; the workspace is the activity file's."""
+    if is_expired(name):
+        return True
+    try:
+        from .watched_tasks import withheld  # noqa: PLC0415 - it imports this module
+    except ImportError:
+        from watched_tasks import withheld  # noqa: PLC0415
+    state = Path(state_file_path).parent
+    return withheld(name, state, state.parent / "tasks", this_channel) is not False
+
+
 def should_claim_proactive_file(name, state_file_path: Path,
                                 this_channel: str) -> bool:
     """Per-FILE claim decision: destination outranks activity routing. A file a pool worker's
     session stamped is its own lane's (`lane_claims_proactive`), never an activity-routed bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -303,7 +336,7 @@ def claims_unless_routed_elsewhere(name, state_file_path: Path, this_channel: st
     bridge channel routes there; with no record (or a non-bridge one) a lone
     bridge claims, while on a multi-bridge install the deterministic default
     (should_claim_proactive: discord) keeps the file. A worker-stamped file is never a bridge's."""
-    if not lane_claims_proactive(name):
+    if not lane_claims_proactive(name) or nobody_may_send(name, state_file_path, this_channel):
         return False
     dest = proactive_destination(name)
     if dest is not None:
@@ -417,7 +450,7 @@ def should_claim_proactive_peeked(name, body, state_file_path: Path,
         return False
     if should_claim_proactive_file(name, state_file_path, this_channel):
         return True
-    return body_target_channel(body) == this_channel
+    return body_target_channel(body) == this_channel and not nobody_may_send(name, state_file_path, this_channel)
 
 
 def redirect_target_is_foreign(target, this_channel: str) -> bool:

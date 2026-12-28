@@ -100,6 +100,8 @@ trap 'exit 0' HUP INT TERM
 
 cleanup_notifier() {
   trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
+  # Bash leaves the alarm of the `read -t` a signal interrupted armed, and crashes or spins when it fires in here; this ends it.
+  IFS= read -r -t 1 _ < /dev/null || true
   # The watcher goes FIRST: the ending is logged from here, and a probe that ran
   # before the watcher was stopped would delay its kill past a caller's patience.
   stop_watcher

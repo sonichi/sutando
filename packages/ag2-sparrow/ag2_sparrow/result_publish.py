@@ -22,7 +22,9 @@ Owner-facing cron output goes through a channel-bound result instead (a task
 with a destination header, or a proactive result routed to the owner's channel);
 `--allow-undeliverable` publishes anyway. A skip-marked body for such a task is
 published straight into the month's `results/archive/`: the same missing bridge is
-the one that would otherwise retire it, so a live copy stays in `results/` forever.
+the one that would otherwise retire it, so a live copy stays in `results/` forever. For the same
+reason its task file is moved into `tasks/archive/<YYYY-MM>/`, or the session watcher's startup
+sweep would re-emit the answered task and a silence monitor would read it as overdue.
 
 An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task's result
 (`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
@@ -45,6 +47,9 @@ A result read by anyone but the owner that tells which account this install is s
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
 
+The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
+`STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
+
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
 retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
@@ -63,19 +68,38 @@ __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED"
            "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
            "is_task_result", "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
-           "result_labels_for", "main"]
+           "retire_task_file", "result_labels_for", "read_stdin", "NoStdin", "main"]
 
 STAGED_SUFFIX = ".tmp"
 EXIT_PUBLISHED_UNCONFIRMED = 3
 EXIT_RESULT_GATE_REFUSED = 4
 EXIT_RESULT_GATE_UNAVAILABLE = 5
 EXIT_TASK_CLOSED = 6
+STDIN_WAIT_S = 600.0
 RESULT_GATE = "result_gate"
 RESULT_GATE_RESULTS = "result_gate_results"
 
 
 class PublishedUnconfirmed(OSError):
     """The rename happened, so the body is published; syncing its directory afterwards failed."""
+
+
+class NoStdin(Exception):
+    """No text can come: stdin is closed, or nothing arrived on it in `STDIN_WAIT_S`."""
+
+
+def read_stdin() -> str:
+    """All of stdin. Only the wait for its first byte, or its end, is limited."""
+    if sys.stdin is None:
+        raise NoStdin("stdin is closed")
+    import select  # noqa: PLC0415 - only the command line reads stdin
+    try:
+        ready = select.select([sys.stdin.fileno()], [], [], STDIN_WAIT_S)[0]
+    except (OSError, ValueError):
+        ready = True  # not something select can watch (a Windows pipe, a stand-in): read it as before
+    if not ready:
+        raise NoStdin(f"nothing arrived on stdin within {STDIN_WAIT_S:.0f} seconds")
+    return sys.stdin.read()
 
 
 def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
@@ -313,6 +337,31 @@ def retired_path(path: str | Path, text: str) -> Path | None:
         dest = dest.with_name(f"{stem}-{stamp}.txt")
         stamp += 1
     return dest
+
+
+def retire_task_file(path: str | Path, log=print) -> bool:
+    """Move the task file behind an unrouted cron result published for `path` into `tasks/archive/<YYYY-MM>/`.
+
+    A skip-marked body is archived unsent, so no bridge reads it and none archives its task either;
+    left in `tasks/` the task reads as unanswered. Only the bare `<id>.txt` moves: a claimed or
+    quarantined variant is held by someone else. True when the file left the live queue. False when
+    there was nothing to move (task already archived, held, or routed) or the move failed, which is
+    logged: the result is published by then, so a lingering task file must not fail the command."""
+    task_id = _unrouted_cron_task(path)
+    if task_id is None:
+        return False
+    _, _, archive, wsd = _helpers()
+    try:
+        workspace = wsd.resolve_workspace(migrate=False).resolve()
+        home = _task_home(task_id, workspace)
+        src = Path(home["tasks"]) / f"{task_id}.txt"
+        if not src.is_file():
+            return False
+        return archive.archive_file(src, "tasks", task_id, tasks_dir=Path(home["tasks"]) / "archive",
+                                    results_dir=Path(home["results"]) / "archive", log=log)
+    except Exception as exc:  # noqa: BLE001 — the result is already published
+        log(f"result_publish: warning: {task_id}'s task file stays in tasks/: {exc}")
+        return False
 
 
 class ResultGateUnavailable(RuntimeError):
@@ -571,7 +620,15 @@ def _main(argv: list[str]) -> int:
         if refusal:
             print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
             return code
-    text = sys.stdin.read()
+    try:
+        text = read_stdin()
+    except NoStdin as exc:
+        print(f"result_publish: {exc}; nothing was published\n{_USAGE}", file=sys.stderr)
+        return 2
+    if not text.strip():
+        print("result_publish: refused, no text arrived on stdin; nothing was published. Pipe the text in; to end "
+              f"a task without a reply, send a line that starts with [no-send]\n{_USAGE}", file=sys.stderr)
+        return 2
     try:
         if is_task_result(path):
             gates = result_gates(gate)
@@ -614,6 +671,7 @@ def _main(argv: list[str]) -> int:
     if dest is not None:
         # Nothing delivers a retired body, so it carries no Activity labels.
         publish_text(dest, text)
+        retire_task_file(path, log=lambda m: print(m, file=sys.stderr))
         print(f"result_publish: published {Path(path).name} to {dest.parent} instead of results/: "
               "a cron task with no channel_id or chat_id has no bridge, so nothing would retire "
               "this skipped body from the live directory")

@@ -91,6 +91,10 @@ class _Base(unittest.TestCase):
     def due(self):
         return cli.due(self.ws, self.h)
 
+    def propose(self, row="late", option="drop"):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return cli.main(["propose", "--room-row", row, "--option", option, "--because", "It is done."], self.ws, self.h)
+
 class Shared(_Base):
     def test_room_only_row_is_marked_and_sent_once(self):
         self.table.add("row-a")
@@ -168,8 +172,11 @@ class Shared(_Base):
         self.assertEqual((self.notices, self.overdue), ([("overdue", ROOM)], []))
         self.assertNotIn("reminder_state", self.table.data["overdue"]["cells"])
         clock[0] = NOW + timedelta(hours=1)
+        self.assertEqual([r["room_row"] for r in self.due()["unproposed"]], ["overdue"])
+        self.assertEqual((self.overdue, self.propose("overdue")), ([], 0))
         self.due()
-        self.due()
+        [left] = self.due()["left_open"]
+        self.assertIn("STILL OPEN: Commitments table row overdue, held by Pro Dev", cli.left_open_line(left))
         self.assertEqual(self.overdue, ["overdue"])
         self.assertEqual(len(self.notices), 1)
 
@@ -195,9 +202,11 @@ class Shared(_Base):
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
         self.due()
+        self.propose()
         clock[0] = NOW + timedelta(hours=1)
         self.due()
         self.assertEqual(self.overdue, ["late"])
+        self.assertEqual(self.propose(), 2, "the owner has it already")
         calls = []
         self.h.escalate_holder = cli._escalate_holder
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
@@ -214,13 +223,13 @@ class Shared(_Base):
         self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
         clock[0] = NOW + timedelta(hours=1, minutes=29)
         self.due()
-        self.assertEqual(asked, [])
+        self.assertEqual((asked, self.propose(option="escalate"), self.propose()), ([], 2, 0))
         clock[0] = NOW + timedelta(hours=1, minutes=30)
         self.due()
         self.due()
         self.assertEqual([(r["room_row"], bool(r.get("escalated_at"))) for r in asked], [("late", True)])
 
-    def test_the_lead_is_told_first_and_the_owner_once_after_the_window(self):
+    def test_the_lead_is_reminded_ever_later_and_the_owner_asked_once_with_a_proposal(self):
         lead = "@lead:example.invalid"
         self.h.lead_agent = lambda: lead
         told, asked = [], []
@@ -232,83 +241,96 @@ class Shared(_Base):
         clock[0] = NOW + timedelta(hours=1)
         out = self.due()
         self.assertEqual((told, asked, out["lead_notified"]), ([("late", ROOM, lead)], [], [f"{ROOM}/late"]))
-        clock[0] = NOW + timedelta(hours=1, minutes=59)
+        for hours, times in ((1.9, 1), (2, 2), (3.9, 2), (4, 3), (100, 4)):
+            clock[0] = NOW + timedelta(hours=hours)
+            [row] = self.due()["unproposed"]
+            self.assertEqual((len(told), asked, row["room_row"]), (times, [], "late"), hours)
+        self.assertIn("propose --room-row late --option drop|wait|escalate", cli.unproposed_line(row))
+        self.propose()
+        self.assertEqual(self.due()["unproposed"], [])
         self.due()
-        self.assertEqual(asked, [])
-        clock[0] = NOW + timedelta(hours=2)
-        self.due()
-        self.due()
-        self.assertEqual([(r["room_row"], r["lead"], bool(r["lead_notified_at"])) for r in asked],
-                         [("late", lead, True)])
-        self.assertEqual(len(told), 1)
+        self.assertEqual([(r["room_row"], r["lead"], r["proposal"]["because"]) for r in asked], [("late", lead, "It is done.")])
 
-    def test_a_holder_who_is_the_lead_goes_straight_to_the_owner(self):
+    def test_a_row_whose_action_text_is_emptied_after_the_proposal_is_listed_and_not_asked_about(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        self.assertEqual(self.propose(), 0)
+        clock[0] = NOW + timedelta(hours=1)
+        for name in ("", " ", None):
+            self.table.data["late"]["cells"]["name"] = name
+            [row] = self.due()["unproposed"]
+            self.assertEqual(self.overdue, [])
+            self.assertIn("fill in the row's Action text", cli.unproposed_line(row))
+            self.assertNotIn("commitments.py summary", cli.unproposed_line(row))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(cli.main(["propose", "--room-row", "late", "--option", "drop", "--because", "x"], self.ws, self.h), 2)
+        self.assertIn("fill in the row's Action text", err.getvalue())
+        self.table.data["late"]["cells"]["name"] = "public summary"
+        self.due()
+        self.assertEqual(self.overdue, ["late"], "and with the text back, asked once")
+
+    def test_a_holder_who_is_the_lead_is_the_cores_to_look_into(self):
         self.h.lead_agent = lambda: HOLDER
         self.h.notify_lead = mock.Mock()
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
         self.due()
         clock[0] = NOW + timedelta(hours=1)
-        self.due()
-        self.assertEqual(self.overdue, ["late"])
+        self.assertEqual([r["room_row"] for r in self.due()["unproposed"]], ["late"])
+        self.assertEqual(self.overdue, [])
         self.h.notify_lead.assert_not_called()
 
-    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
+    def test_a_lead_notice_that_was_not_sent_is_tried_again_and_never_handed_to_the_owner(self):
         self.h.lead_agent = lambda: "@lead:example.invalid"
-        tries, asked = [], []
+        tries = []
         self.h.notify_lead = lambda rec, room, who: tries.append(rec["room_row"]) or cli.NOT_SENT
-        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
         self.due()
-        clock[0] = NOW + timedelta(hours=1)
-        self.due()
-        self.assertEqual([(r["room_row"], r["lead_unreached"]) for r in asked], [("late", True)])
-        clock[0] = NOW + timedelta(hours=3)
-        self.due()
-        self.assertEqual((len(asked), tries), (1, ["late"]))
+        for hours in (1, 3):
+            clock[0] = NOW + timedelta(hours=hours)
+            self.assertEqual(len(self.due()["unproposed"]), 1)
+        self.assertEqual((self.overdue, tries), ([], ["late", "late"]))
 
-    def test_lead_retry_and_owner_fallback_exclude_each_other_across_passes(self):
+    def test_overlapping_scans_tell_the_lead_and_ask_the_owner_once(self):
         self.h.lead_agent = lambda: "@lead:example.invalid"
         tries, asked, inner = [], [], []
 
-        def lead_fails(rec, room, who):
+        def tell(rec, room, who):
             tries.append(rec["room_row"])
-            inner.append(self.due())  # an overlapping scan while the lead send is in flight
-            return cli.NOT_SENT
+            inner.append(self.due())
+            return cli.SENT
 
         def surface(rec, room):
-            inner.append(self.due())  # an overlapping scan while the owner fallback is in flight
+            inner.append(self.due())
             asked.append(rec["room_row"])
             return cli.SENT
-        self.h.notify_lead, self.h.surface_owner = lead_fails, surface
+        self.h.notify_lead, self.h.surface_owner = tell, surface
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
         self.due()
         clock[0] = NOW + timedelta(hours=1)
         self.due()
+        self.propose()
+        self.due()
         self.assertEqual((tries, asked), (["late"], ["late"]))
         self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], []), ([], [])])
-        for hours in (2, 4):
-            clock[0] = NOW + timedelta(hours=hours)
-            self.due()
-        self.assertEqual((tries, asked), (["late"], ["late"]))
 
-    def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
-        self.h.lead_agent = lambda: "@lead:example.invalid"
-        tries, asked = [], []
-        self.h.notify_lead = lambda rec, room, who: tries.append(1) or cli.NOT_SENT
+    def test_a_question_that_was_not_sent_is_asked_again(self):
         self.h.surface_owner = lambda rec, room: cli.NOT_SENT
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         clock = self.clocked()
         self.due()
+        self.propose()
         clock[0] = NOW + timedelta(hours=1)
         self.due()
+        asked = []
         self.h.surface_owner = lambda rec, room: asked.append(rec["room_row"]) or cli.SENT
-        clock[0] = NOW + timedelta(hours=1, minutes=1)
         self.due()
         self.due()
-        self.assertEqual((tries, asked), ([1], ["late"]))
+        self.assertEqual(asked, ["late"])
 
     def test_escalate_asks_the_lead_to_find_a_solution_for_a_room_row(self):
         lead = "@lead:example.invalid"
@@ -321,6 +343,8 @@ class Shared(_Base):
         for hours in (0, 1, 2):
             clock[0] = NOW + timedelta(hours=hours)
             self.due()
+            if hours == 1:
+                self.propose()
         self.assertEqual(len(asked), 1)
         self.h.escalate_holder = mock.Mock()
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')), \
@@ -331,6 +355,9 @@ class Shared(_Base):
         self.assertIn("URGENT, the owner asked you to find a solution", calls[0][4])
         self.assertIn("change the row's Holder", calls[0][4])
         clock[0] = NOW + timedelta(hours=2, minutes=30)
+        self.due()
+        self.assertEqual(len(asked), 1, "the escalation answered the earlier proposal")
+        self.propose()
         self.due()
         self.due()
         self.assertEqual([(r.get("escalated_to"), r.get("lead")) for r in asked[1:]], [(lead, lead)])
@@ -350,6 +377,8 @@ class Shared(_Base):
         for hours in (0, 1, 2):
             clock[0] = NOW + timedelta(hours=hours)
             self.due()
+            if hours == 1:
+                self.propose()
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 1)
         clock[0] = NOW + timedelta(hours=3)
@@ -361,6 +390,7 @@ class Shared(_Base):
         clock[0] = NOW + timedelta(hours=3, minutes=29)
         self.due()
         self.assertEqual(len(asked), 1)
+        self.propose()
         clock[0] = NOW + timedelta(hours=3, minutes=30)
         self.due()
         self.due()
@@ -397,8 +427,10 @@ class Shared(_Base):
         self.assertEqual(calls[0][2:4], ["mention", "@lead:example.invalid"])
         self.assertTrue(calls[0][4].startswith("Pro Dev's commitment in the shared Commitments table is past "
                                                "due: public summary. It was due Fri Dec 11, 1:00 AM CET"))
-        self.assertIn("escalate --room-row r1", calls[0][4])
+        self.assertIn("propose --room-row r1 --option drop|wait|escalate", calls[0][4])
         self.assertIn("change the row's Holder", calls[0][4])
+        self.assertIn("set the row's Status to Done or Dropped", calls[0][4])
+        self.assertIn('reply here with exactly: "row r1: drop, because ', calls[0][4])
 
     def test_escalate_refuses_a_closed_or_unknown_room_row(self):
         self.table.add("closed", status="done")
@@ -419,6 +451,7 @@ class Shared(_Base):
         self.h.env = triggers.Env(now=lambda: clock[0], read_room=mock.Mock(), run=mock.Mock())
         with mock.patch.object(store, "now_iso", lambda: clock[0].isoformat()):
             self.due()
+            self.propose()
             self.assertEqual((self.notices, self.overdue), ([("late", ROOM)], []))
             clock[0] = NOW + timedelta(minutes=59)
             self.due()
@@ -446,6 +479,7 @@ class Shared(_Base):
             self.assertEqual((inner, self.overdue), ([[]], []))
             self.h.wall = lambda: 1000.0 + cli.LEASE_SEC + 1
             self.due()
+            self.propose()
             clock[0] = NOW + timedelta(hours=4)
             asked = []
             self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
@@ -608,18 +642,18 @@ class SharedBranches(_Base):
         self.assertIn("Shared commitment row-b is due", buf.getvalue())
 
     def test_room_row_notices_name_the_row_and_grant_nothing(self):
-        calls = []
+        calls, found = [], {"option": "drop", "because": "It is done.", "at": NOW.isoformat()}
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
             self.assertEqual(cli._notify_holder({"room_row": "r1", "holder": HOLDER}, ROOM), cli.SENT)
-            self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d"}, ROOM), cli.SENT)
+            self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d", "summary": "s", "proposal": found}, ROOM), cli.SENT)
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
         self.assertIn("The holder's commitment in the shared Commitments table is past due", calls[1][2])
         self.assertNotIn("r1", calls[1][2])
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
             cli._surface_owner({"room_row": "r1", "holder": HOLDER, "deadline": "d", "notified_at": "t",
-                                "notified_at_uncertain": True}, ROOM)
-        self.assertIn("I tried to remind Pro Dev an hour or more ago, but it may not have reached them",
+                                "notified_at_uncertain": True, "summary": "s", "proposal": found}, ROOM)
+        self.assertIn("I tried to remind Pro Dev at t, but it may not have reached them",
                       calls[2][2])
         self.assertNotIn(HOLDER, calls[2][2])
 

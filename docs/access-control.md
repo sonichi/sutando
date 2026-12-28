@@ -160,7 +160,10 @@ private; **No** records a false positive and republishes the exact result to the
 originating room. A bare Yes/No is accepted only as a reply to that review
 message; the explicit `Yes wr_…` / `No wr_…` form is also accepted in the same
 owner DM. Sender tier, owner MXID, DM room, and review id/reply event must all
-match. Review DMs, publication retries, and decision-result acknowledgements
+match. A review whose arrival could not be confirmed is told to the owner once, with its id: when the owner
+asks for it, show the record's `withheld_body` in the owner's DM only, where `Yes wr_…` / `No wr_…` then
+decides it. A release that may have been published, also one a crash interrupted, is not sent a second time: it
+stays `publish_pending`, and the log names the command to send it again. Review DMs, publication retries, and decision-result acknowledgements
 are durable and idempotent, so a retry neither spams the owner nor publishes the
 result twice.
 
@@ -196,7 +199,8 @@ A room can also be watched for the owner alone. The platform then marks each mes
 address the agent `watch_mode: observe`, written above `task:`, and `skills/room-observe/` is its
 playbook: the agent never answers in the room, and tells the owner in their DM only when somebody is
 looking for them or it needs their input, at most one DM per room per ten minutes. A value this engine
-does not know is read the same way, and nothing is reported from it. The result-file guard above
+does not know is read the same way, and nothing is reported from it. The server names the agent's owner at the
+message's arrival (`watched_for`, above `task:`); where it does not, nobody is told; a note is for that owner alone, and is discarded if the agent has another by then. The result-file guard above
 applies to every such task. Watching and who may ask are independent: a message there that addresses the
 agent carries `room_watch: observe` and is an ordinary task only with `sender_may_ask: true` and no
 `watch_mode: observe`; any other is context and starts no request, reply, status line or action. Without

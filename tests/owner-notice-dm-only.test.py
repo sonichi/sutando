@@ -233,7 +233,7 @@ def main() -> int:
           f"b) nothing is queued and the key is not surfaced: {first}, {again}, {queued(ws)}")
     if owner_notice is not None:
         rc, out = run(owner_notice.main, ["--key", "b1", "--message", FYI])
-        check(rc == 3 and out.startswith("held b1"), f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
+        check(rc == 3 and out.startswith("held: ") and "b1" not in out, f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
         gw.rows[AGENT_A]["owner_dm_room"] = DM_A
         reread(mod)
         run(owner_notice.main, ["--key", "b1", "--message", FYI])
@@ -658,6 +658,9 @@ def main() -> int:
     check(len(gw2.posts) == n and sum(e["state"] == "acked" for e in kept.values()) == owner_notice.ACKED_KEPT
           and owner_notice.entry_id("still-open", "") in kept,
           f"g) only acknowledged entries age out, the newest {owner_notice.ACKED_KEPT} kept: {len(kept)}")
+    acked = {k for k, e in kept.items() if e["state"] == "acked"}
+    check(acked == {owner_notice.entry_id(f"q{i}", "") for i in range(8, n)},
+          "g) and those are the last acknowledged, not the last by name")
 
     print("g) a ledger that cannot be read, and two runs at once")
     for label, text in (("corrupt", "{not json"), ("of the wrong shape", '["a"]'),
@@ -666,7 +669,7 @@ def main() -> int:
         (ws / "state" / "owner-notices.json").write_text(text)
         rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
         ack = owner_notice.acknowledge(ws, "c1")
-        check(rc == 3 and out.startswith("held c1") and queued(ws) == [] and not ack[0]
+        check(rc == 3 and out.startswith("held: ") and "c1" not in out and queued(ws) == [] and not ack[0]
               and (ws / "state" / "owner-notices.json").read_text() == text,
               f"g) a ledger {label} queues nothing, says so and is left as found")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)

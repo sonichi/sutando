@@ -43,7 +43,9 @@ OWNER_CARD_RULE = (
     "started before and its outcome is unknown: do not do it again; reply there that you don't know whether it was "
     "done. A changed request is a new item with its own hold. If your owner says no or the card lapses, the asker is "
     "told for you. If an item needs your owner's OK, run that command yourself before any HANDOFF block: never hand "
-    "the question over to the main session.")
+    "the question over to the main session. For any other item you hand to the main session, first run "
+    "`<REPLY_COMMAND> wait <its result_file>` once: it says in the room that the item needs another step, and the item "
+    "stays open.")
 COMMAND_RE = re.compile(r"<REPLY_COMMAND>(?: [A-Za-z0-9_<>./=-]+)*")
 HELD_LINE_MAX = 300
 # No leading "[" or space and no command span; markers and mentions are refused in held_line.

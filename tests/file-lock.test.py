@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 from _helpers.subprocess_coverage import covered_code  # noqa: E402
+from _helpers.hermetic_env import hermetic_env  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 import file_lock
 
@@ -148,8 +150,10 @@ class LockContract(unittest.TestCase):
                 file_lock.try_lock_fd(42)
 
     def test_posix_delegation(self):
-        fake = Mock(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
+        fake = Mock(LOCK_SH=1, LOCK_EX=2, LOCK_NB=4, LOCK_UN=8)
         with patch.object(file_lock, "fcntl", fake):
+            file_lock.lock_fd(42, shared=True)
+            fake.flock.assert_called_with(42, 1)
             file_lock.lock_fd(42)
             fake.flock.assert_called_with(42, 2)
             file_lock.lock_fd(42, blocking=False)
@@ -240,6 +244,87 @@ def main() -> None:
         assert first.exitcode == 0 and second.exitcode == 0
 
     print("PASS: cross-platform file lock serializes contenders")
+
+
+class FlockStandIn(unittest.TestCase):
+
+    @contextmanager
+    def _handles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock"
+            with open(path, "a") as first, open(path, "a") as second:
+                yield file_lock._Flock(), first, second
+
+    def test_flock_calls_lock_wait_free_and_unlock(self):
+        with self._handles() as (flock, first, second):
+            flock.flock(first, flock.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                flock.flock(second.fileno(), flock.LOCK_EX | flock.LOCK_NB)
+            flock.flock(first, flock.LOCK_UN)
+            flock.flock(second.fileno(), flock.LOCK_EX | flock.LOCK_NB)
+            flock.flock(second.fileno(), flock.LOCK_UN)
+
+    def test_closing_the_file_lets_the_lock_go(self):
+        with self._handles() as (flock, first, second):
+            flock.flock(first, flock.LOCK_EX)
+            first.close()
+            flock.flock(second, flock.LOCK_EX | flock.LOCK_NB)
+
+    def test_a_shared_lock_keeps_an_exclusive_one_out(self):
+        with self._handles() as (flock, first, second):
+            flock.flock(first, flock.LOCK_SH)
+            with self.assertRaises(BlockingIOError):
+                flock.flock(second, flock.LOCK_EX | flock.LOCK_NB)
+            if os.name == "nt":  # no shared mode there: a second reader waits too
+                with self.assertRaises(BlockingIOError):
+                    flock.flock(second, flock.LOCK_SH | flock.LOCK_NB)
+
+    def test_the_stand_in_is_bound_only_where_fcntl_is_missing(self):
+        self.assertEqual(file_lock.FLOCK is None, file_lock.fcntl is not None)
+
+    def test_only_nonblocking_contention_becomes_busy(self):
+        flock = file_lock._Flock()
+        with patch.object(file_lock, "lock_fd", side_effect=PermissionError(errno.EACCES, "held")):
+            with self.assertRaises(BlockingIOError):
+                flock.flock(1, flock.LOCK_EX | flock.LOCK_NB)
+            with self.assertRaises(PermissionError):
+                flock.flock(1, flock.LOCK_EX)
+
+    # Each module that takes a flock, and how to take its lock in the folder `ws`.
+    TAKES = {
+        "ack_claim": "with m._dir_lock(ws, m.fcntl.LOCK_EX): pass",
+        "claude_setup_token": "m.issue_client(ws / 'token', 'probe')",
+        "detached_login": "with m.locked(ws / 'signin'): pass",
+        "turn_ledger": "with m._writer_lock(ws / 'ledger'): pass",
+        "codex_core_model": "with m._locked(ws): pass",
+        "core_held_inbox": "m._lock(ws).close()",
+        "task_delegation": "with m._store_lock(ws / 'markers'): pass",
+        "shutdown": "m._sentinel_path = lambda: ws / 'shutdown.sentinel'\nwith m._locked(): pass",
+        "sutando_config": "with m._json_file_lock(ws / 'probe.json'): pass",
+    }
+
+    def test_every_module_that_takes_a_flock_loads_and_locks_without_fcntl(self):
+        """In its own interpreter, with fcntl missing; msvcrt is stood in for where it does not exist."""
+        prelude = (
+            # subprocess tells Windows by msvcrt: it is loaded before the stand-in.
+            "import importlib, subprocess, sys, types\nfrom pathlib import Path\n"
+            "sys.modules['fcntl'] = None\n"
+            "calls = []\n"
+            "try:\n    import msvcrt\n    real = msvcrt.locking\n"
+            "except ImportError:\n"
+            "    msvcrt = sys.modules['msvcrt'] = types.ModuleType('msvcrt')\n"
+            "    msvcrt.LK_NBLCK, msvcrt.LK_UNLCK = 2, 0\n    real = lambda *a: None\n"
+            "def locking(fd, mode, n):\n    real(fd, mode, n)\n    calls.append(mode)\n"
+            "msvcrt.locking = locking\n"
+            f"sys.path.insert(0, {str(REPO / 'src')!r})\nws = Path(sys.argv[2])\n"
+            "m = importlib.import_module(sys.argv[1])\n")
+        for name, take in self.TAKES.items():
+            with self.subTest(module=name), tempfile.TemporaryDirectory() as tmp:
+                check = take + "\nassert set(calls) - {msvcrt.LK_UNLCK}, 'no lock was taken'"
+                run = subprocess.run([sys.executable, "-c", covered_code(prelude + check), name, tmp],
+                                     env=hermetic_env(home=tmp, SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=tmp),
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                self.assertEqual(run.returncode, 0, run.stderr[-600:])
 
 
 if __name__ == "__main__":

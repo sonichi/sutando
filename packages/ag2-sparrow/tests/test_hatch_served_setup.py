@@ -26,6 +26,7 @@ from unittest import mock
 
 sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+from _helpers.temp_cleanup import folder_without  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -230,7 +231,7 @@ URL_PRIMITIVES = {("urllib.request", "urlopen"), ("urllib.request", "Request"),
                   ("urllib.request", "build_opener"), ("urllib.request", "OpenerDirector"),
                   ("http.client", "HTTPConnection"), ("http.client", "HTTPSConnection")}
 OPENER_MAKERS = {"build_opener", "OpenerDirector"}
-GATEWAY_CALL_NAMES = {"gateway_instance.gateway_call", "_gateway_call"}
+GATEWAY_CALL_NAMES = {"gateway_instance.gateway_call", "gateway_call", "_gateway_call"}
 
 
 def url_primitive_uses(source):
@@ -319,7 +320,7 @@ def anonymous_github_fetch_lines(source):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp())
+        self.home = Path(folder_without("zq9", "hatch-"))  # the shortest made-up secret here
         self.addCleanup(shutil.rmtree, self.home)
         self.state = self.home / "state"
         self.state.mkdir()
@@ -757,7 +758,7 @@ out = []
 for exc in raised:
     def boom(*a, **k):
         raise exc
-    urllib.request.urlopen = boom
+    m.gateway_instance.urlopen = boom
     try:
         m._req("GET", "/v1/tasks?wait=0")
     except Exception as e:  # the poll loop's handlers, as written
@@ -833,7 +834,7 @@ with mock.patch.object(urllib.request, "urlopen", boom), \\
     m._maybe_fetch_media(f"[{m.MEDIA_MARKER_TAG}: {media} mime=image/png name=a.png]")
     m._reenroll_claim()
     store = mock.Mock(pending=mock.Mock(return_value=[{"action_id": "a1"}]))
-    poster = human_action.CardPoster(store, m.URL, {}, "!room:x", log=lines.append)
+    poster = human_action.CardPoster(store, m._post_room_op, "!room:x", log=lines.append)
     with mock.patch.object(poster, "_render", return_value="card"):
         poster.sweep()
 print(json.dumps({"lines": lines, "channel": channel}))
@@ -1093,7 +1094,7 @@ for answer in answers:
         body.__enter__ = lambda *a: body
         body.__exit__ = lambda *a: False
         return body
-    urllib.request.urlopen = reply
+    m.gateway_instance.urlopen = reply
     m._reenroll_state.update(last_attempt_at=None, code=None, claimed_at=None)
     m._reenroll_claim()
     m._emit_gateway_status(False, error="auth rejected HTTP 401")

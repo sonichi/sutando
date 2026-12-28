@@ -9,7 +9,8 @@ desktop watchdog re-validates the guard against the live screen before it
 types anything. A recovery action (hitl.recovery: retry, switch model, restart)
 goes to <workspace>/state/recovery/actions/<hitl_id>.json for the host monitor
 instead. Words the owner typed with a tap on a session's card are owed to an agent as his message
-(`last_words`): the button is the monitor's, and it never reads them.
+(`last_words`): the button is the monitor's, and it never reads them. So an approving tap with words is
+held back: nothing is pressed, the card stays open and says so, and the words go to the agent.
 EventConsumer handler contract (claims / offer / last_path),
 chain-compatible with the bridge's HandlerChain: it claims only what it
 recognises, only the configured owner resolves, and a rejected reply changes
@@ -19,9 +20,11 @@ nothing. No owner configured => inert, fail-closed.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -30,9 +33,9 @@ try:
 except ImportError:
     from local_task_protocol import reply_action_text     # the repo's src/ on sys.path
 
-from . import recovery
+from . import held as held_taps, recovery
 from .manager import HitlManager
-from .schema import Action, ActionReply, HumanRequirement, MalformedActionError, StaleRequirementError, STATUS_IN_PROGRESS
+from .schema import Action, ActionReply, HumanRequirement, MalformedActionError, StaleRequirementError, STATUS_IN_PROGRESS, STATUS_RESOLVED
 
 REPLY_FIELD = "space.ag2.hitl.action"
 EVENT_TYPE = "message.created"
@@ -84,6 +87,14 @@ def typed_words(req: HumanRequirement, reply: ActionReply) -> str:
     return "" if words.casefold() in pressed else words
 
 
+def _as_text(reply: ActionReply) -> ActionReply:
+    """The reply with an answer that is not text (a list, an object) written out, so that a Yes waits for
+    it too. An empty one says nothing."""
+    if reply.answer is None or isinstance(reply.answer, str) or reply.answer in ([], {}):
+        return reply
+    return dataclasses.replace(reply, answer=json.dumps(reply.answer, ensure_ascii=False, default=str))
+
+
 def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     """What the owner typed with a tap when nothing else reads it, else "". A card about a session is
     finished by that session's monitor, which reads the button only; a `turn_on_action` card or a
@@ -93,18 +104,35 @@ def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     return typed_words(req, reply)
 
 
-def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool) -> str:
+def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool, code: str = "",
+                  earlier: tuple = ()) -> str:
     """The owner's words as the message an agent reads, naming the card, the button and the session it is about."""
     subject = req.subject or {}
     seat = subject.get("seat") or (subject.get("worker_id") and (req.device or {}).get("name"))
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
-    ran = ("That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
+    taken = next((a.label for a in req.actions if a.id == req.chosen_action), "")
+    n = len(earlier) + 1
+    said = words if n == 1 else f"{n} sets of words from the owner, typed one after the other on one card. " + " ".join(
+        f"{i} of {n}: “{w}”" for i, w in enumerate((*earlier, words), 1))
+    which = f"set {n} of {n}, the last," if n > 1 else "this"
+    whole = f"all {n} sets" if n > 1 else "all of the words"
+    ran = ("Because of these words that button was not pressed: nothing went ahead, and the owner decides, not you. "
+           f"Check what {whole} ask. Then put what you found on the card, in plain sentences, with "
+           f"`python3 scripts/card-finding.py {req.id} <code>` and the sentences on stdin, and answer here in one line. "
+           "The code comes after the closing bracket below; if you can't see one, the message was cut off: read the "
+           f"rest first. The finding must cover {whole}. If it doesn't fit in {held_taps.FINDING_MAX} characters, put the "
+           "main point on the card and the rest here. If you can't cover them, put no finding on the card and ask the "
+           "owner here to say it again more briefly. If the command fails, say here what you found." if code else
+           "That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
+           f'The owner had already chosen "{taken}" on it, so these words came too late and that '
+           "button did nothing." if taken and subject.get("session") else
            "The card had changed by then, so that button did nothing." if subject.get("session") else
            "The card had already been answered, closed or changed, so this tap did nothing more.")
     about = f" about {seat or 'the core'}, tmux session {subject['session']}" if subject.get("session") else ""
-    return (f'{words} [The owner typed this with {button} on the card "{req.title}" ({req.id}){about}. {ran} '
-            "Act on the words above as the owner's message, and answer them.]")
+    return (f'{said} [The owner typed {which} with {button} on the card "{req.title}" ({req.id}){about}. {ran} '
+            "Act on the words above as the owner's message, and answer them.]"
+            + (f" Code for the finding: {code}" if code else ""))
 
 
 def write_driver_action(workspace: Path, req: HumanRequirement, action: Action) -> Path:
@@ -198,7 +226,7 @@ class HitlReplyHandler:
             self.last_reason = "malformed action payload"
             return claimed
         reply = dataclasses.replace(
-            reply, room=str(event.get("room_id") or ""), sender=actor)
+            reply, room=str(event.get("room_id") or ""), sender=actor, event_id=eid)
         reason = self._authorize(event) if self._authorize is not None else ""
         if reason:
             self.last_outcome = "refused"
@@ -212,8 +240,32 @@ class HitlReplyHandler:
             self._log(f"hitl: {reply.hitl_id} recovery tap from another room rejected")
             return claimed
         card = self._manager.get(reply.hitl_id)
+        shown = self._shown_in(card)
+        if shown and reply.room and shown != reply.room:
+            # A press that names no room (an older relay) is judged as before: nothing says elsewhere.
+            self.last_outcome = "rejected"
+            self.last_reason = "the card belongs to another room"
+            self._log(f"hitl: {reply.hitl_id} answered from another room than the card's; rejected")
+            return claimed
         words = owed_words(card, reply)
-        if words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
+        pressed = next((a for a in card.actions if a.id == reply.action_id), None) if card is not None else None
+        # A driver's action file carries the button only, so its card holds back whether or not it names a session.
+        said = _as_text(reply)
+        waits = owed_words(card, said) or (typed_words(card, said) if pressed is not None and pressed.kind == TUI_ACTION_KIND else "")
+        if waits and pressed is not None and held_taps.approves(card, pressed):
+            if self._hold(card, reply, waits):
+                return claimed
+        elif pressed is not None and held_taps.approves(card, pressed) and held_taps.checking(card):
+            self.last_outcome = "rejected"
+            self.last_reason = held_taps.still_checking(card)
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} refused, its words are still being checked")
+            return claimed
+        elif event.get("_unseen") and pressed is not None and held_taps.approves(card, pressed):
+            self.last_outcome = "rejected"
+            self.last_reason = held_taps.look_again(card, pressed)
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} typed before the card showed its newest text; refused")
+            return claimed
+        elif words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
             self.last_outcome = "applied"
             self.last_words = words_message(card, reply.action_id, words, applied=True)
             self._resume_hand_off(card, dataclasses.replace(reply, expected_revision=card.subject[WORDS_FROM][eid]),
@@ -228,16 +280,39 @@ class HitlReplyHandler:
             action = self._manager.apply_action(reply, **({"patch": keep_words} if words and eid else {}))
         except (StaleRequirementError, MalformedActionError) as e:
             redo = self._same_click_redelivered(reply)
+            card = self._manager.get(reply.hitl_id) or card     # another tap may have been taken meanwhile
+            typed = typed_words(card, reply) if card is not None else ""
+            if typed and self._taken_words(card, eid) == typed.strip():
+                words = typed = ""              # the words of the tap that was taken: the agent has them already
+            if (redo is None and not words and card is not None and not typed
+                    and card.chosen_action == reply.action_id
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)
+                    and reply.expected_revision == card.accepted_revision and reply.guard == card.guard
+                    and card.room in ("", reply.room)):
+                # The same button, delivered again or pressed again after the agent acted: it did
+                # apply once, so the owner is not told it did not.
+                self.last_outcome = "duplicate"
+                self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} again; already applied, nothing said")
+                return claimed
+            if (redo is None and not words and card is not None and card.chosen_action
+                    and card.chosen_action != reply.action_id
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)):
+                label = next((a.label for a in card.actions if a.id == card.chosen_action), card.chosen_action)
+                self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} after {card.chosen_action}; rejected — {e}")
+                self.last_outcome = "rejected"
+                self.last_reason = f"You already chose {label} on this card."
+                return claimed
             if redo is None:
                 self._log(f"hitl: reply for {reply.hitl_id} rejected — {e}")
                 self.last_outcome = "rejected"
                 self.last_reason = str(e)
                 if words:
                     self.last_words = words_message(card, reply.action_id, words, applied=False)
-                elif (card is not None and card.turn_on_action and typed_words(card, reply)
+                    self._manager.note_words_after(reply.hitl_id)
+                elif (card is not None and card.turn_on_action and typed
                       and card.room in ("", reply.room)):
                     # No turn follows a refused tap, so its words go on alone, to the card's sender.
-                    self.last_words = words_message(card, reply.action_id, typed_words(card, reply), applied=False)
+                    self.last_words = words_message(card, reply.action_id, typed, applied=False)
                     self.last_asker = asker_of(card)
                 self._stamp_stale(reply.hitl_id)
                 return claimed
@@ -266,6 +341,27 @@ class HitlReplyHandler:
             note = f"; recovery action {path.name}"
         self._log(f"hitl: {reply.hitl_id} -> {action.id} by {actor} (in_progress{note})")
         return claimed
+
+    def _hold(self, card: HumanRequirement, reply: ActionReply, words: str) -> bool:
+        """Hold back an approving tap that came with words, since the driver would act before anyone read
+        them. False when the tap is stale, which the caller's own gate then says."""
+        def keep(req: HumanRequirement) -> None:
+            held_taps.take(req, reply.event_id, words, reply.action_id, time.time())
+        again = bool(reply.event_id) and reply.event_id in (held_taps.state(card).get("taps") or {})
+        if not again:
+            try:
+                self._manager.hold_action(reply, keep)
+            except (StaleRequirementError, MalformedActionError):
+                return False
+        self.last_outcome = "held"
+        if again and held_taps.read(card, reply.event_id):
+            self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} redelivered, its words already have a finding")
+            return True
+        code, earlier = held_taps.asked(self._manager.get(card.id) or card, reply.event_id)
+        self.last_words = words_message(card, reply.action_id, words, applied=False, code=code, earlier=tuple(earlier))
+        self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} held back, words came with it"
+                  + (" (redelivered)" if again else ""))
+        return True
 
     def _owe_turn(self, req: HumanRequirement, reply: ActionReply) -> None:
         self.last_turn = True
@@ -320,7 +416,6 @@ class HitlReplyHandler:
         """A rejected tap on a still-open recovery card gets an answer on that card: a fresh revision
         whose receipt says `stale`, so the tapping client shows "not run" instead of waiting. Only a
         pending card: one already running a tap keeps that tap's outcome as its receipt."""
-        import time
         from .schema import STATUS_PENDING
         try:
             with self._manager.store.locked():
@@ -334,6 +429,12 @@ class HitlReplyHandler:
         except Exception as e:  # noqa: BLE001 — the rejection stands whether or not the card is edited
             self._log(f"hitl: {hitl_id} stale receipt not written — {e}")
 
+    def _shown_in(self, card: Optional[HumanRequirement]) -> str:
+        """The room a card is answered in: its own, else the one it was posted in; "" when neither is known."""
+        if card is None:
+            return ""
+        return card.room or str(self._manager.store.projection(card.id).get("room_id") or "")
+
     def _recovery_room(self, hitl_id: str) -> Optional[str]:
         """For a recovery card, the room it was posted in ("" when no post is recorded, which no
         room matches); None for any other card, whose own room rule applies."""
@@ -342,13 +443,24 @@ class HitlReplyHandler:
             return None
         return req.room or str(self._manager.store.projection(hitl_id).get("room_id") or "")
 
+    @staticmethod
+    def _taken_words(card: HumanRequirement, eid: str) -> str:
+        """The words typed with the tap this card took, when `eid` is another tap; "" when there were none, or
+        when which tap it took was not kept."""
+        if not card.accepted_event or card.accepted_event == eid or not isinstance(card.answer, str):
+            return ""
+        return card.answer.strip()
+
     def _same_click_redelivered(self, reply: ActionReply):
-        """The Action when `reply` is the click already applied to a turn-requesting requirement
-        (in progress, same action, revision exactly one ahead of the click's), else None."""
+        """The Action when `reply` is the very tap already applied to a turn-requesting requirement (in
+        progress, same action, same event id), else None: another tap on the same button, on a second copy
+        of the card too, wakes nobody. A card that kept no event id goes by the revision, exactly one ahead."""
         req = self._manager.get(reply.hitl_id)
         if req is None or not getattr(req, "turn_on_action", False) or req.status != STATUS_IN_PROGRESS:
             return None
-        if req.chosen_action != reply.action_id or req.revision != reply.expected_revision + 1:
+        if req.chosen_action != reply.action_id:
+            return None
+        if req.accepted_event != reply.event_id if req.accepted_event else req.revision != reply.expected_revision + 1:
             return None
         if reply.guard != req.guard:
             return None
@@ -396,6 +508,7 @@ class HitlReplyHandler:
             return None  # a reply to the card that is not a click stays a message
         self.last_branch = "fallback"
         base["_typed"] = True
+        base["_unseen"] = held_taps.unseen(req, self._manager.store.projection(req.id), _sent_at(task))
         payload = {"hitl_id": req.id, "expected_revision": req.revision,
                    "action_id": action.id, "guard": req.guard}
         if note:
@@ -409,6 +522,15 @@ class HitlReplyHandler:
             if self._manager.projection_target(req.id) == event_id:
                 return req
         return None
+
+
+def _sent_at(task: Dict[str, Any]) -> Optional[float]:
+    """When the task's message was sent, by its `timestamp`; None when that cannot be read."""
+    try:
+        sent = datetime.datetime.fromisoformat(str(task.get("timestamp") or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return sent.timestamp() if sent.tzinfo is not None else None
 
 
 # The separator is required: without it a label prefix-matches an unrelated
@@ -427,14 +549,14 @@ def match_action(req: HumanRequirement, text: str):
     # Exact match over the WHOLE action set outranks any prefix, or a shorter
     # sibling label claims the click and eats the rest of the longer one.
     for action in req.actions:
-        for cand in (action.label or "", action.id or ""):
-            c = cand.strip()
+        for cand in held_taps.typed_names(req, action):
+            c = (cand or "").strip()
             if c and low == c.lower():
                 return action, None
     best = None
     for action in req.actions:
-        for cand in (action.label or "", action.id or ""):
-            c = cand.strip()
+        for cand in held_taps.typed_names(req, action):
+            c = (cand or "").strip()
             if not c or not low.startswith(c.lower()):
                 continue
             tail = t[len(c):]

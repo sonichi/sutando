@@ -9,7 +9,7 @@ of their own are never touched.
 
 With no stored sign-in file, nothing is restarted. A worker parked at its usage limit has its automatic
 continue stopped by the change, so it is sent one "continue" through the pool's guarded sender, once per
-worker and account; one on Claude Code's usage-limit menu, which takes no typed line, has the menu closed
+worker and account, and once more when nobody saw it taken and the worker still stands there; one on Claude Code's usage-limit menu, which takes no typed line, has the menu closed
 with Escape first (only within a fresh switch: the switch is the owner's answer to that limit). An idle or
 busy worker uses the new account from its next request.
 
@@ -68,8 +68,16 @@ MENU_SETTLE_S = 1.0
 ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "unknown", "not-running", "failed"
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
 ADOPTING, CONTINUED, STOPPED = "adopting", "continued", "stopped"
-UNCONFIRMED, MENU = "unconfirmed", "menu"
-NOT_TAKEN = sup.pane_gate.EXIT_STATUS[10]
+UNCONFIRMED, MENU, WENT_ON = "unconfirmed", "menu", "went-on"
+# What `stopped` says of a session at its limit with our own word still in its input box: its monitor takes it out.
+LEFT = "left"
+# Where a session that stood at its limit is now (whereabouts). Only GOING ends what the card tracks of it; STOOD is the
+# row of one that is none of GOING and AT_LIMIT, with the reason as its detail.
+GOING, AT_LIMIT, DRAFT, SIGNED_OUT, CLOSED, NO_PROMPT, GONE = (
+    "going", "at-limit", "draft", "signed-out", "closed", "no-prompt", "gone")
+STOOD, CORE = "stood", "core"
+CORE_SESSION = "sutando-core"
+NOT_TAKEN, BELOW = (sup.pane_gate.EXIT_STATUS[n] for n in (10, 11))
 ADOPT, RESTART = "adopt", "restart"
 CONTINUE_LINE = "continue"
 CONTINUE_FILE = "account-move-continue.json"  # core_limit_hold.SEAT_CONTINUE_FILE
@@ -385,7 +393,7 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     the switch is `fresh` it gets at most one Escape for the switch (send_menu_escape), and continue
     follows only once the pane shows the limit at its prompt; else it is left ("menu").
     {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
-    keeps its claim and is never typed again; "menu" says `why` when the Escape was tried and not sent."""
+    keeps its claim and is typed once more at most (core_limit_hold.continue_again); "menu" says `why` when the Escape was tried and not sent."""
     import core_limit_hold as clh
     if not key:
         return {"result": "refused", "why": "the account could not be read"}
@@ -393,8 +401,11 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     with _seat_lock(workspace, name):
         record = continued_for(workspace, wid)
         escaped = record.get("key") == key and record.get("state") in (ESCAPED, ESCAPE_UNKNOWN)
-        if record.get("key") == key and not escaped:
-            return {"result": "already", "state": record.get("state") or "sent"}
+        same = record.get("key") == key and not escaped
+        already = {"result": "already", "state": record.get("state") or "sent"}
+        at = time.time() if now is None else now
+        if same and not clh.continue_again(record, at, stopped_line=True):
+            return already
         if rem.suspension(workspace) or sup.is_paused(workspace, wid):
             return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
         socket, session = sup._open_tmux(workspace, wid)
@@ -403,13 +414,15 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         how = _look(workspace, wid, socket, session, runner, sleep)
         if escaped and how not in ("limit", "login"):  # its one Escape is spent: never another key here
             return {"result": "menu"} if how == "menu" else {"result": "already", "state": record["state"]}
+        if same and (how not in ("limit", "login") or not clh.continue_again(record, at, how == "login")):
+            return already
         if not escaped and (not how or (how == "limit" and not fresh)):
             return {"result": "not-stopped"}
         if how == "menu" and not fresh:
             return {"result": "menu"}
         before = continued_for(workspace, wid)
         try:  # claimed before the send, so a record that cannot be kept never lets it go twice
-            clh.write_status(name, {"key": key, "at": time.time() if now is None else now, "state": "claimed"},
+            clh.write_status(name, {"key": key, "at": at, "state": "claimed", **({"again": True} if same else {})},
                              workspace=Path(workspace))
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
@@ -437,6 +450,8 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
                                 require_stopped=True, runner=runner,
                                 script=Path(repo) / "scripts" / "tmux-send-line.sh")
             verdict, why = gate.send_verdict(sent.code), sent.status
+            if why == BELOW:
+                why = f"{BELOW}: {sent.message.splitlines()[-1].split('not sent: ', 1)[-1]}" if sent.message else BELOW
         except subprocess.TimeoutExpired:
             verdict, why = "unknown", "the sender did not finish"
         except OSError:
@@ -538,13 +553,45 @@ def _workers(workspace) -> dict:
             if isinstance(r, dict) and w != sup.pr.CORE}
 
 
+def _stopped(text: str) -> str:
+    """stopped_at_limit, or LEFT while the input box holds our own word, which hides the limit from it."""
+    gate = sup.pane_gate
+    return stopped_at_limit(text) or (LEFT if gate.staged_stop_holds(text, gate.CLAUDE, CONTINUE_LINE) else "")
+
+
+def whereabouts(text: str, state: str = "exists") -> str:
+    """Where a session is by its tmux `state` and screen: GOING (a turn, or its prompt with no stop on it), AT_LIMIT,
+    DRAFT (at its limit, a person's unsent words in the box), SIGNED_OUT, CLOSED, NO_PROMPT, DIALOG or UNREAD."""
+    if state == "absent":
+        return CLOSED
+    if state != "exists" or not text or not text.strip():
+        return UNREAD
+    if _stopped(text):
+        return AT_LIMIT
+    gate = sup.pane_gate
+    typed = gate.prompt_line(text, gate.CLAUDE)
+    if typed is not None and typed.text and gate.staged_stop_holds(text, gate.CLAUDE, typed.text):
+        return DRAFT
+    kind = sup.classify_pane_text(text, "claude")
+    if kind in (ps.PANE_WORKING, ps.PANE_BACKGROUND, ps.PANE_IDLE):
+        return GOING
+    if kind == ps.PANE_LOGGED_OUT or (kind == ps.PANE_GATE and gate.classify_pane(text, gate.CLAUDE).reason == "login"):
+        return SIGNED_OUT
+    return AT_LIMIT if kind == ps.PANE_LIMIT else NO_PROMPT if kind == ps.PANE_UNKNOWN else DIALOG
+
+
 def look(workspace, to: str, runner=subprocess.run) -> dict:
-    """{"core": status, "core_at": its launch time, "workers": {wid: {status, label, why, detail, stopped,
-    launched_at}}} for the sessions on the core's folder (`stopped`: stopped_at_limit). Read only."""
+    """{"core": status, "core_at": its launch time, "workers": {wid: {status, label, why, detail, stopped, where,
+    launched_at}}} for the sessions on the core's folder (`stopped`: _stopped, `where`: whereabouts, `core_stopped` and
+    `core_where` the core's). Read only."""
     import core_limit_hold as clh
     core = clh.running_account(workspace) or UNKNOWN if core_runs_claude() else None
+    screen = capture(rem.sw.default_socket(), CORE_SESSION, runner) if core is not None else ""
     out = {"core": core if core in (None, UNKNOWN) else ON_NEW if core == to else OLD, "workers": {},
-           "core_at": clh._launch_record(workspace).get("at")}
+           "core_at": clh._launch_record(workspace).get("at"), "core_stopped": _stopped(screen),
+           "core_below": (sup.pane_gate.unknown_below(screen, sup.pane_gate.CLAUDE) or "") if screen.strip() else "",
+           "core_where": whereabouts(screen, "exists" if screen.strip() else rem.sw.session_state(
+               CORE_SESSION, rem.sw.default_socket(), runner=runner)) if core is not None else ""}
     for wid, row in sorted(_workers(workspace).items()):
         if (row.get("runtime") or "claude") != "claude" or row.get("state") == "retired":
             continue
@@ -552,7 +599,7 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         if not shares_folder(workspace, wid, session):
             continue
         entry = {"label": sup.pr.display_label(row, wid)[:LABEL_MAX], "why": "", "detail": "", "stopped": "",
-                 "launched_at": clh._launch_record(workspace, session).get("at")}
+                 "where": CLOSED, "launched_at": clh._launch_record(workspace, session).get("at")}
         launched = clh.running_account(workspace, session)
         state = rem.sw.session_state(session, socket, runner=runner) if socket else "absent"
         if sup.is_paused(workspace, wid) or state == "absent":
@@ -567,11 +614,14 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
             entry["status"] = OLD
         if entry["status"] in (UNKNOWN, ON_NEW, OLD) and state == "exists":
             text = capture(socket, session, runner)
-            entry["stopped"] = stopped_at_limit(text)
+            entry["stopped"] = _stopped(text)
+            entry["where"] = whereabouts(text)
             if entry["status"] == OLD:
                 why, detail = unsafe(text, workspace=workspace, socket=socket, session=session,
                                      watcher=lambda: watcher_is_monitor(workspace, wid, socket, session, runner))
                 entry.update(why=why, detail=detail)
+        elif entry["status"] != NOT_RUNNING:
+            entry["where"] = UNREAD
         out["workers"][wid] = entry
     return out
 
@@ -583,23 +633,41 @@ def line(name: str, status: str, why: str = "", detail: str = "", note: str = ""
     return f"{text} {note}" if note else text
 
 
+# What the card says of a session that stood at its limit and was not seen to go on since.
+STOOD_WORDS = {
+    CLOSED: "closed while it stood at its limit; its work goes on only once it is started again",
+    GONE: "stood at its limit and is no longer one of the sessions on this sign-in folder, so it was not seen to go on",
+    SIGNED_OUT: "signed out while it stood at its limit; it goes on only once it is signed in again",
+    NO_PROMPT: "stood at its limit, and its window no longer shows Claude Code (it may have ended there)",
+    DRAFT: "stopped at its limit, with unsent words in its input box, which are left alone; it goes on once they are sent",
+    AT_LIMIT: "restarted on the new account, and stopped at a usage limit",
+    DIALOG: "stood at its limit, and its screen now asks something; it was not seen to go on yet",
+    UNREAD: "stood at its limit, and its screen cannot be read now; it was not seen to go on yet"}
+
+
 def _line(name: str, status: str, why: str, detail: str, mode: str = RESTART) -> str:
     if status == ON_NEW:
         return f"{name}: on the new account ✓"
     if status == ADOPTING:
         return f"{name}: will use the new account from its next request"
+    if status == STOOD:
+        return f"{name}: {STOOD_WORDS.get(detail, STOOD_WORDS[UNREAD])}"
+    if status == WENT_ON:
+        return f"{name}: was stopped at its limit and has gone on"
     if status == CONTINUED:
-        return f"{name}: sent continue (was stopped at its limit); switching on its next request"
+        return f"{name}: sent continue, and not seen to go on yet (was stopped at its limit)"
     if status == UNCONFIRMED and detail == NOT_TAKEN:
         return (f"{name}: still stopped at its limit; continue was typed, but its Enter was not taken, so it was "
-                "removed again. Send it a message to resume it")
+                "removed again. It is typed once more; if this stays, send it a message to resume it")
     if status == UNCONFIRMED:
         return (f"{name}: still stopped at its limit; continue may not have gone through (the sender could "
-                "not confirm it), so it is not typed again. Send it a message to resume it")
+                "not confirm it). It is typed once more at most; if this stays, send it a message to resume it")
     if status == MENU:
         return (f"{name}: on Claude Code's usage-limit menu, which takes no typed continue. Choose an option "
                 "on its usage-limit card (or press Esc in its pane); it then uses the new account from its "
                 "next request")
+    if status == STOPPED and detail.startswith(BELOW):
+        return f"{name}: stopped at its limit; continue is not typed while {detail[len(BELOW) + 2:] or 'a dialog stands below its box'}"
     if status == STOPPED:
         return f"{name}: stopped at its limit; continue not sent yet ({detail or 'its screen did not allow it'})"
     if status == MOVING:
@@ -630,6 +698,11 @@ def render(state: dict) -> tuple:
     rows = [] if state.get("core") is None else [
         "The core: " + {ON_NEW: "on the new account ✓", UNKNOWN: "its account was not recorded at launch"}
         .get(state["core"], old_core)]
+    if rows and state.get("core_stopped"):
+        rows = [_line("The core", STOPPED, "", f"{BELOW}: {state['core_below']}") if state.get("core_below")
+                and state["core_stopped"] != "menu" else "The core: stopped at its limit; its own monitor sends it continue"]
+    elif rows and state.get("core_stood"):
+        rows = [_line("The core", STOOD, "", state["core_stood"])]
     actions = []
     for wid, w in sorted(state["workers"].items(), key=lambda kv: kv[1]["label"]):
         rows.append(line(w["label"], w["status"], w.get("why", ""), w.get("detail", ""),
@@ -787,10 +860,32 @@ def _settled_state(state) -> str:
     return "sent" if state in ("sent", None) else "unknown"
 
 
+def _standing(workspace, stood: dict, sid: str, label: str, where: str, key: str) -> bool:
+    """Keep in `stood` ({id: {"label", "on"}}) that session `sid` stood at its limit since switch `key`: seen there, or a
+    continue sent for it. True once it was seen going on after that."""
+    import core_limit_hold as clh
+    if where in (AT_LIMIT, DRAFT):
+        stood[sid] = {"label": label, "on": False}
+    elif sid not in stood:
+        if sid == CORE:
+            try:
+                rec = json.loads(clh.status_read_path(clh.ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec = {}
+        else:
+            rec = continued_for(workspace, sid)
+        if not isinstance(rec, dict) or rec.get("key") != key:
+            return False
+        stood[sid] = {"label": label, "on": False}
+    if where == GOING:
+        stood[sid]["on"] = True
+    return stood[sid]["on"]
+
+
 def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     """The pass with no stored sign-in file: nothing restarts. For each switch of the folder's sign-in
-    (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue once; the
-    card closes once none is left to send."""
+    (core_limit_hold.observe_switch), each worker stopped at its usage limit is sent continue; the card closes once each
+    session that stood at the limit, the core too, was seen going on, or after CARD_GIVE_UP_S, saying so."""
     import core_limit_hold as clh
     from hitl.cards import choice_request
     from hitl.schema import STATUS_IN_PROGRESS
@@ -808,13 +903,17 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
     subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
+    stood = {k: dict(v) for k, v in (subj.get("stood") or {}).items()}
+    _standing(workspace, stood, CORE, "The core", seen["core_where"], key)
+    for wid, w in seen["workers"].items():
+        _standing(workspace, stood, wid, w["label"], w["where"], key)
     sent, held = [], {}  # held: why each seat still on the menu got no Escape, for the pass's log
     for wid, w in seen["workers"].items():
         # On the new account only on evidence: a launch on it since the switch.
         if w["status"] == NOT_RUNNING or (w["status"] == ON_NEW and float(w.get("launched_at") or 0) >= since):
             continued.pop(wid, None)
             continue
-        if wid not in continued and w.get("stopped"):
+        if w.get("stopped") not in ("", None, LEFT) and (continued.get(wid) != "sent" or w["stopped"] == "login"):
             out = continue_parked(workspace, repo, wid, key, runner=runner, now=now, fresh=fresh)
             result = out["result"]
             if result == "sent":
@@ -831,14 +930,24 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         elif wid not in continued and continued_for(workspace, wid).get("key") == key:
             continued[wid] = _settled_state(continued_for(workspace, wid).get("state"))  # its watcher sent it
         st = continued.get(wid)
-        w["status"] = (CONTINUED if st == "sent" else UNCONFIRMED if st and w.get("stopped")
+        w["status"] = (WENT_ON if stood.get(wid, {}).get("on") else CONTINUED if st == "sent" else UNCONFIRMED if st
                        else UNKNOWN if w["status"] == UNKNOWN else ADOPTING)
         if w["status"] == UNCONFIRMED:
             w["detail"] = str(continued_for(workspace, wid).get("why") or "")
     core = seen["core"]
     if core == ON_NEW and float(seen.get("core_at") or 0) < since:
         core = OLD
-    state = {**subj, "mode": ADOPT, "core": core, "workers": seen["workers"], "continued": continued}
+    for wid, was in stood.items():
+        w = seen["workers"].get(wid)
+        if was["on"] or wid == CORE or (w and w["where"] == AT_LIMIT and w["status"] != ON_NEW):
+            continue
+        if w is None:
+            w = seen["workers"][wid] = {"label": was["label"], "why": "", "where": GONE, "stopped": ""}
+        w.update(status=STOOD, detail=w["where"])
+    core_on = stood.get(CORE, {"on": True})["on"]
+    state = {**subj, "mode": ADOPT, "core": core, "core_stopped": seen.get("core_stopped") or "",
+             "core_below": seen.get("core_below") or "", "workers": seen["workers"],
+             "core_stood": "" if core_on else seen["core_where"], "continued": continued, "stood": stood}
     message, actions = render(state)
     if card is None:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
@@ -852,7 +961,11 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
-    done = not needs_owner(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
+    # Closed once every session that stood at the limit has gone on, not once nothing is left to send.
+    standing = needs_owner(state) or not all(was["on"] for was in stood.values())
+    done = not standing or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
+    if done and standing:
+        message += "\n\nI stopped tracking this; a session that still stands at its limit goes on once you send it a message."
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:
         _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))

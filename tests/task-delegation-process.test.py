@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Core delegation leases across independent POSIX processes and writer death.
+"""Core delegation leases across independent processes and writer death.
 
 Run: python3 tests/task-delegation-process.test.py -v
 
@@ -57,20 +57,17 @@ def _worker(connection, workspace, spec):
         if spec.get("phase"):
             delegation.os.replace = replace
         if spec.get("probe_lock"):
-            real_flock = delegation.fcntl.flock
+            import file_lock
 
-            def flock(fd, operation):
-                try:
-                    real_flock(fd, operation | delegation.fcntl.LOCK_NB)
-                except BlockingIOError:
-                    blocked = True
-                else:
-                    blocked = False
+            def lock(fd):
+                blocked = not file_lock.try_lock_fd(fd)
+                if not blocked:
+                    file_lock.unlock_fd(fd)
                 connection.send({"event": "lock_probe", "blocked": blocked})
                 _command(connection, "lock")
-                real_flock(fd, operation)
+                file_lock.lock_fd(fd)
 
-            delegation.fcntl.flock = flock
+            delegation.lock_fd = lock
         operation = spec["operation"]
         if operation == "mark":
             delegation.mark(workspace, TASK_ID, spec["ttl"], now=spec["now"])
@@ -138,7 +135,6 @@ class _Child:
             self.connection.close()
 
 
-@unittest.skipIf(delegation.fcntl is None, "requires POSIX flock")
 class DelegationProcessTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="delegation-process-")
@@ -238,6 +234,18 @@ class DelegationProcessTests(unittest.TestCase):
         self.assertTrue(self.finish(owner))
         self.assertFalse(self.marker.exists())
         self.assertIsNone(delegation.holder(self.workspace, TASK_ID, now=expiry))
+
+    def test_two_processes_acquiring_one_marker_have_one_winner(self):
+        first = self.child(operation="acquire", phase="before_replace", ttl=60, now=100)
+        first.expect(self, "boundary")
+        second = self.child(operation="acquire", probe_lock=True, ttl=60, now=100)
+        self.assertTrue(second.expect(self, "lock_probe")["blocked"])
+        second.send("lock")
+        first.send("resume")
+        winner = self.finish(first)
+        self.assertIsNotNone(winner)
+        self.assertIsNone(self.finish(second))
+        self.assertTrue(delegation.release(self.workspace, TASK_ID, winner))
 
     def test_kill_before_first_publication_leaves_task_available(self):
         self.crash_at_publication("before_replace", existing=False)

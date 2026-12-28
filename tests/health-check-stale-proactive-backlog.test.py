@@ -98,6 +98,12 @@ class StaleProactiveBacklogTest(unittest.TestCase):
 
     # --- negative -------------------------------------------------------
 
+    def test_a_body_whose_time_is_over_is_left_alone_on_purpose(self) -> None:
+        self._write("results/proactive-expires-at-1700000000-x.to-ag2space.txt", TWO_HOURS)
+        self.assertEqual(hc.check_stale_proactive_backlog()["status"], "ok")
+        self._write("results/proactive-until-2026-review.txt", TWO_HOURS)
+        self.assertIn("proactive-until-2026-review.txt", hc.check_stale_proactive_backlog()["detail"])
+
     def test_fresh_body_is_not_reported(self) -> None:
         # Between the write and the consumer's claim the file legitimately sits.
         self._write("results/proactive-fresh.txt")
@@ -229,6 +235,14 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         self.assertEqual(verdict["status"], "warn")
         self.assertIn("1 owner-private item(s) held unsent; oldest hitl:card-1", verdict["detail"])
         self.assertIn("no stored owner and room record", verdict["detail"])
+
+    def test_a_task_folder_that_cannot_be_read_is_said_once_and_at_any_age(self) -> None:
+        for n in range(3):
+            self._write(f"results/proactive-about-task-{n}.txt", TWO_HOURS)
+        self._holds({"the task folder": {"reason": "it cannot be read", "since": time.time() - 60, "seen": time.time()}})
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual((verdict["status"], verdict["detail"].count("the task folder can't be read")), ("warn", 1))
+        self.assertNotIn("owner-private item(s)", verdict["detail"])
 
     def test_the_list_command_names_each_held_item_and_exits_non_zero(self) -> None:
         import contextlib
