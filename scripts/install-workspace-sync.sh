@@ -118,10 +118,31 @@ PLIST
     echo "  Login Items → Allow in the Background."
 }
 
+# The job is not the only route: the agent's own cron list can run the same sync.
+note_cron_list_entry() {
+    local label list
+    label="$(bash "$REPO/scripts/sutando-config.sh" host-label 2>/dev/null || true)"
+    list="$WORKSPACE/hosts/$label/crons.json"
+    [ -n "$label" ] && [ -f "$list" ] || return 0
+    python3 - "$list" <<'PY' || return 0
+import json, sys
+try:
+    crons = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    print(f"install-workspace-sync: could not read {sys.argv[1]}; if it has a sync-workspace entry, backups go on.")
+    sys.exit()
+if any(isinstance(c, dict) and c.get("name") == "sync-workspace" and c.get("disabled") is not True
+       for c in (crons if isinstance(crons, list) else [])):
+    print("install-workspace-sync: backups can go on: the agent's cron list still has a sync-workspace entry.\n"
+          f"  To stop them too, remove it from {sys.argv[1]}; its running job ends with the agent's next fresh session.")
+PY
+}
+
 macos_uninstall() {
     launchctl bootout "$(macos_service)" 2>/dev/null || true
     rm -f "$(macos_plist_path)"
     echo "install-workspace-sync: removed LaunchAgent $LABEL."
+    note_cron_list_entry
 }
 
 macos_status() {
@@ -168,6 +189,7 @@ cron_install() {
 cron_uninstall() {
     cron_current_without_ours | crontab -
     echo "install-workspace-sync: removed crontab line."
+    note_cron_list_entry
 }
 
 cron_status() {

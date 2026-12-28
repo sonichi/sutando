@@ -46,10 +46,13 @@ If you only run Sutando on one machine, you don't need this.
 
    **To stop backups on a computer, stop both routes.** `--uninstall` removes only the installed job. The starter
    cron list also has a `sync-workspace` entry that runs the same script from the agent's session: remove it from
-   `<workspace>/hosts/<host-label>/crons.json` as well, and it ends when the crons are next registered
-   (`/schedule-crons`, or a new session). `"disabled": true` only marks an entry as paused; it does not stop it. If the
-   entry stays and backups stop, the health check warns once no download was seen for 48 hours, on a computer that
-   backed up before.
+   `<workspace>/hosts/<host-label>/crons.json` as well. The job already registered from it ends when the agent starts
+   a fresh session; a resumed one keeps it. `--uninstall` tells you when that entry is still there. If the entry stays
+   and backups stop, the health check warns once no backup run was seen for 48 hours, on a computer that backed up
+   before.
+
+   **On Linux** the health check knows a scheduled backup only from this user's crontab (`crontab -l`). It does not see
+   one started another way, such as a systemd timer or another user's crontab, so it cannot say when that one stops.
 
    > **macOS: prefer launchd, not a hand-written crontab.** The cron spool
    > (`/var/at/tabs`) is TCC-protected — editing a crontab requires the

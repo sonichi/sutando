@@ -465,7 +465,29 @@ acquire_lock() {
     fi
     echo "$$" > "$LOCK_DIR/pid"
     _proc_start "$$" > "$LOCK_DIR/start"
-    trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
+    trap 'rm -rf "$LOCK_DIR"' INT TERM
+    trap '_note_backup_run "$?"; rm -rf "$LOCK_DIR"' EXIT
+}
+
+BACKUP_RUN=0
+# One line for the health check: start of the latest backup run, how it ended (exit code, or
+# "running" when it never did), and the last run that ended with 0 (the first run while none has).
+_note_backup_run() {
+    [ "$BACKUP_RUN" = 1 ] && [ -d "$WORKSPACE_DIR/.git" ] || return 0
+    local _f="$WORKSPACE_DIR/.git/sutando-last-backup" _start _clean _now
+    _now="$(date +%s)"
+    { read -r _start _ _clean < "$_f"; } 2>/dev/null || true
+    case "${_clean:-}" in ''|*[!0-9]*) _clean="$_now" ;; esac
+    if [ "$1" = running ]; then _start="$_now"; fi
+    if [ "$1" = 0 ]; then _clean="$_now"; fi
+    { printf '%s %s %s\n' "$_start" "$1" "$_clean" > "$_f.tmp" && mv -f "$_f.tmp" "$_f"; } 2>/dev/null \
+        || log "_note_backup_run: could not write $_f"
+}
+
+_begin_backup_run() {
+    [ "$DRY_RUN" != 1 ] || return 0
+    BACKUP_RUN=1
+    _note_backup_run running
 }
 
 # --------------------------------------------------------------------------- #
@@ -1042,21 +1064,23 @@ _push_host_branch() {
 # Failed pushes went unnoticed for weeks when only stderr knew; count them and tell the owner.
 # $2 = what the alert says instead, for a refusal that a retry does not clear.
 _record_push_result() {
-    local _f _n=0 _limit="${SUTANDO_SYNC_PUSH_FAIL_ALERT:-3}" _msg
+    local _f _told _n=0 _limit="${SUTANDO_SYNC_PUSH_FAIL_ALERT:-3}" _msg
     case "$_limit" in ''|*[!0-9]*|0)
         color_warn "sync-workspace: SUTANDO_SYNC_PUSH_FAIL_ALERT='$_limit' is not a positive number; using 3"
         _limit=3 ;;
     esac
     _f="$(git rev-parse --git-dir)/sutando-push-failures"
-    if [ "$1" = "ok" ]; then rm -f "$_f" "$(git rev-parse --git-dir)/sutando-stuck-alerted"; return 0; fi
+    _told="$(git rev-parse --git-dir)/sutando-push-alerted"
+    if [ "$1" = "ok" ]; then rm -f "$_f" "$_told" "$(git rev-parse --git-dir)/sutando-stuck-alerted"; return 0; fi
     [ -f "$_f" ] && _n="$(tr -dc '0-9' < "$_f")"
     _n=$(( ${_n:-0} + 1 ))
     echo "$_n" > "$_f"
-    [ "$_n" -eq "$_limit" ] || return 0
+    # Once per streak, counted from the alert that could be queued: one that could not is tried again.
+    [ "$_n" -ge "$_limit" ] && [ ! -e "$_told" ] || return 0
     _msg="Workspace backup has failed to push $_n times in a row, so nothing new reaches your vault. Details: $LOG. Retry: bash $REPO_DIR/scripts/sync-workspace.sh --push-only"
     [ -z "${2:-}" ] || _msg="$2"
     log "_record_push_result: alerting owner after $_n consecutive push failures"
-    _alert_owner "$_msg" || true
+    if _alert_owner "$_msg"; then : > "$_told" || true; fi
     return 0
 }
 
@@ -2188,6 +2212,7 @@ _recover_oversize_impl() {
 
 cmd_push_only() {
     acquire_lock
+    _begin_backup_run
     # A bare call, so errexit still holds inside; a failure exits with its own code.
     _push_only_impl
     # 4, as for the default sync: pushed, but a held-back edit is not back on disk yet.
@@ -2365,6 +2390,7 @@ cmd_default_bidirectional() {
         return 0
     fi
     acquire_lock
+    _begin_backup_run
     # A failed pull doesn't block the push; it exits 4 (see the header) unless the push failed.
     local _prc=0
     _pull_only_impl || _prc=$?

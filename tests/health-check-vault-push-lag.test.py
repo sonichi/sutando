@@ -371,8 +371,62 @@ class VaultPushLag(unittest.TestCase):
         count.mkdir()
         self.assertIn("could not read how many", self.run_check(SHIPPED)["detail"])
 
-    def test_the_count_is_read_from_the_file_the_sync_writes(self):
-        self.assertIn("/sutando-push-failures", (REPO / "scripts" / "sync-workspace.sh").read_text())
+    def test_both_records_are_read_from_the_files_the_sync_writes(self):
+        script = (REPO / "scripts" / "sync-workspace.sh").read_text()
+        for name in ("/sutando-push-failures", "/sutando-last-backup"):
+            self.assertIn(name, script)
+
+    def ran(self, hours, ended="0", clean=None):
+        now = time.time()
+        stamps = [int(now - h * 3600) for h in (hours, hours if clean is None else clean)]
+        (self.ws / ".git" / "sutando-last-backup").write_text(f"{stamps[0]} {ended} {stamps[1]}\n")
+
+    def test_the_syncs_own_record_outranks_any_download(self):
+        self.install_job()
+        self.ran(hours=72)
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], got["detail"]), ("warn", "last workspace backup run was 72h ago (stale)"))
+        self.ran(hours=1)
+        self.fetched(hours=72)
+        self.assertEqual(self.run_check(SHIPPED)["detail"], "last workspace backup run 1.0h ago")
+
+    def test_a_stopped_backup_in_the_syncs_own_record_is_named_first_and_no_other_computer_is(self):
+        self.install_job()
+        self.peer("other-host", days=14)
+        self.commit(hours=48)
+        self.ran(hours=72)
+        got = self.run_check(SHIPPED)
+        self.assertEqual(got["status"], "warn")
+        self.assertRegex(got["detail"], r"^last workspace backup run was 72h ago \(stale\); workspace backup is not reaching ")
+        self.assertNotIn("other-host", got["detail"])
+        self.ran(hours=1)
+        self.assertRegex(self.run_check(SHIPPED)["detail"], r"^workspace backup is not reaching .*; nothing new from other-host ")
+
+    def test_runs_that_never_end_cleanly_warn_and_say_how_the_latest_ended(self):
+        self.install_job()
+        for ended, words in (("4", "did not fully arrive"), ("running", "never finished"), ("1", "exit code 1")):
+            self.ran(hours=0.2, ended=ended, clean=24)
+            self.assertEqual(self.run_check(SHIPPED)["status"], "ok", ended)
+            self.ran(hours=0.2, ended=ended, clean=72)
+            got = self.run_check(SHIPPED)
+            self.assertEqual((got["status"], "for 3d" in got["detail"], words in got["detail"]), ("warn", True, True), got)
+
+    def test_a_record_that_makes_no_sense_falls_back_to_the_download(self):
+        self.install_job()
+        record = self.ws / ".git" / "sutando-last-backup"
+        ahead = int(time.time() + 7200)
+        for text in (b"", b"x y z\n", b"1 0\n", f"{ahead} 0 {ahead}\n".encode(), b"\xff\xfe"):
+            record.write_bytes(text)
+            self.assertIn("last fetched 0.5h ago", self.run_check(SHIPPED)["detail"], text)
+
+    def test_a_cron_list_backup_is_judged_by_its_own_runs(self):
+        self.declare()
+        self.ran(hours=72)
+        got = self.run_check(SHIPPED)
+        self.assertEqual((got["status"], "no backup run was seen for 3d" in got["detail"]), ("warn", True))
+        self.fetched(hours=72)
+        self.ran(hours=1)
+        self.assertEqual(self.run_check(SHIPPED)["status"], "ok")
 
     def test_another_workspace_of_this_host_is_not_a_peer(self):
         self.peer("me", days=14)
