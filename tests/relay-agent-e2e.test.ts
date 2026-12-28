@@ -3,9 +3,10 @@
 // Run: npx tsx --test --test-force-exit tests/relay-agent-e2e.test.ts
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const TMP = mkdtempSync(join(tmpdir(), 'sutando-relay-e2e-'));
 process.env.SUTANDO_WORKSPACE = TMP;
@@ -15,7 +16,7 @@ mkdirSync(join(TMP, 'results'), { recursive: true });
 
 const { wireDurableChannels } = await import('../src/live-agent-runtime.js');
 const { RelayAgent, NOT_PICKED_MS } = await import('../src/relay-agent.js');
-const { voiceTaskStore, setVoiceTaskEndedListener, voiceTaskRows, voiceTaskState } = await import('../src/task-bridge.js');
+const { voiceTaskStore, setVoiceTaskEndedListener, voiceTaskRows, voiceTaskState, submitWorkTask } = await import('../src/task-bridge.js');
 const { voiceTaskCounts } = await import('../src/inline-tools.js');
 
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -57,6 +58,37 @@ function voiceTask(text: string): string {
 const heard = (id: string) => ['spoken', 'injected'].includes(voiceTaskStore.get(id)?.delivery ?? '');
 
 describe('relay agent end to end', () => {
+	it('writes a marked repeat through the real bridge and parser', async () => {
+		const original = voiceTask('Turn on the lights');
+		const local = new RelayAgent({ store: voiceTaskStore, check: async () => ({ action: 'duplicate', of: original }), submit: submitWorkTask });
+		void local.invoke('work', { task: 'Turn on the lights' });
+		await until(() => voiceTaskStore.list().some(([id, row]) => id !== original && row.text === 'Turn on the lights'));
+		const id = voiceTaskStore.list().find(([id, row]) => id !== original && row.text === 'Turn on the lights')![0];
+		const file = join(TMP, 'tasks', `${id}.txt`);
+		const parsed = spawnSync('python3', ['-c', 'import sys,json; from src.local_task_protocol import parse_task_headers; print(json.dumps(parse_task_headers(open(sys.argv[1]).read()).headers))', file], { encoding: 'utf8' });
+		assert.equal(parsed.status, 0, parsed.stderr);
+		assert.equal(JSON.parse(parsed.stdout).possible_repeat_of, original);
+		const text = readFileSync(file, 'utf8');
+		assert.ok(text.indexOf('possible_repeat_of:') < text.indexOf('task:'));
+		assert.ok(local.isWaiting(id));
+		local.endAllCalls('continuing');
+	});
+
+	it('with no check verdict, identical pending text is marked and still sent; long texts that differ late are not marked', async () => {
+		const headers = async (task: string) => {
+			const { taskId } = await submitWorkTask({ task });
+			return readFileSync(join(TMP, 'tasks', `${taskId}.txt`), 'utf8').split('\ntask:')[0].concat(`\n#${taskId}`);
+		};
+		const first = await headers('Turn off the fan');
+		assert.doesNotMatch(first, /possible_repeat_of/);
+		const second = await headers('turn off  the fan');
+		assert.ok(second.includes(`possible_repeat_of: ${first.split('#')[1]}`));
+		assert.notEqual(first.split('#')[1], second.split('#')[1]);
+		const long = 'Summarize the planning notes '.repeat(8);
+		await headers(`${long}for Alice`);
+		assert.doesNotMatch(await headers(`${long}for Bob`), /possible_repeat_of/);
+	});
+
 	it('the result returns through its waiting work call and is not injected', async () => {
 		const id = voiceTask('draw a cat');
 		submitted = { status: 'pending', taskId: id, queuedAhead: 0, watcherOnline: true };

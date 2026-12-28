@@ -18,22 +18,22 @@ package by tools/sync_from_src.py.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import os.path
 import re
 import secrets
 import shlex
-import tempfile
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional, Sequence
 
 try:
     from . import gateway_credentials as contract  # the package's generated copy
+    from . import private_file
 except ImportError:
     import ag2_gateway_credentials as contract  # the canonical shared/ module, when on the path
+    import private_file
 
 TOKEN_KEYS = ("REMOTE_TASK_TOKEN", "AG2_REMOTE_TOKEN")
 URL_KEYS = ("REMOTE_TASK_URL", "AG2_REMOTE_URL")
@@ -127,16 +127,7 @@ def write_bridge_declaration(path, *, written_by: str, host: str, name: str, mod
     text = _bridge_declaration_text(written_by=written_by, host=host, name=name, module=module, env=env,
                                     token_vault_key=token_vault_key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
+    private_file.replace_text(path, text, mode)
     return ""
 
 
@@ -337,16 +328,7 @@ def _seat_values_problem(values: Mapping[str, str]) -> str:
 def _replace_file(path: str, text: str, mode: int) -> None:
     """`text` at `path` through a temp file and os.replace, created at `mode`, so no reader sees a torn
     or briefly wider file."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=f".{os.path.basename(path)}.")
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
+    private_file.replace_text(path, text, mode)
 
 
 def seat_credential_files(seat, *, agent_id: str, instance: str, tier: str, relay_url: str,
@@ -385,6 +367,14 @@ def write_seat_credentials(seat, *, agent_id: str, instance: str, tier: str, rel
         _replace_file(os.path.join(chan, name), text, 0o600)
     return ""
 
+
+
+def repair_seat_credentials(seat_env_path, *, repair: "Callable[[str], object]" = private_file.repair) -> None:
+    """Make a seat's own two files, the .env at `seat_env_path` and the token file beside it, private
+    again where an earlier write left them open to another account. Those two files and nothing else."""
+    chan = os.path.dirname(os.path.abspath(os.fspath(seat_env_path)))
+    for name in (".env", SEAT_TOKEN_NAME):
+        repair(os.path.join(chan, name))
 
 
 def relay_env_with_token(old: str, relay_url: str, bearer: str) -> str:

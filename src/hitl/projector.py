@@ -22,7 +22,7 @@ try:
 except ImportError:
     from send_failure_policy import ROOM_REFUSAL_ATTEMPTS, is_room_membership_refusal    # src/
 
-from . import renotify
+from . import held as held_taps, renotify
 from .manager import HitlManager
 from .schema import (
     CATEGORY_BLOCKED,
@@ -51,6 +51,11 @@ _RETRY_DEADLINES: Dict[Tuple[str, str, int], float] = {}
 # Seconds (monotonic) from the first refusal since an accepted send during which a pass that
 # accepts nothing charges no card, the relay being as likely at fault; past it, each is charged.
 PROJECTION_ENDPOINT_GRACE_S = 600.0
+# A card whose first send stays unclear is only repeated under its own key, with growing pauses, for
+# this long; then it is posted fresh once (a second card may then be on screen).
+PROJECTION_UNCLEAR_MAX_S = 600.0
+PROJECTION_UNCLEAR_PAUSE_S = 15.0
+PROJECTION_UNCLEAR_PAUSE_MAX_S = 120.0
 # store root -> monotonic time of the first refusal since the relay last accepted a send.
 _NO_ACCEPT_SINCE: Dict[str, float] = {}
 
@@ -90,7 +95,7 @@ def fallback_body(req: HumanRequirement) -> str:
     where = f" (on {host} · {name})" if host and name else f" (on {host or name})" if (host or name) else ""
     lead = _CATEGORY_HEADS.get(category_of(req.kind),
                                _CATEGORY_HEADS[CATEGORY_BLOCKED])
-    head = f"{lead} — {req.message}{where}"
+    head = f"{lead} — {req.shown_message()}{where}"
     receipt = (req.subject or {}).get("receipt")
     if req.terminal and isinstance(receipt, dict):
         closer = _RECEIPT_LINES.get(receipt.get("outcome"), _RECEIPT_NOT_DONE)
@@ -98,14 +103,19 @@ def fallback_body(req: HumanRequirement) -> str:
             closer = _RECEIPT_STILL_BLOCKED
     else:
         closer = _KIND_STATUS_LINES.get((req.kind, req.status)) or _STATUS_LINES.get(req.status)
+    if held_taps.closed(req):
+        closer = None            # the message says how it closed; Sutando did not carry it on
     if closer:
         return f"{head}\n\n{closer}"
     return head
 
 
 def _notices(manager: HitlManager, now: float) -> List[renotify.Notice]:
-    entries = [(r, manager.store.projection(r.id)) for r in manager.store.all()
-               if r.decided_by is None]
+    return _notices_of(manager.store.entries(), now)
+
+
+def _notices_of(entries: List[Tuple[HumanRequirement, Dict]], now: float) -> List[renotify.Notice]:
+    entries = [(r, pj) for r, pj in entries if r.decided_by is None]
     return renotify.plan(entries, now) + renotify.failures(entries)
 
 
@@ -119,6 +129,91 @@ def _status(exc: BaseException) -> Optional[int]:
     code = getattr(exc, "code", None)
     code = code if isinstance(code, int) else getattr(exc, "status", None)
     return code if isinstance(code, int) else None
+
+
+def _log_unclear(req: HumanRequirement) -> None:
+    print(f"hitl: {req.id}: its first post stayed unclear; posting the card afresh, "
+          "so a second card may be on screen", flush=True)
+
+
+class _Unclear(Exception):
+    """A send of this card whose result cannot be told: it may be on screen, so nothing new is posted."""
+
+
+class _Held(Exception):
+    """The sender sent nothing (it answered `{}`): the old key is tried again first, and the wait
+    counts for nothing toward PROJECTION_UNCLEAR_MAX_S."""
+
+
+def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, payload: Dict,
+                target: Optional[str]) -> Optional[str]:
+    """The event id to edit for `req`, which may be one this process never heard of; None to post.
+    The first post of a card is tried under its own key and that key is recorded before it is sent.
+    When the card has moved on with no event id kept, the relay answers that key with the first
+    message and posts no second one, so repeating it gives the event id to edit (or posts the card
+    if it never went out). An answer that says ok without an event id cannot be told from a post
+    that went out, and so can a refusal of the repeat (the relay refuses a send for the room, the
+    rate or the sender before it looks at the key): both raise `_Unclear`, and nothing under a new
+    key is sent for a while. A first post that was itself clearly refused is forgotten (see
+    `_forget_refused`), so the card is posted afresh at once."""
+    if target:
+        return target
+    ledger = manager.store.projection(req.id)
+    tried = ledger.get("posted_revision")
+    if not isinstance(tried, int):
+        manager.record_notice(req.id, {"posted_revision": req.revision})
+        return None
+    if tried >= req.revision:
+        return None
+    try:
+        first = send(wire_safe({**payload, "dedupe_key": f"hitl:{req.id}:{tried}", "op": "message"}))
+    except Exception as e:  # noqa: BLE001 — a clear refusal of a repeat is unclear, not "never posted"
+        if _refusal_code(e) is not None:
+            raise _Unclear() from e
+        raise
+    if first is None or first == {}:
+        raise _Held()
+    event_id = str(first.get("event_id") or "") if isinstance(first, dict) else ""
+    if event_id:
+        manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"], **_CLEAR_UNCLEAR})
+        return event_id
+    raise _Unclear()                             # a refusal too: it may come before the key is looked at
+
+
+def _forget_refused(manager: HitlManager, req: HumanRequirement, target: Optional[str],
+                    tried_before: bool) -> None:
+    """The very first post of a card, clearly refused, used no key: the card counts as never tried.
+    A refusal of anything after an earlier try says nothing about whether that try went out."""
+    if not target and not tried_before and isinstance(
+            manager.store.projection(req.id).get("posted_revision"), int):
+        manager.record_notice(req.id, {"posted_revision": None})
+
+
+def _held(manager: HitlManager, req: HumanRequirement, now: float) -> None:
+    """Time the sender held the repeat back is not time the card was unclear: the clock moves on."""
+    ledger = manager.store.projection(req.id)
+    since = ledger.get("unclear_since")
+    if not isinstance(since, (int, float)):
+        return
+    last = ledger.get("unclear_last")
+    last = last if isinstance(last, (int, float)) else now
+    manager.record_notice(req.id, {"unclear_since": since + max(0.0, now - last), "unclear_last": now})
+
+
+def _unclear(manager: HitlManager, req: HumanRequirement, now: float) -> None:
+    """Note, in the card's ledger so a restart keeps it, that its first send is unclear: when that
+    began, and when the repeat may be tried again (pauses grow, to PROJECTION_UNCLEAR_PAUSE_MAX_S)."""
+    ledger = manager.store.projection(req.id)
+    since = ledger.get("unclear_since")
+    since = since if isinstance(since, (int, float)) else now
+    tries = int(ledger.get("unclear_tries") or 0) + 1
+    pause = min(PROJECTION_UNCLEAR_PAUSE_S * 2 ** (tries - 1), PROJECTION_UNCLEAR_PAUSE_MAX_S)
+    manager.record_notice(req.id, {"unclear_since": since, "unclear_tries": tries,
+                                   "unclear_next_at": now + pause, "unclear_last": now})
+
+
+_CLEAR_UNCLEAR = {"unclear_since": None, "unclear_tries": None, "unclear_next_at": None,
+                  "unclear_last": None}
 
 
 def _send_card(send: Sender, payload: Dict, target: Optional[str]) -> Tuple[Dict, bool]:
@@ -151,9 +246,10 @@ def _room_refusal(describe: Optional[Callable[[BaseException], str]], exc: BaseE
     return detail if is_room_membership_refusal(403, detail) else None
 
 
-def _backing_off(manager: HitlManager, req: HumanRequirement, now: float, mono: float) -> bool:
+def _backing_off(manager: HitlManager, req: HumanRequirement, now: float, mono: float,
+                 ledger: Optional[Dict] = None) -> bool:
     key = (str(manager.store.root), req.id, req.revision)
-    ledger = manager.store.projection(req.id)
+    ledger = manager.store.projection(req.id) if ledger is None else ledger
     if ledger.get("refused_revision") != req.revision or ledger.get("failed_revision") == req.revision:
         _RETRY_DEADLINES.pop(key, None)
         return False
@@ -200,11 +296,12 @@ def pending_ids(manager: HitlManager, clock: Optional[Clock] = None,
     health-check reads (`archive_health`); cleanup never blocks delivery.
     """
     now, mono = (clock or time.time)(), (monotonic or time.monotonic)()
-    owed = {r.id for n in _notices(manager, now) for r, _ in n.members}
+    entries = manager.store.entries()  # one read of the store: this runs every pulse
+    owed = {r.id for n in _notices_of(entries, now) for r, _ in n.members}
     out: List[str] = []
     failed: Dict[str, BaseException] = {}
-    for r in manager.store.all():
-        if (manager.needs_projection(r.id) and not _backing_off(manager, r, now, mono)) or r.id in owed:
+    for r, ledger in entries:
+        if (manager.behind(r, ledger) and not _backing_off(manager, r, now, mono, ledger)) or r.id in owed:
             out.append(r.id)
         elif r.terminal:
             try:
@@ -244,6 +341,8 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
     out = ProjectionPass([], [], [])
     held: List[Tuple[HumanRequirement, int, str, BaseException]] = []
     for req in manager.store.all():
+        if held_taps.unread(req, now):
+            req = manager.note_held(req.id, late=True) or req
         if not manager.needs_projection(req.id) or _backing_off(manager, req, now, mono):
             continue
         target = manager.projection_target(req.id)
@@ -254,8 +353,24 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
             "dedupe_key": f"hitl:{req.id}:{req.revision}",
             "extra_content": {WIRE_FIELD: req.to_wire()},
         }
+        led = manager.store.projection(req.id)
+        tried_before = isinstance(led.get("posted_revision"), int)
+        since, fresh = led.get("unclear_since"), False
+        if isinstance(since, (int, float)) and not target:
+            if now - since >= PROJECTION_UNCLEAR_MAX_S:
+                fresh = True                     # waited long enough: the question must still reach the owner
+                _log_unclear(req)
+            elif now < (led.get("unclear_next_at") or 0):
+                continue
         try:
+            target = None if fresh else _first_card(manager, send, req, payload, target)
             answer, created = _send_card(send, payload, target)
+        except _Unclear:
+            _unclear(manager, req, now)
+            continue
+        except _Held:
+            _held(manager, req, now)
+            continue
         except Exception as e:  # noqa: BLE001 — classified; anything not this card's re-raises
             code = _refusal_code(e)
             if code is None:
@@ -264,12 +379,20 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
                     raise
                 _refuse(manager, req, 403, refused, now, mono, out, max_refusals=ROOM_REFUSAL_ATTEMPTS)
                 continue
+            _forget_refused(manager, req, target, tried_before)
             held.append((req, code, _detail(describe, e), e))
             continue
         if not isinstance(answer, dict) or not (answer.get("ok") or answer.get("event_id")):
+            if isinstance(answer, dict) and answer.get("ok") is False:
+                _forget_refused(manager, req, target, tried_before)
             continue
         event_id = str(answer.get("event_id") or "") or None
+        if created and event_id is None and not fresh:
+            _unclear(manager, req, now)          # ok, but nothing to edit: maybe posted
+            continue
         extra = renotify.on_create(req, clock()) if created else None
+        if created and event_id is not None:
+            extra = {**(extra or {}), **_CLEAR_UNCLEAR}
         if created:
             # The room the card was posted in: a recovery card's tap is accepted from it alone.
             extra = {**(extra or {}), "room_id": payload["room_id"]}

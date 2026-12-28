@@ -25,7 +25,7 @@ from typing import Callable, Optional
 
 from .contract import (ClaimBackend, Defer, DeliveryAttempt, DeliveryOutcome, DeliveryProvider,
                        DrainResult, DrainStatus, ProviderBoundedRefused, ProviderIndeterminate,
-                       ProviderRefused, ProviderPermanentRefused, RecoverReport)
+                       ProviderRefused, ProviderPermanentRefused, ProviderRepeatSoon, RecoverReport)
 
 
 # The park reason's prefix for an item `revalidate` withdrew before its send.
@@ -106,10 +106,18 @@ class DeliveryCore:
         except ProviderIndeterminate as exc:
             return DeliveryOutcome.OUTCOME_UNKNOWN, None, None, False, str(exc)
         except ProviderRefused as exc:
-            spent = (isinstance(exc, ProviderBoundedRefused)
-                     and self.backend.attempts(item_id) + 1 >= exc.attempts)
+            note = getattr(self.backend, "note_refusal", None)
+            if isinstance(exc, ProviderRepeatSoon) and callable(note):
+                note(item_id, True, counted=False)
+            spent = isinstance(exc, ProviderBoundedRefused) and self._refusals(item_id, exc) >= exc.attempts
             return (DeliveryOutcome.NOT_DELIVERED, None, None,
-                    spent or isinstance(exc, ProviderPermanentRefused), str(exc))
+                    getattr(exc, "reason", "") if isinstance(exc, ProviderPermanentRefused)
+                    else "" if not spent else "outcome-unknown" if exc.maybe_posted else "permanent-refusal", str(exc))
+
+    def _refusals(self, item_id: str, exc: ProviderBoundedRefused) -> int:
+        """How often the item was refused, this time included; its tries where no such count is asked for or kept."""
+        note = getattr(self.backend, "note_refusal", None) if exc.maybe_posted is not None else None
+        return note(item_id, exc.maybe_posted) if callable(note) else self.backend.attempts(item_id) + 1
 
     def _reconcile(self, item_id: str, payload: bytes, key: str):
         """Resolve a prior ambiguity, or None when reconciliation resolved
@@ -168,6 +176,12 @@ class DeliveryCore:
             return DrainResult(status=DrainStatus.WITHDRAWN, detail=veto)
         if guarded and not self.backend.mark_dispatching(token):
             return DrainResult(status=DrainStatus.NOT_CLAIMED)
+        # Asked again: the computer may have slept since the claim.
+        too_late = getattr(self.backend, "too_late_to_repeat", None)
+        if callable(too_late) and too_late(item_id):
+            self._complete(token, DeliveryOutcome.OUTCOME_UNKNOWN)
+            return DrainResult(status=DrainStatus.ATTEMPTED, outcome=DeliveryOutcome.OUTCOME_UNKNOWN,
+                               detail="too late for another send: an earlier one may have been posted")
         outcome, destination, ref, permanent, detail = self._attempt(item_id, payload, key)
         if outcome is DeliveryOutcome.OUTCOME_UNKNOWN:
             caps = self.provider.capabilities
@@ -187,7 +201,7 @@ class DeliveryCore:
                     outcome = DeliveryOutcome.NOT_DELIVERED
         # The ceiling rides WITH the completion: parking after the claim
         # is released lets a successor confirm in the gap.
-        terminal = {"terminal_reason": "permanent-refusal"} if permanent else {}
+        terminal = {"terminal_reason": permanent} if permanent else {}
         self._complete(token, outcome, destination=destination, ref=ref, **terminal)
         return DrainResult(status=DrainStatus.ATTEMPTED, outcome=outcome,
                            provider_ref=ref, detail=detail)

@@ -18,6 +18,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -80,6 +82,32 @@ def gateway_call(gateway_url: str):
         raise scrub_exception(e, gateway_url) from None
 
 
+class SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only for a read, and only to the host the request was for, over https; any other 3xx is an
+    HTTPError, a failed answer like the rest."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None         # urllib would make a read of it, whose answer would pass for the post's
+        follow = super().redirect_request(req, fp, code, msg, headers, newurl)
+        # full_url, not req.host: a proxy replaces the latter by its own.
+        asked = urllib.parse.urlsplit(req.full_url)
+        same = (follow is not None and follow.type == "https"
+                and _host_port(follow.host, "https") == _host_port(asked.netloc, asked.scheme))
+        return follow if same else None
+
+
+def _host_port(netloc: "str | None", scheme: str) -> str:
+    """The host and port asked, without the scheme's own port."""
+    return (netloc or "").lower().removesuffix(":443" if scheme == "https" else ":80")
+
+
+def urlopen(req: Any, timeout: float):
+    """urllib's urlopen for a request to the gateway: it stays on the gateway's host."""
+    with gateway_call(req.full_url):
+        return urllib.request.build_opener(SameHostRedirects).open(req, timeout=timeout)
+
+
 def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
     """Backstop for a process that holds the gateway URL: an uncaught exception, in any thread,
     is reported as the file:line of its innermost frame, its type and its text through
@@ -121,6 +149,8 @@ def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
 
 ROOM_PIECE_MIN = 6  # a shorter localpart is a "piece" of nearly any secret and reveals none
 MATRIX_ROOM_RE = re.compile(r"!([A-Za-z0-9._~=-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
+# Room version 12: an id is its create event's SHA-256, always 43 characters.
+SERVERLESS_ROOM_RE = re.compile(r"![A-Za-z0-9_-]{43}")
 MATRIX_USER_RE = re.compile(r"@([A-Za-z0-9._=/+-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
 
 
@@ -142,6 +172,16 @@ def owner_room(room: Any, identity: str) -> str:
     ids without a server part (room version 12) are refused. The one check every writer and reader
     of the owner DM applies, so an echoed credential never becomes a room."""
     return _own_server_id(room, MATRIX_ROOM_RE, identity)
+
+
+def owner_room_candidate(room: Any, identity: str) -> str:
+    """owner_room, or a whole room id with no server part (room version 12); any other length is an id that was
+    cut. It names no server, so only a caller that proves the room's members before each use may take it."""
+    if isinstance(room, str) and SERVERLESS_ROOM_RE.fullmatch(room):
+        local = room[1:]
+        piece = len(local) >= ROOM_PIECE_MIN and diagnostics.holds_or_is_piece(local)
+        return "" if diagnostics.contains_secret(room) or piece else room
+    return owner_room(room, identity)
 
 
 def owner_mxid(owner: Any, identity: str) -> str:
@@ -187,6 +227,8 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _binding_key(create: bool) -> "bytes | None":
+    if not hasattr(os, "geteuid"):
+        return None  # its owner cannot be checked here
     try:
         path = binding_key_path()
     except OSError:

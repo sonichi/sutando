@@ -69,6 +69,17 @@ class SetToken(unittest.TestCase):
         self.assertIn("saved", out)
         self.assert_no_secret(out, err)
 
+    def test_a_token_that_cannot_be_saved_privately_is_refused_and_the_file_is_as_it_was(self):
+        self.env_file.parent.mkdir(parents=True)
+        self.env_file.write_text("KEEP=1\n")
+        with mock.patch.object(hatch_cli.gateway_credential_sources.private_file, "open_temp",
+                               side_effect=hatch_cli.gateway_credential_sources.private_file.NotPrivate("no")):
+            rc, out, err = self.run_cli(TOKEN + "\n")
+        self.assertEqual((rc, out, self.env_file.read_text()), (hatch_cli.SET_TOKEN_REFUSED, "", "KEEP=1\n"))
+        self.assertIn("the relay token was not saved", err)
+        self.assertIn("(NotPrivate)", err)
+        self.assert_no_secret(out, err)
+
     def test_terminal_asks_without_echo(self):
         with mock.patch.object(connect_common.getpass, "getpass", return_value=TOKEN) as ask:
             rc, out, err = self.run_cli("", tty=True)

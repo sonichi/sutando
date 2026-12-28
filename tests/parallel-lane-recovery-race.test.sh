@@ -210,6 +210,8 @@ print("suite-returned")
             with (rec / "log").open("w") as log:
                 scheduler = subprocess.Popen(["bash", lane, "2" if mode in creation_modes else "1", str(rec / "files"), str(rec),
                                               sys.executable], cwd=repo, env=env,
+                                             # A background shell ignores SIGINT, and a child inherits that.
+                                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                                              stdout=log, stderr=log, start_new_session=True)
                 if mode in ("checkout", "clean", "child-checkout", "child-clean"):
                     wait_for(lambda: (rec / "gate").exists(), scheduler, "destructive gate")

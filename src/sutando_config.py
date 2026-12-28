@@ -70,6 +70,7 @@ _KNOWN_TOP_LEVEL_KEYS = {
     "skills",
     "notifications",
     "egress",
+    "launch",
 }
 
 # Blocks every consumer reads with `.get()`. A scalar here is what the schema's
@@ -86,6 +87,7 @@ _OBJECT_TOP_LEVEL_KEYS = {
     "skills",
     "notifications",
     "egress",
+    "launch",
 }
 
 _SUPPORTED_CORE_RUNTIMES = {"claude", "codex"}
@@ -579,6 +581,20 @@ def resolve_vault(repo_root: Optional[Path] = None) -> Dict[str, Any]:
     return vault
 
 
+def vault_opted_out(repo_root: Optional[Path] = None) -> bool:
+    """True only when a local config layer says `vault.enabled: false`.
+
+    The tracked defaults ship `false` too, so the merged value cannot tell a choice made on
+    this host from one nobody made."""
+    root = repo_root or _find_repo_root()
+    if root is None:
+        return False
+    overrides = _load_json(root / _LOCAL_FILENAME)
+    repo_cfg = _expand_vars(_deep_merge(_load_json(root / _CONFIG_FILENAME), overrides), root)
+    local = _deep_merge(overrides, _load_workspace_layer(repo_cfg, root))
+    return (local.get("vault") or {}).get("enabled") is False
+
+
 def resolve_progress_stream(repo_root: Optional[Path] = None) -> Optional[bool]:
     """Return ``bridges.progress_stream`` from config, or ``None`` if unset.
 
@@ -608,6 +624,24 @@ def resolve_progress_stream(repo_root: Optional[Path] = None) -> Optional[bool]:
         return val
     _warn_progress_stream_type(val)
     return None
+
+
+def resolve_agents_room(repo_root: Optional[Path] = None) -> str:
+    """``bridges.agents_room``: the id of the owner's agents room, "" when none is set.
+
+    Anything but a string, or a config that cannot be read, is "" with a stderr note: a notice is never sent to a
+    guessed room.
+    """
+    try:
+        val = (load_config(repo_root).get("bridges") or {}).get("agents_room")
+    except Exception as exc:  # noqa: BLE001 — a notice's address must never raise
+        print(f"sutando config: cannot read bridges.agents_room ({exc}); treated as unset", file=sys.stderr)
+        return ""
+    if val is not None and not isinstance(val, str):
+        print(f"sutando config: bridges.agents_room must be a JSON string, got {type(val).__name__}; treated as unset",
+              file=sys.stderr)
+        return ""
+    return (val or "").strip()
 
 
 def resolve_skills_developer(repo_root: Optional[Path] = None) -> bool:
@@ -646,6 +680,36 @@ def resolve_macos_notifications(repo_root: Optional[Path] = None) -> bool:
               f"treated as false", file=sys.stderr)
         return False
     return val is True
+
+
+_LAUNCH_ROUTES = ("powershell", "posix")
+# A Cygwin or MSYS Python names itself this way on a Windows host; it must give the native answer.
+_WINDOWS_PLATFORMS = ("win32", "cygwin", "msys")
+
+
+def resolve_launch_route(repo_root: Optional[Path] = None, platform: Optional[str] = None) -> str:
+    """Which launchers start Sutando on this host: ``powershell`` (src/*.ps1) or ``posix`` (src/*.sh).
+
+    macOS and Linux are always ``posix``. Windows, whichever Python answers (native, Cygwin or
+    MSYS), is ``powershell`` unless a host that embeds
+    the engine sets ``launch.windows_route: "posix"``; any other value, or a config that
+    cannot be read, keeps ``powershell`` so an existing Windows installation never changes route.
+    """
+    if (platform or sys.platform) not in _WINDOWS_PLATFORMS:
+        return "posix"
+    try:
+        val = (load_config(repo_root).get("launch") or {}).get("windows_route")
+    except Exception as exc:  # noqa: BLE001 - a launcher must get an answer, never a traceback
+        print(f"sutando config: cannot read launch.windows_route ({exc}); using powershell",
+              file=sys.stderr)
+        return "powershell"
+    if val is None:
+        return "powershell"
+    if val not in _LAUNCH_ROUTES:
+        print(f"sutando config: launch.windows_route must be one of {', '.join(_LAUNCH_ROUTES)}, "
+              f"got {val!r}; using powershell", file=sys.stderr)
+        return "powershell"
+    return val
 
 
 def resolve_dotenv(repo_root: Optional[Path] = None,
@@ -740,7 +804,13 @@ def persist_desktop_runtime_selection(runtime: str, repo_root: Optional[Path] = 
 @contextlib.contextmanager
 def _json_file_lock(path: Path):
     """Exclusive flock on ``<path>.lock``, held across one read-merge-replace."""
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        try:
+            from .file_lock import FLOCK as fcntl
+        except ImportError:
+            from file_lock import FLOCK as fcntl
     with open(path.with_name(path.name + ".lock"), "a") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         yield

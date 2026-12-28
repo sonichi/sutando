@@ -257,6 +257,14 @@ class SignInTest(Home, unittest.TestCase):
     def start(self, **kw):
         return dl.start(str(self.codex), self.env, self.dir, **kw)
 
+    def test_on_windows_it_is_refused_before_anything_is_touched(self):
+        windows = mock.Mock(wraps=os)
+        windows.name = "nt"
+        with mock.patch.object(dl, "os", windows), self.assertRaisesRegex(dl.Refused, "not available on Windows"):
+            self.start(popen=mock.Mock(side_effect=AssertionError))
+        self.assertFalse(self.dir.exists())
+        self.assertEqual(self.calls(), [])
+
     def over(self, **kw):
         return dl.over(self.dir, str(self.codex), self.env, **kw)
 

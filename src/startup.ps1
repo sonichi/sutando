@@ -41,18 +41,8 @@ if (-not (Test-Path $envFile)) {
     exit 1
 }
 
-# Parse .env into the current process environment (mirrors `set -a; source .env`)
-Get-Content $envFile | ForEach-Object {
-    $line = $_.Trim()
-    if ($line -and -not $line.StartsWith('#')) {
-        $kv = $line -split '=', 2
-        if ($kv.Length -eq 2) {
-            $key = $kv[0].Trim()
-            $val = $kv[1].Trim().Trim('"').Trim("'")
-            [Environment]::SetEnvironmentVariable($key, $val, 'Process')
-        }
-    }
-}
+. "$PSScriptRoot/workspace_default.ps1"
+Import-SutandoDotEnv $envFile
 
 if (-not $env:GEMINI_API_KEY) {
     Write-Host "  X GEMINI_API_KEY not set in .env - get one at https://ai.google.dev"
@@ -61,7 +51,10 @@ if (-not $env:GEMINI_API_KEY) {
 
 # --- Workspace resolution ----------------------------------------------------
 
-. "$PSScriptRoot/workspace_default.ps1"
+if ((Resolve-SutandoLaunchRoute) -ne 'powershell') {
+    Write-Host "  X this host uses the posix launch route (launch.windows_route) - run: bash src/startup.sh"
+    exit 1
+}
 $WORKSPACE = Resolve-SutandoWorkspace
 foreach ($d in 'logs','tasks','results','data','state') {
     New-Item -ItemType Directory -Force -Path (Join-Path $WORKSPACE $d) | Out-Null

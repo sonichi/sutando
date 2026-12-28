@@ -11,7 +11,8 @@ ok() { PASS=$((PASS + 1)); echo "  ok  $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; }
 
 REPO="$T/repo"; WS="$T/ws"; LOCK="$WS/state/locks/graceful-restart.lock"
-mkdir -p "$REPO/scripts" "$WS/state/locks"
+mkdir -p "$REPO/scripts" "$REPO/src/agent" "$WS/state/locks"
+cp "$HERE/src/agent/restart-lock.sh" "$REPO/src/agent/"; cp "$HERE/scripts/python-binary.sh" "$REPO/scripts/"
 printf '#!/bin/bash\n[ "$1" = workspace ] && echo "%s"\n' "$WS" > "$REPO/scripts/sutando-config.sh"
 # shellcheck source=/dev/null
 . "$HERE/src/agent/core-runtime-record.sh"

@@ -9,10 +9,14 @@ interrupted and never runs it again. Paths: the bare reply (core_limit_hold), th
 Run: python3 tests/recovery-gate.test.py
 """
 import json
+import os
+import stat
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ
 
@@ -22,6 +26,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 import recovery_gate as G  # noqa: E402
+import task_lifecycle  # noqa: E402
 
 
 class Gate(unittest.TestCase):
@@ -56,6 +61,32 @@ class Gate(unittest.TestCase):
         self.assertEqual((body["key"], body["state"], body["issued_at"]), ("k", G.ACCEPTED, 5))
         self.assertNotIn("k", path.name, "the file is named by a digest, never by the key's text")
 
+    @unittest.skipIf(os.name == "nt", "a folder cannot be opened there")
+    def test_the_claims_folder_is_synced_too(self):
+        real, folders = os.fsync, []
+
+        def fsync(fd):
+            folders.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+            real(fd)
+        with mock.patch.object(os, "fsync", fsync):
+            G.admit(self.ws, "k", 5, now=6)
+            G.finish(self.ws, "k", "done", now=7)
+        self.assertEqual(folders, [False, True, False, True], "the claim, then its folder, each time")
+
+    def test_a_command_is_admitted_and_finished_where_a_folder_cannot_be_opened(self):
+        """Windows: opening a folder is refused there, and that must not stop an owner's command."""
+        real, windows = os.open, types.ModuleType("os")
+
+        def open_(path, *args, **kwargs):
+            if not isinstance(path, int) and os.path.isdir(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        windows.__dict__.update(vars(os), name="nt", open=open_)
+        with mock.patch.object(os, "open", open_), mock.patch.object(task_lifecycle, "os", windows):
+            self.assertEqual(G.admit(self.ws, "k", 5, now=6), (True, None))
+            G.finish(self.ws, "k", "done", now=7)
+        self.assertEqual(G.state(self.ws, "k")["outcome"], "done")
+
     def test_a_racing_second_admission_loses(self):
         G.admit(self.ws, "k", 5, now=6)
         real = G.state
@@ -69,7 +100,6 @@ class Gate(unittest.TestCase):
         G.admit(self.ws, "old", 5, now=6)
         G.finish(self.ws, "old", "done", now=7)
         G.admit(self.ws, "live", 5, now=6)
-        import os
         for p in G.claims_dir(self.ws).glob("*.json"):
             os.utime(p, (1, 1))
         G.admit(self.ws, "new", G.KEEP_S + 10, now=G.KEEP_S + 10)

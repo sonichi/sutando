@@ -46,7 +46,9 @@ class NoHome(Exception):
 
 def home(repo: Optional[Path] = None) -> Path:
     """The Codex core's home as its launcher resolves and checks it, never creating or changing it."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
     import codex_home
     try:
         return Path(codex_home.effective(repo or Path(__file__).resolve().parents[1], Path.home()))  # lint-workspace-resolution: allow-repo-root

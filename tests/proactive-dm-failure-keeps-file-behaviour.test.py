@@ -47,6 +47,8 @@ from proactive_routing import redirect_target_is_foreign as _real_redirect_targe
 from proactive_routing import body_target_channel as _real_body_target_channel  # noqa: E402
 from proactive_routing import body_claimable_by as _real_body_claimable_by  # noqa: E402
 from proactive_routing import lane_claims_proactive as _real_lane_claims  # noqa: E402
+from proactive_routing import nobody_may_send as _real_nobody_may_send  # noqa: E402
+import watched_tasks  # noqa: E402,F401 - loaded with the real routing, before the stub replaces it
 from proactive_routing import should_claim_proactive_peeked as _real_peeked  # noqa: E402
 
 FAILURES: list[str] = []
@@ -116,6 +118,7 @@ def _run_one_pass(results: Path, send, claims_by_routing: bool = True):
     routing.redirect_target_is_foreign = _real_redirect_target_is_foreign
     routing.body_target_channel = _real_body_target_channel
     routing.body_claimable_by = _real_body_claimable_by
+    routing.nobody_may_send = _real_nobody_may_send
     routing.lane_claims_proactive = _real_lane_claims  # a worker-stamped name is its own lane's
     # The real pre-claim helper, resolving its legs through this stub.
     routing.should_claim_proactive_peeked = types.FunctionType(
@@ -194,6 +197,15 @@ def main() -> int:
     kept = list(box.rglob("proactive-pending-q-boom.txt"))
     check("the message still exists after a failed send", bool(kept),
           "file was DELETED — the body is unrecoverable")
+    if kept:
+        check("  ...and waits for its next try", kept[0].parent == box and not db._TRIES.due(kept[0]), f"found at {kept[0]}")
+    now = db.time.time()
+    db._TRIES.over(msg, db.Fate.REFUSED, now + 60)
+    for n in range(20):                                       # refused each minute, for more than ten of them
+        db._TRIES.over(msg, db.Fate.REFUSED, now + 60 * n)
+    db._TRIES.due = lambda *_a: True
+    _run_one_pass(box, _raise)
+    kept = list((box / "undelivered").glob("proactive-pending-q-boom.txt"))
     if kept:
         check("  ...quarantined under undelivered/, not left to re-poll forever",
               kept[0].parent.name == "undelivered", f"found at {kept[0]}")

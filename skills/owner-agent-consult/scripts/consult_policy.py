@@ -191,6 +191,7 @@ def live_task(task_id: str, workspace: Optional[Path]) -> dict:
     import local_task_protocol as ltp
     from task_archive import find_task_file
     from task_envelope import attested_task_headers, verify_text
+    from watched_tasks import file_only_read
 
     def no(reason):
         return {"ok": False, "reason": reason}
@@ -217,6 +218,8 @@ def live_task(task_id: str, workspace: Optional[Path]) -> dict:
     headers = attested_task_headers(text, Path(workspace)).headers
     if headers.get("id") != task_id:
         return no("task does not carry its own id")
+    if file_only_read(path) is not False:
+        return no("its message was only sent to this agent to read; nobody is asked about it")
     return {"ok": True, "text": text, "headers": headers, "reason": None}
 
 
