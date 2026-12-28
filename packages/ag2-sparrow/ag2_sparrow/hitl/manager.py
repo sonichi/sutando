@@ -365,7 +365,7 @@ class HitlManager:
     def get(self, req_id: str) -> Optional[HumanRequirement]:
         return self.store.load(req_id)
 
-    def apply_action(self, reply: ActionReply, patch=None) -> Action:
+    def apply_action(self, reply: ActionReply, patch=None, now: Optional[float] = None) -> Action:
         """Validate the three-layer stale gate; on pass, mark in_progress.
 
         Returns the matched Action for the caller (driver) to execute.
@@ -373,7 +373,8 @@ class HitlManager:
         a stale click must never reach the runtime. `patch(req)`, when given,
         runs after the reload and before the one save, so what it sets on the
         requirement lands in the same write as the acceptance; it is pure and
-        merge-preserving and touches nothing else.
+        merge-preserving and touches nothing else. A click at or past the card's
+        `expires_at` expires the card in this write and is refused as stale.
         """
         with self.store.locked():
             req = self.store.load(reply.hitl_id)
@@ -381,6 +382,10 @@ class HitlManager:
                 from .schema import MalformedActionError
 
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
+            if req.overdue(time.time() if now is None else now):
+                req.transition(STATUS_EXPIRED)
+                self.store.save(req)
+                _activity(req.blocked_task_ids, "RUNNING", STATUS_EXPIRED)
             action = validate_action(req, reply)
             req.chosen_action = action.id
             req.accepted_revision = reply.expected_revision
@@ -415,6 +420,22 @@ class HitlManager:
 
     def expire(self, req_id: str) -> List[str]:
         return self._terminate(req_id, STATUS_EXPIRED)
+
+    def expire_overdue(self, now: float) -> List[str]:
+        """Expire every requirement that is `overdue` at `now`; returns their ids."""
+        out: List[str] = []
+        for seen in self.store.all():
+            if not seen.overdue(now):
+                continue
+            with self.store.locked():
+                req = self.store.load(seen.id)
+                if req is None or not req.overdue(now):
+                    continue  # answered or closed since the scan
+                req.transition(STATUS_EXPIRED)
+                self.store.save(req)
+            _activity(req.blocked_task_ids, "RUNNING", STATUS_EXPIRED)
+            out.append(req.id)
+        return out
 
     def _terminate(self, req_id: str, status: str) -> List[str]:
         with self.store.locked():

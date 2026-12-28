@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -855,6 +856,11 @@ def _adopted(workspace) -> str:
     return str(data.get("key") or "") if isinstance(data, dict) else ""
 
 
+def _switch_card_id(key: str) -> str:
+    """The id of the one card a switch may raise, so a pass finds it again once it has closed."""
+    return "hitl_" + hashlib.sha256(f"{SOURCE}:{key}".encode()).hexdigest()[:12]
+
+
 def _settled_state(state) -> str:
     """A continue record's state as the card reads it: "sent" only once confirmed."""
     return "sent" if state in ("sent", None) else "unknown"
@@ -951,14 +957,15 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     message, actions = render(state)
     if card is None:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
-        if settled(state) or _adopted(workspace) == key:
+        closed = manager.get(_switch_card_id(key))  # by its deadline, when the projector got there first
+        if settled(state) or _adopted(workspace) == key or (closed is not None and closed.terminal):
             return {"result": "settled", "to": to, "continued": sent}
         # Sessions that pick the sign-in up by themselves ask nothing of the owner: no card for them.
         if not needs_owner(state):
             return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False,
-                             expires_at=float(state["started"]) + CARD_GIVE_UP_S)
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S, req_id=_switch_card_id(key))
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS

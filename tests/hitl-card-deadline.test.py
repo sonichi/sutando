@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A choice card's deadline: `expires_at` is optional on the builder and a whole second on the wire."""
+"""A choice card's deadline: `expires_at` is optional on the builder and a whole second on the wire;
+the projector's drive expires a card nobody answered by then, and a later click is refused as expired."""
 
 import sys
 import tempfile
@@ -10,6 +11,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from hitl import cards  # noqa: E402
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
+
+from hitl.projector import pending_ids, project_pass  # noqa: E402
+from hitl.replies import REPLY_FIELD, HitlReplyHandler  # noqa: E402
+
+from hitl.schema import (  # noqa: E402
+    STATUS_EXPIRED, STATUS_IN_PROGRESS, STATUS_PENDING, WIRE_FIELD, ActionReply, StaleRequirementError,
+)
+
+OWNER, DM = "@owner:example.test", "!dm:example.test"
+DEADLINE = 1_800_000_000
 
 ACTIONS = [("yes", "Yes"), ("no", "No")]
 
@@ -42,6 +53,97 @@ class BuilderDeadline(unittest.TestCase):
             made = cards.create_choice("Move the sessions?", ACTIONS, "guard-1", {}, runtime="claude",
                                        manager=manager, expires_at=1_800_000_000.5)
             self.assertEqual(manager.get(made.id).expires_at, 1_800_000_001.0)
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.ws = Path(self.td.name)
+        self.manager = HitlManager(HitlStore(self.ws / "state" / "hitl" / "requirements"))
+        self.sent, self.now = [], DEADLINE - 3600.0
+
+    def card(self, guard="guard-1", **kw):
+        kw.setdefault("expires_at", DEADLINE)
+        return self.manager.create(cards.choice_request("Move the sessions?", ACTIONS, guard, {},
+                                                        runtime="claude", **kw))
+
+    def send(self, payload):
+        self.sent.append(payload)
+        return {"ok": True, "event_id": f"$m{len(self.sent)}"}
+
+    def drive(self, at):
+        """One tick as the bridge runs it: what is owed, then the pass that sends it."""
+        self.now = at
+        owed = pending_ids(self.manager, clock=lambda: self.now)
+        if owed:
+            project_pass(self.manager, self.send, DM, clock=lambda: self.now)
+        return owed
+
+    def status(self, req):
+        return self.manager.get(req.id).status
+
+
+class Sweep(Store):
+    def test_a_card_nobody_answered_expires_at_its_deadline_and_the_room_is_told(self):
+        req = self.card()
+        self.drive(DEADLINE - 1)
+        self.assertEqual((self.status(req), len(self.sent)), (STATUS_PENDING, 1))
+        self.assertEqual(self.drive(DEADLINE), [req.id])
+        wire = self.sent[-1]["extra_content"][WIRE_FIELD]
+        self.assertEqual((wire["status"], wire["revision"], wire["expires_at"]), (STATUS_EXPIRED, 2, DEADLINE))
+        self.assertEqual((self.sent[-1]["op"], self.sent[-1]["event_id"]), ("edit", "$m1"))
+        self.assertEqual(self.drive(DEADLINE + 60), [], "told once")
+
+    def test_only_a_pending_card_with_a_deadline_is_swept(self):
+        plain = self.card("no-deadline", expires_at=None)
+        clicked = self.card("clicked")
+        self.manager.apply_action(ActionReply(hitl_id=clicked.id, expected_revision=1, action_id="yes",
+                                              guard="clicked"), now=DEADLINE - 1)
+        self.drive(DEADLINE + 86400)
+        self.assertEqual((self.status(plain), self.status(clicked)), (STATUS_PENDING, STATUS_IN_PROGRESS))
+
+    def test_a_card_that_was_never_posted_still_expires(self):
+        req = self.card()
+        self.assertEqual(self.drive(DEADLINE + 1), [req.id])
+        self.assertEqual(self.status(req), STATUS_EXPIRED)
+
+
+class LateClick(Store):
+    def setUp(self):
+        super().setUp()
+        self.logs = []
+        self.handler = HitlReplyHandler(self.manager, OWNER, workspace=self.ws, log=self.logs.append)
+
+    def click(self, req, revision=1):
+        return {"type": "message.created", "event_id": "$click", "actor_id": OWNER, "room_id": DM,
+                "content": {"body": "Yes", REPLY_FIELD: {"hitl_id": req.id, "expected_revision": revision,
+                                                         "action_id": "yes", "guard": req.guard}}}
+
+    def test_a_click_after_the_deadline_is_refused_as_expired_before_any_sweep_ran(self):
+        req = self.card(expires_at=1_000_000_000)   # long past on the real clock, and never swept
+        self.handler.offer(self.click(req))
+        self.assertEqual((self.handler.last_outcome, self.handler.last_reason),
+                         ("rejected", f"{req.id} already expired"))
+        done = self.manager.get(req.id)
+        self.assertEqual((done.status, done.chosen_action, done.revision), (STATUS_EXPIRED, None, 2))
+        self.assertEqual(self.drive(DEADLINE), [req.id], "the room is still owed the expired card")
+
+    def test_a_click_after_the_sweep_is_refused_with_the_same_words(self):
+        req = self.card()
+        self.drive(DEADLINE)
+        self.handler.offer(self.click(req))
+        self.assertEqual((self.handler.last_outcome, self.handler.last_reason),
+                         ("rejected", f"{req.id} already expired"))
+
+    def test_the_deadline_itself_is_too_late_and_the_second_before_is_not(self):
+        late, early = self.card("late"), self.card("early")
+        with self.assertRaisesRegex(StaleRequirementError, "already expired"):
+            self.manager.apply_action(ActionReply(hitl_id=late.id, expected_revision=1, action_id="yes",
+                                                  guard="late"), now=DEADLINE)
+        self.manager.apply_action(ActionReply(hitl_id=early.id, expected_revision=1, action_id="yes",
+                                              guard="early"), now=DEADLINE - 1)
+        self.assertEqual((self.status(late), self.status(early)), (STATUS_EXPIRED, STATUS_IN_PROGRESS))
 
 
 if __name__ == "__main__":

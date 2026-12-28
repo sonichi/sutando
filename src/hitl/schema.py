@@ -119,7 +119,7 @@ class HumanRequirement:
     # A payload beyond the chosen action (free text, multi-select labels): set by
     # apply_action from ActionReply.answer; None for pure button clicks.
     answer: Optional[Any] = None
-    # Absolute epoch after which the producer treats the requirement as expired.
+    # Epoch seconds after which a requirement nobody answered is expired (`overdue`).
     expires_at: Optional[float] = None
     # The applied click also reaches the core as a task, so an executor that runs
     # at the end of an agent turn (a Stop hook) runs now, not after an unrelated turn.
@@ -140,6 +140,10 @@ class HumanRequirement:
     @property
     def terminal(self) -> bool:
         return self.status in TERMINAL_STATUSES
+
+    def overdue(self, now: float) -> bool:
+        """Still unanswered at or past its `expires_at`. An accepted click is never overdue."""
+        return self.status == STATUS_PENDING and self.expires_at is not None and now >= self.expires_at
 
     def transition(self, new_status: str, guard: Optional[str] = None) -> None:
         """Move to new_status, bumping revision. Raises on an illegal move."""

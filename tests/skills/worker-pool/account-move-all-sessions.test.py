@@ -67,7 +67,7 @@ import core_limit_hold as clh  # noqa: E402
 import worker_claude_folder  # noqa: E402
 
 from hitl.cards import manager_for  # noqa: E402
-from hitl.projector import WIRE_FIELD, project_pass  # noqa: E402
+from hitl.projector import WIRE_FIELD, pending_ids, project_pass  # noqa: E402
 
 from hitl.schema import ActionReply  # noqa: E402
 
@@ -1317,6 +1317,25 @@ class AdoptionEdges(Pool):
         self.carded(self.session(W1))
         card = self.card()
         self.assertEqual(card.expires_at, float(math.ceil(card.subject["started"] + pam.CARD_GIVE_UP_S)))
+
+    def swept(self):
+        """The bridge's drive got to the deadline before this script's pass: expired, shown, archived."""
+        card = self.card()
+        self.now = card.expires_at
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+        self.assertEqual(self.manager.get(card.id).status, "expired")
+        return card
+
+    def test_a_card_its_deadline_closed_first_is_not_raised_again(self):
+        self.carded(self.session(W1))
+        card = self.swept()
+        self.panes[self.session(W1)] = BANNER     # stuck again, where a card would be raised
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual(self.cycle()["result"], "settled")
+        self.assertEqual([r.id for r in self.manager.store.all()], [], "no second card")
+        self.assertEqual(self.manager.get(card.id).status, "expired")
 
     def test_after_a_day_it_says_that_it_stopped_tracking(self):
         self.carded(self.session(W1))
