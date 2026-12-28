@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
-from hitl.schema import Action, ActionReply, HumanRequirement  # noqa: E402
+from hitl.schema import Action, ActionReply, HumanRequirement, StaleRequirementError  # noqa: E402
 
 ACTS = [Action(id="allow", kind="allow_once", label="Allow"), Action(id="deny", kind="reject_once", label="Deny")]
 
@@ -53,6 +53,57 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(self.mgr.get(b.id).chosen_action, "allow")
         self.assertIsNone(self.mgr.get(a.id).chosen_action)
         self.assertEqual(self.mgr.get(a.id).status, "pending")
+
+    def ask(self, guard, replaces="", worker=None, room=""):
+        subject = {"by_worker": worker} if worker else {}
+        return HumanRequirement(kind="choice", runtime="sutando", message=guard, guard=guard, actions=list(ACTS),
+                                subject=subject, room=room, replaces=replaces)
+
+    def test_a_newer_request_takes_the_place_of_an_open_one(self):
+        old = self.mgr.create(self.ask("ask:1"))
+        self.mgr.link_blocked_task(old.id, "task-1")
+        new = self.mgr.create(self.ask("ask:2", replaces=old.id))
+        gone, stands = self.mgr.get(old.id), self.mgr.get(new.id)
+        self.assertEqual((gone.status, gone.replaced_by, gone.revision), ("cancelled", new.id, old.revision + 1))
+        self.assertEqual((stands.status, stands.replaces, stands.blocked_task_ids), ("pending", old.id, ["task-1"]))
+        self.assertEqual(gone.to_wire()["replaced_by"], new.id)
+        self.assertEqual(stands.to_wire()["replaces"], old.id)
+        self.assertNotIn("replaces", gone.to_wire())
+        self.assertTrue(self.mgr.needs_projection(old.id), "the older card is told in the room")
+        with self.assertRaises(StaleRequirementError):
+            self.mgr.apply_action(ActionReply(hitl_id=old.id, expected_revision=old.revision, action_id="allow", guard="ask:1"))
+
+    def test_what_may_not_be_replaced_stays_and_the_newer_one_is_a_request_of_its_own(self):
+        answered = self.mgr.create(self.ask("ask:answered"))
+        self.mgr.apply_action(ActionReply(hitl_id=answered.id, expected_revision=1, action_id="allow", guard="ask:answered"))
+        closed = self.mgr.create(self.ask("ask:closed"))
+        self.mgr.resolve(closed.id)
+        cases = {"answered": answered.id, "closed": closed.id,
+                 "another worker's": self.mgr.create(self.ask("ask:w", worker="w1")).id,
+                 "another room's": self.mgr.create(self.ask("ask:r", room="!other:s.space")).id,
+                 "unknown": "hitl_000000000000", "not an id": "../../elsewhere"}
+        for what, target in cases.items():
+            with self.subTest(what):
+                before = None if what == "not an id" else self.mgr.get(target)
+                new = self.mgr.create(self.ask(f"ask:new:{what}", replaces=target))
+                self.assertEqual((new.replaces, new.status), ("", "pending"))
+                self.assertNotIn("replaces", new.to_wire())
+                if before is not None:
+                    self.assertEqual(self.mgr.get(target), before)
+
+    def test_a_stop_between_the_two_writes_leaves_both_open(self):
+        old = self.mgr.create(self.ask("ask:1"))
+        save, wrote = self.mgr.store.save, []
+
+        def once(req, *a, **k):
+            if wrote:
+                raise OSError("stopped")
+            wrote.append(req.id)
+            return save(req, *a, **k)
+        with mock.patch.object(self.mgr.store, "save", once), self.assertRaises(OSError):
+            self.mgr.create(self.ask("ask:2", replaces=old.id))
+        self.assertNotIn(old.id, wrote)
+        self.assertEqual([r.status for r in self.mgr.active()], ["pending", "pending"])
 
     def test_same_interaction_redetected_is_one_record(self):
         a = self.mgr.create(perm("ls", "hook:same"))

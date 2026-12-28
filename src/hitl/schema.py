@@ -132,6 +132,9 @@ class HumanRequirement:
     accepted_revision: Optional[int] = None
     # The event id of that tap; "" on a card accepted before this was kept, or by a caller that has none.
     accepted_event: str = ""
+    # The older request this one takes the place of, and on that one, the request that took its place.
+    replaces: str = ""
+    replaced_by: str = ""
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -250,6 +253,10 @@ class HumanRequirement:
             wire["expires_at"] = self.expires_at
         if self.turn_on_action:
             wire["turn_on_action"] = True
+        if self.replaces:
+            wire["replaces"] = self.replaces
+        if self.replaced_by:
+            wire["replaced_by"] = self.replaced_by
         # `answer` is inbound-only (what the human typed back); a card never
         # renders it, so it is persisted but deliberately not on the wire.
         return wire_safe(wire)
