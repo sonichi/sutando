@@ -13,7 +13,7 @@ Rows are keyed per host and cron name, so two hosts never write each other's row
 columns crons.json defines on the rows it created; "Last ran (UTC)" and "Last result" are written
 only by `touch`. Status is set by sync only on a new row, an entry gone from crons.json (Finished),
 a Finished row whose entry is back, an empty cell, or an entry whose crons.json status (Paused when
-`disabled: true` or DISABLED in the name) changed since the last sync; otherwise a Status set by
+`cron_loop_policy.entry_is_paused` says so) changed since the last sync; otherwise a Status set by
 `status` stays.
 
 A database already named "Crons" in the room is adopted in place: matching columns are reused,
@@ -42,6 +42,7 @@ REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-r
 HERE = Path(__file__).resolve().parent
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from cron_loop_policy import entry_is_paused  # noqa: E402
 from cron_ownership import entry_owner  # noqa: E402
 from owner_room_access import (agent_identity, capability_scripts, owner_dm, owner_routing,  # noqa: E402
                                resolve_credentials)
@@ -103,9 +104,7 @@ def runner_of(entry: dict) -> str:
 
 
 def status_of(entry: dict) -> str:
-    name = entry.get("name")
-    paused = entry.get("disabled") is True or (isinstance(name, str) and "DISABLED" in name)
-    return "Paused" if paused else "Active"
+    return "Paused" if entry_is_paused(entry) else "Active"
 
 
 def schedule_of(entry: dict) -> str:

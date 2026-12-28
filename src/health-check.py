@@ -82,7 +82,7 @@ from workspace_layout import inspect_layout  # noqa: E402
 import cron_task_id  # noqa: E402
 from loop_completion import completion_path, read_completion  # noqa: E402
 from cron_loop_policy import (  # noqa: E402
-    _cron_field_values, _cron_can_never_fire, _entry_marked_parked, main_loop_problem, core_loop_is_parked,
+    _cron_field_values, _cron_can_never_fire, main_loop_problem, core_loop_is_parked, entry_is_paused,
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
@@ -1337,15 +1337,9 @@ def check_session_cron_registration(
         cron_expr = entry.get("cron")
         if entry.get("loop") == "dynamic" or not cron_expr:
             return False
-        if (
-            _entry_marked_parked(entry)
-            and isinstance(cron_expr, str)
-            and _cron_can_never_fire(cron_expr)
-        ):
-            # BOTH signals required. Marked-disabled AND unregistrable (e.g.
-            # `0 0 31 2 *`): /schedule-crons cannot register it, so counting it
-            # as expected warns forever. An impossible date WITHOUT a disabled
-            # marker is an active typo and must still warn.
+        if entry_is_paused(entry):
+            # The same rule registration applies. An impossible date WITHOUT a
+            # disabled marker is an active typo and must still warn.
             return False
         return True
 
@@ -1446,6 +1440,25 @@ def check_session_cron_registration(
             "detail": f"only {registered}/{expected} session cron(s) registered at last /schedule-crons",
         }
 
+    # By name, because a count can match while one job was paused and another added.
+    stamped_digests = stamp.get("config_digests")
+    still_firing = sorted(
+        e["name"] for e in crons
+        if isinstance(e, dict) and entry_is_paused(e)
+        and isinstance(stamped_digests, dict) and e.get("name") in stamped_digests
+        and session_owned({k: v for k, v in e.items() if k not in ("disabled", "name")})
+        and not _cron_can_never_fire(str(e.get("cron", "")))
+    )
+    if still_firing:
+        return {
+            "name": name,
+            "status": "warn",
+            "detail": (
+                f"paused since they were registered: {', '.join(still_firing)} — not confirmed stopped, the "
+                f"old job may still be firing; it ends with a fresh session, not a resumed one"
+            ),
+        }
+
     # OWNERSHIP TRANSITION (@john-the-dev on #2654). The check above runs one
     # way only, and the opposite inequality is a real failure it cannot see:
     # edit a registered entry to `launchd: true` or `execution: codex-task` and
@@ -1507,7 +1520,6 @@ def check_session_cron_registration(
     # entry is not a session-cron problem and must not warn as one. A stamp
     # written before this field existed simply skips the check — an old stamp
     # must not manufacture a warning it has no data for.
-    stamped_digests = stamp.get("config_digests")
     if isinstance(stamped_digests, dict):
         session_names = [
             e.get("name") for e in crons if isinstance(e, dict) and session_owned(e)
@@ -8388,7 +8400,7 @@ def check_daily_cron_punctuality() -> dict:
     jobs, malformed = [], []
     for e in entries:
         # codex-task entries complete in another runtime that writes no sentinel.
-        if not isinstance(e, dict) or e.get("execution") == "codex-task":
+        if not isinstance(e, dict) or e.get("execution") == "codex-task" or entry_is_paused(e):
             continue
         f = str(e.get("cron") or "").split()
         if len(f) != 5 or not f[0].isdigit() or not f[1].isdigit():
