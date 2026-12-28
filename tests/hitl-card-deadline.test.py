@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "runtime
 
 from ha_adapter import HumanActionAdapter  # noqa: E402
 from hitl import cards  # noqa: E402
+
 from hitl.manager import HitlManager, HitlStore  # noqa: E402
 
 from hitl.projector import pending_ids, project_pass  # noqa: E402
