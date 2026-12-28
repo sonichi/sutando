@@ -318,7 +318,7 @@ class Pool(unittest.TestCase):
     def press(self, action_id):
         req = self.card()
         self.manager.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision,
-                                              action_id=action_id, guard=req.guard))
+                                              action_id=action_id, guard=req.guard), now=self.now)
 
 
 class Moves(Pool):
