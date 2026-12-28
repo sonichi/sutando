@@ -97,16 +97,19 @@ def _tool(name, fallback):
     return shutil.which(name) or fallback
 
 
-def _run(cmd, timeout=10):
+def _run(cmd, timeout=10, env=None):
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, env=env
+        )
         return out.stdout if out.returncode == 0 else ""
     except Exception:
         return ""
 
 
 def _ps(args):
-    return _run([_tool("ps", "/bin/ps")] + args)
+    # macOS prints lstart in the user's language; the parser below reads English.
+    return _run([_tool("ps", "/bin/ps")] + args, env={**os.environ, "LC_ALL": "C"})
 
 
 def pid_alive(pid):
