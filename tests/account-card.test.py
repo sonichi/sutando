@@ -36,6 +36,7 @@ import functools
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import shutil
@@ -63,6 +64,8 @@ DM, ROOM, OWNER = "!dm:s.space", "!team:s.space", "@owner:s.space"
 CORE = {"instance": "s_dspace", "owner_mxid": OWNER, "agent_mxid": "@owner-mini.agent:s.space"}
 SECRET_A, SECRET_B, SECRET_C = "tok-SECRET-alpha", "tok-SECRET-bravo", "tok-SECRET-charlie"
 
+
+TASKS = itertools.count(1)      # each tap is a message, and a task, of its own
 
 def jwt(claims: dict) -> str:
     def part(d):
@@ -343,7 +346,7 @@ class Base(unittest.TestCase):
     def tap(self, label, *, event="$card1", card_id=acc.CARD_ID, **kw):
         kw.setdefault("reply_to_event", event)
         kw.setdefault("card_click", json.dumps({"card_id": card_id, "action": label}))
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task(label, **kw))
         return self.run_(["reply", "--task-file", str(path)])
 
@@ -806,7 +809,7 @@ class RemoteTaps(Base):
         self.assertEqual([r["outcome"] for r in self.audited()], ["refused:gone"])
 
     def test_a_key_the_card_did_not_offer_is_audited(self):
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task("x", reply_to_event="$card1"))
         with mock.patch.object(acc.ac, "click_verdict", return_value=acc.ac.Click(
                 acc.ac.COMMAND, acc.ac.parse_reply(acc.ac.reply(acc.KIND, acc.TARGET, "0" * 16)))):
@@ -1038,7 +1041,7 @@ class ChoiceRows(Base):
         self.assertEqual(self.launch.calls[0][0][self.launch.calls[0][0].index("--key") + 1], key_of("acct-b"))
 
     def run_tap_raw(self, label):
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task(label, reply_to_event="$card1",
                              card_click=json.dumps({"card_id": acc.CARD_ID, "action": label})))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1420,7 +1423,7 @@ class Edges(Base):
     def test_reply_without_a_core_row_and_to_another_target(self):
         self.signed_in(A)
         self.post()
-        path = self.ws / "task.txt"
+        path = self.ws / f"task-{next(TASKS)}.txt"
         path.write_text(task("Use x", reply_to_event="$card1",
                              card_click=json.dumps({"card_id": acc.CARD_ID, "action": "Use x"})))
         verdict = mock.Mock(command=mock.Mock(target="worker", verb="add"))
@@ -3071,7 +3074,7 @@ class WorkerBase(SelfRunBase):
         kw.setdefault("card_click", json.dumps({"card_id": card_id, "action": label}))
         self.taps = getattr(self, "taps", 0) + 1
         kw.setdefault("source_message_id", f"$tap{self.taps}")
-        path = self.ws / "wtask.txt"
+        path = self.ws / f"wtask-{next(TASKS)}.txt"
         path.write_text(task(label, **kw))
         return self.run_w(["reply", "--task-file", str(path)])
 
@@ -3424,7 +3427,7 @@ class WorkerUnresolved(WorkerBase):
 
     def test_the_cores_own_row_never_answers_a_workers_card(self):
         _, event, _ = self.ask()
-        path = self.ws / "wtask.txt"
+        path = self.ws / f"wtask-{next(TASKS)}.txt"
         click = json.dumps({"card_id": acc.WORKER_CONFIRM_ID, "action": acc.CONFIRM_WORDS})
         path.write_text(task(acc.CONFIRM_WORDS, room=WDM, reply_to_event=event, card_click=click))
         before, out = len(self.fake.calls), io.StringIO()
