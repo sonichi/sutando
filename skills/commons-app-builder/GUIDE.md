@@ -274,6 +274,9 @@ with your own names:
   (`VERSION_UNAVAILABLE`).
 - **If saving isn't allowed yet** (`CONSENT_REQUIRED`, or only a reason without a code), the claim
   is refused, not kept. After the viewer allows it, they have to press again.
+- **That yes can end with a reload.** In one web app we tried, the first press after a reload was
+  refused until the viewer allowed saving again. So keep "allow saving, then press again" ready on
+  every visit, not only the first.
 - **If only pages claim,** `artifact.state` with `expected_revision` works too. Wait for
   `artifact.ready`, and keep all claims under one key: with one key per cabin, one person could
   take them all. One value holds at most 4,096 bytes, about 25 claims; beyond that, use a
