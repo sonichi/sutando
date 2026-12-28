@@ -96,6 +96,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- task-watch Mod: a message queued in the core's terminal before Esc runs, and the waiting tasks now go out after it instead of being held until someone types there. Esc with nothing queued holds them as before. ([#7884])
 - ag2-sparrow (claude-local, Codex): an agent whose session starts slowly gets its bridge. When the session took its work root just after the install's 30-second limit, the install counted it as started but had already removed the bridge's unit file, and ended with "its bridge is not installed". ([#7693])
 - pending-questions: a status change that is stopped or killed no longer blocks every later one until a folder is removed by hand. ([#7793])
 - `scripts/review-checks.sh` started without a diff no longer waits forever: at a terminal at once, and when nothing arrives on its input within 30 seconds (`--wait` changes that), it prints its usage and exits 2. ([#7698])
