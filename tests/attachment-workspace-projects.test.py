@@ -9,13 +9,15 @@ Policy (src/policy/egress/attachment.py):
 Tier guard (src/policy/egress/result.py): a non-owner result with the marker is withheld.
 Transport (s.space gateway): an owner task's [file:] under projects/ uploads to the
 verified owner DM only; to a shared room, or with no DM reading, nothing is uploaded and
-the in-band notice names the file only, never its local path.
+the reply says a file was left out, with neither its name nor its local path. The check that
+decides is the one made at upload; the earlier read that names the file's outbox item admits nothing.
 """
 
 from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import hashlib
 import importlib.util
 import os
 import re
@@ -40,6 +42,8 @@ SCRIPT = REPO / "src" / "remote-gateway-bridge.py"
 DM, SHARED = "!dm:server", "!shared:server"
 # The line a reply carries where the file's name is not shown.
 LEFT_OUT = "I couldn't attach a file to this message."
+# How an outbox item of a file ends when its bytes were never read.
+EMPTY_HASH = hashlib.sha256(b"").hexdigest()[:16]
 
 
 def _mk(p: Path) -> str:
@@ -210,6 +214,42 @@ class GatewayTransport(unittest.TestCase):
         self.assertEqual(media, [])
         self.assertIn(LEFT_OUT, bodies[0])
         self.assertTrue(self._skipped_for(self.mod.OWNER_DM_ONLY), self.logged)
+
+    def _file_items(self, tid: str) -> list:
+        return self.mod.items_of(self.mod._delivery_core("file").backend.root, self.mod._file_prefix(tid))
+
+    def _assert_named_but_not_delivered(self, tid: str, media, bodies) -> None:
+        self.assertEqual(media, [], "the upload's own check decides, whatever naming saw")
+        self.assertEqual(bodies[0].count(LEFT_OUT), 1)
+        self.assertTrue(self._skipped_for(self.mod.OWNER_DM_ONLY), self.logged)
+        items = self._file_items(tid)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "PARKED")
+        self.assertFalse(items[0]["item_id"].endswith(EMPTY_HASH), "naming read the file's bytes")
+
+    def test_upload_time_denial_after_naming_succeeded_uploads_nothing(self):
+        with patch.object(self.mod, "_is_owner_dm_room", side_effect=[True, False]) as asked:
+            media, bodies = self._deliver("tflip", DM, self.proj_file)
+        self.assertEqual(asked.call_count, 2, "one check when the item is named, one at upload, no more")
+        self._assert_named_but_not_delivered("tflip", media, bodies)
+
+    def test_owner_dm_reading_lost_before_upload_uploads_nothing(self):
+        name_item = self.mod._file_item
+
+        def name_then_lose_the_reading(*a, **k):
+            item_id = name_item(*a, **k)
+            self.owner_dm = ""
+            return item_id
+
+        with patch.object(self.mod, "_file_item", side_effect=name_then_lose_the_reading):
+            media, bodies = self._deliver("tlost", DM, self.proj_file)
+        self._assert_named_but_not_delivered("tlost", media, bodies)
+
+    def test_owner_dm_note_says_the_private_chat_was_not_confirmed(self):
+        note = self.mod._attachment_note
+        self.assertEqual(note(self.proj_file, self.mod.OWNER_DM_ONLY, True),
+                         "I couldn't attach file.json: I couldn't confirm this chat is private to you.")
+        self.assertEqual(note(self.proj_file, self.mod.OWNER_DM_ONLY, False), LEFT_OUT)
 
     def test_proactive_upload_to_a_shared_room_is_refused(self):
         self.assertEqual(self.mod._upload_attachment(SHARED, self.proj_file),
