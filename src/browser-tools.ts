@@ -19,6 +19,7 @@ import { demoStateRef } from './recording-state.js';
 import { resolveWorkspace } from './workspace_default.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
 import { readCaptureToken } from './util_paths.js';
+import { textSize } from './text-size.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
@@ -156,7 +157,7 @@ export const scrollTool: ToolDefinition = {
 						const inf = d.info ? `${d.info.tag}.${d.info.cls} ${d.info.b4}->${d.info.aft}` : `window ${d.wy0}->${d.wy1}`;
 						console.log(`${ts()} [Scroll] moved=${d.moved} via=${d.via} cands=${d.cands} ${inf}`);
 						if (!d.moved) console.log(`${ts()} [Scroll] *** NO MOVEMENT — ${d.cands} scrollable(s), none moved + window at ${direction} limit`);
-					} catch { console.log(`${ts()} [Scroll] unparseable out: ${_out.slice(0, 80)}`); }
+					} catch { console.log(`${ts()} [Scroll] unparseable out: ${textSize(_out)}`); }
 				} else { console.log(`${ts()} [Scroll] osascript returned EMPTY (AppleEvent denied/dropped or no front Chrome window)`); }
 			} else if (isChrome && target) {
 				// Chrome with target selector. Same observability contract as the
@@ -179,8 +180,8 @@ export const scrollTool: ToolDefinition = {
 				try {
 					const d = JSON.parse(_out);
 					_scrollMoved = !!d.moved;
-					console.log(`${ts()} [Scroll] target="${target}" sel="${targetSelector}" found=${d.found} moved=${d.moved} ${d.found ? `${d.b4}->${d.aft}` : ''}`);
-				} catch { console.log(`${ts()} [Scroll] target="${target}" out unparseable/empty: ${_out.slice(0, 80)}`); }
+					console.log(`${ts()} [Scroll] target=${textSize(target)} sel=${targetSelector === target ? 'as asked' : targetSelector} found=${d.found} moved=${d.moved} ${d.found ? `${d.b4}->${d.aft}` : ''}`);
+				} catch { console.log(`${ts()} [Scroll] target=${textSize(target)} out unparseable/empty: ${textSize(_out)}`); }
 			}
 
 			// Keyboard scroll on the frontmost app (works in any app, no focus steal)
@@ -291,10 +292,10 @@ end tell`;
 			const result = execSync(`osascript ${tmpFile}`, { timeout: 5_000 }).toString().trim();
 			try { unlinkSync(tmpFile); } catch {}
 			if (result === 'not found') {
-				console.log(`${ts()} [SwitchTab] no tab matching "${keyword}"`);
+				console.log(`${ts()} [SwitchTab] no tab matching (${textSize(keyword)})`);
 				return { error: `No Chrome tab found matching "${keyword}"` };
 			}
-			console.log(`${ts()} [SwitchTab] switched to: ${result}`);
+			console.log(`${ts()} [SwitchTab] switched (title: ${textSize(result)})`);
 			return { status: 'switched', tab: result };
 		} catch (err) {
 			return { error: `Failed: ${err instanceof Error ? err.message : err}` };
@@ -405,7 +406,7 @@ export const openUrlTool: ToolDefinition = {
 			if (!reused) {
 				execSync(`osascript -e 'tell application "Google Chrome" to tell front window to make new tab with properties {URL:"${safeUrl}"}'`, { timeout: 5_000 });
 			}
-			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${target}`);
+			console.log(`${ts()} [OpenURL] ${reused ? 'reused active tab' : 'opened new tab'}: ${redactQuery(target)}`);
 			return { status: reused ? 'reused' : 'opened', url: target };
 		} catch (err) {
 			// Log the URL too — the prior version returned the URL only in the
@@ -413,7 +414,8 @@ export const openUrlTool: ToolDefinition = {
 			// reaches the log, leaving "Invalid URL entered. (5)" with no
 			// hint of what URL voice actually passed. 2026-05-19 incident:
 			// three back-to-back open_url failures with no observable arg.
-			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${err instanceof Error ? err.message : err}`);
+			const why = String(err instanceof Error ? err.message : err).split(safeUrl).join('…').split(target).join('…');
+			console.log(`${ts()} [OpenURL] FAILED url=${redactQuery(target)} err=${why}`);
 			return { error: `Failed to open ${target}: ${err instanceof Error ? err.message : err}` };
 		}
 	},
@@ -505,7 +507,7 @@ export const describeScreenTool: ToolDefinition = {
 			}
 			const fullDesc = descriptions.join(' | ');
 			if ((demoStateRef.value as string) === 'done') return { status: 'done', description: 'Demo complete. Stop narrating.' };
-			console.log(`${ts()} [DescribeScreen] ${fullDesc.slice(0, 120)}...`);
+			console.log(`${ts()} [DescribeScreen] ${textSize(fullDesc)}`);
 			return { status: 'ok', description: fullDesc, displays: paths.length, instruction: 'YOU MUST speak this description OUT LOUD to the caller NOW before calling any other tool.' };
 		} catch (err) {
 			return { error: `describe_screen failed: ${err instanceof Error ? err.message : err}` };
@@ -579,7 +581,7 @@ export const clickControlTool: ToolDefinition = {
 		const { name } = args as { name: string };
 		if (!isMacOS()) return macOSOnlyError('click_control');
 		const result = await clickControlByName(name);
-		console.log(`${ts()} [ClickControl] "${name}" → ${result.status}${result.label ? ` "${result.label}"` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
+		console.log(`${ts()} [ClickControl] name=${textSize(name)} → ${result.status}${result.label ? ` label=${textSize(result.label)}` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
 		if (result.status === 'not_trusted') {
 			return { ...result, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
 		}
@@ -719,7 +721,7 @@ export const pointAtTool: ToolDefinition = {
 				label, say, ts: Date.now() / 1000,
 			};
 			publishPointerCmd(cmd);
-			console.log(`${ts()} [PointAt] "${query}" -> nx=${cmd.nx} ny=${cmd.ny} label="${label}"`);
+			console.log(`${ts()} [PointAt] query=${textSize(String(query))} -> nx=${cmd.nx} ny=${cmd.ny} label=${textSize(String(label))}`);
 			return {
 				status: 'pointing',
 				label,

@@ -7,7 +7,9 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { CartesiaSTTProvider } from '../src/cartesia-stt-provider.js';
@@ -42,6 +44,14 @@ const KNOWN_SAFE: Record<string, readonly string[]> = {
 		'MAX_DURATION', 'pageHeight', 'subtitled', 'recommended', 'sinceLast', 'sinceBlock', 'capped', 'duration_seconds', 'action',
 		// the recorder's own state: files and seconds
 		'JSON.stringify({ ...parsed, files, duration_seconds })', 'result', 'descIntervalMs', 'durationMs', 'MAX_SPEAKING_TIME',
+	],
+	'browser-tools.ts': [
+		// the front app, what moved, where, and the state of a permission
+		'frontApp', 'direction', 'isChrome', 'd.moved', 'd.via', 'd.cands', 'inf', 'targetSelector', 'd.found', 'd.b4', 'd.aft', 'axTrusted()',
+		'_scrollMoved', '_keyDenied', 'x', 'y', 'shortcut', 'cmd.nx', 'cmd.ny', 'new Date().toLocaleTimeString()',
+		'result.status', 'result.app', 'result.scanned', 'result.ms',
+		// an address without its query, and errors: "why" is one with the address taken out
+		'redactQuery(url)', 'redactQuery(target)', 'why', 'err', 'e.message', 'e', 'reason',
 	],
 	'meeting-dictation.ts': ['(err as Error).message', 'notePath', 'path'],
 	'relay-agent.ts': [
@@ -162,5 +172,25 @@ describe('the voice log holds no message text', () => {
 			assert.match(await say('zebra:lemon@site.test/a b'), /"…@site\.test\/a b"/);
 			assert.match(await say('https://site.test/@name b'), /"https:\/\/site\.test\/@name b"/);
 		} finally { Object.defineProperty(process, 'platform', platform); }
+	});
+
+	it('an opened address, and one that could not be opened: neither the query nor the command is logged', async () => {
+		const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+		const path = process.env.PATH;
+		const bin = mkdtempSync(join(tmpdir(), 'osascript-'));
+		Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+		process.env.PATH = `${bin}:${path}`;
+		try {
+			for (const [exit, line] of [[0, /(opened new tab|reused active tab): "https:\/\/site\.test\/s\?…"/], [1, /FAILED url="https:\/\/site\.test\/s\?…" err=Command failed/]] as const) {
+				writeFileSync(join(bin, 'osascript'), `#!/bin/sh\nexit ${exit}\n`, { mode: 0o755 });
+				const log = await logged(() => openUrlTool.execute({ url: 'https://site.test/s?q=zebra+"lemon"' } as never, {} as never));
+				assert.match(log, line);
+				assert.doesNotMatch(log, /zebra|lemon/);
+			}
+		} finally {
+			Object.defineProperty(process, 'platform', platform);
+			process.env.PATH = path;
+			rmSync(bin, { recursive: true });
+		}
 	});
 });
