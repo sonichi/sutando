@@ -75,6 +75,19 @@ class HealthReportTests(unittest.TestCase):
             self.assertNotIn('step', payload)
             self.assertEqual(payload['health']['reason'], 'health-check')
 
+    def test_failing_diagnostic_keeps_a_reason_only_a_person_ends(self):
+        self.publish('down')
+        checked = json.loads((self.state / 'agent-health.json').read_text())['checked_at']
+        cases = [(r, 'abnormal', True) for r in ('needs-login', 'login', 'quota-limit', 'usage-limit',
+                 'session-limit', 'out-of-credits', 'permission', 'awaiting-input')]
+        cases += [('api-error', 'abnormal', False), ('needs-login', 'unknown', False)]
+        for reason, condition, kept in cases:
+            health = {'alive': True, 'motion': 'idle', 'condition': condition, 'reason': reason, 'since': 5.0}
+            with self.subTest(reason=reason, condition=condition), patch.object(bridge, '_HEALTH_COMMAND', None), \
+                    patch.object(bridge, '_core_health', return_value=health):
+                expected = health if kept else {**health, 'condition': 'abnormal', 'reason': 'health-check', 'since': checked}
+                self.assertEqual(self.heartbeat()['health'], expected)
+
     def test_failing_diagnostic_supplies_health_without_a_snapshot(self):
         self.publish('down')
         with patch.object(bridge, '_HEALTH_COMMAND', None), \

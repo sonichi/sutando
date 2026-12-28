@@ -1469,6 +1469,8 @@ snapshot/injected-command selection, validation and reason grammar are unchanged
 A valid independent report with failures and age at most 35 minutes sets
 `condition: abnormal`, `reason: health-check`, and `since: checked_at`, preserving
 `alive` and `motion` from that source. Without a source, they remain null/unknown.
+A source row that is already abnormal for a reason only a person ends (signed out,
+out of usage or credits, waiting for a permission or an answer) is sent as it is.
 Passing, stale or invalid reports leave the source row unchanged. The broker
 derives `needs_attention: false` for `health-check`; the bridge does not send a
 new attention field. A diagnostic condition change participates in the existing
