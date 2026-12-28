@@ -34,6 +34,7 @@ BARE = [
     re.compile(r"""["']-t["'],\s*(session|name|seat|SESSION)\b"""),
     re.compile(r"""-t\s+'\\\(session\)"""),
     re.compile(r"""\w*TARGET=["']?\$\{\w+:-\$\w*SESSION"""),
+    re.compile(r"""\w*TARGET=["']?\$\w*SESSION["']?\s*$"""),
 ]
 
 
@@ -82,7 +83,7 @@ class ExactTargets(unittest.TestCase):
         bad = ['tmux send-keys -t "$TMUX_SESSION" Enter', "tmux has-session -t sutando-core",
                '["tmux", "-S", s, "capture-pane", "-p", "-t", f"{session}:0"]',
                '["tmux", "has-session", "-t", name]', "exec tmux attach -t '\\(session)'",
-               'TARGET="${SUTANDO_TMUX_PANE:-$SESSION:$CORE_WINDOW}"']
+               'TARGET="${SUTANDO_TMUX_PANE:-$SESSION:$CORE_WINDOW}"', 'TARGET="$SESSION"']
         good = ['tmux send-keys -t "=$TMUX_SESSION:$idx" Enter', "tmux has-session -t =sutando-core",
                 'tmp="$(mktemp -t sutando-x.XXXXXX)"', 'ls -t "$SESSION_DIR"/*.jsonl',
                 '["tmux", "capture-pane", "-p", "-t", f"={session}:0"]', '["tmux", "-t", target]',

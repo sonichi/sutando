@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--clear-own] [--only-while CMD] [--dry-run]
+# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--clear-own] [--only-while CMD] [--pane %ID] [--dry-run]
+# --pane %ID: that exact pane of <session>, not the session's selected pane.
 # --only-while CMD: under the lock, right before each key, CMD is run (bash -c, 5 s at most); once it fails, or cannot answer, no
 #   key goes, a line already typed is taken out again, and the exit is 12 (125 when it may still stand there).
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
@@ -19,18 +20,26 @@
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
-SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""; ONLY_WHILE=""
+SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""; ONLY_WHILE=""; PANE=""
 while [ $# -gt 0 ]; do case "$1" in
   --socket) SOCK="${2:?}"; shift;; --refuse-if-pending) REFUSE=1;; --skip-if-queued) SKIPWORD="${2:?}"; shift;;
-  --require-limit) NEEDLIMIT=1;; --require-stopped) NEEDLIMIT=1; ORSTOP=(--or-sign-in-stop);; --expected-pid) EXPECT=(--expected-pid "${2:?}"); shift;;
+  --require-limit) NEEDLIMIT=1;; --require-stopped) NEEDLIMIT=1; ORSTOP=(--or-sign-in-stop);; --expected-pid) EXPECT=(--expected-pid "${2:?}"); shift;; --pane) PANE="${2:?}"; shift;;
   --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; --only-while) ONLY_WHILE="${2:?}"; shift;; --clear-own) CLEAROWN=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
 case "$RUNTIME" in claude|codex) ;; *) echo "tmux-send-line: unknown --runtime '$RUNTIME' (claude|codex)" >&2; exit 2;; esac
+case "$PANE" in ''|%[0-9]*) case "${PANE#%}" in *[!0-9]*) echo "tmux-send-line: --pane takes a pane id like %12" >&2; exit 2;; esac;;
+  *) echo "tmux-send-line: --pane takes a pane id like %12" >&2; exit 2;; esac
 # A launchd-launched caller (the menu-bar app) has a bare PATH; path_helper
 # restores /etc/paths.d, where Homebrew registers itself — no literal prefix.
 TMUX="$(command -v tmux 2>/dev/null)"
 if [ -z "$TMUX" ] && [ -x /usr/libexec/path_helper ]; then eval "$(/usr/libexec/path_helper -s)"; TMUX="$(command -v tmux 2>/dev/null)"; fi
 [ -n "$TMUX" ] || { echo "tmux-send-line: no tmux binary" >&2; exit 4; }
 "$TMUX" -S "$SOCK" has-session -t "=$SESSION" 2>/dev/null || { echo "tmux-send-line: no session '$SESSION' on $SOCK" >&2; exit 3; }
+# Every read and keystroke below goes to TARGET; a --pane must belong to <session>, or nothing is sent.
+TARGET="$SESSION"
+if [ -n "$PANE" ]; then
+  [ "$("$TMUX" -S "$SOCK" display-message -p -t "$PANE" '#{session_name}' 2>/dev/null)" = "$SESSION" ] || { echo "tmux-send-line: no pane '$PANE' in session '$SESSION' on $SOCK" >&2; exit 3; }
+  TARGET="$PANE"
+fi
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 [ -x "$PY" ] || { echo "tmux-send-line: python interpreter not found ($PY) — cannot inspect the prompt, not sending" >&2; exit 7; }
@@ -48,12 +57,12 @@ hold_line "$PY" "$SOCK" "$SESSION" 600; RC=$?
 # A failed capture or parse is UNKNOWN, never "empty": refuse rather than send.
 # One capture, reused for the initial read and Codex's post-delay recheck below.
 _capture() {
-  "$TMUX" -S "$SOCK" capture-pane -e -p -t "$SESSION" 2>/dev/null
+  "$TMUX" -S "$SOCK" capture-pane -e -p -t "$TARGET" 2>/dev/null
 }
 # Pane width. A composer line longer than this wraps onto rows with no prompt glyph;
 # without it they cannot be told apart from content below the prompt.
 _width() {
-  "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_width}' 2>/dev/null | tr -dc '0-9'
+  "$TMUX" -S "$SOCK" display-message -p -t "$TARGET" '#{pane_width}' 2>/dev/null | tr -dc '0-9'
 }
 WIDTH="$(_width)"
 CAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed — prompt unknown, not sending" >&2; exit 7; }
@@ -93,10 +102,10 @@ no_longer() { ONLY_WHILE=""; echo "tmux-send-line: no key sent: the caller's con
   [ -z "$MAYBE" ] || { unstage part; echo "tmux-send-line: something of '$LINE' may still be in the composer" >&2; exit 125; }
   [ -n "$TYPED" ] || exit 12
   clear_own && exit 12; echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
-PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
+PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$TARGET" '#{pane_id}' 2>/dev/null)"
 DRAW_S=10  # how long Claude Code may take to draw a key it was given
 STEP=0.25
-send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" "$@"; }
+send_keys() { bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$TARGET" "$@"; }
 # on_row <text> <printf format>: the tmux query for the first screen row that reads <text> behind nothing but a prompt glyph.
 # Nothing for a text with other characters than these. look keeps its answer in ROW.
 on_row() {
@@ -111,7 +120,7 @@ look() {
   [ -z "${3:-}" ] || args=(--limit ${ORSTOP[@]+"${ORSTOP[@]}"})
   SEEN=unread; WHY="the pane did not answer"; COUNT=0; AT=""; ROW=""
   # One command list, so that the cursor belongs to the screen; bounded, since a server in trouble may not answer.
-  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$SESSION" 2>/dev/null)" || return 1
+  out="$(run_bounded 5 -- "$TMUX" -S "$SOCK" display-message -p -t "$TARGET" '#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{pane_in_mode}'"$(on_row "$1" ' %s')" \; capture-pane -e -p -t "$TARGET" 2>/dev/null)" || return 1
   first="${out%%$'\n'*}"; read -r _ _ _ _ _ ROW <<< "$first"; AT="${first%"${ROW:+ $ROW}"}"
   said="$(printf '%s%s\n' "$AT" "${out#"$first"}" | "$PY" "$REPO/src/delivery/pane_gate.py" may-key --runtime "$RUNTIME" --width "${WIDTH:-0}" --holds "$1" --below "$2" ${args[@]+"${args[@]}"})"
   [ -n "$said" ] || { AT=""; return 1; }
@@ -185,7 +194,7 @@ refused() {  # nothing was typed: the exit says what stood in the way
 }
 if [ -n "$DRY" ]; then
   if [ -n "$STRICT" ] && [ -z "$CLEAROWN" ]; then look "" "$BELOW" "$LIMIT" || refused; fi
-  echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0
+  echo "dry-run: would send '$LINE' + Enter to $TARGET on $SOCK (pending: '${PENDING}')"; exit 0
 fi
 if [ -n "$CLEAROWN" ]; then
   clear_own && { echo "'$LINE' is out of the composer of $SESSION"; exit 0; }
@@ -219,7 +228,7 @@ if [ -n "$STRICT" ]; then
     echo "tmux-send-line: pane changed after the write ($SEEN: $WHY) — '$LINE' typed, Enter withheld" >&2; exit 9
   }
   # tmux dates a pane's last output to the second: past that second, a later date is output that followed the Enter.
-  drawn() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{window_activity}' 2>/dev/null | tr -dc '0-9'; }
+  drawn() { "$TMUX" -S "$SOCK" display-message -p -t "$TARGET" '#{window_activity}' 2>/dev/null | tr -dc '0-9'; }
   settle() { local t0=$SECONDS; while DREW="$(drawn)"; [ -n "$DREW" ] && [ "$(date +%s)" -le "$DREW" ] && [ $((SECONDS - t0)) -lt 2 ]; do sleep "$STEP"; done; }
   # Seconds by the clock, not by count: together they stay inside a caller's 60 s however slow a look is. Claude Code draws
   # what was typed in its own time, late on a busy computer, so it is looked for before the first Enter.
@@ -282,7 +291,7 @@ enter_withheld() {
   echo "tmux-send-line: '$LINE' may still be in the composer: $WHY" >&2; exit 9
 }
 if [ "$RUNTIME" = codex ]; then
-  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "=$SESSION:" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
+  RECAP="$("$TMUX" -S "$SOCK" capture-pane -e -p -t "${PANE:-=$SESSION:}" 2>/dev/null)" || { enter_withheld "capture-pane failed"; }
   RECHECK="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { enter_withheld "prompt unknown or unparseable"; }
   if [ "$RECHECK" != "$LINE" ]; then enter_withheld "pane changed during the paste-burst delay (composer now '${RECHECK:0:60}', expected '$LINE')"; fi
   # A matching prompt LINE is not proof the composer is still live: it can be a stale line
