@@ -1417,7 +1417,7 @@ const seatPages = async (people, { gate = 0, start = {}, wrap = (x) => x } = {})
   });
 }
 {
-  const g = await seatPages([['u1', 'Ann']], { wrap: ({ read, ...state }) => state });
+  const g = await seatPages([['u1', 'Ann']], { wrap: ({ read: _read, ...state }) => state });
   g.press(0, 'Play as X');
   await settle(60);
   const got = await g.seats();
