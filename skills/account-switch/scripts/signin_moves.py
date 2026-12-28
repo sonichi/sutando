@@ -149,7 +149,17 @@ def _pairs(data: Optional[dict]) -> list:
 def approved(ws: Path, start, dest, org) -> bool:
     """Whether the owner approved copying a session started on `start` to `dest` in `org` ("" for none)."""
     key = _pair(start, dest, org)
-    return key is not None and any((p["start"], p["dest"], p["org"]) == key for p in pairs(ws))
+    kept = pairs(ws)
+    return key is not None and any((p["start"], p["dest"], p["org"]) == key and not _beside_a_named_one(p, kept)
+                                   for p in kept)
+
+
+def _beside_a_named_one(pair: dict, kept: list) -> bool:
+    """Whether the same move from a named organisation of `pair`'s bare start was approved with it or since.
+    Earlier versions saved the bare address beside the named one, so only a later approval is its own."""
+    named = f"{pair['start'].lower()} ("
+    return any(p["start"].lower().startswith(named) and (p["dest"], p["org"]) == (pair["dest"], pair["org"])
+               and p["at"] >= pair["at"] for p in kept)
 
 
 def _write(ws: Path, folders: dict, kept_pairs: list, keep: Optional[dict] = None) -> None:
@@ -191,10 +201,10 @@ def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> boo
 
 def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     """The (start, dest, org) a screen draws for a session started on `before` and continued on `after`
-    (their `oauthAccount` identities): the start as the address, or the address with its organisation in
-    parentheses; the destination address and its organisation name ("" for none, and for the personal
-    "<address>'s Organization", which the screen leaves out). [] when either has no address or they are the
-    same account."""
+    (their `oauthAccount` identities): the start as the address with its organisation in parentheses, or the
+    address alone for the personal one, never both: each is another account; the destination address and its
+    organisation name ("" for none, and for the personal "<address>'s Organization", which the screen leaves
+    out). [] when either has no address or they are the same account."""
     def parts(acct):
         email = str((acct or {}).get("emailAddress") or "").strip()
         org = str((acct or {}).get("organizationName") or "").strip()
@@ -204,13 +214,14 @@ def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     was_org = "" if was_org.lower() == f"{was}'s organization".lower() else was_org
     if "@" not in was or "@" not in to or (was.lower(), was_org) == (to.lower(), org):
         return []
-    starts = [was] + ([f"{was} ({was_org})"] if was_org else [])
-    return [(start, to, org) for start in starts]
+    return [(f"{was} ({was_org})" if was_org else was, to, org)]
 
 
 def approve_move(ws: Path, read, before: Optional[dict], after: Optional[dict], now: Optional[float] = None) -> int:
     """Keep the owner's consent for `read`, the pairs the words the owner confirmed were built from, and only
     while they are exactly what the switch will draw (`move_pairs`); the count kept. Never raises."""
+    if not all(str((acct or {}).get("organizationName") or "").strip() for acct in (before, after)):
+        return 0  # which organisation is not known, so the owner is asked each time
     pairs = [tuple(p) for p in read]
     return sum(approve_pair(ws, *pair, now=now) for pair in pairs) if pairs == move_pairs(before, after) else 0
 
