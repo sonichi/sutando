@@ -1353,6 +1353,35 @@ class AdoptionEdges(Pool):
         self.assertEqual(card.subject["to"], self.digest(), which)
         return card
 
+    def shown(self):
+        """What the room was sent: ({card id: how often it was posted as a new message}, {card id: its last wire})."""
+        posts, last = {}, {}
+        for p in self.sent:
+            wire = p["extra_content"].get(WIRE_FIELD)
+            if wire:
+                posts[wire["id"]] = posts.get(wire["id"], 0) + (p["op"] != "edit")
+                last[wire["id"]] = wire
+        return posts, last
+
+    def one_card_is_shown(self, new, *old):
+        """In the room: `new` is the one open card, posted once; each of `old` was edited to a closed one."""
+        posts, last = self.shown()
+        self.assertEqual(posts, {r.id: 1 for r in (new, *old)}, "each card is one message")
+        self.assertEqual([i for i, w in last.items() if w["status"] in ("pending", "in_progress")], [new.id])
+        stored = self.manager.get(new.id)
+        self.assertEqual((last[new.id]["revision"], last[new.id]["message"]), (stored.revision, stored.message),
+                         "shown as it is stored")
+        for r in old:
+            self.assertEqual((last[r.id]["status"], self.manager.get(r.id).terminal), (self.manager.get(r.id).status, True))
+
+    def restarted(self):
+        """The card drive and the script after a restart: a manager read from the disk anew."""
+        self.manager = type(self.manager)(type(self.manager.store)(self.manager.store.root))
+        for _ in range(2):
+            if pending_ids(self.manager, clock=lambda: self.now):
+                self.project()
+            self.cycle()
+
     def test_a_sign_in_that_changes_as_a_pass_starts_still_gets_its_card(self):
         self.stuck()
         self.sign_in("B")
@@ -1371,7 +1400,12 @@ class AdoptionEdges(Pool):
         self.cycle()
         self.cycle()
         self.assertEqual(self.manager.get(early.id).status, "cancelled")
-        self.assertNotEqual(self.open_card_for("the account the folder holds").id, early.id)
+        new = self.open_card_for("the account the folder holds")
+        self.assertNotEqual(new.id, early.id)
+        self.one_card_is_shown(new, early)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, early)
 
     def test_a_switch_history_written_anew_still_gets_its_card(self):
         self.stuck()
@@ -1387,7 +1421,13 @@ class AdoptionEdges(Pool):
         self.sign_in("B")
         self.cycle()
         self.cycle()
-        self.assertNotIn(self.open_card_for("the switch after the history was lost").id, closed)
+        new = self.open_card_for("the switch after the history was lost")
+        self.assertNotIn(new.id, closed)
+        old = [self.manager.get(i) for i in seen]
+        self.one_card_is_shown(new, *old)
+        self.restarted()
+        self.assertEqual(self.open_card_for("the same card after a restart").id, new.id)
+        self.one_card_is_shown(new, *old)
 
     def test_inside_the_grace_this_scripts_pass_closes_the_card_not_its_deadline(self):
         self.carded(self.session(W1))
