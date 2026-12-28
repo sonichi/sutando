@@ -493,8 +493,8 @@ def test_several_blocked_attachments_are_counted():
     original_urlopen = dm.urllib.request.urlopen
 
     def run():
-        for n, want in ((1, "I couldn't attach a file to this message. The dm-result log says which one."),
-                        (2, "I couldn't attach 2 files to this message. The dm-result log says which ones.")):
+        for n, want in ((1, "I couldn't attach a file to this message. Ask me which one."),
+                        (2, "I couldn't attach 2 files to this message. Ask me which ones.")):
             transport = _FakeTransport({
                 ("POST", "/users/@me/channels"): {"id": "dm-8"},
                 ("POST", "/channels/dm-8/messages"): {"id": "msg-8"},

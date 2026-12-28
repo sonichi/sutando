@@ -160,10 +160,10 @@ def _case_emit_channel_raises():
     bridge._emit_channel = lambda *_a, **_k: None
 
 
-def _failed(task_id, place, tier, fate, user_id="42", asked_in=None, error=None, a_file=True):
+def _failed(task_id, place, tier, fate, user_id="42", asked_in=None, error=None, a_file=True, kind=""):
     answer = bridge.RESULTS_DIR / f"{task_id}.txt"
     answer.write_text("Here it is")
-    (bridge.TASKS_DIR / f"{task_id}.txt").write_text(f"id: {task_id}\nsource: discord\nuser_id: {user_id}\naccess_tier: {tier}\ntask: hi\n")
+    (bridge.TASKS_DIR / f"{task_id}.txt").write_text(f"id: {task_id}\nsource: discord\nuser_id: {user_id}\n{kind}access_tier: {tier}\ntask: hi\n")
     send = bridge._answer_send(task_id, asked_in or place, answer, tier=tier)
     send.error, send.place, send.a_file = error or RuntimeError("cut off"), place, a_file
     assert send.start() and send.end(fate) is True
@@ -179,12 +179,28 @@ def _case_who_hears_what():
     fate, desk, dm = bridge.Fate, types.SimpleNamespace(id=123456789012345678), _RejectingDM()
     lead = "[channel: 123456789012345678]\n"
     assert _failed("task-101", desk, "team", fate.UNCONFIRMED) == sorted([
-        f"{lead}{bridge.unsent_message.SAID[fate.UNCONFIRMED]}",
+        f"{lead}<@42> {bridge.unsent_message.SAID[fate.UNCONFIRMED]}",
         "I couldn't confirm that my answer to <@42> in <#123456789012345678> arrived. I still have the text, so ask me if you want it."])
     assert _failed("task-102", dm, "team", fate.PARTLY) == sorted([
         f"[channel: {dm.id}]\n{PART}", "Part of my answer to <@42> in a direct message couldn't be sent. I still have the text, so ask me if you want it."])
-    assert _failed("task-103", desk, "guest", fate.REFUSED, user_id="?") == [
-        "I couldn't deliver my answer to somebody in <#123456789012345678>. I still have the text, so ask me if you want it."]
+    not_here = "I couldn't send my answer here. Please ask me again."
+    for task_id, end in (("task-103", fate.REFUSED), ("task-122", fate.NO_CONNECTION)):
+        assert _failed(task_id, desk, "guest", end, user_id="?") == sorted([f"{lead}{not_here}",
+            "I couldn't deliver my answer to somebody in <#123456789012345678>. I still have the text, so ask me if you want it."])
+    assert _failed("task-128", desk, "team", fate.REFUSED)[1] == f"{lead}<@42> {not_here}", "several people read there"
+    assert _failed("task-123", dm, "team", fate.REFUSED)[1] == f"[channel: {dm.id}]\n{not_here}"
+    # One person, one channel, one outage: one line with the number, and the owner reads of each.
+    for n in range(130, 134):
+        _failed(f"task-{n}", desk, "team", fate.NO_CONNECTION, user_id="42" if n < 133 else "43", kind=f"channel_id: {desk.id}\n")
+    said = [p.read_text().strip() for n in range(130, 134) for p in bridge.RESULTS_DIR.glob(f"proactive-not-sent-task-{n}-asker*")]
+    assert said == [f"{lead}<@42> I couldn't send 3 of my answers here. Please ask me again.", f"{lead}<@43> {not_here}"], said
+    # An agent would ask again at once, and be refused again: it hears what happened, not the request.
+    big = type("TooLarge", (Exception,), {"status": 413})("Payload Too Large")
+    for task_id, error, words in (("task-126", None, "I couldn't send my answer here."),
+                                  ("task-127", big, "A file with my answer was too big for Discord.")):
+        assert f"{lead}{words}" in _failed(task_id, desk, "team", fate.REFUSED, error=error, kind="sender_kind: agent\n")
+    assert f"{lead}I couldn't confirm that my last message arrived." in _failed("task-140", desk, "team", fate.UNCONFIRMED, kind="sender_kind: agent\n")
+    assert _failed("task-124", desk, "owner", fate.REFUSED) == [bridge.unsent_message.given_up("discord")], "he hears it in his DM"
     assert _failed("task-104", desk, "owner", fate.PARTLY) == [f"{lead}{PART}"], "once, where he asked"
     assert _failed("task-109", desk, "owner", fate.PARTLY, asked_in=dm) == sorted([
         f"{lead}{PART}", "Part of my answer in <#123456789012345678> couldn't be sent. I still have the text, so ask me if you want it."])
@@ -207,7 +223,9 @@ def _case_a_file_that_is_too_big():
     assert _failed("task-116", dm, "owner", fate.REFUSED, error=big) == [BIG]
     assert _failed("task-117", desk, "owner", fate.PARTLY, error=big) == [whole]
     assert _failed("task-118", desk, "team", fate.PARTLY, error=big) == sorted([
-        whole, "A file with my answer to <@42> in <#99> was too big for Discord. Ask me if you want it another way."])
+        whole.replace("A file", "<@42> A file"), "A file with my answer to <@42> in <#99> was too big for Discord. Ask me if you want it another way."])
+    assert _failed("task-125", desk, "team", fate.REFUSED, error=big) == sorted([
+        whole.replace("A file", "<@42> A file"), "A file with my answer to <@42> in <#99> was too big for Discord. Ask me if you want it another way."])
     assert _failed("task-119", dm, "owner", fate.PARTLY, error=words_only) == [PART]
     assert _failed("task-121", dm, "owner", fate.PARTLY, error=big, a_file=False) == [PART], "a text was refused"
 
