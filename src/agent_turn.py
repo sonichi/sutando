@@ -29,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -113,23 +114,64 @@ def build_turn_context(*, task_id: str, execution_generation: int, room_id: str 
     }
 
 
+def _unlink_readonly_windows(path, seen: os.stat_result) -> None:
+    """Remove one name without clearing the read-only attribute shared by every hard link."""
+    import ctypes
+    import msvcrt
+    import _winapi as win
+
+    # DELETE | FILE_READ_ATTRIBUTES, share reads only, open a reparse point itself.
+    handle = win.CreateFile(os.fspath(path), 0x10000 | 0x80, 1, 0, win.OPEN_EXISTING, 0x00200000, 0)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        win.CloseHandle(handle)
+        raise
+    try:
+        current = os.fstat(fd)
+        if (not stat.S_ISREG(current.st_mode) or not current.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+                or current.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not current.st_ino or not os.path.samestat(seen, current)):
+            raise OSError(errno.EINVAL, "turn file changed before removal", os.fspath(path))
+        dispose = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+        dispose.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        # FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+        flags = ctypes.c_uint32(0x01 | 0x02 | 0x10)
+        if not dispose(handle, 21, ctypes.byref(flags), ctypes.sizeof(flags)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.close(fd)
+
+
+def _unlink_context(path, written: os.stat_result | None = None) -> None:
+    if os.name == "nt":
+        seen = written if written is not None else os.lstat(path)
+        if seen.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+            _unlink_readonly_windows(path, seen)
+            return
+    os.unlink(path)
+
+
 def write_turn_context(state_dir: Path, context: dict) -> Path:
     """Publish the context read-only; refuses to replace an existing turn file."""
     path = _turn_path(state_dir, context["turn_id"], ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", dir=path.parent)
+    written = None
     try:
         with os.fdopen(fd, "w") as fh:
             json.dump(context, fh, sort_keys=True)
             fh.flush()
             if hasattr(os, "fchmod"):
                 os.fchmod(fh.fileno(), 0o400)
+                if os.name == "nt":
+                    written = os.fstat(fh.fileno())
             os.fsync(fh.fileno())
         # link() fails on an existing name where rename() would silently replace it
         os.link(tmp, path)
     finally:
         try:
-            os.unlink(tmp)
+            _unlink_context(tmp, written)
         except FileNotFoundError:
             pass
     _fsync_dir(path.parent)
@@ -328,7 +370,7 @@ def close_turn(state_dir: Path, turn_id: str) -> bool:
             if not closed.exists():             # a dangling entry is no fence: keep the turn file
                 raise OSError(errno.EEXIST, f"{closed.name} is not a fence") from None
         try:
-            _turn_path(state_dir, turn_id, ".json").unlink()
+            _unlink_context(_turn_path(state_dir, turn_id, ".json"))
         except FileNotFoundError:
             pass
     finally:

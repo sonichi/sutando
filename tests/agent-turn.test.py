@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import _helpers  # noqa: F401  (removes this run's temp folders)
@@ -176,6 +177,65 @@ class Edges(unittest.TestCase):
                           "applied_execution_phase": "responded"}) + "\n")
         v = at.classify_turn(at.read_turn_records(self.state, turn))
         self.assertEqual(v.outcome, at.TERMINAL_CONFIRMED, "a phase alone says terminal")
+
+
+class WindowsTurnRemoval(unittest.TestCase):
+    """Exercise refusal paths even on runners without Win32."""
+
+    def setUp(self):
+        import ctypes
+        self.seen = SimpleNamespace(st_mode=stat.S_IFREG, st_dev=1, st_ino=2,
+                                    st_file_attributes=stat.FILE_ATTRIBUTE_READONLY)
+        self.win, self.crt = mock.Mock(), mock.Mock()
+        self.win.CreateFile.return_value = 42
+        self.crt.open_osfhandle.return_value = 7
+        api = mock.Mock(wraps=ctypes)
+        api.WinDLL = mock.Mock()
+        api.get_last_error = mock.Mock(return_value=5)
+        api.WinError = mock.Mock(return_value=PermissionError("access denied"))
+        self.dispose = api.WinDLL.return_value.SetFileInformationByHandle
+        self.fs = mock.Mock(wraps=os, name="filesystem")
+        self.fs.name, self.fs.path = "nt", os.path
+        self.fs.lstat.return_value = self.fs.fstat.return_value = self.seen
+        self.fs.close, self.fs.unlink = mock.Mock(), mock.Mock()
+        modules = mock.patch.dict(sys.modules, _winapi=self.win, msvcrt=self.crt, ctypes=api)
+        platform = mock.patch.object(at, "os", self.fs)
+        modules.start()
+        self.addCleanup(modules.stop)
+        platform.start()
+        self.addCleanup(platform.stop)
+
+    def test_disposes_the_checked_handle_without_chmod(self):
+        at._unlink_context("turn.json")
+        self.fs.fstat.assert_called_once_with(7)
+        handle, info, data, size = self.dispose.call_args.args
+        self.assertEqual((handle, info, data._obj.value, size), (42, 21, 0x13, 4))
+        self.fs.close.assert_called_once_with(7)
+        self.fs.chmod.assert_not_called()
+        self.fs.unlink.assert_not_called()
+
+    def test_substitution_or_reparse_point_refuses_removal(self):
+        reparse = stat.FILE_ATTRIBUTE_READONLY | stat.FILE_ATTRIBUTE_REPARSE_POINT
+        changes = (dict(st_ino=3), dict(st_file_attributes=reparse), dict(st_file_attributes=0))
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(OSError):
+                self.fs.fstat.return_value = SimpleNamespace(**{**vars(self.seen), **change})
+                at._unlink_context("temp", self.seen)
+        self.dispose.assert_not_called()
+        self.fs.unlink.assert_not_called()
+        self.assertEqual(self.fs.close.call_count, len(changes))
+
+    def test_denied_removal_propagates_and_invalid_descriptor_releases_handle(self):
+        self.dispose.return_value = 0
+        with self.assertRaises(PermissionError):
+            at._unlink_context("temp", self.seen)
+        self.crt.open_osfhandle.side_effect = OSError("no descriptor")
+        with self.assertRaisesRegex(OSError, "no descriptor"):
+            at._unlink_context("turn.json")
+        self.fs.close.assert_called_once_with(7)
+        self.win.CloseHandle.assert_called_once_with(42)
+        self.fs.chmod.assert_not_called()
+        self.fs.unlink.assert_not_called()
 
 
 class CloseUnderJournalLock(unittest.TestCase):
