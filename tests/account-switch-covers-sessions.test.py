@@ -255,20 +255,34 @@ class Covers(Switch):
             self.assertFalse(signin_moves.approved(ws, "from@example.com", "from@example.com", "Org D"))
             self.assertFalse(signin_moves.approved(ws, START_A, "from@example.com", ""))
 
-    def test_an_address_saved_beside_its_organisation_by_an_earlier_version_no_longer_counts(self):
-        for named_at, bare in ((at, ("from@example.com", dest, "")) for at in (100, 101) for dest in ("to@example.com", "from@example.com")):
-            with tempfile.TemporaryDirectory() as tmp:
-                ws = Path(tmp)
-                signin_moves.approve_pair(ws, *bare, now=100)
-                self.assertTrue(signin_moves.approved(ws, *bare), "alone, it is the owner's own approval")
-                signin_moves.approve_pair(ws, START_A, *bare[1:], now=named_at)
-                self.assertFalse(signin_moves.approved(ws, *bare), named_at)
-                self.assertTrue(signin_moves.approved(ws, START_A, *bare[1:]))
-                signin_moves.approve_pair(ws, START_A, *bare[1:], now=200)
-                self.assertFalse(signin_moves.approved(ws, *bare), "approving the organisation again revives nothing")
-                signin_moves.approve_pair(ws, *bare, now=300)
-                self.assertTrue(signin_moves.approved(ws, *bare), "the owner was asked, and approved it itself")
-                self.assertTrue(signin_moves.approved(ws, START_A, *bare[1:]))
+    def test_an_address_alone_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for dest in ("to@example.com", "from@example.com"):
+            for beside in (True, False):
+                with self.subTest(dest=dest, beside=beside):
+                    bare, named = ("from@example.com", dest, "Beta"), (START_A, dest, "Beta")
+                    kept = [bare, named] if beside else [bare]
+                    file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+                        {"start": a, "dest": b, "org": c, "at": 100} for a, b, c in kept]}))
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "it may stand for a named organisation")
+                    self.assertEqual(signin_moves.approved(self.ws, *named), beside)
+                    signin_moves.approve_pair(self.ws, *named, now=200)
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "approving the organisation is not approving it")
+                    signin_moves.approve_pair(self.ws, *bare, now=300)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "the owner was asked, and approved it itself")
+                    signin_moves.approve_pair(self.ws, *named, now=400)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "and that yes stays")
+
+    def test_a_destination_without_its_organisation_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        pair = (START_A, "to@example.com", "")
+        file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+            {"start": pair[0], "dest": pair[1], "org": pair[2], "at": 100}]}))
+        self.assertFalse(signin_moves.approved(self.ws, *pair), "the organisation may not have been known")
+        signin_moves.approve_pair(self.ws, *pair, now=200)
+        self.assertTrue(signin_moves.approved(self.ws, *pair))
 
     def test_the_session_account_command_says_which_way_it_was_approved(self):
         import account_card

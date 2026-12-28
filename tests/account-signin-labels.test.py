@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("account_card_suite", ROOT / "tests" / "account-card.test.py")
 suite = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(suite)
+del suite.ACCT_B["organizationName"]  # these tests are about a sign-in whose organisation is not known
 acc, ac = suite.acc, suite.ac
 labels, signins = acc.signin_labels, acc.signins
 
