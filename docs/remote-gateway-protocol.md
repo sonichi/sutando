@@ -773,6 +773,10 @@ open (`waiting_input` + `no_send`). A wake (the same task re-served with
 `wake.resolved_blockers` after the answer) runs once per `blocker_episode_id`
 (`state/relay-wake-episodes.json`): it is queued again under the same id, with each answer appended
 to the task's line as quoted room data, and it is acked at the same generation into a new turn.
+When a resolved blocker carries `thread_root` (the thread its answer was given in), that id ends the
+quoted answer; anything that is not an event id is left out. It is information only: the server decides
+where the turn's result is posted, and the result names no thread. A server that sends no
+`thread_root` changes nothing.
 Its result rides its own outbox item `<id>.wake-<episode>`, so the first attempt's delivered record
 neither blocks nor stands in for it. A wake served while an earlier attempt of the same id is still settling here
 (its result unarchived, its task still queued, or its id still to retire) is left unacked until
