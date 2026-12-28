@@ -139,12 +139,12 @@ def _verified_owner_dm_task(target, workspace):
     This is an authoring check only; the gateway verifies current membership
     again before sending. Unknown or unsigned destinations get no exception.
     """
-    from pathlib import Path
-    from local_task_protocol import find_archived_task
-    from task_archive import find_task_file, task_id_from_filename
-    from task_envelope import attested_task_headers, verify_text
-
     try:
+        from pathlib import Path
+        from local_task_protocol import find_archived_task
+        from task_archive import find_task_file, task_id_from_filename
+        from task_envelope import attested_task_headers, verify_text
+
         tid = task_id_from_filename(os.path.basename(target))
         if not tid:
             return False
@@ -159,6 +159,15 @@ def _verified_owner_dm_task(target, workspace):
                 and h.get("access_tier") == "owner" and h.get("channel_kind") == "dm"
                 and h.get("room_member_count") == "2" and bool(re.fullmatch(r"![^\s:]+:[^\s]+", room)))
     except Exception:  # noqa: BLE001 - any doubt about the task refuses the exception
+        return False
+
+
+def _owner_dm_only(check, path, workspace):
+    """Whether `path` is an owner-DM-only file. A check that is missing or raises
+    says no, so the file is judged by the general allowlist alone and denied."""
+    try:
+        return bool(check and check(path, workspace))
+    except Exception:  # noqa: BLE001 - a broken check grants no exception
         return False
 
 
@@ -198,8 +207,11 @@ def main(argv):
         sys.exit(0)
     sys.path.insert(0, os.path.join(repo, "src"))
     from workspace_default import resolve_workspace
-    from policy.egress.attachment import (is_owner_dm_sendable, is_path_sendable,
-                                         SEND_ALLOWED_ROOTS, SEND_ALLOWED_PREFIXES)
+    from policy.egress.attachment import is_path_sendable, SEND_ALLOWED_ROOTS, SEND_ALLOWED_PREFIXES
+    try:
+        from policy.egress.attachment import is_owner_dm_sendable
+    except Exception:  # noqa: BLE001 - the general guard still runs without the owner-DM check
+        is_owner_dm_sendable = None
     from result_markers import parse_markers
 
     workspace = resolve_workspace()
@@ -249,7 +261,7 @@ def main(argv):
         p = os.path.expanduser(act.value.strip())
         if is_path_sendable(p, extra_roots=extra):
             continue
-        if is_owner_dm_sendable(p, workspace):
+        if _owner_dm_only(is_owner_dm_sendable, p, workspace):
             if owner_dm is None:
                 owner_dm = _verified_owner_dm_task(real_target, workspace)
             if owner_dm:

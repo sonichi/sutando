@@ -281,6 +281,34 @@ try:
 finally:
     os.chmod(key_path(WS), 0o600)
 assert run(write_call(RESULT, project_body)) is None, "the signed owner DM passes again once readable"
+# A broken dependency of the owner-DM check denies too, and the general guard goes on working.
+# The hook is the real one; only the policy it reads comes from the copied repo.
+def run_copied(content):
+    return run(write_call(RESULT, content), repo=str(spaced))
+
+
+assert run_copied(project_body) is None, "control: the copied repo admits the signed owner DM"
+envelope = spaced / "src" / "task_envelope.py"
+kept = envelope.read_text()
+envelope.write_text("raise ImportError('broken dependency')\n")
+try:
+    assert run_copied(project_body) == "deny", "an attestation module that cannot load must not grant admission"
+finally:
+    envelope.write_text(kept)
+policy = spaced / "src" / "policy" / "egress" / "attachment.py"
+kept = policy.read_text()
+for broken, what in (
+        ("\ndef is_owner_dm_sendable(*a, **k):\n    raise RuntimeError('broken check')\n", "raises"),
+        ("\ndel is_owner_dm_sendable\n", "is missing")):
+    policy.write_text(kept + broken)
+    try:
+        assert run_copied(project_body) == "deny", f"an owner-DM check that {what} must not grant admission"
+        assert run_copied(GOOD_BODY) is None, f"an owner-DM check that {what} must not deny a sendable file"
+        assert run_copied(BAD_BODY) == "deny", f"an owner-DM check that {what} must not switch the guard off"
+    finally:
+        policy.write_text(kept)
+assert run_copied(project_body) is None, "the copied repo admits the signed owner DM again once mended"
+
 escape = project.parent / "escape.txt"
 escape.symlink_to(UNSENDABLE)
 assert run(write_call(RESULT, f"x\n[file: {escape}]\n")) == "deny", "owner DM still denies escapes"
