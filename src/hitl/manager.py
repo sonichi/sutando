@@ -65,6 +65,10 @@ def _activity(task_ids, to_phase: str, reason: str) -> None:
 # the (count, error, time) last published for health-check.
 _ARCHIVE_WARNED: Dict[str, set] = {}
 _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
+# store root -> {file name: (stat signature, requirement, ledger)}: what the last `entries()` parsed.
+_PARSED: Dict[str, Dict[str, tuple]] = {}
+# A file younger than this is parsed again: a coarse file clock could give two saves one signature.
+_PARSED_MIN_AGE_NS = 2_000_000_000
 # The status is rewritten at least this often, so a reader can tell a stopped
 # writer (older than ARCHIVE_STATUS_STALE_S) from a steady state.
 ARCHIVE_STATUS_REFRESH_S = 300
@@ -303,6 +307,31 @@ class HitlStore:
         raw = self._load_raw(req_id)
         return raw.get("projection") or {"revision": 0, "event_id": None}
 
+    def entries(self) -> List[Tuple[HumanRequirement, Dict]]:
+        """Every live record with its projection ledger, from one read of its file, and from none
+        while the file is unchanged. Shared between calls: a caller only reads them."""
+        before, seen = _PARSED.get(str(self.root), {}), {}
+        out, skipped, now = [], [], time.time_ns()
+        for p in sorted(self.root.glob("hitl_*.json")):
+            try:
+                st = os.stat(p)
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                known = before.get(p.name)
+                if known is None or known[0] != sig:
+                    raw = json.loads(p.read_text())
+                    known = (sig, _req_from_dict(raw["requirement"]),
+                             raw.get("projection") or {"revision": 0, "event_id": None})
+                if now - st.st_mtime_ns > _PARSED_MIN_AGE_NS:
+                    seen[p.name] = known
+                out.append(known[1:])
+            except FileNotFoundError:
+                continue  # archived mid-scan: moved, not unreadable
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                skipped.append(p.name)
+        _PARSED[str(self.root)] = seen
+        self._report_skipped(skipped)
+        return out
+
     def all(self) -> List[HumanRequirement]:
         out, skipped = [], []
         for p in sorted(self.root.glob("hitl_*.json")):
@@ -312,6 +341,10 @@ class HitlStore:
                 continue  # archived mid-scan: moved, not unreadable
             except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                 skipped.append(p.name)
+        self._report_skipped(skipped)
+        return out
+
+    def _report_skipped(self, skipped: List[str]) -> None:
         # An empty store reads as "nothing needs the human", so a dropped
         # record must leave a trace that a quiet day would not.
         self.last_skipped = tuple(skipped)
@@ -319,7 +352,6 @@ class HitlStore:
             logging.getLogger("hitl.store").warning(
                 "hitl: %d unreadable record(s) skipped in %s: %s",
                 len(skipped), self.root, ", ".join(skipped))
-        return out
 
 
 class HitlManager:
@@ -441,9 +473,13 @@ class HitlManager:
 
     def needs_projection(self, req_id: str) -> bool:
         req = self.store.load(req_id)
-        if req is None or req.decided_by == POLICY_DECIDER:
+        return req is not None and self.behind(req, self.store.projection(req_id))
+
+    @staticmethod
+    def behind(req: HumanRequirement, ledger: Dict) -> bool:
+        """`needs_projection` for a record already read, with its ledger."""
+        if req.decided_by == POLICY_DECIDER:
             return False  # a policy answer is a record, never a card
-        ledger = self.store.projection(req_id)
         if ledger.get("failed_revision") == req.revision:
             return False  # given up on this revision; a later one is tried afresh
         return ledger.get("revision", 0) < req.revision

@@ -2756,8 +2756,10 @@ def _hitl_sender():
 class _ClaimedStore:
     """A HITL store seen through CARD_CLAIM: this lane drives, archives and re-notifies only its own cards."""
 
-    def __init__(self, store, claims, log=print, scope: str = ""):
+    def __init__(self, store, claims, log=print, scope: str = "", primary: "bool | None" = None):
         self._store, self._claims, self._log, self._scope = store, claims, log, scope
+        # The pass's own answer to "is this the primary lane?", for a claim that takes it as a second argument.
+        self._role = (primary,) if primary is not None and _takes_body(claims) else ()
 
     def __getattr__(self, name):
         return getattr(self._store, name)
@@ -2767,14 +2769,17 @@ class _ClaimedStore:
         return self._store.report_archive_failures(failures, now, scope=self._scope)
 
     def all(self):
-        mine = []
-        for req in self._store.all():
-            try:
-                if self._claims(req):
-                    mine.append(req)
-            except Exception as e:  # noqa: BLE001 - an unanswerable claim leaves the card to its lane
-                _log_backoff(("card-claim", type(e).__name__), f"card claim check failed ({diagnostics.describe(e)})")
-        return mine
+        return [req for req in self._store.all() if self._mine(req)]
+
+    def entries(self):
+        return [(req, ledger) for req, ledger in self._store.entries() if self._mine(req)]
+
+    def _mine(self, req) -> bool:
+        try:
+            return bool(self._claims(req, *self._role))
+        except Exception as e:  # noqa: BLE001 - an unanswerable claim leaves the card to its lane
+            _log_backoff(("card-claim", type(e).__name__), f"card claim check failed ({diagnostics.describe(e)})")
+            return False
 
 
 def _project_hitl(log=print) -> int:
@@ -2809,7 +2814,7 @@ def _project_hitl(log=print) -> int:
     store = HitlStore(default_store(workspace))
     scope = "" if primary else (re.sub(r"[^a-z0-9-]", "-", (GATEWAY_INSTANCE or "").lower())[:64].strip("-")
                                 or "lane")
-    manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope) if CARD_CLAIM is not None else store)
+    manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope, primary) if CARD_CLAIM is not None else store)
     done, refused, gave_up, failed, raised = [], [], [], False, None
     # Each store gets its pass: a stuck card in one never holds back the other's.
     for drive in ("default", "claude-local"):
