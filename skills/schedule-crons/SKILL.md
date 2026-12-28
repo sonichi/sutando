@@ -29,6 +29,7 @@ Each entry has:
 - `conditional` (optional bool) — set `true` when the job runs on schedule but produces output only if there is new input (a nightly render with no new beats). The punctuality probe then treats "no artifact today" as evidence of nothing rather than a miss; lateness is still measured from the artifacts that do exist.
   On macOS, the Codex core launcher automatically reconciles ordinary fixed-interval entries to this owner because Codex has no session `CronCreate` surface. It preserves `main-loop`, dynamic loops, and entries already owned by `execution: "codex-task"`, and initializes the runner boundary before changing ownership so activation never replays an old action backlog.
 - `gate` (optional bool, default by cadence) — whether the registered prompt yields to queued owner work. Unset, step 3 prefixes a `prompt` / `prompt_skill` entry that fires more than once a day with a `bash <repo>/scripts/cron-gate.sh --check <name>` preamble (absolute path) and registers a daily-or-rarer one verbatim (see "Defer crons when owner tasks are queued" below). `"gate": true` gates an entry whatever its cadence; `"gate": false` registers it verbatim whatever its cadence — set it on health-check / watchdog entries. The canonical `main-loop` / `prompt_skill: proactive-loop` entry is never gated whatever this says — it is the owner-task handler itself.
+- `disabled` (optional bool) — `true` pauses an entry: no session registers it (a name containing `DISABLED` means the same). `src/cron_prompt_gate.py` leaves it out and names it on stderr. A job registered before the pause is not deleted: it runs until a fresh session starts (a resumed one keeps its jobs), and the health check warns until then. An entry that drives the core loop (named `main-loop`, or running `/proactive-loop` as its skill or in its prompt) is paused only when its `cron` is also an impossible date, so a marker alone cannot leave the core with nothing driving it.
 - `owner` (optional string) — which session's `CronCreate` registration this entry belongs to: absent means the core (today's only behavior, unchanged). A worker-pool worker's bare id (the same id `pool_roster.py`/`worker_identity.py` use, e.g. `"d1fc9b10050b490d894947f96627447f"`) pins the entry to that worker instead — that worker's own `/startup` registers it (see `skills/startup/SKILL.md`'s worker section), and step 3 below must skip it here so the two registrations never double-fire the same job. Set this by hand when moving a job that a pinned room's cron output belongs to from the core onto its worker, per `src/cron_ownership.py` (the one shared filter both registration passes call — see `docs/architecture-boundaries.md` "Shared adapter policy").
 
 ### Durable Codex schedules
@@ -121,6 +122,7 @@ When `core.runtime` is `codex`, the canonical unmarked `main-loop` entry (`promp
    (`src/cron_prompt_gate.py` is the one rule; a worker's startup pass uses the same command with
    `--owner <its id>`). Iterate the filtered list below, not the raw file.
    - Skip entries carrying a `monitor` object — they are Monitors, not crons (no `cron`, no prompt to register); step 5.4 owns their arming, and a `CronCreate` attempt on one is invalid.
+   - **An entry the command names on stderr as paused:** never delete a job for it. `CronList` shows no entry name, so even a single match may be someone else's job. If step 2's `CronList` showed a job with the same prompt start as the stderr line, or with the same `cron` and a prompt start that belongs to no active entry, the old job may still run: report `paused <name>: PENDING, an old job may run until a fresh session starts` in step 6 and pass `--pending '<name>'` to step 5.7's digest command. Otherwise report `paused <name>: no job was running`. Once `disabled` is removed, the next `/schedule-crons` registers the entry again. A pool worker registers only when it starts, so its old job ends when that worker starts a fresh session; a resumed one keeps it.
    - Skip entries with `execution: "codex-task"`; the OS-backed runner owns them.
    - **Skip any entry with `"launchd": true`** — it is owned by the OS-level cron-runner (see "Reliable OS-level crons" below), which emits its task independently. Registering it here too would double-fire (duplicate deliveries — the exact noise class the launchd path was built to avoid).
    - **For a `CronCreate`-registered entry (one visible as a job in `CronList`): if a job for this
@@ -196,6 +198,7 @@ When `core.runtime` is `codex`, the canonical unmarked `main-loop` entry (`promp
    H="$(bash scripts/sutando-config.sh host-label)"
    mkdir -p "$WS/hosts/$H"
    DIGESTS="$(python3 src/cron_entry_digest.py "$WS/hosts/$H/crons.json")"
+   # add --pending '<name>' to the line above for each paused entry step 3 reported as PENDING
    echo "{\"ts\": $(date +%s), \"registered\": <count>, \"config_total\": <total entries in crons.json>, \"config_digests\": $DIGESTS}" > "$WS/hosts/$H/schedule-crons-stamp.json"
    ```
    `health-check.py`'s `session-crons` probe compares this host-owned stamp against the same host's core heartbeat `started_at`: a stamp older than the boot means session crons died with a previous session and were never re-registered (the silent 2/18 failure observed on a peer instance 2026-07-23). Do not skip the stamp on re-runs, or when `crons.json` holds no entries: step 4 still registers the fallback `/proactive-loop`, so that run stamps `"registered": 1`. A fresh stamp is what stops the desktop re-sending `/startup` every 10 minutes. The gate still reports that case as incomplete (1 registered against 0 session-owned), so `/startup complete` is not printed for it.
@@ -216,7 +219,7 @@ When `core.runtime` is `codex`, the canonical unmarked `main-loop` entry (`promp
    `python3 skills/schedule-crons/scripts/crons_table.py touch <name> "<one-line result>"` to stamp
    its row's Last ran (UTC) and Last result.
 
-6. Confirm what was scheduled — note whether the proactive-loop fallback was triggered (informs operator that crons.json may need a persistent entry).
+6. Report the line from step 3 for each paused entry, and any `NOT paused` line the command printed. Confirm what was scheduled — note whether the proactive-loop fallback was triggered (informs operator that crons.json may need a persistent entry).
 
 ## Adding New Crons
 

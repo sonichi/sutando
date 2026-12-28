@@ -76,6 +76,36 @@ class ProjectHitl(unittest.TestCase):
             kind="choice", runtime="claude", message="answer me", guard=guard,
             actions=[hs.Action(id="ok", kind="answer", label="OK")]))
 
+    def _claimed_pulse(self, claim):
+        """How often a pulse over three cards asks which lane is the primary, under this CARD_CLAIM."""
+        for g in ("g1", "g2", "g3"):
+            self._requirement(guard=g)
+        asked = []
+        with mock.patch.object(B, "CARD_CLAIM", claim), \
+                mock.patch.object(B, "owns_unaddressed", lambda: bool(asked.append(1)) or True):
+            B._project_hitl(log=lambda *_: None)
+            asked.clear()
+            B._project_hitl(log=lambda *_: None)
+        return len(asked)
+
+    def test_a_claim_that_takes_the_lanes_role_is_given_the_pulses_own_answer(self):
+        told = []
+
+        def claim(req, primary=None):
+            told.append(primary)
+            return B.owns_unaddressed() if primary is None else primary
+        once = self._claimed_pulse(None)
+        self.calls.clear()
+        self.assertEqual(self._claimed_pulse(claim), once)
+        self.assertEqual(set(told), {True})
+
+    def test_a_claim_that_takes_only_the_card_still_decides_what_a_lane_posts(self):
+        mine, other = self._requirement(guard="mine"), self._requirement(guard="other")
+        with mock.patch.object(B, "CARD_CLAIM", lambda req: req.id == mine.id):
+            self.assertEqual(B._project_hitl(log=lambda *_: None), 1)
+        self.assertTrue(self.manager.store.projection(mine.id)["event_id"])
+        self.assertTrue(self.manager.needs_projection(other.id))
+
     def test_a_pulse_posts_an_unprojected_requirement_as_a_card(self):
         req = self._requirement()
         self.assertEqual(B._project_hitl(log=lambda *a: None), 1)

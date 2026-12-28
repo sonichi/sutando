@@ -367,6 +367,9 @@ When the served task carries a `lease_id` (the broker's lease generation, fresh
 on every serve), the ack echoes it — also on a retry after a restart, since the
 pending-ack ledger keeps it — and a `404 {"reason": "stale lease generation"}`
 retires that ack the same way; a task served without one is acked without the key.
+The client posts one ack for each lease: once an ack is accepted, it posts no other for that task
+and lease. So a server must never serve a task twice under the same lease; the client would stay
+silent on the second.
 An `ack_first` task is not in the pending-ack ledger: its manifest entry is its
 retry record, because an accepted ack must also publish it, and its `404` is
 decided with the task's status rather than retired (see `GET /v1/tasks`).
@@ -770,6 +773,10 @@ open (`waiting_input` + `no_send`). A wake (the same task re-served with
 `wake.resolved_blockers` after the answer) runs once per `blocker_episode_id`
 (`state/relay-wake-episodes.json`): it is queued again under the same id, with each answer appended
 to the task's line as quoted room data, and it is acked at the same generation into a new turn.
+When a resolved blocker carries `thread_root` (the thread its answer was given in), that id ends the
+quoted answer; anything that is not an event id is left out. It is information only: the server decides
+where the turn's result is posted, and the result names no thread. A server that sends no
+`thread_root` changes nothing.
 Its result rides its own outbox item `<id>.wake-<episode>`, so the first attempt's delivered record
 neither blocks nor stands in for it. A wake served while an earlier attempt of the same id is still settling here
 (its result unarchived, its task still queued, or its id still to retire) is left unacked until

@@ -589,14 +589,14 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
     # A worker switched to its own folders, but not restarted, still has the old inbox: a line would name no file. Looked at
     # before the task is written, or every try would leave one more in a folder nobody reads.
     import connections
-    from recovery_actions import session_env
     own = connections.worker_dirs(worker_id, Path(workspace))
     restart = {"worker_id": worker_id, "outcome": "restart-needed",
                "why": "its session was started before the worker got its own folders"}
+    unread = {"worker_id": worker_id, "outcome": "inbox-unread", "why": "tmux did not say which inbox the session has"}
     if own:
-        inbox = session_env(str(socket), session, "SUTANDO_TASKS_DIR", runner=run)
+        inbox = wc.session_inbox(socket, session, run)
         if inbox is None or os.path.realpath(inbox) != os.path.realpath(own[0]):
-            return restart if inbox else {**restart, "why": "the session's inbox could not be read"}
+            return restart if inbox else unread
     ask = _sibling("pool_ask")
     try:
         delivery = ask.ask(workspace, worker_id,
@@ -614,8 +614,11 @@ def retry_limit(workspace, repo, worker_id, *, runner=None):
     # has both folders in its environment; the shared one holds the task, a worker's inbox there only a mark.
     folder = Path(delivery.get("task_file") or pd.payload_path(Path(workspace), task_id)).parent
     shared = folder == Path(workspace) / "tasks"
-    if not shared and not own:              # switched just now: no session has these folders yet
-        return {**restart, "task_id": task_id}
+    if not shared and not own:
+        # Switched just now, or its folders could not be read a moment ago: only the session's own inbox tells which.
+        inbox = wc.session_inbox(socket, session, run)
+        if inbox is None or os.path.realpath(inbox) != os.path.realpath(folder):
+            return {**(restart if inbox else unread), "task_id": task_id}
     prompt = f"TASK_FILE: {'$SUTANDO_WORKSPACE_DIR/tasks' if shared else '$SUTANDO_TASKS_DIR'}/{task_id}.txt"
     try:
         sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),
@@ -749,6 +752,10 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None, redelive
                                              runner=runner or subprocess.run)
         elif decision == ps.RETRY_LIMIT:
             rearms[worker_id] = retry_limit(workspace, repo, worker_id, runner=runner)
+            if rearms[worker_id]["outcome"] == "restart-needed":
+                # At once: no later try could wake it, and only the owner restarts a live worker.
+                rearms[worker_id]["card"] = wc.raise_card(workspace, worker_id, ps.CARD_RESTART,
+                                                          runner=runner or subprocess.run).get("outcome")
         elif decision == ps.REARM_WATCHER:
             rearms[worker_id] = ensure_supervisor(workspace, repo, worker_id,
                                                   runner=runner)
@@ -871,6 +878,7 @@ def _sweep(a, runner=None) -> int:
         acted["supervisors"] = ensure_supervisors(a.workspace, a.repo, tick["observations"])
         acted["input_watches"] = ensure_input_watches(a.workspace, a.repo, tick["observations"])
         acted["escapes"] = wc.drive_escapes(a.workspace)
+        acted["restarts"] = wc.drive_restarts(a.workspace, a.repo, runner=runner)
         clear = {w for w, o in tick["observations"].items()
                  if o.get("session_alive") is True and w not in tick.get("wedged", [])}
         now_asks = {w: ps.WEDGE_CARDS.get(k) for w, k in tick.get("wedge_kinds", {}).items()}

@@ -813,12 +813,14 @@ if _LANE_WORKER:
     _install_worker_lane(_LANE_WORKER)
 
 
-def _ag2space_card_claim(req) -> bool:
+def _ag2space_card_claim(req, primary: "bool | None" = None) -> bool:
     """A card a worker's session asked is its own lane's to post (one lane of a worker with agents on
-    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's."""
+    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's. `primary`: whether
+    this lane is it, already read for the pass (asking reads the connection record from disk)."""
+    primary = owns_unaddressed() if primary is None else primary  # noqa: F821
     subject = getattr(req, "subject", None)
     by_worker = subject.get("by_worker") if isinstance(subject, dict) else None
-    if not lane_claims_card(by_worker, _LANE_WORKER, primary=owns_unaddressed()):  # noqa: F821
+    if not lane_claims_card(by_worker, _LANE_WORKER, primary=primary):
         return False
     if not _LANE_WORKER:
         return True

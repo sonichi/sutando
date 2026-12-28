@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import glob
+import hashlib
 import json
 import math
 import os
@@ -37,9 +38,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
+import dedup_recovery
 import proactive_recovery
 import undelivered_quarantine
 from proactive_routing import proactive_filename
+from result_markers import asker_and_place, asker_is_agent, without_request
 from tried_time import counted_gap
 
 # Pauses of at most five minutes: a person may be waiting at a laptop that has just come back online.
@@ -61,11 +64,19 @@ SAID = {
     Fate.UNCONFIRMED: "I couldn't confirm that my last message arrived. If you don't see it, ask me for it again.",
 }
 
+_AGAIN = " Please ask me again."
+
 # Only connecting ends this way. "No route" does too, but it can also come after the message was written.
 _NOT_CONNECTED = frozenset({errno.ECONNREFUSED, errno.EADDRNOTAVAIL})
 # By name, so that no bridge's library is imported here: aiohttp's connect errors, and refusals without a status.
 _NEVER_CONNECTED = frozenset({"ClientConnectorError", "ConnectionTimeoutError"})
 _SAID_NO = frozenset({"ProviderSendFailed", "RateLimited"})
+
+
+def not_here(n: int = 1) -> str:
+    """For whoever asked, where they asked, when `n` answers were refused or never left. It is a line like the others:
+    where the place itself refuses the bridge, it does not arrive either, and nothing more is said."""
+    return f"I couldn't send {'my answer' if n == 1 else f'{n} of my answers'} here.{_AGAIN}"
 
 
 def given_up(bridge: str) -> str:
@@ -296,6 +307,12 @@ def note_id(message_id: str, chat: object = None) -> str:
     return f"{_NOTE}{message_id}" if chat is None else f"{_NOTE}{int(str(chat))}.{message_id}"
 
 
+def asked_by_note(name: str) -> Optional[str]:
+    """The task a line queued by `note_id` with a chat is about; None for any other id."""
+    m = re.match(r"note--?\d+\.(.+)", name)
+    return m.group(1) if m else None
+
+
 def chat_of_note(name: str) -> Optional[int]:
     m = re.match(r"note-(-?\d+)\.", Path(name).name)
     return int(m.group(1)) if m else None
@@ -306,13 +323,68 @@ def note_as_answer(results_dir: Path, note: str, words: str) -> bool:
     return _write_once(Path(results_dir) / f"{note}.txt", words)
 
 
-def note_as_message(results_dir: Path, bridge: str, about: str, words: str, channel: Optional[str] = None) -> bool:
-    """Queue the line as a message of the bridge's own: to `channel`, else to the owner."""
+def message_note(results_dir: Path, bridge: str, about: str) -> Path:
+    """The file of a line that goes out as a message of the bridge's own."""
     name = re.sub(r"(\.to-[a-z0-9]+)?(\.sending.*|\.txt)?$", "", Path(about).name).removeprefix("proactive-")
     key = re.sub(r"[^A-Za-z0-9_~-]", "_", name)[:80]
+    return Path(results_dir) / proactive_filename(f"{_PROACTIVE_NOTE[len('proactive-'):]}{key}", bridge)
+
+
+def note_as_message(results_dir: Path, bridge: str, about: str, words: str, channel: Optional[str] = None) -> bool:
+    """Queue the line as a message of the bridge's own: to `channel`, else to the owner."""
     lead = f"[channel: {channel}]\n" if channel else ""
-    return _write_once(Path(results_dir) / proactive_filename(f"{_PROACTIVE_NOTE[len('proactive-'):]}{key}", bridge),
-                       lead + words)
+    return _write_once(message_note(results_dir, bridge, about), lead + words)
+
+
+_ASKERS = ".asked-lines"
+_ASKERS_KEPT_S = 7 * 24 * 3600.0
+
+
+def tell_asker(results_dir: Path, tasks_dir: Path, bridge: str, task_id: str, place: object, new: Path, *,
+               route: Callable[[], bool] = lambda: True, lead: str = "", big: bool = False) -> bool:
+    """Queue the line for whoever asked `task_id`, in `place`, as the file `new`; False when it is not on disk, to be tried
+    again. `route` is noted first: a line without one would never go out. `lead` is what the
+    bridge puts before the words. The next answer to the same person in the same place is
+    counted in a line that has not gone out yet, so one outage brings one line. `big`: the answer was a file over the
+    limit, which has a line of its own."""
+    text = dedup_recovery.task_text(tasks_dir, task_id)
+    agent, (who, _where) = asker_is_agent(text), asker_and_place(text)
+    if big:
+        words = about_a_big_file(bridge)
+        return route() and _write_once(new, lead + (without_request(words) if agent else words))
+    key = hashlib.sha256(f"{bridge}\n{who or task_id}\n{place}".encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    record = Path(results_dir) / _ASKERS / key
+    known = proactive_recovery.read_note(record)
+    counted = known.get("counted") if isinstance(known.get("counted"), list) else []
+    if task_id in counted:
+        return True
+    waiting = Path(results_dir) / Path(str(known.get("line") or "-")).name
+
+    def words(n: int, ask: bool) -> str:
+        return lead + (not_here(n) if ask else without_request(not_here(n)))
+    # A line with a mark is being sent, or was: one that is out and could not be put away counts nobody any more.
+    if counted and os.path.lexists(waiting) and not proactive_recovery.is_held(waiting) \
+            and not proactive_recovery.begun_by_another(waiting):
+        known = {**known, "counted": [*counted, task_id]}
+        try:
+            proactive_recovery.write_flushed(waiting, words(len(known["counted"]), known.get("ask") is True) + "\n", os.replace)
+        except OSError as e:
+            print(f"  [unsent] {waiting.name}: {task_id} could not be counted in it: {e}", flush=True)
+            return False
+    else:
+        known = {"line": Path(new).name, "counted": [task_id], "ask": dedup_recovery.may_ask_again(results_dir, task_id, text)}
+        if not (route() and _write_once(new, words(1, known["ask"]))):
+            return False
+    try:
+        record.parent.mkdir(exist_ok=True)
+        for old in record.parent.iterdir():
+            with contextlib.suppress(FileNotFoundError):        # another bridge tidied it first
+                if time.time() - old.stat().st_mtime > _ASKERS_KEPT_S:
+                    old.unlink()
+        proactive_recovery.write_flushed(record, json.dumps(known), os.replace)
+    except OSError as e:        # the line is there; only the next one will not be joined to it
+        print(f"  [unsent] {waiting.name}: who is counted in it could not be noted: {e}", flush=True)
+    return True
 
 
 class Send:

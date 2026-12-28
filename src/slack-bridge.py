@@ -100,9 +100,9 @@ try:
 except Exception:  # pragma: no cover — best-effort telemetry
     def _emit_channel(*_a, **_k):  # type: ignore
         return None
-from result_markers import parse_markers  # noqa: E402
+from result_markers import parse_markers, for_asker  # noqa: E402
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition, report_record, task_text  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
 from policy.egress.result import (NOT_ALLOWED, NOT_FOUND, file_left_out_line, guard_proactive_for_destination,  # noqa: E402
@@ -1792,13 +1792,20 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
 def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
+    note = unsent_message.note_id(task_id)
+
+    def route() -> bool:
+        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
+
     def tell(line: str) -> bool:
-        if line not in unsent_message.SAID.values():
-            return unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
-        # Its route first: a line without one would never go out, and one that is out must not be written again.
-        note = unsent_message.note_id(task_id)
-        return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True}) \
-            and unsent_message.note_as_answer(RESULTS_DIR, note, line)
+        if line in unsent_message.SAID.values():
+            # Its route first: a line without one would never go out, and one that is out must not be written again.
+            return route() and unsent_message.note_as_answer(RESULTS_DIR, note, for_asker(line, task_text(TASKS_DIR, task_id)))
+        # The owner hears it in his own DM; somebody else, only where they asked. A route that names nobody is somebody's.
+        return (target.get("access_tier") == "owner" or send.once("asker", lambda: unsent_message.tell_asker(
+                    RESULTS_DIR, TASKS_DIR, "slack", task_id, (target["channel"], target.get("thread_ts")),
+                    RESULTS_DIR / f"{note}.txt", route=route))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
 
     def stop(what) -> None:
         print(f"[Slack] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -1812,8 +1819,9 @@ def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "
     def let_go() -> None:
         if token is not None:
             _srd.release(RESULTS_DIR, token)
-    return unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
+    send = unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
                                about=task_id)
+    return send
 
 
 def _put_delivered_away(task_id: str, target: dict, result_file: Path) -> None:

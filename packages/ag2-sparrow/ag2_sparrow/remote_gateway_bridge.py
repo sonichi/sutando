@@ -2756,8 +2756,10 @@ def _hitl_sender():
 class _ClaimedStore:
     """A HITL store seen through CARD_CLAIM: this lane drives, archives and re-notifies only its own cards."""
 
-    def __init__(self, store, claims, log=print, scope: str = ""):
+    def __init__(self, store, claims, log=print, scope: str = "", primary: "bool | None" = None):
         self._store, self._claims, self._log, self._scope = store, claims, log, scope
+        # The pass's own answer to "is this the primary lane?", for a claim that takes it as a second argument.
+        self._role = (primary,) if primary is not None and _takes_body(claims) else ()
 
     def __getattr__(self, name):
         return getattr(self._store, name)
@@ -2767,14 +2769,17 @@ class _ClaimedStore:
         return self._store.report_archive_failures(failures, now, scope=self._scope)
 
     def all(self):
-        mine = []
-        for req in self._store.all():
-            try:
-                if self._claims(req):
-                    mine.append(req)
-            except Exception as e:  # noqa: BLE001 - an unanswerable claim leaves the card to its lane
-                _log_backoff(("card-claim", type(e).__name__), f"card claim check failed ({diagnostics.describe(e)})")
-        return mine
+        return [req for req in self._store.all() if self._mine(req)]
+
+    def entries(self):
+        return [(req, ledger) for req, ledger in self._store.entries() if self._mine(req)]
+
+    def _mine(self, req) -> bool:
+        try:
+            return bool(self._claims(req, *self._role))
+        except Exception as e:  # noqa: BLE001 - an unanswerable claim leaves the card to its lane
+            _log_backoff(("card-claim", type(e).__name__), f"card claim check failed ({diagnostics.describe(e)})")
+            return False
 
 
 def _project_hitl(log=print) -> int:
@@ -2809,7 +2814,7 @@ def _project_hitl(log=print) -> int:
     store = HitlStore(default_store(workspace))
     scope = "" if primary else (re.sub(r"[^a-z0-9-]", "-", (GATEWAY_INSTANCE or "").lower())[:64].strip("-")
                                 or "lane")
-    manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope) if CARD_CLAIM is not None else store)
+    manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope, primary) if CARD_CLAIM is not None else store)
     done, refused, gave_up, failed, raised = [], [], [], False, None
     # Each store gets its pass: a stuck card in one never holds back the other's.
     for drive in ("default", "claude-local"):
@@ -3082,7 +3087,7 @@ def _hitl_control_body(hitl_out) -> str:
         return _card_click_sentence(out[8:]) or f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
         why = out[9:]
-        if why.startswith("You already chose "):
+        if why.startswith(("You already chose ", "Still checking your words.", "The card changed after you wrote.")):
             return why
         return (_card_click_sentence(why)
                 or f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). "
@@ -5059,7 +5064,8 @@ def _retry_pending_acks(inflight: "set[str]") -> None:
     the set is empty-because-unknown, so post instead and let the gateway's
     'not leased' 404 retire the lease it actually closed."""
     done = _retry_claimed_acks()
-    acks, leases = _load_pending_acks(), _load_pending_leases()
+    with _PENDING_ACK_MUTEX:        # both of one moment: an ack retired in between would be posted without its lease
+        acks, leases = _load_pending_acks(), _load_pending_leases()
     if task_attempts.UNKNOWN in (acks, leases):
         return                                  # an unreadable index is neither retried nor retired
     for tid, durable in sorted(acks.items()):
@@ -5115,17 +5121,37 @@ def _connection_dropped(e: BaseException) -> bool:
 # pending-ack retry both post acks, and one never posts a task the other holds.
 _ACKS_POSTING: "set[str]" = set()
 _ACKS_POSTING_LOCK = threading.Lock()
+# The lease each task's last accepted ack named: a poster with an older list skips it (with lifecycle v2 its claim decides).
+# It rests on a lease that is fresh on every serve: the same one served twice would get no second ack.
+_ACKS_LANDED: "dict[str, str]" = {}
+_ACKS_LANDED_MAX = 512
 
 
-def _post_task_ack(tid: str, *args, **kwargs) -> bool:
-    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+def _post_task_ack(tid: str, durable: bool = False, lease_id: "str | None" = None, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False) or this very
+    serve's ack was accepted already (True). A serve without a lease can't be told from the next one."""
     with _ACKS_POSTING_LOCK:
         if tid in _ACKS_POSTING:
+            if kwargs.get("fates") is not None:
+                kwargs["fates"][_broker_tid(tid)] = "posting"
             return False
-        _ACKS_POSTING.add(tid)
+        landed = _ATTEMPTS is None and bool(lease_id) and _ACKS_LANDED.get(tid) == lease_id
+        if not landed:
+            _ACKS_POSTING.add(tid)
+    if landed:
+        _forget_pending_ack(tid, lease_id)
+        return True
+    posted = False
     try:
-        return _post_one_ack(tid, *args, **kwargs)
+        posted = _post_one_ack(tid, durable, lease_id, **kwargs)
+        return posted
     finally:
+        if posted and lease_id and _ATTEMPTS is None:
+            with _ACKS_POSTING_LOCK:
+                _ACKS_LANDED.pop(tid, None)
+                _ACKS_LANDED[tid] = lease_id
+                if len(_ACKS_LANDED) > _ACKS_LANDED_MAX:
+                    _ACKS_LANDED.pop(next(iter(_ACKS_LANDED)))
         with _ACKS_POSTING_LOCK:
             _ACKS_POSTING.discard(tid)
 
@@ -7103,9 +7129,12 @@ def _holder_of(tid: str, text: str) -> str:
     held, _blind = _delivery_recipient(tid)
     if held:
         return held
+    if any((_STATE.parent / "deliveries" / _CORE_RECIPIENT / f"{tid}{state}").exists() for state in _DELIVERY_SUFFIXES):
+        return ""
     headers = local_task_protocol.parse_task_headers_by_layout(text).headers
     if headers.get("requested_worker"):
-        return _one_line(headers["requested_worker"]).strip()
+        named = _one_line(headers["requested_worker"]).strip()
+        return "" if named == _CORE_RECIPIENT else named
     try:
         bound = json.loads((_STATE / "bindings.json").read_text(encoding="utf-8"))["bindings"].get(headers.get("channel_id"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -10191,8 +10220,10 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 def _settle_round(fates: dict) -> None:
     """Every served task ends the round acked, obsolete, deferred to the ledger retry, staged, consumed or
-    dropped with a reason."""
+    dropped with a reason, or with its ack in another thread's hands."""
     for key, fate in fates.items():
+        if fate == "posting":
+            _log(f"served {key}: its ack is being posted by the pending-ack retry")
         if fate is None:
             _log(f"served {key} was not acked, staged, consumed or dropped this round "
                  "— the broker re-serves it when its lease expires")
@@ -14238,6 +14269,8 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
+                # Who is in the chat was read some minutes ago: once more, right before a name is shown.
+                owner_alone = owner_alone and _owner_dm_send_hold(room) is None
                 out_body += f"\n{_attachment_note(fp, reason, owner_alone, task_text)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:

@@ -284,11 +284,24 @@ class RedirectedResultAttachments(unittest.TestCase):
                 self._task(f"task-name-{n}", room=room)
                 with patch.dict(self.mod._ROUTING, {"owner_dm": owner_dm}), \
                         patch.object(self.mod, "_guarded_result_body", lambda _t, text, **_k: (text, None)), \
+                        patch.object(self.mod, "_owner_dm_send_hold", lambda _room: None), \
                         patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
                     self._answer(f"task-name-{n}", f"{body} [file: {fpath}]\n")
                 said = self._one_post()["body"]
                 self.assertTrue(said.endswith(want), said)
                 self.assertEqual(name in said, want is not NOT_ATTACHED)
+
+    def test_somebody_joined_since_the_chat_was_last_read_no_name_is_shown(self):
+        fpath = self._file()
+        self._task("task-joined", room="!dm:server")
+        asked = []
+        with patch.dict(self.mod._ROUTING, {"owner_dm": "!dm:server"}), \
+                patch.object(self.mod, "_guarded_result_body", lambda _t, text, **_k: (text, None)), \
+                patch.object(self.mod, "_owner_dm_send_hold", lambda room: asked.append(room) or "has members besides the agent and its owner"), \
+                patch.object(self.mod, "_upload_attachment", return_value=(False, "HTTP 413")):
+            self._answer("task-joined", f"the report [file: {fpath}]\n")
+        said = self._one_post()["body"]
+        self.assertEqual((asked, NOT_ATTACHED in said, os.path.basename(fpath) in said), (["!dm:server"], True, False))
 
     def test_a_signal_file_that_is_refused_under_a_redirect_names_no_local_path(self):
         fpath = self._file()
