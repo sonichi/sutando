@@ -156,6 +156,11 @@ board grouped by the status column if there is one.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
+- **Check that the watch started.** What `onChange` returns is its stop function, and it carries
+  a `ready` promise: it resolves on the first snapshot and rejects when the watch is refused, for
+  example at the limit of 60 watches started a minute. A refused watch never calls your function,
+  so without this check the page just stays empty. Show the reason, and wait before starting the
+  watch again: `const stop = db.onChange(id, render); stop.ready.catch((e) => show('error', e.message));`
 - **`show(kind, text)`** in these examples is the page's own helper for its one message of that
   kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
