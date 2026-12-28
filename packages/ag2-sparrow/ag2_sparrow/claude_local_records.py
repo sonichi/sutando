@@ -21,6 +21,7 @@ from pathlib import Path
 
 SUPERVISOR_NAME = "claude-local-supervisor.json"
 PLUGIN_NAME = "claude-local-plugin.json"
+ANSWERED_NAME = "claude-local-answered.json"
 PROGRESS_LOCK = "progress.lock"
 CLAIMS_LOCK = "claims.lock"
 SUPERVISOR_SCHEMA = 1
@@ -205,6 +206,25 @@ def write_progress(root, mutate) -> dict:
         raise
     except Exception as e:
         raise RecordError("%s: %s: %s" % (progress_lock_path(root), type(e).__name__, getattr(e, "strerror", None) or e))
+
+
+# ── the last answer: when the session itself last answered a task ──────────
+
+def note_answered(root) -> None:
+    """The session answered a task now. Advisory: one that cannot be kept never stops the answer."""
+    try:
+        write_durable(state_dir(root) / ANSWERED_NAME, json.dumps({"at": time.time()}).encode("utf-8"))
+    except (RecordError, OSError):
+        pass
+
+
+def answered_at(root) -> float:
+    """When the session last answered a task, as epoch seconds; 0.0 when that is not known."""
+    try:
+        at = json.loads((state_dir(root) / ANSWERED_NAME).read_text(encoding="utf-8")).get("at")
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+    return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
 
 
 # ── the progress alarm: the CLI's word that the record could not be written ───

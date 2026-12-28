@@ -561,10 +561,10 @@ class Connector:
             return
         # Only a turn says it: before the first one of this process, what was told last stands.
         if self.stop_report.reason() == stop_report.SIGNED_OUT if self.refused is None else self.refused:
-            self.stop_report.tell(stop_report.SIGNED_OUT)
+            self.stop_report.stand(stop_report.SIGNED_OUT)
             return
         limited, resets_at = self.quota.standing()
-        self.stop_report.tell(stop_report.USAGE_LIMIT if limited else None, resets_at)
+        self.stop_report.stand(stop_report.USAGE_LIMIT if limited else None, resets_at)
 
     def limit_first(self, sent, result_file) -> str:
         """Out of quota, the owner's ask for a card is answered by the limit's card, with the account in use."""
@@ -851,8 +851,9 @@ class Connector:
         if owner_turn and limited and self.host is not None:
             self.host.close()     # the owner may switch account for the limit: the next turn starts agy again
         quota = self.quota_hit(text, detail, task_id, task_text) if limited else (self.quota.cleared() if status == "completed" else "")
-        if status == "completed" or agy_account.signed_out_error(status, detail):
-            self.refused = status != "completed"
+        self.stop_report.turn_ended(status == "completed")
+        if status == "completed" or limited or agy_account.signed_out_error(status, detail):
+            self.refused = status != "completed" and not limited      # a quota answer came through a sign-in
         unsaid = "" if asked else quoted(self.models.unsaid()).strip()
         body = self.answer_body(headers, status, text, detail, turn) + (unsaid and unsaid + "\n")
         if owner_turn and switched and not body.startswith("[no-send]"):

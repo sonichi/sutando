@@ -18,12 +18,12 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_antigravity_account_card as agy_t  # noqa: E402
-import test_claude_code_quota_card as claude_t  # noqa: E402
-import test_claude_local_profile as bridge_t  # noqa: E402
-import test_codex_connector as codex_t  # noqa: E402
-from ag2_sparrow import stop_report  # noqa: E402
-from ag2_sparrow.adapters.claude_code import launcher, quota_card  # noqa: E402
+import test_antigravity_account_card as agy_t
+import test_claude_code_quota_card as claude_t
+import test_claude_local_profile as bridge_t
+import test_codex_connector as codex_t
+from ag2_sparrow import claude_local_records, health_command, stop_report
+from ag2_sparrow.adapters.claude_code import inbox, launcher, session_stop
 
 NOW = 1_790_000_000.0
 
@@ -72,6 +72,38 @@ class Record(unittest.TestCase):
             self.assertIsNone(self.row(), text)
         path.write_text(json.dumps({"reason": "quota-limit", "at": self.at[0], "since": "x", "resets_at": "3pm"}))
         self.assertEqual((self.row()["since"], "resets_at" in self.row()), (None, False))
+
+    def test_healthy_takes_evidence_newer_than_every_sign_and_than_this_process(self):
+        self.report.stand()
+        self.assertIsNone(self.row(), "no trouble seen is not evidence")
+        self.report.worked(NOW - 1)
+        self.report.stand()
+        self.assertIsNone(self.row(), "an answer from before this process")
+        self.report.worked()
+        self.report.stand()
+        self.assertEqual(self.row()["condition"], "healthy")
+        self.at[0] += 5
+        self.report.doubt()
+        self.report.stand()
+        self.assertIsNone(self.row())
+        self.assertIsNone(self.report.reason())
+
+    def test_a_stop_that_goes_out_of_sight_and_comes_back_is_the_same_stop(self):
+        self.report.stand("quota-limit", NOW + 3600)
+        self.at[0] += 60
+        self.report.stand()
+        self.assertIsNone(self.row())
+        self.at[0] += 60
+        again = self.new()
+        self.assertIsNone(again.reason(), "no longer told")
+        again.stand("quota-limit", NOW + 3600)
+        self.assertEqual((self.row()["since"], again.reason()), (NOW, "quota-limit"))
+
+    def test_the_reset_time_is_part_of_the_one_contract_for_a_row(self):
+        row = {"alive": True, "motion": "idle", "condition": "abnormal", "reason": "quota-limit", "since": 1.0}
+        self.assertEqual(health_command.validate(dict(row, resets_at=9.0)), (dict(row, resets_at=9.0), None))
+        for other in (None, "3pm", True):
+            self.assertEqual(health_command.validate(dict(row, resets_at=other)), (row, None))
 
     def test_an_unchanged_record_is_written_again_only_now_and_then(self):
         with mock.patch.object(os, "replace", wraps=os.replace) as wrote:
@@ -142,87 +174,117 @@ class Codex(codex_t.CardWorld, unittest.TestCase):
         env.start()
         (self.work / "state").mkdir(parents=True, exist_ok=True)
         self.c = codex_t.AccountCardTest.connector(self)
-        self.answer = {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}
-        self.c.rpc.request = lambda method, params=None, timeout=0: self.said()
+        self.asked = []
+        self.c.rpc.request = lambda method, params=None, timeout=0: self.asked.append(method) or {}
         self.addCleanup(mock.patch.stopall)
-        mock.patch.object(self.c, "_login_stamp", return_value=[1, 2, 3]).start()
+        self.stamp = mock.patch.object(self.c, "_login_stamp", return_value=[1, 2, 3]).start()
 
-    def said(self):
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-    def told(self):
-        self.c.stop_report._next = 0.0
-        self.c.report_stop()
+    def told(self, c=None):
+        """(condition, reason, reset time) as the bridge would send it, or None for no row."""
+        c = c or self.c
+        c.stop_report._next = 0.0
+        c.report_stop()
         row = stop_report.row(self.bridge)
-        return row["reason"], row.get("resets_at")
+        return row and (row["condition"], row["reason"], row.get("resets_at"))
+
+    def test_nothing_is_told_until_a_turn_says_it_and_the_server_is_never_asked(self):
+        for stamp in ([1, 2, 3], None):
+            self.stamp.return_value = stamp
+            self.assertIsNone(self.told())
+        self.c.stop_report.worked()
+        self.assertEqual(self.told(), ("healthy", None, None))
+        self.assertEqual(self.asked, [], "a request here holds up the next task")
 
     def test_a_limit_with_its_reset_time_then_an_answered_turn(self):
-        self.assertEqual(self.told(), (None, None))
         self.c.rate_limits = self.SNAPSHOT
         self.c.quota_hit()
-        self.assertEqual(self.told(), ("quota-limit", 4_000_000_000))
+        self.assertEqual(self.told(), ("abnormal", "quota-limit", 4_000_000_000))
         self.c.quota.cleared()
-        self.assertEqual(self.told(), (None, None))
+        self.assertIsNone(self.told(), "gone, and nothing answered yet")
+        self.c.stop_report.worked()
+        self.assertEqual(self.told(), ("healthy", None, None))
 
     def test_a_limit_ends_at_its_reset_and_one_without_a_time_only_with_an_answer(self):
         self.c.rate_limits = {"primary": {"usedPercent": 100, "resetsAt": time.time() + 100}}
         self.c.quota_hit()
+        self.c.stop_report.doubt()
         with mock.patch.object(self.c.quota, "now", lambda: time.time() + 101):
-            self.assertEqual(self.told(), (None, None))
+            self.assertEqual(self.told(), ("healthy", None, None))
+            self.c.stop_report.doubt(time.time() + 101)
+            self.assertIsNone(self.told(), "a turn that failed after the reset is newer than it")
         self.c.quota.cleared()
         self.c.rate_limits = {}
         self.c.quota_hit({"message": "usage limit"})
         with mock.patch.object(self.c.quota, "now", lambda: time.time() + 86400):
-            self.assertEqual(self.told(), ("quota-limit", None), "not over because time went by")
+            self.assertEqual(self.told(), ("abnormal", "quota-limit", None), "not over because time went by")
+
+    def test_a_refusal_after_the_reset_is_a_new_limit_with_no_dm_known(self):
+        self.c.rate_limits = {"primary": {"usedPercent": 100, "resetsAt": time.time() + 100}}
+        with mock.patch.object(self.c.quota, "room", return_value=""):
+            self.c.quota_hit()
+            with mock.patch.object(self.c.quota, "now", lambda: time.time() + 200):
+                self.c.rate_limits = {"rateLimitReachedType": "workspace_member_credits_depleted"}
+                self.c.quota_hit()
+                self.assertEqual(self.told(), ("abnormal", "out-of-credits", None))
 
     def test_spent_credits_are_named_unless_a_window_that_resets_is_what_refuses(self):
         self.c.rate_limits = {"rateLimitReachedType": "workspace_member_credits_depleted"}
         self.c.quota_hit()
-        self.assertEqual(self.told(), ("out-of-credits", None))
-        self.c.rate_limits = dict(self.c.rate_limits, **self.SNAPSHOT)
+        self.assertEqual(self.told(), ("abnormal", "out-of-credits", None))
+        self.c.rate_limits = {}
+        self.assertEqual(self.told(), ("abnormal", "out-of-credits", None), "usage unread since a restart")
+        self.c.rate_limits = dict({"rateLimitReachedType": "workspace_member_credits_depleted"}, **self.SNAPSHOT)
         self.c.quota_hit()
-        self.assertEqual(self.told(), ("quota-limit", 4_000_000_000))
+        self.assertEqual(self.told(), ("abnormal", "quota-limit", 4_000_000_000))
         self.assertFalse(codex_t.cc.credits_out({"rateLimitReachedType": "rate_limit_reached"}))
 
     def test_a_refused_login_until_the_login_file_changes(self):
         self.c.turn_login = [1, 2, 3]
         self.c.note_login_refused(True)
-        self.assertEqual(self.told(), ("needs-login", None))
-        with mock.patch.object(self.c, "_login_stamp", return_value=[1, 2, 4]):
-            self.assertEqual(self.told(), (None, None), "signed in again")
+        self.assertEqual(self.told(), ("abnormal", "needs-login", None))
+        self.stamp.return_value = [1, 2, 4]
+        self.assertIsNone(self.told(), "signed in again, and nothing answered yet")
 
-    def test_with_no_login_file_the_server_is_asked(self):
-        with mock.patch.object(self.c, "_login_stamp", return_value=None):
-            self.assertEqual(self.told(), (None, None), "a login kept elsewhere")
-            self.answer = {"account": None, "requiresOpenaiAuth": False}
-            self.assertEqual(self.told(), (None, None), "none is needed")
-            self.answer = {"account": None, "requiresOpenaiAuth": True}
-            self.assertEqual(self.told(), ("needs-login", None))
-            self.answer = RuntimeError("timed out")
-            self.assertEqual(self.told(), ("needs-login", None), "unread: what was told stands")
+    def test_a_refused_login_that_is_in_no_file_across_a_restart(self):
+        self.stamp.return_value = None
+        self.c.refused = True
+        self.assertEqual(self.told(), ("abnormal", "needs-login", None))
+        again = codex_t.AccountCardTest.connector(self)
+        with mock.patch.object(again, "_login_stamp", return_value=None):
+            self.assertEqual(self.told(again), ("abnormal", "needs-login", None))
+        with mock.patch.object(again, "_login_stamp", return_value=[9, 9, 9]):
+            self.assertIsNone(self.told(again), "a login file written since is another login")
 
-    def test_the_serving_loop_reports(self):
-        (self.home / "stub-limits").write_text("out")
-        self.serve("task-1", "hello")
-        self.assertEqual(stop_report.load(self.bridge).get("reason"), "quota-limit")
+    def test_the_serving_loop_reports_each_way_a_turn_ends(self):
+        """Each turn is served by a connector started for it, so the reasons also survive a restart."""
+        def served(task, text="hello"):
+            self.serve(task, text)
+            rec = stop_report.load(self.bridge)
+            return rec.get("reason") if rec.get("at") else "no row"
+        self.assertIsNone(served("task-1"), "answered")
+        self.assertEqual(served("task-2", "[[fail]] hi"), "no row", "none of the three, and not known to work")
+        self.assertEqual(served("task-3", "[[limit-bare]] hi"), "quota-limit")
+        self.assertIsNone(served("task-4"), "answered again")
+        (self.home / "stub-locked").write_text("1")
+        self.assertEqual(served("task-5"), "needs-login", "every turn refused")
+        os.unlink(self.home / "stub-locked")
+        self.assertEqual(served("task-6", "[[limit-bare]] hi"), "quota-limit", "a limit is told to a login that works")
 
 
 class Antigravity(agy_t.AccountCardTest):
     def told(self):
         self.connector.stop_report._next = 0.0
         self.connector.report_stop()
-        return stop_report.load(self.connector.args.bridge_state)["reason"]
+        row = stop_report.row(self.connector.args.bridge_state)
+        return row and (row["condition"], row["reason"])
 
     def test_a_quota_error_until_a_turn_is_answered(self):
         self.dm("task-s1", "STUB:QUOTA hi")
         self.serve()
-        self.assertIsNone(stop_report.load(self.connector.args.bridge_state)["reason"], "the serving loop reports")
-        self.assertEqual(self.told(), "quota-limit")
+        self.assertEqual(self.told(), ("abnormal", "quota-limit"))
         self.dm("task-s2", "hello")
         self.serve()
-        self.assertIsNone(self.told())
+        self.assertEqual(self.told(), ("healthy", None))
 
     def test_signed_out_across_a_restart_until_a_turn_is_answered(self):
         signed_in = self.w.home / "signed-in"
@@ -230,78 +292,225 @@ class Antigravity(agy_t.AccountCardTest):
         signed_in.unlink()
         self.dm("task-s1", "STUB:TEXT hi")
         self.serve()
-        self.assertEqual(self.told(), "needs-login")
+        self.assertEqual(self.told(), ("abnormal", "needs-login"))
         self.connector.refused = None
-        self.assertEqual(self.told(), "needs-login", "a restart knows no better until a turn runs")
+        self.assertEqual(self.told(), ("abnormal", "needs-login"), "a restart knows no better until a turn runs")
         signed_in.write_bytes(kept)
         self.dm("task-s2", "hello")
         self.serve()
-        self.assertIsNone(self.told())
+        self.assertEqual(self.told(), ("healthy", None))
+
+    def test_a_quota_error_after_signing_in_again_is_the_limit(self):
+        self.dm("task-s0", "hello")
+        self.serve()
+        self.connector.refused = True
+        self.assertEqual(self.told(), ("abnormal", "needs-login"))
+        self.dm("task-s1", "STUB:QUOTA hi")
+        self.serve()
+        self.assertEqual(self.told(), ("abnormal", "quota-limit"))
+
+
+RULE = "\u2500" * 60 + "\n"
+BOX = RULE + "\u276f \n" + RULE + "  ? for shortcuts\n"
+LA = " (America/Los_Angeles)"
+
+
+def limit(when, menu=True, what="usage"):
+    line = "  \u23bf  You've hit your %s limit \u00b7 resets %s%s\n" % (what, when, LA)
+    return line + (claude_t.MENU if menu else "\n" + BOX)
+
+
+def after(line):
+    """The prompt box under `line`, the last thing said."""
+    return "\u276f hello\n" + line + "\n\n" + BOX
 
 
 class Claude(claude_t.NoticeBase):
     WHEN = 1_790_000_000.0      # Sep 21 2026, 7:13 AM in Los Angeles
     THREE_PM = 1_790_028_000.0
+    HEALTHY = ("healthy", None, None)
 
-    def test_a_limit_and_its_reset_time_from_the_pane_until_the_banner_is_long_gone(self):
-        self.at[0] = self.WHEN
-        self.tick(claude_t.LIMITED)
-        self.assertEqual(quota_card.standing(self.root, self.at[0]), ("quota-limit", self.THREE_PM))
-        self.tick(claude_t.QUIET, 10)
-        self.assertEqual(quota_card.standing(self.root, self.at[0])[0], "quota-limit", "scrolled is not over")
-        self.tick(claude_t.QUIET, quota_card.CLEAR_S)
-        self.assertEqual(quota_card.standing(self.root, self.at[0]), (None, None))
+    def setUp(self):
+        super().setUp()
+        self.at[0], self.session, self.stuck = self.WHEN, "one", False
+        self.start()
 
-    def test_a_limit_is_over_at_its_reset_and_credits_have_none(self):
-        self.at[0] = self.WHEN
-        self.tick(claude_t.LIMITED)
-        self.assertEqual(quota_card.standing(self.root, self.THREE_PM), (None, None))
-        quota_card.save(self.root, {})
-        self.tick(claude_t.CREDITS)
-        self.assertEqual(quota_card.standing(self.root, self.at[0]), ("out-of-credits", None))
+    def start(self):
+        """A supervisor starting (again) on the same folders."""
+        self.report = stop_report.StopReport(self.bridge, now=lambda: self.at[0])
+
+    def look(self, pane, at=None):
+        """(condition, reason, reset time) told for this pane at `at` (30 s later), None for no row."""
+        self.at[0] = self.at[0] + 30 if at is None else at
+        session_stop.look(self.root, self.report, pane, self.at[0], self.session, self.stuck)
+        row = stop_report.row(self.bridge, self.at[0])
+        return row and (row["condition"], row["reason"], row.get("resets_at"))
+
+    def answer(self):
+        with mock.patch.object(claude_local_records.time, "time", lambda: self.at[0] + 1):
+            claude_local_records.note_answered(self.root)
+
+    def limited(self, until=None):
+        return ("abnormal", "quota-limit", self.THREE_PM if until is None else until)
+
+    def test_healthy_only_after_the_session_answered_a_task(self):
+        self.assertIsNone(self.look(BOX))
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+        self.start()
+        self.assertIsNone(self.look(BOX), "the supervisor started again")
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+        self.session = "two"
+        self.assertIsNone(self.look(BOX), "a new session answered nothing yet")
+        self.stuck = True
+        self.answer()
+        self.assertIsNone(self.look(BOX), "a dialog or a stall")
+
+    def test_a_later_limit_after_the_first_ones_reset_is_a_stop_with_its_own_time(self):
+        self.assertEqual(self.look(limit("3pm")), self.limited())
+        sep25 = session_stop.reset_at("resets Sep 25, 9am" + LA, self.WHEN)
+        weekly = limit("Sep 25, 9am", what="weekly")
+        self.assertEqual(self.look(weekly, self.THREE_PM + 5), self.limited(sep25))
+        self.assertEqual(self.look(weekly, self.THREE_PM + 3600), self.limited(sep25))
+
+    def test_the_menu_left_open_past_the_reset_is_still_the_stop(self):
+        self.assertEqual(self.look(limit("3pm")), self.limited())
+        for late in (60, 3660):
+            told = self.look(limit("3pm"), self.THREE_PM + late)
+            self.assertEqual(told, ("abnormal", "quota-limit", None), "a time gone by is not told")
+        self.assertIsNone(self.look(limit("3pm", menu=False)), "closed after the reset: not known to work")
+        self.answer()
+        self.assertEqual(self.look(limit("3pm", menu=False)), self.HEALTHY)
+
+    def test_a_closed_menu_stays_the_stop_until_the_reset_or_an_answer(self):
+        self.assertEqual(self.look(limit("3pm")), self.limited())
+        for pane in (limit("3pm", menu=False), BOX):
+            self.assertEqual(self.look(pane, self.at[0] + 900), self.limited())
+        self.start()
+        self.assertEqual(self.look(BOX), self.limited(), "across a restart")
+        self.assertEqual(self.look(limit("3pm", menu=False), self.THREE_PM + 1), self.HEALTHY)
+
+    def test_a_new_session_says_nothing_until_it_shows_the_limit_itself(self):
+        self.look(limit("3pm"))
+        first = stop_report.load(self.bridge)["since"]
+        self.session = "two"
+        self.assertIsNone(self.look(BOX), "not healthy, and the account may be another")
+        self.assertEqual(self.look(limit("3pm")), self.limited())
+        self.assertEqual(stop_report.load(self.bridge)["since"], first, "the same stop, told once")
+
+    def test_only_an_answer_the_session_gave_is_evidence(self):
+        for outcome, known in (("parked", False), ("staged", True)):
+            lc = types.SimpleNamespace(stage_result=lambda *a, said=outcome: said,
+                                       claims=types.SimpleNamespace(load=lambda task_id: None))
+            with mock.patch.object(inbox, "_lifecycle", return_value=lc), \
+                    mock.patch.object(inbox, "marked", lambda root, task_id, body, **kw: body):
+                try:
+                    inbox.stage(self.root, "task-1", "turn-1", b"hello")
+                except inbox.Refused:
+                    pass
+            self.assertEqual(claude_local_records.answered_at(self.root) > 0, known, outcome)
+
+    def test_an_answer_ends_a_closed_limit_before_its_reset(self):
+        self.look(limit("3pm"))
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+
+    def test_a_reset_proves_nothing_when_something_else_turned_up_meanwhile(self):
+        self.look(limit("3pm"))
+        self.assertEqual(self.look(after("  \u23bf  API Error: 500 internal")), self.limited())
+        self.assertIsNone(self.look(BOX, self.THREE_PM + 1))
+
+    def test_a_banner_without_a_menu_tells_nothing(self):
+        self.look(BOX)
+        self.answer()
+        self.assertEqual(self.look(BOX), self.HEALTHY)
+        self.assertIsNone(self.look(limit("3pm", menu=False)))
+        self.assertIsNone(self.look(limit("3pm", menu=False)))
+        self.answer()
+        self.assertEqual(self.look(limit("3pm", menu=False)), self.HEALTHY, "answered under it")
+
+    def test_words_in_a_reply_or_a_tools_output_are_no_stop(self):
+        for line in ("\u23fa It failed because the\n  session expired before the retry ran.",
+                     "\u23fa This happens:\n  authentication failed when the key is old.",
+                     "  \u23bf  Authentication required", "\u23fa The API said\n  insufficient credits for this key.",
+                     "\u23fa Run it once more, then\n  please run /login",
+                     "  \u23bf  Please run /login\n\n\u23fa That tool wants a sign-in.",
+                     "  \u23bf  Not logged in \u00b7 Please run /login\n\n\u273b Thinking\u2026 (esc to interrupt)"):
+            self.assertIsNone(session_stop.firm(after(line)), line)
+            self.answer()
+            self.assertIsNone(self.look(after(line)), line)
+            self.look(BOX)
+        for line in ("\u23fa You're out of credits there.", "\u23fa Please run /login", "\u23fa All done."):
+            self.assertIsNone(session_stop.firm(after(line)), line)
+
+    def test_claude_codes_own_lines_are_the_stop(self):
+        for line, why in (("  \u23bf  Login expired \u00b7 Please run /login", "needs-login"),
+                          ("  \u23bf  Invalid API key \u00b7 Please run\n     /login", "needs-login"),
+                          ("  \u23bf  Please run /login \u00b7 API Error: 401\n\u273b Worked for 0s", "needs-login"),
+                          ("\u23fa Not logged in \u00b7 Please run /login", "needs-login"),
+                          ("  \u23bf  Credit balance is too low", "out-of-credits"),
+                          ("  \u23bf  You're out of credits. Add more to keep going.", "out-of-credits")):
+            self.assertEqual(session_stop.firm(after(line)), why, line)
+        self.assertEqual(session_stop.firm("  \u23bf  Login expired \u00b7 Please run /login\n"), "needs-login", "no box")
+        screen = "  Login\n\n  Select login method:\n\n  \u276f 1. Claude account\n    2. Console account\n"
+        self.assertEqual(session_stop.firm(screen), "needs-login")
+        self.assertIsNone(session_stop.firm(screen + "\n  Login successful\n\n" + BOX))
+
+    def test_signing_in_again_ends_it_and_an_answer_makes_it_healthy(self):
+        out = "  \u23bf  Login expired \u00b7 Please run /login"
+        self.assertEqual(self.look(after(out)), ("abnormal", "needs-login", None))
+        back = after(out + "\n\n\u276f /login\n  \u23bf  Login successful")
+        self.assertIsNone(self.look(back))
+        self.assertIsNone(self.look(back, self.at[0] + 3600))
+        self.answer()
+        self.assertEqual(self.look(back), self.HEALTHY)
 
     def test_the_reset_words_as_a_moment(self):
-        la, day = " (America/Los_Angeles)", 86400
-        for said, at in (("resets 3pm" + la, self.THREE_PM), ("resets 3:05pm" + la, self.THREE_PM + 300),
-                         ("resets 7am" + la, self.THREE_PM + day - 8 * 3600), ("resets Sep 23, 3pm" + la, self.THREE_PM + 2 * day),
-                         ("resets 23 Sep, 3pm" + la, self.THREE_PM + 2 * day), ("resets Jan 2, 2pm" + la, self.THREE_PM + 103 * day),
-                         ("resets 3pm (Mars/Base)", None), ("resets 45pm" + la, None), ("resets Foo 3, 3pm" + la, None), ("", None)):
-            self.assertEqual(quota_card.reset_at(said, self.WHEN), at, said)
-        self.assertGreater(quota_card.reset_at("resets 3pm", self.WHEN), self.WHEN, "no zone: this computer's")
+        day = 86400
+        for said, at in (("resets 3pm" + LA, self.THREE_PM), ("resets 3:05pm" + LA, self.THREE_PM + 300),
+                         ("resets 7am" + LA, self.THREE_PM + day - 8 * 3600), ("resets Sep 23, 3pm" + LA, self.THREE_PM + 2 * day),
+                         ("resets 23 Sep, 3pm" + LA, self.THREE_PM + 2 * day), ("resets Jan 2, 2pm" + LA, self.THREE_PM + 103 * day),
+                         ("resets 3pm (Mars/Base)", None), ("resets 45pm" + LA, None), ("resets Foo 3, 3pm" + LA, None), ("", None)):
+            self.assertEqual(session_stop.reset_at(said, self.WHEN), at, said)
+        self.assertGreater(session_stop.reset_at("resets 3pm", self.WHEN), self.WHEN, "no zone: this computer's")
 
-    def test_signed_out_is_the_line_it_sits_at_not_old_scrollback(self):
-        line = "  ⎿  Invalid API key · Please run /login\n"
-        self.assertTrue(quota_card.signed_out(line + claude_t.QUIET))
-        self.assertFalse(quota_card.signed_out(line + "answered\n" * quota_card.TAIL_LINES + claude_t.QUIET))
-        self.assertFalse(quota_card.signed_out(claude_t.LIMITED))
+    def test_the_supervisors_tick_reports_the_pane_and_a_failure_never_stops_it(self):
+        logs, pane = [], [BOX]
+        lc = types.SimpleNamespace(
+            root=self.root, cfg=self.cfg, config_dir=self.root, clock=lambda: self.at[0], log=logs.append, observation={},
+            tm=types.SimpleNamespace(capture=lambda pane_id: pane[0]), account_switches=lambda: None,
+            attach_command=lambda: "", quota=lambda text, session: None, stop_report=self.report)
+        lc.report_stop = lambda *a: launcher.Launcher.report_stop(lc, *a)
 
-    def test_the_supervisor_tells_it_and_a_failure_never_stops_it(self):
-        logs = []
-        lc = types.SimpleNamespace(root=self.root, clock=lambda: self.at[0], log=logs.append,
-                                   stop_report=stop_report.StopReport(self.bridge, now=lambda: self.at[0]))
-
-        def told(pane):
+        def tick(text):
+            pane[0] = text
             self.at[0] += stop_report.CHECK_S
-            launcher.Launcher.report_stop(lc, pane)
-            return stop_report.row(self.bridge, self.at[0])["reason"]
-        self.at[0] = self.WHEN
-        self.assertIsNone(told(claude_t.QUIET))
-        self.assertEqual(told("Please run /login\n"), "needs-login")
-        self.tick(claude_t.LIMITED)
-        self.assertEqual(told(claude_t.LIMITED), "quota-limit")
-        self.assertEqual(stop_report.row(self.bridge, self.at[0])["resets_at"], self.THREE_PM)
-        with mock.patch.object(quota_card, "standing", side_effect=RuntimeError("broken")):
-            told(claude_t.QUIET)
-        self.assertEqual(logs, ["stop not reported (RuntimeError: broken)"])
-
-    def test_the_ticks_observation_reports_the_pane(self):
-        self.assertIn("nonce\") or \"\"))\n        self.report_stop(text)", Path(launcher.__file__).read_text())
+            launcher.Launcher.observe(lc, {"generation": {"pane_id": "%1", "nonce": "one"}, "stall": lc.observation.get("stall")})
+            row = stop_report.row(self.bridge, self.at[0])
+            return row and (row["condition"], row["reason"], row.get("resets_at"))
+        self.assertIsNone(tick(BOX))
+        self.answer()
+        self.assertEqual(tick(BOX), self.HEALTHY)
+        with mock.patch.object(launcher.trust, "dialog", return_value="trust"):
+            self.assertIsNone(tick(BOX))
+        quoted = after("  \u23bf  Login expired \u00b7 Please run /login")
+        (Path(self.root) / "tasks").mkdir(exist_ok=True)
+        (Path(self.root) / "tasks" / "task-q.txt").write_text("task: what does Login expired \u00b7 Please run /login mean?\n")
+        self.assertIsNone(tick(quoted), "a task's own words")
+        (Path(self.root) / "tasks" / "task-q.txt").unlink()
+        self.assertEqual(tick(quoted), ("abnormal", "needs-login", None))
+        self.assertEqual(tick(limit("3pm")), self.limited())
+        with mock.patch.object(session_stop, "look", side_effect=RuntimeError("broken")):
+            tick(BOX)
+        self.assertIn("stop not reported (RuntimeError: broken)", logs)
 
 
 # The bases' own tests run in their own modules.
 for _cls, _base in ((Antigravity, agy_t.AccountCardTest), (Heartbeat, bridge_t.Bridge), (Codex, codex_t.CardWorld)):
     for _name in [n for n in dir(_base) if n.startswith("test_")]:
         setattr(_cls, _name, None)
+del _cls, _base
 
 
 class NoWordsLeave(unittest.TestCase):

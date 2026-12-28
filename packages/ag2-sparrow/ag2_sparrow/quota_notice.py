@@ -326,6 +326,9 @@ class QuotaNotice:
         until = rec.get("reset_at")
         if rec.get("since") and until is not None and at >= float(until) and (rec.get("told") or rec.get("qid")):
             rec = {}                     # the earlier limit reset and this is a new one: a new card
+        elif until is not None and at >= float(until):
+            # The same, with no card out yet: that card is still owed, for this refusal and its own time.
+            rec = {k: v for k, v in rec.items() if k not in ("reset", "reset_at")}
         if not rec.get("since"):
             rec = {"since": at}
         rec["last"] = at                 # the latest refusal: a limit with no reset time is dated from it

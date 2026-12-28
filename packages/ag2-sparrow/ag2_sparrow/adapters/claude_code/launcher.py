@@ -28,7 +28,7 @@ from ... import (claude_model_switch, connect_bridge as cb, connect_common as cm
                  tmux_pane_keys, tmux_probe)
 from ...file_lock import locked_file
 from ... import claude_local_accepter as accepter, claude_local_card as card, claude_local_records as records
-from . import account_remote, detector, hmac_policy, hold, inbox, quota_card, trust
+from . import account_remote, detector, hmac_policy, hold, inbox, quota_card, session_stop, trust
 from .shape import (AUTOARM_VAR, HITL_ID_PREFIX, LAUNCHER_LOCK, LOCAL, MIN_TMUX, SESSION_NAME, SOCKET_NAME,
                     SOCKET_PATH_MAX, SUPERVISOR_LOCK)
 
@@ -510,11 +510,12 @@ class Launcher:
         plugin = dict(plugin, inflight=inbox.live_inflight(self.root, plugin.get("inflight")),
                       stuck=inbox.unresolved_stuck(self.root, plugin.get("stuck")),
                       progress_unwritable=records.read_progress_alarm(self.config_dir))
+        session = str((gen or {}).get("nonce") or "")
         # A task's own words on the pane ("... hit its usage limit ...") are not a banner, and no stall.
         self.observation = detector.derive(self.observation, text, plugin, self.clock(),
                                            own=quota_card.own_ui(self.root, text))
-        self.quota(text, str((gen or {}).get("nonce") or ""))
-        self.report_stop(text)
+        self.quota(text, session)
+        self.report_stop(text, session)
         self.account_switches()
         stall = self.observation["stall"]
         if (rec.get("stall") or None) != stall:
@@ -544,15 +545,16 @@ class Launcher:
             self.log("quota: %s" % done)
         self.quota_said = done or self.quota_said
 
-    def report_stop(self, text: str) -> None:
+    def report_stop(self, text: str, session: str) -> None:
         """Why the session cannot answer now, or that it can, for the bridge's heartbeat (stop_report)."""
         if not self.stop_report.due():
             return
         try:
-            if quota_card.signed_out(quota_card.own_ui(self.root, text)):
-                self.stop_report.tell(stop_report.SIGNED_OUT)
-            else:
-                self.stop_report.tell(*quota_card.standing(self.root, self.clock()))
+            seen = self.observation
+            # Words on an idle pane are session_stop's to weigh; a dialog, a held turn or an unread record is stuck.
+            stuck = seen.get("dialog") or seen.get("stall") and (seen.get("task") or not seen.get("abnormal"))
+            session_stop.look(self.root, self.stop_report, quota_card.own_ui(self.root, text), self.clock(), session,
+                              stuck=bool(stuck))
         except Exception as e:  # noqa: BLE001 - advisory
             self.log("stop not reported (%s: %s)" % (type(e).__name__, str(e)[:120]))
 
