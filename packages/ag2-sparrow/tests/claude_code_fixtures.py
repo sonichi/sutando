@@ -237,7 +237,7 @@ LAUNCHED = ("import os, select, signal, sys; sys.path.insert(0, %r)\n"
             "        return 15 if key == 'sig' and select.select([sys.stdin], [], [], 0)[0] else None\n"
             "fd, why = cm.launch_admission(sys.argv[1], State(), wait_s=5)\n"
             "if why: print('refused', why, flush=True); sys.exit(75)\n"
-            "o = task_io.acquire_lock(sys.argv[1], %r); cm.end_admission(fd)\n"
+            "o = task_io.acquire_lock(sys.argv[1], %r, retry_s=cm.ACQUIRE_RETRY_S); cm.end_admission(fd)\n"
             "print('held', flush=True); sys.stdin.read(); task_io.release_lock(o)")
 # The real launcher entry point (hold_and_supervise), a sleep for its consumer; argv: root, a file whose
 # absence holds it between admission and the root ('' for none), a file it appends to once it acts.
