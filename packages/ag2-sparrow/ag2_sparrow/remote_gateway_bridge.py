@@ -901,7 +901,7 @@ def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
         return "", ""  # no local identity to match; never fall through to a row keyed by ""
     row = _registry_row(identity, timeout)
     owner, hint = str(row.get("owner") or ""), str(row.get("owner_dm_room") or "")
-    return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
+    return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room_candidate(hint, identity)
 
 
 def _gateway_owner(timeout: "int | None" = None) -> str:
@@ -1041,7 +1041,7 @@ def _known_review_dm(owner: str) -> str:
             and _owner_dm_is_private(_GATEWAY_OWNER_DM_HINT, owner) is True):
         _cache_review_room(owner, _GATEWAY_OWNER_DM_HINT, cached)
         return _GATEWAY_OWNER_DM_HINT
-    room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
+    room = gateway_instance.owner_room_candidate(cached.get("room_id"), _reenroll_identity())
     if (cached.get("owner") == owner and room and room not in refused and cached.get("private") is True
             and _owner_dm_is_private(room, owner) is not False):  # someone else may have joined it since
         return room  # an unmarked cache predates the membership check and may name a shared room
@@ -1066,7 +1066,7 @@ def _owner_review_dm(owner: str) -> str:
         "name": "Private result reviews",
         "topic": "Owner-only review of results withheld from shared rooms.",
     })
-    room = gateway_instance.owner_room((answer or {}).get("room_id"), _reenroll_identity())
+    room = gateway_instance.owner_room_candidate((answer or {}).get("room_id"), _reenroll_identity())
     if not room or room in refused:
         raise RuntimeError("gateway did not return a new private review room")
     _REVIEW_ROOM_CREATE_BACKOFF.pop(owner, None)
@@ -3350,7 +3350,7 @@ def _routing_record(identity: str, gateway_url: str, owner_dm: str, *,
     if not binding:
         return None
     record = {"identity": identity, "gateway": _redact_url(gateway_url), "binding": binding,
-              "owner_dm": gateway_instance.owner_room(owner_dm, identity)}
+              "owner_dm": gateway_instance.owner_room_candidate(owner_dm, identity)}
     if private and owner and record["owner_dm"]:
         record["owner"] = owner
     return {**record, "private": True} if private else record
@@ -3382,7 +3382,7 @@ def _load_routing() -> None:
     bound = isinstance(d, dict) and d.get("identity") == current[0] and bool(d.get("binding")) \
         and hmac.compare_digest(str(d["binding"]).encode("utf-8"),
                                 gateway_instance.binding_digest(current[0], URL).encode("utf-8"))
-    on_disk = gateway_instance.owner_room(d.get("owner_dm"), current[0]) if bound else ""
+    on_disk = gateway_instance.owner_room_candidate(d.get("owner_dm"), current[0]) if bound else ""
     # unchecked or since found shared: never adopted, and left unequal so the writer overwrites it
     disk = on_disk if d.get("private") is True and on_disk != _ROUTING.get("shared") else ""
     # A reading that came from disk follows the disk; one the writer has not committed yet stays.

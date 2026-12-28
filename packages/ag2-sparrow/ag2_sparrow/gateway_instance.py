@@ -169,14 +169,16 @@ def _own_server_id(value: Any, pattern: "re.Pattern[str]", identity: Any) -> str
 
 def owner_room(room: Any, identity: str) -> str:
     """`room` when it is a Matrix room id on the agent's own homeserver (see _own_server_id); room
-    ids without a server part (room version 12) are refused. The one check every writer and reader
-    of the owner DM applies, so an echoed credential never becomes a room."""
+    ids without a server part (room version 12) are refused, for a reader that cannot check who is
+    in the room; a writer, and a reader that can, uses owner_room_candidate. Either way an echoed
+    credential never becomes a room."""
     return _own_server_id(room, MATRIX_ROOM_RE, identity)
 
 
 def owner_room_candidate(room: Any, identity: str) -> str:
     """owner_room, or a whole room id with no server part (room version 12); any other length is an id that was
-    cut. It names no server, so only a caller that proves the room's members before each use may take it."""
+    cut. It names no server, so only a caller that had it from the agent's own gateway, or from a record bound to
+    that gateway or owner, and that reads the room's members before it sends there, may take it."""
     if isinstance(room, str) and SERVERLESS_ROOM_RE.fullmatch(room):
         local = room[1:]
         piece = len(local) >= ROOM_PIECE_MIN and diagnostics.holds_or_is_piece(local)
