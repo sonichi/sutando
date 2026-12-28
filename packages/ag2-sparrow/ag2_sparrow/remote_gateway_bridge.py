@@ -354,7 +354,7 @@ from .ag2space_links import room_link
 from . import account_identity, owner_notice, room_watcher, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import bridge_args, health_command, installed_package, lane_dedupe
+from . import bridge_args, health_command, installed_package, lane_dedupe, stop_report
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -6160,6 +6160,9 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
     health = (health_command.with_motion(_HEALTH_COMMAND.row(), bool(inflight))
               if _HEALTH_COMMAND else _core_health(_health_snapshot()))
     core_health = health
+    if not _HEALTH_COMMAND:
+        # A connector says itself why it cannot answer; the core's files are not about it.
+        health = health_command.with_motion(stop_report.row(_STATE, now), bool(inflight)) or health
     base = _diagnostic_health(health)
     health = _with_quota(_with_recovery(base))
     changed = health is not None and health != _last_core_health

@@ -34,6 +34,7 @@ import json
 import re
 import time
 import uuid
+import zoneinfo
 from pathlib import Path
 
 from ... import (account_switch, card_desk, claude_local_records as records, connect_bridge as cb, connector_cards,
@@ -135,6 +136,44 @@ def reset_words(text: str) -> str:
                 break       # the newest banner gives no time: an older limit's, further up, is not this one's
         under = line.strip()
     return ""
+
+
+_SAID = re.compile(r"resets (?:(?P<day>[A-Za-z0-9 ]+), )?(?P<clock>[0-9:]+[ap]m)(?: \((?P<zone>[^)]+)\))?")
+
+
+def reset_at(said: str, at: float) -> "float | None":
+    """`reset_words` as epoch seconds: the first such moment after `at`, in the zone it names (else this
+    computer's); None when it says none or names one this computer does not know."""
+    found = _SAID.fullmatch(said or "")
+    if not found:
+        return None
+    try:
+        zone = zoneinfo.ZoneInfo(found.group("zone")) if found.group("zone") else None
+        clock = found.group("clock")
+        clock = datetime.datetime.strptime(clock, "%I:%M%p" if ":" in clock else "%I%p").time()
+        seen = datetime.datetime.fromtimestamp(at, zone)
+        if not found.group("day"):
+            when = datetime.datetime.combine(seen.date(), clock, zone)
+            return (when if when > seen else when + datetime.timedelta(days=1)).timestamp()
+        day, month = sorted(found.group("day").split(), key=str.isalpha)
+        for year in (seen.year, seen.year + 1):
+            date = datetime.datetime.strptime("%s %s %d" % (month.title(), day, year), "%b %d %Y").date()
+            when = datetime.datetime.combine(date, clock, zone).timestamp()
+            if when > at:
+                return when
+    except (ValueError, OSError, zoneinfo.ZoneInfoNotFoundError):
+        pass
+    return None
+
+
+def standing(root, at: float) -> "tuple[str | None, float | None]":
+    """(why the account cannot be used, when that resets) from the incident kept, (None, None) when it can. A
+    banner just gone from the pane is still the limit: `notice` drops the incident after CLEAR_S."""
+    rec = load(root)
+    until = rec.get("reset_at")
+    if rec.get("since") is None or (until is not None and at >= until):
+        return None, None
+    return ("out-of-credits" if rec.get("credits") else "quota-limit"), until
 
 
 def words(limited: list, text: str, using: str, who: str = "") -> str:
@@ -273,6 +312,12 @@ def own_ui(root, text: str) -> str:
         flat = _flat(detector._DECOR.sub("", line))
         kept.append("" if len(flat) >= ECHO_MIN and any(flat in task for task in said) else line)
     return "\n".join(kept)
+
+
+def signed_out(text: str) -> bool:
+    """Whether the session sits at a sign-in line now: one among the pane's last lines, not old scrollback."""
+    return "needs-login" in detector.abnormal_names(
+        "\n".join([ln for ln in str(text or "").splitlines() if ln.strip()][-TAIL_LINES:]))
 
 
 def current(text: str) -> bool:
@@ -420,7 +465,8 @@ def notice(root, cfg: dict, names, text: str, log, now=time.time, session: str =
         # Kept as soon as the limit is seen, whether or not a card can be sent yet: an ask that comes first (the
         # first message after a restart, before the owner's DM is known) is answered by the limit's card too.
         card = account_card.AccountCard(root, cfg, lambda result_file, body: None, log)
-        rec = dict(rec, said=_card_words(card, limited, text, log), said_room=room_words(text))
+        rec = dict(rec, said=_card_words(card, limited, text, log), said_room=room_words(text),
+                   reset_at=reset_at(reset_words(text), at), credits="out-of-credits" in limited)
         save(root, rec)
     rec, done = _tell_tasks(root, cfg, bridge, limited, text, log, rec, at)
     told_tasks = "quota-task-card x%d" % done.count("quota-task-card") if "quota-task-card" in done else ""

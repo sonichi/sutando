@@ -237,6 +237,11 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+Without that command, a local connector (Claude Code, Codex, Antigravity) says itself why its agent
+cannot answer: `connector-stop.json` in the bridge's state dir holds the reason (`quota-limit`,
+`out-of-credits`, `needs-login`, or none), since when, and when the limit resets if the runtime said.
+Sparrow sends it as the health row while the connector keeps it fresh (`stop_report.py`).
+
 ## Result latency and compatibility
 
 The bridge listens for result files using kqueue on macOS and inotify on Linux.

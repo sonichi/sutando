@@ -34,7 +34,7 @@ import time
 import uuid
 
 from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
-                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch, turn_error)
+                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch, stop_report, turn_error)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
 from ...confined_codex import FEATURES_OFF, PROFILE, WEB_SEARCH, confined_permissions, link_folders  # noqa: F401
@@ -200,6 +200,12 @@ def model_refused(error) -> bool:
     if not isinstance(error, dict):
         return False
     return error_info(error, MODEL_REFUSED_INFO) or bool(_MODEL_REFUSED.search(str(error.get("message") or "")))
+
+
+def credits_out(snapshot) -> bool:
+    """Whether a rate-limit snapshot names spent credits as what refuses, and no window whose reset would end it."""
+    kind = snapshot.get("rateLimitReachedType") if isinstance(snapshot, dict) else None
+    return isinstance(kind, str) and "credits" in kind.lower() and limit_reset(snapshot) is None
 
 
 def shared_login(home=None) -> bool:
@@ -525,6 +531,7 @@ class Connector:
         self.card_retry_at = {}   # task id -> when a card line that could not be written is tried again
         self._models = self._accounts = self._quota = None
         self.rate_limits = {}
+        self.stop_report = stop_report.StopReport(getattr(args, "bridge_state", None), log)
         # The current turn's error when it said the account is out of usage, or its login no longer works.
         self.turn_limit = self.turn_unauth = None
         self.turn_worked = False
@@ -797,6 +804,29 @@ class Connector:
         except (OSError, ValueError, AttributeError):
             return False
         return kept is not None and kept == self._login_stamp()
+
+    def report_stop(self) -> None:
+        """Why Codex cannot answer now, or that it can, for the bridge's heartbeat (stop_report)."""
+        if not self.stop_report.due():
+            return
+        if self.login_refused() or self.no_login():
+            self.stop_report.tell(stop_report.SIGNED_OUT)
+            return
+        limited, resets_at = self.quota.standing()
+        self.stop_report.tell((stop_report.OUT_OF_CREDITS if credits_out(self.rate_limits)
+                               else stop_report.USAGE_LIMIT) if limited else None, resets_at)
+
+    def no_login(self) -> bool:
+        """Whether the server has no login and needs one. Asked only while there is no login file (a login may be
+        kept elsewhere, or none be needed); unread, what was told last stands."""
+        if self._login_stamp() is not None:
+            return False
+        try:
+            said = self.rpc.request("account/read", {"refreshToken": False}, timeout=USAGE_READ_S) or {}
+            return said.get("account") is None and said.get("requiresOpenaiAuth") is True
+        except Exception as e:  # noqa: BLE001 - advisory
+            log("login not read:", "%s: %s" % (type(e).__name__, str(e)[:120]))
+            return self.stop_report.reason() == stop_report.SIGNED_OUT
 
     def account_label(self) -> str:
         """The account the server is signed in with, as the card names it; '' when it is signed out."""
@@ -1746,6 +1776,7 @@ class Connector:
                 self.accounts.remote.tick()
                 self.switch_tick()
                 self.quota.tick()
+                self.report_stop()
                 self.expire_held(done_path)
             except Exception as e:  # noqa: BLE001
                 log("card upkeep failed:", "%s: %s" % (type(e).__name__, e))

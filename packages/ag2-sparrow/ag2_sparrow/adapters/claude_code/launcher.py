@@ -24,7 +24,8 @@ import sys
 import time
 from pathlib import Path
 
-from ... import claude_model_switch, connect_common as cm, signin_watch, task_io, tmux_pane_keys, tmux_probe
+from ... import (claude_model_switch, connect_bridge as cb, connect_common as cm, signin_watch, stop_report, task_io,
+                 tmux_pane_keys, tmux_probe)
 from ...file_lock import locked_file
 from ... import claude_local_accepter as accepter, claude_local_card as card, claude_local_records as records
 from . import account_remote, detector, hmac_policy, hold, inbox, quota_card, trust
@@ -408,6 +409,8 @@ class Launcher:
         self.state = cm.stop_state()
         self.observation: dict = {}
         self.quota_said = ""
+        self.stop_report = stop_report.StopReport(cb.bridge_state(cfg), lambda *parts: self.log(" ".join(map(str, parts))),
+                                                  now=clock)
         self.created: "str | None" = None
         self.adopted = False
         self.refused = ""
@@ -511,6 +514,7 @@ class Launcher:
         self.observation = detector.derive(self.observation, text, plugin, self.clock(),
                                            own=quota_card.own_ui(self.root, text))
         self.quota(text, str((gen or {}).get("nonce") or ""))
+        self.report_stop(text)
         self.account_switches()
         stall = self.observation["stall"]
         if (rec.get("stall") or None) != stall:
@@ -539,6 +543,18 @@ class Launcher:
         if done and done != self.quota_said:
             self.log("quota: %s" % done)
         self.quota_said = done or self.quota_said
+
+    def report_stop(self, text: str) -> None:
+        """Why the session cannot answer now, or that it can, for the bridge's heartbeat (stop_report)."""
+        if not self.stop_report.due():
+            return
+        try:
+            if quota_card.signed_out(quota_card.own_ui(self.root, text)):
+                self.stop_report.tell(stop_report.SIGNED_OUT)
+            else:
+                self.stop_report.tell(*quota_card.standing(self.root, self.clock()))
+        except Exception as e:  # noqa: BLE001 - advisory
+            self.log("stop not reported (%s: %s)" % (type(e).__name__, str(e)[:120]))
 
     def account_switches(self) -> None:
         """A switch to a saved account still being watched for whose watcher a restart ended gets a new one
