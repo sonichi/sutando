@@ -27,15 +27,18 @@ try:
 except ImportError:
     from file_lock import lock_fd_within, unlock_fd     # the repo's src/ on sys.path
 
-from . import renotify
+from . import held, renotify
 from .schema import (
     Action,
     ActionReply,
     HumanRequirement,
+    MalformedActionError,
     STATUS_CANCELLED,
     STATUS_EXPIRED,
     STATUS_IN_PROGRESS,
+    STATUS_PENDING,
     STATUS_RESOLVED,
+    StaleRequirementError,
     TERMINAL_STATUSES,
     validate_action,
 )
@@ -410,8 +413,6 @@ class HitlManager:
         with self.store.locked():
             req = self.store.load(reply.hitl_id)
             if req is None:
-                from .schema import MalformedActionError
-
                 raise MalformedActionError(f"no requirement {reply.hitl_id}")
             action = validate_action(req, reply)
             req.chosen_action = action.id
@@ -424,6 +425,48 @@ class HitlManager:
                 patch(req)
             self.store.save(req)
             return action
+
+    def hold_action(self, reply: ActionReply, patch) -> None:
+        """Take a tap without answering the card: the same stale gate, then a new revision that still
+        waits, so no driver acts and any tap on the old revision is stale. `patch(req)` as in apply_action."""
+        with self.store.locked():
+            req = self.store.load(reply.hitl_id)
+            if req is None:
+                raise MalformedActionError(f"no requirement {reply.hitl_id}")
+            validate_action(req, reply)
+            if req.status != STATUS_PENDING:
+                raise StaleRequirementError(f"{req.id} already {req.status}")
+            req.reopen()
+            patch(req)
+            self.store.save(req)
+
+    def note_held(self, req_id: str, finding: str = "", code: str = "", late: bool = False) -> Optional[HumanRequirement]:
+        """Put on a card with a held-back tap what the agent found, or that nobody checked, as a
+        new revision, so a tap made before the note is stale. None when the card no longer waits on it,
+        or when the finding is for an earlier check than that of the newest words."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or req.status != STATUS_PENDING or not held.state(req):
+                return None
+            if code != held.state(req).get("code") if finding else held.state(req).get("finding"):
+                return None
+            req.reopen()
+            held.note(req, finding, late)
+            self.store.save(req)
+            return req
+
+    def note_words_after(self, req_id: str) -> None:
+        """Have a card say that the words typed on it came after its Yes was taken."""
+        with self.store.locked():
+            req = self.store.load(req_id)
+            if req is None or held.state(req).get("after"):
+                return
+            if not any(a.id == req.chosen_action and held.approves(req, a) for a in req.actions):
+                return
+            req.subject = {**req.subject, held.KEY: {**held.state(req), "after": True}}
+            req.revision += 1
+            req.updated_at = time.time()
+            self.store.save(req)
 
     def reopen(self, req_id: str, patch=None) -> Optional[HumanRequirement]:
         """Put an open card back to pending as a new revision, in one locked write, so its one
@@ -519,6 +562,8 @@ class HitlManager:
             if req is None:
                 return
             current = self.store.projection(req_id)
+            if held.state(req):
+                extra = {**(extra or {}), "shown_at": time.time()}
             if revision <= current.get("revision", 0):
                 if replaces and event_id and current.get("event_id") == replaces:
                     self.store.save(req, projection={**current, **(extra or {}),
