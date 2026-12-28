@@ -1339,6 +1339,56 @@ class AdoptionEdges(Pool):
         self.assertEqual([r.id for r in self.manager.store.all()], [], "no second card")
         self.assertEqual(self.manager.get(card.id).status, "expired")
 
+    def stuck(self):
+        """Mars on the limit banner with its continue refused: the state a card is raised for."""
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = IDLE
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+
+    def open_card_for(self, which):
+        """The one open card, which is for the account the folder holds now."""
+        card, = [r for r in self.manager.active() if (r.subject or {}).get("source") == pam.SOURCE] or [None]
+        self.assertIsNotNone(card, f"no open card for {which}")
+        self.assertEqual(card.subject["to"], self.digest(), which)
+        return card
+
+    def test_a_sign_in_that_changes_as_a_pass_starts_still_gets_its_card(self):
+        self.stuck()
+        self.sign_in("B")
+        real, calls = clh.observe_switch, []
+
+        def changes_first(*a, **kw):
+            if not calls:
+                self.sign_in("C")  # after the pass read the account, before the switch is recorded
+            calls.append(1)
+            return real(*a, **kw)
+        with patch.object(clh, "observe_switch", side_effect=changes_first):
+            first = self.cycle()
+        self.assertEqual(first["result"], "carded")
+        early = self.manager.get(first["hitl_id"])
+        self.assertNotEqual(early.subject["to"], self.digest(), "raised for the account read before the change")
+        self.cycle()
+        self.cycle()
+        self.assertEqual(self.manager.get(early.id).status, "cancelled")
+        self.assertNotEqual(self.open_card_for("the account the folder holds").id, early.id)
+
+    def test_a_switch_history_written_anew_still_gets_its_card(self):
+        self.stuck()
+        seen = []
+        for which in ("B", "C"):  # two switches, each card closed after its day
+            self.sign_in(which)
+            self.cycle()
+            self.cycle(advance=pam.CARD_GIVE_UP_S + 1)
+            seen.append(self.card().id)
+            self.assertTrue(self.card().terminal, which)
+        closed = set(seen)
+        clh.status_read_path(clh.SWITCH_FILE, self.ws).write_text("{broken")
+        self.sign_in("B")
+        self.cycle()
+        self.cycle()
+        self.assertNotIn(self.open_card_for("the switch after the history was lost").id, closed)
+
     def test_inside_the_grace_this_scripts_pass_closes_the_card_not_its_deadline(self):
         self.carded(self.session(W1))
         card = self.card()
