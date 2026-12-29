@@ -308,14 +308,31 @@ def cancel_if_pending(manager, hitl_id: str) -> bool:
         return True
 
 
-def retire_cards(manager, ask_id: str) -> list:
-    """Cancel every live card of this question (clicked or not); returns their ids."""
+def retire_cards(manager, ask_id: str, note: str = "") -> list:
+    """Cancel every live card of this question (clicked or not); returns their ids. `note` is shown
+    on each card nobody tapped; a tapped card is cancelled as before."""
     gone = []
     for req in manager.active():
         if req.runtime == CARD_RUNTIME and ((req.subject or {}).get("ask_id") or req.guard) == ask_id:
-            manager.cancel(req.id)
+            manager.cancel(req.id, "" if req.chosen_action else note)
             gone.append(req.id)
     return gone
+
+
+def chosen_option(manager, ask_id: str, chose: str) -> tuple:
+    """(label, why): the option of this question's live card whose id or label is exactly `chose`;
+    (None, why) when there is none, or the card was tapped already. Read-only."""
+    live = [r for r in manager.active()
+            if r.runtime == CARD_RUNTIME and ((r.subject or {}).get("ask_id") or r.guard) == ask_id]
+    if not live:
+        return None, f"no live decision card for {ask_id}; nothing changed"
+    if any(r.chosen_action for r in live):
+        return None, f"a tap already answered the card for {ask_id}; nothing changed"
+    found = [a for r in live for a in r.actions if chose in (a.id, a.label)]
+    if not found:
+        have = ", ".join(f"“{a.label}”" for a in live[0].actions)
+        return None, f"“{chose}” is not an option of that card (options: {have}); nothing changed"
+    return found[0].label, ""
 
 
 def _token() -> str:
