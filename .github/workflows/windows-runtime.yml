@@ -248,6 +248,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
+          python tests/long-claim-names.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'long-claim-names.test.py failed' }
+          python tests/gateway-disposal-delegation.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'gateway-disposal-delegation.test.py failed' }
           python tests/outbox-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'outbox-windows.test.py failed' }
           python tests/proactive-recovery-process-probe.test.py
