@@ -33,6 +33,7 @@ from typing import Callable, Optional
 import connections
 import pool_provision as pp
 import pool_roster as pr
+from proactive_routing import is_bare_room
 
 POLL_S = 5.0
 # The newest attributions read for worked rooms: each task file lookup scans the task archive.
@@ -43,6 +44,11 @@ def _local(room: str) -> str:
     return room.partition(":")[0]
 
 
+def _on(room: str, server: str) -> str:
+    """`room`'s id on `server`; an id that names no server (room version 12) is whole as it is."""
+    return room if is_bare_room(room) else f"{_local(room)}:{server}"
+
+
 def bound_rooms(workspace, worker: str, server: str) -> list:
     """The rooms bound to `worker`, one entry per room however many server names its bindings carry:
     {room (its id on `server`), bindings (each key naming it)}."""
@@ -50,7 +56,7 @@ def bound_rooms(workspace, worker: str, server: str) -> list:
     for key, bound in sorted(pr.load_bindings(workspace).items()):
         names = bound if isinstance(bound, list) else [bound]
         if worker in names:
-            groups.setdefault(_local(key), {"room": f"{_local(key)}:{server}", "bindings": []})["bindings"].append(key)
+            groups.setdefault(_local(key), {"room": _on(key, server), "bindings": []})["bindings"].append(key)
     return [groups[k] for k in sorted(groups)]
 
 
@@ -324,9 +330,9 @@ def worked_rooms(workspace, worker: str, server: str) -> list:
     bound = {_local(e["room"]) for e in bound_rooms(ws, worker, server)}
     rooms: dict = {}
     for room, tasks in seen.items():
-        if room.startswith("!") and ":" in room and _local(room) not in bound:
-            rooms.setdefault(_local(room), set()).update(tasks)
-    return [{"room": f"{local}:{server}", "tasks": len(rooms[local])} for local in sorted(rooms)]
+        if ((room.startswith("!") and ":" in room) or is_bare_room(room)) and _local(room) not in bound:
+            rooms.setdefault(_on(room, server), set()).update(tasks)
+    return [{"room": room, "tasks": len(rooms[room])} for room in sorted(rooms)]
 
 
 def join_room(worker: str, room: str, *, workspace=None, actions=None, server: str = "", wait_s: float = 0.0,
@@ -346,7 +352,7 @@ def _join_room(worker, room, *, workspace, actions, server, wait_s, poll_s, slee
         return _no_agent(worker, room)
     agent, ident, actions, server, _core = found
     as_worker = as_worker or (lambda: worker_actions(ident, vault))
-    target = f"{_local(room)}:{server}"
+    target = _on(room, server)
     out = {"worker": worker, "agent": agent, "room": target}
     members, why = joined(actions, target)
     if members is None:
@@ -383,7 +389,7 @@ def _return_room(worker, room, *, bindings, workspace, actions, server, core_age
         return _no_agent(worker, room)
     agent, ident, core, server, core_agent = found
     mine = (as_worker or (lambda: worker_actions(ident, vault)))()
-    target = f"{_local(room)}:{server}"
+    target = _on(room, server)
     keys = list(bindings or [target])
     out = {"worker": worker, "agent": agent, "room": target, "bindings": keys}
     if not core_agent:

@@ -11574,6 +11574,8 @@ def _room_upgraded_to(err_body: str) -> "str | None":
     if not isinstance(d, dict) or d.get("reason") != "room_upgraded":
         return None
     room = d.get("replacement_room")
+    if is_bare_room(room):
+        return gateway_instance.owner_room_candidate(room, "")
     # A gateway value: kept only as a room id holding no registered secret.
     ok = isinstance(room, str) and gateway_instance.MATRIX_ROOM_RE.fullmatch(room) and not diagnostics.contains_secret(room)
     return room if ok else ""

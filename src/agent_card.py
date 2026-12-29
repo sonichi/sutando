@@ -25,6 +25,11 @@ import sys
 from dataclasses import dataclass
 from typing import Callable, Mapping, Optional, Tuple
 
+try:
+    from .proactive_routing import is_bare_room  # the ag2_sparrow package's copy
+except ImportError:
+    from proactive_routing import is_bare_room
+
 CARD_KEY = "space.ag2.card"
 KIND, VERSION = "agent_panel", 1
 STATES = ("pending", "done", "expired", "error", "info")
@@ -257,7 +262,7 @@ def _action_problem(b: object, where: str, place: str = "button") -> Optional[st
         return f"{where}.url is not an http(s) link without credentials"
     if kind == "reply" and not _text(b.get("reply"), "reply"):
         return f"{where} of kind reply needs a reply of at most {LIMITS['reply']} characters"
-    if kind == "open_room" and not _is(b.get("room_id"), _ROOM_RE):
+    if kind == "open_room" and not (_is(b.get("room_id"), _ROOM_RE) or is_bare_room(b.get("room_id"))):
         return f"{where} of kind open_room needs a room_id"
     if kind == "open_dm" and not _is(b.get("user_id"), _USER_RE):
         return f"{where} of kind open_dm needs a user_id"

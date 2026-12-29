@@ -96,6 +96,13 @@ describe('uploadMedia', () => {
 		assert.deepEqual(calls, ['room.media.upload']);
 	});
 
+	it('takes a room id that names no server, and refuses one that was cut', async () => {
+		const room = '!Synth3tic_v12-RoomId0123456789abcdefABCDEFg'; // synthetic
+		const f = fake();
+		assert.equal(((await uploadMedia({ room, file: text }, f.client)) as { error: string }).error, 'not_an_image');
+		assert.equal(((await uploadMedia({ room: room.slice(0, -1), file: text }, f.client)) as { error: string }).error, 'bad_room');
+	});
+
 	it('a bad room, folder, file or non-image sends nothing', async () => {
 		const f = fake();
 		assert.equal(((await uploadMedia({ room: 'susan agents', file: jpgAsPng }, f.client)) as { error: string }).error, 'bad_room');

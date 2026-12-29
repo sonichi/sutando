@@ -12,7 +12,7 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { expandHome } from '../../src/util_paths.js';
-import type { VoiceSessionRoom } from './session-context.js';
+import { MATRIX_ROOM_ID_RE, type VoiceSessionRoom } from './session-context.js';
 
 /** The registration name the desktop app writes; installs registered before the rename still carry the second. */
 export const AG2_MCP_SERVER_NAME = 's-space';
@@ -160,7 +160,6 @@ export function mcpPayload(r: McpToolResult): Record<string, unknown> | null {
 	return null;
 }
 
-const MATRIX_ROOM_ID = /^![A-Za-z0-9._=\-/+]+:[A-Za-z0-9.\-]+(:\d+)?$/;
 /** A Matrix event id, as read_room, search_room and add_comment return them. */
 const EVENT_ID = /^\$[^\s]{1,255}$/;
 /** A full Matrix user id — what room.message.send's and the comment actions' mentions take, once resolved. */
@@ -345,7 +344,7 @@ export async function targetRoom(name: string | undefined, deps: ReadRoomDeps): 
 		if (!cur) return { ok: false, error: 'no_room' };
 		return { ok: true, room: { room_id: cur.id, name: cur.name ?? cur.id } };
 	}
-	if (MATRIX_ROOM_ID.test(query)) return { ok: true, room: { room_id: query, name: query } };
+	if (MATRIX_ROOM_ID_RE.test(query)) return { ok: true, room: { room_id: query, name: query } };
 	return resolveRoom(query, deps.index);
 }
 

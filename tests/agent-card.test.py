@@ -69,6 +69,13 @@ class Build(unittest.TestCase):
         self.assertEqual(card["buttons"][0]["kind"], "url")
         self.assertIsNone(ac.problem(card))
 
+    def test_an_open_room_button_takes_a_room_whose_id_names_no_server(self):
+        room = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"  # synthetic
+        _, card = a_card(buttons=[ac.button("Open", "open_room", room_id=room)])
+        self.assertEqual(card["buttons"][0]["room_id"], room)
+        card["buttons"][0]["room_id"] = room[:-1]
+        self.assertIn("needs a room_id", ac.problem(card), "an id that was cut opens nothing")
+
     def test_the_status_pill_is_a_short_label_and_a_done_card_has_no_shuffle(self):
         _, card = a_card(state="done", status="Approved", shuffle_reply="Try another avatar")
         self.assertEqual(card["header"], {"title": "Pylon", "status": {"label": "Approved"}})

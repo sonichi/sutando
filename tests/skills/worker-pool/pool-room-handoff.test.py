@@ -44,6 +44,8 @@ import pool_roster as pr
 W, OTHER = "7c700e11" + "0" * 24, "8d811f22" + "0" * 24
 CORE, AGENT, OWNER = "@desk.agent:s.space", "@desk-reviewer.agent:s.space", "@owner:s.space"
 ROOM, LEGACY, LISTED = "!aaa:s.space", "!aaa:ag2.space", "!bbb:s.space"
+# Synthetic: the shape of a room version 12 id, which names no server.
+V12 = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"
 
 
 class FakeActions:
@@ -405,6 +407,23 @@ class WorkedRooms(Base):
         self.assertEqual(rh.worked_rooms(self.ws, W, "s.space"), [
             {"room": "!ops:s.space", "tasks": 1}, {"room": "!rev:s.space", "tasks": 2},
             {"room": "!triage:s.space", "tasks": 1}])
+
+    def test_a_room_whose_id_names_no_server_is_listed_joined_handed_and_returned_by_its_own_id(self):
+        self.task("task-1", V12)
+        self.task("task-2", V12[:-1])  # cut: no room
+        self.assertEqual(rh.worked_rooms(self.ws, W, "s.space"), [{"room": V12, "tasks": 1}])
+        core = FakeActions({CORE, OWNER}, joins=0)
+        out = rh.join_room(W, V12, workspace=self.ws, actions=core, server="s.space")
+        self.assertEqual((out["status"], out["room"]), ("joined", V12))
+        self.assertEqual({c[2] for c in core.calls if len(c) == 3}, {V12})
+        pr.save_bindings(self.ws, {V12: W})
+        self.assertEqual(rh.bound_rooms(self.ws, W, "s.space"), [{"room": V12, "bindings": [V12]}])
+        self.assertEqual(rh.worked_rooms(self.ws, W, "s.space"), [], "a bound room is not listed as worked")
+        core = FakeActions({CORE, OWNER, AGENT})
+        out = self.hand(core, V12, worker=FakeActions({OWNER, AGENT}, me=AGENT))
+        self.assertEqual(out["room"], V12)
+        self.assertEqual({c[2] for c in core.calls if len(c) == 3}, {V12})
+        self.assertNotIn(V12, self.bound())
 
     def test_no_attribution_record_means_no_worked_rooms(self):
         self.assertEqual(rh.worked_rooms(self.ws, W, "s.space"), [])

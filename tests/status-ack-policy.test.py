@@ -233,6 +233,10 @@ holds("routing: no room, a malformed room, disagreeing rooms or no source messag
       unverifiable_destinations, with_fallback)
 check(P.destination(headers(channel_id=None, source_room_id=ROOM))[0] == P.Destination(ROOM, MSG, MSG),
       "routing: source_room_id alone is the task's room")
+V12 = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"  # synthetic; a room version 12 id names no server
+check(P.destination(headers(channel_id=V12))[0] == P.Destination(V12, MSG, MSG),
+      "routing: a room whose id names no server gets the ack")
+check(P.destination(headers(channel_id=V12[:-1]))[0] is None, "routing: such an id that was cut sends nothing")
 
 # --- Suppression ---------------------------------------------------------------------------------
 SUPPRESSING = [

@@ -600,6 +600,18 @@ class PageBehaviourTest(unittest.TestCase):
         self.assertIn("Press Ctrl+C", fail["status"])
 
 
+class InputsTest(unittest.TestCase):
+    def test_a_room_whose_id_names_no_server_is_kept_and_a_cut_one_is_dropped(self):
+        room = "!Synth3tic_v12-RoomId0123456789abcdefABCDEFg"  # synthetic
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "inputs.json"
+            for value, want in ((room, {"room": room}), (room[:-1], {}), ("!r:s.space", {"room": "!r:s.space"})):
+                path.write_text(json.dumps({"room": value}), encoding="utf-8")
+                self.assertEqual(gs.load_inputs(path), want)
+            path.write_text(json.dumps({"owner": room}), encoding="utf-8")
+            self.assertEqual(gs.load_inputs(path), {}, "only the room field takes a room id")
+
+
 class NameTest(unittest.TestCase):
     MXID = "@chi-air-blue.agent:example.test"
 

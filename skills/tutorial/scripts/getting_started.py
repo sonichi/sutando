@@ -101,6 +101,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "src"))
 import agent_display_name  # noqa: E402
 from agent_display_name import MXID, agent_mxid  # noqa: E402,F401
+from proactive_routing import is_bare_room  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tour_page  # noqa: E402,F401
@@ -353,7 +354,8 @@ def load_inputs(path: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for key, shape in (("room", ROOM_ID), ("owner", MXID), ("agent_mxid", MXID)):
         value = data.get(key)
-        if isinstance(value, str) and len(value) <= ID_MAX and shape.fullmatch(value):
+        if isinstance(value, str) and len(value) <= ID_MAX and (
+                shape.fullmatch(value) or key == "room" and is_bare_room(value)):
             out[key] = value
     roles = data.get("roles")
     if isinstance(roles, list) and all(isinstance(r, str) for r in roles):
