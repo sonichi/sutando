@@ -36,6 +36,7 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	let speaking = false;
 	let pending = false;
 	let pendingBefore = false;
+	let freshBefore = false;
 	let carry = false;
 	let connectedAt: number | undefined;
 	let freshSpeech = false;
@@ -46,12 +47,12 @@ export function createGoodbyeWindow(clock: () => number = Date.now): GoodbyeWind
 	return {
 		goodbye() { closeAll(); open = true; pending = speaking; },
 		speechStarted() {
-			if (!speaking) pendingBefore = pending;
+			if (!speaking) { pendingBefore = pending; freshBefore = freshSpeech; }
 			speaking = true; pending = true;
 			if (carry && connectedAt !== undefined) freshSpeech = true;
 		},
 		speechEnded() { speaking = false; },
-		speechAborted() { if (speaking) { speaking = false; pending = pendingBefore; } },
+		speechAborted() { if (speaking) { speaking = false; pending = pendingBefore; freshSpeech = freshBefore; } },
 		transcriptArrived() { if (waiting()) late = true; },
 		turnEnded() {
 			const mine = belongs();

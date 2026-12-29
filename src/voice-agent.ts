@@ -615,6 +615,8 @@ let voiceSessionRef: VoiceSession | null = null;
 // the sessionEnding turn.end sweep.
 // Runs right before a clear: the call's report keeps what is about to go.
 let beforeConversationClear: () => void = () => {};
+// The goodbye window's hand-over (flush the waiting transcript, mark): first thing before every clear we make.
+let handOverWords: () => void = () => {};
 // Skills told each time the user's speech is transcribed (onUserSpoke).
 const userSpokeHandlers: Array<() => void> = [];
 // The compressed summary of the older conversation (bodhi keeps the slot, sutando fills it).
@@ -626,6 +628,7 @@ const conversationSummary = createConversationSummarizer({
 });
 const itemsClear = createConversationClearHelper(
 	(reason) => {
+		handOverWords();
 		beforeConversationClear();
 		const cleared = voiceSessionRef?.resetConversationContext(reason).cleared ?? 0;
 		conversationSummary.clear();
@@ -1560,7 +1563,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
 	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
-	wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear });
+	handOverWords = wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear }).handOver;
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
 		const cleaned = cleanVaultTurns(items).texts;

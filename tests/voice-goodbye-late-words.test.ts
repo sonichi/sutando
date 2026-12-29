@@ -59,8 +59,10 @@ function rig(opts: { slowFirstWrite?: number; waitMs?: number } = {}) {
 	} as never);
 	session.sessionManager.transitionTo('CONNECTING');
 	session.sessionManager.transitionTo('ACTIVE');
-	const itemsClear = createConversationClearHelper((reason) => session.resetConversationContext(reason).cleared);
-	wireGoodbye(session as never, { win, closingItems, itemsClear });
+	// As in voice-agent: every clear of ours first hands the words over (flush the transcript, mark).
+	let handOverWords = () => {};
+	const itemsClear = createConversationClearHelper((reason) => { handOverWords(); return session.resetConversationContext(reason).cleared; });
+	handOverWords = wireGoodbye(session as never, { win, closingItems, itemsClear }).handOver;
 	session.eventBus.subscribe('turn.end', () => { itemsClear.cursor.index = session.conversationContext.items.length; });
 	const transport = (session as unknown as { transport: { handleMessage(m: unknown): void } }).transport;
 	const bus = session.eventBus as unknown as { publish(event: string, payload: unknown): void };
@@ -77,9 +79,9 @@ function rig(opts: { slowFirstWrite?: number; waitMs?: number } = {}) {
 		const writer = (session as unknown as { historyWriter: { drain(): Promise<void> } }).historyWriter;
 		for (;;) {
 			await tick(5);
-			await until(() => !(store as unknown as { pending: unknown }).pending);
+			await until(() => !(store as unknown as { pending: unknown[] }).pending.length);
 			await writer.drain(); await store.drain();
-			if (!(store as unknown as { pending: unknown }).pending) return;
+			if (!(store as unknown as { pending: unknown[] }).pending.length) return;
 		}
 	};
 	rigs.push({ drain });
@@ -89,6 +91,9 @@ function rig(opts: { slowFirstWrite?: number; waitMs?: number } = {}) {
 		items: () => session.conversationContext.items.map((i) => `${i.role}:${i.content}`),
 		advance: (ms: number) => { now += ms; },
 		connect: () => { connections++; goodbyeClientConnecting({ win, itemsClear }); win.reset(); },
+		/** The goodbye's close, as voice-agent runs it: the client is gone, then the context is cleared. */
+		closeClient: () => { win.clientClosed(); itemsClear.clear('voice_goodbye'); },
+		itemsClear,
 		connections: () => connections,
 		// the goodbye with the last words still being said, the client closing before their transcript
 		async goodbyeWithWordsPending() {
@@ -247,6 +252,114 @@ describe('words said while a goodbye closes the client', () => {
 	});
 });
 
+// Every way words reach bodhi's history writer, in a real VoiceSession: a turn's end, the clear at the
+// goodbye's close, the clear at the next connect, an interrupted turn, and the session's own close.
+// (A transfer, a transport loss, tool and text turns add items to the same context and are handed over
+// by these same four points; they are not driven separately.)
+const PATHS = ['turn end', 'interrupted turn', 'close of the client', 'next connect', 'shutdown'] as const;
+type HandOverPath = typeof PATHS[number];
+
+async function handOverTable(path: HandOverPath, goodbye: boolean) {
+	const r = rig({ slowFirstWrite: 300, waitMs: 20 });
+	await r.turn('an earlier sentence', 'sure'); // its write is slow: everything after queues behind it
+	r.client('started');
+	await r.turn('thanks goodbye', 'farewell');
+	if (goodbye) { r.win.goodbye(); r.store.markBoundary('voice_goodbye'); }
+	r.client('ended');
+	// the words after the goodbye: transcribed, their turn not ended
+	const said = 'bye bye now';
+	r.transport.handleMessage({ serverContent: { inputTranscription: { text: said } } });
+	let connected = false;
+	if (path === 'turn end') await r.turn(null);
+	else if (path === 'interrupted turn') { r.transport.handleMessage({ serverContent: { interrupted: true } }); await tick(5); }
+	else if (path === 'close of the client') r.closeClient();
+	else if (path === 'next connect') { r.win.clientClosed(); r.connect(); connected = true; }
+	else await r.session.close('user_hangup');
+	// An interrupted turn leaves bodhi ignoring the next server turn end until a model turn starts: no new topic then.
+	if (path !== 'shutdown') {
+		if (!connected) r.connect();
+		if (path !== 'interrupted turn') { r.client('started'); await r.turn('a new topic', 'ok'); }
+	}
+	await until(() => roles().some((l) => l.endsWith(`|${said}`)));
+	await r.drain();
+	return { r, said };
+}
+
+describe('every way words reach the history writer, with a goodbye: after the mark, as after-end, once, never in the next session', () => {
+	afterEach(settle);
+	beforeEach(() => writeFileSync(LOG, ''));
+	for (const path of PATHS) {
+		it(path, async () => {
+			const { r, said } = await handOverTable(path, true);
+			const lines = roles();
+			assert.equal(lines.filter((l) => l.endsWith(`|${said}`)).length, 1, `once: ${lines.join(' / ')}`);
+			const mark = lines.indexOf('SESSION_END|voice_goodbye');
+			assert.ok(mark >= 0, 'the mark is there');
+			assert.ok(lines.indexOf(`user-after-end|${said}`) > mark, `after the mark, as after-end: ${lines.join(' / ')}`);
+			assert.ok(lines.indexOf('user|thanks goodbye') < mark && lines.indexOf('assistant|farewell') < mark, 'the goodbye turn before the mark, as itself');
+			if (path !== 'shutdown') {
+				assert.ok(!r.items().some((i) => i.includes('bye')), `not in the new session's items: ${r.items().join(' / ')}`);
+				assert.ok(!JSON.stringify(r.session.conversationContext.toReplayContent()).includes('bye bye'), 'nor in what a reconnect would replay');
+				const prompt = path === 'interrupted turn' ? '' : 'user: a new topic\nassistant: ok';
+				assert.equal(bridge.getRecentConversation(8), prompt, 'nor in the next prompt');
+				if (prompt) assert.ok(lines.indexOf('user|a new topic') > mark);
+			}
+		});
+	}
+});
+
+describe('the same paths without a goodbye: everything plain, once', () => {
+	afterEach(settle);
+	beforeEach(() => writeFileSync(LOG, ''));
+	// (Without a goodbye a connect clears nothing: the words stay in the turn that is still open.)
+	for (const path of PATHS.filter((p) => p !== 'next connect')) {
+		it(path, async () => {
+			const { r, said } = await handOverTable(path, false);
+			const lines = roles();
+			assert.equal(lines.filter((l) => l.endsWith(`|${said}`)).length, 1, `once: ${lines.join(' / ')}`);
+			assert.ok(lines.includes(`user|${said}`), `plain: ${lines.join(' / ')}`);
+			assert.ok(!lines.some((l) => l.includes('after-end') || l.startsWith('SESSION_END')), 'no mark, no after-end');
+			void r;
+		});
+	}
+});
+
+describe('the window and the marks, smaller points', () => {
+	afterEach(settle);
+	beforeEach(() => writeFileSync(LOG, ''));
+
+	it('a dropped noise keeps earlier words pending, and a noise just after the reconnect does not end the late window', async () => {
+		const w = createGoodbyeWindow();
+		w.speechStarted(); w.speechEnded(); // words still to be transcribed
+		w.speechStarted(); w.speechAborted(); // then a noise
+		assert.equal(w.speechPending(), true, 'the earlier words are still outstanding');
+		const r = rig();
+		await r.goodbyeWithWordsPending();
+		r.connect();
+		r.client('started'); r.client('aborted'); // a short noise right after the connect
+		r.advance(200);
+		await r.turn('late words after a noise', 'welcome back');
+		assert.deepEqual(r.items(), [], 'the late words are still the closed session\'s');
+		await r.drain();
+		assert.match(logText(), /\|user-after-end\|late words after a noise/);
+	});
+
+	it('two goodbyes close together with a slow write between them leave two marks, each with its own reason', async () => {
+		const r = rig({ slowFirstWrite: 300, waitMs: 20 });
+		await r.turn('first session', 'ok'); // a slow write holds everything behind it
+		r.win.goodbye(); r.store.markBoundary('first_goodbye');
+		r.win.goodbye(); r.store.markBoundary('second_goodbye');
+		await until(() => roles().filter((l) => l.startsWith('SESSION_END')).length === 2);
+		await r.drain();
+		assert.deepEqual(roles(), ['user|first session', 'assistant|ok', 'SESSION_END|first_goodbye', 'SESSION_END|second_goodbye']);
+	});
+
+	it('voice-agent lets the end mark wait for the history writer', () => {
+		const src = readFileSync(new URL('../src/voice-agent.ts', import.meta.url), 'utf-8');
+		assert.match(src, /settled: async \(\) => \{ await \(voiceSessionRef as any\)\?\.historyWriter\?\.drain\?\.\(\); \},/);
+	});
+});
+
 describe('the close of a goodbye', () => {
 	it('a person who keeps talking cannot hold the close open past the wait', () => {
 		const win = createGoodbyeWindow();
@@ -305,7 +418,8 @@ describe('voice-agent wiring', () => {
 	const wiring = readFileSync(new URL('../src/goodbye-wiring.ts', import.meta.url), 'utf-8');
 	it('hands the log store the per-item mark, and wires the session events once, after the history writer and the report', () => {
 		assert.match(src, /suppress: \(item\) => closingItems\.has\(item\),/);
-		assert.match(src, /session\.eventBus\.subscribe\('turn\.end', \(\) => callEnd\.collect\(\)\);\n[^\n]*\n\twireGoodbye\(session as never, \{ win: goodbyeWindow, closingItems, itemsClear \}\);/);
+		assert.match(src, /session\.eventBus\.subscribe\('turn\.end', \(\) => callEnd\.collect\(\)\);\n[^\n]*\n\thandOverWords = wireGoodbye\(session as never, \{ win: goodbyeWindow, closingItems, itemsClear \}\)\.handOver;/);
+		assert.match(src, /\(reason\) => \{\n\t\thandOverWords\(\);\n\t\tbeforeConversationClear\(\);/, 'every clear of ours hands the words over first');
 		assert.ok(src.indexOf('wireGoodbye(session') < src.indexOf('const cleaned = cleanVaultTurns(items).texts;'), 'before the logger handler');
 		assert.doesNotMatch(src, /goodbyeWindow\.speech(Started|Ended|Aborted)\(\)|transcriptArrived/, 'only wireGoodbye feeds those, and only from the client');
 		assert.match(wiring, /fromClient\(e\)\) d\.win\.speechStarted\(\)[\s\S]*fromClient\(e\)\) d\.win\.speechEnded\(\)[\s\S]*fromClient\(e\)\) d\.win\.speechAborted\(\)/);

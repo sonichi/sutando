@@ -25,7 +25,8 @@ export const BOUNDARY_WAIT_MS = 1000;
 
 export class ConversationLogStore implements ConversationHistoryStore {
 	private tail: Promise<void> = Promise.resolve();
-	private pending: { reason: string; at: number; timer: ReturnType<typeof setTimeout> } | null = null;
+	/** End marks not yet written, oldest first: each keeps its own reason and time. */
+	private pending: Array<{ reason: string; at: number; timer: ReturnType<typeof setTimeout> }> = [];
 
 	constructor(private readonly deps: ConversationLogStoreDeps, private readonly boundaryWaitMs = BOUNDARY_WAIT_MS) {}
 
@@ -37,7 +38,7 @@ export class ConversationLogStore implements ConversationHistoryStore {
 		return this.chain(async () => {
 			for (const item of items) {
 				const closing = this.deps.suppress(item);
-				if (this.pending && (closing || item.timestamp > this.pending.at)) await this.writeBoundary();
+				while (this.pending[0] && (closing || item.timestamp > this.pending[0].at)) await this.writeBoundary();
 				if (item.role !== 'user' && item.role !== 'assistant') continue;
 				if (!item.content) continue;
 				await this.deps.log(closing ? afterEndRole(item.role) : item.role, item.content, sessionId, new Date(item.timestamp));
@@ -47,10 +48,10 @@ export class ConversationLogStore implements ConversationHistoryStore {
 
 	/** The session ended at this moment: the marker goes after every item said before it. */
 	markBoundary(reason: string): void {
-		if (this.pending) void this.writeBoundaryWhenSettled();
-		const timer = setTimeout(() => { void this.writeBoundaryWhenSettled(); }, this.boundaryWaitMs);
+		const at = Date.now();
+		const timer = setTimeout(() => { void this.writeBoundaryWhenSettled(at); }, this.boundaryWaitMs);
 		timer.unref?.();
-		this.pending = { reason, at: Date.now(), timer };
+		this.pending.push({ reason, at, timer });
 	}
 
 	/** Resolves once every write queued so far is done. */
@@ -64,17 +65,16 @@ export class ConversationLogStore implements ConversationHistoryStore {
 	async listUserSessions(_userId: string): Promise<SessionSummary[]> { return []; }
 
 	/** The mark goes after the turns the writer still holds, which a slow write can leave behind its timer. */
-	private async writeBoundaryWhenSettled(): Promise<void> {
+	private async writeBoundaryWhenSettled(upTo: number): Promise<void> {
 		try { await this.deps.settled?.(); } catch { /* the mark is written anyway */ }
-		await this.chain(() => this.writeBoundary());
+		await this.chain(async () => { while (this.pending[0] && this.pending[0].at <= upTo) await this.writeBoundary(); });
 	}
 
 	private async writeBoundary(): Promise<void> {
-		if (!this.pending) return;
-		clearTimeout(this.pending.timer);
-		const { reason } = this.pending;
-		this.pending = null;
-		await this.deps.boundary(reason);
+		const mark = this.pending.shift();
+		if (!mark) return;
+		clearTimeout(mark.timer);
+		await this.deps.boundary(mark.reason);
 	}
 
 	private chain(fn: () => Promise<void> | void): Promise<void> {
