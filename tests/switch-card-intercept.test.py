@@ -637,7 +637,8 @@ SEVERAL_ACCOUNTS = (
     "at about what time did each of your three accounts open the page?", "what are your three accounts?",
     "what are your test accounts?", "which test accounts do you use?", "did each of your accounts get in?",
     "how many accounts do you have?", "which accounts did you use?", "What accounts did you use? Thanks",
-    "hi, which accounts did you run?", "which accounts did you use please?", "which accounts did you use thx", "你有几个账号？", "你现在有多少个账号", "你好，你有多少账号？谢谢", "你有几个账号呢？", "你用了几个账号啊谢谢", "你的三个账号是什么？",
+    "hi, which accounts did you run?", "which accounts did you use please?", "which accounts did you use thx",
+    "which accounts did you use this week?", "你有几个账号？", "你现在有多少个账号", "你好，你有多少账号？谢谢", "你有几个账号呢？", "你用了几个账号啊谢谢", "你的三个账号是什么？",
     "你的测试账号是什么？", "你的三个账号分别是几点打开页面的？")
 # One of those with a question about the sign-in in words of its own: the agent reads it, under its task's rule.
 SEVERAL_ACCOUNTS_AND_MORE = ("your test accounts, and which email are you signed in with?",
@@ -647,6 +648,7 @@ STILL_THE_ACCOUNT = (
     "which accounts do you have?", "what are your emails?", "which claude accounts did you use?",
     "which accounts did you use for Claude?", "which accounts did you sign in with?",
     "which accounts did you use, and which email are you signed in with?", "which accounts did you use? what plan are you on?",
+    "which accounts did you use? what email is this agent signed in with?", "你有几个账号，登录的是哪个邮箱？",
     "which account did you use?", "你有几个账号？你登录的是哪个邮箱？", "你有多少额度？",
     "你登录的是哪个账号？", "你的账号是什么？")
 

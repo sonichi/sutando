@@ -114,12 +114,6 @@ _ACCOUNT_EN = re.compile(
     r"|\b(?:usage|quota|credits?)\s+(?:do\s+(?:you|u)\s+have\s+|(?:is|are)\s+(?:still\s+)?)?(?:left|remaining)\b"
     r"|\b(?:remaining|left)\s+(?:usage|quota|credits?)\b"
     r"|\bhow\s+much\s+(?:usage|quota|credits?)\b(?=[^.?!\n]*\b(?:left|remaining|you|u)\b)", re.I)
-# Which or how many accounts a piece of work used ("which accounts did you use?", "你有几个账号"), as a whole
-# sentence: taken out before the search above, so a sign-in question beside it still counts.
-_SEVERAL = re.compile(r"\b(?:what|which)\s+accounts\s+did\s+(?:you|u)\s+(?:use|have|run)\b"
-                      r"(?=\s*(?:[,.;:!?~]|$|(?:please|pls|plz|thanks|thank|thx|ty|cheers)\b))"
-                      r"|(?:你|您)(?:现在|目前|当前)?(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)[了吗么呢啊呀吧嘛]*"
-                      r"(?=\s*(?:[，,。.；;：:、！!？?～~]|$|谢谢|麻烦|请))", re.I)
 # Another thing's usage ("how much usage is left on the team plan").
 _FOREIGN = re.compile(r"\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
@@ -198,7 +192,17 @@ _QUESTIONS_ONLY, _REQUEST_ONLY = (
     re.compile(r"(?:" + _POLITE + r")*" + body + _STOP + r"*(?:" + _POLITE + r")*") for body in (
         r"(?:" + _ASK_EN + r"|" + _ASK_ZH + r")(?:" + _STOP + r"+(?:" + _POLITE + r")*(?:" + _ASK_EN + r"|" + _ASK_ZH + r"))*",
         r"(?:" + _REQUEST + r")"))
+# Which or how many accounts a piece of work used ("which accounts did you use?", "你有几个账号"): the agent's to
+# answer, but only as the whole message; beside anything else it counts as a question about the account.
+_SEVERAL_ONLY = re.compile(
+    r"(?:" + _POLITE + r")*(?:(?:what|which) accounts did (?:you|u) (?:use|have|run)" + _WHEN
+    + r"|[你您]" + _NOW_ZH + r"(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)[了吗么呢啊呀吧嘛]*)"
+    + _STOP + r"*(?:" + _POLITE + r")*")
 _BY_HAN = re.compile(r"\s+(?=[㐀-鿿])|(?<=[㐀-鿿])\s+")
+
+
+def _plain(said: str) -> str:
+    return _BY_HAN.sub("", " ".join((said or "").lower().split()))
 
 
 def only_asks(said: str, request: bool = False) -> bool:
@@ -207,7 +211,7 @@ def only_asks(said: str, request: bool = False) -> bool:
     False past PICK_MAX characters: the patterns' time grows fast with the length."""
     if len(said or "") > PICK_MAX:
         return False
-    plain = _BY_HAN.sub("", " ".join((said or "").lower().split()))
+    plain = _plain(said)
     return bool(_QUESTIONS_ONLY.fullmatch(plain) or (request and _REQUEST_ONLY.fullmatch(plain)))
 
 
@@ -216,12 +220,11 @@ def owner_only_kinds(text) -> frozenset:
     (signed-in user, email, plan, usage) or its model; empty for anything else: a longer message, one that also
     asks or tells something else ("are you signed in? Run Codex."), or a statement that only names them."""
     said = lone_ask(text)
-    if not said or not only_asks(said):
+    if not said or not only_asks(said) or _SEVERAL_ONLY.fullmatch(_plain(said)):
         return frozenset()
     kinds = set()
-    rest = _SEVERAL.sub("", said)
-    if (_ACCOUNT_EN.search(rest) and (not _FOREIGN.search(rest) or _YOUR_ACCOUNT.search(rest))) \
-            or _ACCOUNT_ZH.search(rest):
+    if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \
+            or _ACCOUNT_ZH.search(said):
         kinds.add("account")
     if _MODEL_EN.search(said) or _MODEL_ZH.search(said):
         kinds.add("model")
