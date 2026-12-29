@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 
 const ws = mkdtempSync(join(tmpdir(), 'live-tr-ws-'));
 process.env.SUTANDO_TEST_MODE = '1';
@@ -56,36 +57,86 @@ test('call end removes the transcript and the current-call link', () => {
 	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false, 'a late line does not recreate the file');
 });
 
-test('recording starts, call ends, recording stops: the call words stay for the subtitles, then the file is gone', () => {
-	const sid = 'CA' + '2'.repeat(32);
+// A recording owned by a real process: 'own' is this process, 'other' a sleeping child that is killed for real.
+type Rec = { id: string; stop: (mode: 'normal' | 'killed') => Promise<void> };
+const children: ChildProcess[] = [];
+function startRecording(owner: 'own' | 'other', path: string, n: number): Rec {
+	if (owner === 'own') {
+		const id = lt.markRecordingUses(path);
+		return { id, stop: async () => lt.releaseRecordingFile(id) };
+	}
+	const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+	children.push(child);
+	const start = execFileSync('ps', ['-o', 'lstart=', '-p', String(child.pid)], { encoding: 'utf8' }).trim();
+	const id = `recording-${child.pid}-${n}`;
+	writeFileSync(join(lt.liveTranscriptDir(), id), JSON.stringify({ pid: child.pid, start, paths: [path] }));
+	return { id, stop: async (mode) => {
+		if (mode === 'killed') { const gone = once(child, 'exit'); child.kill('SIGKILL'); await gone; }
+		else lt.releaseRecordingFile(id);
+	} };
+}
+after(() => { for (const c of children) c.kill('SIGKILL'); });
+
+// calls x recordings x who owns the recorder x how it stops x order of call end and recording stop
+for (const calls of [1, 2]) for (const recs of [1, 2]) for (const owner of ['own', 'other'] as const)
+	for (const mode of ['normal', 'killed'] as const) for (const order of ['call-first', 'recording-first'] as const) {
+		if (mode === 'killed' && owner === 'own') continue; // a killed recorder is another process
+		test(`table: ${calls} call(s), ${recs} overlapping recording(s) by ${owner} process, stop ${mode}, ${order}`, async () => {
+			const sids = Array.from({ length: calls }, (_, i) => 'CA' + String(i + 6).repeat(32));
+			const words = sids.map((s, i) => `[00:00:0${i}] Caller: words of call ${i}\n`);
+			sids.forEach((s, i) => { lt.startLiveTranscript(lt.phoneTranscriptPath(s), 'h\n'); lt.appendLiveTranscript(lt.phoneTranscriptPath(s), words[i]); });
+			const readsCall = (r: number) => r % calls;
+			const rs = Array.from({ length: recs }, (_, r) => startRecording(owner, lt.phoneTranscriptPath(sids[readsCall(r)]), r + 1));
+			const exists = (i: number) => existsSync(lt.phoneTranscriptPath(sids[i]));
+			const stopOne = async (r: number) => { await rs[r].stop(mode); lt.sweep(); };
+			if (order === 'call-first') {
+				sids.forEach(s => lt.endPhoneTranscript(s));
+				for (let r = 0; r < recs; r++) {
+					for (let i = 0; i < calls; i++) {
+						const needed = rs.slice(r).some((_, k) => readsCall(r + k) === i);
+						assert.equal(exists(i), needed, `call ${i} file while recordings from ${r} on still run`);
+						if (needed) assert.match(readFileSync(lt.phoneTranscriptPath(sids[i]), 'utf8'), new RegExp(`words of call ${i}`));
+					}
+					await stopOne(r);
+				}
+			} else {
+				for (let r = 0; r < recs; r++) await stopOne(r);
+				sids.forEach((s, i) => assert.ok(exists(i), 'a live call keeps its file after the recording stops'));
+				sids.forEach(s => lt.endPhoneTranscript(s));
+			}
+			assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+		});
+	}
+
+test('a call that ends with a living recording keeps its file; start-up clean-up respects living owners only', () => {
+	const sid = 'CA' + '5'.repeat(32);
 	const p = lt.phoneTranscriptPath(sid);
-	lt.startLiveTranscript(p, 'h\n');
-	lt.setPhoneCurrent(sid);
-	lt.appendLiveTranscript(p, '[00:00:01] Caller: before the recording\n');
-	lt.markRecordingUses(p); // the recorder (another process) names the file it reads
-	lt.appendLiveTranscript(p, '[00:00:02] Caller: during the recording\n');
-	lt.endPhoneTranscript(sid); // the phone server ends the call
-	assert.equal(lt.readPhoneCurrent(), '');
-	assert.match(readFileSync(p, 'utf8'), /during the recording/, 'the subtitles can still read the call');
-	lt.releaseRecordingFile(p); // the recording stops
-	assert.equal(existsSync(p), false);
+	lt.startLiveTranscript(p, 'h');
+	const id = lt.markRecordingUses(p);
+	lt.endPhoneTranscript(sid);
+	const dead = join(lt.liveTranscriptDir(), 'recording-999999-1');
+	writeFileSync(dead, JSON.stringify({ pid: 999999, start: 'Thu Jan  1 00:00:00 1970', paths: [p] }));
+	lt.removeLeftoverTranscripts('voice', noLegacy);
+	assert.equal(existsSync(dead), false, 'a dead owner marker goes');
+	assert.ok(existsSync(join(lt.liveTranscriptDir(), id)), 'a living owner keeps its marker');
+	lt.removeLeftoverTranscripts('phone', noLegacy);
+	assert.ok(existsSync(p), 'the file a living recording reads stays');
+	// pid reuse: a living pid with another start time is not the owner
+	writeFileSync(join(lt.liveTranscriptDir(), id), JSON.stringify({ pid: process.pid, start: 'not my start time', paths: [p] }));
+	lt.sweep();
 	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
 });
 
-test('recording stops before the call ends: the call end removes the file; a crashed run leaves nothing at next start', () => {
-	const a = 'CA' + '3'.repeat(32), b = 'CA' + '4'.repeat(32);
-	lt.startLiveTranscript(lt.phoneTranscriptPath(a), 'h');
-	lt.markRecordingUses(lt.phoneTranscriptPath(a));
-	lt.releaseRecordingFile(lt.phoneTranscriptPath(a));
-	lt.endPhoneTranscript(a);
-	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
-	lt.startLiveTranscript(lt.phoneTranscriptPath(b), 'h');
-	lt.markRecordingUses(lt.phoneTranscriptPath(b));
-	lt.endPhoneTranscript(b); // the recorder never comes back
-	assert.ok(existsSync(lt.phoneTranscriptPath(b)));
-	lt.removeLeftoverTranscripts('phone', noLegacy);
-	lt.removeLeftoverTranscripts('voice', noLegacy);
-	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+test('the phone server wiring: cleanupCall ends the call file, start removes leftovers, voice shutdown removes its file', () => {
+	const read = (f: string) => readFileSync(new URL(f, import.meta.url), 'utf8');
+	const phone = read('../skills/phone-conversation/scripts/conversation-server.ts');
+	const body = phone.slice(phone.indexOf('function cleanupCall('), phone.indexOf('\n}\n', phone.indexOf('function cleanupCall(')));
+	assert.match(body, /endPhoneTranscript\(callSid\);/);
+	assert.match(phone, /^removeLeftoverTranscripts\('phone'\);$/m);
+	const voice = read('../src/voice-agent.ts');
+	const shutdown = voice.slice(voice.indexOf('const shutdown = async'), voice.indexOf("process.on('SIGINT', shutdown)"));
+	assert.match(shutdown, /removeLiveFile\(liveTranscriptPath\);/);
+	assert.match(voice, /removeLeftoverTranscripts\('voice'\);/);
 });
 
 test('ending one call leaves the link of another owner call alone', () => {
@@ -120,9 +171,13 @@ test('old temp-folder files are removed by exact name; other files stay', () => 
 	const oldCall = join(dir, 'sutando-live-transcript-CA' + 'f'.repeat(32) + '.txt');
 	const keep = join(dir, 'sutando-live-transcript-notes.txt');
 	const keepCall = join(dir, 'sutando-live-transcript-CA' + 'f'.repeat(31) + '.txt');
-	for (const p of [old, oldCall, keep, keepCall]) writeFileSync(p, 'x');
+	const fresh = join(dir, 'sutando-live-transcript-CA' + 'a'.repeat(32) + '.txt');
+	for (const p of [old, oldCall, keep, keepCall, fresh]) writeFileSync(p, 'x');
+	const longAgo = new Date(Date.now() - 3600_000);
+	for (const p of [old, oldCall]) utimesSync(p, longAgo, longAgo);
 	try {
 		lt.removeLegacyTmpTranscripts([dir]);
+		assert.ok(existsSync(fresh), 'a file written in the last 10 minutes may belong to a running older server');
 		assert.equal(existsSync(old), false);
 		assert.equal(existsSync(oldCall), false);
 		assert.ok(existsSync(keep));

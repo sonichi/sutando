@@ -191,13 +191,14 @@ export function isRecordingMuted(): boolean {
 // Symlink points to the active call's transcript (phone or voice agent)
 let liveTranscriptRecordingStart = 0;
 let liveTranscriptReleased: () => void = () => {};
+const liveMarkerIds: string[] = [];
 /** True while a subtitle recording still reads the live transcript. */
 export function liveTranscriptInUse(): boolean { return liveTranscriptRecordingStart > 0; }
 /** The voice agent's callback for when a subtitle recording ends. */
 export function onLiveTranscriptReleased(fn: () => void): void { liveTranscriptReleased = fn; }
 function releaseLiveTranscript(): void {
 	liveTranscriptRecordingStart = 0;
-	if (liveTranscriptResolvedPath) releaseRecordingFile(liveTranscriptResolvedPath);
+	for (const id of liveMarkerIds.splice(0)) releaseRecordingFile(id);
 	liveTranscriptReleased();
 }
 let liveTranscriptBaselineLines = 0;
@@ -526,7 +527,7 @@ export const scrollAndDescribeTool: ToolDefinition = {
 			}
 			liveTranscriptRecordingStart = Date.now();
 			liveTranscriptBaselineLines = countTranscriptLines();
-			if (liveTranscriptResolvedPath) markRecordingUses(liveTranscriptResolvedPath);
+			if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
 
 			// Fixed scroll timer — one pass top-to-bottom over the full duration.
 			// Description pushes happen via the narration controller at a separate cadence.
@@ -860,7 +861,7 @@ export const screenRecordTool: ToolDefinition = {
 				// Track transcript baseline for live subtitle generation (only if user wants subtitles)
 				if (subtitle) {
 					liveTranscriptResolvedPath = readPhoneCurrent();
-					if (liveTranscriptResolvedPath) markRecordingUses(liveTranscriptResolvedPath);
+					if (liveTranscriptResolvedPath) liveMarkerIds.push(markRecordingUses(liveTranscriptResolvedPath));
 					liveTranscriptRecordingStart = Date.now();
 					liveTranscriptBaselineLines = countTranscriptLines();
 					removeLiveFile(subtitleSrtPath());
