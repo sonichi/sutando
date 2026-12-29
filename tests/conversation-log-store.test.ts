@@ -9,6 +9,11 @@ import { ConversationContext, ConversationHistoryWriter, EventBus } from 'bodhi-
 import { ConversationLogStore } from '../src/conversation-log-store.js';
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+/** Waits for the condition, not for a time: generous limit for a slow or loaded machine. */
+async function until(cond: () => boolean, ms = 30_000): Promise<void> {
+	const stop = Date.now() + ms;
+	while (!cond()) { assert.ok(Date.now() < stop, 'the condition did not come true'); await tick(5); }
+}
 
 function harness(opts: { suppress?: () => boolean; waitMs?: number } = {}) {
 	const lines: string[] = [];
@@ -33,7 +38,7 @@ describe('conversation log through bodhi\'s history writer', () => {
 		h.ctx.addAssistantMessage('hi there');
 		assert.deepEqual(h.lines, [], 'nothing is written synchronously');
 		h.turnEnd();
-		await tick(20);
+		await until(() => h.lines.length >= 2);
 		assert.deepEqual(h.lines, ['user|hello', 'assistant|hi there'], 'tool items are not spoken lines');
 		h.turnEnd();
 		await tick(5);
@@ -48,7 +53,7 @@ describe('conversation log through bodhi\'s history writer', () => {
 		await tick(2);
 		h.ctx.addAssistantMessage('talk to you next time');
 		h.turnEnd();
-		await tick(20);
+		await until(() => h.lines.length >= 4);
 		assert.deepEqual(h.lines, ['user|goodbye', 'assistant|bye', 'SESSION_END|voice_goodbye', 'assistant|talk to you next time']);
 	});
 
@@ -56,10 +61,10 @@ describe('conversation log through bodhi\'s history writer', () => {
 		const h = harness({ waitMs: 20 });
 		h.ctx.addUserMessage('bye');
 		h.turnEnd();
-		await tick(20);
+		await until(() => h.lines.length >= 1);
 		h.store.markBoundary('user_goodbye');
 		assert.deepEqual(h.lines, ['user|bye']);
-		await tick(40);
+		await until(() => h.lines.length >= 2);
 		assert.deepEqual(h.lines, ['user|bye', 'SESSION_END|user_goodbye']);
 		await tick(40);
 		assert.equal(h.lines.length, 2, 'written once');
@@ -70,13 +75,13 @@ describe('conversation log through bodhi\'s history writer', () => {
 		const h = harness({ suppress: () => ending });
 		h.ctx.addUserMessage('please summarize');
 		h.turnEnd();
-		await tick(20);
+		await until(() => h.lines.length >= 1);
 		ending = true;
 		h.store.markBoundary('user_goodbye');
 		h.ctx.addAssistantMessage('Farewell. Talk to you next time.');
 		h.ctx.addUserMessage('one more thing');
 		h.turnEnd();
-		await tick(20);
+		await until(() => h.lines.length >= 4);
 		assert.deepEqual(h.lines, [
 			'user|please summarize', 'SESSION_END|user_goodbye',
 			'assistant-after-end|Farewell. Talk to you next time.', 'user-after-end|one more thing',

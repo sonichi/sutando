@@ -24,25 +24,33 @@ const { wireGoodbye, goodbyeClientConnecting } = await import('../src/goodbye-wi
 const { createConversationClearHelper } = await import('../src/voice-continuity.js');
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+/** Waits for the condition, not for a time: generous limit for a slow or loaded machine. */
+async function until(cond: () => boolean, ms = 30_000): Promise<void> {
+	const stop = Date.now() + ms;
+	while (!cond()) { assert.ok(Date.now() < stop, 'the condition did not come true'); await tick(10); }
+}
+const logText = () => readFileSync(LOG, 'utf-8');
+const roles = () => logText().trim().split('\n').filter(Boolean).map((l) => l.split('|').slice(1).join('|'));
 
 // Every rig a test made: its boundary timer (20 ms) must not fire into the next test's log.
 const rigs: Array<{ drain(): Promise<void> }> = [];
-const settle = async () => { await tick(60); for (const r of rigs.splice(0)) await r.drain(); };
+const settle = async () => { for (const r of rigs.splice(0)) await r.drain(); };
 
 /**
  * A real VoiceSession (no network) with voice-agent's goodbye wiring: bodhi's own history writer feeds the
  * log store from its constructor, wireGoodbye comes next, then the handler that moves the logging cursor.
  * Words arrive the way the Gemini transport delivers them: transport.handleMessage(serverContent).
  */
-function rig(opts: { slowFirstWrite?: boolean; waitMs?: number } = {}) {
+function rig(opts: { slowFirstWrite?: number; waitMs?: number } = {}) {
 	let now = 0;
 	const win = createGoodbyeWindow(() => now);
 	const closingItems = new WeakSet<object>();
-	let slow = opts.slowFirstWrite === true;
+	let slow = (opts.slowFirstWrite ?? 0) > 0;
 	const store = new ConversationLogStore({
-		log: async (role, text, id, when) => { if (slow) { slow = false; await tick(40); } await bridge.logConversationAsync(role, text, id, when); },
+		log: async (role, text, id, when) => { if (slow) { slow = false; await tick(opts.slowFirstWrite ?? 0); } await bridge.logConversationAsync(role, text, id, when); },
 		boundary: (reason) => bridge.logSessionBoundaryAsync(reason),
 		suppress: (item) => closingItems.has(item),
+		settled: async () => { await (session as unknown as { historyWriter?: { drain(): Promise<void> } }).historyWriter?.drain(); },
 	}, opts.waitMs ?? 20);
 	const session = new VoiceSession({
 		sessionId: 's1', userId: 'user', apiKey: 'test-key', port: 0, host: '127.0.0.1',
@@ -64,7 +72,17 @@ function rig(opts: { slowFirstWrite?: boolean; waitMs?: number } = {}) {
 		transport.handleMessage({ serverContent: { turnComplete: true } });
 		await tick(5);
 	};
-	rigs.push({ drain: async () => { await tick(5); await store.drain(); } });
+	// Done when no mark is still waiting for its timer and both queues are empty: nothing fires into a later test's log.
+	const drain = async () => {
+		const writer = (session as unknown as { historyWriter: { drain(): Promise<void> } }).historyWriter;
+		for (;;) {
+			await tick(5);
+			await until(() => !(store as unknown as { pending: unknown }).pending);
+			await writer.drain(); await store.drain();
+			if (!(store as unknown as { pending: unknown }).pending) return;
+		}
+	};
+	rigs.push({ drain });
 	let connections = 0;
 	return {
 		win, store, session, client, turn, transport,
@@ -81,7 +99,7 @@ function rig(opts: { slowFirstWrite?: boolean; waitMs?: number } = {}) {
 			client('ended');
 			win.clientClosed();
 		},
-		drain: async () => { await tick(5); await store.drain(); },
+		drain,
 	};
 }
 
@@ -112,15 +130,30 @@ describe('words said while a goodbye closes the client', () => {
 		assert.equal(bridge.getRecentConversation(8), 'user: what did I just say\nassistant: I do not know');
 	});
 
-	it('the goodbye turn itself is written before the mark, as itself, also when an earlier write is still queued', async () => {
-		const r = rig({ slowFirstWrite: true, waitMs: 120 });
-		await r.turn('an earlier sentence'); // its write is slow: the goodbye turn queues behind it
-		await r.goodbyeWithWordsPending();
-		await tick(200); // the mark waits for its time; the slow write is over by then
-		await r.drain();
-		const file = readFileSync(LOG, 'utf-8').trim().split('\n').map((l) => l.split('|').slice(1).join('|'));
-		assert.deepEqual(file, ['user|an earlier sentence', 'user|thanks goodbye', 'assistant|farewell', 'SESSION_END|voice_goodbye']);
-	});
+	for (const slowMs of [300, 2_000]) {
+		it(`a slow disk (first write ${slowMs} ms) loses nothing and keeps every line on its side of the mark, also with a mark timer shorter than the write`, async () => {
+			const r = rig({ slowFirstWrite: slowMs, waitMs: 20 });
+			await r.turn('what color was the cat', 'orange'); // its write is slow: later turns queue behind it
+			await r.goodbyeWithWordsPending();
+			r.advance(12_000);
+			r.connect();
+			r.advance(200);
+			await r.turn('marker phrase copper walrus', 'welcome back'); // the late transcript, then turn complete
+			r.client('started');
+			await r.turn('what did I just say', 'nothing');
+			const expected = [
+				'user|what color was the cat', 'assistant|orange',
+				'user|thanks goodbye', 'assistant|farewell',
+				'SESSION_END|voice_goodbye',
+				'user-after-end|marker phrase copper walrus', 'assistant-after-end|welcome back',
+				'user|what did I just say', 'assistant|nothing',
+			];
+			await until(() => roles().length >= expected.length);
+			await r.drain();
+			assert.deepEqual(roles(), expected);
+			assert.equal(bridge.getRecentConversation(8), 'user: what did I just say\nassistant: nothing');
+		});
+	}
 
 	it('the provider\'s own speech starts (one with every transcript chunk, never an end) leave nothing pending', async () => {
 		const r = rig();

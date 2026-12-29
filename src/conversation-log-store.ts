@@ -16,6 +16,8 @@ export interface ConversationLogStoreDeps {
 	boundary(reason: string): Promise<void>;
 	/** True for an item said while a goodbye closed the session (decided at its turn's end): it is logged as after-end, after the mark. */
 	suppress(item: ConversationItem): boolean;
+	/** Resolves once the history writer has handed over every turn flushed so far (its own queue, ahead of this store's). */
+	settled?(): Promise<void>;
 }
 
 /** How long a boundary waits for the items said before it, when no later item arrives. */
@@ -45,8 +47,8 @@ export class ConversationLogStore implements ConversationHistoryStore {
 
 	/** The session ended at this moment: the marker goes after every item said before it. */
 	markBoundary(reason: string): void {
-		if (this.pending) void this.chain(() => this.writeBoundary());
-		const timer = setTimeout(() => { void this.chain(() => this.writeBoundary()); }, this.boundaryWaitMs);
+		if (this.pending) void this.writeBoundaryWhenSettled();
+		const timer = setTimeout(() => { void this.writeBoundaryWhenSettled(); }, this.boundaryWaitMs);
 		timer.unref?.();
 		this.pending = { reason, at: Date.now(), timer };
 	}
@@ -60,6 +62,12 @@ export class ConversationLogStore implements ConversationHistoryStore {
 	async getSession(_sessionId: string): Promise<SessionRecord | null> { return null; }
 	async getSessionItems(_sessionId: string): Promise<ConversationItem[]> { return []; }
 	async listUserSessions(_userId: string): Promise<SessionSummary[]> { return []; }
+
+	/** The mark goes after the turns the writer still holds, which a slow write can leave behind its timer. */
+	private async writeBoundaryWhenSettled(): Promise<void> {
+		try { await this.deps.settled?.(); } catch { /* the mark is written anyway */ }
+		await this.chain(() => this.writeBoundary());
+	}
 
 	private async writeBoundary(): Promise<void> {
 		if (!this.pending) return;

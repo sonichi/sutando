@@ -639,6 +639,7 @@ const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
 	suppress: (item) => closingItems.has(item),
+	settled: async () => { await (voiceSessionRef as any)?.historyWriter?.drain?.(); },
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
 // compares against userTurnCount, which resets per logical session — every

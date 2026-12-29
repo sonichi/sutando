@@ -30,7 +30,13 @@ const at = (n: number) => new Date(Date.UTC(2026, 11, 29, 18, 0, n));
 
 // Every store a test made: its boundary timer (20 ms) must not fire into the next test's log.
 const stores: Array<{ drain(): Promise<void> }> = [];
-const settle = async () => { await new Promise((r) => setTimeout(r, 60)); for (const s of stores.splice(0)) await s.drain(); };
+const settle = async () => {
+	for (const s of stores.splice(0)) {
+		const stop = Date.now() + 30_000;
+		while ((s as unknown as { pending: unknown }).pending) { assert.ok(Date.now() < stop, 'a mark is still waiting for its timer'); await new Promise((r) => setTimeout(r, 5)); }
+		await s.drain();
+	}
+};
 
 // The store as voice-agent wires it: the real async writers, suppress() while the session closes.
 function session() {
