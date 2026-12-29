@@ -67,6 +67,46 @@ class Setup(Common):
             self.assertEqual(after, {k: v for k, v in before.items() if k != ".config/ag2-sparrow/relay.env"})
             self.assertFalse((self.home / ".config" / "ag2-sparrow-hatch").exists())
 
+    def test_an_agent_id_that_is_not_an_mxid_refuses_before_anything_is_looked_at(self):
+        r = self.cli("setup", "--mxid", "nope", "--no-service")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is not an MXID", r.stderr)
+        self.assertFalse((self.home / ".config" / "ag2-sparrow-hatch").exists())
+
+    def test_a_token_path_that_is_not_a_file_or_cannot_be_read_is_refused(self):
+        path = self.token()
+        with mock.patch.object(hatch_cli.gateway_credential_io, "read_file", return_value=(None, "too large")):
+            r = self.setup_cmd(rc=2)
+        self.assertIn("cannot be read (too large)", r.stderr)
+        path.unlink()
+        path.mkdir()
+        r = self.setup_cmd(rc=2)
+        self.assertIn("is not a regular file", r.stderr)
+
+    def test_an_install_that_wrote_no_config_is_reported_with_its_exit_code(self):
+        self.token()
+        with mock.patch.object(hatch_cli, "install", return_value=3):
+            r = self.setup_cmd(rc=3)
+        self.assertIn("install did not finish (exit 3); the install config is not there", r.stdout)
+
+    def test_a_registered_hook_with_another_definition_is_printed_again_in_full(self):
+        self.token()
+        self.setup_cmd()
+        registered = self.register("ag2-sparrow-hatch")
+        registered.write_text(registered.read_text().replace('"poll_interval_secs": 5', '"poll_interval_secs": 9'))
+        r = self.setup_cmd()
+        self.assertIn("hook ag2-sparrow-hatch: not registered with this definition yet", r.stdout)
+        self.assertIn('"poll_interval_secs": 5', r.stdout)
+        self.assertNotIn("REQUIRED", r.stdout)
+
+    def test_a_missing_staged_definition_is_said_not_raised(self):
+        self.token()
+        self.setup_cmd()
+        with mock.patch.object(hatch_cli, "install", return_value=0), \
+                mock.patch.object(hatch_cli, "staged_definition_path", return_value=self.home / "none.json"):
+            r = self.setup_cmd()
+        self.assertIn("hook ag2-sparrow-hatch: no definition was staged (install exit 0)", r.stdout)
+
     def test_the_output_is_facts_with_both_definitions_in_full_and_no_token(self):
         self.token()
         r = self.setup_cmd()
