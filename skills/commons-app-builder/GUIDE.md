@@ -63,7 +63,7 @@ the whole call.
 | `now()`, `clock` | Estimated server time (`NaN` until the first sample). |
 
 The bridge allows 30 writes and 20 reads a minute per page, one watch per database, and 20,000
-bytes per write. A page's first write asks the viewer "may this page edit data in this room?". Until
+bytes per write. Newer clients also allow only 60 watches started a minute. A page's first write asks the viewer "may this page edit data in this room?". Until
 they answer, writes are refused with "waiting for the viewer's answer", and `members()` and
 `personId()` reject with "page permission required". A "no" gives "not allowed by the viewer".
 Editing the page asks again.
@@ -156,6 +156,13 @@ board grouped by the status column if there is one.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
+- **Check that the watch started,** where the client can tell. `onChange` returns its stop
+  function. In newer clients that function carries a `ready` promise: it resolves once the watch
+  is running, which doesn't mean that rows have arrived, and rejects when the watch is refused,
+  for example at the limit of 60 started a minute. A refused watch never calls your function, so
+  without this check the page just stays empty. Older clients have no `ready`, so ask with `?.`:
+  `const stop = db.onChange(id, render); stop.ready?.catch((e) => show('error', e.message));`
+  Show the reason, and wait before starting the watch again.
 - **`show(kind, text)`** in these examples is the page's own helper for its one message of that
   kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
