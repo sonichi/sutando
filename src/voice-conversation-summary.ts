@@ -35,10 +35,11 @@ export const SUMMARY_THRESHOLD_TOKENS = 6000;
 export const SUMMARY_KEEP_RECENT = 10;
 
 /** The spoken lines as the summary, the work task and the end-of-call task show them: the last `keep` of
- *  `items`, or all. Cleaned over all of them first, since a line may hold the value of a command before it. */
-export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>, keep = Infinity): string {
+ *  `items`, or all. Cleaned over all of them first, since a line may hold the value of a command before it.
+ *  `conversation`: the live one they are from, when they are only a part of it. */
+export function renderItems(items: ReadonlyArray<{ role: string; content?: string | null }>, keep = Infinity, conversation = items): string {
 	const spoken = items.filter((i) => (i.role === 'user' || i.role === 'assistant') && i.content?.trim());
-	const cleaned = cleanVaultTurns(spoken, undefined, items).texts;
+	const cleaned = cleanVaultTurns(spoken, undefined, conversation).texts;
 	const lines = spoken.map((i, n) => `${i.role}: ${cleaned[n].replace(/\s+/g, ' ').trim()}`);
 	return lines.slice(Math.max(0, lines.length - keep)).join('\n');
 }
