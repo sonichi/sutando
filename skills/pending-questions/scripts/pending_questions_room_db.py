@@ -303,7 +303,7 @@ def local_close_allowed(ws: Path, ask_id: str) -> tuple:
 HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "superseded, no answer given",
               "expired": "expired, no answer given"}
 NOTE_IN_DM = "with a note in the DM"
-ANSWERED_IN_CHAT = "Answered in chat: "
+ANSWERED_IN_CHAT = cards.ANSWERED_IN_CHAT
 
 
 def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
@@ -359,16 +359,21 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None
         if how not in (None, "chat") or answer is not None:
             return False, "not closed: --chose goes with --how chat only; nothing changed"
         how = "chat"
-        label, why = cards.chosen_option(manager, ask_id, chose)
-        if label is None:
-            return False, f"not closed: {why}"
     if how == "chat" and (why := _card_decides(Path(workspace), ask_id)):
         return False, why
+    if chose:
+        # The card closes first, under the store lock, so a tap and these words never both count.
+        label, why = cards.close_with_choice(manager, ask_id, chose)
+        if label is None:
+            return False, f"not closed: {why}"
     ok, msg = _close_row(workspace, ask_id, status,
                          answer if answer is not None else {"how": how, **({"chose": label} if label else {})})
+    if label and not ok:
+        return False, (f"the card is closed as “{ANSWERED_IN_CHAT}{label}” but the row was not written: {msg}; "
+                       "run the same command again to finish")
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
-            gone = cards.retire_cards(manager, ask_id, f"{ANSWERED_IN_CHAT}{label}" if label and ok else "")
+            gone = cards.retire_cards(manager, ask_id)
         except Exception as e:  # noqa: BLE001 — the row's close stands; a live card is only reported
             msg += f"; its decision card could not be retired ({type(e).__name__}: {e})"
         else:

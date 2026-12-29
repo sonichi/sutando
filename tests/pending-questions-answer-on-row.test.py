@@ -25,6 +25,8 @@ sys.modules["pq_room_db_tests"] = base
 _spec.loader.exec_module(base)
 adapter, pqs, reader, cards = base.adapter, base.pqs, base.reader, base.adapter.cards
 HOST, ROOM = base.HOST, base.ROOM
+REPO = HERE.parent
+PQ = REPO / "skills" / "pending-questions" / "scripts"
 from hitl.projector import fallback_body  # noqa: E402
 from hitl.schema import Action, ActionReply, HumanRequirement, StaleRequirementError  # noqa: E402
 AT = 1_798_000_000.0   # 2026-12-23 04:26 UTC
@@ -197,6 +199,78 @@ class Chose(Row):
                                             guard=req.guard))
         self.assertIsNone(self.m.get(self.card.id).chosen_action)
 
+    def tap(self, action_id):
+        req = self.m.get(self.card.id)
+        self.m.apply_action(ActionReply(hitl_id=req.id, expected_revision=req.revision, action_id=action_id,
+                                        guard=req.guard))
+
+    def test_a_tap_before_the_card_is_closed_wins_and_the_words_change_nothing(self):
+        real = adapter._card_decides
+        adapter._card_decides = lambda ws, ask: self.tap("option-1") or real(ws, ask)   # lands before the lock
+        self.addCleanup(setattr, adapter, "_card_decides", real)
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("tap on “Hold” answered", msg)
+        req = self.m.get(self.card.id)
+        self.assertEqual((req.status, req.chosen_action, req.closed_note()), ("in_progress", "option-1", ""))
+        self.assertEqual([c["action_id"] for c in cards.answered_cards(self.m)], ["option-1"], "its click turn comes")
+        self.assertIsNone(self.answer_cell())
+        self.assertIsNone(self.closed_cell())
+
+    def test_a_tap_between_the_cards_close_and_the_rows_write_is_stale_and_the_row_agrees_with_the_card(self):
+        real = adapter._close_row
+        seen = []
+
+        def close_row(*a, **kw):
+            with self.assertRaises(StaleRequirementError):
+                self.tap("option-1")
+            seen.append(self.m.get(self.card.id).closed_note())
+            return real(*a, **kw)
+        with mock.patch.object(adapter, "_close_row", close_row):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(seen, ["Answered in chat: Approve"], "the card was closed before the row was written")
+        self.assertIsNone(self.m.get(self.card.id).chosen_action)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Approve")
+
+    def test_the_card_is_closed_under_the_store_lock(self):
+        import subprocess
+        real_cancel, outcome = self.m.cancel, []
+        child = (f"import sys; sys.path[:0]=[{str(REPO / 'src')!r}, {str(PQ)!r}]\n"
+                 "import pending_questions_clicks as c\n"
+                 "from hitl.schema import ActionReply\n"
+                 f"m = c.manager_for({str(self.ws)!r}); m.store.lock_timeout = 0.3\n"
+                 f"r = m.get({self.card.id!r})\n"
+                 "try:\n"
+                 "    m.apply_action(ActionReply(hitl_id=r.id, expected_revision=r.revision, action_id='option-1', guard=r.guard))\n"
+                 "    print('tapped')\n"
+                 "except Exception as e:\n"
+                 "    print(type(e).__name__)\n")
+
+        def cancel(*a, **kw):   # another process taps while the card is being closed
+            outcome.append(subprocess.run([sys.executable, "-I", "-c", child], capture_output=True, text=True,
+                                          timeout=60).stdout.strip())
+            return real_cancel(*a, **kw)
+        with mock.patch.object(self.m, "cancel", cancel):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", manager=self.m, chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertNotEqual(outcome, ["tapped"])
+        self.assertIsNone(self.m.get(self.card.id).chosen_action)
+
+    def test_a_row_that_cannot_be_written_leaves_the_card_closed_and_a_second_run_finishes(self):
+        with mock.patch.object(adapter, "_close_row", lambda *a, **kw: (False, "room down")):
+            ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("row was not written", msg)
+        self.assertIn("run the same command again", msg)
+        self.assertEqual(self.m.get(self.card.id).closed_note(), "Answered in chat: Approve")
+        self.assertIsNone(self.answer_cell())
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.answer_cell(), "Answered in chat: Approve")
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Hold")
+        self.assertFalse(ok, "a closed card takes no other option")
+
     def test_an_unknown_option_is_refused_and_nothing_changes(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Reject")
         self.assertFalse(ok)
@@ -215,7 +289,7 @@ class Chose(Row):
                                         guard=req.guard))
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
         self.assertFalse(ok)
-        self.assertIn("already answered", msg)
+        self.assertIn("answered the card", msg)
         self.assertIsNone(self.answer_cell())
 
     def test_without_chose_the_close_reads_as_before(self):
