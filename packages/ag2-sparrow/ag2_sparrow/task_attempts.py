@@ -1481,7 +1481,8 @@ def compare_with_server(records: "dict | None", local_wire_tids, server_tasks: l
 
 def make_durable(path: Path) -> None:
     """Sync an existing file and its directory entry; OSError when either cannot be."""
-    with open(path, "rb") as fh:
+    # Windows flushes only a file opened for writing.
+    with open(path, "r+b" if os.name == "nt" else "rb") as fh:
         os.fsync(fh.fileno())
     agent_turn._fsync_dir(path.parent)
 

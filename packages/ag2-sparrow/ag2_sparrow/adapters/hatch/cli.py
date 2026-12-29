@@ -1601,6 +1601,30 @@ def wait(args) -> int:
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "nothing posted"):
         return REPLY_NOT_POSTED
+    try:
+        return _wait(result_dir, task_dir, tid, instance)
+    except task_hold.HoldsUnavailable:  # an OSError too, but running it again can't help
+        print("nothing posted: " + _without_holds(result_dir, tid, f"what was said before about {tid} can't be read on "
+              "this system. Don't run wait again; it stays open, answer it with reply"), file=sys.stderr)
+        return REPLY_NOT_POSTED
+
+
+def _without_holds(result_dir: Path, tid: str, otherwise: str) -> str:
+    """What is known of `tid` where holds can't be read; `otherwise` when nothing says it is answered or may be held."""
+    try:
+        settled = task_settled(result_dir, tid)
+    except OSError:  # a result file that can't be read
+        settled = False
+    if settled:
+        return f"{tid}.txt already has a reply or result"
+    if task_hold.maybe_held(result_dir, tid):
+        return (f"{tid} may already wait for your owner's OK, which can't be read on this system. Don't run this again, and "
+                "answer it with reply only once you know what your owner said")
+    return otherwise
+
+
+def _wait(result_dir: Path, task_dir: Path, tid: str, instance: str) -> int:
+    from . import still_open
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
     if not fields.get("room_id") or not still_open.is_message(fields):
         print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
@@ -1614,6 +1638,8 @@ def wait(args) -> int:
         return REPLY_NOT_POSTED
     try:
         came = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
+    except task_hold.HoldsUnavailable:
+        raise                             # an OSError too, but running it again can't help
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
@@ -1646,6 +1672,11 @@ def hold(args) -> int:
         return 2
     result_dir, task_dir, tid, _item, instance = found
     if _nothing_goes_out(cfg, tid, "NOT held"):
+        return REPLY_NOT_POSTED
+    if not task_hold.available():
+        print("NOT held: " + _without_holds(result_dir, tid, "holds aren't available on this system yet, and your owner was "
+              "not asked. Don't run hold again; answer the item with reply and say there that it needs your owner's OK"),
+              file=sys.stderr)
         return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):

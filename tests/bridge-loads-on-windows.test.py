@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
 from ag2_sparrow import (bounded_file_read, connect_common as cm, deleted_binding, delivery_destination,  # noqa: E402
-                         gateway_instance, task_hold, team_result_guard)
+                         gateway_instance, task_attempts, task_hold, team_result_guard)
 from ag2_sparrow.delivery_core.contract import Defer  # noqa: E402
 
 # The core loads its own copy of these two files from src/.
@@ -153,6 +154,25 @@ class HoldsRefuse(Base):
         (self.dir / task_hold.HOLD_DIR).mkdir()
         for ts in (0, *task_hold.STILL_OPEN):
             self.assertIsInstance(task_hold.line_veto(self.dir, TID, ts), Defer)
+
+
+class SavedServe(Base):
+    def test_a_copy_already_saved_is_flushed_on_a_handle_each_system_accepts(self):
+        saved = self.dir / "serve.json"
+        saved.write_bytes(b"{}\r\n")
+        task_attempts.make_durable(saved)
+        self.assertEqual(saved.read_bytes(), b"{}\r\n")
+        for system, mode in (("nt", "r+b"), ("posix", "rb")):
+            fake = types.SimpleNamespace(**{**vars(os), "name": system, "fsync": mock.Mock()})
+            with self.subTest(system), mock.patch.object(task_attempts, "os", fake), \
+                    mock.patch.object(task_attempts, "open", side_effect=open, create=True) as opened:
+                task_attempts.make_durable(saved)
+            opened.assert_called_once_with(saved, mode)
+            fake.fsync.assert_called_once()
+        saved.unlink()
+        with self.assertRaises(FileNotFoundError):
+            task_attempts.make_durable(saved)
+        self.assertEqual(os.listdir(self.dir), [])
 
 
 class ReadsWithoutNofollow(Base):

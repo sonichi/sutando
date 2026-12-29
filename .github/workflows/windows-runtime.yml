@@ -256,6 +256,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-proactive-explicit-room-without-default.test.py failed' }
           python tests/gateway-destined-proactive-not-claimed.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'gateway-destined-proactive-not-claimed.test.py failed' }
+          python tests/hatch-hold-unavailable.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'hatch-hold-unavailable.test.py failed' }
           python tests/bridge-loads-on-windows.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'bridge-loads-on-windows.test.py failed' }
           python tests/gateway-untaken-rejection.test.py
