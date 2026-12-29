@@ -5938,8 +5938,16 @@ def _reported_core_status(core_health: "dict | None" = None) -> tuple[str | None
     return status, step
 
 
+# Abnormal reasons that only a person ends; a failing local check never replaces one of them.
+PERSON_REASONS = frozenset({"needs-login", "login", "quota-limit", "usage-limit", "session-limit",
+                            "out-of-credits", "permission", "awaiting-input", "selection",
+                            "fable-limit-unfocused", "turn-rejected", "session-account"})
+
+
 def _diagnostic_health(health: "dict | None") -> "dict | None":
     """A fresh failing independent check is a quiet structured health warning."""
+    if health and health.get("condition") == "abnormal" and health.get("reason") in PERSON_REASONS:
+        return health
     try:
         report = json.loads((_STATE / "agent-health.json").read_text())
         ts, total, failures = (report[k] for k in ("checked_at", "total", "failures"))
