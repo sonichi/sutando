@@ -6,7 +6,7 @@
  * orders the session-end boundary marker against the items by time, so a goodbye said before the
  * marker never lands after it.
  */
-import { afterEndRole } from './conversation-after-end.js';
+import { afterEndRole } from './conversation-store-after-end.js';
 import type { ConversationHistoryStore, ConversationItem, SessionRecord, SessionReport, SessionSummary } from 'bodhi-realtime-agent';
 
 export interface ConversationLogStoreDeps {

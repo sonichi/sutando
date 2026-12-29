@@ -43,7 +43,7 @@ import { Worker } from 'node:worker_threads';
 import { mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { resolveWorkspace } from './workspace_default.js';
-import { AFTER_END_SUFFIX } from './conversation-after-end.js';
+import { AFTER_END_SUFFIX } from './conversation-store-after-end.js';
 import { runConversationStoreMigrations } from './conversation-store-migrations.js';
 
 const DB_PATH = process.env.SUTANDO_CONVERSATION_DB

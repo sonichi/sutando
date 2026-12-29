@@ -23,10 +23,10 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
+import { isAfterEndLine } from '../../../src/conversation-store-after-end.js';
 import { resolveWorkspace } from '../../../src/workspace_default.js';
 import { personalPath } from '../../../src/util_paths.js';
 import { agentDisplayName } from '../../../src/agent-display-name.js';
-import { isAfterEndLine } from '../../../src/conversation-after-end.js';
 import { promptLineText } from '../../../src/conversation-line-limit.js';
 
 const WORKSPACE_DIR = resolveWorkspace();

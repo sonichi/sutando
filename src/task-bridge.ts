@@ -24,11 +24,11 @@ import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
 import { resolvePython } from './python-binary.js';
+import { isAfterEndLine } from './conversation-store-after-end.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
 import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { cleanVaultSet, cleanVaultTurns, NOT_OWNER_WORDS } from './vault-set-clean.js';
-import { isAfterEndLine } from './conversation-after-end.js';
 import { LOG_WRITE_MAX_CHARS, RESULT_LOG_MAX_CHARS, promptLineText } from './conversation-line-limit.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
