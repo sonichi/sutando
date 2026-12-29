@@ -391,9 +391,17 @@ body: { "id": "ask-…", "body": "", "consolidated_into": "ask-…",
         "capabilities": ["voice-outcome-v1"], "dm_only": false }  // an honoured fold
 body: { "id": "ask-…", "body": "", "status": "failed",
         "capabilities": ["voice-outcome-v1"], "dm_only": false }  // a relay ask's refused result
+body: { "id": "task-123", "status": "rejected", "error_code": "agent_storage_full" }  // never stored here
 ```
 
-**The voice-outcome contract (`capabilities`, `dm_only`).** Every result carries
+**`rejected` (a message this client cannot store).** Sent for a task it never acked and holds nowhere, in the serve
+where storing it failed for the fourth time or later, at least two minutes after the first. `error_code` is
+`agent_storage_full`, `agent_access_denied`, `agent_storage_error`, `agent_text_error` or `agent_intake_error`. It
+goes after every ack of that poll and within seconds of it, or not at all: it has no outbox item and no retry, and
+the next serve decides again. The count is kept on disk; where even that can't be written, a client that starts anew
+for each poll never reaches the limit. An `ack_first` task, a wake and a later generation are never rejected.
+
+**The voice-outcome contract (`capabilities`, `dm_only`).** Every result but such a `rejected` one carries
 `"capabilities": ["voice-outcome-v1"]` and an explicit boolean `dm_only`: `true`
 when the body carries `[dm-only]` anywhere (a standalone marker line is stripped
 from `body`; an inline mention stays in it), `false` otherwise, a skip and a fold
