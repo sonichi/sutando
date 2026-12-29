@@ -8,10 +8,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { resolveCredential } from './credential-resolver.js';
-import { writeFileSync, unlinkSync, readFileSync, readlinkSync, existsSync, statSync } from 'node:fs';
+import { writeFileSync, unlinkSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { PLAYBACK_PATH, VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { PLAYBACK_PATH } from './tmp-paths.js';
+import { voiceTranscriptPath, readPhoneCurrent, subtitleSrtPath, removeLiveFile, ensureLiveTranscriptDir } from './live-transcript.js';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { demoStateRef, narrationSpeakingRef, lastSpokenRef, nextDescRef, scrollPausedRef } from './recording-state.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
@@ -188,8 +189,6 @@ export function isRecordingMuted(): boolean {
 // When subtitle=true, captures conversation transcript during recording
 // and burns it as SRT into the video when recording stops.
 // Symlink points to the active call's transcript (phone or voice agent)
-const LIVE_TRANSCRIPT_SYMLINK = '/tmp/sutando-live-transcript.txt';
-const LIVE_TRANSCRIPT_SRT_PATH = '/tmp/sutando-live-transcript-subtitle.srt';
 let liveTranscriptRecordingStart = 0;
 let liveTranscriptBaselineLines = 0;
 
@@ -200,11 +199,10 @@ let liveTranscriptBaselineLines = 0;
 // current session is voice-agent.
 function getRecentUserSpeech(): string {
 	const candidates: string[] = [];
-	if (existsSync(VOICE_TRANSCRIPT_PATH)) candidates.push(VOICE_TRANSCRIPT_PATH);
-	try {
-		const phonePath = readlinkSync(LIVE_TRANSCRIPT_SYMLINK);
-		if (existsSync(phonePath)) candidates.push(phonePath);
-	} catch {}
+	const voicePath = voiceTranscriptPath();
+	if (existsSync(voicePath)) candidates.push(voicePath);
+	const phonePath = readPhoneCurrent();
+	if (phonePath && existsSync(phonePath)) candidates.push(phonePath);
 	let bestPath = '';
 	let bestMtime = 0;
 	for (const p of candidates) {
@@ -227,7 +225,7 @@ let liveTranscriptResolvedPath = '';
 
 function countTranscriptLines(): number {
 	try {
-		const p = liveTranscriptResolvedPath || LIVE_TRANSCRIPT_SYMLINK;
+		const p = liveTranscriptResolvedPath || readPhoneCurrent();
 		if (!existsSync(p)) return 0;
 		return readFileSync(p, 'utf8').split('\n').filter(l => l.startsWith('[')).length;
 	} catch { return 0; }
@@ -237,7 +235,7 @@ function countTranscriptLines(): number {
 function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 	if (liveTranscriptRecordingStart === 0) return null;
 	try {
-		const p = liveTranscriptResolvedPath || LIVE_TRANSCRIPT_SYMLINK;
+		const p = liveTranscriptResolvedPath || readPhoneCurrent();
 		if (!existsSync(p)) return null;
 		const allLines = readFileSync(p, 'utf8').split('\n').filter(l => l.startsWith('['));
 		const newLines = allLines.slice(liveTranscriptBaselineLines);
@@ -312,7 +310,8 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 			srt += `${i + 1}\n${fmtTime(start)} --> ${fmtTime(end)}\n${entries2[i].text}\n\n`;
 		}
 
-		writeFileSync(LIVE_TRANSCRIPT_SRT_PATH, srt);
+		ensureLiveTranscriptDir();
+		writeFileSync(subtitleSrtPath(), srt, { mode: 0o600 });
 		console.log(`${ts()} [ScreenRecord] live transcript SRT: ${entries.length} blocks`);
 
 		const outPath = videoPath.replace('.mov', '-subtitled.mov');
@@ -328,7 +327,7 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 			[
 				'-y',
 				'-i', videoPath,
-				'-vf', `subtitles=${LIVE_TRANSCRIPT_SRT_PATH}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
+				'-vf', `subtitles=${subtitleSrtPath()}:force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=30'`,
 				'-c:v', 'h264_videotoolbox',
 				'-b:v', '500k',
 				'-c:a', 'aac',
@@ -342,6 +341,8 @@ function burnLiveTranscriptSubtitles(videoPath: string): string | null {
 		}
 	} catch (err) {
 		console.log(`${ts()} [ScreenRecord] live transcript subtitle failed: ${err}`);
+	} finally {
+		removeLiveFile(subtitleSrtPath());
 	}
 	return null;
 }
@@ -495,7 +496,7 @@ export const scrollAndDescribeTool: ToolDefinition = {
 			const captureRes = await fetch('http://localhost:7845/capture', _capTok2 ? { headers: { 'X-Sutando-Capture-Token': _capTok2 } } : {});
 			const captureData = await captureRes.json() as { status: string; path?: string };
 			const firstDesc = captureData.path ? await describeScreenshot(captureData.path) : '';
-			try { unlinkSync(LIVE_TRANSCRIPT_SRT_PATH); } catch {}
+			removeLiveFile(subtitleSrtPath());
 			const startRaw = execFileSync('python3', ['skills/screen-record/scripts/record.py', 'start'], { timeout: 10_000 }).toString().trim();
 			let recordingPath = '';
 			try { recordingPath = JSON.parse(startRaw).path || ''; } catch {}
@@ -503,9 +504,8 @@ export const scrollAndDescribeTool: ToolDefinition = {
 			const subtitledPath = recordingPath ? recordingPath.replace('.mov', '-narrated-subtitled.mov') : '';
 			// Set subtitle baseline — pick whichever transcript was updated more recently.
 			// Voice agent writes to -voice.txt; phone conversation-server writes to -CA{sid}.txt via symlink.
-			const voiceTranscript = VOICE_TRANSCRIPT_PATH;
-			let phoneTranscript = '';
-			try { phoneTranscript = readlinkSync(LIVE_TRANSCRIPT_SYMLINK); } catch {}
+			const voiceTranscript = voiceTranscriptPath();
+			const phoneTranscript = readPhoneCurrent();
 			if (existsSync(voiceTranscript) && phoneTranscript && existsSync(phoneTranscript)) {
 				// Both exist — use whichever was modified more recently
 				const vMtime = statSync(voiceTranscript).mtimeMs;
@@ -848,10 +848,10 @@ export const screenRecordTool: ToolDefinition = {
 				demoStateRef.value = 'recording';
 				// Track transcript baseline for live subtitle generation (only if user wants subtitles)
 				if (subtitle) {
-					try { liveTranscriptResolvedPath = readlinkSync(LIVE_TRANSCRIPT_SYMLINK); } catch { liveTranscriptResolvedPath = ''; }
+					liveTranscriptResolvedPath = readPhoneCurrent();
 					liveTranscriptRecordingStart = Date.now();
 					liveTranscriptBaselineLines = countTranscriptLines();
-					try { unlinkSync(LIVE_TRANSCRIPT_SRT_PATH); } catch {}
+					removeLiveFile(subtitleSrtPath());
 					console.log(`${ts()} [ScreenRecord] live transcript subtitles enabled`);
 				} else {
 					liveTranscriptRecordingStart = 0;

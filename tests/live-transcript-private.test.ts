@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+
+const ws = mkdtempSync(join(tmpdir(), 'live-tr-ws-'));
+process.env.SUTANDO_TEST_MODE = '1';
+process.env.SUTANDO_WORKSPACE = ws;
+const lt = await import('../src/live-transcript.js');
+const mode = (p: string) => lstatSync(p).mode & 0o777;
+const listTmp = () => new Set(readdirSync(tmpdir()).filter(n => n.startsWith('sutando-live-transcript')));
+
+after(() => rmSync(ws, { recursive: true, force: true }));
+
+test('folder is 0700 under the workspace state dir and files are 0600', () => {
+	const p = lt.phoneTranscriptPath('CA' + 'a'.repeat(32));
+	assert.ok(lt.startLiveTranscript(p, 'head\n'));
+	lt.appendLiveTranscript(p, '[00:00:01] Caller: hi\n');
+	assert.equal(lt.liveTranscriptDir(), join(ws, 'state', 'live-transcript'));
+	assert.equal(mode(lt.liveTranscriptDir()), 0o700);
+	assert.equal(mode(p), 0o600);
+	assert.match(readFileSync(p, 'utf8'), /Caller: hi/);
+	lt.endPhoneTranscript('CA' + 'a'.repeat(32));
+});
+
+test('a folder that already exists with a wider mode is tightened', () => {
+	lt.ensureLiveTranscriptDir();
+	rmSync(lt.liveTranscriptDir(), { recursive: true });
+	mkdirSync(lt.liveTranscriptDir(), { mode: 0o755 });
+	lt.ensureLiveTranscriptDir();
+	assert.equal(mode(lt.liveTranscriptDir()), 0o700);
+});
+
+test('a symlinked folder is refused', () => {
+	rmSync(lt.liveTranscriptDir(), { recursive: true });
+	const elsewhere = mkdtempSync(join(tmpdir(), 'live-tr-else-'));
+	symlinkSync(elsewhere, lt.liveTranscriptDir());
+	assert.equal(lt.startLiveTranscript(lt.voiceTranscriptPath(), 'x'), false);
+	assert.deepEqual(readdirSync(elsewhere), []);
+	rmSync(lt.liveTranscriptDir());
+	rmSync(elsewhere, { recursive: true });
+});
+
+test('call end removes the transcript and the current-call link', () => {
+	const sid = 'CA' + 'b'.repeat(32);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(sid), 'h\n');
+	lt.setPhoneCurrent(sid);
+	assert.equal(lt.readPhoneCurrent(), lt.phoneTranscriptPath(sid));
+	lt.endPhoneTranscript(sid);
+	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false);
+	assert.equal(lt.readPhoneCurrent(), '');
+	lt.appendLiveTranscript(lt.phoneTranscriptPath(sid), 'late\n');
+	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false, 'a late line does not recreate the file');
+});
+
+test('ending one call leaves the link of another owner call alone', () => {
+	const a = 'CA' + 'c'.repeat(32), b = 'CA' + 'd'.repeat(32);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(a), 'h');
+	lt.startLiveTranscript(lt.phoneTranscriptPath(b), 'h');
+	lt.setPhoneCurrent(b);
+	lt.endPhoneTranscript(a);
+	assert.equal(lt.readPhoneCurrent(), lt.phoneTranscriptPath(b));
+	lt.endPhoneTranscript(b);
+});
+
+test('leftovers of a crashed run are removed at start, per kind', () => {
+	const sid = 'CA' + 'e'.repeat(32);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(sid), 'h');
+	lt.setPhoneCurrent(sid);
+	lt.startLiveTranscript(lt.voiceTranscriptPath(), 'h');
+	writeFileSync(lt.subtitleSrtPath(), 'x');
+	lt.removeLeftoverTranscripts('phone');
+	assert.equal(existsSync(lt.phoneTranscriptPath(sid)), false);
+	assert.equal(lt.readPhoneCurrent(), '');
+	assert.ok(existsSync(lt.voiceTranscriptPath()), 'the voice file is not the phone server leftover');
+	lt.removeLeftoverTranscripts('voice');
+	assert.equal(existsSync(lt.voiceTranscriptPath()), false);
+	assert.equal(existsSync(lt.subtitleSrtPath()), false);
+	assert.deepEqual(readdirSync(lt.liveTranscriptDir()), []);
+});
+
+test('old temp-folder files are removed by exact name; other files stay', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'live-tr-legacy-'));
+	const old = join(tmpdir(), 'sutando-live-transcript-voice.txt');
+	const oldCall = join(tmpdir(), 'sutando-live-transcript-CA' + 'f'.repeat(32) + '.txt');
+	const keep = join(tmpdir(), 'sutando-live-transcript-notes.txt');
+	const keepCall = join(tmpdir(), 'sutando-live-transcript-CA' + 'f'.repeat(31) + '.txt');
+	for (const p of [old, oldCall, keep, keepCall]) writeFileSync(p, 'x');
+	try {
+		lt.removeLegacyTmpTranscripts();
+		assert.equal(existsSync(old), false);
+		assert.equal(existsSync(oldCall), false);
+		assert.ok(existsSync(keep));
+		assert.ok(existsSync(keepCall));
+	} finally {
+		for (const p of [old, oldCall, keep, keepCall]) rmSync(p, { force: true });
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test('writers and readers share the one path helper; no /tmp literal remains', () => {
+	const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
+	const phone = read('../skills/phone-conversation/scripts/conversation-server.ts');
+	const rec = read('../src/recording-tools.ts');
+	const voice = read('../src/voice-agent.ts');
+	for (const [name, src] of [['phone', phone], ['recording', rec], ['voice', voice]] as const) {
+		assert.doesNotMatch(src, /sutando-live-transcript/, `${name} names a transcript path itself`);
+		assert.match(src, /live-transcript\.js/, `${name} imports the helper`);
+	}
+	assert.doesNotMatch(read('../src/tmp-paths.ts'), /live-transcript/);
+	assert.match(phone, /phoneTranscriptPath\(/);
+	assert.match(rec, /readPhoneCurrent\(\)/);
+	assert.match(rec, /voiceTranscriptPath\(\)/);
+	assert.match(voice, /voiceTranscriptPath\(\)/);
+});
+
+test('nothing is left in the temp folder by the helper', () => {
+	const before = listTmp();
+	const sid = 'CA' + '1'.repeat(32);
+	lt.startLiveTranscript(lt.phoneTranscriptPath(sid), 'h');
+	lt.setPhoneCurrent(sid);
+	lt.endPhoneTranscript(sid);
+	assert.deepEqual([...listTmp()].sort(), [...before].sort());
+});

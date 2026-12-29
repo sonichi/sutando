@@ -40,7 +40,7 @@ import { clearActiveArtifact } from './artifact-cache-tools.js';
 import { injectText, injectSilentContext } from './browser-tools.js';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { VOICE_TRANSCRIPT_PATH } from './tmp-paths.js';
+import { voiceTranscriptPath, startLiveTranscript, appendLiveTranscript, removeLiveFile, removeLeftoverTranscripts } from './live-transcript.js';
 import { GeminiBatchSTTProvider, GeminiLiveTranscribeSTTProvider, VoiceSession } from 'bodhi-realtime-agent';
 import { attachMeetingDictation, createMeetingEntryGate, MEETING_ENTRY_SAY, restoreAfterFreshConnection } from './meeting-dictation.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
@@ -1539,8 +1539,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 
 	// P7 D7.3: the transcript cursor lives in the clear helper so every clear
 	// path rebases it with the items array (G-P7-8).
-	const liveTranscriptPath = VOICE_TRANSCRIPT_PATH;
-	try { writeFileSync(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`); } catch {}
+	removeLeftoverTranscripts('voice');
+	const liveTranscriptPath = voiceTranscriptPath();
+	startLiveTranscript(liveTranscriptPath, `--- Live Transcript: ${new Date().toISOString()} ---\n\n`);
 	// The bridge reads the live turns when the work tool runs, so a task carries the
 	// owner's verbatim words; conversation.log is only written at turn end (below).
 	// Session-scoped, not client-scoped: the next session's registration replaces it.
@@ -1581,7 +1582,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 				// lifecycle entries to stop triple-encoding the same atom.
 				recorder.transcript.push({ role: evtRole, text: said });
 				const label = item.role === 'user' ? 'User' : 'Sutando';
-				try { appendFileSync(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`); } catch {}
+				appendLiveTranscript(liveTranscriptPath, `[${new Date().toLocaleTimeString('en-US', {hour12:false})}] ${label}: ${said}\n`);
 				// Track real user turns for the end_session gate.
 				// Skip items that are injected system prompts: they get
 				// role='user' from bodhi's sendContent/transport but their
@@ -1655,6 +1656,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		setSessionToolUpdater(null, []);
 		stopVisionControlServer();
 		await session.close('user_hangup');
+		removeLiveFile(liveTranscriptPath);
 		process.exit(0);
 	};
 	process.on('SIGINT', shutdown);
