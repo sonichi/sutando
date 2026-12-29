@@ -271,6 +271,31 @@ class Chose(Row):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Hold")
         self.assertFalse(ok, "a closed card takes no other option")
 
+    def with_deadline(self, at):
+        req = self.m.get(self.card.id)
+        req.expires_at = at
+        self.m.store.save(req)
+
+    def test_a_card_past_its_deadline_is_not_live_and_nothing_changes(self):
+        self.with_deadline(time.time() - 5)    # no sweep has run yet: still pending, but overdue
+        self.assertEqual(self.m.get(self.card.id).status, "pending")
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertFalse(ok)
+        self.assertIn("ran out of time", msg)
+        req = self.m.get(self.card.id)
+        self.assertEqual((req.status, req.closed_note()), ("pending", ""))
+        self.assertIsNone(self.answer_cell())
+
+    def test_a_card_closed_with_chose_keeps_its_line_through_the_expiry_sweep(self):
+        self.with_deadline(time.time() + 3600)
+        ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Approve")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.m.expire_overdue(time.time() + 7200), [], "a closed card is not overdue")
+        req = self.m.get(self.card.id)
+        self.assertEqual(req.status, "cancelled")
+        self.assertEqual(req.to_wire()["outcome"], {"state": "closed", "text": "Answered in chat: Approve"})
+        self.assertTrue(fallback_body(req).endswith("Answered in chat: Approve"))
+
     def test_an_unknown_option_is_refused_and_nothing_changes(self):
         ok, msg = adapter.resolve(self.ws, "ask-1", "Answered", chose="Reject")
         self.assertFalse(ok)

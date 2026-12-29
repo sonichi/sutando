@@ -326,8 +326,12 @@ def close_with_choice(manager, ask_id: str, chose: str) -> tuple:
     whose id or exact label is `chose`, unless a tap answered one or `chose` is no option: (None, why),
     nothing changed. A card an earlier run closed with this same note counts as closed now."""
     with manager.store.locked():
-        live = [r for r in manager.active()
+        mine = [r for r in manager.active()
                 if r.runtime == CARD_RUNTIME and ((r.subject or {}).get("ask_id") or r.guard) == ask_id]
+        now = time.time()
+        live = [r for r in mine if not r.overdue(now)]
+        if mine and not live:
+            return None, f"the card for {ask_id} ran out of time and takes no answer; nothing changed"
         if live:
             tapped = next((r for r in live if r.chosen_action), None)
             if tapped:

@@ -237,6 +237,13 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+Without that command, a local connector (Claude Code, Codex, Antigravity) says itself why its agent
+cannot answer: `connector-stop.json` in the bridge's state dir holds the reason (`quota-limit`,
+`out-of-credits`, `needs-login`, or none), since when, and when the limit resets if the runtime said.
+Sparrow sends it as the health row while the connector keeps it fresh (`stop_report.py`).
+No reason is told as healthy only after an answered turn or a limit's passed reset time; when the
+connector knows neither that nor a stop, there is no row.
+
 ## Result latency and compatibility
 
 The bridge listens for result files using kqueue on macOS and inotify on Linux.
@@ -737,8 +744,12 @@ token is the bare `<relay_url>|<secret>` or its `REMOTE_TASK_TOKEN=` line, as
 through a temp file and a rename; it prints only that the token was saved.
 With `--agent <mxid>` it refuses, before reading the token, when the install
 config or the file names a different agent, so another agent's listener keeps
-its token; `--replace` writes anyway. Sparrow reads the token at startup, so
-restart it afterwards (`systemctl --user restart ag2-sparrow`).
+its token; `--replace` writes anyway. A running Sparrow takes the new token
+over by itself, within about 30 seconds after the server refuses the old one
+(`REMOTE_AUTH_RECHECK_INTERVAL`), so no restart is needed. Only when the new
+token names another gateway address does it refuse the token and log "restart
+the bridge to move gateways"; then restart it (`systemctl --user restart
+ag2-sparrow`).
 
 Then `install` runs `systemctl --user daemon-reload` (only when the unit
 changed), `systemctl --user enable --now ag2-sparrow.service`, and
@@ -810,7 +821,8 @@ when Sparrow is not running and 11 when it is running but not connected. The
 - Running but not connected: the hook logs `ag2-sparrow-hatch sparrow not
   connected`, and the wake carries `sparrow_not_connected` with Sparrow's error
   and tells the worker to report it to you rather than restart. A rejected
-  token needs a new relay token in `REMOTE_TASK_TOKEN`, then a restart.
+  token needs a new relay token in the token file (`set-token`); a running
+  Sparrow takes it over without a restart, unless it names another gateway.
   Before anything else Sparrow asks the server why it refused the key (the MCP
   access-token mint's 401 code). A key the server retired, because a newer one
   was issued or the sign-in that issued it was revoked, is written to the

@@ -3,7 +3,8 @@
 
 The production loader (`src/remote-gateway-bridge.py`) drains a scratch results folder against a fake gateway:
 
-- the only connection posts it; with several, the primary does and a secondary leaves it;
+- the only connection posts it; with several, the primary does and a secondary leaves it, but for a secondary's
+  own checked owner DM, which only that secondary posts to;
 - a room that refuses the agent ends as any refused post does: parked, with a log line;
 - a file older than a day that was never tried is set aside with a log line, one already tried is not;
 - a voice result still needs the agent and its owner in the room;
@@ -129,6 +130,22 @@ class Drain(unittest.TestCase):
         self.assertTrue(self.said("which another connection serves"))
         self.lane("alpha")._post_proactive()
         self.assertEqual(self.posts, [(BARE, "hello")])
+
+    def test_a_secondarys_own_owner_dm_is_posted_to_by_that_secondary_alone(self):
+        rows = [row("beta", primary=True), row("alpha")]
+        second = self.lane("alpha", rows)
+        for name in ("proactive-1800000001.txt", "proactive-owner-mention-task-1.ag2space.txt"):
+            with self.subTest(name):
+                second._routing_file().write_text(json.dumps(second._routing_record(AGENT, second.URL, BARE, private=True)))
+                self.posts.clear()
+                f = self.queue(name=name)
+                primary = self.lane("beta", rows)
+                primary._post_proactive()
+                self.assertEqual((self.posts, f.exists()), ([], True), "the primary is another agent")
+                second = self.lane("alpha", rows)
+                second._post_proactive()
+                second._post_proactive()
+                self.assertEqual(([room for room, _ in self.posts], f.exists()), ([BARE], False))
 
     def test_a_pool_workers_note_goes_from_its_own_lane_not_the_primary(self):
         worker = "a" * 32
