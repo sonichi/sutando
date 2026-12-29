@@ -23,6 +23,10 @@ LOCK_POLL_S = 0.05
 DIALOGS = (("folder-trust", re.compile(r"^\s*(?:❯\s*)?Yes, I trust this folder\s*$", re.M)),
            ("bypass-permissions", re.compile(r"^\s*(?:❯\s*)?Yes, I accept\s*$", re.M)))
 EXIT_LINE = re.compile(r"^\s*(?:❯\s*)?No, exit\s*$", re.M)
+# "Claude in Chrome extension detected": both choices, and its key hint as the last line of the pane.
+CHROME_LINES = tuple(re.compile(r"^\s*(?:❯\s*)?%s\s*$" % choice, re.M)
+                     for choice in ("No, keep browser tools off", "Yes, use my browser"))
+CHROME_HINT = re.compile(r"^\s*enter to confirm\b[^\n]*\Z", re.I | re.M)
 
 
 def config_file(claude_config_dir: str = "", home: str = "") -> str:
@@ -122,8 +126,13 @@ def record(claude_config_dir: str, directory: str, home: str = "", wait_s: float
 
 
 def dialog(capture: "str | None") -> "str | None":
-    """The Claude Code startup dialog a pane capture shows (folder-trust, bypass-permissions), else None."""
-    if not capture or not EXIT_LINE.search(capture):
+    """The Claude Code startup dialog a pane capture shows (folder-trust, bypass-permissions,
+    chrome-tools), else None."""
+    if not capture:
+        return None
+    if all(rx.search(capture) for rx in CHROME_LINES) and CHROME_HINT.search(capture.rstrip()):
+        return "chrome-tools"
+    if not EXIT_LINE.search(capture):
         return None
     for name, rx in DIALOGS:
         if rx.search(capture):

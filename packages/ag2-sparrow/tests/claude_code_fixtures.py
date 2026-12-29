@@ -1030,6 +1030,19 @@ BYPASS_PANE = """  WARNING: Claude Code running in Bypass Permissions mode
     Yes, I accept
   Enter to confirm · Esc to cancel
 """
+CHROME_PANE = """
+────────────────────────────────────────────────────────────────────────────────
+  Claude in Chrome extension detected
+
+  Claude will use your Chrome browser by default — navigating sites, filling forms, and capturing screenshots in your existing session.
+
+  Browser actions still go through Claude's regular permission prompts before they run. Turn browser tools off for future sessions with /chrome.
+
+  ❯ No, keep browser tools off
+    Yes, use my browser
+
+  enter to confirm · esc to keep browser tools off
+""" + "\n" * 30
 READY_PANE = """ ▐▛███▛█   Claude Code
 ❯ Try "how does <filepath> work?"
   ⏵⏵ bypass permissions on (shift+tab to cycle)
