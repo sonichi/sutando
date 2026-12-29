@@ -114,6 +114,10 @@ _ACCOUNT_EN = re.compile(
     r"|\b(?:usage|quota|credits?)\s+(?:do\s+(?:you|u)\s+have\s+|(?:is|are)\s+(?:still\s+)?)?(?:left|remaining)\b"
     r"|\b(?:remaining|left)\s+(?:usage|quota|credits?)\b"
     r"|\bhow\s+much\s+(?:usage|quota|credits?)\b(?=[^.?!\n]*\b(?:left|remaining|you|u)\b)", re.I)
+# Which or how many accounts a piece of work used ("which accounts did you use?", "你有几个账号"), as a whole
+# sentence: taken out before the search above, so a sign-in question beside it still counts.
+_SEVERAL = re.compile(r"\b(?:what|which)\s+accounts\s+did\s+(?:you|u)\s+(?:use|have|run)\b(?=\s*(?:[,.;:!?]|$))"
+                      r"|(?:你|您)(?:现在|目前|当前)?(?:用了|有)(?:几个|多少个?)(?:账号|账户|帐号|帐户)(?=\s*(?:[，,。.；;！!？?]|$))", re.I)
 # Another thing's usage ("how much usage is left on the team plan").
 _FOREIGN = re.compile(r"\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
@@ -213,8 +217,9 @@ def owner_only_kinds(text) -> frozenset:
     if not said or not only_asks(said):
         return frozenset()
     kinds = set()
-    if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \
-            or _ACCOUNT_ZH.search(said):
+    rest = _SEVERAL.sub("", said)
+    if (_ACCOUNT_EN.search(rest) and (not _FOREIGN.search(rest) or _YOUR_ACCOUNT.search(rest))) \
+            or _ACCOUNT_ZH.search(rest):
         kinds.add("account")
     if _MODEL_EN.search(said) or _MODEL_ZH.search(said):
         kinds.add("model")
