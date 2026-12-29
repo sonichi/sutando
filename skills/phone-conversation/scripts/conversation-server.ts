@@ -72,9 +72,9 @@ import { syncTwilioWebhook } from './twilio-webhook-sync.js';
 import { RespawnScheduler, drainMayExit, healthPayload, isDrainBlocked } from './server-lifecycle.js';
 import { phoneUpstreamRecovery, watchPhoneUpstream } from './upstream-recovery-wiring.js';
 import { recordConversation, recordToolCall } from '../../../src/conversation-store.js';
-import { sessionLog } from '../../../src/voice-session-log.js';
 import { cleanVaultSet, cleanVaultTurns } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
+import { sessionLog } from '../../../src/voice-session-log.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
 // Lazy vision-session handle. Only loaded if a call ever needs it — keeps the
