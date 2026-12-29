@@ -69,7 +69,7 @@ import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
-import { createGoodbyeWindow } from './goodbye-window.js';
+import { createGoodbyeWindow, mayCloseNow } from './goodbye-window.js';
 import { ConversationLogStore } from './conversation-log-store.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
@@ -280,7 +280,6 @@ const VOICE_MODEL = process.env.VOICE_MODEL || 'gemini-2.5-flash';
 const VOICE_RESPONSE_WATCHDOG_MS = Math.max(2_000, Number(process.env.VOICE_RESPONSE_WATCHDOG_MS) || 5_000);
 /** When the model stalls, bodhi first re-sends the user's last utterance as a complete turn on the same connection;
  *  only if that fails does it reconnect. Off: VOICE_WATCHDOG_REPLAY=0. */
-const GOODBYE_SPEECH_WAIT_MS = 2_500;
 const VOICE_WATCHDOG_REPLAY = process.env.VOICE_WATCHDOG_REPLAY !== '0';
 // Per-user voice config (native-audio model + googleSearch grounding) is
 // data, not code: it lives in the workspace, NOT in the git repo.
@@ -775,7 +774,7 @@ const mainAgent: MainAgent = {
 			const closeAt = Date.now() + 3000;
 			const closeClient = () => {
 				// Words still being said keep the audio flowing until their transcript can come (bounded).
-				if (goodbyeWindow.speechPending() && Date.now() < closeAt + GOODBYE_SPEECH_WAIT_MS) { setTimeout(closeClient, 250); return; }
+				if (!mayCloseNow(goodbyeWindow, Date.now(), closeAt)) { setTimeout(closeClient, 250); return; }
 				try {
 					goodbyeWindow.clientClosed();
 					// No stall recovery for a session that ended: it would reconnect and ask the model to answer.
@@ -1540,6 +1539,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// 10 s = the model started this turn itself, so the task write does not wait).
 	let lastUserSpeechAt: number | undefined;
 	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); goodbyeWindow.speechStarted(); speechGate.onUserSpeechStarted(e); });
+	// The provider's transcript is told apart from the turn it ends in: a goodbye's late words are known when they arrive.
+	const heardTransport = (session as any).transport;
+	const heard = heardTransport?.onInputTranscription;
+	if (typeof heard === 'function') heardTransport.onInputTranscription = (text: string) => { goodbyeWindow.transcriptArrived(); heard(text); };
 	session.eventBus.subscribe('speech.user_ended', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); goodbyeWindow.speechEnded(); speechGate.onUserSpeechEnded(e); });
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
 	// The relay's question for the user waits only while the model is speaking.
