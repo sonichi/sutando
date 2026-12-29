@@ -172,7 +172,7 @@ describe('RelayAgent applies the plan', () => {
 		void relay.invoke('w', { task: 'Check PR 5320', replaces: '9999' });
 		await tick(5);
 		assert.equal(store.get('task-1')?.supersededBy, undefined);
-		assert.ok(logs.some((l) => l.includes('task-new1: no unheard request carries "9999"; nothing corrected')), logs.join('\n'));
+		assert.ok(logs.some((l) => l.includes('task-new1: no unheard request carries the 1 mark(s) named (4 characters); nothing corrected')), logs.join('\n'));
 	});
 
 	it('it passes its own clock and task id: an old request is out of reach and a correction never supersedes itself', async () => {
@@ -182,7 +182,7 @@ describe('RelayAgent applies the plan', () => {
 		await tick(5);
 		assert.equal(store.get('task-old')?.supersededBy, undefined);
 		assert.equal(store.get('task-new1')?.supersededBy, undefined);
-		assert.ok(logs.some((l) => l.includes('task-new1: no unheard request carries "7001"; nothing corrected')), logs.join('\n'));
+		assert.ok(logs.some((l) => l.includes('task-new1: no unheard request carries the 1 mark(s) named (4 characters); nothing corrected')), logs.join('\n'));
 	});
 
 	it('the request the plan picks is marked, its call ends, and the log says so', async () => {
