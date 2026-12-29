@@ -113,6 +113,9 @@ def check(src: str) -> dict:
             add(errors, rule, message)
     if len(src.encode("utf-8")) > MAX_BODY_BYTES:
         add(warnings, "body-size", f"over {MAX_BODY_BYTES} bytes: create, then pages.append the rest")
+    if re.search(r"\brace\s*\(\s*\[[^\]]*\.ready\b", script_code):
+        add(warnings, "ready-timeout", "artifact.ready races a timer: a first open on a phone can take "
+            "well over ten seconds; keep waiting and show \"Connecting…\"")
     if not re.search(r"<meta[^>]+name=[\"']viewport[\"'][^>]*width=device-width", code, re.I):
         add(errors, "viewport", "no <meta name=viewport content=width=device-width>: phones render it zoomed out")
     if not re.search(r"prefers-color-scheme:\s*dark|color-scheme:\s*[^;]*dark", code):
