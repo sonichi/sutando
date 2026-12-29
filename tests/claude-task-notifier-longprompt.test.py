@@ -183,7 +183,8 @@ class LongPromptTests(FakeTmuxHarness):
     def test_owner_text_in_the_composer_is_still_refused_after_a_dropped_chunk(self):
         self._pick_with_a_dropped_chunk()
         # The owner cleared our partial and typed their own draft; the record alone admits nothing.
-        self.pane_file.write_text(_h.DRAFT_FOOTER + "\n")
+        rule, (draft, footer) = "─" * 60, _h.DRAFT_FOOTER.split("\n")
+        self.pane_file.write_text(f"{rule}\n{draft}\n{rule}\n{footer}\n")
         (self.bin / "osascript").write_text("#!/bin/bash\nexit 0\n"); (self.bin / "osascript").chmod(0o755)
         before = len(self._chunks())
         r = self.run_event(self.LONG, timeout=40, env_extra={"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"})

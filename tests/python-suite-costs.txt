@@ -243,8 +243,9 @@
 97 tests/claude-task-notifier-gate.test.py
 116 tests/claude-task-notifier-inflight.test.py
 150 tests/claude-task-notifier-longprompt.test.py
-56 tests/claude-task-notifier-submit-part2.test.py
-76 tests/claude-task-notifier-submit.test.py
+75 tests/claude-task-notifier-submit-part2.test.py
+62 tests/claude-task-notifier-submit-part3.test.py
+80 tests/claude-task-notifier-submit.test.py
 75 tests/claude-task-notifier.test.py
 1 tests/cli-auth-failure-needs-login.test.py
 7 tests/cli-wedge-health-probe.test.py
@@ -255,9 +256,10 @@
 99 tests/codex-app-server-core-launcher.test.py
 22 tests/codex-app-server-seat.test.py
 3 tests/codex-app-server-setting.test.py
-67 tests/codex-core-launcher-part2.test.py
-79 tests/codex-core-launcher-part3.test.py
-82 tests/codex-core-launcher.test.py
+60 tests/codex-core-launcher-part2.test.py
+59 tests/codex-core-launcher-part3.test.py
+58 tests/codex-core-launcher-part4.test.py
+63 tests/codex-core-launcher.test.py
 1 tests/codex-core-mcp-snippet.test.py
 1 tests/codex-core-model.test.py
 4 tests/codex-home.test.py
@@ -898,6 +900,8 @@
 2 tests/local-tts.test.py
 1 tests/local-workspace-server.test.py
 0 tests/loop-completion.test.py
+53 tests/lost-announcement-is-queued-part2.test.py
+68 tests/lost-announcement-is-queued.test.py
 1 tests/macos-notifications-opt-in.test.py
 1 tests/macos-tools-owner-asked.test.py
 0 tests/marketplace.test.py
