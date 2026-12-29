@@ -113,6 +113,9 @@ def check(src: str) -> dict:
             add(errors, rule, message)
     if len(src.encode("utf-8")) > MAX_BODY_BYTES:
         add(warnings, "body-size", f"over {MAX_BODY_BYTES} bytes: create, then pages.append the rest")
+    if re.search(r"\brace\s*\(\s*\[[^\]]*\.ready\b", script_code):
+        add(warnings, "ready-timeout", "artifact.ready races a timer: a first open on a phone can take "
+            "well over ten seconds; keep waiting and show \"Connecting…\"")
     if not re.search(r"<meta[^>]+name=[\"']viewport[\"'][^>]*width=device-width", code, re.I):
         add(errors, "viewport", "no <meta name=viewport content=width=device-width>: phones render it zoomed out")
     if not re.search(r"prefers-color-scheme:\s*dark|color-scheme:\s*[^;]*dark", code):
@@ -121,9 +124,6 @@ def check(src: str) -> dict:
     writes = re.search(r"\.(?:write|createRow)\s*\(", code) is not None
     if uses_runtime and not re.search(r"artifact\s*\.\s*ready|\.ready\b", script_code):
         add(errors, "await-ready", "artifact.ready is never awaited before reading me or state")
-    if re.search(r"\brace\s*\(\s*\[[^\]]*\.ready\b", script_code):
-        add(warnings, "ready-timeout", "artifact.ready races a timer: a first open on a phone can take "
-            "well over ten seconds; keep waiting and show \"Connecting…\"")
     if writes and not re.search(r"waiting for the viewer", code, re.I):
         add(errors, "consent-retry", "writes never retry on 'waiting for the viewer': the first click is lost")
     if re.search(r"\.(?:read|write|createRow)\s*\(", script_code) and "onChange" not in script_code:
