@@ -75,6 +75,7 @@ import { recordConversation, recordToolCall } from '../../../src/conversation-st
 import { phoneLogText } from '../../../src/conversation-line-limit.js';
 import { cleanVaultSet, cleanVaultTurns } from '../../../src/vault-set-clean.js';
 import { startPhoneTicker } from '../../../src/observability/realtime.js';
+import { sessionLog } from '../../../src/voice-session-log.js';
 import { createSessionRecorder, type SessionRecorder } from '../../../src/live-agent-runtime.js';
 import { resultBelongsTo, phoneCallKey } from '../../../src/result-channel-key.js';
 // Lazy vision-session handle. Only loaded if a call ever needs it — keeps the
@@ -759,6 +760,7 @@ async function createCallSession(params: {
 	const agent = buildAgent(callSession);
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: `phone_${params.callSid}`,
 		userId: 'phone_user',
 		apiKey: GEMINI_API_KEY,

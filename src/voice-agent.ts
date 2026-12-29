@@ -73,6 +73,7 @@ import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, 
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { textSize } from './text-size.js';
 import { ConversationLogStore } from './conversation-log-store.js';
+import { sessionLog } from './voice-session-log.js';
 import { createConversationSummarizer, geminiSummarize } from './voice-conversation-summary.js';
 import { classifyFatalExitCode, isFatalExit, markFatalExit, writeCrashRecordAndExit, EXIT_CODE_DUPLICATE_INSTANCE } from './crash-only.js';
 import { acquireVoiceLock, releaseOnExitUnlessFatal, resolveLockPython, voiceLockGuardPath } from './voice-lock.js';
@@ -1096,6 +1097,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	voiceTaskStatus.changed();
 
 	const session = new VoiceSession({
+		log: sessionLog,
 		sessionId: SESSION_ID,
 		userId: 'user',
 		apiKey: GEMINI_VOICE_API_KEY,
