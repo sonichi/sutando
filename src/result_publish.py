@@ -49,7 +49,7 @@ with the reason (exit 4); a second one for the same task is replaced by one fixe
 
 A task's result that the bridge would keep from its reader is refused with the kind of thing in the way,
 never its text (exit 4): held afterwards, it would look sent to the agent. `--owner-review` publishes it
-anyway: on s.space the owner then decides (`policy/egress/result.py` is the one check).
+anyway: in a gateway room the owner then decides (`policy/egress/result.py` is the one check).
 
 The CLI refuses an empty or blank body, and gives up (exit 2, nothing written) when stdin is closed, or when nothing arrives on it for
 `STDIN_WAIT_S`; once the first byte is there it waits for the end, however slowly the rest comes.
@@ -721,7 +721,7 @@ def _main(argv: list[str]) -> int:
         if held:
             print(f"result_publish: refused, the bridge would not show this answer to its reader: {held}; "
                   "nothing was published. Say it without that and publish again, or pass --owner-review to publish it "
-                  "as it is: on s.space your owner then decides, elsewhere the reader sees only a notice",
+                  "as it is: in a gateway room your owner then decides, elsewhere the reader sees only a notice",
                   file=sys.stderr)
             return EXIT_RESULT_GATE_REFUSED
     reason = None if allow else undeliverable_reason(path, text)

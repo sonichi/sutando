@@ -68,7 +68,7 @@ class HeldBack(unittest.TestCase):
             self.task(tier)
             code, said, written = self.publish(PATH_LINE)
             self.assertEqual((code, written), (4, False), said)
-            self.assertIn("on s.space your owner then decides, elsewhere the reader sees only a notice", said)
+            self.assertIn("in a gateway room your owner then decides, elsewhere the reader sees only a notice", said)
             self.assertIn("it shows a full path or an error message from this computer", said)
             self.assertIn("pass --owner-review", said)
             self.assertNotIn("somebody", said)
