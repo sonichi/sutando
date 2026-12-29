@@ -761,6 +761,11 @@ CONTINUES = ("Your open sessions here, workers included, will continue on {to}. 
              "files they read to that account{admins}. This can't be undone. It also applies each time this computer "
              "switches from {was} to {to}, automatic switches included.")
 ADMINS = ", and its organization's admins may be able to read it"
+# Two accounts a session's screen would draw alike: no approval could name them, so the yes covers this switch only.
+ALIKE = ("The account in use now, {was}, and the one you picked, {to}, are saved as two different accounts. {why} Your yes "
+         "covers this switch only, and I ask again next time. If an open session asks whether to continue on the other "
+         "account, that question comes to you, unless you already said not to ask again: continuing copies its history "
+         "and the files it read there{admins}.")
 # The core's card asks this only for a switch whose words the owner has not approved yet.
 CORE_CONFIRM_ID, CORE = "core-account-switch-confirm", "core"
 SWITCH_WORDS = "Switch"
@@ -855,17 +860,23 @@ def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
     """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
     leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
     there is nothing to say: no worker stays on the account it leaves, and its pairs are approved already or cannot
-    be told (an API key in use)."""
+    be told (an API key in use). Two accounts with no pair to tell them apart are said every time, "pairs" empty."""
     left = signins.current_key(cdir)
     if not left or left == key:
         return "", {}
     was = signins.label_for(ws, left, signins.oauth_account(str(cdir)))
     words, pairs = signins.no_way_back(was, signins.workers_on(ws, cdir, left)), []
-    drawn = [] if api_keys.in_use(cdir) else signins.pairs_drawn(ws, cdir, key)
-    if drawn and not signins.pairs_approved(ws, cdir, key):
+    if api_keys.in_use(cdir):
+        return (words, {"left": left, "pairs": pairs}) if words else ("", {})
+    drawn, said = signins.pairs_drawn(ws, cdir, key), ""
+    to = (signins._index(ws).get(key) or {}).get("label") or "that account"
+    if not drawn:
+        why, org = signins.why_alike(ws, cdir, key)
+        said = ALIKE.format(to=to, was=was, why=why, admins=ADMINS if org else "")
+    elif not signins.pairs_approved(ws, cdir, key):
         pairs = drawn
-        words = f"{words} " if words else ""
-        words += CONTINUES.format(to=signins._index(ws)[key]["label"], was=was, admins=ADMINS if pairs[0][2] else "")
+        said = CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else "")
+    words = " ".join(w for w in (words, said) if w)
     return (words, {"left": left, "pairs": pairs}) if words else ("", {})
 
 

@@ -1832,6 +1832,78 @@ class SelfRunClaude(SelfRunBase):
                 self.assertEqual((rc, out["status"]), (0, "asked"), out)
                 self.assertEqual(self.identity()["emailAddress"], there["emailAddress"], "nothing switched yet")
 
+    def own_menu(self):
+        """A menu card of its own: two posted within one second would otherwise be one send, answered once."""
+        return self.run_(["post", "--room", DM, "--reply-to", f"$menu{next(TASKS)}"])[1]["event_id"]
+
+    def two_under_one_address(self, left_org, to_org):
+        """The folder on one account of alice's address and another one saved: (its key, the other's, the menu's event)."""
+        there, other = ({k: v for k, v in dict(ACCT_A, accountUuid=f"uuid-{n}", organizationUuid=f"org-{n}",
+                                               organizationName=org).items() if v is not None}
+                        for n, org in (("there", left_org), ("other", to_org)))
+        self.sign_in(other, OAUTH_A)
+        self.own_menu()
+        self.sign_in(there, OAUTH_B)
+        return acc.signins.account_digest(there), acc.signins.account_digest(other), self.own_menu()
+
+    def asked_every_time(self, left_org, to_org, why):
+        """Two accounts under alice's address that no pair tells apart: each "Use" asks, and its yes approves nothing."""
+        sg, moves = acc.signins, acc.signins.signin_moves
+        for again in range(2):
+            was, key, event = self.two_under_one_address(left_org, to_org)
+            self.assertEqual(sg.pairs_drawn(self.ws, self.cdir, key), [], "no pair tells them apart")
+            names = {k: v["label"] for k, v in sg._index(self.ws).items()}
+            rc, out = self.tap(f"Use {names[key]}", confirm=False, event=event, source_message_id=f"$k{again}")
+            self.assertEqual((rc, out["status"]), (0, "asked"), out)
+            self.assertEqual(sg.current_key(self.cdir), was, "nothing switched yet")
+            text = self.fake.cards()[-1]["text"]
+            self.assertIn(why, text)
+            self.assertNotEqual(names[was], names[key])
+            self.assertIn(f"in use now, {names[was]}, and the one you picked, {names[key]},", text)
+            self.assertNotIn("automatic switches included", text, "no approval is kept, so none is promised")
+            self.assertEqual("admins" in text, to_org == "Acme")
+            self.assertEqual(self.answer(acc.SWITCH_WORDS, out["event_id"], f"$l{again}")[1]["status"], "done")
+            self.assertEqual(sg.current_key(self.cdir), key)
+            self.assertEqual(moves.pairs(self.ws), [], "the yes was for this switch only")
+            self.assertNotIn("confirmed", moves.read(self.ws)[moves.folder_key(self.cdir)],
+                             "a session's own question is not answered by it")
+
+    OWN = "alice@example.com's Organization"
+
+    def test_two_accounts_with_no_organisation_on_record_are_asked_every_time(self):
+        self.asked_every_time(None, None, "neither has an organization on record")
+
+    def test_two_accounts_with_a_blank_organisation_are_asked_every_time(self):
+        self.asked_every_time("", "", "neither has an organization on record")
+
+    def test_from_no_organisation_on_record_to_the_personal_account_is_asked_every_time(self):
+        self.asked_every_time(None, self.OWN, "the one in use now has no organization on record")
+
+    def test_from_the_personal_account_to_no_organisation_on_record_is_asked_every_time(self):
+        self.asked_every_time(self.OWN, None, "the one you picked has no organization on record")
+
+    def test_two_organisations_of_the_same_name_are_asked_every_time(self):
+        self.asked_every_time("Acme", "Acme", "their organizations have the same name")
+
+    def asked_as_before(self, left_org, to_org):
+        _, key, event = self.two_under_one_address(left_org, to_org)
+        rc, out = self.tap(f"Use {acc.signins._index(self.ws)[key]['label']}", confirm=False, event=event,
+                           source_message_id="$m")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        self.assertIn("will continue on", self.fake.cards()[-1]["text"])
+
+    def test_to_a_team_from_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before(None, "Acme")
+
+    def test_from_a_team_to_no_organisation_on_record_keeps_its_question(self):
+        self.asked_as_before("Acme", None)
+
+    def test_from_the_personal_account_to_a_team_keeps_its_question(self):
+        self.asked_as_before(self.OWN, "Acme")
+
+    def test_from_one_team_to_another_keeps_its_question(self):
+        self.asked_as_before("Beta", "Acme")
+
     def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
         self.both_saved()
         _, event = self.ask()

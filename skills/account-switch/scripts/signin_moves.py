@@ -216,6 +216,22 @@ def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     return [(f"{was} ({was_org})" if was_org else was, to, org)]
 
 
+def why_alike(before: Optional[dict], after: Optional[dict]) -> tuple:
+    """(what the record says of two accounts `move_pairs` draws no pair for, the organisation named for `after`,
+    "" for none or the personal one)."""
+    (was, was_org), (to, org) = ((str((acct or {}).get("emailAddress") or "").strip(),
+                                  str((acct or {}).get("organizationName") or "").strip()) for acct in (before, after))
+    named = "" if org.lower() == f"{to}'s organization".lower() else org
+    if "@" not in was or "@" not in to:
+        return "I don't have an email address on record for both, so I can't say how they differ.", named
+    same = "They have the same email address, "
+    if was_org and org:
+        return f"{same}and their organizations have the same name, so I can't say how they differ.", named
+    if not was_org and not org:
+        return f"{same}and neither has an organization on record, so I can't say how they differ.", named
+    return f"{same}and {'the one you picked' if was_org else 'the one in use now'} has no organization on record.", named
+
+
 def orgs_known(before: Optional[dict], after: Optional[dict]) -> bool:
     """Whether both accounts' organisations are on record; without one, a pair does not say which account it is."""
     return all(str((acct or {}).get("organizationName") or "").strip() for acct in (before, after))
