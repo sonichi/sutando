@@ -437,7 +437,8 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     refreshes its owner's copy; an unknown one is saved as a new entry, or over the named account's saved
     copy once the profile proves it is that account's (_proven). `add` False makes no new entry: the default
     for a worker's own folder, whose account joins the list only on the owner's word. `newer`: the account's
-    saved copy is a later sign-in than the folder holds, so it is kept and not written over."""
+    saved copy is a later sign-in than the folder holds, so it is kept and not written over, unless the token endpoint
+    refused it: then the folder's may be the one that still works, and is saved over it."""
     add = core_of(cdir) is None if add is None else add
     acct = _identity(oauth_account(str(cdir)))
     named = account_digest(acct) or ""
@@ -448,7 +449,7 @@ def _settle(ws: Path, cdir: Path, blob: Optional[str], add: Optional[bool] = Non
     fp = _fp(oauth)
     owner = _owner(accounts, fp)
     if owner is not None:
-        newer = accounts[owner]["fps"][-1] != fp
+        newer = accounts[owner]["fps"][-1] != fp and accounts[owner].get("dead") is not True
         if not newer:
             _keep(ws, accounts, owner, accounts[owner]["account"], oauth)
         if owner != named:
@@ -585,6 +586,20 @@ def pairs_drawn(ws: Path, cdir: Optional[Path], key: str) -> list:
     """The pairs a switch of `cdir` to the saved sign-in `key` would draw now (signin_moves.move_pairs)."""
     before = _identity(oauth_account(str(cdir))) if cdir else None
     return signin_moves.move_pairs(before, (_index(ws).get(key) or {}).get("account"))
+
+
+def pairs_approved(ws: Path, cdir: Optional[Path], key: str) -> bool:
+    """Whether the owner already approved every pair that switch would draw. Never while an organisation is not
+    on record: the pair is then drawn like the personal account's, and an approval of that one is not its own."""
+    before = _identity(oauth_account(str(cdir))) if cdir else None
+    return (signin_moves.orgs_known(before, (_index(ws).get(key) or {}).get("account"))
+            and all(signin_moves.approved(ws, *pair) for pair in pairs_drawn(ws, cdir, key)))
+
+
+def why_alike(ws: Path, cdir: Optional[Path], key: str) -> tuple:
+    """`signin_moves.why_alike` of the account `cdir` is on and the saved sign-in `key`."""
+    before = _identity(oauth_account(str(cdir))) if cdir else None
+    return signin_moves.why_alike(before, (_index(ws).get(key) or {}).get("account"))
 
 
 def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP, approve=(),

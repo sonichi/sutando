@@ -473,6 +473,7 @@ log_notifier() { printf '%s\\n' "$*" >&2; }
 process_announced_queue() { printf 'tick\\n' >> "$WORKSPACE_DIR/ticks"; }
 ''' + (normalize.group() + "\nnormalize_retry_interval || exit 2\n" if normalize else "") \
                 + (match.group() if match else "") + "\n" \
+                + (REPO/"src/read-event.sh").read_text() \
                 + ("read() { return 1; }\n" if read_error else "") + tail
             env = {"PATH": os.environ["PATH"], "HOME": temp, "WORKSPACE_DIR": temp,
                    "queue_dir": str(ws/"queue"), "event_dir": temp,

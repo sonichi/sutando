@@ -79,6 +79,8 @@ class OneRoom(unittest.TestCase):
         if payload["op"] == "create":
             self.created.append(NEW)
             return {"ok": True, "room_id": NEW}
+        if payload["op"] == "members":
+            return {"members": [{"user_id": AGENT}, {"user_id": OWNER}]}
         self.assertEqual(payload["op"], "message")
         self.sent.append(payload["room_id"])
         answer = self.answers.pop(0) if self.answers else self.says.get(payload["room_id"], "ok")

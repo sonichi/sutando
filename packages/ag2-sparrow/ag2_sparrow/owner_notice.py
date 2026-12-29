@@ -16,7 +16,8 @@ missing receipt is not read as unsent. A ledger that cannot be read queues nothi
 CLI: `owner_notice.py --key <dedup key> --episode <id> --message <text> [--workspace <ws>]`
 prints `sent|pending|held <key> <reason>`; exit 0 only on `sent`. Run it again with the
 same key and episode on a later pass. After `sent`, record the key as surfaced, then run it
-with `--ack`. A new notice for the same key is a new `--episode`.
+with `--ack`. A new notice for the same key is a new `--episode`. `--forget` takes one back
+that no longer holds, or that nobody will ask for again.
 """
 from __future__ import annotations
 
@@ -294,12 +295,21 @@ def main(argv=None) -> int:
     ap.add_argument("--episode", default="", help="which notice for this key; a new one is a new episode")
     ap.add_argument("--message", default="", help="the notice text; needed the first time a key is seen")
     ap.add_argument("--ack", action="store_true", help="the caller has recorded this sent notice")
+    ap.add_argument("--forget", action="store_true", help="it is not to be sent any more, or nobody asks for it again")
     a = ap.parse_args(argv)
     if a.workspace:
         workspace = Path(a.workspace)
     else:
         from workspace_default import resolve_workspace  # noqa: PLC0415 - the core's alone
         workspace = resolve_workspace()
+    if a.forget:
+        try:
+            forget(workspace, a.key, a.episode)
+        except LedgerUnreadable as exc:
+            print(f"held: the notice ledger cannot be read ({exc})")
+            return 3
+        print(f"forgotten {a.key}")
+        return 0
     if a.ack:
         ok, why = acknowledge(workspace, a.key, a.episode)
         print(f"acked {a.key} {why}" if ok else f"held: {why}")
