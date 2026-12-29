@@ -1044,6 +1044,28 @@ class TestLogsExcerpt(unittest.TestCase):
             self.assertIn("<redacted>", excerpt)
             self.assertNotIn("supersecretvalue", excerpt)
 
+    def test_conversation_files_are_never_attached(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            logs = ws / "logs"
+            logs.mkdir()
+            for i, name in enumerate(["a.log", "b.log", "c.log", "d.log", "e.log"]):
+                (logs / name).write_text(f"diag {name}\n")
+                os.utime(logs / name, (1000 + i, 1000 + i))
+            for name in ["conversation.log", "voice-transcript.log", "core-agent.pane.log"]:
+                (logs / name).write_text("the owner said zqprivate\n")
+                os.utime(logs / name, (5000, 5000))
+            excerpt, names = report_feedback.logs_excerpt(ws)
+        self.assertEqual(sorted(names), ["b.log", "c.log", "d.log", "e.log"])
+        self.assertNotIn("zqprivate", excerpt)
+
+    def test_only_conversation_files_means_no_excerpt(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "logs").mkdir()
+            (ws / "logs" / "conversation.log").write_text("zqprivate\n")
+            self.assertEqual(report_feedback.logs_excerpt(ws), ("", []))
+
     def test_unreadable_log_is_swallowed(self):
         # A ".log" that is actually a directory: it passes the suffix + stat
         # filter but read_text() raises → the except branch returns (None, []).
