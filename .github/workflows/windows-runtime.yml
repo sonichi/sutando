@@ -192,6 +192,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'notify-ps1-dm-delegation.test.py failed' }
           python tests/private-file.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'private-file.test.py failed' }
+          python tests/screenshot-real-pixels.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'screenshot-real-pixels.test.py failed' }
           python tests/image-resize.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'image-resize.test.py failed' }
           python tests/find-pids.test.py
