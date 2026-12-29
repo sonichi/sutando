@@ -532,6 +532,10 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
             sag.close_flow(workspace, memo["card"].get("ref"), seat_name, now=now)
         card = {**memo["card"], "retrying": waiting} if retry else memo["card"]
         return False, memo, card  # this screen was handled: no lookup or key until it changes (or a retry is due)
+    if d is None:
+        # `prompt` went through the composer filters, which drop a caret row drawn grey: read the pane itself.
+        fresh = read_with_width(socket, session)
+        d = sag.parse(fresh[0]) if fresh else None
     second = d is not None and d.stage in sag.SECOND
     org = sag.org_of(d) if d else None
     account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None
