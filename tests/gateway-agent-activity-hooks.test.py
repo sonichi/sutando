@@ -3294,7 +3294,9 @@ class Hooks(unittest.TestCase):
                 for part in lacks:
                     self.assertNotIn(part, turn)
 
-    def test_a_wakes_file_names_the_thread_and_leaves_the_reply_to_the_server(self):
+    # One clock reading: the three files are compared whole, and a second can pass between them.
+    @mock.patch.object(gw.local_task_protocol, "local_time_value", return_value="2026-01-01T00:00:00+00:00 Etc/UTC")
+    def test_a_wakes_file_names_the_thread_and_leaves_the_reply_to_the_server(self, _now):
         root = "$Uq3v0sN8yW1kZb7Rr2mXcT5eJ9fHaLgPoD4iYtKs6Bw"
         tap = {"question_id": "q1", "outcome": "answered", "answered_by": "@o:x",
                "answer": {"kind": "text", "text": "yes"}}
