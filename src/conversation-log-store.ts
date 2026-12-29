@@ -14,8 +14,8 @@ export interface ConversationLogStoreDeps {
 	log(role: string, text: string, sessionId: string, at: Date): Promise<void>;
 	/** Appends the session-end boundary marker without blocking. */
 	boundary(reason: string): Promise<void>;
-	/** True while a goodbye is closing the session: its remaining lines are logged as after-end, after the mark. */
-	suppress(): boolean;
+	/** True for an item said while a goodbye closed the session (decided at its turn's end): it is logged as after-end, after the mark. */
+	suppress(item: ConversationItem): boolean;
 }
 
 /** How long a boundary waits for the items said before it, when no later item arrives. */
@@ -32,9 +32,9 @@ export class ConversationLogStore implements ConversationHistoryStore {
 	async saveSessionReport(_report: SessionReport): Promise<void> {}
 
 	addItems(sessionId: string, items: ConversationItem[]): Promise<void> {
-		const closing = this.deps.suppress(); // as of the turn's end, not of the queued write
 		return this.chain(async () => {
 			for (const item of items) {
+				const closing = this.deps.suppress(item);
 				if (this.pending && (closing || item.timestamp > this.pending.at)) await this.writeBoundary();
 				if (item.role !== 'user' && item.role !== 'assistant') continue;
 				if (!item.content) continue;

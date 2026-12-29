@@ -67,7 +67,8 @@ import { deliverWithRetry } from './inject-delivery.js';
 import { createAudioHealthLedger } from './voice-audio-health.js';
 import { createHealthPersistence } from './voice-audio-health-persist.js';
 import { evaluateMatrix, type MatrixBaseline } from './voice-health-matrix.js';
-import { createGoodbyeWindow, mayCloseNow } from './goodbye-window.js';
+import { createGoodbyeWindow, scheduleGoodbyeClose } from './goodbye-window.js';
+import { wireGoodbye, goodbyeClientConnecting } from './goodbye-wiring.js';
 import { initialGoodbyeGuard, shouldFireGoodbye, createConversationClearHelper, clearStaleResumptionHandle } from './voice-continuity.js';
 import { cleanVaultTurns } from './vault-set-clean.js';
 import { ConversationLogStore } from './conversation-log-store.js';
@@ -547,6 +548,8 @@ let userHasInterrupted = false;
 // accumulates in items AFTER the end_session clear and contaminates
 // the next reconnect.
 const goodbyeWindow = createGoodbyeWindow();
+/** Items said while a goodbye closed the session: marked when their turn ends, read by the log store when it writes. */
+const closingItems = new WeakSet<object>();
 
 // Intentionally unused: kept out of the tool list on purpose — see the
 // "endSession intentionally NOT in the tool list" note at the tools: field below.
@@ -635,7 +638,7 @@ const itemsClear = createConversationClearHelper(
 const conversationLogStore = new ConversationLogStore({
 	log: (role, text, sessionId, at) => logConversationAsync(role, text, sessionId, at),
 	boundary: (reason) => logSessionBoundaryAsync(reason),
-	suppress: () => goodbyeWindow.ending(),
+	suppress: (item) => closingItems.has(item),
 });
 // P7 D7.3 stale-repeat goodbye guard (Tranche A engine-side). The guard
 // compares against userTurnCount, which resets per logical session — every
@@ -771,20 +774,22 @@ const mainAgent: MainAgent = {
 			goodbyeWindow.goodbye();
 			conversationLogStore.markBoundary('voice_goodbye');
 			(ctx as any).sendJsonToClient?.({ type: 'session_end', reason: 'user_goodbye' });
-			const closeAt = Date.now() + 3000;
-			const closeClient = () => {
-				// Words still being said keep the audio flowing until their transcript can come (bounded).
-				if (!mayCloseNow(goodbyeWindow, Date.now(), closeAt)) { setTimeout(closeClient, 250); return; }
-				try {
-					goodbyeWindow.clientClosed();
-					// No stall recovery for a session that ended: it would reconnect and ask the model to answer.
-					(voiceSessionRef as any)?.reconnector?.disarmResponseWatchdog?.();
-					itemsClear.clear('voice_goodbye');
-					const ct = (voiceSessionRef as any)?.clientTransport;
-					ct?.client?.close(4000, 'goodbye');
-				} catch {}
-			};
-			setTimeout(closeClient, 3000);
+			scheduleGoodbyeClose({
+				win: goodbyeWindow,
+				client: () => (voiceSessionRef as any)?.clientTransport?.client,
+				now: Date.now,
+				after: (ms, fn) => { setTimeout(fn, ms); },
+				close: () => {
+					try {
+						goodbyeWindow.clientClosed();
+						// No stall recovery for a session that ended: it would reconnect and ask the model to answer.
+						(voiceSessionRef as any)?.reconnector?.disarmResponseWatchdog?.();
+						itemsClear.clear('voice_goodbye');
+						const ct = (voiceSessionRef as any)?.clientTransport;
+						ct?.client?.close(4000, 'goodbye');
+					} catch {}
+				},
+			});
 		} catch (e) {
 			console.error(`${ts()} [Agent] goodbye-detector error:`, e);
 		}
@@ -1538,12 +1543,8 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	// tells the bridge whether a transcription may still be landing (no stamp within
 	// 10 s = the model started this turn itself, so the task write does not wait).
 	let lastUserSpeechAt: number | undefined;
-	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); goodbyeWindow.speechStarted(); speechGate.onUserSpeechStarted(e); });
-	// The provider's transcript is told apart from the turn it ends in: a goodbye's late words are known when they arrive.
-	const heardTransport = (session as any).transport;
-	const heard = heardTransport?.onInputTranscription;
-	if (typeof heard === 'function') heardTransport.onInputTranscription = (text: string) => { goodbyeWindow.transcriptArrived(); heard(text); };
-	session.eventBus.subscribe('speech.user_ended', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); goodbyeWindow.speechEnded(); speechGate.onUserSpeechEnded(e); });
+	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechStarted(e); });
+	session.eventBus.subscribe('speech.user_ended', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechEnded(e); });
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
 	// The relay's question for the user waits only while the model is speaking.
 	session.eventBus.subscribe('response.first_audio', () => relayAsk.onModelAudio());
@@ -1557,16 +1558,10 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 		summary: session.conversationContext.summary,
 	}));
 	session.eventBus.subscribe('turn.end', () => callEnd.collect());
+	// The goodbye window follows the session's own events: after bodhi's history writer and the call report, before the logger below.
+	wireGoodbye(session as never, { win: goodbyeWindow, closingItems, itemsClear });
 	session.eventBus.subscribe('turn.end', () => {
 		const items = session.conversationContext.items;
-		// If end_session fired this session, keep clearing items so
-		// bodhi's reconnect replay path has nothing goodbye-flavored
-		// to inject on the next reconnect. Items re-accumulate during
-		// the post-goodbye "Farewell. Talk to you next time." turns.
-		if (goodbyeWindow.turnEnded() && Array.isArray(items) && items.length > 0) {
-			itemsClear.clear('session-ending-turn-end');
-			return;
-		}
 		const cleaned = cleanVaultTurns(items).texts;
 		for (const [n, item] of [...items.entries()].slice(itemsClear.cursor.index)) {
 			if (item.role === 'user' || item.role === 'assistant') {
@@ -1778,7 +1773,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 			}
 			// P7 D7.1: new client connection = new (pending) ledger epoch; the
 			// epoch value is minted on first heartbeat sight (nonce mapping).
-			goodbyeWindow.clientConnected();
+			goodbyeClientConnecting({ win: goodbyeWindow, itemsClear });
 			audioHealth.onClientConnected();
 			// Z3 fence: a REAL connection invalidates any pending
 			// probe/verifier idle-restore — the restore must never tear the
