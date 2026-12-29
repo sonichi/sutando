@@ -246,6 +246,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'ack-claim-lock-cleanup.test.py failed' }
           python tests/task-delegation-process.test.py DelegationProcessTests.test_two_processes_acquiring_one_marker_have_one_winner
           if ($LASTEXITCODE -ne 0) { $failures += 'task-delegation-process.test.py failed' }
+          python tests/ag2-sparrow-sync-bytes.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'ag2-sparrow-sync-bytes.test.py failed' }
+          python tests/core-status-atomic-write.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-atomic-write.test.py failed' }
+          python tests/core-status-readers.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-readers.test.py failed' }
+          python tests/core-status-windows-held-file.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'core-status-windows-held-file.test.py failed' }
+          python tests/correlation-append.test.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'correlation-append.test.py failed' }
           python tests/holder-lock.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'holder-lock.test.py failed' }
           python tests/long-claim-names.test.py

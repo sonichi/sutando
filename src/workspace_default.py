@@ -298,14 +298,24 @@ def status_path(name: str, workspace: Path | None = None) -> Path:
     return ws / "state" / name
 
 
+def _shared_retry():
+    """`atomic_replace`, even when this file was loaded by path."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "sutando_atomic_replace", str(Path(__file__).resolve().with_name("atomic_replace.py")))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def write_status(name: str, payload: dict, workspace: Path | None = None) -> Path:
     """Atomically write a status record to `status_path(name)`; returns that path.
 
     Every historical writer of these files was a shell `>` redirect, which
     truncates before it writes — so a reader landing in that window observes a
     zero-length file and cannot tell it from a legitimately empty record.
-    temp-file + `os.replace` makes the swap atomic: a reader sees the old record
-    or the new one, never neither.
+    A successful read sees either the previous record or the new one.
+    Windows can briefly deny access during the swap.
     """
     target = status_path(name, workspace)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -317,14 +327,27 @@ def write_status(name: str, payload: dict, workspace: Path | None = None) -> Pat
             handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, target)
+        if os.name == "nt":
+            _shared_retry().replace_snapshot(Path(tmp_name), target, keep_newer=True)
+        else:
+            os.replace(tmp_name, target)
     finally:
-        # `os.replace` consumed the temp on success; this only fires on failure.
         try:
             os.unlink(tmp_name)
         except FileNotFoundError:
             pass
+        except OSError:
+            if os.name != "nt":
+                raise
+            # A busy temporary file must not mask the original Windows failure.
     return target
+
+
+def read_status_text(path: Path, attempts: int = 20) -> str:
+    """A status file's text. On Windows a file being replaced denies access for a moment, so that is waited out."""
+    if os.name != "nt":
+        return path.read_text(encoding="utf-8")
+    return _shared_retry().retry_denied(lambda: path.read_text(encoding="utf-8"), attempts=attempts)
 
 
 def status_read_path(name: str, workspace: Path | None = None) -> Path:
