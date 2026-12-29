@@ -7,6 +7,7 @@ and the store location are one policy; the projector and the reply handler do th
 
 from __future__ import annotations
 
+import math
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -41,10 +42,12 @@ def as_action(a: Any) -> Action:
 def choice_request(question: str, actions: Iterable[Any], guard: str, subject: Dict[str, Any], *,
                    runtime: str, title: str = "", device: Optional[Dict[str, str]] = None,
                    kind: str = CHOICE_KIND, turn_on_action: bool = True,
-                   req_id: Optional[str] = None, room: str = "") -> HumanRequirement:
+                   req_id: Optional[str] = None, room: str = "",
+                   expires_at: Optional[float] = None) -> HumanRequirement:
     """One button per action. `guard` keys the card to the producer's own record, so the
     store dedupes a repeat; with `turn_on_action` the applied click reaches the core as a task.
-    `room` is the owner-only room the card is posted in and answered from; empty, the owner's DM."""
+    `room` is the owner-only room the card is posted in and answered from; empty, the owner's DM.
+    `expires_at` (epoch seconds, kept as a whole second, rounded up) is when a card nobody answered expires."""
     acts = [as_action(a) for a in actions]
     if not acts:
         raise ValueError("a choice card needs at least one action")
@@ -52,7 +55,8 @@ def choice_request(question: str, actions: Iterable[Any], guard: str, subject: D
         raise ValueError("action ids must be unique on one card")
     req = HumanRequirement(kind=kind, runtime=runtime, message=question, title=title, guard=guard,
                            device=device, actions=acts, subject=dict(subject or {}),
-                           turn_on_action=turn_on_action, room=room)
+                           turn_on_action=turn_on_action, room=room,
+                           expires_at=None if expires_at is None else float(math.ceil(expires_at)))
     if req_id is not None:
         req.id = req_id
     return req
@@ -62,10 +66,11 @@ def create_choice(question: str, actions: Iterable[Any], guard: str, subject: Di
                   runtime: str, title: str = "", device: Optional[Dict[str, str]] = None,
                   kind: str = CHOICE_KIND, turn_on_action: bool = True,
                   manager: Optional[HitlManager] = None,
-                  workspace: Optional[Path] = None) -> HumanRequirement:
+                  workspace: Optional[Path] = None,
+                  expires_at: Optional[float] = None) -> HumanRequirement:
     """Build and store the card; returns the stored requirement (an existing one on a repeat)."""
     req = choice_request(question, actions, guard, subject, runtime=runtime, title=title,
-                         device=device, kind=kind, turn_on_action=turn_on_action)
+                         device=device, kind=kind, turn_on_action=turn_on_action, expires_at=expires_at)
     return (manager or manager_for(workspace)).create(req)
 
 

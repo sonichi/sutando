@@ -22,6 +22,8 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from _helpers.os_probes import symlink_or_skip
+
 REPO = Path(__file__).resolve().parents[1]
 TOOL = REPO / "scripts" / "anchored-edit.py"
 spec = importlib.util.spec_from_file_location("ae", TOOL)
@@ -263,7 +265,7 @@ class IntegrityContract(unittest.TestCase):
         real = d / "real.txt"
         real.write_text("alpha beta")
         link = d / "link.txt"
-        link.symlink_to(real)
+        symlink_or_skip(link, real)
         rc, out, err = self._main([str(link), "--old", "beta", "--new", "gamma"])
         self.assertEqual(rc, 2)
         self.assertIn("symlink", err)

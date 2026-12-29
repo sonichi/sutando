@@ -281,7 +281,7 @@ def why_no_logs(ws: Path) -> str:
     try:
         if not logs.is_dir():
             return f"no logs directory at {logs} (reporter ran outside a live workspace)"
-        if not any(f.suffix == ".log" for f in logs.iterdir()):
+        if not any(_attachable_logs(logs)):
             return f"{logs} has no .log files"
     except OSError as exc:
         return f"{logs} could not be listed ({type(exc).__name__})"
@@ -639,14 +639,23 @@ def record_auto_report(ws: Path, title: str, now: float | None = None) -> None:
         pass  # throttle state is best-effort; never fail the report over it
 
 
+# Files kept to hold what the owner and others said (conversation.log, a terminal pane capture);
+# matched by name so a new file of that kind is left out without an edit here.
+_CONVERSATION_LOG_NAME = re.compile(r"conversation|transcript|chat|message|dialog|history|pane", re.I)
+
+
+def _attachable_logs(logs: Path):
+    return (f for f in logs.iterdir() if f.suffix == ".log" and not _CONVERSATION_LOG_NAME.search(f.stem))
+
+
 def logs_excerpt(ws: Path):
-    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB)."""
+    """Last 40 lines of the 4 most-recent <workspace>/logs/*.log (capped ~8KB), conversation files excluded."""
     try:
         logs = ws / "logs"
         if not logs.is_dir():
             return None, []
         files = sorted(
-            (f for f in logs.iterdir() if f.suffix == ".log"),
+            _attachable_logs(logs),
             key=lambda f: f.stat().st_mtime,
             reverse=True,
         )[:4]

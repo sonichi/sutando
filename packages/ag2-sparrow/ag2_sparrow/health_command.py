@@ -6,7 +6,8 @@ stdout: the heartbeat's `health` row. The broker
 refuses a whole heartbeat whose row is malformed, so a row that does not match its
 contract (alive: bool|null; motion: idle|moving|unknown; condition:
 healthy|abnormal|unknown; reason: a [a-z0-9-]{1,40} slug or null; since: epoch
-seconds or null) is dropped and logged, never sent. Empty stdout means no row.
+seconds or null) is dropped and logged, never sent. One more field is optional,
+resets_at: when a limit ends, in epoch seconds; any other value is left out. Empty stdout means no row.
 A row whose motion is unknown gets Sparrow's own (with_motion). This module owns
 that contract for every row the bridge sends; it names no adapter."""
 from __future__ import annotations
@@ -59,6 +60,8 @@ def validate(value) -> "tuple[dict | None, str | None]":
         return None, "reason must be a [a-z0-9-]{1,40} slug or null"
     if row["since"] is not None and not _epoch(row["since"]):
         return None, "since must be epoch seconds or null"
+    if _epoch(value.get("resets_at")):
+        row["resets_at"] = value["resets_at"]
     return row, None
 
 

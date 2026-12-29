@@ -156,7 +156,7 @@ describe('relay agent: a text model checks a request before it is submitted', ()
 		assert.match(out, /Nothing was submitted/);
 		assert.match(out, /Ask the user now, in their language, exactly: "你说的是哪个 PR？"/);
 		assert.deepEqual(seen, [{ task: '查一下PR的状态', recentConversation: 'user: 帮我查一下那个 PR 的状态', openTasks: [], answeredTasks: [] }], 'the check reads the request, the recent words, the open and the answered tasks');
-		assert.ok(logs.some((l) => l.includes('not submitted, asking the user: 你说的是哪个 PR？')));
+		assert.ok(logs.some((l) => l.includes('not submitted, asking the user (10 characters)')));
 	});
 
 	it('a complete request is submitted as before', async () => {

@@ -237,7 +237,19 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+Without that command, a local connector (Claude Code, Codex, Antigravity) says itself why its agent
+cannot answer: `connector-stop.json` in the bridge's state dir holds the reason (`quota-limit`,
+`out-of-credits`, `needs-login`, or none), since when, and when the limit resets if the runtime said.
+Sparrow sends it as the health row while the connector keeps it fresh (`stop_report.py`).
+No reason is told as healthy only after an answered turn or a limit's passed reset time; when the
+connector knows neither that nor a stop, there is no row.
+
 ## Result latency and compatibility
+
+On Windows the result library can archive a sent reply and recover interrupted
+moves even when the claim path exceeds 260 characters. A name too long for
+one component uses a compact Windows format. Older versions cannot recover
+these compact claims. Running the full gateway on Windows needs separate work.
 
 The bridge listens for result files using kqueue on macOS and inotify on Linux.
 A notification wakes the existing outbound worker. Periodic scans still recover

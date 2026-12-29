@@ -9,6 +9,8 @@
 import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-agent';
 import { frameTaskResult, framedSystem } from './inject-framing.js';
 import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
+import { textSize } from './text-size.js';
+import { errorForLog } from './error-for-log.js';
 
 /** How a voice task's result reached the user. `injected`: handed to the model, turn never confirmed. */
 export type Delivery = 'spoken' | 'injected' | 'dm';
@@ -633,7 +635,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				await this.actOnTurn(verdict, taken[0].origin, taken.map((x) => x.text).join(' '));
 			}
 		} catch (err) {
-			this.deps.log?.(`[RelayAgent] turn check failed: ${err instanceof Error ? err.message : String(err)}`);
+			this.deps.log?.(`[RelayAgent] turn check failed: ${errorForLog(err)}`);
 		} finally {
 			this.turnsRunning = false;
 		}
@@ -642,7 +644,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	private async actOnTurn(verdict: Awaited<ReturnType<TurnClassifier>>, origin: O | undefined, utterance: string): Promise<void> {
 		if (verdict.action === 'none') return;
 		if (verdict.action === 'ask') {
-			this.deps.log?.(`[RelayAgent] turn not sent, asking the user: ${verdict.question}`);
+			this.deps.log?.(`[RelayAgent] turn not sent, asking the user (${textSize(verdict.question)})`);
 			const line = framedSystem(`What the user just asked cannot be sent to the core yet. Ask them now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}"`);
 			// Not the notification queue: it can sit behind the model's own answer and the next turn (2026-10-13 00:41:
 			// decided at :16, said at :35, after an unrelated noise turn).
@@ -656,7 +658,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			this.deps.log?.(`[RelayAgent] turn check: the request was not taken (${String(submitted.status)})`);
 			return;
 		}
-		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${task}`);
+		this.deps.log?.(`[RelayAgent] ${taskId}: sent by the turn check (the voice model had not called work): ${textSize(task)}`);
 		// Its result comes like any other with no call waiting: handed to the model when it can speak.
 		this.deps.notice?.(framedSystem(`This request was sent to the core for the user: "${task.replace(/"/g, "'")}". If you have not already, tell the user in one short sentence that it is being looked into. Do not call work for it.`));
 	}
@@ -720,7 +722,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				this.deps.log?.(`[RelayAgent] the user was already asked about this; sending it as it is`);
 			} else if (verdict.action === 'ask') {
 				this.askedAt = Date.now();
-				this.deps.log?.(`[RelayAgent] not submitted, asking the user: ${verdict.question}`);
+				this.deps.log?.(`[RelayAgent] not submitted, asking the user (${textSize(verdict.question)})`);
 				return framedSystem(`Nothing was submitted: the request does not say what it is about. Ask the user now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}" Then, with their answer, call work again.`);
 			}
 			if (verdict.action === 'duplicate') {
@@ -784,9 +786,11 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 		const now = Date.now();
 		const plan = planSupersede({ taskId, replaces, rows: this.deps.store.list(), now });
 		if (plan.action === 'none') {
+			// The model's own words for the earlier request: a task id is named, anything else only counted.
+			const id = TASK_ID.test(replaces) ? replaces : null;
 			this.deps.log?.(plan.why === 'names_nothing'
-				? `[RelayAgent] ${taskId}: "replaces" names no task or number (${replaces}); nothing corrected`
-				: `[RelayAgent] ${taskId}: no unheard request carries "${replaces}"; nothing corrected`);
+				? `[RelayAgent] ${taskId}: "replaces" names no task or number (${textSize(replaces)}); nothing corrected`
+				: `[RelayAgent] ${taskId}: no unheard request carries ${id ?? `the ${requestMarks(replaces).length} mark(s) named (${textSize(replaces)})`}; nothing corrected`);
 			return;
 		}
 		const { id } = plan;

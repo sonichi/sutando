@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,8 @@ MOVE_AGAIN_S = 600.0
 MOVE_TRIES = 3
 WAIT_REMIND_S = 30 * 60.0
 CARD_GIVE_UP_S = 24 * 3600.0
+# The card's own deadline is this much later, so this script's pass closes it first, in its own words.
+CARD_DEADLINE_GRACE_S = 600.0
 FOLLOW_FOR_S, FOLLOW_EVERY_S = 45 * 60.0, 60.0
 LABEL_MAX = 40
 # How long the pane gets to redraw after the Escape that closes the limit menu.
@@ -855,6 +858,13 @@ def _adopted(workspace) -> str:
     return str(data.get("key") or "") if isinstance(data, dict) else ""
 
 
+def _switch_card_id(to: str, switch: dict) -> str:
+    """The id of the one card a switch may raise, so a pass finds it again once it has closed. It names the
+    account and the switch record's own epoch too: a key alone comes back when the history is written anew."""
+    named = f"{SOURCE}:{to}:{switch['key']}:{switch.get('epoch')}"
+    return "hitl_" + hashlib.sha256(named.encode()).hexdigest()[:12]
+
+
 def _settled_state(state) -> str:
     """A continue record's state as the card reads it: "sent" only once confirmed."""
     return "sent" if state in ("sent", None) else "unknown"
@@ -951,13 +961,16 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     message, actions = render(state)
     if card is None:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
-        if settled(state) or _adopted(workspace) == key:
+        card_id = _switch_card_id(to, switch)
+        closed = manager.get(card_id)  # by its deadline, when the projector got there first
+        if settled(state) or _adopted(workspace) == key or (closed is not None and closed.terminal):
             return {"result": "settled", "to": to, "continued": sent}
         # Sessions that pick the sign-in up by themselves ask nothing of the owner: no card for them.
         if not needs_owner(state):
             return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
-                             title="Moving sessions to the new account", turn_on_action=False)
+                             title="Moving sessions to the new account", turn_on_action=False,
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S + CARD_DEADLINE_GRACE_S, req_id=card_id)
         card = manager.create(req)
         return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
@@ -1051,7 +1064,8 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     message, actions = render(state)
     if card is None:
         req = choice_request(message, actions, f"{SOURCE}:{to}", state, runtime="claude",
-                             title="Moving sessions to the new account", turn_on_action=False)
+                             title="Moving sessions to the new account", turn_on_action=False,
+                             expires_at=float(state["started"]) + CARD_GIVE_UP_S + CARD_DEADLINE_GRACE_S)
         card = manager.create(req)
         return {"result": "carded", "to": to, "moved": moved, "hitl_id": card.id}
     done = settled(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S

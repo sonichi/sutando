@@ -1793,14 +1793,16 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
 
 
 def serves_bare_room(instance: str, room_id: str, workspace: Optional[Path] = None) -> bool:
-    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row
-    `connection_for_room` acts through there, else the only row; with neither, the unsuffixed bridge."""
-    row = connection_for_room(room_id, workspace, environ={})
+    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row whose checked owner DM
+    it is, as no other agent is in that room; else the row `connection_for_room` acts through there, else the only
+    row; with none, the unsuffixed bridge."""
+    try:
+        rows = _core_rows(_read(record_path(workspace)))
+    except (SchemaError, OSError):
+        rows = []
+    row = next((r for r in rows if room_id in _lane_owner_dms(r, workspace)), None) \
+        or connection_for_room(room_id, workspace, environ={})
     if row is None:
-        try:
-            rows = _core_rows(_read(record_path(workspace)))
-        except (SchemaError, OSError):
-            rows = []
         if len(rows) != 1:
             return not instance
         row = rows[0]
