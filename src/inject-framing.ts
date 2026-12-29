@@ -18,6 +18,9 @@
  * wrapping. Keep the two identical; this module is the source of record.
  */
 
+/** Part of every spoken prompt, voice and phone. */
+export const VAULT_RULE = 'Never say a value given for the vault; say only the name of the key.';
+
 export interface FramingOptions {
 	/** Marker name → wraps payload as `<MARKER_START>\n…\n<MARKER_END>`. */
 	marker?: string;

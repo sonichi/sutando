@@ -25,6 +25,7 @@ import { resolveWorkspace } from './workspace_default.js';
 import { personalPath, memoryDirEnv, expandHome } from './util_paths.js';
 import { buildVoiceAgentContext } from './voice-context.js';
 import { agentDisplayName } from './agent-display-name.js';
+import { VAULT_RULE } from './inject-framing.js';
 import { inlineTools, coreDocumentedSkills } from './inline-tools.js';
 import type { ModeState } from './voice-mode-resolver.js';
 import type { VoiceSurfaceContribution } from './skill-setup-runner.js';
@@ -298,6 +299,7 @@ export function buildInstructions(ctx: VoiceConfigContext, overrides?: ConfigOve
 		'VOICE RULES:',
 		'- Keep responses to 2–3 sentences. You are talking, not writing.',
 		'- Never read file contents or code aloud — summarize the outcome.',
+		`- ${VAULT_RULE}`,
 		'- Focus on what changed or was found, not how it was done.',
 		'- When relaying task results, be concrete: "I drafted the email and it\'s ready to review."',
 		'- If the task agent asks a follow-up, relay it naturally.',

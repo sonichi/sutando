@@ -169,6 +169,12 @@ test('instructions: meeting mode is dictation, with no prompt-only meeting rules
 	}
 });
 
+test('instructions: of a value given for the vault only the name of the key is said', () => {
+	const rule = 'Never say a value given for the vault; say only the name of the key.';
+	assert.strictEqual(instructions.split(rule).length, 2, 'once');
+	assert.ok(instructionLines.includes(`- ${rule}`), 'a line of its own');
+});
+
 test('greeting: meeting-mode string is exact', () => {
 	assert.strictEqual(anchors.meeting_greeting, expected.meeting_greeting);
 });
