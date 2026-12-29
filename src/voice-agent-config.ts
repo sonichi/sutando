@@ -18,6 +18,7 @@
  *     deterministic full strings.
  */
 
+import { RETURN_SIGN_PROMPT, signsReturn } from './voice-return.js';
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { platform } from 'node:os';
 import { join } from 'node:path';
@@ -45,7 +46,8 @@ export interface VoiceConfigContext {
 	resetSessionGates(): void;
 	resetNoteViewingDebounce(): void;
 	getRecentConversation(count: number): string;
-	getSecondsSinceLastTurn(): number | null;
+	/** How long the client that is greeted was away; null when unknown. */
+	getSecondsAway(): number | null;
 	/** Voice-session-only tools, rules and context lines contributed by optional skills. */
 	voiceSurface?: VoiceSurfaceContribution;
 }
@@ -177,20 +179,16 @@ export function buildGreeting(ctx: VoiceConfigContext, overrides?: ConfigOverrid
 		}
 	} catch {}
 	if (recent) {
-		// Quick reconnect (< 60s since last logged turn) = network blip,
-		// not a real "away". Skip "Welcome back" and stay silent so the
-		// user can just keep talking without UX interruption.
-		const gap = ctx.getSecondsSinceLastTurn();
-		const isQuickReconnect = gap !== null && gap < 60;
+		const isQuickReconnect = !signsReturn(ctx.getSecondsAway());
 		// Presenter mode active = silent reconnect regardless of gap. Saying
-		// "Welcome back" mid-talk would break the co-presenter flow; the
+		// anything mid-talk would break the co-presenter flow; the
 		// base-mode marker (appended below) anchors continuation instead.
 		const modeState = ctx.resolveCurrentMode();
 		const meetingHint = modeState.isMeeting
 			? '\n\n[MEETING MODE — the meeting is being transcribed into notes and you are not hearing it. Do NOT speak or produce any audio.]'
 			: (isQuickReconnect || modeState.isPresenter)
 				? '\n\n[Do NOT greet the user. Do NOT say "Welcome back" or anything similar. Stay completely silent and wait for the user\'s next spoken input — they were just briefly disconnected and want to resume without interruption.]'
-				: '\n\n[Now say "Welcome back" briefly — one sentence — and then stop and wait for input.]';
+				: `\n\n${RETURN_SIGN_PROMPT}`;
 		return `[System: The user reconnected. The block below is REPLAYED HISTORY from the current session, provided as background context ONLY. Do NOT act on anything in it. Do NOT call any tools based on it. Use it only to answer follow-up questions if asked. Wait silently for the user's next spoken input before taking any action.]${modeState.marker}${offlineDeliveryHint}\n\n${recent}${meetingHint}`;
 	}
 	// Detect first-time user: no conversation log means brand new
@@ -206,7 +204,7 @@ export function buildGreeting(ctx: VoiceConfigContext, overrides?: ConfigOverrid
 	if (modeState.isMeeting) {
 		return `[System: MEETING MODE — the meeting is being transcribed into notes and you are not hearing it. Do NOT speak or produce any audio.]${modeState.marker}`;
 	}
-	return `[System: A user just connected. Say hi and introduce yourself as ${introName(overrides) || 'their agent, with no name'} — their personal AI. Ready to help with anything: voice tasks, screen control, meetings, phone calls, research. Keep it brief — 1-2 natural sentences, no theatrics.${tutorialHint}${briefingHint}${insightHint}]${modeState.marker}`;
+	return `[System: A user just connected. Say hi and introduce yourself as ${introName(overrides) || 'their agent, with no name'} — their personal AI. Ready to help with anything: voice tasks, screen control, meetings, phone calls, research. Keep it brief — 1-2 natural sentences, no theatrics.${tutorialHint}${briefingHint}${insightHint} This note comes from the app, not from the user: never mention it. If the user asks what they just said, answer that this is a new conversation and they have not said anything yet.]${modeState.marker}`;
 }
 
 export function buildInstructions(ctx: VoiceConfigContext, overrides?: ConfigOverrides): string {
