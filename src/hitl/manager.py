@@ -29,6 +29,7 @@ except ImportError:
 
 from . import held, renotify
 from .schema import (
+    CLOSED_NOTE,
     Action,
     ActionReply,
     HumanRequirement,
@@ -492,8 +493,9 @@ class HitlManager:
         """Mark resolved; returns the blocked task ids to resume."""
         return self._terminate(req_id, STATUS_RESOLVED)
 
-    def cancel(self, req_id: str) -> List[str]:
-        return self._terminate(req_id, STATUS_CANCELLED)
+    def cancel(self, req_id: str, note: str = "") -> List[str]:
+        """Cancel; `note` becomes the closed card's result line, saved in the same write."""
+        return self._terminate(req_id, STATUS_CANCELLED, note)
 
     def expire(self, req_id: str) -> List[str]:
         return self._terminate(req_id, STATUS_EXPIRED)
@@ -529,13 +531,15 @@ class HitlManager:
         warned.update(failed)
         return out
 
-    def _terminate(self, req_id: str, status: str) -> List[str]:
+    def _terminate(self, req_id: str, status: str, note: str = "") -> List[str]:
         with self.store.locked():
             req = self.store.load(req_id)
             if req is None:
                 return []
             if req.status in TERMINAL_STATUSES:
                 return []
+            if note:
+                req.subject = {**(req.subject or {}), CLOSED_NOTE: note}
             req.transition(status)
             self.store.save(req)
         _activity(req.blocked_task_ids, "RUNNING", status)

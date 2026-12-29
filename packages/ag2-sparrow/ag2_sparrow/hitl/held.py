@@ -141,7 +141,7 @@ def units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _fit(text: str) -> str:
+def fit(text: str) -> str:
     """`text` as one line no longer than the clients show."""
     text = " ".join(text.split())
     if units(text) <= CLIENT_LINE_MAX:
@@ -223,11 +223,11 @@ def effects(req: Any) -> Dict[str, str]:
         return {}
     action = state(req).get("action") or next((a.id for a in req.actions if approves(req, a)), "")
     said = line(req).split("\n")[0]
-    return {action: _fit(said if _headed(req)[1] else f"Not run yet. {said.removeprefix(FOUND)}")}
+    return {action: fit(said if _headed(req)[1] else f"Not run yet. {said.removeprefix(FOUND)}")}
 
 
 def closed(req: Any) -> Optional[str]:
     """How a card closed without the Yes that came with words, for its result line, else None."""
     if not state(req) or not req.terminal or (req.chosen_action and not _terminal_opened(req)):
         return None
-    return _fit(line(req))
+    return fit(line(req))
