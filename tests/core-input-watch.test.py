@@ -2317,7 +2317,7 @@ class TestStaleLimitBanner(unittest.TestCase):
                 (f"{call}  ⎿  two rows\n     ⏺ Bash(ls)\n  ⎿  {said}\n", blocked),
                 (f"{call}  ⎿  two rows\n       ⎿  one\n       ⎿  {said}\n", ready),
                 (f"❯ go\n  ⎿  {said}\n", blocked),
-                (f"❯ go\n  ⎿  You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage\n", blocked),
+                ("❯ go\n  ⎿  You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage\n", blocked),
                 (f"❯ look\n⏺ Bash(grep limit pane.log)\n❯ go\n  ⎿  {said}\n", blocked),
                 (f"{call}  ⎿  two rows\n       ⎿  {said}\n  ⎿  {said} · resets 3am\n", blocked),
                 (f"{call}  ⎿  two rows\n❯ go\n     ⎿  {said}\n", blocked),
