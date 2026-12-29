@@ -232,9 +232,57 @@ class Covers(Switch):
     def test_the_pair_the_owner_confirms_names_no_personal_organisation(self):
         pairs = signin_moves.move_pairs(A, B)
         self.assertEqual({p[2] for p in pairs}, {""}, "the screen leaves a personal organisation out")
-        self.assertEqual(pairs[0][:2], ("from@example.com", "to@example.com"))
+        self.assertEqual([p[:2] for p in pairs], [(START_A, "to@example.com")], "the organisation left, and no other account")
         again = signin_moves.move_pairs(A, B_WORK)
         self.assertEqual({p[2] for p in again}, {"Org B"})
+
+    def test_a_kept_approval_is_for_the_account_the_owner_left_and_no_other_of_that_address(self):
+        personal = {**A, "organizationUuid": "org-pers", "organizationName": "from@example.com's Organization"}
+        for left, asked, other in ((A, START_A, "from@example.com"), (personal, "from@example.com", START_A)):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp)
+                self.assertEqual(signin_moves.approve_move(ws, signin_moves.move_pairs(left, B), left, B), 1)
+                self.assertTrue(signin_moves.approved(ws, asked, "to@example.com", ""), asked)
+                for start in (other, "from@example.com (Org C)"):
+                    self.assertFalse(signin_moves.approved(ws, start, "to@example.com", ""), (asked, start))
+                self.assertFalse(signin_moves.approved(ws, asked, "to@example.com", "Org B"), "another organisation there")
+
+    def test_a_kept_approval_between_two_organisations_of_one_address_leaves_the_personal_one_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, there = Path(tmp), {**A, "organizationUuid": "org-dddd", "organizationName": "Org D"}
+            self.assertEqual(signin_moves.approve_move(ws, signin_moves.move_pairs(A, there), A, there), 1)
+            self.assertTrue(signin_moves.approved(ws, START_A, "from@example.com", "Org D"))
+            self.assertFalse(signin_moves.approved(ws, "from@example.com", "from@example.com", "Org D"))
+            self.assertFalse(signin_moves.approved(ws, START_A, "from@example.com", ""))
+
+    def test_an_address_alone_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for dest in ("to@example.com", "from@example.com"):
+            for beside in (True, False):
+                with self.subTest(dest=dest, beside=beside):
+                    bare, named = ("from@example.com", dest, "Beta"), (START_A, dest, "Beta")
+                    kept = [bare, named] if beside else [bare]
+                    file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+                        {"start": a, "dest": b, "org": c, "at": 100} for a, b, c in kept]}))
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "it may stand for a named organisation")
+                    self.assertEqual(signin_moves.approved(self.ws, *named), beside)
+                    signin_moves.approve_pair(self.ws, *named, now=200)
+                    self.assertFalse(signin_moves.approved(self.ws, *bare), "approving the organisation is not approving it")
+                    signin_moves.approve_pair(self.ws, *bare, now=300)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "the owner was asked, and approved it itself")
+                    signin_moves.approve_pair(self.ws, *named, now=400)
+                    self.assertTrue(signin_moves.approved(self.ws, *bare), "and that yes stays")
+
+    def test_a_destination_without_its_organisation_saved_by_an_earlier_version_is_asked_again(self):
+        file = self.ws.joinpath(*signin_moves.FILE)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        pair = (START_A, "to@example.com", "")
+        file.write_text(json.dumps({"v": 1, "folders": {}, "pairs": [
+            {"start": pair[0], "dest": pair[1], "org": pair[2], "at": 100}]}))
+        self.assertFalse(signin_moves.approved(self.ws, *pair), "the organisation may not have been known")
+        signin_moves.approve_pair(self.ws, *pair, now=200)
+        self.assertTrue(signin_moves.approved(self.ws, *pair))
 
     def test_the_session_account_command_says_which_way_it_was_approved(self):
         import account_card
